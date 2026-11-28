@@ -682,6 +682,7 @@ def _report_metrics(state: SchemaBootstrapState, metrics: SchemaMetrics) -> None
             duration_seconds=state.duration_seconds,
             schemas_version=state.schemas_version,
             refused=len(state.refused),
+            overlay_refused=len(state.overlay_refused),
         )
         if state.lease_release_failed:
             metrics.lease_release_failed()
