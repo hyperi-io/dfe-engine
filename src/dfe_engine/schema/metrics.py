@@ -26,6 +26,7 @@ BOOTSTRAP_STATE = "schema_bootstrap_state"
 BOOTSTRAP_DURATION = "schema_bootstrap_duration_seconds"
 VERSION_INFO = "schema_version_info"
 REFUSED = "schema_objects_refused"
+OVERLAY_REFUSED = "schema_overlay_refused"
 LEASE_RELEASE_FAILURES = "schema_lease_release_failures_total"
 
 
@@ -72,6 +73,10 @@ class SchemaMetrics:
             _registered_name(manager, REFUSED),
             "Objects whose change the last pass declined as drift",
         )
+        self._overlay_refused = manager.gauge(
+            _registered_name(manager, OVERLAY_REFUSED),
+            "Overlay changes the last pass declined",
+        )
         self._lease_release_failures = manager.counter(
             _registered_name(manager, LEASE_RELEASE_FAILURES),
             "Passes whose schema lease release failed, leaving it to lapse at its expiry",
@@ -83,7 +88,13 @@ class SchemaMetrics:
         return self._manager is not None
 
     def report(
-        self, *, state: int, duration_seconds: float, schemas_version: str, refused: int
+        self,
+        *,
+        state: int,
+        duration_seconds: float,
+        schemas_version: str,
+        refused: int,
+        overlay_refused: int,
     ) -> None:
         """Record the outcome of one pass."""
         if self._manager is None:
@@ -91,6 +102,7 @@ class SchemaMetrics:
         self._state.set(state)
         self._duration.set(duration_seconds)
         self._refused.set(refused)
+        self._overlay_refused.set(overlay_refused)
         if schemas_version:
             self._version.labels(schemas_version=schemas_version).set(1)
 
@@ -131,6 +143,7 @@ __all__ = [
     "BOOTSTRAP_DURATION",
     "BOOTSTRAP_STATE",
     "LEASE_RELEASE_FAILURES",
+    "OVERLAY_REFUSED",
     "REFUSED",
     "VERSION_INFO",
     "SchemaMetrics",

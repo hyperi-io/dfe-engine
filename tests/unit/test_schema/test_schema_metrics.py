@@ -22,6 +22,7 @@ NAMES = (
     "dfe_schema_bootstrap_state",
     "dfe_schema_bootstrap_duration_seconds",
     "dfe_schema_objects_refused",
+    "dfe_schema_overlay_refused",
     'dfe_schema_version_info{schemas_version="0.2.9"}',
 )
 
@@ -35,7 +36,9 @@ def test_the_gauges_land_as_dfe_schema_whatever_the_managers_namespace(namespace
         metric_prefix=namespace,
     )
 
-    SchemaMetrics(manager).report(state=1, duration_seconds=0.5, schemas_version="0.2.9", refused=0)
+    SchemaMetrics(manager).report(
+        state=1, duration_seconds=0.5, schemas_version="0.2.9", refused=0, overlay_refused=0
+    )
 
     exposition = manager.metrics_text
     rows = [row for row in exposition.splitlines() if not row.startswith("#")]
@@ -58,9 +61,31 @@ def test_a_pass_whose_lease_release_failed_is_counted():
     assert "dfe_schema_lease_release_failures_total 1.0" in rows, rows
 
 
+@pytest.mark.parametrize(
+    ("refused", "overlay_refused"),
+    [([], []), (["dfe.events: drift"], []), ([], ["a", "b"]), (["x: drift"], ["a"])],
+    ids=["clean", "drift", "overlay", "both"],
+)
+def test_a_pass_reports_each_refusal_count_on_its_own_gauge(refused, overlay_refused):
+    manager = create_metrics(
+        "schema-metrics-refusals", backend="prometheus", enable_auto_update=False, metric_prefix=""
+    )
+    declined = phase.SchemaBootstrapState(
+        state=phase.STATE_CONVERGED, refused=refused, overlay_refused=overlay_refused
+    )
+
+    phase._report_metrics(declined, SchemaMetrics(manager))
+
+    rows = [row for row in manager.metrics_text.splitlines() if not row.startswith("#")]
+    assert f"dfe_schema_objects_refused {float(len(refused))}" in rows, rows
+    assert f"dfe_schema_overlay_refused {float(len(overlay_refused))}" in rows, rows
+
+
 def test_no_manager_records_nothing():
     metrics = SchemaMetrics()
 
-    metrics.report(state=1, duration_seconds=0.5, schemas_version="0.2.9", refused=0)
+    metrics.report(
+        state=1, duration_seconds=0.5, schemas_version="0.2.9", refused=0, overlay_refused=0
+    )
 
     assert metrics.enabled is False

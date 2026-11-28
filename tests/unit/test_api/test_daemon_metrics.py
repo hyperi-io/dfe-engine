@@ -28,6 +28,7 @@ SCHEMA_GAUGES = (
     "dfe_schema_bootstrap_state",
     "dfe_schema_bootstrap_duration_seconds",
     "dfe_schema_objects_refused",
+    "dfe_schema_overlay_refused",
 )
 
 
