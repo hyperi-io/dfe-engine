@@ -989,6 +989,15 @@ class TestJudgingAWrite:
             ({"name": "level", "enum_values": ["info"], "schema_path": "outputs{}.levels[]"}, {}),
             ({"name": "protocol", "enum_values": []}, {}),
             ({"name": "protocol"}, {}),
+            ({"name": "include", "suggested_values": ["repos", "issues"]}, {}),
+            (
+                {
+                    "name": "protocol",
+                    "enum_values": ["http"],
+                    "suggested_values": ["native"],
+                },
+                {"clickhouse.protocol": ["http"]},
+            ),
         ],
         ids=[
             "name-path",
@@ -997,6 +1006,8 @@ class TestJudgingAWrite:
             "map-path-skipped",
             "empty-enum",
             "no-enum",
+            "suggestions-constrain-nothing",
+            "enum-ignores-suggestions",
         ],
     )
     def test_a_catalogue_enum_keys_on_its_schema_path(self, spec, expected):
