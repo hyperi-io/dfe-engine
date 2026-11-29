@@ -394,6 +394,10 @@ class ConfigFieldModel(BaseModel):
     enum: list[Any] | None = Field(
         default=None, description="The values it accepts, where the app declares a closed set"
     )
+    suggestions: list[str] | None = Field(
+        default=None,
+        description="Values worth offering for an open option, which still takes any value",
+    )
     default: Any = Field(default=None, description="The app's own default, null for a secret")
     value: Any = Field(default=None, description="What this instance would run, null for a secret")
     provenance: str = Field(
@@ -1302,6 +1306,7 @@ def get_app_config(
                 description=f.description,
                 secret=f.secret,
                 enum=f.enum,
+                suggestions=f.suggestions,
                 default=f.default,
                 value=f.value,
                 provenance=str(f.provenance),

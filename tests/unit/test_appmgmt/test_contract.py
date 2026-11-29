@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from common.contract_mount import widget_field, write_mount
 
 from dfe_engine.appmgmt import catalogue, contract
 from dfe_engine.gitcrud import GitCrud
@@ -1013,6 +1014,84 @@ class TestJudgingAWrite:
     def test_a_catalogue_enum_keys_on_its_schema_path(self, spec, expected):
         capabilities = [{"name": "clickhouse", "fields": [spec]}]
         assert contract.catalogue_enums(capabilities) == expected
+
+    @pytest.mark.parametrize(
+        ("spec", "expected"),
+        [
+            (
+                {"name": "include", "suggested_values": ["repos", "issues"]},
+                {"clickhouse.include": ["repos", "issues"]},
+            ),
+            (
+                {
+                    "name": "include",
+                    "suggested_values": ["repos"],
+                    "schema_path": "sources.github.include",
+                },
+                {"sources.github.include": ["repos"]},
+            ),
+            ({"name": "include", "suggested_values": ["a"], "schema_path": "tables[].kind"}, {}),
+            ({"name": "include", "suggested_values": ["a"], "schema_path": "levels{}.kind"}, {}),
+            ({"name": "include", "suggested_values": []}, {}),
+            ({"name": "include"}, {}),
+            ({"name": "protocol", "enum_values": ["http"]}, {}),
+            (
+                {"name": "include", "enum_values": ["http"], "suggested_values": ["native"]},
+                {"clickhouse.include": ["native"]},
+            ),
+            (
+                {"name": "include", "suggested_values": ["repos", 3, None]},
+                {"clickhouse.include": ["repos"]},
+            ),
+            ({"name": "include", "suggested_values": [3, None]}, {}),
+        ],
+        ids=[
+            "name-path",
+            "schema-path-wins",
+            "array-path-skipped",
+            "map-path-skipped",
+            "empty-list",
+            "no-suggestions",
+            "enum-offers-none",
+            "enum-does-not-hide-them",
+            "non-strings-dropped",
+            "only-non-strings",
+        ],
+    )
+    def test_a_catalogue_suggestion_keys_like_an_enum_and_only_from_suggested_values(
+        self, spec, expected
+    ):
+        capabilities = [{"name": "clickhouse", "fields": [spec]}]
+        assert contract.catalogue_suggestions(capabilities) == expected
+
+    def test_a_suggestion_nests_under_its_children_like_an_enum(self):
+        capabilities = [
+            {
+                "name": "github",
+                "fields": [],
+                "children": [
+                    {"name": "issues", "fields": [{"name": "state", "suggested_values": ["open"]}]}
+                ],
+            }
+        ]
+        assert contract.catalogue_suggestions(capabilities) == {"github.issues.state": ["open"]}
+
+    def test_a_suggested_option_is_reported_open_and_takes_any_string(self, tmp_path):
+        mount = write_mount(tmp_path, "dfe-loader", widget_field(suggested_values=["fast", "slow"]))
+        found = contract.load_contract("dfe-loader", mount)
+
+        reported = {f.path: f for f in contract.resolve_config(found, {}).fields}
+        assert reported["config.widget.mode"].suggestions == ["fast", "slow"]
+        assert reported["config.widget.mode"].enum is None
+
+        option = contract.declared_options(found)["config.widget.mode"]
+        assert contract.check_value(option, "slow") == ""
+        assert contract.check_value(option, "something else entirely") == ""
+        assert "takes string, not integer" in contract.check_value(option, 7)
+
+    def test_an_option_the_catalogue_offers_nothing_for_reports_none(self):
+        by_path = {f.path: f for f in contract.resolve_config(_contract("dfe-loader"), {}).fields}
+        assert by_path["config.clickhouse.hosts"].suggestions is None
 
     def test_an_array_takes_a_list(self):
         option = self._option("dfe-loader", "config.clickhouse.hosts")

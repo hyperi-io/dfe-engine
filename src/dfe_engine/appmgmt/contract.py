@@ -229,6 +229,7 @@ class ConfigField:
     description: str
     secret: bool
     enum: list[Any] | None
+    suggestions: list[str] | None
     default: Any
     value: Any
     provenance: Provenance
@@ -1288,13 +1289,8 @@ def config_defaults(schema: dict) -> dict[str, Any]:
     return found if isinstance(found, dict) else {}
 
 
-def catalogue_enums(capabilities: list[Any]) -> dict[str, list[Any]]:
-    """Config paths the capability catalogue constrains, keyed by dotted path.
-
-    The schemas carry almost no constraint - the loader declares
-    ``clickhouse.protocol`` as a plain string - while the catalogue names the two
-    values it accepts and says which one is refused at startup. The catalogue is
-    the better answer, so where it names a field it wins.
+def _catalogue_lists(capabilities: list[Any], key: str) -> dict[str, list[Any]]:
+    """Each catalogue field's non-empty ``key`` list, keyed by the dotted config path it names.
 
     A field's ``schema_path`` names its config leaf, and wins over the path built
     from catalogue names. A ``schema_path`` through an array (``[]``) or a map
@@ -1315,7 +1311,7 @@ def catalogue_enums(capabilities: list[Any]) -> dict[str, list[Any]]:
             for spec in entry.get("fields") or ():
                 if not isinstance(spec, dict):
                     continue
-                values = spec.get("enum_values")
+                values = spec.get(key)
                 if not (isinstance(values, list) and values and spec.get("name")):
                     continue
                 schema_path = spec.get("schema_path")
@@ -1326,6 +1322,33 @@ def catalogue_enums(capabilities: list[Any]) -> dict[str, list[Any]]:
             visit(entry.get("children"), path)
 
     visit(capabilities, "")
+    return out
+
+
+def catalogue_enums(capabilities: list[Any]) -> dict[str, list[Any]]:
+    """Config paths the capability catalogue constrains, keyed by dotted path.
+
+    The schemas carry almost no constraint - the loader declares
+    ``clickhouse.protocol`` as a plain string - while the catalogue names the two
+    values it accepts and says which one is refused at startup. The catalogue is
+    the better answer, so where it names a field it wins. Paths are keyed as
+    :func:`_catalogue_lists` describes.
+    """
+    return _catalogue_lists(capabilities, "enum_values")
+
+
+def catalogue_suggestions(capabilities: list[Any]) -> dict[str, list[str]]:
+    """Config paths the catalogue offers values for, keyed as :func:`catalogue_enums` keys them.
+
+    ``suggested_values`` fill a form's dropdown for an open option, which still takes any
+    value, so nothing here reaches :func:`check_value`. A value that is not a string is
+    dropped, since the console renders each one as a choice.
+    """
+    out: dict[str, list[str]] = {}
+    for path, values in _catalogue_lists(capabilities, "suggested_values").items():
+        strings = [value for value in values if isinstance(value, str)]
+        if strings:
+            out[path] = strings
     return out
 
 
@@ -1739,6 +1762,7 @@ def resolve_config(
     block = block if isinstance(block, dict) else {}
     derived = _chart_derived(app_contract.service, overlay, chart_deployed=chart_deployed)
     enums = catalogue_enums(app_contract.capabilities)
+    suggestions = catalogue_suggestions(app_contract.capabilities)
     protected = is_protected or (lambda _path: False)
 
     fields: list[ConfigField] = []
@@ -1777,6 +1801,7 @@ def resolve_config(
                 description=str(node.get("description", "")),
                 secret=secret,
                 enum=enums.get(path) or _enum_of(node, app_contract.schema),
+                suggestions=suggestions.get(path),
                 # A marked secret's schema default is the literal ***REDACTED***,
                 # which rendered as a placeholder tells an operator to type around it.
                 default=None if secret else (default if has_default else None),

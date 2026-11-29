@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 
 import pytest
+from common.contract_mount import widget_field, write_mount
 
 from dfe_engine.appmgmt import appconfig, contract
 from dfe_engine.gitcrud import GitCrud, default_registry
@@ -40,6 +41,13 @@ def _mounted(monkeypatch):
 def _unmounted(monkeypatch):
     """A deployment whose emit step has not run."""
     monkeypatch.setenv(contract.CONTRACT_DIR_ENV, "/nonexistent/contract")
+    contract.reload_contracts()
+
+
+def _mount_widget(monkeypatch, tmp_path, capabilities):
+    """Mount a loader contract whose one option is ``widget.mode``, described by ``capabilities``."""
+    write_mount(tmp_path / "contract", LOADER, capabilities)
+    monkeypatch.setenv(contract.CONTRACT_DIR_ENV, str(tmp_path / "contract"))
     contract.reload_contracts()
 
 
@@ -377,29 +385,8 @@ class TestWritingConfig:
     ):
         # Written here rather than emitted: the one shipped catalogue enum that
         # names a declared option is clickhouse.protocol, which the deployment sets.
-        mount = tmp_path / "contract" / LOADER
-        mount.mkdir(parents=True)
-        (mount / contract.SCHEMA_FILE).write_text(
-            json.dumps(
-                {
-                    "type": "object",
-                    "properties": {
-                        "widget": {
-                            "type": "object",
-                            # A plain string in the schema, a closed set in the catalogue.
-                            "properties": {"mode": {"type": "string"}},
-                        }
-                    },
-                }
-            )
-        )
-        (mount / contract.CAPABILITIES_FILE).write_text(
-            json.dumps(
-                [{"name": "widget", "fields": [{"name": "mode", "enum_values": ["fast", "slow"]}]}]
-            )
-        )
-        monkeypatch.setenv(contract.CONTRACT_DIR_ENV, str(tmp_path / "contract"))
-        contract.reload_contracts()
+        # A plain string in the schema, a closed set in the catalogue.
+        _mount_widget(monkeypatch, tmp_path, widget_field(enum_values=["fast", "slow"]))
 
         _wire(app, tmp_path)
         _deploy(client, admin_headers)
@@ -408,6 +395,22 @@ class TestWritingConfig:
         assert resp.status_code == 400, resp.text
         assert resp.json()["code"] == "invalid_value"
         assert "'fast', 'slow'" in resp.json()["detail"]
+
+    def test_a_suggested_value_is_offered_and_no_value_is_refused_for_missing_it(
+        self, client, app, admin_headers, tmp_path, monkeypatch
+    ):
+        _mount_widget(monkeypatch, tmp_path, widget_field(suggested_values=["fast", "slow"]))
+
+        _wire(app, tmp_path)
+        _deploy(client, admin_headers)
+        body = client.get(CONFIG, headers=admin_headers).json()
+        mode = {f["path"]: f for f in body["fields"]}["config.widget.mode"]
+        assert (mode["suggestions"], mode["enum"]) == (["fast", "slow"], None)
+
+        assert _write(client, admin_headers, {"config.widget.mode": "medium"}).status_code == 200
+        wrong_type = _write(client, admin_headers, {"config.widget.mode": 7})
+        assert wrong_type.status_code == 400, wrong_type.text
+        assert "takes string" in wrong_type.json()["detail"]
 
     def test_a_path_the_deployment_sets_is_refused_and_names_what_sets_it(
         self, client, app, admin_headers, tmp_path
