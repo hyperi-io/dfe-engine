@@ -40905,6 +40905,21 @@
             "title": "Enum",
             "description": "The values it accepts, where the app declares a closed set"
           },
+          "suggestions": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Suggestions",
+            "description": "Values worth offering for an open option, which still takes any value"
+          },
           "default": {
             "title": "Default",
             "description": "The app's own default, null for a secret"
