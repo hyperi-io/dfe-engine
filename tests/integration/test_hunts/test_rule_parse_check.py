@@ -10,9 +10,11 @@
 import uuid
 
 import pytest
+from clickhouse_connect.driver.exceptions import ClickHouseError
 
+from dfe_engine.clickhouse.errors import unknown_identifier
 from dfe_engine.hunts import rule_creation_service
-from dfe_engine.hunts.rule_creation_service import RuleCreationService
+from dfe_engine.hunts.rule_creation_service import RuleCreationService, unknown_field_error
 
 pytestmark = pytest.mark.integration
 
@@ -103,10 +105,9 @@ def events_table(ch_client):
     [
         ("host = 'a'", False),
         ("toString(_json.not.a.real.path) = 'alice'", False),
-        ("NotARealColumn = 'x'", True),
         ("lower(host, host) = 'x'", True),
     ],
-    ids=["known_column", "json_path_is_not_checked", "unknown_column", "bad_function_call"],
+    ids=["known_column", "json_path_is_not_checked", "bad_function_call"],
 )
 def test_a_condition_clickhouse_cannot_plan_is_refused(
     ch_client, no_sqlglot, events_table, condition, refused
@@ -120,3 +121,42 @@ def test_a_condition_clickhouse_cannot_plan_is_refused(
         assert errors[0].message.startswith(
             f"ClickHouse cannot plan this rule against {events_table}.events"
         )
+        assert "for url" not in errors[0].message
+
+
+def test_a_run_naming_an_unknown_column_fails_with_a_name_the_mapping_reads(
+    ch_client, events_table
+):
+    sql = f"SELECT * FROM `{events_table}`.`events` WHERE (test = 'test') LIMIT 1"
+
+    with pytest.raises(ClickHouseError) as raised:
+        ch_client.query(sql)
+
+    assert unknown_identifier(raised.value) == "test"
+    error = unknown_field_error(raised.value)
+    assert error is not None
+    assert error.message.startswith("`test` is not a column")
+
+
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        (
+            "NotARealColumn",
+            "`NotARealColumn` is not a column of this source's table. "
+            "A field that isn't promoted to a column is read as `_json.NotARealColumn`.",
+        ),
+        ("_not_a_column", "`_not_a_column` is not a column of this source's table."),
+    ],
+    ids=["a-field-in-the-record", "an-underscore-name"],
+)
+def test_an_unknown_field_is_named_and_the_error_is_clickhouses_own(
+    ch_client, no_sqlglot, events_table, field, message
+):
+    errors = RuleCreationService(ch_client=ch_client).validate_sql(
+        f"SELECT * FROM {events_table}.events WHERE {field} = 'x'"
+    )
+
+    [error] = errors
+    assert error.message == message
+    assert (error.clickhouse_code, error.clickhouse_error) == (47, "UNKNOWN_IDENTIFIER")

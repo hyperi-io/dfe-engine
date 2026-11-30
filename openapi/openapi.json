@@ -57823,6 +57823,30 @@
               }
             ],
             "title": "Suggestion"
+          },
+          "clickhouse_code": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clickhouse Code",
+            "description": "ClickHouse's error code, when the message restates its error"
+          },
+          "clickhouse_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clickhouse Error",
+            "description": "ClickHouse's error name, when the message restates its error"
           }
         },
         "type": "object",

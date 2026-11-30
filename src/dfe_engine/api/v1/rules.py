@@ -200,6 +200,12 @@ class SqlValidationError(BaseModel):
     message: str
     position: int | None = None
     suggestion: str | None = None
+    clickhouse_code: int | None = Field(
+        default=None, description="ClickHouse's error code, when the message restates its error"
+    )
+    clickhouse_error: str | None = Field(
+        default=None, description="ClickHouse's error name, when the message restates its error"
+    )
 
 
 class SqlValidationResponse(BaseModel):
@@ -1003,6 +1009,8 @@ def _map_sql_errors(errors) -> list[SqlValidationError]:
             message=e.message,
             position=getattr(e, "position", None),
             suggestion=getattr(e, "suggestion", None),
+            clickhouse_code=getattr(e, "clickhouse_code", None),
+            clickhouse_error=getattr(e, "clickhouse_error", None),
         )
         for e in errors
     ]
