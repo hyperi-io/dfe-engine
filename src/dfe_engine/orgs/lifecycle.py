@@ -75,10 +75,10 @@ class OrgLifecycleManager:
         display_name: str = "",
         admin_id: str,
     ) -> Org:
-        """Create a new org and link it to the fork's default HyperDX team.
+        """Create a new org and make sure the fork's default HyperDX team exists.
 
-        Creates the org in the registry and records the shared default team
-        (non-fatal). Per-org ClickHouse row-policy isolation is reconciled from
+        Creates the org in the registry, then asks HyperDX for the shared default
+        team (non-fatal). Per-org ClickHouse row-policy isolation is reconciled from
         the registry by the CH RBAC reconciler, not here.
 
         Args:
@@ -96,7 +96,7 @@ class OrgLifecycleManager:
         org = self._registry.create(name, org_ids=org_ids, display_name=display_name)
         if self._groups is not None:
             ensure_org_role_groups(group_store=self._groups, org=name)
-        org = await self._provision_hyperdx(org)
+        await self._provision_hyperdx(org)
         audit_org_change(admin_id=admin_id, org_name=name, change="created")
         return org
 
@@ -128,39 +128,35 @@ class OrgLifecycleManager:
     # Internal helpers
     # ------------------------------------------------------------------
 
-    async def _provision_hyperdx(self, org: Org) -> Org:
-        """Confirm the deployment's HyperDX team and persist its ID on the org.
+    async def _provision_hyperdx(self, org: Org) -> None:
+        """Make sure the deployment's HyperDX team exists before the org is used.
 
-        The engine authenticates as its own machine identity, so the team the fork
-        returns is the deployment's DEFAULT team rather than one of the org's own -
-        a user's team is resolved from their OIDC group, not from this record.
+        ``GET /team`` makes the fork create its default team. The engine calls it as
+        its own machine identity, so the team is the deployment's, not the org's, and
+        nothing is stored on the org. A user's team comes from their OIDC group.
 
         A team's ClickHouse connection is the fork's to create, from the material
         ``GET /api/v1/hyperdx/connection`` serves against the caller's own token.
         The engine writing one here hands every team the same credential and stops
         the fork provisioning the per-org one at all (dfe-engine#124, #312).
 
-        Non-fatal: if HyperDX is unavailable, the org record is unchanged.
+        Non-fatal: a failure is audited and the org is created regardless.
 
         Args:
-            org: The org to provision.
-
-        Returns:
-            Updated Org with hyperdx_team_id set (unchanged on failure).
+            org: The org being created.
         """
         if self._hdx is None:
-            return org
+            return
 
         try:
             team = await self._hdx.get_team()
         except Exception as exc:
             audit_org_hyperdx_failed(org_name=org.name, exc=exc)
-            return org
+            return
 
         team_id = str(team.get("_id", "")) if team else ""
         if team_id:
             audit_org_hyperdx_provisioned(org_name=org.name, team_id=team_id)
-            return self._registry.update(org.name, hyperdx_team_id=team_id)
+            return
 
         audit_org_hyperdx_failed(org_name=org.name)
-        return org

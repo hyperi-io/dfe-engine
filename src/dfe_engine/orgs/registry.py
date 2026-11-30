@@ -194,7 +194,7 @@ class OrgRegistry:
         """Update mutable fields on an existing org.
 
         Permitted fields: ``display_name``, ``org_ids``, ``enabled``,
-        ``hyperdx_team_id``, ``hyperdx_team_api_key_env``, ``ch_password_env``.
+        ``hyperdx_team_api_key_env``, ``ch_password_env``.
 
         Args:
             name: Org to update.
@@ -231,8 +231,6 @@ class OrgRegistry:
             update_dict["org_ids"] = fields["org_ids"] or [name]
         if "enabled" in fields:
             update_dict["enabled"] = fields["enabled"]
-        if "hyperdx_team_id" in fields:
-            update_dict["hyperdx_team_id"] = fields["hyperdx_team_id"]
         if "hyperdx_team_api_key_env" in fields:
             update_dict["hyperdx_team_api_key_env"] = fields["hyperdx_team_api_key_env"]
         if "ch_password_env" in fields:

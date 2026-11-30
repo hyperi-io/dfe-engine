@@ -47110,11 +47110,6 @@
             "title": "Enabled",
             "default": true
           },
-          "hyperdx_team_id": {
-            "type": "string",
-            "title": "Hyperdx Team Id",
-            "default": ""
-          },
           "hyperdx_team_api_key_env": {
             "type": "string",
             "title": "Hyperdx Team Api Key Env",
@@ -47141,7 +47136,7 @@
           "name"
         ],
         "title": "Org",
-        "description": "A customer organisation.\n\nAttributes:\n    name: Primary identifier (filename stem).\n    display_name: Human-readable label for UI display.\n    org_ids: Tenant IDs used for ClickHouse row-level security filters.\n    enabled: Whether this org is active.\n    hyperdx_team_id: dfe-hyperdx team ID for this org's connection sync.\n    hyperdx_team_api_key_env: Environment variable name holding the org's dfe-hyperdx team API key.\n    ch_password_env: Environment variable name holding the ClickHouse password.\n    created_at: ISO 8601 timestamp of creation.\n    updated_at: ISO 8601 timestamp of last update."
+        "description": "A customer organisation.\n\nAttributes:\n    name: Primary identifier (filename stem).\n    display_name: Human-readable label for UI display.\n    org_ids: Tenant IDs used for ClickHouse row-level security filters.\n    enabled: Whether this org is active.\n    hyperdx_team_api_key_env: Environment variable name holding the org's dfe-hyperdx team API key.\n    ch_password_env: Environment variable name holding the ClickHouse password.\n    created_at: ISO 8601 timestamp of creation.\n    updated_at: ISO 8601 timestamp of last update."
       },
       "OrgResponse": {
         "properties": {
