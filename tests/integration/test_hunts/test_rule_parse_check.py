@@ -133,7 +133,9 @@ def test_a_run_naming_an_unknown_column_fails_with_a_name_the_mapping_reads(
         ch_client.query(sql)
 
     assert unknown_identifier(raised.value) == "test"
-    assert unknown_field_error(raised.value).message.startswith("`test` is not a column")
+    error = unknown_field_error(raised.value)
+    assert error is not None
+    assert error.message.startswith("`test` is not a column")
 
 
 @pytest.mark.parametrize(
