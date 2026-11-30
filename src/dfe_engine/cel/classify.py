@@ -22,8 +22,6 @@ This Python implementation MUST match the Rust classification in
 -- divergence means the UI validates differently from the runtime engine.
 """
 
-from __future__ import annotations
-
 import re
 from dataclasses import dataclass
 from enum import Enum
@@ -156,27 +154,89 @@ def _try_tier1(expr: str) -> Tier1Op | None:
     if m:
         return Tier1Op(kind="field_not_exists", field=m.group(1))
 
-    m = _RE_EQ_STR.match(expr)
-    if m:
-        return Tier1Op(kind="field_equals", field=m.group(1), value=m.group(2))
-
-    m = _RE_NEQ_STR.match(expr)
-    if m:
-        return Tier1Op(kind="field_not_equals", field=m.group(1), value=m.group(2))
-
-    m = _RE_STARTS_WITH.match(expr)
-    if m:
-        return Tier1Op(kind="field_starts_with", field=m.group(1), value=m.group(2))
-
-    m = _RE_ENDS_WITH.match(expr)
-    if m:
-        return Tier1Op(kind="field_ends_with", field=m.group(1), value=m.group(2))
-
-    m = _RE_CONTAINS.match(expr)
-    if m:
-        return Tier1Op(kind="field_contains", field=m.group(1), value=m.group(2))
+    for pattern, kind in (
+        (_RE_EQ_STR, "field_equals"),
+        (_RE_NEQ_STR, "field_not_equals"),
+        (_RE_STARTS_WITH, "field_starts_with"),
+        (_RE_ENDS_WITH, "field_ends_with"),
+        (_RE_CONTAINS, "field_contains"),
+    ):
+        m = pattern.match(expr)
+        if m:
+            value = _decode_literal(m.group(2))
+            if value is None:
+                return None
+            return Tier1Op(kind=kind, field=m.group(1), value=value)
 
     return None
+
+
+_SIMPLE_ESCAPES = {
+    "a": "\a",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    "?": "?",
+    '"': '"',
+    "'": "'",
+    "`": "`",
+}
+_HEX_WIDTH = {"x": 2, "X": 2, "u": 4, "U": 8}
+_HEX = frozenset("0123456789abcdefABCDEF")
+_OCTAL = frozenset("01234567")
+
+
+def _decode_literal(raw: str) -> str | None:
+    """Return the value of the CEL string literal whose text between the quotes is ``raw``.
+
+    None for an escape CEL rejects, which leaves the rule to Tier 2, where the
+    CEL parser reports it.
+    """
+    if "\\" not in raw:
+        return raw
+    out: list[str] = []
+    i = 0
+    while i < len(raw):
+        c = raw[i]
+        i += 1
+        if c != "\\":
+            out.append(c)
+            continue
+        if i == len(raw):
+            return None
+        escape = raw[i]
+        i += 1
+        if escape in _SIMPLE_ESCAPES:
+            out.append(_SIMPLE_ESCAPES[escape])
+            continue
+        if escape in _HEX_WIDTH:
+            digits = raw[i : i + _HEX_WIDTH[escape]]
+            i += len(digits)
+            decoded = _code_point(digits, _HEX_WIDTH[escape], _HEX, 16)
+        elif escape in "0123":
+            digits = escape + raw[i : i + 2]
+            i += len(digits) - 1
+            decoded = _code_point(digits, 3, _OCTAL, 8)
+        else:
+            return None
+        if decoded is None:
+            return None
+        out.append(decoded)
+    return "".join(out)
+
+
+def _code_point(digits: str, width: int, allowed: frozenset[str], base: int) -> str | None:
+    """Return the character ``digits`` names, or None where Rust's char::from_u32 rejects it."""
+    if len(digits) != width or not set(digits) <= allowed:
+        return None
+    code = int(digits, base)
+    if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+        return None
+    return chr(code)
 
 
 def _check_restricted_functions(expr: str) -> bool:

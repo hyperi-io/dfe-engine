@@ -13,8 +13,6 @@ src/transport/filter/classify.rs (hyperi-io/scalo-rs) -- if these
 tests diverge, the UI validates differently from the runtime engine.
 """
 
-from __future__ import annotations
-
 import pytest
 
 from dfe_engine.cel.classify import (
@@ -96,6 +94,29 @@ class TestTier1StringOps:
         assert r.op is not None
         assert r.op.kind == "field_contains"
         assert r.op.value == "/api/"
+
+
+@pytest.mark.parametrize(
+    ("expr", "want"),
+    [
+        (r'path == "C:\\temp"', "C:\\temp"),
+        (r'm.contains("a\tb")', "a\tb"),
+        (r'm.startsWith("\x41\u00e9\U0001F600")', "A\u00e9\U0001f600"),
+        (r'm.endsWith("\101\?\'")', "A?'"),
+        (r'm != "\q"', None),
+        (r'm == "\u12"', None),
+        (r'm == "\uD800"', None),
+    ],
+)
+def test_tier1_literals_are_decoded_as_cel_reads_them(expr: str, want: str | None) -> None:
+    r = classify_expression(expr)
+    if want is None:
+        assert r.tier == FilterTier.TIER2
+        assert r.op is None
+    else:
+        assert r.tier == FilterTier.TIER1
+        assert r.op is not None
+        assert r.op.value == want
 
 
 class TestTier2:
