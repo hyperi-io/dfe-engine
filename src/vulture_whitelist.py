@@ -25,7 +25,8 @@ _.org_routes, _.table_fields, _.table_schema_versions, _.topic_suffixes
 # API request and response bodies: pydantic fills or emits these fields for clients.
 _.brokers
 _.action_writable, _.api_cors_origins, _.api_host, _.api_port, _.api_token, _.applies_routing
-_.apps_sync_error, _.apps_synced, _.as_of, _.auth_enabled, _.auth_local_enabled
+_.apps_sync_error, _.apps_synced, _.as_of, _.associated_hunt_count
+_.auth_enabled, _.auth_local_enabled
 _.authorization_url, _.availability, _.availability_reason, _.average, _.awaiting_review
 _.bucket_epoch, _.clickhouse_data_database, _.clickhouse_database, _.clickhouse_default_ttl_days
 _.clickhouse_host, _.config_schema, _.consumer_group, _.copy_directives, _.core_tables_altered

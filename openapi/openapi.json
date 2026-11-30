@@ -13821,7 +13821,7 @@
           "Rules V2"
         ],
         "summary": "List Rules",
-        "description": "List detection rules with pagination and search.",
+        "description": "List detection rules with pagination and search.\n\nEach rule carries ``associated_hunt_count``, how many hunts name it.",
         "operationId": "rules-v2.list",
         "parameters": [
           {
@@ -14461,7 +14461,7 @@
           "Rules V2"
         ],
         "summary": "Get Rule",
-        "description": "Get a detection rule by file name.",
+        "description": "Get a detection rule by file name.\n\n``associated_hunt_count`` is how many hunts name this rule.",
         "operationId": "rules-v2.get",
         "parameters": [
           {
@@ -52598,6 +52598,13 @@
             "description": "The SQL the rule was written as. Empty when the rule is a WHERE fragment, a CEL filter, or a match",
             "default": ""
           },
+          "associated_hunt_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Associated Hunt Count",
+            "description": "Hunts whose rules include this rule",
+            "default": 0
+          },
           "warnings": {
             "items": {
               "type": "string"
@@ -52854,6 +52861,13 @@
           "created_at": {
             "type": "string",
             "title": "Created At"
+          },
+          "associated_hunt_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Associated Hunt Count",
+            "description": "Hunts whose rules include this rule",
+            "default": 0
           }
         },
         "type": "object",

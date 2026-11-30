@@ -449,6 +449,11 @@ class RuleV2Response(BaseModel):
             "a CEL filter, or a match"
         ),
     )
+    associated_hunt_count: int = Field(
+        default=0,
+        ge=0,
+        description="Hunts whose rules include this rule",
+    )
     warnings: list[str] = Field(default_factory=list)
     sql_errors: list[SqlValidationError] = Field(default_factory=list)
     created_at: str
@@ -462,6 +467,11 @@ class RuleV2Summary(BaseModel):
     description: Description = Field(default=None, description="What the rule detects")
     severity: str
     created_at: str
+    associated_hunt_count: int = Field(
+        default=0,
+        ge=0,
+        description="Hunts whose rules include this rule",
+    )
 
 
 class RuleV2CreateResponse(BaseModel):
@@ -547,6 +557,7 @@ RulesList = Annotated[
 def list_rules(
     user: CurrentUser,
     registry: RuleReg,
+    hunts: OptionalHuntConfigReg,
     query: RulesList,
     search: str | None = Query(
         None,
@@ -554,8 +565,12 @@ def list_rules(
     ),
     severity: str | None = Query(None, description="Filter by severity"),
 ):
-    """List detection rules with pagination and search."""
+    """List detection rules with pagination and search.
+
+    Each rule carries ``associated_hunt_count``, how many hunts name it.
+    """
     raw = registry.list_rules()
+    hunt_counts = _associated_hunt_counts(hunts)
 
     if severity is not None:
         sev = severity.lower()
@@ -564,6 +579,7 @@ def list_rules(
     # A missing description is empty for search, and the summary shows it as absent.
     for row in raw:
         row["description"] = row.get("description") or ""
+        row["associated_hunt_count"] = hunt_counts.get(row.get("name") or "", 0)
 
     raw = apply_search(raw, search, ["name", "display_name", "description", "severity"])
     raw = sort_by_order(raw, query.order_by)
@@ -584,6 +600,7 @@ def create_rule(
     user: CurrentUser,
     settings: Settings,
     registry: RuleReg,
+    hunts: OptionalHuntConfigReg,
     response: Response,
 ):
     """Create a detection rule from one detection form.
@@ -610,7 +627,7 @@ def create_rule(
     outcome = registry.save(rule, created_by=git_author(user))
     apply_review_headers(response, outcome)
     audit_resource_change(user.user_id, "rule", body.name, "created", review_audit_detail(outcome))
-    return _build_create_response(rule, sql_errors)
+    return _build_create_response(rule, sql_errors, hunts=hunts)
 
 
 @router.post(
@@ -845,14 +862,27 @@ def run_rule_draft(
     response_model=RuleV2Response,
     dependencies=[Depends(require_action(scopes_dict["rule_read"]))],
 )
-def get_rule(name: str, user: CurrentUser, registry: RuleReg, settings: Settings):
-    """Get a detection rule by file name."""
+def get_rule(
+    name: str,
+    user: CurrentUser,
+    registry: RuleReg,
+    settings: Settings,
+    hunts: OptionalHuntConfigReg,
+):
+    """Get a detection rule by file name.
+
+    ``associated_hunt_count`` is how many hunts name this rule.
+    """
     try:
         rule = registry.get(name)
     except RuleNotFoundError:
         raise ProblemError(404, f"Rule '{name}' not found", code="not_found") from None
     sql_errors = _where_errors(settings, rule.where_clause)
-    return _rule_to_response(rule, sql_errors=sql_errors)
+    return _rule_to_response(
+        rule,
+        sql_errors=sql_errors,
+        associated_hunt_count=_associated_hunt_counts(hunts).get(name, 0),
+    )
 
 
 @router.put(
@@ -867,6 +897,7 @@ def update_rule(
     user: CurrentUser,
     settings: Settings,
     registry: RuleReg,
+    hunts: OptionalHuntConfigReg,
     response: Response,
 ):
     """Replace a detection rule's label, description, severity, and detection.
@@ -897,7 +928,7 @@ def update_rule(
     outcome = registry.save(updated, created_by=git_author(user))
     apply_review_headers(response, outcome)
     audit_resource_change(user.user_id, "rule", name, "updated", review_audit_detail(outcome))
-    return _build_create_response(updated, sql_errors)
+    return _build_create_response(updated, sql_errors, hunts=hunts)
 
 
 @router.delete(
@@ -1002,12 +1033,25 @@ def _preview_tenant_ids(
     return sorted(hunt_ids & set(readable))
 
 
+def _associated_hunt_counts(hunts: Any) -> dict[str, int]:
+    """How many hunts name each rule. A hunt that repeats a rule counts once."""
+    counts: dict[str, int] = {}
+    if hunts is None:
+        return counts
+    for hunt in hunts.list_hunts():
+        named = {name for name in hunt.get("rules") or [] if isinstance(name, str) and name}
+        for name in named:
+            counts[name] = counts.get(name, 0) + 1
+    return counts
+
+
 def _rule_to_response(
     rule,
     *,
     sql_errors: list[SqlValidationError] | None = None,
+    associated_hunt_count: int = 0,
 ) -> RuleV2Response:
-    """A rule as the API returns it: the detection, and no source or hunt."""
+    """A rule as the API returns it: the detection, and how many hunts name it."""
     return RuleV2Response(
         name=rule.rule_id,
         display_name=rule.name,
@@ -1018,6 +1062,7 @@ def _rule_to_response(
         match=rule.condition,
         source_type=rule.source_type,
         original_sql=rule.original_sql,
+        associated_hunt_count=associated_hunt_count,
         warnings=list(rule.warnings),
         sql_errors=sql_errors or [],
         created_at=rule.created_at,
@@ -1620,9 +1665,13 @@ def _unique_rule_id(registry, saved_search_name: str | None) -> str:
 
 
 def _build_create_response(
-    rule: Rule, sql_errors: list[SqlValidationError]
+    rule: Rule, sql_errors: list[SqlValidationError], *, hunts: Any = None
 ) -> RuleV2CreateResponse:
     return RuleV2CreateResponse(
-        rule=_rule_to_response(rule, sql_errors=sql_errors),
+        rule=_rule_to_response(
+            rule,
+            sql_errors=sql_errors,
+            associated_hunt_count=_associated_hunt_counts(hunts).get(rule.rule_id, 0),
+        ),
         sql_errors=sql_errors,
     )
