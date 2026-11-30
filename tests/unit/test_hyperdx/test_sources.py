@@ -34,6 +34,7 @@ from dfe_engine.hyperdx.sources import (
     timestamp_column,
 )
 from tests.support.present import present
+from tests.unit.test_hyperdx.factories import make_deployed_source, make_engine_sources_registration
 from tests.unit.test_hyperdx.fake_hyperdx import HUMAN_TEAMS, Exploding, FakeHyperDX
 
 # The default `timeseries` header profile. `passthrough` is the one without an
@@ -281,6 +282,26 @@ class TestRouterHelpers:
 
         assert teams is None
         assert error
+
+    async def test_a_refused_deploy_is_sent_again_by_the_engine_registration(self):
+        client = FakeHyperDX(refusing_first_put=["filebeat"])
+        registration = make_engine_sources_registration(
+            client=client, deployed_sources=lambda: [make_deployed_source(name="filebeat")]
+        )
+        request = request_with(client)
+        request.app.state.engine_sources_registration = registration
+
+        teams, error = await _sync_hyperdx_source(
+            request,
+            dfe_source("filebeat"),  # ty: ignore[invalid-argument-type]  # a stand-in source carrying only the fields this path reads
+            "dfe",
+            TIMESERIES_COLUMNS,
+        )
+        sent_again = registration.task
+        assert sent_again is not None
+        await sent_again
+
+        assert (teams, bool(error), "filebeat" in client.sources) == (None, True, True)
 
     async def test_deploy_survives_a_raising_client(self):
         teams, error = await _sync_hyperdx_source(

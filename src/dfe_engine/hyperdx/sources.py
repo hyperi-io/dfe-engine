@@ -30,12 +30,16 @@ never fail a source deploy.
 from __future__ import annotations
 
 from collections.abc import Iterable
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from scalo.logger import logger
 
+if TYPE_CHECKING:
+    from dfe_engine.source.models import Source
+
 __all__ = [
     "DfeSourcesClient",
+    "ensure_dfe_source",
     "ensure_source",
     "list_sources_by_team",
     "remove_source",
@@ -153,6 +157,22 @@ async def ensure_source(
         skipped=len(skipped),
     )
     return written
+
+
+async def ensure_dfe_source(
+    client: DfeSourcesClient, *, source: Source, database: str, columns: Iterable[str]
+) -> list[str] | None:
+    """Create or update the HyperDX source a deployed DFE source is read through.
+
+    The one place a DFE source's HyperDX name and table are taken from it, shared by the deploy that creates the table and the registration that re-sends it. The result is that of :func:`ensure_source`.
+    """
+    return await ensure_source(
+        client,
+        name=source.source,
+        database=database,
+        table=source.table_name,
+        columns=columns,
+    )
 
 
 async def remove_source(client: DfeSourcesClient, *, name: str) -> bool:

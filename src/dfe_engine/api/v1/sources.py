@@ -569,17 +569,12 @@ async def _sync_hyperdx_source(
     if client is None:
         return None, None
 
-    from dfe_engine.hyperdx.sources import ensure_source
+    from dfe_engine.hyperdx.sources import ensure_dfe_source
 
     try:
-        teams = await ensure_source(
-            client,
-            name=source.source,
-            database=database,
-            table=source.table_name,
-            columns=columns,
-        )
+        teams = await ensure_dfe_source(client, source=source, database=database, columns=columns)
     except Exception as exc:
+        _reconcile_hyperdx_sources(request)
         return None, hide_backend_text(
             "Search did not accept the source; the engine log has the reason",
             exc,
@@ -587,8 +582,16 @@ async def _sync_hyperdx_source(
             source=source.source,
         )
     if teams is None:
+        _reconcile_hyperdx_sources(request)
         return None, "Search did not accept the source; see the engine log"
     return len(teams), None
+
+
+def _reconcile_hyperdx_sources(request: Request) -> None:
+    """Have the engine's HyperDX registration send every deployed source again. Never raises."""
+    registration = getattr(request.app.state, "engine_sources_registration", None)
+    if registration is not None:
+        registration.reconcile_soon()
 
 
 async def _rebuild_all_sources(*, registry: Any, settings: Any, sources: list[str]) -> None:
