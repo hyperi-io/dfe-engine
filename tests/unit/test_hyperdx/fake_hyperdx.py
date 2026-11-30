@@ -8,6 +8,7 @@
 
 """Stand-ins for the fork's ``/dfe/sources`` surface: one in memory, one that raises."""
 
+from collections.abc import Collection
 from typing import Any
 
 # Two human teams plus the engine's own service team, which has no connection.
@@ -38,15 +39,26 @@ class FakeHyperDX:
     ``reachable=False`` is what an unreachable HyperDX looks like to a caller.
     """
 
-    def __init__(self, *, reachable: bool = True, owned: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        reachable: bool = True,
+        owned: bool = True,
+        refusing_first_put: Collection[str] = (),
+    ) -> None:
         self.reachable = reachable
         # False stands for the fork's 409: the name belongs to its seeded set.
         self.owned = owned
+        # Names whose first PUT gets None, as one made while the circuit breaker is open does.
+        self.refusing_first_put = set(refusing_first_put)
         self.sources: dict[str, dict[str, Any]] = {}
         self.puts = 0
         self.deletes = 0
 
     async def put_dfe_source(self, name: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+        if name in self.refusing_first_put:
+            self.refusing_first_put.discard(name)
+            return None
         if not self.reachable or not self.owned:
             return None
         self.puts += 1

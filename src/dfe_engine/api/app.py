@@ -543,15 +543,22 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         logger.info("HyperDX client initialized", base_url=settings.hyperdx.base_url)
 
         # In the background, because HyperDX may boot after the engine and startup must not wait on it.
-        from dfe_engine.hyperdx.engine_sources import EngineSourcesRegistration
+        from dfe_engine.hyperdx.engine_sources import (
+            EngineSourcesRegistration,
+            load_deployed_sources,
+        )
 
         registration = EngineSourcesRegistration(
             client=app.state.hyperdx_client,
             database=settings.clickhouse.effective_data_database,
+            deployed_sources=functools.partial(
+                load_deployed_sources, registry=source_registry, settings=settings
+            )
+            if source_registry is not None
+            else tuple,
         )
-        app.state.engine_sources_registration = asyncio.create_task(
-            registration.run(), name="hyperdx-engine-sources"
-        )
+        registration.start()
+        app.state.engine_sources_registration = registration
 
     # Reconciles the seeded quota tiers + service roles + per-org roles/row
     # policies on _org_id into ClickHouse, plus one CH user per RBAC group
@@ -790,8 +797,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         await asyncio.gather(gitops_consolidation, return_exceptions=True)
     engine_sources_registration = getattr(app.state, "engine_sources_registration", None)
     if engine_sources_registration is not None:
-        engine_sources_registration.cancel()
-        await asyncio.gather(engine_sources_registration, return_exceptions=True)
+        await engine_sources_registration.stop()
     stranded_topic_sweep = getattr(app.state, "stranded_topic_sweep", None)
     if stranded_topic_sweep is not None:
         stranded_topic_sweep.cancel()
