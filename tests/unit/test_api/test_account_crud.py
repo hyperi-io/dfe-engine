@@ -22,6 +22,9 @@ from tests.support.racing_stores import RacingAccountStore
 
 _PASSWORD = secrets.token_urlsafe(16)
 
+# One character past the 254 an address may have.
+_TOO_LONG_EMAIL = f"{'a' * 243}@example.com"
+
 
 class _FaultingAccountStore(AccountStore):
     """A real account store whose create fails with a ValueError that says nothing about the name."""
@@ -121,6 +124,21 @@ class TestCreateAccount:
         )
         assert resp.status_code == 201
         assert resp.json()["email"] == ""
+
+    def test_create_with_an_email_over_254_characters_returns_422(self, client, admin_headers):
+        resp = client.post(
+            "/api/v1/auth/accounts",
+            json={
+                "groups": ["dfe-viewers"],
+                "name": "Test User",
+                "username": "long-email",
+                "password": _PASSWORD,
+                "email": _TOO_LONG_EMAIL,
+            },
+            headers=admin_headers,
+        )
+        assert resp.status_code == 422
+        assert [e["field"] for e in resp.json()["errors"]] == ["email"]
 
     def test_create_with_email_only(self, client, admin_headers):
         resp = client.post(
@@ -970,7 +988,8 @@ class TestTheGroupsAnAccountShows:
         )
         assert (resp.status_code, resp.json()["phone"]) == (200, "+1")
 
-    def test_update_empty_email_returns_422(self, client, admin_headers):
+    @pytest.mark.parametrize("email", ["", _TOO_LONG_EMAIL], ids=["empty", "too-long"])
+    def test_update_email_refused(self, client, admin_headers, email):
         client.post(
             "/api/v1/auth/accounts",
             json={
@@ -984,7 +1003,7 @@ class TestTheGroupsAnAccountShows:
         )
         resp = client.put(
             "/api/v1/auth/accounts/email-required",
-            json={"email": ""},
+            json={"email": email},
             headers=admin_headers,
         )
         assert resp.status_code == 422
@@ -1275,10 +1294,11 @@ class TestOwnAccount:
         assert after.groups == before.groups
         assert after.enabled is True
 
-    def test_update_own_empty_email_returns_422(self, client, viewer_headers):
+    @pytest.mark.parametrize("email", ["", _TOO_LONG_EMAIL], ids=["empty", "too-long"])
+    def test_update_own_email_refused(self, client, viewer_headers, email):
         resp = client.put(
             "/api/v1/auth/accounts/me",
-            json={"email": ""},
+            json={"email": email},
             headers=viewer_headers,
         )
         assert resp.status_code == 422

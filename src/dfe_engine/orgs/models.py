@@ -26,7 +26,11 @@ MAX_ORG_NAME_LENGTH = 64
 # Only what breaks the tenant fence is refused: empty, a comma, a control char, edge space.
 TENANT_ID_PATTERN = r"^[^\s,\x00-\x1f\x7f](?:[^,\x00-\x1f\x7f]*[^\s,\x00-\x1f\x7f])?$"
 
-TenantId = Annotated[str, StringConstraints(pattern=TENANT_ID_PATTERN)]
+MAX_ORG_ID_LENGTH = 128
+
+TenantId = Annotated[
+    str, StringConstraints(max_length=MAX_ORG_ID_LENGTH, pattern=TENANT_ID_PATTERN)
+]
 
 # The _org_id a record naming no org takes while no org is named as yours. No org may hold it, as a name or a tenant id.
 UNASSIGNED_ORG_ID = "unassigned"
