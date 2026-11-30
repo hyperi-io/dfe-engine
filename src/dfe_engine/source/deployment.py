@@ -189,6 +189,14 @@ class SchemaDeployResult(BaseModel):
             "the schema is live and Search may be down or not deployed at all."
         ),
     )
+    hyperdx_source_columns: list[str] | None = Field(
+        default=None,
+        description=(
+            "The column names the Search source was built from, which pick its event-time "
+            "column. Kept so the engine can send the same source again if Search was away "
+            "at the deploy."
+        ),
+    )
     restart_required: list[str] = Field(
         default_factory=list,
         description=(

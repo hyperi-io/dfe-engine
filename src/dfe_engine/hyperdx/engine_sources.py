@@ -6,13 +6,17 @@
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-"""The HyperDX sources the engine owns rather than a DFE source: ``all_sources`` and ``dlq``.
+"""The HyperDX sources the engine owns, ``all_sources`` and ``dlq``, and the ones every deployed DFE source needs.
 
 The DFE Throughput dashboard reads every source's rows through ``all_sources``, and ``dlq`` shows the dead letters every app writes. The fork skips a provisioned dashboard on any team missing a source it reads, so a HyperDX that boots after the engine must still end up with both: :class:`EngineSourcesRegistration` keeps trying, backing off while HyperDX stays away.
+
+A deploy made while HyperDX was away wrote no HyperDX source for its table. Each attempt therefore sends every deployed DFE source too, which the fork's upsert takes without harm, and a deploy that HyperDX did not take asks for another pass.
 """
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 from scalo.logger import logger
 
@@ -23,14 +27,19 @@ from dfe_engine.clickhouse.all_sources import (
 )
 from dfe_engine.http_errors import describe_http_error
 from dfe_engine.hyperdx.client import RETRY_AFTER_SECONDS
-from dfe_engine.hyperdx.sources import DfeSourcesClient, ensure_source
+from dfe_engine.hyperdx.sources import DfeSourcesClient, ensure_dfe_source, ensure_source
 from dfe_engine.schema.plan import object_names
+
+if TYPE_CHECKING:
+    from dfe_engine.source.models import Source
 
 __all__ = [
     "DLQ_TABLE_ID",
     "DLQ_TIMESTAMP",
     "MAX_RETRY_SECONDS",
+    "DeployedSource",
     "EngineSourcesRegistration",
+    "load_deployed_sources",
     "register_all_sources",
     "register_dlq_source",
 ]
@@ -73,10 +82,46 @@ async def register_dlq_source(*, client: DfeSourcesClient, database: str) -> lis
 _REGISTRATIONS = (register_all_sources, register_dlq_source)
 
 
-class EngineSourcesRegistration:
-    """Register the engine's HyperDX sources, trying again until HyperDX takes every one.
+@dataclass(frozen=True, slots=True)
+class DeployedSource:
+    """A deployed DFE source and the columns its deploy sent to HyperDX, which pick its timestamp."""
 
-    The wait starts at *first_retry_seconds* and doubles after each failed attempt up to *max_retry_seconds*, so a HyperDX that is down, or refuses a source for good, costs one attempt every few minutes rather than one a minute.
+    source: Source
+    columns: tuple[str, ...]
+
+
+def load_deployed_sources(*, registry: Any, settings: Any) -> list[DeployedSource]:
+    """Every deployed, non-core source in *registry* with the columns its deploy sent to HyperDX.
+
+    The columns are the ones the deploy recorded, never a fresh build: the table was made under the defaults of that day, and a build under today's could name a column the table lacks. A source with no record, deployed before the columns were kept, is skipped with a warning until it is deployed again. Blocking, so a caller on the event loop hands it to a thread.
+    """
+    from dfe_engine.source.deployment import SourceDeploymentStore
+
+    store = SourceDeploymentStore.from_settings(settings)
+    loaded: list[DeployedSource] = []
+    for source in registry.get_all_sources():
+        if not source.deployed_version or registry.is_core(source.source):
+            continue
+        deploy = store.load_deploy(source.source, source.deployed_version)
+        if deploy is None or deploy.hyperdx_source_columns is None:
+            logger.warning(
+                "HyperDX source skipped, its deploy kept no columns, so deploy it again",
+                source=source.source,
+            )
+            continue
+        loaded.append(DeployedSource(source=source, columns=tuple(deploy.hyperdx_source_columns)))
+    return loaded
+
+
+def _no_deployed_sources() -> Sequence[DeployedSource]:
+    """The loader of a registration that covers only the engine's own sources."""
+    return ()
+
+
+class EngineSourcesRegistration:
+    """Register the engine's HyperDX sources and every deployed DFE source, trying again until HyperDX takes every one.
+
+    The wait starts at *first_retry_seconds* and doubles after each failed attempt up to *max_retry_seconds*, so a HyperDX that is down, or refuses a source for good, costs one attempt every few minutes rather than one a minute. *deployed_sources* is a blocking callable returning the DFE sources to send each attempt, read afresh so a source deployed or removed between attempts is judged as it stands.
     """
 
     def __init__(
@@ -84,14 +129,19 @@ class EngineSourcesRegistration:
         *,
         client: DfeSourcesClient,
         database: str,
+        deployed_sources: Callable[[], Sequence[DeployedSource]] = _no_deployed_sources,
         first_retry_seconds: float = RETRY_AFTER_SECONDS,
         max_retry_seconds: float = MAX_RETRY_SECONDS,
         sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
     ) -> None:
-        """Hold the client and the back-off. Nothing runs until attempt or run."""
+        """Hold the client and the back-off. Nothing runs until attempt, run or start."""
+        self._again = False
         self._client = client
         self._database = database
+        self._deployed_sources = deployed_sources
         self._failing = False
+        self._stopped = False
+        self._task: asyncio.Task[None] | None = None
         self._first_retry_seconds = first_retry_seconds
         self._max_retry_seconds = max_retry_seconds
         self._sleep = sleep
@@ -108,11 +158,20 @@ class EngineSourcesRegistration:
         self._failing = True
 
     async def attempt(self) -> bool:
-        """Try every registration once and report whether HyperDX took them all."""
+        """Try every registration and every deployed source once and report whether HyperDX took them all."""
         teams: list[list[str] | None] = []
         try:
             for register in _REGISTRATIONS:
                 teams.append(await register(client=self._client, database=self._database))
+            for deployed in await asyncio.to_thread(self._deployed_sources):
+                teams.append(
+                    await ensure_dfe_source(
+                        self._client,
+                        source=deployed.source,
+                        database=self._database,
+                        columns=deployed.columns,
+                    )
+                )
         except Exception as exc:  # the retry outlives any one failure
             self._failed(fields=describe_http_error(exc=exc))
             return False
@@ -124,9 +183,42 @@ class EngineSourcesRegistration:
         return True
 
     async def run(self) -> None:
-        """Attempt the registration until HyperDX takes it, doubling the wait after each failure."""
+        """Attempt the registration until HyperDX takes it, doubling the wait after each failure.
+
+        A pass asked for while one runs is made once more before this returns, so a source deployed mid-attempt is never missed.
+        """
         wait_seconds = self._first_retry_seconds
-        while not (await self.attempt()):
+        while True:
+            self._again = False
+            if await self.attempt():
+                if not self._again:
+                    return
+                wait_seconds = self._first_retry_seconds
+                continue
             # Positional: the Callable type fixes no parameter name.
             await self._sleep(wait_seconds)
             wait_seconds = min(wait_seconds * 2, self._max_retry_seconds)
+
+    @property
+    def task(self) -> asyncio.Task[None] | None:
+        """The registration's current background run, None before start."""
+        return self._task
+
+    def start(self) -> asyncio.Task[None]:
+        """Run the registration in the background and return its task."""
+        self._task = asyncio.create_task(self.run(), name="hyperdx-engine-sources")
+        return self._task
+
+    def reconcile_soon(self) -> None:
+        """Ask for another pass over every deployed source, starting a run when none is going. Never raises or waits."""
+        self._again = True
+        if self._stopped or (self._task is not None and not self._task.done()):
+            return
+        self.start()
+
+    async def stop(self) -> None:
+        """Cancel the background run and refuse any further one."""
+        self._stopped = True
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)

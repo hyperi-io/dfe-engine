@@ -6,19 +6,40 @@
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-"""The all_sources and dlq HyperDX sources point every team at their tables, and their registration backs off while HyperDX stays away."""
+"""The all_sources and dlq HyperDX sources point every team at their tables, and their registration backs off while HyperDX stays away and sends every deployed DFE source once it answers."""
+
+import functools
+from pathlib import Path
 
 import pytest
 
-from dfe_engine.hyperdx.engine_sources import register_all_sources, register_dlq_source
+from dfe_engine.hyperdx.engine_sources import (
+    DeployedSource,
+    load_deployed_sources,
+    register_all_sources,
+    register_dlq_source,
+)
+from dfe_engine.hyperdx.sources import ensure_dfe_source
+from dfe_engine.settings import (
+    APISettings,
+    AuthSettings,
+    DFESettings,
+    LocalAuthSettings,
+    SourceSettings,
+)
+from dfe_engine.source.deployment import SchemaDeployResult, SourceDeploymentStore
+from dfe_engine.source.models import Source
 from tests.unit.test_hyperdx.factories import (
+    make_deployed_source,
     make_engine_sources_registration,
     make_exploding_hyperdx,
     make_fake_hyperdx,
 )
+from tests.unit.test_source.factories import make_source_registry
 
 NOT_REGISTERED = "HyperDX engine sources not registered, trying again until they are"
 REGISTERED = "HyperDX engine sources registered"
+NO_COLUMNS = "HyperDX source skipped, its deploy kept no columns, so deploy it again"
 ENGINE_SOURCES = ["all_sources", "dlq"]
 
 
@@ -114,3 +135,211 @@ class TestEngineSourcesRegistration:
             await registration.run()
 
             assert (waits, sorted(client.sources)) == ([], ENGINE_SOURCES)
+
+
+class TestDeployedSources:
+    async def test_a_source_deployed_while_hyperdx_refused_is_sent_on_the_next_attempt(self):
+        client = make_fake_hyperdx(refusing_first_put=["cisco-asa"])
+        registration = make_engine_sources_registration(
+            client=client, deployed_sources=lambda: [make_deployed_source(name="cisco-asa")]
+        )
+
+        first = await registration.attempt()
+        second = await registration.attempt()
+
+        assert (first, second, client.sources["cisco-asa"]) == (
+            False,
+            True,
+            _log_spec(database="dfe", table="cisco-asa", timestamp="_timestamp"),
+        )
+
+    async def test_hyperdx_still_down_lands_nothing_and_raises_nothing(self):
+        client = make_fake_hyperdx(reachable=False)
+        registration = make_engine_sources_registration(
+            client=client, deployed_sources=lambda: [make_deployed_source(name="cisco-asa")]
+        )
+
+        attempts = [await registration.attempt() for _attempt in range(2)]
+
+        assert (attempts, client.sources, client.puts) == ([False, False], {}, 0)
+
+    async def test_a_source_removed_between_attempts_is_not_sent(self):
+        deployed = [make_deployed_source(name="cisco-asa"), make_deployed_source(name="fortinet")]
+        client = make_fake_hyperdx(refusing_first_put=["cisco-asa", "fortinet"])
+        registration = make_engine_sources_registration(
+            client=client, deployed_sources=lambda: list(deployed)
+        )
+
+        await registration.attempt()
+        deployed.pop()
+        await registration.attempt()
+
+        assert sorted(client.sources) == ["all_sources", "cisco-asa", "dlq"]
+
+    async def test_one_source_refused_does_not_hold_back_the_rest(self):
+        names = [f"source-{index:02d}" for index in range(25)]
+        client = make_fake_hyperdx(refusing_first_put=[names[0]])
+        registration = make_engine_sources_registration(
+            client=client, deployed_sources=lambda: [make_deployed_source(name=n) for n in names]
+        )
+
+        first = await registration.attempt()
+        landed_after_first = sorted(set(client.sources) - set(ENGINE_SOURCES))
+        second = await registration.attempt()
+
+        assert (
+            first,
+            landed_after_first,
+            second,
+            sorted(set(client.sources) - set(ENGINE_SOURCES)),
+        ) == (
+            False,
+            names[1:],
+            True,
+            names,
+        )
+
+    async def test_a_source_without_a_timestamp_column_keeps_the_attempt_failing(self):
+        client = make_fake_hyperdx()
+        registration = make_engine_sources_registration(
+            client=client,
+            deployed_sources=lambda: [make_deployed_source(columns=("_json",), name="odd")],
+        )
+
+        assert (await registration.attempt(), "odd" in client.sources) == (False, False)
+
+    async def test_a_loader_that_raises_is_a_failed_attempt(self):
+        def unreadable() -> list:
+            raise OSError("registry unreadable")
+
+        registration = make_engine_sources_registration(
+            client=make_fake_hyperdx(), deployed_sources=unreadable
+        )
+
+        assert await registration.attempt() is False
+
+    async def test_a_refused_deploy_asks_for_another_pass_after_the_run_ended(self):
+        deployed: list[DeployedSource] = []
+        client = make_fake_hyperdx()
+        registration = make_engine_sources_registration(
+            client=client, deployed_sources=lambda: list(deployed)
+        )
+        await registration.start()
+        deployed.append(make_deployed_source(name="cisco-asa"))
+
+        registration.reconcile_soon()
+        restarted = registration.task
+        assert restarted is not None
+        await restarted
+
+        assert "cisco-asa" in client.sources
+
+    async def test_a_pass_asked_for_mid_attempt_is_made_before_the_run_ends(self):
+        loads: list[int] = []
+
+        def load() -> list[DeployedSource]:
+            loads.append(len(loads))
+            if len(loads) == 1:
+                registration.reconcile_soon()
+            return []
+
+        registration = make_engine_sources_registration(
+            client=make_fake_hyperdx(), deployed_sources=load
+        )
+
+        await registration.start()
+
+        assert loads == [0, 1]
+
+    async def test_a_stopped_registration_starts_no_further_run(self):
+        registration = make_engine_sources_registration(client=make_fake_hyperdx())
+        stopped = registration.start()
+        await registration.stop()
+
+        registration.reconcile_soon()
+
+        assert (registration.task is stopped, stopped.cancelled()) == (True, True)
+
+
+class TestLoadDeployedSources:
+    @pytest.fixture
+    def settings(self, tmp_path: Path) -> DFESettings:
+        return DFESettings(
+            api=APISettings(jwt_secret="test-secret-key-for-unit-tests-hmac32"),
+            auth=AuthSettings(
+                enabled=True, local=LocalAuthSettings(admin_password="test-admin-pw")
+            ),
+            source=SourceSettings(sources_dir=str(tmp_path / "sources")),
+        )
+
+    @staticmethod
+    def _deploy(
+        *, columns: list[str] | None, deployed_version: str | None, name: str, settings: DFESettings
+    ) -> Source:
+        """Save *name* in the registry and, when it has columns, the deploy record a deploy writes."""
+        source = make_deployed_source(name=name).source.model_copy(
+            update={"deployed_version": deployed_version}
+        )
+        registry = make_source_registry(sources_directory=Path(settings.source.sources_dir))
+        registry.save_source(source)
+        SourceDeploymentStore.from_settings(settings).save_deploy(
+            SchemaDeployResult(
+                source_name=name,
+                version="1.0.0",
+                dry_run=False,
+                applied=True,
+                create_table=f"CREATE TABLE {name}",
+                hyperdx_source_columns=columns,
+            ),
+            source,
+        )
+        return source
+
+    def test_reads_the_columns_each_deploy_recorded_and_skips_the_rest(
+        self, audit_events: list[dict], settings: DFESettings
+    ):
+        self._deploy(
+            columns=["_timestamp_load", "_json"],
+            deployed_version="1.0.0",
+            name="cisco-asa",
+            settings=settings,
+        )
+        self._deploy(columns=None, deployed_version="1.0.0", name="fortinet", settings=settings)
+        self._deploy(columns=["_json"], deployed_version=None, name="zeek", settings=settings)
+        registry = make_source_registry(sources_directory=Path(settings.source.sources_dir))
+
+        loaded = load_deployed_sources(registry=registry, settings=settings)
+
+        assert (
+            [(entry.source.source, entry.columns) for entry in loaded],
+            [e["source"] for e in audit_events if e["event"] == NO_COLUMNS],
+        ) == ([("cisco-asa", ("_timestamp_load", "_json"))], ["fortinet"])
+
+    @pytest.mark.parametrize(
+        "columns",
+        [
+            ["_timestamp_load", "_timestamp", "_org_id", "_json"],
+            ["_timestamp_load", "_org_id", "_json"],
+        ],
+        ids=["event time", "insert time only"],
+    )
+    async def test_the_registration_sends_the_spec_the_deploy_sent(
+        self, columns: list[str], settings: DFESettings
+    ):
+        source = self._deploy(
+            columns=columns, deployed_version="1.0.0", name="cisco-asa", settings=settings
+        )
+        registry = make_source_registry(sources_directory=Path(settings.source.sources_dir))
+        from_deploy = make_fake_hyperdx()
+        from_registration = make_fake_hyperdx()
+
+        await ensure_dfe_source(from_deploy, source=source, database="dfe", columns=columns)
+        registration = make_engine_sources_registration(
+            client=from_registration,
+            deployed_sources=functools.partial(
+                load_deployed_sources, registry=registry, settings=settings
+            ),
+        )
+        await registration.attempt()
+
+        assert from_registration.sources["cisco-asa"] == from_deploy.sources["cisco-asa"]
