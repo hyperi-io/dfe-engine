@@ -57,7 +57,7 @@ _.break_glass, _.bucket_epoch, _.ch_password_env, _.completed_steps, _.confidenc
 _.create_table, _.current_step, _.current_table_topic_type, _.desired_partitions
 _.desired_replication_factor, _.estimated_cost, _.estimated_improvement, _.estimated_rows
 _.existing_schema, _.explain_duration_ms, _.field_mappings, _.has_transform, _.hinted_columns
-_.hyperdx_source_error, _.hyperdx_source_teams, _.hyperdx_team_api_key_env, _.hyperdx_team_id
+_.hyperdx_source_error, _.hyperdx_source_teams, _.hyperdx_team_api_key_env
 _.inherits, _.initial_setup, _.last_completed_at, _.last_login_at, _.linked_at, _.match_ratio
 _.matched_searchable, _.module_name, _.next_cursor, _.number, _.oidc_providers, _.parser_config
 _.pending_steps, _.placeholder, _.poll_interval_seconds, _.previous_deployed_versions, _.principal

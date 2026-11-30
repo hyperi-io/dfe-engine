@@ -133,16 +133,15 @@ async def test_create_org_leaves_the_team_without_a_connection(registry):
     org = await manager.create_org("acme", org_ids=["acme"], admin_id="admin")
 
     assert fork.connections == []
-    assert org.hyperdx_team_id == "team-1"
+    assert "hyperdx_team_id" not in org.model_dump()
 
 
 @pytest.mark.asyncio
 async def test_a_refused_team_lookup_is_audited_by_class_and_status(registry, audit_events):
     manager = OrgLifecycleManager(registry, hyperdx_client=RefusingFork())  # ty: ignore[invalid-argument-type]  # a stand-in fork carrying only the calls this path makes
 
-    org = await manager.create_org("acme", admin_id="admin")
+    await manager.create_org("acme", admin_id="admin")
 
-    assert org.hyperdx_team_id == ""
     (event,) = [e for e in audit_events if e["event"] == "org.hyperdx.provision_failed"]
     assert (event["org_name"], event["error_type"], event["status"]) == (
         "acme",
