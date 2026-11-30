@@ -16,6 +16,7 @@ from dfe_engine.api.v1.rulesV2 import (
     RuleV2RunRule,
     RuleV2Summary,
     SqlValidationRequest,
+    _associated_hunt_counts,
     _refuse_detection,
     _rule_from_write,
     _rule_to_response,
@@ -373,6 +374,42 @@ def test_description_round_trips_and_the_list_has_no_source_or_hunt(tmp_path):
     assert "source" not in RuleV2Summary.model_fields
     assert "hunt_name" not in RuleV2Summary.model_fields
     assert "source_db" not in RuleV2Response.model_fields
+
+
+def test_list_and_detail_count_the_hunts_that_name_a_rule():
+    class _Hunts:
+        def list_hunts(self):
+            return [
+                {"name": "one", "rules": ["high", "high", ""]},
+                {"name": "two", "rules": ["other"]},
+                {"name": "three", "rules": ["high"]},
+            ]
+
+    counts = _associated_hunt_counts(_Hunts())
+
+    assert counts == {"high": 2, "other": 1}
+    assert _associated_hunt_counts(None) == {}
+    summary = RuleV2Summary.model_validate(
+        {
+            "name": "high",
+            "display_name": "High",
+            "severity": "high",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "associated_hunt_count": counts["high"],
+        }
+    )
+    detail = _rule_to_response(
+        Rule(
+            rule_id="high",
+            name="High",
+            severity="high",
+            where_clause="severity = 'high'",
+        ),
+        associated_hunt_count=counts["high"],
+    )
+
+    assert summary.associated_hunt_count == 2
+    assert detail.associated_hunt_count == 2
 
 
 class _ClickHouse:
