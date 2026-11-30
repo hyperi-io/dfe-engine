@@ -8,6 +8,7 @@
 
 """The all_sources and dlq HyperDX sources point every team at their tables, and their registration backs off while HyperDX stays away and sends every deployed DFE source once it answers."""
 
+import functools
 from pathlib import Path
 
 import pytest
@@ -18,7 +19,16 @@ from dfe_engine.hyperdx.engine_sources import (
     register_all_sources,
     register_dlq_source,
 )
-from dfe_engine.settings import APISettings, AuthSettings, DFESettings, LocalAuthSettings
+from dfe_engine.hyperdx.sources import ensure_dfe_source
+from dfe_engine.settings import (
+    APISettings,
+    AuthSettings,
+    DFESettings,
+    LocalAuthSettings,
+    SourceSettings,
+)
+from dfe_engine.source.deployment import SchemaDeployResult, SourceDeploymentStore
+from dfe_engine.source.models import Source
 from tests.unit.test_hyperdx.factories import (
     make_deployed_source,
     make_engine_sources_registration,
@@ -29,6 +39,7 @@ from tests.unit.test_source.factories import make_source_registry
 
 NOT_REGISTERED = "HyperDX engine sources not registered, trying again until they are"
 REGISTERED = "HyperDX engine sources registered"
+NO_COLUMNS = "HyperDX source skipped, its deploy kept no columns, so deploy it again"
 ENGINE_SOURCES = ["all_sources", "dlq"]
 
 
@@ -251,25 +262,84 @@ class TestDeployedSources:
 
 
 class TestLoadDeployedSources:
-    def test_reads_the_columns_of_each_deployed_version_and_skips_the_undeployed(
-        self, tmp_path: Path
-    ):
-        registry = make_source_registry(sources_directory=tmp_path)
-        for name, deployed_version in (("cisco-asa", "1.0.0"), ("fortinet", None)):
-            registry.save_source(
-                make_deployed_source(name=name).source.model_copy(
-                    update={"deployed_version": deployed_version}
-                )
-            )
-        settings = DFESettings(
+    @pytest.fixture
+    def settings(self, tmp_path: Path) -> DFESettings:
+        return DFESettings(
             api=APISettings(jwt_secret="test-secret-key-for-unit-tests-hmac32"),
             auth=AuthSettings(
                 enabled=True, local=LocalAuthSettings(admin_password="test-admin-pw")
             ),
+            source=SourceSettings(sources_dir=str(tmp_path / "sources")),
         )
+
+    @staticmethod
+    def _deploy(
+        *, columns: list[str] | None, deployed_version: str | None, name: str, settings: DFESettings
+    ) -> Source:
+        """Save *name* in the registry and, when it has columns, the deploy record a deploy writes."""
+        source = make_deployed_source(name=name).source.model_copy(
+            update={"deployed_version": deployed_version}
+        )
+        registry = make_source_registry(sources_directory=Path(settings.source.sources_dir))
+        registry.save_source(source)
+        SourceDeploymentStore.from_settings(settings).save_deploy(
+            SchemaDeployResult(
+                source_name=name,
+                version="1.0.0",
+                dry_run=False,
+                applied=True,
+                create_table=f"CREATE TABLE {name}",
+                hyperdx_source_columns=columns,
+            ),
+            source,
+        )
+        return source
+
+    def test_reads_the_columns_each_deploy_recorded_and_skips_the_rest(
+        self, audit_events: list[dict], settings: DFESettings
+    ):
+        self._deploy(
+            columns=["_timestamp_load", "_json"],
+            deployed_version="1.0.0",
+            name="cisco-asa",
+            settings=settings,
+        )
+        self._deploy(columns=None, deployed_version="1.0.0", name="fortinet", settings=settings)
+        self._deploy(columns=["_json"], deployed_version=None, name="zeek", settings=settings)
+        registry = make_source_registry(sources_directory=Path(settings.source.sources_dir))
 
         loaded = load_deployed_sources(registry=registry, settings=settings)
 
-        assert [(entry.source.source, "_timestamp" in entry.columns) for entry in loaded] == [
-            ("cisco-asa", True)
-        ]
+        assert (
+            [(entry.source.source, entry.columns) for entry in loaded],
+            [e["source"] for e in audit_events if e["event"] == NO_COLUMNS],
+        ) == ([("cisco-asa", ("_timestamp_load", "_json"))], ["fortinet"])
+
+    @pytest.mark.parametrize(
+        "columns",
+        [
+            ["_timestamp_load", "_timestamp", "_org_id", "_json"],
+            ["_timestamp_load", "_org_id", "_json"],
+        ],
+        ids=["event time", "insert time only"],
+    )
+    async def test_the_registration_sends_the_spec_the_deploy_sent(
+        self, columns: list[str], settings: DFESettings
+    ):
+        source = self._deploy(
+            columns=columns, deployed_version="1.0.0", name="cisco-asa", settings=settings
+        )
+        registry = make_source_registry(sources_directory=Path(settings.source.sources_dir))
+        from_deploy = make_fake_hyperdx()
+        from_registration = make_fake_hyperdx()
+
+        await ensure_dfe_source(from_deploy, source=source, database="dfe", columns=columns)
+        registration = make_engine_sources_registration(
+            client=from_registration,
+            deployed_sources=functools.partial(
+                load_deployed_sources, registry=registry, settings=settings
+            ),
+        )
+        await registration.attempt()
+
+        assert from_registration.sources["cisco-asa"] == from_deploy.sources["cisco-asa"]

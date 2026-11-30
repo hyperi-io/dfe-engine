@@ -54079,6 +54079,21 @@
             "title": "Hyperdx Source Error",
             "description": "Why Search was not pointed at the table. Never fails the deploy - the schema is live and Search may be down or not deployed at all."
           },
+          "hyperdx_source_columns": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hyperdx Source Columns",
+            "description": "The column names the Search source was built from, which pick its event-time column. Kept so the engine can send the same source again if Search was away at the deploy."
+          },
           "restart_required": {
             "items": {
               "type": "string"

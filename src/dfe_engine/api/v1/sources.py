@@ -574,7 +574,6 @@ async def _sync_hyperdx_source(
     try:
         teams = await ensure_dfe_source(client, source=source, database=database, columns=columns)
     except Exception as exc:
-        _reconcile_hyperdx_sources(request)
         return None, hide_backend_text(
             "Search did not accept the source; the engine log has the reason",
             exc,
@@ -582,13 +581,12 @@ async def _sync_hyperdx_source(
             source=source.source,
         )
     if teams is None:
-        _reconcile_hyperdx_sources(request)
         return None, "Search did not accept the source; see the engine log"
     return len(teams), None
 
 
 def _reconcile_hyperdx_sources(request: Request) -> None:
-    """Have the engine's HyperDX registration send every deployed source again. Never raises."""
+    """Have the engine's HyperDX registration send every deployed source again, from the stored deploys. Never raises."""
     registration = getattr(request.app.state, "engine_sources_registration", None)
     if registration is not None:
         registration.reconcile_soon()
@@ -2554,9 +2552,8 @@ async def _execute_source_deploy(
 
     # The HyperDX source is how an operator sees the rows the new table takes.
     # Without it the deploy lands and stays invisible until someone adds one.
-    hyperdx_teams, hyperdx_error = await _sync_hyperdx_source(
-        request, source, db, [col.name for col in result.columns]
-    )
+    hyperdx_columns = [col.name for col in result.columns]
+    hyperdx_teams, hyperdx_error = await _sync_hyperdx_source(request, source, db, hyperdx_columns)
     await _register_hyperdx_all_sources(database=db, request=request)
 
     deploy_result = deploy_result.model_copy(
@@ -2567,9 +2564,13 @@ async def _execute_source_deploy(
             "restart_required": apps.restart_required,
             "hyperdx_source_teams": hyperdx_teams,
             "hyperdx_source_error": hyperdx_error,
+            "hyperdx_source_columns": hyperdx_columns,
         }
     )
     await run_blocking(functools.partial(store.save_deploy, deploy_result, source))
+    # After the save: the registration reads the columns from the record just written.
+    if hyperdx_error is not None:
+        _reconcile_hyperdx_sources(request)
 
     # Topic creation mutates the broker, so it is attributable and belongs in the
     # audit record alongside the DDL rather than only in an unattributed log line.

@@ -22,6 +22,7 @@ import pytest
 from fastapi import FastAPI, Request
 
 from dfe_engine.api.v1.sources import (
+    _reconcile_hyperdx_sources,
     _register_hyperdx_all_sources,
     _remove_hyperdx_source,
     _sync_hyperdx_source,
@@ -283,7 +284,7 @@ class TestRouterHelpers:
         assert teams is None
         assert error
 
-    async def test_a_refused_deploy_is_sent_again_by_the_engine_registration(self):
+    async def test_a_refused_deploy_asks_the_engine_registration_to_send_it_again(self):
         client = FakeHyperDX(refusing_first_put=["filebeat"])
         registration = make_engine_sources_registration(
             client=client, deployed_sources=lambda: [make_deployed_source(name="filebeat")]
@@ -297,6 +298,7 @@ class TestRouterHelpers:
             "dfe",
             TIMESERIES_COLUMNS,
         )
+        _reconcile_hyperdx_sources(request)
         sent_again = registration.task
         assert sent_again is not None
         await sent_again

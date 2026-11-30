@@ -84,40 +84,32 @@ _REGISTRATIONS = (register_all_sources, register_dlq_source)
 
 @dataclass(frozen=True, slots=True)
 class DeployedSource:
-    """A deployed DFE source and the columns its table was built with, which pick its HyperDX timestamp."""
+    """A deployed DFE source and the columns its deploy sent to HyperDX, which pick its timestamp."""
 
     source: Source
     columns: tuple[str, ...]
 
 
 def load_deployed_sources(*, registry: Any, settings: Any) -> list[DeployedSource]:
-    """Every deployed, non-core source in *registry* with the columns its deployed version builds.
+    """Every deployed, non-core source in *registry* with the columns its deploy sent to HyperDX.
 
-    Blocking, so a caller on the event loop hands it to a thread. A source whose version no longer builds is skipped with a warning, since the other sources must still reach HyperDX.
+    The columns are the ones the deploy recorded, never a fresh build: the table was made under the defaults of that day, and a build under today's could name a column the table lacks. A source with no record, deployed before the columns were kept, is skipped with a warning until it is deployed again. Blocking, so a caller on the event loop hands it to a thread.
     """
-    from dfe_engine.source.deployment import run_source_build
+    from dfe_engine.source.deployment import SourceDeploymentStore
 
+    store = SourceDeploymentStore.from_settings(settings)
     loaded: list[DeployedSource] = []
     for source in registry.get_all_sources():
         if not source.deployed_version or registry.is_core(source.source):
             continue
-        try:
-            built = run_source_build(
-                source,
-                version_id=source.deployed_version,
-                schemas_base_dir=settings.schemas.schemas_dir or None,
-                settings=settings,
-            )
-        except Exception as exc:  # one unbuildable source must not hold back the rest
+        deploy = store.load_deploy(source.source, source.deployed_version)
+        if deploy is None or deploy.hyperdx_source_columns is None:
             logger.warning(
-                "HyperDX source skipped, its deployed version did not build",
-                error=str(exc),
+                "HyperDX source skipped, its deploy kept no columns, so deploy it again",
                 source=source.source,
             )
             continue
-        loaded.append(
-            DeployedSource(source=source, columns=tuple(col.name for col in built.columns))
-        )
+        loaded.append(DeployedSource(source=source, columns=tuple(deploy.hyperdx_source_columns)))
     return loaded
 
 
