@@ -48,6 +48,9 @@ RoleResourceTypeQuery = Literal["core", "custom"]
 router = APIRouter(prefix="/roles", tags=["Roles"])
 
 
+MAX_ROLE_DESCRIPTION_LENGTH = 512
+
+
 class CreateRoleRequest(BaseModel):
     """Body for creating a custom role."""
 
@@ -55,7 +58,9 @@ class CreateRoleRequest(BaseModel):
 
     # A /auth/roles/{name} path segment, so held to the rule the role routes can reach.
     name: StoreName = Field(description="Unique role name")
-    description: str = Field("", description="Human-readable description")
+    description: str = Field(
+        "", description="Human-readable description", max_length=MAX_ROLE_DESCRIPTION_LENGTH
+    )
     permissions: list[str] = Field(description="Casbin-style permission patterns")
     scoped: bool = Field(False, description="When true, role is org-scoped at query time")
 
@@ -65,7 +70,9 @@ class UpdateRoleRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    description: str | None = Field(None, description="Replace description")
+    description: str | None = Field(
+        None, description="Replace description", max_length=MAX_ROLE_DESCRIPTION_LENGTH
+    )
     permissions: list[str] | None = Field(None, description="Replace permission patterns")
     scoped: bool | None = Field(None, description="Replace org-scoped flag")
 

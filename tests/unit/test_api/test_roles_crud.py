@@ -101,6 +101,30 @@ class TestRolesCrud:
         )
         assert resp.status_code == 422
 
+    @pytest.mark.parametrize(
+        ("method", "path", "body"),
+        [
+            (
+                "post",
+                "/api/v1/auth/roles",
+                {"name": "long_desc_2", "description": "a" * 513, "permissions": ["query:execute"]},
+            ),
+            ("put", "/api/v1/auth/roles/long_desc", {"description": "a" * 513}),
+        ],
+        ids=["create", "update"],
+    )
+    def test_a_description_over_512_characters_is_refused(
+        self, client, admin_headers, method, path, body
+    ):
+        client.post(
+            "/api/v1/auth/roles",
+            json={"name": "long_desc", "description": "", "permissions": ["query:execute"]},
+            headers=admin_headers,
+        )
+        resp = getattr(client, method)(path, json=body, headers=admin_headers)
+        assert resp.status_code == 422
+        assert [e["field"] for e in resp.json()["errors"]] == ["description"]
+
     def test_create_get_update_delete(self, client, admin_headers):
         create = client.post(
             "/api/v1/auth/roles",
