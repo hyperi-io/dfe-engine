@@ -56,7 +56,7 @@ from dfe_engine.git_identity import git_author
 from dfe_engine.hunts.customers import hunt_tenant_ids
 from dfe_engine.hunts.hunt_config_registry import HuntConfigNotFoundError, default_display_name
 from dfe_engine.hunts.rule_condition import RuleCondition, RuleConditionError, compile_condition
-from dfe_engine.hunts.rule_creation_service import CostEstimate
+from dfe_engine.hunts.rule_creation_service import CostEstimate, unknown_field_error
 from dfe_engine.hunts.rule_guard import (
     match_everything,
     refuse_condition_escape,
@@ -223,6 +223,12 @@ class SqlValidationError(BaseModel):
     message: str
     position: int | None = None
     suggestion: str | None = None
+    clickhouse_code: int | None = Field(
+        default=None, description="ClickHouse's error code, when the message restates its error"
+    )
+    clickhouse_error: str | None = Field(
+        default=None, description="ClickHouse's error name, when the message restates its error"
+    )
 
 
 class SqlValidationResponse(BaseModel):
@@ -733,17 +739,7 @@ def validate_rule_sql(
         plan=_SOURCE_PLACEHOLDER.search(body.sql) is None,
     )
 
-    return SqlValidationResponse(
-        valid=len(errors) == 0,
-        errors=[
-            SqlValidationError(
-                message=e.message,
-                position=getattr(e, "position", None),
-                suggestion=getattr(e, "suggestion", None),
-            )
-            for e in errors
-        ],
-    )
+    return SqlValidationResponse(valid=len(errors) == 0, errors=_map_sql_errors(errors))
 
 
 @router.post(
@@ -1535,9 +1531,15 @@ def _run_stored_rule(
         # refusal. The SQL error says it once.
         if estimate.estimated_rows is None:
             estimate = _unmeasured_cost(window, "Not measured: the run failed, see the SQL error")
+        unknown = unknown_field_error(exc)
+        error = (
+            _map_sql_errors([unknown])[0]
+            if unknown is not None
+            else SqlValidationError(message=server_message(exc))
+        )
         return answer(
             estimate=estimate,
-            errors=[SqlValidationError(message=server_message(exc))],
+            errors=[error],
             elapsed=(time.perf_counter() - started) * 1000,
         )
     columns = [str(column) for column in getattr(result, "column_names", ()) or ()]
@@ -1584,6 +1586,8 @@ def _map_sql_errors(errors) -> list[SqlValidationError]:
             message=e.message,
             position=getattr(e, "position", None),
             suggestion=getattr(e, "suggestion", None),
+            clickhouse_code=getattr(e, "clickhouse_code", None),
+            clickhouse_error=getattr(e, "clickhouse_error", None),
         )
         for e in errors
     ]

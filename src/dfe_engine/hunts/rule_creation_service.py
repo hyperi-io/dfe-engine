@@ -53,7 +53,15 @@ from dfe_engine.hunts.rule_rewriter import (
     strip_time_placeholder,
 )
 
-from ..clickhouse.errors import ErrorCategory, parse_code, server_message, wrap_ch_error
+from ..clickhouse.errors import (
+    UNKNOWN_IDENTIFIER_CODE,
+    UNKNOWN_IDENTIFIER_NAME,
+    ErrorCategory,
+    parse_code,
+    server_message,
+    unknown_identifier,
+    wrap_ch_error,
+)
 from ..clickhouse.quoting import plain_source_name, quote_identifier
 from ..schema.applier import SchemaApplyError, live_columns
 from ..settings import DetectionGuardSettings, HuntsSettings
@@ -175,6 +183,12 @@ class SqlValidationError(BaseModel):
     message: str
     position: int | None = None
     suggestion: str | None = None
+    clickhouse_code: int | None = Field(
+        default=None, description="ClickHouse's error code, when the message restates its error"
+    )
+    clickhouse_error: str | None = Field(
+        default=None, description="ClickHouse's error name, when the message restates its error"
+    )
 
 
 class CostEstimate(BaseModel):
@@ -387,10 +401,49 @@ _TOO_MANY_ROWS = 158
 _MEMORY_LIMIT_EXCEEDED = 241
 
 
+def _not_a_column(name: str, table: str = "this source's table") -> str:
+    """Say ``name`` is no column of ``table``, and how a field in the record is read.
+
+    A name starting with ``_`` is a column or nothing, and any other is a path inside ``_json``.
+    """
+    text = f"`{name}` is not a column of {table}."
+    if name.startswith("_"):
+        return text
+    return f"{text} A field that isn't promoted to a column is read as `_json.{name}`."
+
+
+def unknown_field_error(exc: BaseException) -> SqlValidationError | None:
+    """The plain answer to ClickHouse's ``UNKNOWN_IDENTIFIER``, or None for any other error.
+
+    A bare name in a rule is a column, and a field the table does not promote to one is
+    read as ``_json.<name>``, so this is the author's slip and ClickHouse's own text,
+    which quotes the whole statement, is no help to fix it.
+
+    Args:
+        exc: The error ClickHouse raised for the rule's SQL.
+
+    Returns:
+        The error naming the field, carrying ClickHouse's code and error name, or None
+        when ``exc`` is not an unknown identifier whose name the message quotes.
+    """
+    name = unknown_identifier(exc)
+    if name is None:
+        return None
+    return SqlValidationError(
+        message=_not_a_column(name),
+        clickhouse_code=UNKNOWN_IDENTIFIER_CODE,
+        clickhouse_error=UNKNOWN_IDENTIFIER_NAME,
+    )
+
+
 def preview_failure_reason(
     exc: ClickHouseError, guard: DetectionGuardSettings, window: int, source: str
 ) -> str:
     """Why the preview query failed, in words a rule author can act on."""
+    unknown = unknown_identifier(exc)
+    if unknown is not None:
+        # The warning that carries this reason adds its own full stop.
+        return _not_a_column(unknown, source).rstrip(".")
     error = wrap_ch_error(exc)
     if error.category is ErrorCategory.TIMEOUT:
         return f"it ran past its {guard.preview_timeout_seconds:g} second limit on {source}"
@@ -1043,7 +1096,10 @@ class RuleCreationService:
             if parse_code(exc) not in _SQL_REFUSALS:
                 logger.warning(f"EXPLAIN PLAN unavailable, rule not checked against {db}.{table}")
                 return None
-            detail = str(exc).splitlines()[0]
+            unknown = unknown_field_error(exc)
+            if unknown is not None:
+                return unknown
+            detail = server_message(exc).splitlines()[0]
             return SqlValidationError(
                 message=f"ClickHouse cannot plan this rule against {db}.{table}: {detail}",
                 suggestion="Check the column, function and table names against the source.",

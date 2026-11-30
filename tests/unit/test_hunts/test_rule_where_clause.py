@@ -8,6 +8,7 @@ from dfe_engine.hunts.hunt_output import HuntResultSchema
 from dfe_engine.hunts.rule_creation_service import (
     RuleCreateRequest,
     RuleCreationService,
+    preview_failure_reason,
 )
 from dfe_engine.hunts.rule_rewriter import SELECT_STAR_WARNING
 from dfe_engine.hunts.rule_sources import resolved_source, unsourced_rules
@@ -257,6 +258,40 @@ class TestAStoredRulesQueryCheck:
 
         assert "cannot plan this rule against dfe.events" in error.message
 
+    def test_an_unknown_field_is_named_with_where_a_field_in_the_record_is_read(self):
+        client = _Clickhouse(
+            plan_error=Exception(
+                "Received ClickHouse exception, code: 47, server response: Code: 47. "
+                "DB::Exception: Unknown expression identifier `nope` in scope SELECT 1 FROM "
+                "dfe.events WHERE nope = 1. (UNKNOWN_IDENTIFIER) (for url http://10.0.0.1:8123)"
+            )
+        )
+
+        [error] = _service(ch_client=client).check_stored("dfe", "events", "nope = 1")
+
+        assert error.message == (
+            "`nope` is not a column of this source's table. "
+            "A field that isn't promoted to a column is read as `_json.nope`."
+        )
+        assert (error.clickhouse_code, error.clickhouse_error) == (47, "UNKNOWN_IDENTIFIER")
+
+    def test_another_refusal_keeps_clickhouses_text_without_the_server_url(self):
+        client = _Clickhouse(
+            plan_error=Exception(
+                "Received ClickHouse exception, code: 43, server response: Code: 43. "
+                "DB::Exception: Illegal type of argument. (ILLEGAL_TYPE_OF_ARGUMENT) "
+                "(for url http://10.0.0.1:8123)"
+            )
+        )
+
+        [error] = _service(ch_client=client).check_stored("dfe", "events", "lower(1) = 1")
+
+        assert error.message == (
+            "ClickHouse cannot plan this rule against dfe.events: "
+            "Code: 43. DB::Exception: Illegal type of argument. (ILLEGAL_TYPE_OF_ARGUMENT)"
+        )
+        assert error.clickhouse_code is None
+
     @pytest.mark.parametrize(
         ("where", "fragment"),
         [
@@ -269,6 +304,48 @@ class TestAStoredRulesQueryCheck:
         [error] = RuleCreationService().check_stored("dfe", "events", where)
 
         assert fragment in error.message
+
+
+class TestThePreviewFailureReason:
+    @pytest.mark.parametrize(
+        ("name", "reason"),
+        [
+            pytest.param(
+                "nope",
+                "`nope` is not a column of dfe.events. A field that isn't promoted to a "
+                "column is read as `_json.nope`",
+                id="a-field-in-the-record",
+            ),
+            pytest.param("_nope", "`_nope` is not a column of dfe.events", id="an-underscore-name"),
+        ],
+    )
+    def test_an_unknown_field_is_named_without_clickhouses_text(self, name, reason):
+        from clickhouse_connect.driver.exceptions import ClickHouseError
+
+        exc = ClickHouseError(
+            "Received ClickHouse exception, code: 47, server response: Code: 47. DB::Exception: "
+            f"Unknown expression or function identifier `{name}` in scope SELECT 1. "
+            "(UNKNOWN_IDENTIFIER) (for url http://10.0.0.1:8123)"
+        )
+
+        got = preview_failure_reason(exc, DetectionGuardSettings(), 60, "dfe.events")
+
+        assert got == reason
+
+    def test_another_refusal_keeps_clickhouses_first_line(self):
+        from clickhouse_connect.driver.exceptions import ClickHouseError
+
+        exc = ClickHouseError(
+            "Received ClickHouse exception, code: 43, server response: Code: 43. "
+            "DB::Exception: Illegal type of argument. (ILLEGAL_TYPE_OF_ARGUMENT)"
+        )
+
+        got = preview_failure_reason(exc, DetectionGuardSettings(), 60, "dfe.events")
+
+        assert got == (
+            "ClickHouse refused it (Code: 43. DB::Exception: Illegal type of argument. "
+            "(ILLEGAL_TYPE_OF_ARGUMENT))"
+        )
 
 
 class TestTheTargetCheck:
