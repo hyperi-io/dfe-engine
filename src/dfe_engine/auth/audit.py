@@ -247,11 +247,11 @@ def audit_org_change(
 
 
 def audit_org_hyperdx_provisioned(org_name: str, team_id: str) -> None:
-    """Emit an audit event when a HyperDX team is created for an org.
+    """Emit an audit event when the deployment's HyperDX team answers for a new org.
 
     Args:
-        org_name: Name of the org being provisioned.
-        team_id: HyperDX team ID created.
+        org_name: Name of the org being created.
+        team_id: ID of the deployment's HyperDX team.
     """
     logger.info("org.hyperdx.team_created", org_name=org_name, team_id=team_id)
 
