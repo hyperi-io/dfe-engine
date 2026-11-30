@@ -109,7 +109,12 @@ def test_a_source_placeholder_is_not_planned_against_the_landing_table(monkeypat
         settings=_settings(),
     )
     assert named.valid is False
-    assert any("cannot plan" in error.message for error in named.errors)
+    [error] = named.errors
+    assert error.message == (
+        "`test` is not a column of this source's table. "
+        "A field that isn't promoted to a column is read as `_json.test`."
+    )
+    assert (error.clickhouse_code, error.clickhouse_error) == (47, "UNKNOWN_IDENTIFIER")
 
 
 def test_create_accepts_a_where_fragment_and_an_optional_description():
@@ -590,6 +595,68 @@ def test_an_on_demand_run_surfaces_a_clickhouse_error_once_without_its_url(
         assert result.cost_estimate.estimated_rows is None
     else:
         assert result.cost_estimate.estimated_rows == 2
+
+
+_UNKNOWN_FIELD_ERROR = (
+    "Received ClickHouse exception, code: 47, server response: Code: 47. DB::Exception: "
+    "Unknown expression or function identifier `{name}` in scope SELECT * FROM "
+    "dfe.`filebeat` WHERE ({name} = 'test'). (UNKNOWN_IDENTIFIER) (for url http://127.0.0.1:8123)"
+)
+
+
+@pytest.mark.parametrize("preview_fails", [False, True], ids=["preview-counted", "preview-failed"])
+@pytest.mark.parametrize(
+    ("name", "message"),
+    [
+        pytest.param(
+            "test",
+            "`test` is not a column of this source's table. "
+            "A field that isn't promoted to a column is read as `_json.test`.",
+            id="a-field-in-the-record",
+        ),
+        pytest.param(
+            "_nope",
+            "`_nope` is not a column of this source's table.",
+            id="an-underscore-name-is-no-path",
+        ),
+    ],
+)
+def test_a_run_naming_an_unknown_field_says_so_and_where_a_field_in_the_record_is_read(
+    monkeypatch, name, message, preview_fails
+):
+    from clickhouse_connect.driver.exceptions import ClickHouseError
+
+    raw = _UNKNOWN_FIELD_ERROR.format(name=name)
+    client = _ClickHouse(fail=ClickHouseError(raw), fail_preview=preview_fails)
+    monkeypatch.setattr(RuleCreationService, "_query_client", lambda self: client)
+
+    result, _client = _run(client=client, registry=_Rules(where=f"{name} = 'test'"))
+
+    [error] = result.sql_errors
+    assert error.message == message
+    assert (error.clickhouse_code, error.clickhouse_error) == (47, "UNKNOWN_IDENTIFIER")
+    assert "DB::Exception" not in error.message
+    warnings = " ".join(result.cost_estimate.warnings or [])
+    assert "DB::Exception" not in warnings
+    assert "for url" not in warnings
+
+
+def test_a_run_whose_unknown_identifier_has_no_quoted_name_keeps_clickhouses_text(monkeypatch):
+    from clickhouse_connect.driver.exceptions import ClickHouseError
+
+    raw = (
+        "Received ClickHouse exception, code: 47, server response: Code: 47. DB::Exception: "
+        "an identifier went missing. (UNKNOWN_IDENTIFIER) (for url http://127.0.0.1:8123)"
+    )
+    client = _ClickHouse(fail=ClickHouseError(raw))
+    monkeypatch.setattr(RuleCreationService, "_query_client", lambda self: client)
+
+    result, _client = _run(client=client)
+
+    [error] = result.sql_errors
+    assert error.message.startswith("Code: 47. DB::Exception: an identifier went missing")
+    assert error.clickhouse_code is None
+    assert "for url" not in error.message
 
 
 def test_an_on_demand_run_does_not_query_a_rule_the_runner_would_refuse(monkeypatch):

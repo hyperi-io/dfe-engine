@@ -183,8 +183,9 @@ class TestEachRuleHasItsQueryChecked:
         assert resp.status_code == 422, resp.text
         body = resp.json()
         assert body["code"] == "invalid_sql"
-        assert "rule 'certutil': ClickHouse cannot plan this rule" in body["detail"]
+        assert "rule 'certutil': `nope` is not a column of this source's table." in body["detail"]
         assert body["sql_errors"][0]["message"].startswith("rule 'certutil': ")
+        assert body["sql_errors"][0]["clickhouse_code"] == 47
         assert _stored(client, admin_headers) == []
 
     def test_a_rule_that_plans_is_saved(self, client, admin_headers, clickhouse):

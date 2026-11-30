@@ -161,6 +161,29 @@ def parse_code(exc: BaseException) -> int | None:
     return int(match.group(1)) if match else None
 
 
+UNKNOWN_IDENTIFIER_CODE = 47
+UNKNOWN_IDENTIFIER_NAME = "UNKNOWN_IDENTIFIER"
+
+# The analyzer says "Unknown expression or function identifier `x` in scope", the
+# older planner "Missing columns: 'x' while processing query". The name is quoted.
+_UNKNOWN_IDENTIFIER_RE = re.compile(
+    r"(?:Unknown (?:expression or function |expression )?identifier:?|Missing columns:)"
+    r"\s*[`'\"]([^`'\"]+)[`'\"]"
+)
+
+
+def unknown_identifier(exc: BaseException) -> str | None:
+    """The identifier ClickHouse could not resolve (``UNKNOWN_IDENTIFIER``), or None.
+
+    None for any other error, and for an unknown identifier whose name the message
+    does not quote, so a caller falls back to ClickHouse's own text.
+    """
+    if parse_code(exc) != UNKNOWN_IDENTIFIER_CODE:
+        return None
+    match = _UNKNOWN_IDENTIFIER_RE.search(server_message(exc))
+    return match.group(1) if match else None
+
+
 def classify(exc: BaseException) -> ErrorCategory:
     """The coarse :class:`ErrorCategory` for *exc* (for metrics + retry).
 
