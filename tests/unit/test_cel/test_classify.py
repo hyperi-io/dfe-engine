@@ -103,6 +103,7 @@ class TestTier1StringOps:
         (r'm.contains("a\tb")', "a\tb"),
         (r'm.startsWith("\x41\u00e9\U0001F600")', "A\u00e9\U0001f600"),
         (r'm.endsWith("\101\?\'")', "A?'"),
+        (r'msg == "a\"b"', 'a"b'),
         (r'm != "\q"', None),
         (r'm == "\u12"', None),
         (r'm == "\uD800"', None),

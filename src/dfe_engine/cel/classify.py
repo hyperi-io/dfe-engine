@@ -64,11 +64,11 @@ class ClassifyResult:
 
 _RE_HAS = re.compile(r"^\s*has\(\s*([\w.]+)\s*\)\s*$")
 _RE_NOT_HAS = re.compile(r"^\s*!\s*has\(\s*([\w.]+)\s*\)\s*$")
-_RE_EQ_STR = re.compile(r'^\s*([\w.]+)\s*==\s*"([^"]*)"\s*$')
-_RE_NEQ_STR = re.compile(r'^\s*([\w.]+)\s*!=\s*"([^"]*)"\s*$')
-_RE_STARTS_WITH = re.compile(r'^\s*([\w.]+)\s*\.\s*startsWith\(\s*"([^"]*)"\s*\)\s*$')
-_RE_ENDS_WITH = re.compile(r'^\s*([\w.]+)\s*\.\s*endsWith\(\s*"([^"]*)"\s*\)\s*$')
-_RE_CONTAINS = re.compile(r'^\s*([\w.]+)\s*\.\s*contains\(\s*"([^"]*)"\s*\)\s*$')
+_RE_EQ_STR = re.compile(r'^\s*([\w.]+)\s*==\s*"((?:[^"\\]|\\.)*)"\s*$')
+_RE_NEQ_STR = re.compile(r'^\s*([\w.]+)\s*!=\s*"((?:[^"\\]|\\.)*)"\s*$')
+_RE_STARTS_WITH = re.compile(r'^\s*([\w.]+)\s*\.\s*startsWith\(\s*"((?:[^"\\]|\\.)*)"\s*\)\s*$')
+_RE_ENDS_WITH = re.compile(r'^\s*([\w.]+)\s*\.\s*endsWith\(\s*"((?:[^"\\]|\\.)*)"\s*\)\s*$')
+_RE_CONTAINS = re.compile(r'^\s*([\w.]+)\s*\.\s*contains\(\s*"((?:[^"\\]|\\.)*)"\s*\)\s*$')
 
 # Restricted functions (Tier 3)
 _RESTRICTED_FUNCTIONS = (
