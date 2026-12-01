@@ -30,8 +30,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from grippo import MASK_VALUE, mask_url_userinfo
 from scalo.logger import logger
-from scalo.logger.filters import MASK_VALUE, mask_url_userinfo
 
 from dfe_engine.appmgmt.appconfig import CONFIG_ROOT, ENV_ROOT, custom_env
 from dfe_engine.appmgmt.catalogue import APP_CATALOGUE, DEPLOY_SERVICE_PATH
@@ -120,8 +120,8 @@ Every DFE chart sets the pair together, and the map holds key names, not credent
 REDACTED = MASK_VALUE
 """What stands in for a credential in a document read back over the API.
 
-scalo's own mask, so an operator sees one spelling for a hidden value wherever it
-is shown.
+The mask the shared log scrubber writes, so an operator sees one spelling for a
+hidden value wherever it is shown.
 """
 
 IDENTITY_KEYS = ("id", "name")

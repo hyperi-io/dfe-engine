@@ -11,13 +11,8 @@ import random
 import time
 
 import pytest
-from scalo.logger.filters import (
-    MASK_VALUE,
-    SENSITIVE_FIELDS,
-    is_credential_name,
-    mask_url_userinfo,
-    url_passwords,
-)
+from grippo import MASK_VALUE, mask_url_userinfo, url_passwords
+from scalo.logger.filters import SENSITIVE_FIELDS, is_credential_name
 
 from dfe_engine import masking
 
@@ -114,7 +109,7 @@ def _reference(text: str, *, whole: bool, mask: str) -> str:
 
 
 def _assert_lists_what_the_reference_reads(text: str) -> None:
-    """scalo's :func:`url_passwords` lists exactly the passwords the reference grammar masks, in order."""
+    """grippo's ``url_passwords`` lists exactly the passwords the reference grammar masks, in order."""
     mask = "\x00"
     pieces = _reference(text, whole=False, mask=mask).split(mask)
     found = url_passwords(text)
