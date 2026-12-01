@@ -36,15 +36,15 @@ still replay - the raw ``lines`` mode carries exactly that residual risk.
 Review output before publishing it outside the org.
 """
 
-from __future__ import annotations
-
 import ipaddress
 import re
 from collections import Counter
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+import grippo
 from scalo.logger import logger
 
 from dfe_engine.source.models import SchemaColumn
@@ -61,10 +61,10 @@ from dfe_engine.synthetic_data.values import (
     render_timestamp,
 )
 
-_MAC_RE = re.compile(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
-_UUID_RE = re.compile(
-    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
-)
+# Grok MAC also reads the dashed and Cisco dotted forms.
+_MAC = grippo.Field("MAC")
+_UUID = grippo.Field("UUID")
+# Grok EMAILADDRESS rejects quoted and apostrophe local parts, which would leave them unscrubbed.
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _FQDN_RE = re.compile(r"^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$")
 _HEX_RE = re.compile(r"^[0-9a-fA-F]{8,}$")
@@ -74,10 +74,6 @@ _PATH_RE = re.compile(r"^(/[^\s]*|[A-Za-z]:\\[^\s]*)$")
 # Broad in-text identity patterns for scrubbing free text.
 _TEXT_IPV4_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
 _TEXT_EMAIL_RE = re.compile(r"\b[^@\s]+@[^@\s]+\.[A-Za-z]{2,}\b")
-_TEXT_UUID_RE = re.compile(
-    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
-)
-_TEXT_MAC_RE = re.compile(r"\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b")
 
 # Name-identified semantics that must be synthesised, never replayed.
 _IDENTITY_SEMANTICS = frozenset(
@@ -130,6 +126,18 @@ def _frac(values: list[str], predicate) -> float:
     return sum(1 for v in values if predicate(v)) / len(values)
 
 
+def _substitute(line: str, spans: Iterable[tuple[int, int]], replace: Callable[[str], str]) -> str:
+    """Return `line` with each `(start, end)` span swapped for `replace(token)`."""
+    parts: list[str] = []
+    last = 0
+    for start, end in spans:
+        parts.append(line[last:start])
+        parts.append(replace(line[start:end]))
+        last = end
+    parts.append(line[last:])
+    return "".join(parts)
+
+
 def _classify_strings(name: str, values: list[str]) -> _KeyPlan:
     """Value-population classification for string keys."""
     if _frac(values, _is_ipv4) >= 0.8:
@@ -137,9 +145,9 @@ def _classify_strings(name: str, values: list[str]) -> _KeyPlan:
         return _KeyPlan("semantic", inference=Inference(Semantic.IPV4, public=global_frac > 0.5))
     if _frac(values, _is_ipv6) >= 0.8:
         return _KeyPlan("semantic", inference=Inference(Semantic.IPV6))
-    if _frac(values, lambda v: bool(_MAC_RE.match(v))) >= 0.8:
+    if _frac(values, _MAC.fullmatch) >= 0.8:
         return _KeyPlan("semantic", inference=Inference(Semantic.MAC))
-    if _frac(values, lambda v: bool(_UUID_RE.match(v))) >= 0.8:
+    if _frac(values, _UUID.fullmatch) >= 0.8:
         return _KeyPlan("semantic", inference=Inference(Semantic.UUID))
     if _frac(values, lambda v: bool(_EMAIL_RE.match(v))) >= 0.8:
         return _KeyPlan("semantic", inference=Inference(Semantic.EMAIL))
@@ -300,12 +308,9 @@ class SampleEventFactory:
         # these tokens and enum replay excludes them, so a real username or
         # hostname can never ride out inside a message or a vocabulary.
         self._lexicon = self._build_lexicon()
-        self._lexicon_re: re.Pattern[str] | None = None
+        self._lexicon_set: grippo.LiteralSet | None = None
         if self._lexicon:
-            alternatives = "|".join(
-                re.escape(value) for value in sorted(self._lexicon, key=len, reverse=True)
-            )
-            self._lexicon_re = re.compile(rf"(?<![A-Za-z0-9])(?:{alternatives})(?![A-Za-z0-9])")
+            self._lexicon_set = grippo.LiteralSet(list(self._lexicon), boundary=True)
         self._filter_replay_vocabularies()
 
     def _build_lexicon(self) -> dict[str, str]:
@@ -415,8 +420,9 @@ class SampleEventFactory:
 
         line = _TEXT_IPV4_RE.sub(sub_ip, line)
         line = _TEXT_EMAIL_RE.sub(lambda _: ctx.user.email, line)
-        line = _TEXT_UUID_RE.sub(lambda _: pool.fake.uuid4(), line)
-        line = _TEXT_MAC_RE.sub(lambda _: ctx.host.mac, line)
-        if self._lexicon_re is not None:
-            line = self._lexicon_re.sub(lambda m: self._lexicon[m.group(0)], line)
+        line = _substitute(line, _UUID.find_all(line), lambda _: pool.fake.uuid4())
+        line = _substitute(line, _MAC.find_all(line), lambda _: ctx.host.mac)
+        if self._lexicon_set is not None:
+            spans = ((start, end) for start, end, _ in self._lexicon_set.find_all(line))
+            line = _substitute(line, spans, self._lexicon.__getitem__)
         return line
