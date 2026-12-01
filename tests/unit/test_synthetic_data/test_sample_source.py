@@ -6,8 +6,6 @@
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-from __future__ import annotations
-
 import json
 from datetime import UTC, datetime
 
@@ -117,6 +115,43 @@ class TestIdentityScrub:
         events = SampleEventFactory(rows=rows, seed=4).events(60, end=FIXED_END)
         for event in events:
             assert event["workstation"] not in ("CORP-DC01", "LT-DEREK", "CORP-DC02")
+
+    @pytest.mark.parametrize(
+        "macs",
+        [
+            pytest.param(("aa:bb:cc:00:11:22", "aa:bb:cc:00:11:23"), id="colon"),
+            pytest.param(("AA-BB-CC-00-11-22", "AA-BB-CC-00-11-23"), id="dash"),
+            pytest.param(("aabb.cc00.1122", "aabb.cc00.1123"), id="cisco-dotted"),
+        ],
+    )
+    def test_macs_never_replayed_in_any_form(self, macs):
+        # "link" names no identity, so only the values can mark it as MACs.
+        rows = [
+            {"link": mac, "message": f"carrier up on {mac} after {i} retries"}
+            for i, mac in enumerate(macs * 20)
+        ]
+        events = SampleEventFactory(rows=rows, seed=6).events(30, end=FIXED_END)
+        for event in events:
+            assert event["link"] not in macs
+            for mac in macs:
+                assert mac not in event["message"]
+
+    @pytest.mark.parametrize(
+        "local",
+        [
+            pytest.param("o'brienzq", id="apostrophe"),
+            pytest.param("first.lastzq+tag", id="plus-tag"),
+            pytest.param("zq", id="short"),
+        ],
+    )
+    def test_emails_in_free_text_scrubbed_whole(self, local):
+        # "zq" appears in no synthetic name, and a partial scrub leaves the apostrophe.
+        lines = [f"mail from {local}.{i}@example.ie accepted" for i in range(20)]
+        events = SampleEventFactory(lines=lines, seed=8).events(20, end=FIXED_END)
+        for event in events:
+            assert "zq" not in event["message"]
+            assert "'" not in event["message"]
+            assert "example.ie" not in event["message"]
 
     def test_snowflake_ids_stay_numeric(self):
         rows = [{"message_id": 113343747278665136 + i, "level": "info"} for i in range(30)]
