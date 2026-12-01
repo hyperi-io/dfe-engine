@@ -54,13 +54,11 @@ from dfe_engine.api.deps import (
     ClickHouseClient,
     CurrentUser,
     OptionalHuntConfigReg,
-    ReauthGrant,
     Settings,
     check_action,
     get_source_registry_optional,
     is_action_allowed,
     reads_every_org,
-    refuse_without_grant,
     require_action,
     require_org_reauth,
 )
@@ -73,7 +71,6 @@ from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth import Scope
 from dfe_engine.auth.audit import audit_org_change, audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
-from dfe_engine.auth.reauth import grant_target
 from dfe_engine.gitcrud.routing import WriteOutcome
 from dfe_engine.orgs.available_ids import OrgIdDiscoveryError
 from dfe_engine.orgs.available_ids import available_org_ids as discover_available_org_ids
@@ -351,29 +348,13 @@ async def refuse_org_id_clash(body: UpdateOrgRequest, name: str, request: Reques
         raise _collision(name=name, org_ids=body.org_ids, other=other)
 
 
-async def require_org_change_reauth(
-    body: UpdateOrgRequest, name: str, request: Request, user: CurrentUser, reauth: ReauthGrant = ""
-) -> None:
-    """FastAPI dependency: the caller's re-auth grant when an update changes the org's IDs or whether it is enabled, the changes that move who reads what."""
-    existing = request.app.state.org_registry.get(name)
-    if existing is None:
-        return
-    ids_change = (body.org_ids is not None) and (
-        (body.org_ids or [name]) != org_tenant_ids(existing)
-    )
-    enabled_change = (body.enabled is not None) and (body.enabled != existing.enabled)
-    if (ids_change) or (enabled_change):
-        target = grant_target(kind="org", name=name)
-        refuse_without_grant(reauth=reauth, request=request, target=target, user=user)
-
-
 @router.put(
     "/{name}",
     response_model=OrgResponse,
     dependencies=[
         Depends(require_action(scopes_dict["org_write"])),
         Depends(refuse_org_id_clash),
-        Depends(require_org_change_reauth),
+        Depends(require_org_reauth),
     ],
 )
 async def update_org(

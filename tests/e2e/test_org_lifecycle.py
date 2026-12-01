@@ -188,7 +188,7 @@ class TestOrgLifecycleE2E:
         resp = e2e_client.put(
             "/api/v1/orgs/upd-test",
             json={"display_name": "Updated"},
-            headers=headers,
+            headers=self._granted(e2e_client, headers, "upd-test"),
         )
         assert resp.status_code == 200
         assert resp.json()["display_name"] == "Updated"
@@ -199,7 +199,7 @@ class TestOrgLifecycleE2E:
         resp = e2e_client.put(
             "/api/v1/orgs/no-such-org",
             json={"display_name": "X"},
-            headers=headers,
+            headers=self._granted(e2e_client, headers, "no-such-org"),
         )
         assert resp.status_code == 404
 

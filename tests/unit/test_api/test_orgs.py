@@ -353,13 +353,13 @@ class TestUpdateOrg:
         assert resp.status_code == 403
 
 
-# An empty id matches every untenanted row, and a comma splits the ClickHouse pin.
-_FENCE_BREAKING_IDS = ["", " acme", "a,b", "acme\n"]
+# An empty id matches every untenanted row and a comma splits the ClickHouse pin. The last is past the 128-character cap.
+_REFUSED_IDS = ["", " acme", "a,b", "acme\n", "a" * 129]
 
 
 class TestTenantIdShape:
-    @pytest.mark.parametrize("tenant", _FENCE_BREAKING_IDS)
-    def test_create_refuses_a_fence_breaking_tenant_id(self, client, admin_headers, tenant):
+    @pytest.mark.parametrize("tenant", _REFUSED_IDS)
+    def test_create_refuses_a_tenant_id_it_cannot_keep(self, client, admin_headers, tenant):
         resp = client.post(
             "/api/v1/orgs", json={"name": "acme", "org_ids": [tenant]}, headers=admin_headers
         )
@@ -367,8 +367,8 @@ class TestTenantIdShape:
         assert resp.status_code == 422
         assert client.get("/api/v1/orgs/acme", headers=admin_headers).status_code == 404
 
-    @pytest.mark.parametrize("tenant", _FENCE_BREAKING_IDS)
-    def test_update_refuses_a_fence_breaking_tenant_id(self, client, admin_headers, tenant):
+    @pytest.mark.parametrize("tenant", _REFUSED_IDS)
+    def test_update_refuses_a_tenant_id_it_cannot_keep(self, client, admin_headers, tenant):
         client.post(
             "/api/v1/orgs", json={"name": "acme", "org_ids": ["t-acme-1"]}, headers=admin_headers
         )
