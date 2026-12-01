@@ -29,8 +29,8 @@ import io
 import re
 from pathlib import Path
 
+from grippo import mask_url_userinfo
 from scalo.logger import logger
-from scalo.logger.filters import mask_url_userinfo
 
 _USERINFO_MASK = "***"
 """What stands in for a URL's whole ``user:password`` in a log line."""
