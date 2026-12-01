@@ -3,6 +3,21 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [1.22.95](https://github.com/hyperi-io/dfe-engine/compare/v1.22.94...v1.22.95) (2026-12-01)
+
+### What's Changed
+* fix(bootstrap): clear every schema-tree cache on re-seed by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1306
+* fix(routing): list dormant sources' tables for the loader by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1307
+* fix(schema): report declined overlay changes as a gauge by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1308
+* test(contract): suggested values do not restrict input by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1309
+* fix(apps): serve catalogue suggested values by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1310
+* fix(cel): decode escapes in Tier 1 literals by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1311
+* fix(cel): sync the classifier parity fixture to scalo-rs 2.14.51 by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1314
+* fix(hyperdx): retry registration of deployed sources by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1315
+* fix(orgs): stop storing the HyperDX team id on each org by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1317
+* chore: tweak-rules-hunts by @kbrandt-hs in https://github.com/hyperi-io/dfe-engine/pull/1316
+* fix(rules): name unknown fields in ClickHouse errors by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1319
+
 ## [1.22.94](https://github.com/hyperi-io/dfe-engine/compare/v1.22.93...v1.22.94) (2026-11-27)
 
 ### What's Changed
