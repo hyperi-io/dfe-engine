@@ -10,7 +10,9 @@ readme = "README.md"
 
 dependencies = [
     # [kafka] supplies genson to scalo.kafka.providers. Without [metrics], /metrics 404s.
-    "scalo[api,cli,expression,http,kafka,metrics,secrets-kubernetes]>=2.32.14,<3",
+    "scalo[api,cli,expression,http,kafka,metrics,secrets-kubernetes]>=2.32.15,<3",
+    # The URL password masker and MASK_VALUE, the spelling of a hidden value.
+    "grippo>=0.1.3,<0.2",
     # Floor: hunt_run 1.1.0, the error, duration and cost a finished fire stores.
     "dfe-schemas>=0.2.33,<1",
     "pandas>=3.0.3",
@@ -101,8 +103,8 @@ dev = [
 ]
 
 [tool.uv]
-# Same-org packages are exempt from any uv release-age gate, so a fresh dfe-schemas or scalo release resolves at once.
-exclude-newer-package = { dfe-schemas = false, scalo = false }
+# Same-org packages are exempt from any uv release-age gate, so a fresh dfe-schemas, grippo or scalo release resolves at once.
+exclude-newer-package = { dfe-schemas = false, grippo = false, scalo = false }
 
 [tool.pytest.ini_options]
 pythonpath = ["src", "tests"]
