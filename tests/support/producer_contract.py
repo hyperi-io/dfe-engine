@@ -103,37 +103,37 @@ class ProducerFile:
 # release, never to a branch: a branch compares against whatever merged last.
 DFE_LOADER = Producer(
     repo="dfe-loader",
-    ref="v1.18.76-rc.6",
+    ref="v1.18.77",
     dir_env="DFE_LOADER_DIR",
     files=("src/config/pipeline.rs", "docs/config-schema.json"),
 )
 DFE_RECEIVER = Producer(
     repo="dfe-receiver",
-    ref="v1.15.72-rc.4",
+    ref="v1.15.73",
     dir_env="DFE_RECEIVER_DIR",
     files=("docs/config-schema.json",),
 )
 SCALO_RS = Producer(
     repo="scalo-rs",
-    ref="v2.14.51",
+    ref="v2.14.52",
     dir_env="SCALO_RS_DIR",
     files=("tests/fixtures/cel_classifier_parity.json",),
 )
 DFE_TRANSFORM_VRL = Producer(
     repo="dfe-transform-vrl",
-    ref="v1.1.51-rc.4",
+    ref="v1.1.52",
     dir_env="DFE_TRANSFORM_VRL_DIR",
     files=("docs/config-schema.json",),
 )
 DFE_TRANSFORM_VECTOR = Producer(
     repo="dfe-transform-vector",
-    ref="v1.0.67",
+    ref="v1.0.69",
     dir_env="DFE_TRANSFORM_VECTOR_DIR",
     files=("docs/config-schema.json",),
 )
 DFE_DEPLOY = Producer(
     repo="dfe-deploy",
-    ref="v1.0.10",
+    ref="v1.0.46",
     dir_env="DFE_DEPLOY_DIR",
     files=(
         "governance/actions/hunts-pause.yaml",
@@ -160,7 +160,7 @@ PRODUCERS = (
 # version, which carries no leading v.
 DFE_INFRA = Producer(
     repo="dfe-infra",
-    ref="2.2.1-rc.5",
+    ref="2.2.5",
     dir_env="DFE_INFRA_DIR",
     files=("versions.yaml",),
 )
