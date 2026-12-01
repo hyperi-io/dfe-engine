@@ -23,6 +23,7 @@ GATED = [
     pytest.param("org", "bob-org", "DELETE", ORG, None, id="org-delete"),
     pytest.param("org", "bob-org", "PUT", ORG, {"org_ids": ["bob-org", "bob-eu"]}, id="org-ids"),
     pytest.param("org", "bob-org", "PUT", ORG, {"enabled": False}, id="org-disable"),
+    pytest.param("org", "bob-org", "PUT", ORG, {"display_name": "Bob Org"}, id="org-rename"),
     pytest.param("credential", "bob-cred", "DELETE", CREDENTIAL, None, id="credential-delete"),
     pytest.param(
         "credential", "bob-cred", "POST", f"{CREDENTIAL}/rotate", None, id="credential-rotate"
@@ -56,7 +57,6 @@ GATED = [
 # Writes that move no one's access, as (method, path, body).
 UNGATED = [
     pytest.param("POST", "/api/v1/orgs", {"name": "new-org"}, id="org-create"),
-    pytest.param("PUT", ORG, {"display_name": "Bob Org"}, id="org-rename"),
     pytest.param(
         "POST",
         "/api/v1/auth/roles",

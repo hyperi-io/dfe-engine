@@ -30,7 +30,6 @@ from dfe_engine.api.v1.accounts import require_new_account_reauth
 from dfe_engine.api.v1.api_keys import require_new_api_key_reauth
 from dfe_engine.api.v1.auth import require_retire_reauth
 from dfe_engine.api.v1.oidc_providers import require_new_provider_reauth
-from dfe_engine.api.v1.orgs import require_org_change_reauth
 from dfe_engine.api.v1.scim import require_new_scim_group_reauth, require_new_scim_user_reauth
 from dfe_engine.api.v1.system import (
     require_retention_change_reauth,
@@ -49,7 +48,6 @@ REAUTH_CHECKS = (
     require_new_provider_reauth,
     require_new_scim_group_reauth,
     require_new_scim_user_reauth,
-    require_org_change_reauth,
     require_org_reauth,
     require_provider_reauth,
     require_retention_change_reauth,

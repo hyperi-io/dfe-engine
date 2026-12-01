@@ -214,6 +214,9 @@ async def _persist_password(
 
 # -- Request / Response models --------------------------------
 
+# The longest address a mail path carries (RFC 5321).
+MAX_EMAIL_LENGTH = 254
+
 _ORG_DESCRIPTION = (
     "The registered org the account belongs to, which its sessions carry as org_id. "
     "Empty makes it a root account, bound to your org (GET /system/organisation), or "
@@ -234,7 +237,7 @@ class CreateAccountRequest(BaseModel):
             f"{BCRYPT_MAX_PASSWORD_BYTES} bytes"
         ),
     )
-    email: str = Field(default="", description="Contact email")
+    email: str = Field(default="", description="Contact email", max_length=MAX_EMAIL_LENGTH)
     groups: list[str] = Field(
         description="Group memberships, at least one: an account holds its roles only through its groups",
         min_length=1,
@@ -264,7 +267,9 @@ class UpdateAccountRequest(BaseModel):
     )
     enabled: bool | None = Field(None, description="Enable or disable the account")
     blocked: bool | None = Field(None, description="Block the account from holding a session")
-    email: str | None = Field(None, min_length=1, description="Contact email")
+    email: str | None = Field(
+        None, description="Contact email", max_length=MAX_EMAIL_LENGTH, min_length=1
+    )
     phone: str | None = Field(None, description="Contact phone")
     name: str | None = Field(None, description="Display name")
     org: str | None = Field(None, description=f"Replace the org binding. {_ORG_DESCRIPTION}")
@@ -273,7 +278,9 @@ class UpdateAccountRequest(BaseModel):
 class UpdateOwnAccountRequest(BaseModel):
     """Contact fields a session owner may change on their own account."""
 
-    email: str | None = Field(None, min_length=1, description="Contact email")
+    email: str | None = Field(
+        None, description="Contact email", max_length=MAX_EMAIL_LENGTH, min_length=1
+    )
     phone: str | None = Field(None, description="Contact phone")
     name: str | None = Field(None, description="Display name")
 
