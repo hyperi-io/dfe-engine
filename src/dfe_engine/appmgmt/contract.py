@@ -30,7 +30,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from grippo import MASK_VALUE, mask_url_userinfo
+from scalo.grippo import MASK_VALUE, mask_url_userinfo
 from scalo.logger import logger
 
 from dfe_engine.appmgmt.appconfig import CONFIG_ROOT, ENV_ROOT, custom_env

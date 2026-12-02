@@ -103,13 +103,13 @@ class HttpPostSink:
 
     async def _get_client(self) -> Any:
         # One client for the sink's lifetime - a long demo stream must not
-        # rebuild a connection pool per batch. retries=1 keeps degrade-fast
+        # rebuild a connection pool per batch. retries=0 keeps degrade-fast
         # semantics: the scalo client would otherwise retry failed POSTs with
         # backoff, stalling the cadence and double-delivering on a late 5xx.
         if self._client is None:
             from scalo.http import AsyncHttpClient
 
-            self._client = AsyncHttpClient(timeout=self.timeout, retries=1)
+            self._client = AsyncHttpClient(timeout=self.timeout, retries=0)
             await self._client.__aenter__()
         return self._client
 

@@ -61,7 +61,7 @@ from dfe_engine.http_errors import describe_http_error
 # (org create), so an unreachable fork must cost seconds, not the
 # AsyncHttpClient default of 30s x 3 retries.
 _TIMEOUT_SECONDS = 5.0
-_RETRIES = 1
+_RETRIES = 0
 # After the fork proves unreachable the breaker re-probes once this window elapses,
 # so a fork that boots after the engine recovers without an engine restart.
 RETRY_AFTER_SECONDS = 60.0
