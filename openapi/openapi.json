@@ -41497,6 +41497,7 @@
           },
           "description": {
             "type": "string",
+            "maxLength": 512,
             "title": "Description",
             "description": "Human-readable description",
             "default": ""
@@ -59093,7 +59094,8 @@
           "description": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 512
               },
               {
                 "type": "null"
