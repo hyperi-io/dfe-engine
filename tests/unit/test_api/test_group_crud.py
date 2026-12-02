@@ -117,6 +117,36 @@ class TestCreateGroup:
         )
         assert resp.status_code == 422
 
+    @pytest.mark.parametrize(
+        ("method", "path", "body"),
+        [
+            (
+                "post",
+                "/api/v1/auth/groups",
+                {"name": "long-desc-2", "roles": [], "description": "a" * 513},
+            ),
+            ("put", "/api/v1/auth/groups/long-desc", {"description": "a" * 513}),
+        ],
+        ids=["create", "update"],
+    )
+    def test_a_description_over_512_characters_is_refused(
+        self,
+        admin_headers: dict[str, str],
+        client: TestClient,
+        method: str,
+        path: str,
+        body: dict[str, object],
+    ):
+        seeded = client.post(
+            "/api/v1/auth/groups",
+            headers=admin_headers,
+            json={"name": "long-desc", "roles": [], "description": "a" * 512},
+        )
+        assert seeded.status_code == 201, seeded.text
+        resp = getattr(client, method)(path, headers=admin_headers, json=body)
+        assert resp.status_code == 422, resp.text
+        assert [e["field"] for e in resp.json()["errors"]] == ["description"]
+
     def test_a_link_is_stored_and_returned(
         self, admin_headers: dict[str, str], app: FastAPI, client: TestClient
     ):

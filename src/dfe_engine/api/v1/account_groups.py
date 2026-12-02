@@ -72,6 +72,7 @@ from dfe_engine.yaml_utils import YAMLError
 router = APIRouter(prefix="/groups", tags=["Groups"])
 
 _LINK_FIELD_MAX_LENGTH = 512
+_DESCRIPTION_MAX_LENGTH = 512
 
 _SOURCE_ID_DESCRIPTION = (
     "The group identifier the identity provider asserts in its tokens: the group name for "
@@ -98,7 +99,9 @@ class CreateGroupRequest(BaseModel):
 
     name: StoreName = Field(description="Unique group name")
     roles: list[str] = Field(description="Roles assigned to all group members")
-    description: str = Field("", description="Human-readable description")
+    description: str = Field(
+        default="", description="Human-readable description", max_length=_DESCRIPTION_MAX_LENGTH
+    )
     members: list[str] = Field(
         default_factory=list,
         description="Account usernames in this group (local login resolves roles from this list)",
@@ -111,7 +114,9 @@ class UpdateGroupRequest(BaseModel):
     """Body for updating a group, where an omitted field keeps its value."""
 
     roles: list[str] | None = Field(None, description="Replace role list")
-    description: str | None = Field(None, description="Replace description")
+    description: str | None = Field(
+        default=None, description="Replace description", max_length=_DESCRIPTION_MAX_LENGTH
+    )
     members: list[str] | None = Field(None, description="Replace member username list")
     source_id: str | None = Field(
         None, description=f"Replace the source ID; omit to keep it. {_SOURCE_ID_DESCRIPTION}"
