@@ -227,7 +227,7 @@ def materialise() -> None:
     init_scalo_logger(runner_metrics.SERVICE_NAME, otel_tracing=False)
     settings = load_settings()
     ch, db = _build_ch(settings)
-    specs = load_specs(settings.hunts.hunt_dir, **spec_sources(settings, db))
+    specs = load_specs(settings.hunts.hunt_dir, **spec_sources(settings, db, client=ch))
     live = publish_hunt_schedule(ch, db, specs, settings)
     typer.echo(f"materialised {live} hunt(s) into {db}.hunt_schedule")
 
@@ -314,7 +314,7 @@ def run(
         guard=settings.hunts.detection_guard if settings.hunts.measure_fire_cost else None,
     )
     hunt_dir = settings.hunts.hunt_dir
-    sources = spec_sources(settings, db)
+    sources = spec_sources(settings, db, client=ch)
     # Outlives each rebuild below, so a reload does not restart a failing hunt's back-off.
     failures = HuntFailures.from_settings(settings.hunts)
     # Outlives each rebuild too, so a reload does not reset the cycle clock or the lease.
