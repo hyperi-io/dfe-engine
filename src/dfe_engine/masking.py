@@ -24,7 +24,7 @@ that hides its host.
 
 import re
 
-from grippo import url_passwords
+from scalo.grippo import url_passwords
 from scalo.logger.filters import is_credential_name
 
 _NAME_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")

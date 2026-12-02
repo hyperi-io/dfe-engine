@@ -11,7 +11,7 @@ import random
 import time
 
 import pytest
-from grippo import MASK_VALUE, mask_url_userinfo, url_passwords
+from scalo.grippo import MASK_VALUE, mask_url_userinfo, url_passwords
 from scalo.logger.filters import SENSITIVE_FIELDS, is_credential_name
 
 from dfe_engine import masking

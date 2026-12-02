@@ -37,7 +37,7 @@ LINKS_DROPPED = "admin_links_dropped_total"
 
 # The engine's other outbound HTTP check, the HyperDX client, allows one attempt of five seconds.
 PROBE_TIMEOUT_SECONDS = 5.0
-PROBE_ATTEMPTS = 1
+PROBE_RETRIES = 0
 
 # Long enough that a page refresh reuses the answer, short enough that a restart shows within a minute.
 CACHE_TTL_SECONDS = 30.0
@@ -205,7 +205,7 @@ class AdminLinks:
     async def _probe_all(self) -> tuple[AdminLinkStatus, ...]:
         if not any(link.probe_url for link in self._links):
             return tuple(AdminLinkStatus.UNKNOWN for _ in self._links)
-        async with AsyncHttpClient(timeout=self._timeout, retries=PROBE_ATTEMPTS) as client:
+        async with AsyncHttpClient(timeout=self._timeout, retries=PROBE_RETRIES) as client:
             async with asyncio.TaskGroup() as group:
                 tasks = [group.create_task(self._probe(client, link)) for link in self._links]
         return tuple(task.result() for task in tasks)

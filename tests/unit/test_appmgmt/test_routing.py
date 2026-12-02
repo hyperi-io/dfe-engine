@@ -17,6 +17,7 @@ source definition alone decides where its records go. The tenancy blocks are
 asserted the same way, because a wrong one lands a record in another org.
 """
 
+import contextlib
 import json
 import sqlite3
 from dataclasses import replace
@@ -749,7 +750,7 @@ class TestTheDefaultTenantIsYourOrg:
         held = tenant_condition(hunt_tenant_ids(hunt)[0])
         assert held in statement.sql
 
-        with sqlite3.connect(":memory:") as db:
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
             db.execute("CREATE TABLE main (_org_id TEXT)")
             db.execute("INSERT INTO main VALUES (?)", (stamped,))
             rows = db.execute(f"SELECT _org_id FROM main WHERE {held}").fetchall()

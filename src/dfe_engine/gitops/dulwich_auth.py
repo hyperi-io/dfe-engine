@@ -29,7 +29,7 @@ import io
 import re
 from pathlib import Path
 
-from grippo import mask_url_userinfo
+from scalo.grippo import mask_url_userinfo
 from scalo.logger import logger
 
 _USERINFO_MASK = "***"
