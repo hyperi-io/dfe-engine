@@ -14,7 +14,16 @@ the author's input, reported the way refused SQL is.
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("rule_sources")
+from dfe_engine.hunts.rule_creation_service import RuleCreationService
+
+pytestmark = pytest.mark.usefixtures("rule_sources", "no_clickhouse")
+
+
+@pytest.fixture
+def no_clickhouse(monkeypatch) -> None:
+    """No ClickHouse configured, so a filter's names are read as columns."""
+    monkeypatch.setattr(RuleCreationService, "_query_client", lambda _self: None)
+
 
 REFUSED_CEL = {
     "invalid": ("severity ==", "Failed to parse expression"),

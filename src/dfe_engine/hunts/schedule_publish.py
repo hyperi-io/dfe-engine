@@ -23,13 +23,18 @@ from scalo.logger import logger
 from dfe_engine.hunts.hunt_spec import HuntSpec
 from dfe_engine.hunts.hunt_target_check import DETECTION_TABLE
 from dfe_engine.hunts.rule_compiler import detection_cap
+from dfe_engine.hunts.rule_model import ColumnLookup
 from dfe_engine.hunts.schedule import publish_schedule
 from dfe_engine.hunts.spec_loader import load_specs
+from dfe_engine.schema.applier import SchemaApplyError, live_columns
 from dfe_engine.settings import DFESettings
 
 
 def spec_sources(
-    settings: DFESettings, database: str, rules_dir: str | Path | None = None
+    settings: DFESettings,
+    database: str,
+    rules_dir: str | Path | None = None,
+    client: Any = None,
 ) -> dict[str, Any]:
     """The loader's rule inputs: rule YAML, the default tables, the cap and the lookups.
 
@@ -44,6 +49,8 @@ def spec_sources(
         settings: The engine settings.
         database: The data database.
         rules_dir: The rule directory when it is not ``hunts.rules_dir``, as under gitops.
+        client: A ClickHouse client, which lets a CEL-only rule read a name its source
+            has no column for from ``_json``. Without one every name reads as a column.
     """
     hunts = settings.hunts
     return {
@@ -54,7 +61,24 @@ def spec_sources(
             hunts.max_detections_per_run, hunts.max_detections_per_run_ceiling
         ),
         "lookup_databases": tuple(hunts.lookup_databases),
+        "columns_of": None if client is None else _column_reader(client),
     }
+
+
+def _column_reader(client: Any) -> ColumnLookup:
+    """Reads a table's columns, None when the table is absent or ClickHouse can't be read."""
+
+    def columns_of(database: str, table: str) -> frozenset[str] | None:
+        try:
+            columns = live_columns(client=client, database=database, table=table)
+        except SchemaApplyError as exc:
+            logger.warning(
+                f"columns of {database}.{table} unavailable, CEL names read as columns: {exc}"
+            )
+            return None
+        return frozenset(columns) or None
+
+    return columns_of
 
 
 def publish_hunt_schedule(
@@ -122,8 +146,11 @@ class StoredHuntSchedule:
         try:
             if not hunt_dir.is_dir():  # load_specs reads a missing directory as no hunts
                 raise FileNotFoundError(f"hunt directory {hunt_dir} is missing")
-            specs = load_specs(hunt_dir, **spec_sources(self._settings, db, self._rules_dir))
-            publish_hunt_schedule(self._client(), db, specs, self._settings)
+            client = self._client()
+            specs = load_specs(
+                hunt_dir, **spec_sources(self._settings, db, self._rules_dir, client)
+            )
+            publish_hunt_schedule(client, db, specs, self._settings)
         except Exception as exc:  # the hunt change has already been saved, so this cannot fail it
             if not self._failing:
                 logger.warning(
