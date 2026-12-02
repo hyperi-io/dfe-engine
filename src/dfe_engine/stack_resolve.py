@@ -211,7 +211,7 @@ class RegistryReader:
         self._client = HttpClient(
             base_url=self._base,
             timeout=request_timeout_seconds,
-            retries=1,
+            retries=0,
             follow_redirects=True,
         )
 

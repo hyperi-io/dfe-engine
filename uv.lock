@@ -645,7 +645,6 @@ dependencies = [
     { name = "fastapi" },
     { name = "google-api-python-client" },
     { name = "google-auth" },
-    { name = "grippo" },
     { name = "httpx" },
     { name = "httpx2" },
     { name = "itsdangerous" },
@@ -709,7 +708,6 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.143.0" },
     { name = "google-api-python-client", specifier = ">=2.198.0" },
     { name = "google-auth", specifier = ">=2.62.0" },
-    { name = "grippo", specifier = ">=0.1.3,<0.2" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "httpx2", specifier = ">=2.13.1" },
     { name = "itsdangerous", specifier = ">=2.2.0" },
@@ -730,7 +728,7 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0.3" },
     { name = "requests", specifier = ">=2.34.2" },
     { name = "ruamel-yaml", specifier = ">=0.19.1" },
-    { name = "scalo", extras = ["api", "cli", "expression", "http", "kafka", "metrics", "secrets-kubernetes"], specifier = ">=2.32.15,<3" },
+    { name = "scalo", extras = ["api", "cli", "expression", "http", "kafka", "metrics", "secrets-kubernetes"], specifier = ">=2.32.16,<3" },
     { name = "scim2-models", specifier = ">=0.6.12,<0.7" },
     { name = "sqlglot", specifier = ">=30.22.0" },
     { name = "sse-starlette", specifier = ">=3.4.5" },
@@ -988,15 +986,15 @@ wheels = [
 
 [[package]]
 name = "grippo"
-version = "0.1.3"
+version = "0.2.4"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/13/1a/219958c3526bd66fa9b85094547794cee319aeb259a7b308ca08a7cba07a/grippo-0.1.3-cp314-abi3-macosx_11_0_arm64.whl", hash = "sha256:f6a806d721fea0ef6364f99ad83033c65c4daebc3578ffd06c91b9ff55053758", size = 1736513, upload-time = "2026-11-30T21:10:04.553Z" },
-    { url = "https://files.pythonhosted.org/packages/a3/73/ecf42708858dbe47db554f69c95e08c325dd43f1f75bfbee6b65c2aa3715/grippo-0.1.3-cp314-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:61e91faafde62c86d4c0bb792190b18af9a3952a9b926a0fba24b74f5cff78f4", size = 1673932, upload-time = "2026-11-30T21:10:06.613Z" },
-    { url = "https://files.pythonhosted.org/packages/86/dc/1cfa560edd4e49cb36953f9cac81146fd32f5ad6bf5105d4c6278932a67c/grippo-0.1.3-cp314-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:65928aca1bac469d900063316ea37d272304dedc3546c5eef876b28fb8189759", size = 1789003, upload-time = "2026-11-30T21:10:07.899Z" },
-    { url = "https://files.pythonhosted.org/packages/ae/f5/476b210673915a616443e55d2845fa014f8060050e789b2bb2757225f588/grippo-0.1.3-cp314-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:c1efa9527b45d745cf0b6b5a03a16e5dacb80c709e98c1766eaff8e2fb32c3eb", size = 1672767, upload-time = "2026-11-30T21:10:09.149Z" },
-    { url = "https://files.pythonhosted.org/packages/e2/80/960ad1e906f0169f834027373e52a99aa45ea5a8598bc37bf1eda76fecd6/grippo-0.1.3-cp314-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:bd423c7f30d2c41ba218842c65ce2e283f4fa9b466e4a952d1fdd1148ea27db1", size = 1776768, upload-time = "2026-11-30T21:10:10.474Z" },
-    { url = "https://files.pythonhosted.org/packages/57/58/26c6a592e3166272f631c824c46f0077f9b607f7ce98cd8b9812653a44cd/grippo-0.1.3-cp314-abi3-win_amd64.whl", hash = "sha256:56417988421b61374a108c79457369e15a076cc1ff44d670f2ff81359abec3f9", size = 1633790, upload-time = "2026-11-30T21:10:11.697Z" },
+    { url = "https://files.pythonhosted.org/packages/ed/71/32b3ddbbdb843c3080fa64f4bfef22b68256847309bbd88f1910bffeed6b/grippo-0.2.4-cp314-abi3-macosx_11_0_arm64.whl", hash = "sha256:f5a73f65d2c7a2c5c102b61053b7fa3fb360965f60c6586a855fbc722d251cf6", size = 1744309, upload-time = "2026-12-01T22:38:34.934Z" },
+    { url = "https://files.pythonhosted.org/packages/19/38/950de922b7fd2c0f8597688b76fd9b4fd6fa445d84b087fcd03f303e9a1b/grippo-0.2.4-cp314-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:27fc838c1b7e0ec568142aa67eb81661252e7737c800a0faea3d5e05c964da73", size = 1686217, upload-time = "2026-12-01T22:38:37.192Z" },
+    { url = "https://files.pythonhosted.org/packages/d9/80/b1456fbebb1f0848d4d9eb64f3e1f11a926b8db39d66bce519dbfae74b5b/grippo-0.2.4-cp314-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:2281f87e4f29aa11353e8c821224f98542d6a875886fdba7394996ec243089c6", size = 1793524, upload-time = "2026-12-01T22:38:38.844Z" },
+    { url = "https://files.pythonhosted.org/packages/87/1e/c2c420ff13672c9e8c0a6ff6d80173e9c442ce4d95204b0ecf0efce47368/grippo-0.2.4-cp314-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:48e21fd79994040001d2215ad9fb54d2b3d7eee596e38a6cfd77c32db44bb2c6", size = 1684612, upload-time = "2026-12-01T22:38:40.046Z" },
+    { url = "https://files.pythonhosted.org/packages/fb/7c/8795402c8dba38c4e48c4fd0638f35567620d0a7c889e25607043b26b2f3/grippo-0.2.4-cp314-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:4c37f413849b5150f872c062527dbecaf63cd4cd255b5397f51f0a0284a4b54f", size = 1781560, upload-time = "2026-12-01T22:38:41.346Z" },
+    { url = "https://files.pythonhosted.org/packages/11/cd/2d4924726516edf121ed2fad52045176932d5f8096acb14f6383e9f191a9/grippo-0.2.4-cp314-abi3-win_amd64.whl", hash = "sha256:e02ff3eb7315f2a5ad8a94c64a300a513527e18f2967fecf8db090c43b391689", size = 1636797, upload-time = "2026-12-01T22:38:42.601Z" },
 ]
 
 [[package]]
@@ -2306,7 +2304,7 @@ wheels = [
 
 [[package]]
 name = "scalo"
-version = "2.32.15"
+version = "2.32.16"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -2321,9 +2319,9 @@ dependencies = [
     { name = "tomli-w" },
     { name = "typer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c4/9a/03940a53cb56737c728c80ff1f118df11025c8280394713eb47f93dd8af1/scalo-2.32.15.tar.gz", hash = "sha256:744b922052a2992bdd73a3ac7663b1b263595d7a3fedd5324cb8e0f2fa7c4a7b", size = 468106, upload-time = "2026-11-30T21:16:18.428Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/5d/18/b7825e54652302b785b831d999bb395f81ebebe532221a4344d0eb652353/scalo-2.32.16.tar.gz", hash = "sha256:92102f974e054c956e4106dd7eabea21fef9e111b291d2721d6ebd0b5f4dbbd9", size = 507088, upload-time = "2026-12-02T01:20:45.533Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/49/e5/1e0a5b8721f46754612601e0f7b7ef55cc26ec978450ac21ff01ca72051e/scalo-2.32.15-py3-none-any.whl", hash = "sha256:5a8f50408e9c15f64da0d2e22b0d31ea86751919f8c0cea91333afc2e2e08d2e", size = 552710, upload-time = "2026-11-30T21:16:16.792Z" },
+    { url = "https://files.pythonhosted.org/packages/ff/fe/5b65f499436461abe010c0f335e85e78eb088dfc91b9a4158f5ea8c2b0a9/scalo-2.32.16-py3-none-any.whl", hash = "sha256:d8f341b7f95830d5af600590698f05e788117fd8c15568606870649205bccf53", size = 597943, upload-time = "2026-12-02T01:20:43.873Z" },
 ]
 
 [package.optional-dependencies]

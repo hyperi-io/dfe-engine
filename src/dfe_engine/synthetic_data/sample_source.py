@@ -44,7 +44,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-import grippo
+from scalo import grippo
 from scalo.logger import logger
 
 from dfe_engine.source.models import SchemaColumn

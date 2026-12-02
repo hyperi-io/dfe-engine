@@ -144,4 +144,4 @@ async def test_a_cancelled_probe_still_lets_the_next_call_probe(audit_events: li
 
 def test_an_unreachable_fork_costs_seconds_not_the_http_clients_default():
     assert client_module._TIMEOUT_SECONDS <= 5.0
-    assert client_module._RETRIES == 1
+    assert client_module._RETRIES == 0
