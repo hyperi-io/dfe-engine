@@ -48,6 +48,7 @@ from dfe_engine.hunts.delivery import alerts_block
 from dfe_engine.hunts.hunt_spec import HuntSpec, HuntStatement
 from dfe_engine.hunts.rule_compiler import compile_hunt_queries
 from dfe_engine.hunts.rule_guard import refuse_direct_query
+from dfe_engine.hunts.rule_model import ColumnLookup
 from dfe_engine.hunts.schedule import parse_interval
 from dfe_engine.settings import MAX_DETECTIONS_PER_RUN
 from dfe_engine.yaml_utils import yaml_load
@@ -114,6 +115,7 @@ def _build_spec(
     default_database: str,
     max_detections: int,
     lookup_databases: Collection[str],
+    columns_of: ColumnLookup | None = None,
 ) -> HuntSpec | None:
     """Build one HuntSpec from a parsed hunt def, or None if it must be skipped.
 
@@ -160,6 +162,7 @@ def _build_spec(
             default_database=default_database,
             max_detections=max_detections,
             lookup_databases=lookup_databases,
+            columns_of=columns_of,
         )
         customers = hunt_customers(definition)
         tenant_ids, unresolved = hunt_tenant_ids(definition)
@@ -186,6 +189,7 @@ def load_specs(
     default_database: str = "",
     max_detections: int = MAX_DETECTIONS_PER_RUN,
     lookup_databases: Collection[str] = (),
+    columns_of: ColumnLookup | None = None,
 ) -> dict[str, HuntSpec]:
     """Load every *.yaml hunt def in hunt_dir into HuntSpec objects keyed by hunt_id.
 
@@ -206,6 +210,8 @@ def load_specs(
         max_detections: Detection rows each compiled rule may write in one run.
         lookup_databases: ``hunts.lookup_databases``, the databases a compiled
             rule's condition may look values up in.
+        columns_of: Reads a source table's columns, so a CEL-only rule reads a
+            name its source has no column for from ``_json``.
     """
     directory = Path(hunt_dir)
     if not directory.is_dir():
@@ -237,6 +243,7 @@ def load_specs(
                 default_database,
                 max_detections,
                 lookup_databases,
+                columns_of,
             )
             if spec is not None and not spec.enabled:
                 # Out of the runner's specs: it fires nothing and KEDA stops counting it.

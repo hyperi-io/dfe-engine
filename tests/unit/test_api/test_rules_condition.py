@@ -423,16 +423,30 @@ class TestPreview:
         assert previewed["user_sql"] == saved["original_sql"]
         assert previewed["where_clause"] == saved["where_clause"]
 
-    def test_a_cel_filter_is_anded_in_as_on_save(self, client, admin_headers, clickhouse):
+    @pytest.mark.parametrize(
+        ("cel_filter", "cel_sql"),
+        [
+            ("host != 'b'", "host != 'b'"),
+            (
+                "amount > 10",
+                "coalesce(_json.amount.:Int64 > 10, _json.amount.:UInt64 > 10, "
+                "_json.amount.:Float64 > 10)",
+            ),
+        ],
+        ids=["column", "no-column-reads-json"],
+    )
+    def test_a_cel_filter_is_anded_in_as_on_save(
+        self, client, admin_headers, clickhouse, cel_filter, cel_sql
+    ):
         body = {
             "source": "windows-audit",
             "condition": {"field": "host", "value": "a"},
-            "cel_filter": "amount > 10",
+            "cel_filter": cel_filter,
         }
 
         previewed = client.post(f"{RULES}/preview", json=body, headers=admin_headers).json()
 
-        assert previewed["where_clause"] == "((`host` = 'a')) AND (amount > 10)"
+        assert previewed["where_clause"] == f"((`host` = 'a')) AND ({cel_sql})"
         assert previewed["sql_errors"] == []
 
     @pytest.mark.parametrize(

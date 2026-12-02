@@ -576,8 +576,13 @@ class RuleCreationService:
             source=request.source,
         )
         try:
-            rule = Rule.from_create(rule_create, rule_id=rule_id, rewriter=self._rewriter)
-        except (ExpressionError, TranspileError) as exc:
+            rule = Rule.from_create(
+                rule_create,
+                rule_id=rule_id,
+                rewriter=self._rewriter,
+                columns_of=self._table_columns,
+            )
+        except (ExpressionError, TranspileError, RuleConditionError) as exc:
             # The filter is the author's input, so its refusal is reported as refused SQL is.
             sql_errors = [
                 SqlValidationError(message=f"CEL filter refused: {exc}", suggestion=_CEL_FIX),

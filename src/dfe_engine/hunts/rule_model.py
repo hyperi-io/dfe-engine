@@ -36,8 +36,7 @@ Usage:
     )
 """
 
-from __future__ import annotations
-
+from collections.abc import Callable, Collection
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
@@ -57,6 +56,9 @@ if TYPE_CHECKING:
     from scalo.expression import ProfileConfig
 
 SEVERITIES = frozenset({"low", "medium", "high", "critical"})
+
+# A table's column names by database and table, or None when they can't be read.
+type ColumnLookup = Callable[[str, str], Collection[str] | None]
 
 
 def validate_severity(value: str) -> str:
@@ -85,6 +87,40 @@ def _hunt_profile() -> ProfileConfig:
     from scalo.expression import ProfileConfig
 
     return ProfileConfig(allow_regex=True)
+
+
+def transpile_cel(cel_filter: str, columns: Collection[str] | None) -> str:
+    """A rule's CEL filter as a ClickHouse WHERE fragment, with ``_json`` paths read typed.
+
+    Given the source table's columns, a name the table has no column for reads
+    as a ``_json`` path. With none, or a table without ``_json``, every name
+    reads as a column.
+
+    Raises:
+        ExpressionError: *cel_filter* is not valid CEL or breaks the hunt profile.
+        TranspileError: *cel_filter* has a form SQL can't express.
+    """
+    from scalo.expression import transpile_to_clickhouse
+
+    from dfe_engine.services.schema.json_promotion_service import JSON_COLUMN
+
+    json_columns = (JSON_COLUMN,)
+    if not columns or JSON_COLUMN not in columns:
+        return transpile_to_clickhouse(cel_filter, _hunt_profile(), json_columns=json_columns)
+    return transpile_to_clickhouse(
+        cel_filter,
+        _hunt_profile(),
+        json_columns=json_columns,
+        columns=columns,
+        json_fallback=JSON_COLUMN,
+    )
+
+
+def _source_columns(parsed: ParsedRule, columns_of: ColumnLookup | None) -> Collection[str] | None:
+    """The columns of the rule's qualified source table, or None when there is no table to read."""
+    if columns_of is None or not parsed.source_db or not parsed.source_table:
+        return None
+    return columns_of(parsed.source_db, parsed.source_table)
 
 
 class RuleCreate(BaseModel):
@@ -222,6 +258,7 @@ class Rule(BaseModel):
         create: RuleCreate,
         rule_id: str,
         rewriter: RuleRewriter | None = None,
+        columns_of: ColumnLookup | None = None,
     ) -> Rule:
         """Create a Rule from a RuleCreate input.
 
@@ -234,6 +271,9 @@ class Rule(BaseModel):
             create: RuleCreate input with SQL and/or CEL filter.
             rule_id: Unique rule identifier.
             rewriter: Optional custom RuleRewriter instance.
+            columns_of: Reads the source table's columns, so a CEL name the table
+                has no column for reads from ``_json``. Without it, or with no
+                qualified source table, every CEL name is read as a column.
 
         Returns:
             Rule instance ready for storage.
@@ -248,14 +288,11 @@ class Rule(BaseModel):
 
         # Transpile CEL filter to SQL and merge with parsed WHERE
         if create.cel_filter:
-            from scalo.expression import transpile_to_clickhouse
-
-            from dfe_engine.services.schema.json_promotion_service import JSON_COLUMN
-
-            # A _json path holds a different type row to row, so it is read typed.
-            cel_sql = transpile_to_clickhouse(
-                create.cel_filter, _hunt_profile(), json_columns=(JSON_COLUMN,)
-            )
+            # A filter that doesn't transpile is refused before ClickHouse is read.
+            cel_sql = transpile_cel(create.cel_filter, None)
+            columns = _source_columns(parsed, columns_of)
+            if columns:
+                cel_sql = transpile_cel(create.cel_filter, columns)
 
             if where_clause.strip():
                 # Both SQL and CEL -- AND them together

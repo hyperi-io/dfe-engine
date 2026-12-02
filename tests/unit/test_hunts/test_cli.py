@@ -188,6 +188,7 @@ def test_spec_sources_carry_the_configured_detection_cap():
         "default_database": "tenant_a",
         "max_detections": 250,
         "lookup_databases": (),
+        "columns_of": None,
     }
 
 

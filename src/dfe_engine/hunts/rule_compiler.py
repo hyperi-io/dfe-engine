@@ -63,6 +63,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from scalo.expression import ExpressionError, TranspileError
 from scalo.logger import logger
 
 from dfe_engine.clickhouse.quoting import (
@@ -74,6 +75,7 @@ from dfe_engine.hunts.customers import hunt_tenant_ids
 from dfe_engine.hunts.hunt_output import HuntResultSchema, matching_rows, tenant_condition
 from dfe_engine.hunts.hunt_spec import HuntStatement
 from dfe_engine.hunts.rule_guard import refuse_rule_condition
+from dfe_engine.hunts.rule_model import ColumnLookup, transpile_cel
 from dfe_engine.hunts.rule_names import RuleNameError, rule_file
 from dfe_engine.hunts.rule_rewriter import RuleRewriter, strip_time_placeholder
 from dfe_engine.hunts.validator import rule_source
@@ -268,6 +270,7 @@ def compile_hunt_queries(
     default_database: str = "",
     max_detections: int = MAX_DETECTIONS_PER_RUN,
     lookup_databases: Collection[str] = (),
+    columns_of: ColumnLookup | None = None,
 ) -> list[HuntStatement]:
     """Compile every rule the hunt names into one capped INSERT ... SELECT each.
 
@@ -283,6 +286,9 @@ def compile_hunt_queries(
             to the ceiling by :func:`detection_cap`.
         lookup_databases: ``hunts.lookup_databases``, the databases a rule's
             condition may look values up in.
+        columns_of: Reads a source table's columns. A rule with a CEL filter and
+            no SQL is transpiled again against the source the hunt binds it to, so
+            a name that table has no column for reads from ``_json``.
 
     Returns:
         The statements, in the hunt's own rule order. Empty when any named rule was
@@ -360,6 +366,18 @@ def compile_hunt_queries(
             continue
         source_db, source_table = tables.source_db, tables.source_table
         target_db, target_table = tables.target_db, tables.target_table
+
+        cel_filter = str(payload.get("cel_filter") or "")
+        if columns_of is not None and cel_filter and not payload.get("original_sql"):
+            try:
+                where = transpile_cel(cel_filter, columns_of(source_db, source_table))
+            except (ExpressionError, TranspileError) as exc:
+                logger.error(f"hunt {hunt_id}: rule '{rule_name}' CEL filter refused: {exc}")
+                continue
+            refusal = refuse_rule_condition(where, lookup_databases=lookup_databases)
+            if refusal is not None:
+                logger.error(f"hunt {hunt_id}: rule '{rule_name}' refused: {refusal}")
+                continue
 
         display_name = str(payload.get("display_name") or payload.get("name") or rule_name)
         severity = str(payload.get("severity") or "medium")
