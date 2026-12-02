@@ -24,6 +24,7 @@ def no_clickhouse(monkeypatch) -> None:
     """No ClickHouse configured, so a filter's names are read as columns."""
     monkeypatch.setattr(RuleCreationService, "_query_client", lambda _self: None)
 
+
 REFUSED_CEL = {
     "invalid": ("severity ==", "Failed to parse expression"),
     "profile violation": ("timestamp(event_time) > 0", "not allowed in the expression profile"),
