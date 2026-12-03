@@ -27,4 +27,7 @@ class Sha384SessionMiddleware(SessionMiddleware):
 
     def __init__(self, app: ASGIApp, secret_key: str | Secret, **kwargs: Any) -> None:
         super().__init__(app, secret_key=secret_key, **kwargs)
-        self.signer = itsdangerous.TimestampSigner(str(secret_key), digest_method=hashlib.sha384)
+        # Read by SessionMiddleware's request handling, so vulture sees no reader.
+        self.signer = itsdangerous.TimestampSigner(  # noqa: V101
+            str(secret_key), digest_method=hashlib.sha384
+        )
