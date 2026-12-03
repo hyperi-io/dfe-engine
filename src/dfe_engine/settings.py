@@ -2365,6 +2365,18 @@ class DFESettings(BaseModel):
             "an image no stack manifest names stops any stack matching."
         ),
     )
+    stack_app_versions: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "App name to version for every app the stack ships, as a JSON object in "
+            "DFE_ENGINE_STACK_APP_VERSIONS. On Kubernetes the chart sets it and turns each "
+            "app's release check off, because the apps have no internet egress. The "
+            "engine makes one check per app the deploy repo deploys, unless the engine's "
+            "version_check.enabled is false, and a version the deploy repo pins wins. Empty "
+            "means no checks on the apps' behalf, which is Docker, where each app checks "
+            "for itself."
+        ),
+    )
     stack_manifest_repository: str = Field(
         default="ghcr.io/hyperi-io/dfe-stack-manifest",
         description=(
@@ -2864,6 +2876,7 @@ _ENV_JSON_FIELDS = {
     "DFE_ENGINE_AUTH_LOCAL_SEED_ACCOUNTS": "auth.local.seed_accounts",
     "DFE_ENGINE_FEATURE_FLAGS": "feature_flags",
     "DFE_ENGINE_ORGS_SEED_ORGS": "orgs.seed_orgs",
+    "DFE_ENGINE_STACK_APP_VERSIONS": "stack_app_versions",
 }
 
 # Registry directories DFE_CONFIG_DIR fills, as <config dir>/<subdir>, when the environment names none.

@@ -212,6 +212,12 @@ class TestEnvOverrides:
             ("DFE_ENGINE_UI_VERSION", "v1.5.1", "ui_version", "v1.5.1"),
             ("DFE_ENGINE_STACK_RESOLVE", "false", "stack_resolve", False),
             (
+                "DFE_ENGINE_STACK_APP_VERSIONS",
+                '{"dfe-loader": "v1.18.75", "dfe-receiver": "v1.15.71"}',
+                "stack_app_versions",
+                {"dfe-loader": "v1.18.75", "dfe-receiver": "v1.15.71"},
+            ),
+            (
                 "DFE_ENGINE_STACK_MANIFEST_REPOSITORY",
                 "registry.example/org/dfe-stack-manifest",
                 "stack_manifest_repository",
@@ -553,6 +559,25 @@ class TestEnvOverrides:
 
     def test_seed_orgs_default_empty(self):
         assert load_settings().orgs.seed_orgs == []
+
+    def test_stack_app_versions_default_empty(self):
+        # Empty is Docker, where each app checks for itself.
+        assert load_settings().stack_app_versions == {}
+
+    @pytest.mark.parametrize(
+        ("raw", "refusal"),
+        [
+            ("{not-json", "not valid JSON"),
+            ('{"dfe-loader": 1}', "stack_app_versions"),
+            ('["dfe-loader"]', "stack_app_versions"),
+        ],
+    )
+    def test_stack_app_versions_that_are_not_a_map_of_strings_fail_loud(
+        self, monkeypatch, raw, refusal
+    ):
+        monkeypatch.setenv("DFE_ENGINE_STACK_APP_VERSIONS", raw)
+        with pytest.raises(ValueError, match=refusal):
+            load_settings()
 
     def test_seed_orgs_malformed_json_fails_loud(self, monkeypatch):
         monkeypatch.setenv("DFE_ENGINE_ORGS_SEED_ORGS", "{not-json")

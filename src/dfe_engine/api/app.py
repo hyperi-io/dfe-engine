@@ -179,14 +179,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     # Must never break startup.
     try:
         from scalo.version_check import check_on_startup
-        from scalo.version_check.checker import VersionCheckConfig
+
+        from dfe_engine.stack_version_check import ENGINE_PRODUCT, engine_check_config
 
         check_on_startup(
-            product="dfe-engine",
+            product=ENGINE_PRODUCT,
             version=__version__,
-            config=VersionCheckConfig.from_cascade_or(
-                api_url="https://releases.hyperi.io/api/v1/check",
-            ),
+            config=engine_check_config(),
         )
     except Exception as exc:
         logger.debug("version check unavailable", error=str(exc))
@@ -753,6 +752,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         resolve_into(app.state, settings, read_pin), name="stack-resolution"
     )
 
+    # In the background: it reads the deploy repo, which may call the forge, and startup never waits on that.
+    from dfe_engine.stack_version_check import report_stack_versions
+
+    app.state.stack_version_report = asyncio.create_task(
+        asyncio.to_thread(report_stack_versions, settings, gitcrud), name="stack-version-report"
+    )
+
     # Production+team holds a source deploy until its review merges, and main is read
     # here on a timer for the ones that have.
     from dfe_engine.gitcrud.auto_merge import gate
@@ -786,6 +792,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     if stack_resolution is not None:
         stack_resolution.cancel()
         await asyncio.gather(stack_resolution, return_exceptions=True)
+    stack_version_report = getattr(app.state, "stack_version_report", None)
+    if stack_version_report is not None:
+        stack_version_report.cancel()
+        await asyncio.gather(stack_version_report, return_exceptions=True)
     oidc_group_sync = getattr(app.state, "oidc_group_sync", None)
     if oidc_group_sync is not None:
         # A sync writes group files and asks for a reconcile, so it stops before both close.
