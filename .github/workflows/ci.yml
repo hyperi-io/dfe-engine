@@ -54,8 +54,8 @@ jobs:
       from-head: ${{ inputs.from-head || '' }}
       bump: ${{ inputs.bump || 'auto' }}
       test-tier: ${{ inputs.test-tier || 'core' }}
-      # The producer-contract pin checks read GitHub. Anonymous calls from shared runners hit the rate limit.
-      test-github-token: true
+      # The producer-contract checks read the private sibling repos, which the job's own token can't.
+      test-github-token: org
     # Least privilege: pass only the secrets python-ci.yml declares and this repo can supply, never `inherit`.
     secrets:
       HYPERCI_BLOCKED_WORDS: ${{ secrets.HYPERCI_BLOCKED_WORDS }}
