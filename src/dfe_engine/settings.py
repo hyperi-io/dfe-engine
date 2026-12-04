@@ -767,6 +767,13 @@ class TransportSettings(BaseModel):
         default="",
         description="Namespace holding those listeners; the address shape is the app manifest's",
     )
+    direct_tls_ca: str = Field(
+        default="",
+        description=(
+            "CA file the direct transport's listeners are signed by. Set, every compiled "
+            "push endpoint is https:// and its client tls section trusts this file"
+        ),
+    )
 
     def available(self) -> set[str]:
         """The transports a source may name here: the one the deployment carries.
@@ -2609,6 +2616,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_KAFKA_TOPIC_COMPRESSION_TYPE": "kafka.topic_compression_type",
             "DFE_ENGINE_TRANSPORT_DEFAULT": "transport.default",
             "DFE_ENGINE_MESH_NAMESPACE": "transport.mesh_namespace",
+            "DFE_ENGINE_DIRECT_TLS_CA": "transport.direct_tls_ca",
             "DFE_ENGINE_STORAGE_TYPE": "storage.type",
             "DFE_ENGINE_STORAGE_PATH": "storage.path",
             "DFE_ENGINE_S3_REGION": "storage.s3_region",
