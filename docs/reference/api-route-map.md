@@ -353,6 +353,7 @@ Detection rules (hunt SQL and CEL): `rules` is kept for routing rules under `sou
 | `DELETE /api/v1/rules-v2/{name}` | - | - | - | - | decide | 0 |  |
 | `GET /api/v1/rules-v2/{name}` | - | - | - | - | decide | 0 |  |
 | `PUT /api/v1/rules-v2/{name}` | - | - | - | - | decide | 0 |  |
+| `GET /api/v1/rules-v2/{name}/executions` | - | - | - | - | decide | 0 |  |
 | `POST /api/v1/rules/from-hyperdx` | - | - | - | - | decide | 0 |  |
 | `POST /api/v1/rules/from-hyperdx/validate` | - | - | - | - | decide | 0 |  |
 | `POST /api/v1/rules/import` | - | - | - | - | decide | 0 |  |
@@ -361,7 +362,6 @@ Detection rules (hunt SQL and CEL): `rules` is kept for routing rules under `sou
 | `DELETE /api/v1/rules/{name}` | - | - | - | - | decide | ui 3 |  |
 | `GET /api/v1/rules/{name}` | - | - | - | - | decide | ui 3 |  |
 | `PUT /api/v1/rules/{name}` | - | - | - | - | decide | ui 3 |  |
-| `GET /api/v1/rules/{name}/executions` | - | - | - | - | decide | 0 |  |
 
 ### groups-scope
 

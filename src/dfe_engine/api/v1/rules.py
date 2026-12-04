@@ -3,7 +3,6 @@
 GET    /api/v1/rules              -> Paginated list (search)
 POST   /api/v1/rules              -> Create rule via RuleCreationService
 GET    /api/v1/rules/{name}    -> Rule detail
-GET    /api/v1/rules/{name}/executions -> Finished fires of hunts that name the rule
 PUT    /api/v1/rules/{name}    -> Update rule
 DELETE /api/v1/rules/{name}    -> Delete rule
 POST   /api/v1/rules/validate     -> Validate SQL/CEL without creating
@@ -18,19 +17,8 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, Field, model_validator
-from scalo.api import (
-    ListParams,
-    ListQuery,
-    Page,
-    ProblemError,
-    decode_page_token,
-    encode_page_token,
-    list_query,
-    paginate,
-    sort_by_order,
-)
+from scalo.api import ListQuery, Page, ProblemError, list_query, paginate, sort_by_order
 from scalo.concurrency import run_blocking
-from scalo.logger import logger
 
 from dfe_engine.api.conventions import apply_search
 from dfe_engine.api.deps import (
@@ -65,7 +53,6 @@ from dfe_engine.hunts.rule_import import (
 from dfe_engine.hunts.rule_model import Severity
 from dfe_engine.hunts.rule_registry import RuleNotFoundError
 from dfe_engine.hunts.rule_sources import resolved_source, source_check
-from dfe_engine.hunts.run_status import RuleExecutionRow, read_rule_executions
 from dfe_engine.names import MAX_NAME_LENGTH, RuleName
 
 router = APIRouter(prefix="/rules", tags=["Rules"], dependencies=[WRITE_TURN])
@@ -408,26 +395,6 @@ class RuleFromSearchCheck(BaseModel):
     warnings: list[str] = Field(
         default_factory=list, description="What to look at before creating the rule"
     )
-
-
-class RuleExecution(BaseModel):
-    """One finished fire of a hunt that names this rule. The rows it wrote are not included."""
-
-    execution_id: str = Field(
-        description="This fire's id: the hunt name and the scheduled fire, as {hunt}:{fire}"
-    )
-    hunt_name: str = Field(description="Hunt whose fire this is")
-    fire: int = Field(description="Epoch seconds of the scheduled fire")
-    status: str = Field(description="completed, or failed when the fire raised")
-    rows_returned: int = Field(description="Rows the fire wrote. A failed fire is 0")
-    error: str | None = Field(
-        default=None, description="Why the fire failed. Absent when it completed"
-    )
-    execution_time_ms: float = Field(description="How long the fire took, in milliseconds")
-    cost_window_minutes: int = Field(
-        description="Lookback the alert-volume estimate counted over, 0 when it was not measured"
-    )
-    cost_estimate: CostEstimate
 
 
 # -- Endpoints ------------------------------------------------
@@ -777,66 +744,6 @@ def preview_rule(
 
 
 @router.get(
-    "/{name}/executions",
-    response_model=Page[RuleExecution],
-    dependencies=[Depends(require_action(scopes_dict["rule_read"]))],
-)
-def list_rule_executions(
-    name: str, registry: RuleReg, hunts: HuntConfigReg, query: ListParams
-) -> Page[RuleExecution]:
-    """List the finished fires of the hunts that name this rule, newest first.
-
-    Each item is one fire of one such hunt, named ``{hunt}:{fire}``: how many rows
-    the fire wrote, the error when it failed, how long it took, and the alert-volume
-    estimate over its cost window. A fire runs every rule in its hunt together, so
-    those figures are the fire's, and the rows themselves are not returned. A
-    run-now that is still queued is not a fire yet. A rule no hunt names has an
-    empty list.
-
-    503 is reserved for ClickHouse actually being unreachable.
-    """
-    try:
-        registry.get(name)
-    except RuleNotFoundError:
-        raise ProblemError(404, f"Rule '{name}' not found", code="not_found") from None
-
-    hunt_ids = sorted(hunts.hunt_names_referencing_rule(name))
-    start = decode_page_token(query) + query.skip
-    if not hunt_ids:
-        return Page[RuleExecution](items=[], next_page_token=None, total_size=0)
-
-    try:
-        client, db = _data_database_client()
-        rows, total = read_rule_executions(
-            client, db, hunt_ids, limit=query.page_size, offset=start
-        )
-    except Exception as exc:
-        if not _clickhouse_unreachable(exc):
-            logger.exception(f"could not list executions for rule '{name}': {exc}")
-            raise ProblemError(
-                500,
-                "The executions could not be listed and the cause was not a ClickHouse "
-                "connection failure; the error is in the engine log",
-                code="executions_unavailable",
-            ) from exc
-        logger.error(f"could not list executions for rule '{name}': {exc}")
-        raise ProblemError(
-            503,
-            "The hunt coordination tables in ClickHouse are unreachable, so the "
-            "executions could not be listed.",
-            code="clickhouse_unreachable",
-        ) from exc
-
-    end = start + query.page_size
-    next_token = encode_page_token(end, query) if end < total else None
-    return Page[RuleExecution](
-        items=[_rule_execution(row) for row in rows],
-        next_page_token=next_token,
-        total_size=total,
-    )
-
-
-@router.get(
     "/{name}",
     response_model=RuleResponse,
     dependencies=[Depends(require_action(scopes_dict["rule_read"]))],
@@ -1182,63 +1089,6 @@ def _unique_rule_id(registry, saved_search_name: str | None) -> str:
         candidate = f"{base[: MAX_NAME_LENGTH - len(suffix)]}{suffix}"
         n += 1
     return candidate
-
-
-def _data_database_client() -> tuple[Any, str]:
-    """The ClickHouse client and data database the coordination tables live in."""
-    from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
-    from dfe_engine.settings import get_settings
-
-    return (
-        ClickHouseManager.get_instance().get_clickhouse_client(),
-        get_settings().clickhouse.effective_data_database,
-    )
-
-
-def _clickhouse_unreachable(exc: BaseException) -> bool:
-    """True only when *exc* means ClickHouse could not be reached.
-
-    A CONNECTION outage, or scalo's ServiceUnavailable once the reconnect budget is
-    spent. Everything else -- a query error, a missing table, a bug in this process
-    -- is NOT a reachability problem and must not be reported as one.
-    """
-    from scalo.resilience import ServiceUnavailable
-
-    from dfe_engine.clickhouse.errors import is_connection_error
-
-    return isinstance(exc, ServiceUnavailable) or is_connection_error(exc)
-
-
-def _execution_cost(row: RuleExecutionRow) -> CostEstimate:
-    """The stored estimate, or an unmeasured one when the fire did not record one."""
-    if row.cost_estimate:
-        try:
-            return CostEstimate.model_validate_json(row.cost_estimate)
-        except ValueError as exc:
-            logger.warning(
-                "stored hunt cost estimate does not parse",
-                hunt=row.hunt_id,
-                fire=row.fire,
-                error=str(exc),
-            )
-    return CostEstimate(
-        window_minutes=row.cost_window_minutes,
-        warnings=["The alert volume was not measured for this execution."],
-    )
-
-
-def _rule_execution(row: RuleExecutionRow) -> RuleExecution:
-    return RuleExecution(
-        execution_id=f"{row.hunt_id}:{row.fire}",
-        hunt_name=row.hunt_id,
-        fire=row.fire,
-        status=row.status,
-        rows_returned=row.rows_returned,
-        error=row.error or None,
-        execution_time_ms=row.execution_time_ms,
-        cost_window_minutes=row.cost_window_minutes,
-        cost_estimate=_execution_cost(row),
-    )
 
 
 def _build_create_response(result) -> RuleCreateResponse:

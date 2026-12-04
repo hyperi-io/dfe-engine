@@ -104,20 +104,20 @@ def created_hunt(client, admin_headers, stored_rule):
 
 
 def test_a_missing_rule_has_no_executions(client, admin_headers):
-    response = client.get("/api/v1/rules/no-such-rule/executions", headers=admin_headers)
+    response = client.get("/api/v1/rules-v2/no-such-rule/executions", headers=admin_headers)
     assert response.status_code == 404
     assert response.json()["code"] == "not_found"
 
 
 def test_a_rule_no_hunt_names_has_an_empty_list(client, admin_headers, stored_rule, monkeypatch):
-    from dfe_engine.api.v1 import rules
+    from dfe_engine.api.v1 import rulesV2
 
     def _boom():
         raise AssertionError("clickhouse was queried")
 
-    monkeypatch.setattr(rules, "_data_database_client", _boom)
+    monkeypatch.setattr(rulesV2, "_data_database_client", _boom)
 
-    response = client.get(f"/api/v1/rules/{stored_rule}/executions", headers=admin_headers)
+    response = client.get(f"/api/v1/rules-v2/{stored_rule}/executions", headers=admin_headers)
 
     assert response.status_code == 200
     body = response.json()
@@ -129,12 +129,12 @@ def test_a_rule_no_hunt_names_has_an_empty_list(client, admin_headers, stored_ru
 def test_executions_list_the_fires_of_hunts_that_name_the_rule(
     client, admin_headers, stored_rule, created_hunt, monkeypatch
 ):
-    from dfe_engine.api.v1 import rules
+    from dfe_engine.api.v1 import rulesV2
 
     clickhouse = _Executions()
-    monkeypatch.setattr(rules, "_data_database_client", lambda: (clickhouse, "dfe"))
+    monkeypatch.setattr(rulesV2, "_data_database_client", lambda: (clickhouse, "dfe"))
 
-    response = client.get(f"/api/v1/rules/{stored_rule}/executions", headers=admin_headers)
+    response = client.get(f"/api/v1/rules-v2/{stored_rule}/executions", headers=admin_headers)
 
     assert response.status_code == 200
     body = response.json()
@@ -168,14 +168,14 @@ def test_executions_list_the_fires_of_hunts_that_name_the_rule(
 def test_executions_span_every_hunt_that_names_the_rule(
     client, admin_headers, stored_rule, created_hunt, monkeypatch
 ):
-    from dfe_engine.api.v1 import rules
+    from dfe_engine.api.v1 import rulesV2
 
     other = {**_HUNT, "name": "another_hunt", "display_name": "Another Hunt"}
     assert client.post("/api/v1/hunts", json=other, headers=admin_headers).status_code == 201
     clickhouse = _Executions()
-    monkeypatch.setattr(rules, "_data_database_client", lambda: (clickhouse, "dfe"))
+    monkeypatch.setattr(rulesV2, "_data_database_client", lambda: (clickhouse, "dfe"))
     try:
-        response = client.get(f"/api/v1/rules/{stored_rule}/executions", headers=admin_headers)
+        response = client.get(f"/api/v1/rules-v2/{stored_rule}/executions", headers=admin_headers)
     finally:
         client.delete("/api/v1/hunts/another_hunt", headers=admin_headers)
 
@@ -186,12 +186,12 @@ def test_executions_span_every_hunt_that_names_the_rule(
 def test_an_unreachable_coordination_table_is_a_503(
     client, admin_headers, stored_rule, created_hunt, monkeypatch
 ):
-    from dfe_engine.api.v1 import rules
+    from dfe_engine.api.v1 import rulesV2
 
     down = _Executions(fail=ServiceUnavailable("down"))
-    monkeypatch.setattr(rules, "_data_database_client", lambda: (down, "dfe"))
+    monkeypatch.setattr(rulesV2, "_data_database_client", lambda: (down, "dfe"))
 
-    response = client.get(f"/api/v1/rules/{stored_rule}/executions", headers=admin_headers)
+    response = client.get(f"/api/v1/rules-v2/{stored_rule}/executions", headers=admin_headers)
 
     assert response.status_code == 503
 
@@ -199,13 +199,13 @@ def test_an_unreachable_coordination_table_is_a_503(
 def test_a_query_failure_is_not_reported_as_clickhouse_down(
     client, admin_headers, stored_rule, created_hunt, monkeypatch
 ):
-    from dfe_engine.api.v1 import rules
+    from dfe_engine.api.v1 import rulesV2
 
     monkeypatch.setattr(
-        rules, "_data_database_client", lambda: (_Executions(fail=RuntimeError("bad sql")), "dfe")
+        rulesV2, "_data_database_client", lambda: (_Executions(fail=RuntimeError("bad sql")), "dfe")
     )
 
-    response = client.get(f"/api/v1/rules/{stored_rule}/executions", headers=admin_headers)
+    response = client.get(f"/api/v1/rules-v2/{stored_rule}/executions", headers=admin_headers)
 
     assert response.status_code == 500
     assert response.json()["code"] == "executions_unavailable"
@@ -222,10 +222,10 @@ def test_a_query_failure_is_not_reported_as_clickhouse_down(
 def test_executions_need_rule_read(
     client, app, api_settings, created_hunt, monkeypatch, permissions, status
 ):
-    from dfe_engine.api.v1 import rules
+    from dfe_engine.api.v1 import rulesV2
 
-    monkeypatch.setattr(rules, "_data_database_client", lambda: (_Executions(), "dfe"))
-    url = "/api/v1/rules/certutil/executions"
+    monkeypatch.setattr(rulesV2, "_data_database_client", lambda: (_Executions(), "dfe"))
+    url = "/api/v1/rules-v2/certutil/executions"
     if permissions is None:
         response = client.get(url)
     else:
