@@ -694,7 +694,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             "ch_username": settings.clickhouse.username,
             "ch_password": settings.clickhouse.password,
             "ch_secure": settings.clickhouse.secure,
-            "ch_verify": settings.clickhouse.verify,
             "ch_ca_cert": settings.clickhouse.ca_cert,
         }
     )

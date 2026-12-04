@@ -43,7 +43,7 @@ def test_insecure_config_passes_no_tls_kwargs():
 def test_secure_config_wires_verify_and_ca_cert_into_the_pool(tmp_path):
     ca = tmp_path / "internal-ca.pem"
     ca.write_text("cert")
-    manager = ClickHouseManager({"ch_secure": True, "ch_verify": True, "ch_ca_cert": str(ca)})
+    manager = ClickHouseManager({"ch_secure": True, "ch_ca_cert": str(ca)})
     with (
         patch("dfe_engine.clickhouse.clickhouse_manager.httputil.get_pool_manager") as pool,
         patch("clickhouse_connect.get_client") as get_client,

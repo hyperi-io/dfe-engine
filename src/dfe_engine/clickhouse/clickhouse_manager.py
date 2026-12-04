@@ -442,16 +442,12 @@ class ClickHouseManager:
             user = self.target_config_data.get("ch_username")
             password = self.target_config_data.get("ch_password")
             secure = self.target_config_data.get("ch_secure", True)
-            # verify defaults to None -> scalo's SCALO_TLS_VERIFY escape valve
-            # (cert verification ON unless the whole environment disables it). An
-            # explicit ch_verify (DFE_ENGINE_CLICKHOUSE_VERIFY) overrides per-CH.
-            verify = self.target_config_data.get("ch_verify")
             ca_cert = self.target_config_data.get("ch_ca_cert")
 
             # The one TLS resolver every clickhouse-connect client in the engine
-            # goes through: verify defaults ON, and an unreadable ca_cert refuses
-            # here rather than silently connecting without a trust anchor.
-            tls = resolve_clickhouse_tls(secure=secure, verify=verify, ca_cert=ca_cert)
+            # goes through: an unreadable ca_cert refuses here rather than
+            # silently connecting without a trust anchor.
+            tls = resolve_clickhouse_tls(secure=secure, ca_cert=ca_cert)
 
             is_password_set = password is not None
 
@@ -461,7 +457,6 @@ class ClickHouseManager:
                 host=host,
                 port=port,
                 secure=secure,
-                verify=tls.verify,
                 pw_set=is_password_set,
             )
 
@@ -472,7 +467,7 @@ class ClickHouseManager:
             self._pool_manager = httputil.get_pool_manager(
                 maxsize=self.connections_max,
                 num_pools=10,
-                verify=tls.verify,
+                verify=True,
                 ca_cert=tls.ca_cert,
             )
 
@@ -499,7 +494,7 @@ class ClickHouseManager:
             # once a pool_mgr is supplied.
             if tls.secure:
                 connect_params["secure"] = True
-                connect_params["verify"] = tls.verify
+                connect_params["verify"] = True
 
             if host == "localhost" and (user is not None or password is not None):
                 logger.warning(

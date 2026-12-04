@@ -135,7 +135,12 @@ class _DfeEngineApp:
                     metrics_manager=self._metrics,
                 )
                 server = DaemonServer(
-                    server_config(app, host=settings.api.host, port=settings.api.port)
+                    server_config(
+                        app,
+                        host=settings.api.host,
+                        port=settings.api.port,
+                        tls=settings.api.tls,
+                    )
                 )
                 await server.serve()
 
