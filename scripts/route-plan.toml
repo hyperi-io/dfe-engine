@@ -213,6 +213,7 @@ routes = [
   { old = "POST /api/v1/rules/validate", status = "decide", note = "detection-rules" },
   { old = "DELETE /api/v1/rules/{name}", status = "decide", note = "detection-rules" },
   { old = "GET /api/v1/rules/{name}", status = "decide", note = "detection-rules" },
+  { old = "GET /api/v1/rules/{name}/executions", status = "decide", note = "detection-rules" },
   { old = "PUT /api/v1/rules/{name}", status = "decide", note = "detection-rules" },
   { old = "GET /api/v1/rules-v2", status = "decide", note = "detection-rules" },
   { old = "POST /api/v1/rules-v2", status = "decide", note = "detection-rules" },

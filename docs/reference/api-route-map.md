@@ -12,16 +12,16 @@ One row per operation the engine serves today. **New** is where it goes, and its
 | merged into | 10 | Folded into the operation **New** names |
 | unchanged | 44 | Same method and path |
 | frozen | 57 | Kept as it is |
-| decide | 141 | Not placed yet: see its question |
+| decide | 142 | Not placed yet: see its question |
 | removed | 0 | Gone, with nothing in its place |
-| total | 340 | |
+| total | 341 | |
 
 ## Questions
 
 | Question | Operations |
 |---|---|
 | [apps-depth](#apps-depth) | 22 |
-| [detection-rules](#detection-rules) | 19 |
+| [detection-rules](#detection-rules) | 20 |
 | [groups-scope](#groups-scope) | 11 |
 | [compute-helpers](#compute-helpers) | 8 |
 | [hunts-orgs](#hunts-orgs) | 8 |
@@ -361,6 +361,7 @@ Detection rules (hunt SQL and CEL): `rules` is kept for routing rules under `sou
 | `DELETE /api/v1/rules/{name}` | - | - | - | - | decide | ui 3 |  |
 | `GET /api/v1/rules/{name}` | - | - | - | - | decide | ui 3 |  |
 | `PUT /api/v1/rules/{name}` | - | - | - | - | decide | ui 3 |  |
+| `GET /api/v1/rules/{name}/executions` | - | - | - | - | decide | 0 |  |
 
 ### groups-scope
 
