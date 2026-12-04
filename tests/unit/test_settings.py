@@ -618,6 +618,45 @@ class TestEnvOverrides:
         monkeypatch.setenv("DFE_ENGINE_CLICKHOUSE_VERIFY", "")
         assert load_settings().clickhouse.secure is True
 
+    @pytest.mark.parametrize("loader", [load_settings, load_clickhouse_settings])
+    @pytest.mark.parametrize(
+        ("posture", "operator", "app_env", "production"),
+        [
+            ("production", {}, "production", True),
+            (None, {}, "production", True),
+            ("staging", {}, "production", True),
+            ("dev", {}, "dev", False),
+            ("CI", {}, "ci", False),
+            ("production", {"APP_ENV": "  "}, "production", True),
+            ("production", {"APP_ENV": "development"}, "development", False),
+            ("dev", {"APP_ENV": "production"}, "production", True),
+            ("dev", {"ENVIRONMENT": "prod"}, None, True),
+            ("production", {"ENV": "local"}, None, False),
+        ],
+    )
+    def test_the_posture_reaches_scalo_as_app_env_unless_the_operator_named_one(
+        self, monkeypatch, loader, posture, operator, app_env, production
+    ):
+        from scalo.config.config import is_production
+
+        # setenv records each variable's value first, so teardown puts back what was there.
+        for name in ("APP_ENV", "ENVIRONMENT", "ENV"):
+            monkeypatch.setenv(name, "")
+            monkeypatch.delenv(name)
+        for name, value in operator.items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.delenv("DFE_ENGINE_ENV", raising=False)
+        if posture is not None:
+            monkeypatch.setenv("DFE_ENGINE_ENV", posture)
+        monkeypatch.setenv(
+            "DFE_ENGINE_API_JWT_SECRET", "a-production-secret-at-least-32-bytes-long"
+        )
+
+        loader()
+
+        assert os.environ.get("APP_ENV") == app_env
+        assert is_production() is production
+
     def test_clickhouse_ca_cert_override_flows_to_config(self, monkeypatch):
         monkeypatch.setenv("DFE_ENGINE_CLICKHOUSE_CA_CERT", "/etc/ssl/internal-ca.pem")
         settings = load_settings()

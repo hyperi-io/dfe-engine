@@ -3041,6 +3041,7 @@ def load_settings(config_file: str | None = None) -> DFESettings:
     # Apply environment variable overrides
     env_overrides = _get_env_overrides()
     config = _deep_merge(config, env_overrides)
+    _export_app_env(config)
 
     return DFESettings(**config)
 
@@ -3071,8 +3072,30 @@ def load_clickhouse_settings(config_file: str | None = None) -> ClickHouseSettin
         if config_path.exists():
             config = _deep_merge(config, yaml_load(config_path) or {})
     config = _deep_merge(config, _get_env_overrides())
+    _export_app_env(config)
 
     return ClickHouseSettings(**(config.get("clickhouse") or {}))
+
+
+# The variables scalo reads the app environment from, in its order.
+_APP_ENV_VARS = ("APP_ENV", "ENVIRONMENT", "ENV")
+
+
+def _export_app_env(config: dict[str, Any]) -> None:
+    """Set ``APP_ENV`` from the engine's ``env``, unless one of scalo's variables is set.
+
+    scalo reads ``APP_ENV``, ``ENVIRONMENT`` or ``ENV``, never ``DFE_ENGINE_ENV``, and its
+    ``is_production`` refuses OpenBao ``skip_verify`` and a plaintext secrets cache. dev,
+    development, local, test and ci go through in lower case. Any other value is
+    production, as the engine's own guards treat it.
+
+    Args:
+        config: The merged settings, whose ``env`` key is DFE_ENGINE_ENV's value.
+    """
+    if any((os.environ.get(name) or "").strip() for name in _APP_ENV_VARS):
+        return
+    env = str(config.get("env") or DFESettings.model_fields["env"].default)
+    os.environ["APP_ENV"] = env.strip().lower() if is_dev_posture(env) else "production"
 
 
 def default_data_database() -> str:
