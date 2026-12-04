@@ -433,6 +433,8 @@ class TestProvenance:
             "config.grpc.listen",
             "config.kafka.brokers",
             "config.kafka.tls.enabled",
+            "config.kafka.tls.trust",
+            "config.kafka.tls.ca_paths",
             "config.kafka.sasl.username",
             "config.kafka.sasl.password",
             "config.kafka.sasl.mechanism",
@@ -451,6 +453,8 @@ class TestProvenance:
         assert {
             "config.kafka.brokers",
             "config.kafka.tls.enabled",
+            "config.kafka.tls.trust",
+            "config.kafka.tls.ca_paths",
             "config.kafka.sasl.username",
             "config.kafka.sasl.password",
             "config.kafka.sasl.mechanism",
