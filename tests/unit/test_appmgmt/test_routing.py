@@ -39,7 +39,7 @@ from dfe_engine.orgs.tenant_scope import tenant_ids_by_org
 from dfe_engine.services.registry import judge_config
 from dfe_engine.source.alignment import MixedConnectorTypesError
 
-from .conftest import FakeRegistry
+from .conftest import FakeRegistry, deployment
 
 # No org and no ingest credential, as a fresh deployment starts.
 NO_TENANCY = Tenancy()
@@ -529,6 +529,22 @@ class TestArchivedOnDirect:
             "default": "loader",
             "dfe-archiver": {"grpc": {"endpoint": ARCHIVER_ENDPOINT, "confirms_delivery": False}},
             "sources": {"auth": ["loader", ARCHIVER]},
+        }
+
+    def test_with_a_direct_ca_the_archiver_leg_is_tls_and_trusts_it(self):
+        # The receiver turns TLS on from the https scheme, and a tls section beside
+        # an http endpoint fails its sink build, so both move together.
+        tls_settings = deployment(
+            default="direct", bus_present=False, direct_tls_ca="/etc/dfe/tls/ca.crt"
+        )
+        registry = FakeRegistry([_matched("auth", archive=True)])
+
+        destinations = _receiver(registry, tls_settings)["destinations"]
+
+        assert destinations[ARCHIVER]["grpc"] == {
+            "endpoint": "https://dfe-archiver:6000",
+            "confirms_delivery": False,
+            "tls": {"ca_paths": ["/etc/dfe/tls/ca.crt"]},
         }
 
     def test_only_the_archiver_leg_is_declared_as_not_confirming_delivery(self, direct_settings):
