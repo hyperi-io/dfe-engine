@@ -63,7 +63,7 @@ def server_config(
 
 
 def _tls_context_factory(tls: ApiTlsSettings) -> SslContextFactory | None:
-    """uvicorn's ``ssl_context_factory`` for ``tls``, or None when it names no certificate.
+    """Return uvicorn's ``ssl_context_factory`` for ``tls``, or None when it names no certificate.
 
     The context is scalo's server context on the settings' profile, so the listener
     offers that profile's TLS versions, suites and groups and nothing else.
