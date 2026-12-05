@@ -22,9 +22,11 @@ The :func:`engine_deployment_contract` factory is the single source of truth.
 import os
 
 from scalo.deployment import (
+    BaseDistro,
     DeploymentContract,
     HealthContract,
     ImageProfile,
+    NativeDepsContract,
     OciLabels,
     PortContract,
     ResourceList,
@@ -88,13 +90,17 @@ def engine_deployment_contract() -> DeploymentContract:
         config_mount_path="",
         image_registry=os.environ.get("DFE_ENGINE_DEPLOYMENT_IMAGE_REGISTRY")
         or _DEFAULT_IMAGE_REGISTRY,
-        python_version="3.14",
-        # Digest-pinned runtime base (#106). python:3.14-slim is already
+        python_version="3.15",
+        # Digest-pinned runtime base (#106). python:3.15-slim is already
         # Debian 13 trixie. Pinned so the tag cannot float. The committed
         # Dockerfile's runtime FROM must match this literal (validate_dockerfile
         # substring check). Renovate bumps it with the Dockerfile through the
         # custom manager in renovate.json, so keep it on one line in this shape.
-        base_image="python:3.14-slim@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916788d80f04802f",
+        base_image="python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e",
+        # A google-re2 built from source links these, and a manylinux wheel bundles its own.
+        native_deps=NativeDepsContract(
+            apt_packages=["libre2-11", "libabsl20240722"], distro=BaseDistro.TRIXIE
+        ),
         entrypoint_args=["run"],
         # Env names are the ones dfe_engine.settings reads, single-underscore under the DFE_ENGINE_ prefix.
         secrets=[
