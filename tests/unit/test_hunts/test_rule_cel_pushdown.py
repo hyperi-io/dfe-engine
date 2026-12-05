@@ -130,7 +130,11 @@ CEL_TO_SQL = [
     ('is_admin ? severity == "low" : severity == "critical"', ("if(is_admin,",)),
     ("int(port_str) > 1024", ("toInt64(port_str) > 1024",)),
     ("double(score_str) >= 0.95", ("toFloat64(score_str) >= 0.95",)),
-    ("size(message) > 1000", ("length(message) > 1000",)),
+    # size() counts a string's code points, and an array's or map's entries.
+    (
+        "size(message) > 1000",
+        ("lengthUTF8(toString(message))", "JSONLength(toJSONString(message))", "> 1000"),
+    ),
     ("is_active == true && is_deleted == false", ("is_active = 1", "is_deleted = 0")),
     (
         "a > 1 && b >= 2 && c < 3 && d <= 4 && e == 5 && f != 6",

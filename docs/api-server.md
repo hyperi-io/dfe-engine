@@ -212,6 +212,8 @@ The `<table>_sigma` view projects the source's columns under Sigma field names f
 ## Interfaces
 
 - Inbound: HTTP on port 8000. The dfe CLI and dfe-ui's types are both generated from the OpenAPI specs in `openapi/`.
+- TLS on that port: set `DFE_ENGINE_API_TLS_CERT_FILE` and `DFE_ENGINE_API_TLS_KEY_FILE` and the engine serves HTTPS on scalo's TLS profile `DFE_ENGINE_API_TLS_PROFILE` (`standard` by default, `cnsa2` or `cnsa2-strict`). `DFE_ENGINE_API_TLS_CLIENT_AUTH` (`none`, `optional` or `required`) asks clients for a certificate that chains to `DFE_ENGINE_API_TLS_CA_FILES`.
+- Outbound TLS always verifies the peer certificate. A private CA for ClickHouse goes in `DFE_ENGINE_CLICKHOUSE_CA_CERT`.
 - Deploy repo: app overlays in `values/`, backing-service overlays in `infra/`, governance in `governance/`, and with GitOps on the sources in `config/sources/` and the hunts and rules in `config/hunts/` and `config/rules/`. GitHub, GitLab or the in-cluster Forgejo.
 - ClickHouse: DDL, roles and row policies. The engine is the only thing that creates ClickHouse objects.
 - Kafka: topic creation, on tiers that run Kafka.

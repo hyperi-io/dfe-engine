@@ -94,7 +94,7 @@ def refresh_applications(
     *,
     transport: httpx.BaseTransport | None = None,
     service_account: Path = SERVICE_ACCOUNT,
-    crypto_profile: CryptoProfile = CryptoProfile.PROD,
+    crypto_profile: CryptoProfile = CryptoProfile.STANDARD,
 ) -> list[str]:
     """Annotate each named Application for a hard refresh and return the ones that failed.
 
@@ -140,7 +140,7 @@ def read_application(
     *,
     transport: httpx.BaseTransport | None = None,
     service_account: Path = SERVICE_ACCOUNT,
-    crypto_profile: CryptoProfile = CryptoProfile.PROD,
+    crypto_profile: CryptoProfile = CryptoProfile.STANDARD,
 ) -> dict[str, Any] | None:
     """Return the Argo Application *name* as the Kubernetes API serves it, or None.
 

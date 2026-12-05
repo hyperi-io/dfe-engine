@@ -56,7 +56,6 @@ def ch_admin_client(settings: Any) -> Any:
         "ch_username": settings.clickhouse.username,
         "ch_password": settings.clickhouse.password,
         "ch_secure": settings.clickhouse.secure,
-        "ch_verify": settings.clickhouse.verify,
         "ch_ca_cert": settings.clickhouse.ca_cert,
     }
     return ClickHouseManager.get_instance(ch_cfg).get_clickhouse_client()._client

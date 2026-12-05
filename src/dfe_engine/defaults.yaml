@@ -8,8 +8,6 @@ clickhouse:
   password: ""
   database: "default"
   secure: true
-  # null follows SCALO_TLS_VERIFY, which verifies by default.
-  verify: null
   connections_max: 300
 
 artifactory:

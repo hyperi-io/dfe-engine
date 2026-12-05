@@ -62,7 +62,7 @@ def test_the_refresh_goes_out_on_the_settings_tls_profile(
     _wire(app, tmp_path)
     assert _deploy_vrl(client, admin_headers, "edge").status_code == 200
     app.state.settings.deployment.target = "kubernetes"
-    app.state.settings.crypto_profile = CryptoProfile.HIGHSEC
+    app.state.settings.crypto_profile = CryptoProfile.CNSA2
     profiles: list[CryptoProfile] = []
     monkeypatch.setattr(
         argo_refresh,
@@ -73,4 +73,4 @@ def test_the_refresh_goes_out_on_the_settings_tls_profile(
     _set_state(client, admin_headers, "dormant")
     _set_state(client, admin_headers, "active")
 
-    assert profiles == [CryptoProfile.HIGHSEC]
+    assert profiles == [CryptoProfile.CNSA2]

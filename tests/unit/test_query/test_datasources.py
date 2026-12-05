@@ -179,7 +179,6 @@ class TestGetRestrictedClientTls:
         settings = DFESettings(env="test")
         settings.query_views.restricted_password = "reader-pw"
         settings.clickhouse.secure = True
-        settings.clickhouse.verify = True
         settings.clickhouse.ca_cert = str(ca)
         monkeypatch.setattr("dfe_engine.settings.get_settings", lambda: settings)
 
