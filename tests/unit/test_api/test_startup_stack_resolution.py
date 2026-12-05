@@ -116,6 +116,23 @@ def test_the_registry_answers_once_startup_is_done(tmp_path: Path, registry: Fak
         _registries.clear()
 
 
+def test_the_apps_release_checks_start_in_the_background_and_follow_the_engines_switch(
+    tmp_path: Path, registry: FakeRegistry
+) -> None:
+    settings = _settings(tmp_path, registry)
+    settings.deployment.target = "kubernetes"
+    settings.stack_app_versions = {"dfe-loader": "v1.18.75"}
+    app = create_app(settings=settings)
+    try:
+        with TestClient(app, raise_server_exceptions=False):
+            _await(app.state.stack_version_report, "the stack version report never finished")
+            # tests/conftest.py turns version_check.enabled off, which stops every app's check too.
+            assert app.state.stack_version_report.result() == []
+        assert app.state.stack_version_report.done()
+    finally:
+        _registries.clear()
+
+
 def test_a_stack_the_deploy_repo_pins_is_never_looked_up(
     tmp_path: Path, registry: FakeRegistry
 ) -> None:
