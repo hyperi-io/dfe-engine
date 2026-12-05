@@ -73,12 +73,21 @@ class TestCreate:
         assert all(c in "0123456789abcdef" for c in short)
         assert key_meta.short_token == short
 
-    def test_long_token_is_32_plus_hex_chars(self, store: APIKeyStore) -> None:
+    def test_long_token_is_256_bits(self, store: APIKeyStore) -> None:
         _meta, full_key = store.create("ci-pipeline")
         parts = full_key.split("_", maxsplit=3)
         long_token = parts[3]
-        assert len(long_token) >= 32
+        assert len(long_token) == 64
         assert all(c in "0123456789abcdef" for c in long_token)
+
+    def test_existing_128_bit_token_still_verifies(self, store: APIKeyStore) -> None:
+        key_meta, _full_key = store.create("ci-pipeline")
+        old_long = "0123456789abcdef" * 2
+        old_hash = "sha384:" + hashlib.sha384(old_long.encode()).hexdigest()
+        key_file = store._keys_dir / "ci-pipeline.yaml"
+        key_file.write_text(key_file.read_text().replace(key_meta.key_hash, old_hash))
+        assert store.verify(f"dfe_ak_{key_meta.short_token}_{old_long}") is not None
+        assert store.verify(f"dfe_ak_{key_meta.short_token}_{old_long[:-1]}0") is None
 
     def test_hash_stored_with_sha384_prefix(self, store: APIKeyStore) -> None:
         key_meta, _full_key = store.create("ci-pipeline")
