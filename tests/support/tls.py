@@ -58,11 +58,17 @@ def mint_pki(directory: Path, *, p256: bool = False) -> ThrowawayPki:
     digest: hashes.HashAlgorithm = hashes.SHA256() if p256 else hashes.SHA384()
     ca_key = ec.generate_private_key(curve)
     ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "dfe-engine test CA")])
+    # X.509 strict verification wants key identifiers and key usage on every certificate.
     ca = (
         _builder(ca_name, ca_name, ca_key.public_key())
         .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .add_extension(_key_usage(cert_sign=True), critical=True)
+        .add_extension(
+            x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False
+        )
         .sign(ca_key, digest)
     )
+    authority = x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key())
     files = ThrowawayPki(
         ca_file=directory / "ca.crt",
         server_cert=directory / "server.crt",
@@ -85,6 +91,11 @@ def mint_pki(directory: Path, *, p256: bool = False) -> ThrowawayPki:
             _builder(subject, ca_name, key.public_key())
             .add_extension(names, critical=False)
             .add_extension(x509.ExtendedKeyUsage([usage]), critical=False)
+            .add_extension(_key_usage(cert_sign=False), critical=True)
+            .add_extension(authority, critical=False)
+            .add_extension(
+                x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False
+            )
             .sign(ca_key, digest)
         )
         cert_file.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
@@ -96,6 +107,20 @@ def mint_pki(directory: Path, *, p256: bool = False) -> ThrowawayPki:
             )
         )
     return files
+
+
+def _key_usage(*, cert_sign: bool) -> x509.KeyUsage:
+    return x509.KeyUsage(
+        digital_signature=not cert_sign,
+        content_commitment=False,
+        key_encipherment=False,
+        data_encipherment=False,
+        key_agreement=False,
+        key_cert_sign=cert_sign,
+        crl_sign=cert_sign,
+        encipher_only=False,
+        decipher_only=False,
+    )
 
 
 def _builder(
