@@ -4,8 +4,8 @@ import os
 import subprocess
 import sys
 import threading
-import time
 from enum import StrEnum
+from pathlib import Path
 
 import pytest
 from prometheus_client.parser import text_string_to_metric_families
@@ -363,18 +363,6 @@ class TestDeepMerge:
 class TestYamlLoadCached:
     """A cached parse is reused only while the file is demonstrably the one parsed."""
 
-    @pytest.fixture(autouse=True)
-    def _every_file_counts_as_old(self, monkeypatch):
-        # os.utime cannot move ctime back, so a test file is never old by the clock.
-        import dfe_engine.yaml_utils as yaml_utils
-
-        monkeypatch.setattr(yaml_utils, "_FRESH_FILE_NS", -1)
-
-    @staticmethod
-    def _age(path, seconds=3600):
-        old = time.time() - seconds
-        os.utime(path, (old, old))
-
     @staticmethod
     def _parses(monkeypatch):
         from ruamel.yaml import YAML
@@ -392,7 +380,6 @@ class TestYamlLoadCached:
     def test_an_unchanged_file_is_parsed_once(self, tmp_path, monkeypatch):
         path = tmp_path / "a.yaml"
         path.write_text("k: v\n", encoding="utf-8")
-        self._age(path)
         parsed = self._parses(monkeypatch)
 
         assert [yaml_load_cached(path) for _ in range(3)] == [{"k": "v"}] * 3
@@ -401,39 +388,28 @@ class TestYamlLoadCached:
     def test_a_replaced_file_of_the_same_size_is_read_again(self, tmp_path):
         path = tmp_path / "a.yaml"
         path.write_text("k: one\n", encoding="utf-8")
-        self._age(path)
         assert yaml_load_cached(path) == {"k": "one"}
 
         yaml_dump({"k": "two"}, path)
 
         assert yaml_load_cached(path) == {"k": "two"}
 
-    def test_an_in_place_edit_is_read_again(self, tmp_path):
+    @pytest.mark.parametrize("restore_mtime", [False, True], ids=["new mtime", "old mtime"])
+    def test_an_in_place_rewrite_of_the_same_size_is_read_again(self, tmp_path, restore_mtime):
         path = tmp_path / "a.yaml"
         path.write_text("k: one\n", encoding="utf-8")
-        self._age(path)
-        assert yaml_load_cached(path) == {"k": "one"}
-
-        path.write_text("k: two\n", encoding="utf-8")
-        self._age(path, 1800)
-
-        assert yaml_load_cached(path) == {"k": "two"}
-
-    def test_an_in_place_rewrite_with_its_old_mtime_put_back_is_read_again(self, tmp_path):
-        path = tmp_path / "a.yaml"
-        path.write_text("k: one\n", encoding="utf-8")
-        self._age(path)
         before = path.stat()
         assert yaml_load_cached(path) == {"k": "one"}
 
         path.write_text("k: two\n", encoding="utf-8")
-        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
-        after = path.stat()
-        assert (after.st_ino, after.st_mtime_ns, after.st_size) == (
-            before.st_ino,
-            before.st_mtime_ns,
-            before.st_size,
-        )
+        if restore_mtime:
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            after = path.stat()
+            assert (after.st_ino, after.st_mtime_ns, after.st_size) == (
+                before.st_ino,
+                before.st_mtime_ns,
+                before.st_size,
+            )
 
         assert yaml_load_cached(path) == {"k": "two"}
 
@@ -442,7 +418,6 @@ class TestYamlLoadCached:
 
         path = tmp_path / "a.yaml"
         path.write_text("k: " + "x" * yaml_utils._PARSED_MAX_FILE_BYTES + "\n", encoding="utf-8")
-        self._age(path)
         parsed = self._parses(monkeypatch)
 
         yaml_load_cached(path)
@@ -484,19 +459,22 @@ class TestYamlLoadCached:
 
         assert len(yaml_utils._parsed) == 4
 
-    def test_a_file_replaced_during_the_parse_is_not_kept(self, tmp_path, monkeypatch):
+    def test_a_file_that_grows_past_the_limit_after_the_size_check_is_not_kept(
+        self, tmp_path, monkeypatch
+    ):
         import dfe_engine.yaml_utils as yaml_utils
 
         path = tmp_path / "a.yaml"
         path.write_text("k: small\n", encoding="utf-8")
-        load = yaml_utils.yaml_load
+        big = "k: " + "x" * yaml_utils._PARSED_MAX_FILE_BYTES + "\n"
+        read_bytes = Path.read_bytes
 
-        def replace_then_load(source):
-            yaml_dump({"k": "x" * 100}, path)
-            return load(source)
+        def grow_then_read(self):
+            self.write_text(big, encoding="utf-8")
+            return read_bytes(self)
 
-        monkeypatch.setattr(yaml_utils, "yaml_load", replace_then_load)
-        assert yaml_load_cached(path) == {"k": "x" * 100}
+        monkeypatch.setattr(Path, "read_bytes", grow_then_read)
+        assert yaml_load_cached(path) == {"k": "x" * yaml_utils._PARSED_MAX_FILE_BYTES}
 
         assert str(path) not in yaml_utils._parsed
 
@@ -514,23 +492,9 @@ class TestYamlLoadCached:
         assert first["m49"] == {"a": 1, "b": 2}
         assert parsed == [str(path)] * 2
 
-    def test_a_recently_written_file_is_never_kept(self, tmp_path, monkeypatch):
-        import dfe_engine.yaml_utils as yaml_utils
-
-        monkeypatch.setattr(yaml_utils, "_FRESH_FILE_NS", 2_000_000_000)
-        path = tmp_path / "a.yaml"
-        path.write_text("k: v\n", encoding="utf-8")
-        parsed = self._parses(monkeypatch)
-
-        yaml_load_cached(path)
-        yaml_load_cached(path)
-
-        assert parsed == [str(path)] * 2
-
     def test_a_caller_cannot_change_what_the_next_caller_gets(self, tmp_path):
         path = tmp_path / "a.yaml"
         path.write_text("k: [1, 2]\n", encoding="utf-8")
-        self._age(path)
 
         first = yaml_load_cached(path)
         first["k"].append(3)
@@ -545,7 +509,6 @@ class TestYamlLoadCached:
     def test_a_removed_file_is_not_served_from_the_cache(self, tmp_path):
         path = tmp_path / "a.yaml"
         path.write_text("k: v\n", encoding="utf-8")
-        self._age(path)
         yaml_load_cached(path)
 
         path.rename(tmp_path / "moved.yaml")
@@ -558,8 +521,7 @@ class TestYamlLoadCached:
 
         path = tmp_path / "a.yaml"
         path.write_text("k: [unclosed\n", encoding="utf-8")
-        self._age(path)
 
         for _ in range(2):
-            with pytest.raises(YAMLError):
+            with pytest.raises(YAMLError, match=str(path)):
                 yaml_load_cached(path)

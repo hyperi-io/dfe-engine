@@ -13,6 +13,7 @@ they catch drift between the contract and committed artefacts before CI does.
 """
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,7 @@ import pytest
 from dfe_engine.deployment_contract import engine_deployment_contract
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
+DOCKERFILE = PROJECT_ROOT / "Dockerfile"
 
 # Where _get_env_overrides() puts each Secret-fed variable the contract names.
 _OVERRIDE_PATHS = {
@@ -45,6 +47,29 @@ _SERVICE_PASSWORDS = {
 
 def _secret_env_vars() -> list[str]:
     return [env.env_var for group in engine_deployment_contract().secrets for env in group.env_vars]
+
+
+def _selected_python() -> str:
+    """The major.minor Python `.python-version` selects."""
+    pinned = (PROJECT_ROOT / ".python-version").read_text(encoding="utf-8").strip()
+    return ".".join(pinned.split(".")[:2])
+
+
+def _stage_images() -> dict[str, str]:
+    """Each named stage's base image in the committed Dockerfile, ARG defaults expanded."""
+    args: dict[str, str] = {}
+    stages: dict[str, str] = {}
+    for line in DOCKERFILE.read_text(encoding="utf-8").splitlines():
+        words = line.split()
+        if words[:1] == ["ARG"] and "=" in line:
+            name, _, value = line[len("ARG ") :].partition("=")
+            args[name.strip()] = value.strip()
+        elif words[:1] == ["FROM"] and len(words) == 4 and words[2].upper() == "AS":
+            image = words[1]
+            for name, value in args.items():
+                image = image.replace(f"${{{name}}}", value)
+            stages[words[3]] = image
+    return stages
 
 
 # ---------------------------------------------------------------------------
@@ -224,8 +249,24 @@ class TestCommittedArtefactDrift:
     def test_committed_dockerfile_matches_contract(self) -> None:
         from scalo.deployment import validate_dockerfile
 
-        mismatches = validate_dockerfile(engine_deployment_contract(), PROJECT_ROOT / "Dockerfile")
+        mismatches = validate_dockerfile(engine_deployment_contract(), DOCKERFILE)
         assert mismatches == [], f"committed Dockerfile drifted from contract: {mismatches}"
+
+    @pytest.mark.parametrize("stage", ["builder", "runtime"])
+    def test_stage_python_is_the_selected_python(self, stage: str) -> None:
+        # Digest pins can't follow .python-version at build time, so a version bump has to move each tag.
+        image = _stage_images()[stage]
+        found = re.search(r"python:?(\d+\.\d+)", image)
+        assert found, f"the {stage} stage's image {image} names no Python version"
+        assert found.group(1) == _selected_python()
+
+    def test_contract_python_is_the_selected_python(self) -> None:
+        assert engine_deployment_contract().python_version == _selected_python()
+
+    def test_runtime_stage_installs_the_contract_packages(self) -> None:
+        runtime = DOCKERFILE.read_text(encoding="utf-8").split(" AS runtime", 1)[1]
+        missing = set(engine_deployment_contract().native_deps.apt_packages) - set(runtime.split())
+        assert not missing, f"the runtime stage does not install {sorted(missing)}"
 
 
 # ---------------------------------------------------------------------------

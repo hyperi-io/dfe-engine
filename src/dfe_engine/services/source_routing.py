@@ -674,6 +674,8 @@ def compile_receiver_destinations(registry: SourceReader, settings: Any) -> Dest
                 "endpoint": archiver_endpoint(settings),
                 "confirms_delivery": False,
             }
+            if ca := settings.transport.direct_tls_ca:
+                named[ARCHIVER_SERVICE]["tls"] = {"ca_paths": [ca]}
             destination = [LOADER_DESTINATION, ARCHIVER_SERVICE]
 
         if not has_receiver_rule(source):

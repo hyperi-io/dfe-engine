@@ -13,8 +13,8 @@ API keys use a prefix+short_token+long_token format:
     dfe_ak_{short_token}_{long_token}
 
 - short_token: 8 hex chars stored plaintext for O(1) file lookup
-- long_token:  32 hex chars stored as a SHA-384 hash ("sha384:{hex}", CNSA;
-  pre-existing "sha256:" keys still verify)
+- long_token:  64 hex chars (256 bits) stored as a SHA-384 hash ("sha384:{hex}",
+  CNSA). Existing "sha256:" keys and 32-char tokens still verify.
 
 The full key is shown exactly once -- at creation time. Only the hash is
 persisted on disk. There is no way to reconstruct the full key from
@@ -44,7 +44,7 @@ from dfe_engine.yaml_utils import yaml_dump, yaml_load
 
 _KEY_PREFIX = "dfe_ak"
 _SHORT_BYTES = 4  # 4 bytes -> 8 hex chars
-_LONG_BYTES = 16  # 16 bytes -> 32 hex chars
+_LONG_BYTES = 32  # 32 bytes -> 64 hex chars, 256-bit secret
 
 
 def parse_expiry(value: str) -> datetime:
