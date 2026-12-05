@@ -1207,10 +1207,12 @@ class TestTransportMesh:
 
         monkeypatch.setenv("DFE_ENGINE_MESH_ENABLED", "true")
         monkeypatch.setenv("DFE_ENGINE_MESH_NAMESPACE", "envoy-gateway-system")
+        monkeypatch.setenv("DFE_ENGINE_DIRECT_TLS_CA", "/etc/dfe/tls/ca.crt")
         overrides = _get_env_overrides()
 
         assert overrides["transport"]["mesh_enabled"] is True
         assert overrides["transport"]["mesh_namespace"] == "envoy-gateway-system"
+        assert overrides["transport"]["direct_tls_ca"] == "/etc/dfe/tls/ca.crt"
 
 
 class TestGitopsMode:

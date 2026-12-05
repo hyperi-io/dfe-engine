@@ -13,7 +13,6 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 from ruamel.yaml import YAML
 
-from dfe_engine import yaml_utils
 from dfe_engine.api.deps import _registries
 from dfe_engine.auth import breakglass
 from dfe_engine.auth.accounts import Account
@@ -552,8 +551,6 @@ def test_setup_status_does_not_reparse_unchanged_account_files(tmp_path, monkeyp
                 app.state.oidc_provider_registry.create(
                     f"idp{n:02d}", OIDCProvider(enabled=n % 2 == 0, issuer=f"https://idp{n}")
                 )
-            # The files were written moments ago, and os.utime cannot age their ctime.
-            monkeypatch.setattr(yaml_utils, "_FRESH_FILE_NS", -1)
             warm = client.get("/api/v1/auth/setup-status").json()
             assert warm["initial_setup"]["complete"] is True
 

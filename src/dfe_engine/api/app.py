@@ -983,10 +983,10 @@ def create_app(
     # stashes the OAuth state + nonce in request.session across the login/callback
     # redirect. Keyed by session_secret (>= jwt_secret's 32-byte floor when it
     # falls back). Not used by any other request path.
-    from starlette.middleware.sessions import SessionMiddleware
+    from dfe_engine.auth.oidc.session import Sha384SessionMiddleware
 
     app.add_middleware(
-        SessionMiddleware,
+        Sha384SessionMiddleware,
         secret_key=settings.api.session_secret or settings.api.jwt_secret,
         same_site="lax",
         https_only=not is_dev_posture(settings.env),

@@ -193,7 +193,7 @@ durations -- a test job that "passed" in 0s did not run.
 | Treat this as an internal tool | Code to the injected config and interface | It is a PRODUCT other organisations deploy. Env-specifics -- cluster refs, cred paths, a deployment's hosts -- belong in that deployment's private config repo, never here. |
 | Hand-edit compiled routing | Change the Source | Receiver and loader routing is derived, so the API reports a hand edit as DRIFT and re-syncs over it. |
 | Mock a backing service | testcontainers, a running one | No mocks as proof. `pass` and `TODO` are not functionality. |
-| `from typing import List, Dict, Optional` | `list[str]`, `str \| None` | Built-in generics, and `requires-python = ">=3.14"`. |
+| `from typing import List, Dict, Optional` | `list[str]`, `str \| None` | Built-in generics, and `requires-python = ">=3.15"`. |
 | `datetime.utcnow()` | `datetime.now(UTC)` | Deprecated since 3.12. |
 | stdlib `logging` | `from scalo.logger import logger` | House rule, so every service emits one structured JSON format. |
 | Raw `httpx` with hand-rolled retry | `scalo.http.HttpClient` | House rule. Importing httpx for its exception and response TYPES is correct and expected. |

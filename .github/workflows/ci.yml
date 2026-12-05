@@ -45,6 +45,7 @@ permissions:
   issues: write
   pull-requests: write
   packages: write
+  id-token: write
 
 jobs:
   ci:
@@ -54,8 +55,8 @@ jobs:
       from-head: ${{ inputs.from-head || '' }}
       bump: ${{ inputs.bump || 'auto' }}
       test-tier: ${{ inputs.test-tier || 'core' }}
-      # The producer-contract pin checks read GitHub. Anonymous calls from shared runners hit the rate limit.
-      test-github-token: true
+      # The producer-contract pin checks read the private DFE repos, so they need the org read token.
+      test-github-token: org
     # Least privilege: pass only the secrets python-ci.yml declares and this repo can supply, never `inherit`.
     secrets:
       HYPERCI_BLOCKED_WORDS: ${{ secrets.HYPERCI_BLOCKED_WORDS }}
