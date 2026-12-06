@@ -79,7 +79,7 @@ def local_server():
             def do_GET(self):
                 authorization = self.headers.get("Authorization")
                 seen.append(authorization)
-                self.send_response(status(authorization) if callable(status) else status)
+                self.send_response(status if isinstance(status, int) else status(authorization))
                 self.end_headers()
                 self.wfile.write(body)
 
