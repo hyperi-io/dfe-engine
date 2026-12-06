@@ -133,7 +133,6 @@ def test_ch_params_maps_settings_fields():
     settings.clickhouse.username = "dfe"
     settings.clickhouse.password = "secret"
     settings.clickhouse.secure = True
-    settings.clickhouse.verify = False
 
     assert cli._ch_params(settings) == {
         "host": "ch.internal",
@@ -141,7 +140,7 @@ def test_ch_params_maps_settings_fields():
         "username": "dfe",
         "password": "secret",
         "secure": True,
-        "verify": False,
+        "verify": True,
     }
 
 

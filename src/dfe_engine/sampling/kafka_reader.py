@@ -22,6 +22,10 @@ non-committing consumer groups so sampling never disturbs real offsets.
 
 from typing import Any
 
+from scalo.kafka.config import merge_config
+from scalo.kafka.openssl_floor import apply as apply_tls_floor
+from scalo.kafka.openssl_floor import build_client
+
 from .models import SamplerError
 
 
@@ -59,15 +63,15 @@ def read_recent(
             "Kafka sampling needs confluent-kafka (already a dfe-engine dependency)."
         ) from exc
 
-    consumer = Consumer(
-        {
-            **conf,
-            "group.id": f"dfe-sampler-{group_suffix}",
-            "enable.auto.commit": False,
-            "enable.partition.eof": True,
-            "auto.offset.reset": "latest",
-        }
-    )
+    consumer_conf = {
+        **conf,
+        "group.id": f"dfe-sampler-{group_suffix}",
+        "enable.auto.commit": False,
+        "enable.partition.eof": True,
+        "auto.offset.reset": "latest",
+    }
+    # build_client sets librdkafka's TLS floor before the process's first TLS client.
+    consumer = build_client(Consumer, merge_config(consumer_conf, {}))
     try:
         meta = consumer.list_topics(topic, timeout=metadata_timeout)
         tmeta = meta.topics.get(topic)
@@ -136,8 +140,12 @@ def build_source(conf: dict[str, Any], topic: str, *, max_messages: int, group_s
     """A bounded logreducer ``KafkaSource`` over ``topic`` (earliest, no commit)."""
     from logreducer.kafka import KafkaSource
 
+    merged = merge_config(conf, {})
+    # KafkaSource builds its own consumer, so the TLS floor is set before it does.
+    if merged.tls_floor is not None:
+        apply_tls_floor(merged.tls_floor)
     return KafkaSource(
-        conf,
+        merged,
         group_id=f"dfe-sampler-{group_suffix}",
         topics=topic,
         max_messages=max_messages,

@@ -36,7 +36,6 @@ def _manager_cfg(ch_params: dict) -> dict:
         "ch_username": ch_params.get("username"),
         "ch_password": ch_params.get("password", ""),
         "ch_secure": ch_params.get("secure", False),
-        "ch_verify": False,
     }
 
 

@@ -10,18 +10,27 @@
 
 # --- Builder stage ---
 # Trixie in both stages, so the runtime glibc is never older than the builder's.
-ARG BUILDER_IMAGE=ghcr.io/astral-sh/uv:python3.14-trixie-slim@sha256:d8e732839dfc4225a1ff698803b478b2223c05636c055d3add41ab9dbec0f315
+ARG BUILDER_IMAGE=ghcr.io/astral-sh/uv:python3.15-trixie-slim@sha256:3ee10471b12b57f6f86d03f68c44fbd4bb8d5540efa25ab3b89159e1216b1a70
 FROM ${BUILDER_IMAGE} AS builder
+
+# Compilers and headers for the sdists uv builds when no wheel matches this Python.
+# hadolint ignore=DL3008
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc g++ libabsl-dev libre2-dev pybind11-dev \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
 # Compile .pyc once here rather than on every cold start.
 ENV UV_COMPILE_BYTECODE=1
 
-# Dependencies first, so a source edit does not reinstall them. UV_NO_BUILD=1
-# fails a dependency with no wheel, and only here: uv builds the project itself.
+# Dependencies first, so a source edit does not reinstall them. UV_NO_BUILD=1 fails a
+# dependency with no wheel, and only here: uv builds the project itself. google-re2 and
+# lz4 then take a wheel when one matches this Python, else uv builds the sdist.
 COPY pyproject.toml uv.lock README.md ./
-RUN UV_NO_BUILD=1 uv sync --frozen --no-dev --no-install-project
+RUN UV_NO_BUILD=1 uv sync --frozen --no-dev --no-install-project \
+        --no-install-package google-re2 --no-install-package lz4 \
+    && uv sync --frozen --no-dev --no-install-project
 
 COPY src/ src/
 RUN uv sync --frozen --no-dev
@@ -36,7 +45,7 @@ RUN /app/.venv/bin/python -c \
 
 # --- Runtime stage ---
 # A literal, not an ARG: test_contract.py matches `FROM <base>` as written.
-FROM python:3.14-slim@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916788d80f04802f AS runtime
+FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e AS runtime
 
 LABEL org.opencontainers.image.title="dfe-engine"
 LABEL org.opencontainers.image.description="DFE Engine -- REST API and config control plane"
@@ -45,9 +54,10 @@ LABEL org.opencontainers.image.licenses="BUSL-1.1"
 LABEL io.hyperi.profile="production"
 
 # Unpinned on purpose: trixie point releases drop superseded versions, so a pin breaks the next rebuild.
+# A source-built google-re2 links libre2-11 and libabsl20240722, the contract's native_deps.
 # hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl netcat-openbsd iputils-ping \
+    ca-certificates curl netcat-openbsd iputils-ping libre2-11 libabsl20240722 \
     && rm -rf /var/lib/apt/lists/*
 ARG OCI_SOURCE=""
 ARG OCI_REVISION=""

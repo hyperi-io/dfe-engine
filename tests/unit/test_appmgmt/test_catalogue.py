@@ -215,10 +215,19 @@ class TestShippedManifest:
 
         assert not undeliverable
 
-    def test_the_loader_endpoint_is_the_one_the_charts_render(self):
-        assert catalogue.push_endpoint(catalogue.descriptor("dfe-loader"), "") == (
-            "http://dfe-loader:6000"
-        )
+    @pytest.mark.parametrize(
+        ("mesh_namespace", "tls", "expected"),
+        [
+            ("", False, "http://dfe-loader:6000"),
+            ("", True, "https://dfe-loader:6000"),
+            ("dfe", False, "http://dfe-loader-mesh.dfe.svc.cluster.local:6000"),
+            ("dfe", True, "https://dfe-loader-mesh.dfe.svc.cluster.local:6000"),
+        ],
+    )
+    def test_the_loader_endpoint_is_the_one_the_charts_render(self, mesh_namespace, tls, expected):
+        loader = catalogue.descriptor("dfe-loader")
+
+        assert catalogue.push_endpoint(loader, "", mesh_namespace, tls=tls) == expected
 
     def test_the_manifest_declares_how_a_pool_behind_a_listener_is_addressed(self):
         # Both names are substituted, so neither the deployment's namespace nor

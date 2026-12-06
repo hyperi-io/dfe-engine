@@ -5,7 +5,7 @@
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
-"""A real uvicorn server for one request, and the access lines uvicorn writes for it.
+"""A real uvicorn server for a test, and the access lines uvicorn writes.
 
 ``uvicorn.access`` is left as scalo's ``setup()`` leaves it: no handler of its own,
 propagating to the root, where scalo's sink sits. uvicorn writes its access line only
@@ -57,15 +57,15 @@ def uvicorn_access_lines() -> Generator[list[str]]:
         access.setLevel(saved[2])
 
 
-def serve_once(config_for: Callable[[int], uvicorn.Config], path: str) -> int:
-    """Serve one GET of *path* through a real uvicorn server, then stop it.
+@contextmanager
+def running_server(config_for: Callable[[int], uvicorn.Config]) -> Generator[int]:
+    """Run a real uvicorn server on a free loopback port for the block, then stop it.
 
     Args:
         config_for: Builds the server's config for the port it listens on.
-        path: The request path.
 
-    Returns:
-        The response status.
+    Yields:
+        The port.
     """
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.bind(("127.0.0.1", 0))
@@ -79,8 +79,22 @@ def serve_once(config_for: Callable[[int], uvicorn.Config], path: str) -> int:
             time.sleep(0.05)
         if not server.started:
             raise RuntimeError("uvicorn did not start within 10s")
-        return httpx.get(f"http://127.0.0.1:{port}{path}").status_code
+        yield port
     finally:
         server.should_exit = True
         thread.join(10.0)
         listener.close()
+
+
+def serve_once(config_for: Callable[[int], uvicorn.Config], path: str) -> int:
+    """Serve one GET of *path* through a real uvicorn server, then stop it.
+
+    Args:
+        config_for: Builds the server's config for the port it listens on.
+        path: The request path.
+
+    Returns:
+        The response status.
+    """
+    with running_server(config_for) as port:
+        return httpx.get(f"http://127.0.0.1:{port}{path}").status_code

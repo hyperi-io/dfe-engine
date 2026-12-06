@@ -8,15 +8,28 @@
 """The uvicorn server ``dfe-engine run`` serves on."""
 
 import os
+import ssl
+from collections.abc import Callable
 from types import FrameType
 from typing import Any, override
 
 import uvicorn
+from scalo.crypto import server_ssl_context
 
+from dfe_engine.settings import ApiTlsSettings
 from dfe_engine.startup_stop import main_thread_waiting
 
+type SslContextFactory = Callable[[uvicorn.Config, Callable[[], ssl.SSLContext]], ssl.SSLContext]
 
-def server_config(app: Any, *, host: str, port: int, proxy_headers: bool = False) -> uvicorn.Config:
+
+def server_config(
+    app: Any,
+    *,
+    host: str,
+    port: int,
+    proxy_headers: bool = False,
+    tls: ApiTlsSettings | None = None,
+) -> uvicorn.Config:
     """The uvicorn config every server on the engine image serves its app with.
 
     uvicorn's access line is off because it writes the request path, values and all.
@@ -30,6 +43,8 @@ def server_config(app: Any, *, host: str, port: int, proxy_headers: bool = False
         proxy_headers: Let uvicorn read the client and scheme from a forwarding peer.
             Off for the engine API, whose app resolves them from
             ``api.forwarded_allow_ips`` itself.
+        tls: The listener's TLS settings. HTTPS when they name a certificate and key,
+            plain HTTP otherwise.
 
     Returns:
         The config, with uvicorn's loggers left on scalo's handlers.
@@ -43,7 +58,30 @@ def server_config(app: Any, *, host: str, port: int, proxy_headers: bool = False
         log_config=None,
         access_log=False,
         proxy_headers=proxy_headers,
+        ssl_context_factory=_tls_context_factory(tls) if tls is not None else None,
     )
+
+
+def _tls_context_factory(tls: ApiTlsSettings) -> SslContextFactory | None:
+    """Return uvicorn's ``ssl_context_factory`` for ``tls``, or None when it names no certificate.
+
+    The context is scalo's server context on the settings' profile, so the listener
+    offers that profile's TLS versions, suites and groups and nothing else.
+    """
+    cert_file, key_file = tls.cert_file, tls.key_file
+    if not (cert_file and key_file):
+        return None
+
+    def build(_config: uvicorn.Config, _default: Callable[[], ssl.SSLContext]) -> ssl.SSLContext:
+        return server_ssl_context(
+            tls.profile,
+            cert_file=cert_file,
+            key_file=key_file,
+            ca_files=tls.ca_files,
+            client_auth=tls.client_auth,
+        )
+
+    return build
 
 
 class DaemonServer(uvicorn.Server):

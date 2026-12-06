@@ -78,7 +78,7 @@ def _ch_params(settings: DFESettings) -> dict[str, Any]:
     ca_cert the integration ``ch_client`` fixture builds a client from.
     """
     ch = settings.clickhouse
-    tls = resolve_clickhouse_tls(secure=ch.secure, verify=ch.verify, ca_cert=ch.ca_cert)
+    tls = resolve_clickhouse_tls(secure=ch.secure, ca_cert=ch.ca_cert)
     return {
         "host": ch.host,
         "port": ch.port,

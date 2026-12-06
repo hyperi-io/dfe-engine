@@ -248,11 +248,17 @@ def _mesh_namespace(settings: DFESettings) -> str:
     return transport.mesh_namespace if transport.mesh_enabled else ""
 
 
+def _push_endpoint(app: AppDescriptor, instance: str, settings: DFESettings) -> str:
+    """This deployment's address for *app*'s push listener: mesh or Service, TLS or not."""
+    return catalogue.push_endpoint(
+        app, instance, _mesh_namespace(settings), tls=bool(settings.transport.direct_tls_ca)
+    )
+
+
 def _resolve_transform(
     source: Source,
     transport: SourceTransport,
     apps: dict[str, AppDescriptor],
-    mesh_namespace: str,
     settings: DFESettings,
 ) -> FlowTransform | None:
     transform = source.transform
@@ -288,7 +294,7 @@ def _resolve_transform(
         app=service,
         instance=catalogue.instance_name(app, source.source),
         variant=transform.variant,
-        endpoint=None if on_bus else catalogue.push_endpoint(app, source.source, mesh_namespace),
+        endpoint=None if on_bus else _push_endpoint(app, source.source, settings),
         topics=topics if on_bus else None,
         group=catalogue.transform_group(app, source.source) if on_bus else None,
     )
@@ -350,7 +356,7 @@ def loader_endpoint(
     fronts it the same way.
     """
     apps = catalogue_apps if catalogue_apps is not None else catalogue.APP_CATALOGUE
-    return catalogue.push_endpoint(apps[LOADER_SERVICE], "", _mesh_namespace(settings))
+    return _push_endpoint(apps[LOADER_SERVICE], "", settings)
 
 
 def archiver_endpoint(
@@ -362,7 +368,7 @@ def archiver_endpoint(
     receiver's destination set names it once whatever the source.
     """
     apps = catalogue_apps if catalogue_apps is not None else catalogue.APP_CATALOGUE
-    return catalogue.push_endpoint(apps[ARCHIVER_SERVICE], "", _mesh_namespace(settings))
+    return _push_endpoint(apps[ARCHIVER_SERVICE], "", settings)
 
 
 def _resolve_loader_output(
@@ -466,7 +472,7 @@ def resolve_flow(
     transport = _resolve_transport(source, settings)
     _check_archive(source, transport, apps)
 
-    transform = _resolve_transform(source, transport, apps, _mesh_namespace(settings), settings)
+    transform = _resolve_transform(source, transport, apps, settings)
     return SourceFlow(
         source=source.source,
         transport=transport,

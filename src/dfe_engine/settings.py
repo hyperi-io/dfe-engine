@@ -40,6 +40,28 @@ def _inherited_header_type() -> str:
     return DEFAULT_HEADER_TYPE
 
 
+_CLICKHOUSE_VERIFY_REMOVED = (
+    "{name} is removed: the ClickHouse server certificate is always verified. "
+    "Delete it. A private CA goes in DFE_ENGINE_CLICKHOUSE_CA_CERT"
+)
+
+# Each removed TLS variable and what to do instead. A deploy that still sets one fails the load.
+_REMOVED_TLS_ENV = {
+    "DFE_ENGINE_CLICKHOUSE_VERIFY": _CLICKHOUSE_VERIFY_REMOVED.format(
+        name="DFE_ENGINE_CLICKHOUSE_VERIFY"
+    ),
+    "DFE_ENGINE_TLS_VERIFY": (
+        "DFE_ENGINE_TLS_VERIFY is removed: certificate verification is always on. Delete it. "
+        "A private CA goes in the bundle SSL_CERT_FILE names, or in "
+        "DFE_ENGINE_CLICKHOUSE_CA_CERT for ClickHouse"
+    ),
+    "DFE_ENGINE_TLS_ALLOW_WEAK": (
+        "DFE_ENGINE_TLS_ALLOW_WEAK is removed: no TLS profile goes below TLS 1.2. Delete it. "
+        "A peer with no TLS 1.3 needs scalo's tls.profiles.standard.allow_tls12"
+    ),
+}
+
+
 class ClickHouseCloudSettings(BaseModel):
     """ClickHouse Cloud service-lifecycle config (CONTROL PLANE, opt-in).
 
@@ -153,14 +175,11 @@ class ClickHouseSettings(BaseModel):
             "broken are different answers."
         ),
     )
-    secure: bool = Field(default=True)
-    verify: bool | None = Field(
-        default=None,
+    secure: bool = Field(
+        default=True,
         description=(
-            "Verify the ClickHouse server certificate. None (default) follows the "
-            "SCALO_TLS_VERIFY escape valve - i.e. verify ON unless the whole "
-            "environment disables it; DFE_ENGINE_CLICKHOUSE_VERIFY overrides per-CH "
-            "(set false for self-signed dev/test infra)."
+            "Connect over HTTPS, which always verifies the server certificate "
+            "(DFE_ENGINE_CLICKHOUSE_SECURE). A private CA goes in ca_cert."
         ),
     )
     ca_cert: str | None = Field(
@@ -211,6 +230,13 @@ class ClickHouseSettings(BaseModel):
             "resilience.budget_seconds."
         ),
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _verify_is_removed(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "verify" in data:
+            raise ValueError(_CLICKHOUSE_VERIFY_REMOVED.format(name="clickhouse.verify"))
+        return data
 
     @field_validator("platform")
     @classmethod
@@ -766,6 +792,13 @@ class TransportSettings(BaseModel):
     mesh_namespace: str = Field(
         default="",
         description="Namespace holding those listeners; the address shape is the app manifest's",
+    )
+    direct_tls_ca: str = Field(
+        default="",
+        description=(
+            "CA file the direct transport's listeners are signed by. Set, every compiled "
+            "push endpoint is https:// and its client tls section trusts this file"
+        ),
     )
 
     def available(self) -> set[str]:
@@ -1984,11 +2017,56 @@ def e2e_routes_enabled(settings: DFESettings) -> bool:
     return bool(settings.e2e_server) and is_dev_posture(settings.env)
 
 
+class ApiTlsSettings(BaseModel):
+    """TLS on the API listener, in the names of scalo-rs's ``ServerTlsConfig``.
+
+    The API serves HTTPS on its port when ``cert_file`` and ``key_file`` are both set,
+    and plain HTTP when neither is.
+
+    Attributes:
+        profile: scalo TLS profile of the listener (DFE_ENGINE_API_TLS_PROFILE).
+        cert_file: PEM certificate chain, leaf first (DFE_ENGINE_API_TLS_CERT_FILE).
+        key_file: PEM private key (DFE_ENGINE_API_TLS_KEY_FILE).
+        ca_files: PEM CA files a client certificate must chain to
+            (DFE_ENGINE_API_TLS_CA_FILES, comma-separated).
+        client_auth: none, optional or required (DFE_ENGINE_API_TLS_CLIENT_AUTH).
+    """
+
+    profile: CryptoProfile = Field(default=CryptoProfile.STANDARD)
+    cert_file: str | None = Field(default=None)
+    key_file: str | None = Field(default=None)
+    ca_files: list[str] = Field(default_factory=list)
+    client_auth: Literal["none", "optional", "required"] = Field(default="none")
+
+    @model_validator(mode="after")
+    def _complete(self) -> ApiTlsSettings:
+        if bool(self.cert_file) != bool(self.key_file):
+            raise ValueError(
+                "api.tls needs both cert_file and key_file "
+                "(DFE_ENGINE_API_TLS_CERT_FILE, DFE_ENGINE_API_TLS_KEY_FILE), or neither"
+            )
+        if self.client_auth != "none" and not (self.enabled and self.ca_files):
+            raise ValueError(
+                f"api.tls.client_auth {self.client_auth} needs cert_file, key_file and "
+                "ca_files (DFE_ENGINE_API_TLS_CA_FILES)"
+            )
+        return self
+
+    @property
+    def enabled(self) -> bool:
+        """True when the listener serves HTTPS."""
+        return bool(self.cert_file and self.key_file)
+
+
 class APISettings(BaseModel):
     """API server settings."""
 
     host: str = Field(default="0.0.0.0", description="API server bind address")  # noqa: S104
     port: int = Field(default=8000, description="API server port")
+    tls: ApiTlsSettings = Field(
+        default_factory=ApiTlsSettings,
+        description="TLS on the API port. Unset serves plain HTTP.",
+    )
     cors_origins: list[str] = Field(
         default_factory=list,
         description=(
@@ -2365,6 +2443,18 @@ class DFESettings(BaseModel):
             "an image no stack manifest names stops any stack matching."
         ),
     )
+    stack_app_versions: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "App name to version for every app the stack ships, as a JSON object in "
+            "DFE_ENGINE_STACK_APP_VERSIONS. On Kubernetes the chart sets it and turns each "
+            "app's release check off, because the apps have no internet egress. The "
+            "engine makes one check per app the deploy repo deploys, unless the engine's "
+            "version_check.enabled is false, and a version the deploy repo pins wins. Empty "
+            "means no checks on the apps' behalf, which is Docker, where each app checks "
+            "for itself."
+        ),
+    )
     stack_manifest_repository: str = Field(
         default="ghcr.io/hyperi-io/dfe-stack-manifest",
         description=(
@@ -2416,13 +2506,11 @@ class DFESettings(BaseModel):
         ),
     )
     crypto_profile: CryptoProfile = Field(
-        default=CryptoProfile.PROD,
+        default=CryptoProfile.STANDARD,
         description=(
             "TLS profile of the engine's outbound HTTPS clients: the OIDC providers and "
-            "the Argo refresh. 'prod' is a TLS 1.2 floor, 'highsec' TLS 1.3 only with "
-            "post-quantum key exchange, 'devtest' prod algorithms with quieter warnings. "
-            "SCALO_TLS_VERIFY and SCALO_TLS_ALLOW_WEAK still apply. "
-            "DFE_ENGINE_CRYPTO_PROFILE."
+            "the Argo refresh. scalo's standard (default), cnsa2 or cnsa2-strict. Every "
+            "profile verifies the peer certificate. DFE_ENGINE_CRYPTO_PROFILE."
         ),
     )
     feature_flags: dict[str, bool] = Field(
@@ -2609,6 +2697,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_KAFKA_TOPIC_COMPRESSION_TYPE": "kafka.topic_compression_type",
             "DFE_ENGINE_TRANSPORT_DEFAULT": "transport.default",
             "DFE_ENGINE_MESH_NAMESPACE": "transport.mesh_namespace",
+            "DFE_ENGINE_DIRECT_TLS_CA": "transport.direct_tls_ca",
             "DFE_ENGINE_STORAGE_TYPE": "storage.type",
             "DFE_ENGINE_STORAGE_PATH": "storage.path",
             "DFE_ENGINE_S3_REGION": "storage.s3_region",
@@ -2667,6 +2756,9 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_UI_VERSION": "ui_version",
             "DFE_ENGINE_ENV": "env",
             "DFE_ENGINE_CRYPTO_PROFILE": "crypto_profile",
+            "DFE_ENGINE_API_TLS_PROFILE": "api.tls.profile",
+            "DFE_ENGINE_API_TLS_CERT_FILE": "api.tls.cert_file",
+            "DFE_ENGINE_API_TLS_KEY_FILE": "api.tls.key_file",
         },
     ),
     (
@@ -2778,7 +2870,6 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
         {
             "DFE_ENGINE_CLICKHOUSE_BOOTSTRAP_TABLES": "clickhouse.bootstrap_tables",
             "DFE_ENGINE_CLICKHOUSE_SECURE": "clickhouse.secure",
-            "DFE_ENGINE_CLICKHOUSE_VERIFY": "clickhouse.verify",
             "DFE_ENGINE_CLICKHOUSE_CLOUD_AUTOWAKE": "clickhouse.cloud.autowake",
             "DFE_ENGINE_HUNTS_SAFE_HORIZON": "hunts.safe_horizon",
             "DFE_ENGINE_DETECTION_GUARD_ENABLED": "hunts.detection_guard.enabled",
@@ -2844,6 +2935,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_DEPLOYMENT_TARGET": "deployment.target",
             "DFE_ENGINE_GITOPS_MODE": "gitops.mode",
             "DFE_ENGINE_GITOPS_FORGE_PROVIDER": "gitops.forge_provider",
+            "DFE_ENGINE_API_TLS_CLIENT_AUTH": "api.tls.client_auth",
         },
     ),
     (
@@ -2852,6 +2944,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_HUNTS_ALERT_CHANNELS": "hunts.alert_channels",
             "DFE_ENGINE_HUNTS_LOOKUP_DATABASES": "hunts.lookup_databases",
             "DFE_ENGINE_API_CORS_ORIGINS": "api.cors_origins",
+            "DFE_ENGINE_API_TLS_CA_FILES": "api.tls.ca_files",
             "DFE_ENGINE_STACK_IMAGES": "stack_images",
         },
     ),
@@ -2864,6 +2957,7 @@ _ENV_JSON_FIELDS = {
     "DFE_ENGINE_AUTH_LOCAL_SEED_ACCOUNTS": "auth.local.seed_accounts",
     "DFE_ENGINE_FEATURE_FLAGS": "feature_flags",
     "DFE_ENGINE_ORGS_SEED_ORGS": "orgs.seed_orgs",
+    "DFE_ENGINE_STACK_APP_VERSIONS": "stack_app_versions",
 }
 
 # Registry directories DFE_CONFIG_DIR fills, as <config dir>/<subdir>, when the environment names none.
@@ -2906,12 +3000,9 @@ def _get_env_overrides() -> dict:
     if (servers := os.environ.get("DFE_ENGINE_KAFKA_BOOTSTRAP_SERVERS")) is not None:
         _set_path(overrides, "kafka.bootstrap_servers", servers)
 
-    # The TLS escape valves are scalo's: one setting relaxes every scalo-minted client (ClickHouse,
-    # scalo.http, scalo.secrets), and an explicit SCALO_* variable wins.
-    if value := os.getenv("DFE_ENGINE_TLS_VERIFY"):
-        os.environ.setdefault("SCALO_TLS_VERIFY", value)
-    if value := os.getenv("DFE_ENGINE_TLS_ALLOW_WEAK"):
-        os.environ.setdefault("SCALO_TLS_ALLOW_WEAK", value)
+    for name, removed in _REMOVED_TLS_ENV.items():
+        if os.getenv(name):
+            raise ValueError(removed)
 
     if config_dir := os.getenv("DFE_CONFIG_DIR"):
         overrides["config_dir"] = config_dir
@@ -2971,6 +3062,7 @@ def load_settings(config_file: str | None = None) -> DFESettings:
     # Apply environment variable overrides
     env_overrides = _get_env_overrides()
     config = _deep_merge(config, env_overrides)
+    _export_app_env(config)
 
     return DFESettings(**config)
 
@@ -3001,8 +3093,30 @@ def load_clickhouse_settings(config_file: str | None = None) -> ClickHouseSettin
         if config_path.exists():
             config = _deep_merge(config, yaml_load(config_path) or {})
     config = _deep_merge(config, _get_env_overrides())
+    _export_app_env(config)
 
     return ClickHouseSettings(**(config.get("clickhouse") or {}))
+
+
+# The variables scalo reads the app environment from, in its order.
+_APP_ENV_VARS = ("APP_ENV", "ENVIRONMENT", "ENV")
+
+
+def _export_app_env(config: dict[str, Any]) -> None:
+    """Set ``APP_ENV`` from the engine's ``env``, unless one of scalo's variables is set.
+
+    scalo reads ``APP_ENV``, ``ENVIRONMENT`` or ``ENV``, never ``DFE_ENGINE_ENV``, and its
+    ``is_production`` refuses OpenBao ``skip_verify`` and a plaintext secrets cache. dev,
+    development, local, test and ci go through in lower case. Any other value is
+    production, as the engine's own guards treat it.
+
+    Args:
+        config: The merged settings, whose ``env`` key is DFE_ENGINE_ENV's value.
+    """
+    if any((os.environ.get(name) or "").strip() for name in _APP_ENV_VARS):
+        return
+    env = str(config.get("env") or DFESettings.model_fields["env"].default)
+    os.environ["APP_ENV"] = env.strip().lower() if is_dev_posture(env) else "production"
 
 
 def default_data_database() -> str:
@@ -3057,7 +3171,6 @@ def get_clickhouse_config(settings: DFESettings | None = None) -> dict:
         "ch_password": settings.clickhouse.password,
         "ch_database": settings.clickhouse.database,
         "ch_secure": settings.clickhouse.secure,
-        "ch_verify": settings.clickhouse.verify,
         "ch_ca_cert": settings.clickhouse.ca_cert,
     }
 

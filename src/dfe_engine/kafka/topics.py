@@ -42,8 +42,9 @@ standard.
 ``scalo.kafka.admin.KafkaAdmin`` is the published admin primitive, but as of the
 scalo pin here it exposes only config-alter operations on topics that already
 exist - not create/delete/list. This module fills that gap against the same
-underlying ``confluent_kafka`` AdminClient, built with the identical config
-shape. Collapse onto KafkaAdmin once scalo grows that surface. scalo's
+underlying ``confluent_kafka`` AdminClient, built through scalo's ``build_client``
+so the process's TLS floor holds. Collapse onto KafkaAdmin once scalo grows that
+surface. scalo's
 ``KafkaClient.get_consumer_lag`` reads one named group, and a stranded topic is
 judged on every group that reads it, so that read is here as well, beside the
 consumer-group describe that says whether its transform still runs.
@@ -62,6 +63,8 @@ from confluent_kafka.admin import (
     NewTopic,
     OffsetSpec,
 )
+from scalo.kafka.config import merge_config
+from scalo.kafka.openssl_floor import build_client
 from scalo.logger import logger
 
 from dfe_engine.source.models import (
@@ -313,7 +316,8 @@ class TopicAdmin:
     """Thin adapter over confluent_kafka's AdminClient for topic CRUD."""
 
     def __init__(self, config: dict[str, Any]) -> None:
-        self._admin = AdminClient(config)
+        # build_client sets librdkafka's TLS floor before the process's first TLS client.
+        self._admin = build_client(AdminClient, merge_config(config, {}))
 
     def list_topic_names(self, *, timeout: float = 10.0) -> set[str]:
         """Every topic name on the cluster."""

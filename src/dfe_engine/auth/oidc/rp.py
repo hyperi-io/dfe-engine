@@ -378,7 +378,7 @@ class OidcRelyingParty:
         secrets: DfeSecrets | None = None,
         metrics: LoginMetrics | None = None,
         directory_deadline_seconds: float = DEFAULT_DIRECTORY_DEADLINE_SECONDS,
-        crypto_profile: CryptoProfile = CryptoProfile.PROD,
+        crypto_profile: CryptoProfile = CryptoProfile.STANDARD,
     ) -> None:
         self._oauth = OAuth()
         tls = ssl_context(crypto_profile)
@@ -615,7 +615,7 @@ def build_relying_party(
     secrets: DfeSecrets | None = None,
     metrics: LoginMetrics | None = None,
     directory_deadline_seconds: float = DEFAULT_DIRECTORY_DEADLINE_SECONDS,
-    crypto_profile: CryptoProfile = CryptoProfile.PROD,
+    crypto_profile: CryptoProfile = CryptoProfile.STANDARD,
 ) -> OidcRelyingParty | None:
     """Build an RP over the registry's CURRENT contents, or None if it cannot be built.
 
