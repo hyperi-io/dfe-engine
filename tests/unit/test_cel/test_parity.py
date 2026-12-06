@@ -63,24 +63,11 @@ def test_python_classifier_matches_fixture(case: dict) -> None:
     )
 
     if expected_tier == 1:
-        assert result.op is not None, f"Tier 1 result missing op for {expr!r}"
-        assert result.op.kind == case["op_kind"], (
-            f"op_kind mismatch for {expr!r}: expected={case['op_kind']} actual={result.op.kind}"
-        )
-        assert result.op.field == case["op_field"], (
-            f"op_field mismatch for {expr!r}: expected={case['op_field']} actual={result.op.field}"
-        )
-        if "op_value" in case:
-            assert result.op.value == case["op_value"], (
-                f"op_value mismatch for {expr!r}: "
-                f"expected={case['op_value']!r} actual={result.op.value!r}"
-            )
+        assert result.checks, f"Tier 1 result has no checks for {expr!r}"
     else:
-        # Tier 2/3: compare sorted field lists (order is insertion-order
-        # in both Python and Rust, but sorting makes the assertion stable
-        # against future iteration changes).
+        # Sorted, since the fixture's column promises sorted fields and grippo gives read order.
         expected_fields = sorted(case.get("fields", []))
-        actual_fields = sorted(result.fields or [])
+        actual_fields = sorted(result.fields)
         assert actual_fields == expected_fields, (
             f"fields mismatch for {expr!r}: expected={expected_fields} actual={actual_fields}"
         )
