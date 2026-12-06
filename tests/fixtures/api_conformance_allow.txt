@@ -265,6 +265,7 @@ hierarchy GET /api/v1/repository/preferences
 hierarchy GET /api/v1/rules
 hierarchy GET /api/v1/rules-v2
 hierarchy GET /api/v1/rules-v2/{name}
+hierarchy GET /api/v1/rules-v2/{name}/executions
 hierarchy GET /api/v1/rules/{name}
 hierarchy GET /api/v1/samples
 hierarchy GET /api/v1/samples/{task_id}
