@@ -103,6 +103,10 @@ dev = [
 [tool.uv]
 # Same-org packages are exempt from any uv release-age gate, so a fresh dfe-schemas, grippo or scalo release resolves at once.
 exclude-newer-package = { dfe-schemas = false, grippo = false, scalo = false }
+override-dependencies = ["grippo @ git+https://github.com/hyperi-io/grippo-rs@4e91bc28#subdirectory=grippo-py"]
+
+[tool.uv.sources]
+scalo = { git = "https://github.com/hyperi-io/scalo-py", rev = "f9f9a9dfa51a60e7b633af03398ea4a4ba1eb8e8" }
 
 [tool.pytest.ini_options]
 pythonpath = ["src", "tests"]
