@@ -20,8 +20,6 @@ class TestValidExpressions:
         assert r.valid
         assert r.errors == []
         assert r.tier == FilterTier.TIER1
-        assert r.op_kind == "field_exists"
-        assert r.op_field == "_table"
         assert r.description is not None
         assert "_table" in r.description
 
@@ -29,13 +27,11 @@ class TestValidExpressions:
         r = check_syntax('status == "poison"')
         assert r.valid
         assert r.tier == FilterTier.TIER1
-        assert r.op_kind == "field_equals"
-        assert r.op_field == "status"
-        assert r.op_value == "poison"
         assert r.description is not None
+        assert "poison" in r.description
 
     def test_tier2_valid_but_requires_opt_in(self) -> None:
-        r = check_syntax('severity > 3 && source != "internal"')
+        r = check_syntax("user.role == admin_role")
         assert r.valid
         assert r.tier == FilterTier.TIER2
         assert r.opt_in_required is not None

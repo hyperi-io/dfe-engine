@@ -74,18 +74,6 @@ class CelCheckResponse(BaseModel):
         default_factory=list,
         description="Fields referenced by the expression (Tier 2/3)",
     )
-    op_kind: str | None = Field(
-        default=None,
-        description="Recognised Tier 1 operation kind (field_exists, field_equals, etc.)",
-    )
-    op_field: str | None = Field(
-        default=None,
-        description="Field name in the Tier 1 operation",
-    )
-    op_value: str | None = Field(
-        default=None,
-        description="Comparison value in the Tier 1 operation",
-    )
     description: str | None = Field(
         default=None,
         description="Human-readable description of what the expression matches",
@@ -112,9 +100,6 @@ class CelCheckResponse(BaseModel):
             tier=result.tier,
             tier_label=tier_label,
             fields=result.fields,
-            op_kind=result.op_kind,
-            op_field=result.op_field,
-            op_value=result.op_value,
             description=result.description,
             opt_in_required=result.opt_in_required,
         )

@@ -115,7 +115,7 @@ DFE_RECEIVER = Producer(
 )
 SCALO_RS = Producer(
     repo="scalo-rs",
-    ref="v2.14.52",
+    ref="v2.14.68",
     dir_env="SCALO_RS_DIR",
     files=("tests/fixtures/cel_classifier_parity.json",),
 )

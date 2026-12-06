@@ -40,8 +40,7 @@ class TestCelCheckEndpoint:
         assert data["errors"] == []
         assert data["tier"] == "tier1"
         assert data["tier_label"] == "Tier 1 (SIMD)"
-        assert data["op_kind"] == "field_exists"
-        assert data["op_field"] == "_table"
+        assert "op_kind" not in data
 
     def test_tier1_field_equals(self, client: TestClient, admin_headers: dict[str, str]) -> None:
         resp = client.post(
@@ -53,16 +52,14 @@ class TestCelCheckEndpoint:
         data = resp.json()
         assert data["valid"] is True
         assert data["tier"] == "tier1"
-        assert data["op_kind"] == "field_equals"
-        assert data["op_field"] == "status"
-        assert data["op_value"] == "poison"
+        assert data["opt_in_required"] is None
 
     def test_tier2_compound_expression(
         self, client: TestClient, admin_headers: dict[str, str]
     ) -> None:
         resp = client.post(
             "/api/v1/cel/check",
-            json={"expression": 'severity > 3 && source != "internal"'},
+            json={"expression": "user.role == admin_role"},
             headers=admin_headers,
         )
         assert resp.status_code == 200
@@ -70,7 +67,7 @@ class TestCelCheckEndpoint:
         assert data["valid"] is True
         assert data["tier"] == "tier2"
         assert data["tier_label"] == "Tier 2 (CEL)"
-        assert sorted(data["fields"]) == ["severity", "source"]
+        assert data["fields"] == ["user.role", "admin_role"]
         assert data["opt_in_required"] == "expression.allow_cel_filters_in (or _out)"
 
     def test_tier3_regex_classified_but_marked_opt_in(
@@ -151,7 +148,7 @@ class TestCelCheckBatchEndpoint:
             json={
                 "expressions": [
                     "has(_table)",
-                    "severity > 3",
+                    "user.role == admin_role",
                     'host.matches("^prod-.*$")',
                 ]
             },
@@ -166,9 +163,9 @@ class TestCelCheckBatchEndpoint:
 
     def test_batch_preserves_order(self, client: TestClient, admin_headers: dict[str, str]) -> None:
         expressions = [
-            "has(_a)",
+            "user.role == admin_role",
             "has(_b)",
-            "has(_c)",
+            'c.matches("^x")',
         ]
         resp = client.post(
             "/api/v1/cel/check-batch",
@@ -177,8 +174,7 @@ class TestCelCheckBatchEndpoint:
         )
         assert resp.status_code == 200
         data = resp.json()
-        for i, result in enumerate(data["results"]):
-            assert result["op_field"] == f"_{chr(ord('a') + i)}"
+        assert [r["tier"] for r in data["results"]] == ["tier2", "tier1", "tier3"]
 
     def test_batch_handles_mixed_validity(
         self, client: TestClient, admin_headers: dict[str, str]
@@ -189,7 +185,7 @@ class TestCelCheckBatchEndpoint:
                 "expressions": [
                     "has(_table)",  # Valid Tier 1
                     "field == ",  # Invalid syntax
-                    "severity > 3",  # Valid Tier 2
+                    "user.role == admin_role",  # Valid Tier 2
                 ]
             },
             headers=admin_headers,
