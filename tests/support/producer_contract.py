@@ -46,6 +46,7 @@ CHECKOUTS = Path(__file__).resolve().parents[2].parent
 
 _ATTEMPTS = 3
 _TIMEOUT_SECONDS = 10.0
+_TOKEN_TURNED_AWAY = frozenset({httpx.codes.UNAUTHORIZED, httpx.codes.NOT_FOUND})
 
 
 class ContractUnreadableError(Exception):
@@ -173,7 +174,9 @@ def in_ci() -> bool:
 
 
 def _get(url: str, *, accept: str | None = None) -> bytes:
-    """The body of a 200 from ``url``, retrying only a transport error, a 5xx or a 429.
+    """The body of a 200 from ``url``, retrying a transport error, a 5xx or a 429.
+
+    A 401 or 404 to a request that carried a token is asked once more without it.
 
     A token goes only to GitHub over HTTPS, and redirects are not followed, so it never
     reaches another host.
@@ -196,6 +199,9 @@ def _get(url: str, *, accept: str | None = None) -> bytes:
         if status == httpx.codes.OK:
             return response.content
         outcome = f"HTTP {status}"
+        # A CI app token expires an hour in, and a public file reads without it.
+        if status in _TOKEN_TURNED_AWAY and headers.pop("Authorization", None):
+            continue
         if status < 500 and status != httpx.codes.TOO_MANY_REQUESTS:
             break
     raise ContractUnreadableError(f"{url}: {outcome}", status)

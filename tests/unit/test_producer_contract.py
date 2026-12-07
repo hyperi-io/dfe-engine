@@ -18,6 +18,7 @@ import contextlib
 import http.server
 import re
 import threading
+from collections.abc import Callable
 
 import pytest
 
@@ -63,18 +64,22 @@ def in_a_ci_run(monkeypatch, outside_ci):
 def local_server():
     """Start a server on a free local port answering every GET with one status.
 
-    Yields a function taking the status and body and returning the base URL plus the
-    ``Authorization`` header each request carried.
+    Yields a function taking the status, or a function of the request's
+    ``Authorization`` header that picks it, and the body. It returns the base URL plus
+    the ``Authorization`` header each request carried.
     """
     servers: list[tuple[http.server.HTTPServer, threading.Thread]] = []
 
-    def start(status: int, body: bytes = b"") -> tuple[str, list[str | None]]:
+    def start(
+        status: int | Callable[[str | None], int], body: bytes = b""
+    ) -> tuple[str, list[str | None]]:
         seen: list[str | None] = []
 
         class _Answer(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
-                seen.append(self.headers.get("Authorization"))
-                self.send_response(status)
+                authorization = self.headers.get("Authorization")
+                seen.append(authorization)
+                self.send_response(status if isinstance(status, int) else status(authorization))
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -147,6 +152,34 @@ def test_a_token_is_never_sent_off_github(monkeypatch, local_server):
     monkeypatch.setenv("GITHUB_TOKEN", "held-for-github")
     assert fetch_at("scalo-rs", "v0.0.0-token-probe", _CEL, base_url) == b"served"
     assert seen == [None]
+
+
+@pytest.mark.parametrize(
+    ("with_token", "without_token", "served", "sent"),
+    [
+        pytest.param(200, 404, True, ["Bearer stale"], id="an-accepted-token-reads-once"),
+        pytest.param(401, 200, True, ["Bearer stale", None], id="the-api-turns-it-away"),
+        pytest.param(404, 200, True, ["Bearer stale", None], id="raw-hides-the-file"),
+        pytest.param(404, 404, False, ["Bearer stale", None], id="a-missing-file-stays-missing"),
+        pytest.param(403, 200, False, ["Bearer stale"], id="a-forbidden-read-is-not-retried"),
+    ],
+)
+def test_a_token_github_turns_away_is_dropped_for_one_more_read(
+    monkeypatch, local_server, with_token, without_token, served, sent
+):
+    base_url, seen = local_server(
+        lambda authorization: with_token if authorization else without_token, b"served"
+    )
+    monkeypatch.setattr(producer_contract, "RAW_BASE", base_url)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.setenv("GITHUB_TOKEN", "stale")
+    ref = f"v0.0.0-stale-token-{with_token}-{without_token}"
+    if served:
+        assert fetch_at("scalo-rs", ref, _CEL, base_url) == b"served"
+    else:
+        with pytest.raises(producer_contract.ContractUnreadableError):
+            fetch_at("scalo-rs", ref, _CEL, base_url)
+    assert seen == sent
 
 
 def test_a_file_the_producer_does_not_declare_is_refused():
