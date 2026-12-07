@@ -305,7 +305,10 @@ class ServiceConfigRegistry:
         yaml_path = self._config_directory / f"{table}.yaml"
         yaml_dump(config, yaml_path)
 
-        # Force cache refresh for this table
+        # The store skips a file whose mtime is unchanged, and a same-size rewrite
+        # inside one filesystem timestamp tick keeps it, so drop the entry first.
+        with self._store._lock:
+            self._store._cache.pop(table, None)
         self._store._refresh_all()
 
         logger.info(f"Saved config for {service}/{instance} -> {yaml_path}")
