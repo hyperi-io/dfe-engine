@@ -57,6 +57,8 @@ IN_CALL_POSITIONS = {
     "after a comparison": "1 = in(severity, dfe.main)",
     "in a lambda": "arrayExists(z -> in(z, dfe.main), [severity])",
     "as the IN operator's list": "severity IN in(severity, dfe.main)",
+    "as the NOT IN operator's list": "severity NOT IN in(severity, dfe.main)",
+    "as the GLOBAL IN operator's list": "severity GLOBAL IN in(severity, dfe.main)",
     "in a whole rule": "SELECT * FROM dfe.main WHERE in(severity, dfe.main)",
 }
 
