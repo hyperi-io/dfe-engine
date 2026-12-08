@@ -20,7 +20,7 @@ jobs:
     permissions:
       pull-requests: write
       contents: read
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.HYPERCI_RUNNERS)[github.event.repository.visibility == 'public' && 'public' || 'private']['linux-x64'].light }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
