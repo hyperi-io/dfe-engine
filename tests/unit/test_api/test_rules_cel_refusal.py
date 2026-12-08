@@ -26,7 +26,7 @@ def no_clickhouse(monkeypatch) -> None:
 
 
 REFUSED_CEL = {
-    "invalid": ("severity ==", "Failed to parse expression"),
+    "invalid": ("severity ==", "Syntax error"),
     "profile violation": ("timestamp(event_time) > 0", "not allowed in the expression profile"),
 }
 
