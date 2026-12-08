@@ -40386,42 +40386,6 @@
             "title": "Fields",
             "description": "Fields referenced by the expression (Tier 2/3)"
           },
-          "op_kind": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Op Kind",
-            "description": "Recognised Tier 1 operation kind (field_exists, field_equals, etc.)"
-          },
-          "op_field": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Op Field",
-            "description": "Field name in the Tier 1 operation"
-          },
-          "op_value": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Op Value",
-            "description": "Comparison value in the Tier 1 operation"
-          },
           "description": {
             "anyOf": [
               {

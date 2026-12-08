@@ -48,7 +48,6 @@ if errors:
 from dfe_engine.cel import (
     ClassifyResult,
     FilterTier,
-    Tier1Op,
     classify_expression,
 )
 from dfe_engine.transport_filter.models import (
@@ -67,7 +66,6 @@ __all__ = [
     "FilterRule",
     "FilterTier",
     "FilterValidationError",
-    "Tier1Op",
     "TransportFilterTierConfig",
     "classify_expression",
     "validate_filter_rules",

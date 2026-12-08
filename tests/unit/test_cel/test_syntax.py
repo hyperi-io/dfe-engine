@@ -8,7 +8,7 @@
 
 """Tests for dfe_engine.cel.syntax.check_syntax."""
 
-from __future__ import annotations
+import pytest
 
 from dfe_engine.cel import FilterTier
 from dfe_engine.cel.syntax import check_syntax
@@ -20,8 +20,6 @@ class TestValidExpressions:
         assert r.valid
         assert r.errors == []
         assert r.tier == FilterTier.TIER1
-        assert r.op_kind == "field_exists"
-        assert r.op_field == "_table"
         assert r.description is not None
         assert "_table" in r.description
 
@@ -29,13 +27,11 @@ class TestValidExpressions:
         r = check_syntax('status == "poison"')
         assert r.valid
         assert r.tier == FilterTier.TIER1
-        assert r.op_kind == "field_equals"
-        assert r.op_field == "status"
-        assert r.op_value == "poison"
         assert r.description is not None
+        assert "poison" in r.description
 
     def test_tier2_valid_but_requires_opt_in(self) -> None:
-        r = check_syntax('severity > 3 && source != "internal"')
+        r = check_syntax("user.role == admin_role")
         assert r.valid
         assert r.tier == FilterTier.TIER2
         assert r.opt_in_required is not None
@@ -81,17 +77,14 @@ class TestProfileMode:
 
 
 class TestHumanDescriptions:
-    def test_has_description(self) -> None:
-        r = check_syntax("has(_table)")
-        assert r.description is not None
-        assert "exists" in r.description
-
-    def test_equals_description(self) -> None:
-        r = check_syntax('status == "poison"')
-        assert r.description is not None
-        assert "poison" in r.description
-
-    def test_starts_with_description(self) -> None:
-        r = check_syntax('host.startsWith("prod-")')
-        assert r.description is not None
-        assert "starts with" in r.description
+    @pytest.mark.parametrize(
+        ("expr", "check"),
+        [
+            ("has(_table)", "has(_table)"),
+            ('status == "poison"', 'Eq(status, Str("poison"))'),
+            ('host.startsWith("prod-")', 'prefix(host, "prod-")'),
+        ],
+    )
+    def test_tier1_description_names_the_check(self, expr: str, check: str) -> None:
+        r = check_syntax(expr)
+        assert r.description == f"{check} (Tier 1 -- SIMD fast path)"

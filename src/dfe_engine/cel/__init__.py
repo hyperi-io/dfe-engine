@@ -18,10 +18,9 @@ Generic CEL handling used by:
 - **Sigma/hunt rule transformation** -- when CEL is used as a transformation
   predicate inside hunts/sigma, validate before deploying
 
-The classifier mirrors the Rust implementation in
-``scalo::transport::filter::classify`` byte-for-byte. This means
-the UI validates with the same rules the runtime engine enforces -- no
-divergence between "looks valid in UI" and "rejected at startup".
+The classifier applies the rule of ``scalo::transport::filter::classify``
+on the same grippo lowering, so the UI validates with the rules the runtime
+enforces.
 
 ## Tier Classification
 
@@ -29,8 +28,8 @@ CEL expressions are classified into three performance tiers:
 
 | Tier | Description | Cost | Examples |
 |------|-------------|------|----------|
-| 1    | SIMD field ops (no CEL engine) | ~50-200 ns | `has(field)`, `f == "x"`, `f.startsWith("p")` |
-| 2    | Standard CEL | ~500ns-1us | `severity > 3 && source != "internal"` |
+| 1    | grippo's checks over the raw record (no CEL engine) | ~50-200 ns | `has(field)`, `f == "x"`, `severity > 3 && source != "internal"` |
+| 2    | Standard CEL | ~500ns-1us | `user.role == admin_role` |
 | 3    | Complex CEL (regex, iteration, time) | ~5-50us | `f.matches("^p.*")`, `tags.exists(t, t == "x")` |
 
 ## Example
@@ -41,16 +40,15 @@ from dfe_engine.cel import classify_expression, FilterTier
 result = classify_expression('has(_table)')
 assert result.tier == FilterTier.TIER1
 
-result = classify_expression('severity > 3 && source != "internal"')
+result = classify_expression('user.role == admin_role')
 assert result.tier == FilterTier.TIER2
-assert result.fields == ['severity', 'source']
+assert result.fields == ('user.role', 'admin_role')
 ```
 """
 
 from dfe_engine.cel.classify import (
     ClassifyResult,
     FilterTier,
-    Tier1Op,
     classify_expression,
 )
 from dfe_engine.cel.syntax import (
@@ -62,7 +60,6 @@ __all__ = [
     "ClassifyResult",
     "FilterTier",
     "SyntaxCheckResult",
-    "Tier1Op",
     "check_syntax",
     "classify_expression",
 ]
