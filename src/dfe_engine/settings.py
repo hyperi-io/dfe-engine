@@ -29,7 +29,7 @@ from scalo.crypto import CryptoProfile
 from .names import MAX_NAME_LENGTH
 from .orgs.available_ids import DEFAULT_LIMIT as AVAILABLE_IDS_LIMIT
 from .orgs.available_ids import DEFAULT_TIMEOUT_SECONDS as AVAILABLE_IDS_TIMEOUT_SECONDS
-from .orgs.models import ORG_NAME_PATTERN, TenantId
+from .orgs.models import MAX_ORG_NAME_LENGTH, ORG_NAME_PATTERN, TenantId
 from .transport import SourceTransport
 from .yaml_utils import yaml_load
 
@@ -40,10 +40,26 @@ def _inherited_header_type() -> str:
     return DEFAULT_HEADER_TYPE
 
 
-def _inherited_header_version() -> str:
-    from .source.models import inherited_header_version
+_CLICKHOUSE_VERIFY_REMOVED = (
+    "{name} is removed: the ClickHouse server certificate is always verified. "
+    "Delete it. A private CA goes in DFE_ENGINE_CLICKHOUSE_CA_CERT"
+)
 
-    return inherited_header_version()
+# Each removed TLS variable and what to do instead. A deploy that still sets one fails the load.
+_REMOVED_TLS_ENV = {
+    "DFE_ENGINE_CLICKHOUSE_VERIFY": _CLICKHOUSE_VERIFY_REMOVED.format(
+        name="DFE_ENGINE_CLICKHOUSE_VERIFY"
+    ),
+    "DFE_ENGINE_TLS_VERIFY": (
+        "DFE_ENGINE_TLS_VERIFY is removed: certificate verification is always on. Delete it. "
+        "A private CA goes in the bundle SSL_CERT_FILE names, or in "
+        "DFE_ENGINE_CLICKHOUSE_CA_CERT for ClickHouse"
+    ),
+    "DFE_ENGINE_TLS_ALLOW_WEAK": (
+        "DFE_ENGINE_TLS_ALLOW_WEAK is removed: no TLS profile goes below TLS 1.2. Delete it. "
+        "A peer with no TLS 1.3 needs scalo's tls.profiles.standard.allow_tls12"
+    ),
+}
 
 
 class ClickHouseCloudSettings(BaseModel):
@@ -159,14 +175,11 @@ class ClickHouseSettings(BaseModel):
             "broken are different answers."
         ),
     )
-    secure: bool = Field(default=True)
-    verify: bool | None = Field(
-        default=None,
+    secure: bool = Field(
+        default=True,
         description=(
-            "Verify the ClickHouse server certificate. None (default) follows the "
-            "SCALO_TLS_VERIFY escape valve - i.e. verify ON unless the whole "
-            "environment disables it; DFE_ENGINE_CLICKHOUSE_VERIFY overrides per-CH "
-            "(set false for self-signed dev/test infra)."
+            "Connect over HTTPS, which always verifies the server certificate "
+            "(DFE_ENGINE_CLICKHOUSE_SECURE). A private CA goes in ca_cert."
         ),
     )
     ca_cert: str | None = Field(
@@ -202,9 +215,10 @@ class ClickHouseSettings(BaseModel):
     # declares its own. 0 disables the default.
     default_ttl_days: int = Field(default=90, ge=0)
     # What an unauthored source header inherits. A deploy-repo override replaces
-    # these. The defaults are SourceHeader's, the version being the profile's ``current``.
+    # these. An empty version means the profile's ``current``, read where it is used,
+    # because startup re-seeds the schemas tree after these settings are built.
     default_header_type: str = Field(default_factory=_inherited_header_type)
-    default_header_version: str = Field(default_factory=_inherited_header_version)
+    default_header_version: str = Field(default="")
     cloud: ClickHouseCloudSettings = Field(default_factory=ClickHouseCloudSettings)
     resilience: ClickHouseResilienceSettings = Field(default_factory=ClickHouseResilienceSettings)
     interactive_budget_seconds: float = Field(
@@ -216,6 +230,13 @@ class ClickHouseSettings(BaseModel):
             "resilience.budget_seconds."
         ),
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _verify_is_removed(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "verify" in data:
+            raise ValueError(_CLICKHOUSE_VERIFY_REMOVED.format(name="clickhouse.verify"))
+        return data
 
     @field_validator("platform")
     @classmethod
@@ -575,6 +596,15 @@ class HuntsSettings(BaseModel):
         default_factory=DetectionGuardSettings,
         description="Alert-volume preview on rule create and update",
     )
+    measure_fire_cost: bool = Field(
+        default=False,
+        description=(
+            "Run the detection guard's alert-volume preview after every hunt fire and "
+            "store it on the fire's execution row. Off, a fire records no estimate. It "
+            "costs one count per compiled rule inside the fire's lease, up to the guard's "
+            "timeout and row limits. DFE_ENGINE_HUNTS_MEASURE_FIRE_COST."
+        ),
+    )
     lookup_databases: list[str] = Field(
         default_factory=list,
         description=(
@@ -762,6 +792,13 @@ class TransportSettings(BaseModel):
     mesh_namespace: str = Field(
         default="",
         description="Namespace holding those listeners; the address shape is the app manifest's",
+    )
+    direct_tls_ca: str = Field(
+        default="",
+        description=(
+            "CA file the direct transport's listeners are signed by. Set, every compiled "
+            "push endpoint is https:// and its client tls section trusts this file"
+        ),
     )
 
     def available(self) -> set[str]:
@@ -1029,6 +1066,16 @@ class SamplerSettings(BaseModel):
         ge=1,
         description="Rows fed to a logreducer run (bounds the CH scan / Kafka read)",
     )
+    anomaly_max_rows: int = Field(
+        default=5_000,
+        ge=1,
+        description="Unique rows a logreducer run scores for anomalies; past it rows are dropped",
+    )
+    max_clusters: int = Field(
+        default=1_000,
+        ge=1,
+        description="Template clusters a logreducer run keeps; ingested lines set the count",
+    )
     kafka_max_messages: int = Field(
         default=20_000, ge=1, description="Max Kafka messages read per sample pass"
     )
@@ -1076,7 +1123,11 @@ class SyntheticDataSettings(BaseModel):
         description="Comma-separated pack refs to stream continuously (empty = off)",
     )
     autostart_receiver_url: str = Field(
-        default="", description="Ingest URL the standing streams post to"
+        default="",
+        description=(
+            "Ingest URL the standing streams post to. Its host is the deployment's own "
+            "receiver, the one a stream presents the engine's ingest credential to"
+        ),
     )
     autostart_rate_eps: float = Field(
         default=2.0, gt=0, description="Per-pack rate for the standing streams"
@@ -1090,7 +1141,8 @@ class SyntheticDataSettings(BaseModel):
     allowed_receiver_hosts: str = Field(
         default="",
         description=(
-            "Comma-separated hostnames stream receiver URLs may target (empty = any http(s))"
+            "Comma-separated hostnames stream receiver URLs may target (empty = any http(s)). "
+            "A stream to one of them carries the engine's ingest credential"
         ),
     )
 
@@ -1780,13 +1832,16 @@ class GitopsWriteSettings(BaseModel):
     pushes. Field names mirror scalo's :class:`~scalo.resilience.ResilienceConfig`;
     a budget of 0 makes one attempt.
 
-    After ``failure_threshold`` calls in a row run out of budget, a circuit breaker
-    opens: writes answer 503 at once without calling the forge, with ``Retry-After``
-    set to what is left of ``reset_timeout``. Then one write probes the forge, and
-    the breaker closes if the forge answers it or reopens if it runs out of budget
-    too. A refusal, bad credentials or a missing repo is the forge answering, so it
-    never opens the breaker. These two mirror scalo's
-    :class:`~scalo.resilience.CircuitBreakerConfig`.
+    After ``failure_threshold`` writes run out of budget within ``failure_window_seconds``
+    with none getting through, a circuit breaker opens: writes answer 503 at once
+    without calling the forge, with ``Retry-After`` set to what is left of
+    ``reset_timeout``. A write is a fetch and a push, and counts as failed when either
+    ran out of budget, so a forge that serves fetches but drops pushes opens it. Then
+    one write probes the forge, and the breaker closes if the forge answers it or
+    reopens if it runs out of budget too. A refusal, bad credentials or a missing
+    repo is the forge answering, so it never opens the breaker. The threshold and
+    reset timeout mirror scalo's :class:`~scalo.resilience.CircuitBreakerConfig`,
+    which has no window.
 
     """
 
@@ -1808,7 +1863,13 @@ class GitopsWriteSettings(BaseModel):
     failure_threshold: int = Field(
         default=3,
         ge=1,
-        description="Calls in a row that run out of budget before writes fail at once.",
+        description="Writes in a row that run out of budget before writes fail at once.",
+    )
+    # Spent budgets from one outage arrive within minutes, so one from last week must not count.
+    failure_window_seconds: float = Field(
+        default=300.0,
+        gt=0.0,
+        description="How long a write that ran out of budget counts towards the breaker, seconds.",
     )
     # scalo's default: a forge still down costs one probe's budget per window, not one
     # per write, and a recovered one is back in use within the window.
@@ -1917,6 +1978,14 @@ class GitopsSettings(BaseModel):
             "Forgejo/GitHub Enterprise). Empty = derive from repo_url."
         ),
     )
+    converge_interval_seconds: float = Field(
+        default=60.0,
+        gt=0.0,
+        description=(
+            "How often a production+team engine reads main for a source deploy whose "
+            "review has merged and applies it, seconds."
+        ),
+    )
     read: GitopsReadSettings = Field(default_factory=GitopsReadSettings)
     write: GitopsWriteSettings = Field(default_factory=GitopsWriteSettings)
     pack: GitopsPackSettings = Field(default_factory=GitopsPackSettings)
@@ -1948,11 +2017,56 @@ def e2e_routes_enabled(settings: DFESettings) -> bool:
     return bool(settings.e2e_server) and is_dev_posture(settings.env)
 
 
+class ApiTlsSettings(BaseModel):
+    """TLS on the API listener, in the names of scalo-rs's ``ServerTlsConfig``.
+
+    The API serves HTTPS on its port when ``cert_file`` and ``key_file`` are both set,
+    and plain HTTP when neither is.
+
+    Attributes:
+        profile: scalo TLS profile of the listener (DFE_ENGINE_API_TLS_PROFILE).
+        cert_file: PEM certificate chain, leaf first (DFE_ENGINE_API_TLS_CERT_FILE).
+        key_file: PEM private key (DFE_ENGINE_API_TLS_KEY_FILE).
+        ca_files: PEM CA files a client certificate must chain to
+            (DFE_ENGINE_API_TLS_CA_FILES, comma-separated).
+        client_auth: none, optional or required (DFE_ENGINE_API_TLS_CLIENT_AUTH).
+    """
+
+    profile: CryptoProfile = Field(default=CryptoProfile.STANDARD)
+    cert_file: str | None = Field(default=None)
+    key_file: str | None = Field(default=None)
+    ca_files: list[str] = Field(default_factory=list)
+    client_auth: Literal["none", "optional", "required"] = Field(default="none")
+
+    @model_validator(mode="after")
+    def _complete(self) -> ApiTlsSettings:
+        if bool(self.cert_file) != bool(self.key_file):
+            raise ValueError(
+                "api.tls needs both cert_file and key_file "
+                "(DFE_ENGINE_API_TLS_CERT_FILE, DFE_ENGINE_API_TLS_KEY_FILE), or neither"
+            )
+        if self.client_auth != "none" and not (self.enabled and self.ca_files):
+            raise ValueError(
+                f"api.tls.client_auth {self.client_auth} needs cert_file, key_file and "
+                "ca_files (DFE_ENGINE_API_TLS_CA_FILES)"
+            )
+        return self
+
+    @property
+    def enabled(self) -> bool:
+        """True when the listener serves HTTPS."""
+        return bool(self.cert_file and self.key_file)
+
+
 class APISettings(BaseModel):
     """API server settings."""
 
     host: str = Field(default="0.0.0.0", description="API server bind address")  # noqa: S104
     port: int = Field(default=8000, description="API server port")
+    tls: ApiTlsSettings = Field(
+        default_factory=ApiTlsSettings,
+        description="TLS on the API port. Unset serves plain HTTP.",
+    )
     cors_origins: list[str] = Field(
         default_factory=list,
         description=(
@@ -2194,7 +2308,11 @@ class SecretsSettings(BaseModel):
 class SeedOrg(BaseModel):
     """One organisation created at startup when the registry does not already hold it."""
 
-    name: str = Field(description="Org name, the registry identifier", pattern=ORG_NAME_PATTERN)
+    name: str = Field(
+        description="Org name, the registry identifier",
+        max_length=MAX_ORG_NAME_LENGTH,
+        pattern=ORG_NAME_PATTERN,
+    )
     display_name: str = Field(default="", description="Human-readable label")
     org_ids: list[TenantId] = Field(
         default_factory=list,
@@ -2325,6 +2443,18 @@ class DFESettings(BaseModel):
             "an image no stack manifest names stops any stack matching."
         ),
     )
+    stack_app_versions: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "App name to version for every app the stack ships, as a JSON object in "
+            "DFE_ENGINE_STACK_APP_VERSIONS. On Kubernetes the chart sets it and turns each "
+            "app's release check off, because the apps have no internet egress. The "
+            "engine makes one check per app the deploy repo deploys, unless the engine's "
+            "version_check.enabled is false, and a version the deploy repo pins wins. Empty "
+            "means no checks on the apps' behalf, which is Docker, where each app checks "
+            "for itself."
+        ),
+    )
     stack_manifest_repository: str = Field(
         default="ghcr.io/hyperi-io/dfe-stack-manifest",
         description=(
@@ -2376,13 +2506,20 @@ class DFESettings(BaseModel):
         ),
     )
     crypto_profile: CryptoProfile = Field(
-        default=CryptoProfile.PROD,
+        default=CryptoProfile.STANDARD,
         description=(
             "TLS profile of the engine's outbound HTTPS clients: the OIDC providers and "
-            "the Argo refresh. 'prod' is a TLS 1.2 floor, 'highsec' TLS 1.3 only with "
-            "post-quantum key exchange, 'devtest' prod algorithms with quieter warnings. "
-            "SCALO_TLS_VERIFY and SCALO_TLS_ALLOW_WEAK still apply. "
-            "DFE_ENGINE_CRYPTO_PROFILE."
+            "the Argo refresh. scalo's standard (default), cnsa2 or cnsa2-strict. Every "
+            "profile verifies the peer certificate. DFE_ENGINE_CRYPTO_PROFILE."
+        ),
+    )
+    feature_flags: dict[str, bool] = Field(
+        default_factory=dict,
+        description=(
+            "Flags a deployment turns on or off. Each key is true or false, and a "
+            "key that is absent is off. Code reads one with feature_enabled; the UI "
+            "reads the object from GET /api/v1/config/features. "
+            "DFE_ENGINE_FEATURE_FLAGS, a JSON object."
         ),
     )
     e2e_server: bool = Field(
@@ -2392,6 +2529,36 @@ class DFESettings(BaseModel):
             "(seed-admin). DFE_ENGINE_E2E_SERVER. Refused in a production posture."
         ),
     )
+
+    @field_validator("feature_flags", mode="before")
+    @classmethod
+    def _feature_flags_are_booleans(cls, value: Any) -> Any:
+        # JSON true/false only. A string or 1 would coerce under lax bool parsing
+        # and turn a typo into a live flag.
+        if not isinstance(value, dict):
+            raise ValueError("feature_flags must be an object whose values are true or false")
+        for key, flag in value.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError("feature_flags keys must be non-empty strings")
+            if type(flag) is not bool:
+                raise ValueError(
+                    f"feature_flags[{key!r}] must be true or false, not {type(flag).__name__}"
+                )
+        return value
+
+    def feature_enabled(self, name: str) -> bool:
+        """True when the deployment turned ``name`` on.
+
+        A flag that is absent is off, so a check written before anyone sets the
+        flag stays on the existing path.
+
+        Args:
+            name: The flag key, as it appears in ``DFE_ENGINE_FEATURE_FLAGS``.
+
+        Returns:
+            The configured value, or False when the key is absent.
+        """
+        return self.feature_flags.get(name, False)
 
     @model_validator(mode="after")
     def _a_bus_needs_a_broker(self) -> DFESettings:
@@ -2530,6 +2697,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_KAFKA_TOPIC_COMPRESSION_TYPE": "kafka.topic_compression_type",
             "DFE_ENGINE_TRANSPORT_DEFAULT": "transport.default",
             "DFE_ENGINE_MESH_NAMESPACE": "transport.mesh_namespace",
+            "DFE_ENGINE_DIRECT_TLS_CA": "transport.direct_tls_ca",
             "DFE_ENGINE_STORAGE_TYPE": "storage.type",
             "DFE_ENGINE_STORAGE_PATH": "storage.path",
             "DFE_ENGINE_S3_REGION": "storage.s3_region",
@@ -2588,6 +2756,9 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_UI_VERSION": "ui_version",
             "DFE_ENGINE_ENV": "env",
             "DFE_ENGINE_CRYPTO_PROFILE": "crypto_profile",
+            "DFE_ENGINE_API_TLS_PROFILE": "api.tls.profile",
+            "DFE_ENGINE_API_TLS_CERT_FILE": "api.tls.cert_file",
+            "DFE_ENGINE_API_TLS_KEY_FILE": "api.tls.key_file",
         },
     ),
     (
@@ -2631,6 +2802,8 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_SAMPLER_MAX_LIMIT": "sampler.max_limit",
             "DFE_ENGINE_SAMPLER_MAX_CONCURRENT": "sampler.max_concurrent",
             "DFE_ENGINE_SAMPLER_MAX_SCAN_ROWS": "sampler.max_scan_rows",
+            "DFE_ENGINE_SAMPLER_ANOMALY_MAX_ROWS": "sampler.anomaly_max_rows",
+            "DFE_ENGINE_SAMPLER_MAX_CLUSTERS": "sampler.max_clusters",
             "DFE_ENGINE_SAMPLER_KAFKA_MAX_MESSAGES": "sampler.kafka_max_messages",
             "DFE_ENGINE_SAMPLER_MAX_EXECUTION_TIME": "sampler.max_execution_time",
             "DFE_ENGINE_SYNTHETIC_DATA_MAX_COUNT": "synthetic_data.max_count",
@@ -2687,7 +2860,9 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_GITOPS_WRITE_TIMEOUT_SECONDS": "gitops.write.timeout_seconds",
             "DFE_ENGINE_GITOPS_WRITE_BUDGET_SECONDS": "gitops.write.budget_seconds",
             "DFE_ENGINE_GITOPS_WRITE_RESET_TIMEOUT": "gitops.write.reset_timeout",
+            "DFE_ENGINE_GITOPS_WRITE_FAILURE_WINDOW_SECONDS": "gitops.write.failure_window_seconds",
             "DFE_ENGINE_GITOPS_PACK_INTERVAL_SECONDS": "gitops.pack.interval_seconds",
+            "DFE_ENGINE_GITOPS_CONVERGE_INTERVAL_SECONDS": "gitops.converge_interval_seconds",
         },
     ),
     (
@@ -2695,7 +2870,6 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
         {
             "DFE_ENGINE_CLICKHOUSE_BOOTSTRAP_TABLES": "clickhouse.bootstrap_tables",
             "DFE_ENGINE_CLICKHOUSE_SECURE": "clickhouse.secure",
-            "DFE_ENGINE_CLICKHOUSE_VERIFY": "clickhouse.verify",
             "DFE_ENGINE_CLICKHOUSE_CLOUD_AUTOWAKE": "clickhouse.cloud.autowake",
             "DFE_ENGINE_HUNTS_SAFE_HORIZON": "hunts.safe_horizon",
             "DFE_ENGINE_DETECTION_GUARD_ENABLED": "hunts.detection_guard.enabled",
@@ -2761,6 +2935,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_DEPLOYMENT_TARGET": "deployment.target",
             "DFE_ENGINE_GITOPS_MODE": "gitops.mode",
             "DFE_ENGINE_GITOPS_FORGE_PROVIDER": "gitops.forge_provider",
+            "DFE_ENGINE_API_TLS_CLIENT_AUTH": "api.tls.client_auth",
         },
     ),
     (
@@ -2769,6 +2944,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_HUNTS_ALERT_CHANNELS": "hunts.alert_channels",
             "DFE_ENGINE_HUNTS_LOOKUP_DATABASES": "hunts.lookup_databases",
             "DFE_ENGINE_API_CORS_ORIGINS": "api.cors_origins",
+            "DFE_ENGINE_API_TLS_CA_FILES": "api.tls.ca_files",
             "DFE_ENGINE_STACK_IMAGES": "stack_images",
         },
     ),
@@ -2779,7 +2955,9 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
 _ENV_JSON_FIELDS = {
     "DFE_ENGINE_AUTH_SOURCE_PROVIDER_BINDINGS": "auth.source_provider_bindings",
     "DFE_ENGINE_AUTH_LOCAL_SEED_ACCOUNTS": "auth.local.seed_accounts",
+    "DFE_ENGINE_FEATURE_FLAGS": "feature_flags",
     "DFE_ENGINE_ORGS_SEED_ORGS": "orgs.seed_orgs",
+    "DFE_ENGINE_STACK_APP_VERSIONS": "stack_app_versions",
 }
 
 # Registry directories DFE_CONFIG_DIR fills, as <config dir>/<subdir>, when the environment names none.
@@ -2822,12 +3000,9 @@ def _get_env_overrides() -> dict:
     if (servers := os.environ.get("DFE_ENGINE_KAFKA_BOOTSTRAP_SERVERS")) is not None:
         _set_path(overrides, "kafka.bootstrap_servers", servers)
 
-    # The TLS escape valves are scalo's: one setting relaxes every scalo-minted client (ClickHouse,
-    # scalo.http, scalo.secrets), and an explicit SCALO_* variable wins.
-    if value := os.getenv("DFE_ENGINE_TLS_VERIFY"):
-        os.environ.setdefault("SCALO_TLS_VERIFY", value)
-    if value := os.getenv("DFE_ENGINE_TLS_ALLOW_WEAK"):
-        os.environ.setdefault("SCALO_TLS_ALLOW_WEAK", value)
+    for name, removed in _REMOVED_TLS_ENV.items():
+        if os.getenv(name):
+            raise ValueError(removed)
 
     if config_dir := os.getenv("DFE_CONFIG_DIR"):
         overrides["config_dir"] = config_dir
@@ -2887,6 +3062,7 @@ def load_settings(config_file: str | None = None) -> DFESettings:
     # Apply environment variable overrides
     env_overrides = _get_env_overrides()
     config = _deep_merge(config, env_overrides)
+    _export_app_env(config)
 
     return DFESettings(**config)
 
@@ -2917,8 +3093,30 @@ def load_clickhouse_settings(config_file: str | None = None) -> ClickHouseSettin
         if config_path.exists():
             config = _deep_merge(config, yaml_load(config_path) or {})
     config = _deep_merge(config, _get_env_overrides())
+    _export_app_env(config)
 
     return ClickHouseSettings(**(config.get("clickhouse") or {}))
+
+
+# The variables scalo reads the app environment from, in its order.
+_APP_ENV_VARS = ("APP_ENV", "ENVIRONMENT", "ENV")
+
+
+def _export_app_env(config: dict[str, Any]) -> None:
+    """Set ``APP_ENV`` from the engine's ``env``, unless one of scalo's variables is set.
+
+    scalo reads ``APP_ENV``, ``ENVIRONMENT`` or ``ENV``, never ``DFE_ENGINE_ENV``, and its
+    ``is_production`` refuses OpenBao ``skip_verify`` and a plaintext secrets cache. dev,
+    development, local, test and ci go through in lower case. Any other value is
+    production, as the engine's own guards treat it.
+
+    Args:
+        config: The merged settings, whose ``env`` key is DFE_ENGINE_ENV's value.
+    """
+    if any((os.environ.get(name) or "").strip() for name in _APP_ENV_VARS):
+        return
+    env = str(config.get("env") or DFESettings.model_fields["env"].default)
+    os.environ["APP_ENV"] = env.strip().lower() if is_dev_posture(env) else "production"
 
 
 def default_data_database() -> str:
@@ -2973,7 +3171,6 @@ def get_clickhouse_config(settings: DFESettings | None = None) -> dict:
         "ch_password": settings.clickhouse.password,
         "ch_database": settings.clickhouse.database,
         "ch_secure": settings.clickhouse.secure,
-        "ch_verify": settings.clickhouse.verify,
         "ch_ca_cert": settings.clickhouse.ca_cert,
     }
 

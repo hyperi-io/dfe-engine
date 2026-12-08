@@ -88,6 +88,8 @@ class _DfeEngineApp:
             name = "dfe-engine"
             # Read by scalo's ServiceApp to load the config cascade, so vulture sees no reader.
             env_prefix = ENV_PREFIX  # noqa: V107
+            # The API lifespan marks the engine ready once bootstrap finishes.
+            manual_readiness = True  # noqa: V107
 
             # Called by scalo's ServiceApp for version and run, so vulture sees no caller.
             def version_info(self) -> VersionInfo:  # noqa: V105
@@ -133,7 +135,12 @@ class _DfeEngineApp:
                     metrics_manager=self._metrics,
                 )
                 server = DaemonServer(
-                    server_config(app, host=settings.api.host, port=settings.api.port)
+                    server_config(
+                        app,
+                        host=settings.api.host,
+                        port=settings.api.port,
+                        tls=settings.api.tls,
+                    )
                 )
                 await server.serve()
 

@@ -67,6 +67,7 @@ from dfe_engine.api.deps import (
     SourceReg,
     get_field_map_registry_optional,
     get_interactive_clickhouse_client,
+    get_source_registry_optional,
     held_orgs,
     reads_every_org,
     refuse_unknown_orgs,
@@ -127,6 +128,7 @@ from dfe_engine.source.deployment import (
     SourceDeploymentStore,
     SourcePlanArtifact,
     TtlChange,
+    columns_added_for_table,
     ensure_build_artifact,
     execute_ddl,
     plan_deploy_statements,
@@ -512,7 +514,7 @@ def reconcile_derived_apps(request: Request, user: Any, registry: Any) -> AppsSy
                 if change.unpark and not written.review_required:
                     derived.drop_parked(gc, change.app, user.user_id)
                 if written.changed and not written.review_required:
-                    pushed.append(f"{change.app.service}-{change.app.instance}")
+                    pushed.append(change.app.application_name)
             # Each write renders the app config itself, so its hint is the only
             # report of that change: the render below finds the file current.
             hints += written.restart_required
@@ -567,16 +569,10 @@ async def _sync_hyperdx_source(
     if client is None:
         return None, None
 
-    from dfe_engine.hyperdx.sources import ensure_source
+    from dfe_engine.hyperdx.sources import ensure_dfe_source
 
     try:
-        teams = await ensure_source(
-            client,
-            name=source.source,
-            database=database,
-            table=source.table_name,
-            columns=columns,
-        )
+        teams = await ensure_dfe_source(client, source=source, database=database, columns=columns)
     except Exception as exc:
         return None, hide_backend_text(
             "Search did not accept the source; the engine log has the reason",
@@ -587,6 +583,13 @@ async def _sync_hyperdx_source(
     if teams is None:
         return None, "Search did not accept the source; see the engine log"
     return len(teams), None
+
+
+def _reconcile_hyperdx_sources(request: Request) -> None:
+    """Have the engine's HyperDX registration send every deployed source again, from the stored deploys. Never raises."""
+    registration = getattr(request.app.state, "engine_sources_registration", None)
+    if registration is not None:
+        registration.reconcile_soon()
 
 
 async def _rebuild_all_sources(*, registry: Any, settings: Any, sources: list[str]) -> None:
@@ -817,19 +820,16 @@ class CatalogueEntryObject(BaseModel):
     description: str | None = Field(default=None, description="What the source carries")
     package: str = Field(description="Vendor integration package it came from")
     data_stream: str = Field(description="Data stream within that package")
-    dataset: str = Field(description="package.data_stream - what a Beats event stamps")
+    dataset: str = Field(
+        description=(
+            "package.data_stream, the dataset a Beats event carries in data_stream.dataset "
+            "(Elastic Agent) or event.dataset (plain Filebeat)"
+        )
+    )
     intakes: list[str] = Field(description="Ways this source's data can reach the platform")
     default_intake: source_catalogue_module.CatalogueIntake = Field(
         description="The intake a create takes when it names none: the first of fetcher, "
         "beats and receiver the entry lists"
-    )
-    framing: str | None = Field(
-        default=None,
-        description="Receiver intakes only: whether the pipeline wants the syslog line or the body",
-    )
-    beats: dict[str, str] = Field(
-        default_factory=dict,
-        description="Beats module and fileset carrying the same source, when one does",
     )
     has_schema: bool = Field(
         description="Whether the entry binds a table schema. A fetcher intake without one is "
@@ -1052,7 +1052,10 @@ class ExternalConnectionModel(BaseModel):
     )
     org: str | None = Field(
         default=None,
-        description="The registered org the records belong to; null is the unassigned tenant",
+        description=(
+            "The registered org the records belong to. Null is your org, or the unassigned "
+            "tenant while none is named"
+        ),
     )
     allowed_org_ids: list[str] = Field(
         description="Further tenant ids a record may keep in _org_id; any other is replaced"
@@ -1320,8 +1323,8 @@ def source_is_readable(fetcher_org: str | None, has_fetcher: bool, held: set[str
     """Whether a source is readable by a caller held to ``held`` (None reads every org).
 
     A source definition is shared by every org, so only a fetcher source, which is
-    bound to one org, belongs to an org. One naming none lands under ``unassigned``, which no org holds,
-    so only a caller reading every org reads it.
+    bound to one org, belongs to an org. One naming none belongs to no org, so only a
+    caller reading every org reads it.
     """
     if held is None or not has_fetcher:
         return True
@@ -2465,14 +2468,30 @@ async def _execute_source_deploy(
     version: str | None,
     dry_run: bool,
 ) -> SchemaDeployResult:
-    """Plan or deploy one source version. Shared by the single and bulk deploy paths."""
+    """Plan or deploy one source version. Shared by the single and bulk deploy paths.
+
+    Where production+team sends the deployed-version record to review, the deploy is
+    held: see :func:`_hold_source_deploy`.
+    """
     ddl_settings = await run_blocking(functools.partial(ttl_settings, request, settings))
+    if not dry_run:
+        held = await run_blocking(functools.partial(_held_version, registry, name, version))
+        if held is not None:
+            return await _hold_source_deploy(
+                name=name,
+                user=user,
+                registry=registry,
+                settings=ddl_settings,
+                request=request,
+                source=held[0],
+                version_id=held[1],
+            )
     applied = await run_blocking(
         functools.partial(_apply_source_schema, name, registry, ddl_settings, version, dry_run)
     )
     if isinstance(applied, SchemaDeployResult):
         return applied
-    source, version_id, result, views, statements_applied, db, ttl_change = applied
+    source, version_id, result, views, statements_applied, db, ttl_change, columns_added = applied
     await _rebuild_all_sources(registry=registry, settings=settings, sources=[name])
 
     # Off the event loop: the admin calls block for their full timeout when no
@@ -2512,6 +2531,7 @@ async def _execute_source_deploy(
         topics_removed=topics.removed,
         topics_pending_removal=topics.pending,
         ttl_change=ttl_change,
+        columns_added=list(columns_added),
     )
     store = SourceDeploymentStore.from_settings(settings)
     record = ReviewRouting()
@@ -2532,9 +2552,8 @@ async def _execute_source_deploy(
 
     # The HyperDX source is how an operator sees the rows the new table takes.
     # Without it the deploy lands and stays invisible until someone adds one.
-    hyperdx_teams, hyperdx_error = await _sync_hyperdx_source(
-        request, source, db, [col.name for col in result.columns]
-    )
+    hyperdx_columns = [col.name for col in result.columns]
+    hyperdx_teams, hyperdx_error = await _sync_hyperdx_source(request, source, db, hyperdx_columns)
     await _register_hyperdx_all_sources(database=db, request=request)
 
     deploy_result = deploy_result.model_copy(
@@ -2545,9 +2564,13 @@ async def _execute_source_deploy(
             "restart_required": apps.restart_required,
             "hyperdx_source_teams": hyperdx_teams,
             "hyperdx_source_error": hyperdx_error,
+            "hyperdx_source_columns": hyperdx_columns,
         }
     )
     await run_blocking(functools.partial(store.save_deploy, deploy_result, source))
+    # After the save: the registration reads the columns from the record just written.
+    if hyperdx_error is not None:
+        _reconcile_hyperdx_sources(request)
 
     # Topic creation mutates the broker, so it is attributable and belongs in the
     # audit record alongside the DDL rather than only in an unattributed log line.
@@ -2575,6 +2598,145 @@ async def _execute_source_deploy(
             details={"topics_removed": topics.removed},
         )
     return deploy_result
+
+
+def _held_version(registry: Any, name: str, version: str | None) -> tuple[Source, str] | None:
+    """The source and version a deploy targets when its record would go to review, else None.
+
+    A deploy of the version main already records changes no record, so nothing goes to
+    review and it runs as anywhere else.
+    """
+    if not registry.holds_writes_for_review:
+        return None
+    source, version_id = _resolve_source_version(registry, name, version, default_current=True)
+    if source.deployed_version == version_id:
+        return None
+    return source, version_id
+
+
+async def _hold_source_deploy(
+    *,
+    name: str,
+    user: Any,
+    registry: Any,
+    settings: Any,
+    request: Request,
+    source: Source,
+    version_id: str,
+) -> SchemaDeployResult:
+    """Send a deploy's record to review and change nothing else until it merges.
+
+    The schema is built and validated, and the record goes to its review branch. No
+    DDL runs, no topic is created or removed, and the apps and HyperDX are left as
+    main has them. The result is stored unapplied, so :func:`converge_merged_deploys`
+    runs the deploy once main carries the version.
+    """
+    if registry.is_core(name):
+        _raise_save_validation_http(SourceCoreResourceError(action="deploy", source=name))
+    planned = await run_blocking(
+        functools.partial(_apply_source_schema, name, registry, settings, version_id, True)
+    )
+    if not isinstance(planned, SchemaDeployResult):
+        raise TypeError("a dry run returns its result")
+    _refuse_invalid_schema(planned.validation_errors)
+    held = planned.model_copy(update={"dry_run": False, "applied": False})
+    store = SourceDeploymentStore.from_settings(settings)
+    record = ReviewRouting()
+    await run_blocking(
+        functools.partial(
+            _record_source_deploy,
+            store,
+            held,
+            source,
+            name,
+            version_id,
+            user,
+            registry,
+            request,
+            record,
+        )
+    )
+    held = held.model_copy(update=review_fields(record))
+    await run_blocking(functools.partial(store.save_deploy, held, source))
+    audit_resource_change(
+        user.user_id,
+        "schema",
+        name,
+        "deploy_held",
+        details={"version": version_id, **(routing_audit_detail(record) or {})},
+    )
+    return held
+
+
+# The actor a deploy run by the converge is recorded under.
+_CONVERGE_ACTOR = AuthContext(user_id="engine")
+
+
+@dataclass
+class MergedDeploysPass:
+    """What one :func:`converge_merged_deploys` pass did.
+
+    Attributes:
+        deployed: ``source@version`` for each deploy the pass ran.
+        errors: ``source@version: reason`` for each deploy that failed, which the trigger runs again.
+    """
+
+    deployed: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+
+def merged_deploys(registry: Any, store: SourceDeploymentStore) -> list[tuple[str, str]]:
+    """``(source, version)`` for each version main records deployed that *store* has not applied."""
+    pending: list[tuple[str, str]] = []
+    for source in registry.get_all_sources():
+        version = source.deployed_version
+        if version is None or version not in source.versions or registry.is_core(source.source):
+            continue
+        doc = store.load_deploy_document(source.source)
+        if doc is not None and doc.deployed_version == version:
+            continue
+        pending.append((source.source, version))
+    return pending
+
+
+async def converge_merged_deploys(app: Any) -> MergedDeploysPass:
+    """Run the deploy of every version main records deployed and this engine has not applied.
+
+    A held deploy reaches main when its review merges. This runs the same deploy an
+    unheld one runs: the DDL, the topics, the apps reconcile and the HyperDX source,
+    then records it applied. A review closed unmerged never reaches main, so its
+    version is never deployed.
+    """
+    outcome = MergedDeploysPass()
+    registry = get_source_registry_optional()
+    if registry is None:
+        return outcome
+    settings = app.state.settings
+    store = SourceDeploymentStore.from_settings(settings)
+    # The deploy path reads only request.app, the state the API's own requests carry.
+    request = Request({"type": "http", "app": app, "headers": []})
+    pending = await run_blocking(functools.partial(merged_deploys, registry, store))
+    for name, version in pending:
+        label = f"{name}@{version}"
+        try:
+            await _execute_source_deploy(
+                name=name,
+                user=_CONVERGE_ACTOR,
+                registry=registry,
+                settings=settings,
+                request=request,
+                version=version,
+                dry_run=False,
+            )
+        except Exception as exc:
+            logger.warning(
+                "merged source deploy not applied", source=name, version=version, error=str(exc)
+            )
+            outcome.errors.append(f"{label}: {exc}")
+            continue
+        logger.info("merged source deploy applied", source=name, version=version)
+        outcome.deployed.append(label)
+    return outcome
 
 
 def _topics_not_created(name: str, failed: list[tuple[str, str]]) -> ProblemError:
@@ -2661,6 +2823,12 @@ async def deploy_source_schema(
     column are left as created. A schema that failed validation is never deployed.
     A source on the bus transport whose Kafka topics the broker did not create is
     not marked deployed either, and the call answers 502 naming each topic.
+
+    In production with ``DFE_ENGINE_GITOPS_MODE=team`` the deploy is held: the record
+    goes to review with ``review_required``, and no table, topic, app or HyperDX
+    source changes. The engine deploys the version within
+    ``gitops.converge_interval_seconds`` of the review merging, and a review closed
+    unmerged changes nothing.
     """
     return await _execute_source_deploy(
         name=name,
@@ -2683,6 +2851,7 @@ class _AppliedSchema(NamedTuple):
     statements_applied: int
     database: str
     ttl_change: TtlChange | None
+    columns_added: tuple[str, ...] = ()
 
 
 def _record_source_deploy(
@@ -2699,19 +2868,21 @@ def _record_source_deploy(
     """Record the deploy, mark the version deployed and reconcile the apps it makes live.
 
     A record production+team sends to review leaves main on the old version, so the
-    apps are left as main has them until it merges.
+    apps are left as main has them until it merges. A version main already records
+    is not written again, since that write would go to review too.
     """
     store.save_deploy(deploy_result, source)
-    try:
-        registry.set_deployed_version(
-            name,
-            version_id,
-            created_by=git_author(user),
-            description=f"source: deploy {name} version {version_id}",
-            routing=routing,
-        )
-    except SourceValidationError as exc:
-        _raise_save_validation_http(exc)
+    if source.deployed_version != version_id:
+        try:
+            registry.set_deployed_version(
+                name,
+                version_id,
+                created_by=git_author(user),
+                description=f"source: deploy {name} version {version_id}",
+                routing=routing,
+            )
+        except SourceValidationError as exc:
+            _raise_save_validation_http(exc)
     if routing.review_required:
         return AppsSync(changes=[])
 
@@ -2722,32 +2893,34 @@ def _record_source_deploy(
 
 def _dry_run_table_moves(
     builder: Any, source: Source, version_id: str, result: Any, settings: Any
-) -> tuple[TtlChange | None, SettingsChange | None, str | None]:
-    """The TTL and settings moves a deploy would make on the source's table, and why unknown.
+) -> tuple[TtlChange | None, SettingsChange | None, tuple[str, ...], str | None]:
+    """The TTL, settings and column moves a deploy would make on the source's table, and why unknown.
 
     Only a deployed source has a table to move. The table is read within
     ``clickhouse.interactive_budget_seconds``; a ClickHouse that cannot be read
-    leaves both moves unknown and says so.
+    leaves every move unknown and says so.
     """
     if source.deployed_version is None:
-        return None, None, None
+        return None, None, (), None
     db = settings.clickhouse.effective_data_database
     client = get_interactive_clickhouse_client(settings)
     try:
         live = live_tables(client, db).get(source.table_name)
         if live is None:
-            return None, None, None
+            return None, None, (), None
         settings_change = settings_change_for_table(builder, source, result, db=db, client=client)
+        columns_added = columns_added_for_table(source, result, db=db, client=client)
     except SchemaApplyError as exc:
         return (
             None,
             None,
+            (),
             hide_backend_text(
                 _CH_UNREADABLE, exc, event="dry run: live table unreadable", source=source.source
             ),
         )
     ttl_change = ttl_change_for_table(builder, source, version_id, result, db=db, live=live.ttl)
-    return ttl_change, settings_change, None
+    return ttl_change, settings_change, columns_added, None
 
 
 def _plan_and_apply_ddl(
@@ -2802,6 +2975,21 @@ def _plan_and_apply_ddl(
             applied=applied,
         ) from exc
     return planned, applied
+
+
+def _refuse_invalid_schema(validation_errors: list[str]) -> None:
+    """Refuse a deploy whose schema failed validation.
+
+    Raises:
+        ProblemError: 400 ``validation_failed`` naming each error.
+    """
+    if validation_errors:
+        raise ProblemError(
+            400,
+            "schema has validation errors; fix them or use dry_run to review",
+            code="validation_failed",
+            errors=[ProblemFieldError(field="schema", detail=str(e)) for e in validation_errors],
+        )
 
 
 def _apply_source_schema(
@@ -2877,7 +3065,7 @@ def _apply_source_schema(
 
     # Plan mode: hand the DDL + validation back for review. Never write to ClickHouse.
     if dry_run:
-        ttl_change, settings_change, live_table_error = _dry_run_table_moves(
+        ttl_change, settings_change, columns_added, live_table_error = _dry_run_table_moves(
             builder, source, version_id, result, settings
         )
         return SchemaDeployResult(
@@ -2890,17 +3078,12 @@ def _apply_source_schema(
             validation_errors=validation_errors,
             ttl_change=ttl_change,
             settings_change=settings_change,
+            columns_added=list(columns_added),
             live_table_error=live_table_error,
         )
 
     # Deploy mode: refuse to apply a schema that failed validation.
-    if validation_errors:
-        raise ProblemError(
-            400,
-            "schema has validation errors; fix them or use dry_run to review",
-            code="validation_failed",
-            errors=[ProblemFieldError(field="schema", detail=str(e)) for e in validation_errors],
-        )
+    _refuse_invalid_schema(validation_errors)
 
     # The schema phase's refusal, made here too: after the caller's own errors, which
     # need no server, and before the first statement reaches one.
@@ -2931,11 +3114,14 @@ def _apply_source_schema(
         from dfe_engine.governance.ch.reconciler import fence_tables
 
         # Only a dry run leaves ch unset, and a dry run has returned before this.
-        fence_tables(ch._client, database=db)  # ty: ignore[unresolved-attribute]
+        if ch is not None:
+            fence_tables(ch._client, database=db)
     except Exception as exc:
         logger.warning(f"Tenant fence not applied after deploying '{name}': {exc}")
 
-    return _AppliedSchema(source, version_id, result, views, applied, db, planned.ttl_change)
+    return _AppliedSchema(
+        source, version_id, result, views, applied, db, planned.ttl_change, planned.columns_added
+    )
 
 
 @router.get(
@@ -3697,14 +3883,12 @@ def _to_catalogue_object(
     return CatalogueEntryObject(
         availability=available.state,
         availability_reason=available.reason,
-        beats=dict(entry.beats),
         data_stream=entry.data_stream,
         dataset=entry.dataset,
         default_intake=entry.default_intake,
         description=entry.request.description,
         display_name=entry.request.display_name,
         engine=transform.engine if transform else None,
-        framing=entry.framing,
         has_schema=entry.request.schema_config is not None,
         intakes=sorted(entry.intakes),
         name=entry.name,

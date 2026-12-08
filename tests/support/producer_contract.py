@@ -46,6 +46,7 @@ CHECKOUTS = Path(__file__).resolve().parents[2].parent
 
 _ATTEMPTS = 3
 _TIMEOUT_SECONDS = 10.0
+_TOKEN_TURNED_AWAY = frozenset({httpx.codes.UNAUTHORIZED, httpx.codes.NOT_FOUND})
 
 
 class ContractUnreadableError(Exception):
@@ -103,37 +104,37 @@ class ProducerFile:
 # release, never to a branch: a branch compares against whatever merged last.
 DFE_LOADER = Producer(
     repo="dfe-loader",
-    ref="v1.18.75",
+    ref="v1.18.77",
     dir_env="DFE_LOADER_DIR",
     files=("src/config/pipeline.rs", "docs/config-schema.json"),
 )
 DFE_RECEIVER = Producer(
     repo="dfe-receiver",
-    ref="v1.15.71",
+    ref="v1.15.73",
     dir_env="DFE_RECEIVER_DIR",
     files=("docs/config-schema.json",),
 )
 SCALO_RS = Producer(
     repo="scalo-rs",
-    ref="v2.14.25",
+    ref="v2.14.68",
     dir_env="SCALO_RS_DIR",
     files=("tests/fixtures/cel_classifier_parity.json",),
 )
 DFE_TRANSFORM_VRL = Producer(
     repo="dfe-transform-vrl",
-    ref="v1.1.50",
+    ref="v1.1.52",
     dir_env="DFE_TRANSFORM_VRL_DIR",
     files=("docs/config-schema.json",),
 )
 DFE_TRANSFORM_VECTOR = Producer(
     repo="dfe-transform-vector",
-    ref="v1.0.67",
+    ref="v1.0.69",
     dir_env="DFE_TRANSFORM_VECTOR_DIR",
     files=("docs/config-schema.json",),
 )
 DFE_DEPLOY = Producer(
     repo="dfe-deploy",
-    ref="v1.0.10",
+    ref="v1.0.46",
     dir_env="DFE_DEPLOY_DIR",
     files=(
         "governance/actions/hunts-pause.yaml",
@@ -160,7 +161,7 @@ PRODUCERS = (
 # version, which carries no leading v.
 DFE_INFRA = Producer(
     repo="dfe-infra",
-    ref="2.2.1-rc.5",
+    ref="2.2.5",
     dir_env="DFE_INFRA_DIR",
     files=("versions.yaml",),
 )
@@ -173,7 +174,9 @@ def in_ci() -> bool:
 
 
 def _get(url: str, *, accept: str | None = None) -> bytes:
-    """The body of a 200 from ``url``, retrying only a transport error, a 5xx or a 429.
+    """The body of a 200 from ``url``, retrying a transport error, a 5xx or a 429.
+
+    A 401 or 404 to a request that carried a token is asked once more without it.
 
     A token goes only to GitHub over HTTPS, and redirects are not followed, so it never
     reaches another host.
@@ -196,6 +199,9 @@ def _get(url: str, *, accept: str | None = None) -> bytes:
         if status == httpx.codes.OK:
             return response.content
         outcome = f"HTTP {status}"
+        # A CI app token expires an hour in, and a public file reads without it.
+        if status in _TOKEN_TURNED_AWAY and headers.pop("Authorization", None):
+            continue
         if status < 500 and status != httpx.codes.TOO_MANY_REQUESTS:
             break
     raise ContractUnreadableError(f"{url}: {outcome}", status)

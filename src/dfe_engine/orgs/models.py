@@ -20,16 +20,24 @@ from pydantic import BaseModel, Field, StringConstraints
 # The name is a filename stem, so it may not carry a path separator or start with a dot.
 ORG_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
 
+# Leaves room under the 128-character group name for the org's role groups (`<org>-viewers`).
+MAX_ORG_NAME_LENGTH = 64
+
 # Only what breaks the tenant fence is refused: empty, a comma, a control char, edge space.
 TENANT_ID_PATTERN = r"^[^\s,\x00-\x1f\x7f](?:[^,\x00-\x1f\x7f]*[^\s,\x00-\x1f\x7f])?$"
 
-TenantId = Annotated[str, StringConstraints(pattern=TENANT_ID_PATTERN)]
+MAX_ORG_ID_LENGTH = 128
 
-# The _org_id every app stamps on a record that names no org. No org may hold it, as a name or a tenant id.
+TenantId = Annotated[
+    str, StringConstraints(max_length=MAX_ORG_ID_LENGTH, pattern=TENANT_ID_PATTERN)
+]
+
+# The _org_id a record naming no org takes while no org is named as yours. No org may hold it, as a name or a tenant id.
 UNASSIGNED_ORG_ID = "unassigned"
 
 UNASSIGNED_REFUSAL = (
-    f"{UNASSIGNED_ORG_ID!r} is the tenant of records that name no org, and no org may hold it"
+    f"{UNASSIGNED_ORG_ID!r} is the tenant of records that name no org while none is named "
+    "as yours, and no org may hold it"
 )
 
 
@@ -45,7 +53,6 @@ class Org(BaseModel):
         display_name: Human-readable label for UI display.
         org_ids: Tenant IDs used for ClickHouse row-level security filters.
         enabled: Whether this org is active.
-        hyperdx_team_id: dfe-hyperdx team ID for this org's connection sync.
         hyperdx_team_api_key_env: Environment variable name holding the org's dfe-hyperdx team API key.
         ch_password_env: Environment variable name holding the ClickHouse password.
         created_at: ISO 8601 timestamp of creation.
@@ -56,7 +63,6 @@ class Org(BaseModel):
     display_name: str = ""
     org_ids: list[TenantId] = Field(default_factory=list)
     enabled: bool = True
-    hyperdx_team_id: str = ""
     hyperdx_team_api_key_env: str = ""
     ch_password_env: str = ""
     created_at: str = ""

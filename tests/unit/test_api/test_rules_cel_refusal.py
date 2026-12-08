@@ -14,12 +14,23 @@ the author's input, reported the way refused SQL is.
 
 import pytest
 
+from dfe_engine.hunts.rule_creation_service import RuleCreationService
+
+pytestmark = pytest.mark.usefixtures("rule_sources", "no_clickhouse")
+
+
+@pytest.fixture
+def no_clickhouse(monkeypatch) -> None:
+    """No ClickHouse configured, so a filter's names are read as columns."""
+    monkeypatch.setattr(RuleCreationService, "_query_client", lambda _self: None)
+
+
 REFUSED_CEL = {
-    "invalid": ("severity ==", "Failed to parse expression"),
+    "invalid": ("severity ==", "Syntax error"),
     "profile violation": ("timestamp(event_time) > 0", "not allowed in the expression profile"),
 }
 
-_SQL = "SELECT * FROM dfe.main WHERE severity = 'high'"
+_WHERE = "severity = 'high'"
 
 
 def _payload(name: str, cel_filter: str) -> dict:
@@ -27,7 +38,7 @@ def _payload(name: str, cel_filter: str) -> dict:
         "name": name,
         "display_name": "CEL",
         "severity": "high",
-        "user_sql": _SQL,
+        "where_clause": _WHERE,
         "cel_filter": cel_filter,
         "source": "windows-audit",
     }

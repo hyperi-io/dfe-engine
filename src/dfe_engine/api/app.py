@@ -85,6 +85,24 @@ async def _ensure_startup_topics(
     return ensured
 
 
+def _log_rules_without_sources(source_registry: Any) -> None:
+    """Log the stored rules that read no registered source. Never raises.
+
+    A rule is saved against a registered source, so one stored before that is listed here
+    for its author to save again. None is changed or dropped.
+    """
+    from dfe_engine.api.deps import get_rule_registry_optional
+    from dfe_engine.hunts.rule_sources import log_unsourced_rules, source_check
+
+    rules = get_rule_registry_optional()
+    if rules is None or source_registry is None:
+        return
+    try:
+        log_unsourced_rules(rules.list_rules(), source_check(source_registry))
+    except Exception as exc:  # the listing is advisory and must never break startup
+        logger.warning("stored rules not checked for sources at startup", error=str(exc))
+
+
 def _bootstrap_orgs(app: FastAPI, settings: DFESettings) -> None:
     """Build the org registry and where your org is named, then seed the orgs the settings name."""
     import os
@@ -161,14 +179,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     # Must never break startup.
     try:
         from scalo.version_check import check_on_startup
-        from scalo.version_check.checker import VersionCheckConfig
+
+        from dfe_engine.stack_version_check import ENGINE_PRODUCT, engine_check_config
 
         check_on_startup(
-            product="dfe-engine",
+            product=ENGINE_PRODUCT,
             version=__version__,
-            config=VersionCheckConfig.from_cascade_or(
-                api_url="https://releases.hyperi.io/api/v1/check",
-            ),
+            config=engine_check_config(),
         )
     except Exception as exc:
         logger.debug("version check unavailable", error=str(exc))
@@ -357,6 +374,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     from dfe_engine.api.deps import get_source_registry_optional
 
     source_registry = get_source_registry_optional()
+    _log_rules_without_sources(source_registry)
     from dfe_engine.orgs.tenancy import Tenancy
     from dfe_engine.source.registry import read_tenancy_from
 
@@ -524,15 +542,22 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         logger.info("HyperDX client initialized", base_url=settings.hyperdx.base_url)
 
         # In the background, because HyperDX may boot after the engine and startup must not wait on it.
-        from dfe_engine.hyperdx.engine_sources import EngineSourcesRegistration
+        from dfe_engine.hyperdx.engine_sources import (
+            EngineSourcesRegistration,
+            load_deployed_sources,
+        )
 
         registration = EngineSourcesRegistration(
             client=app.state.hyperdx_client,
             database=settings.clickhouse.effective_data_database,
+            deployed_sources=functools.partial(
+                load_deployed_sources, registry=source_registry, settings=settings
+            )
+            if source_registry is not None
+            else tuple,
         )
-        app.state.engine_sources_registration = asyncio.create_task(
-            registration.run(), name="hyperdx-engine-sources"
-        )
+        registration.start()
+        app.state.engine_sources_registration = registration
 
     # Reconciles the seeded quota tiers + service roles + per-org roles/row
     # policies on _org_id into ClickHouse, plus one CH user per RBAC group
@@ -638,9 +663,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     # Synthetic data service (synthetic reference streams, ceilings from settings)
     from dfe_engine.synthetic_data.autostart import start_autostart
     from dfe_engine.synthetic_data.credential import stream_credential
-    from dfe_engine.synthetic_data.service import SyntheticDataService
+    from dfe_engine.synthetic_data.service import SyntheticDataService, own_receiver_hosts
 
-    app.state.synthetic_data = SyntheticDataService(settings.synthetic_data)
+    app.state.synthetic_data = SyntheticDataService(
+        settings.synthetic_data, own_receivers=own_receiver_hosts(settings)
+    )
     # Standing demo streams - only when an operator configured autostart.
     app.state.synthetic_autostart = start_autostart(
         app.state.synthetic_data,
@@ -666,7 +693,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             "ch_username": settings.clickhouse.username,
             "ch_password": settings.clickhouse.password,
             "ch_secure": settings.clickhouse.secure,
-            "ch_verify": settings.clickhouse.verify,
             "ch_ca_cert": settings.clickhouse.ca_cert,
         }
     )
@@ -725,6 +751,37 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         resolve_into(app.state, settings, read_pin), name="stack-resolution"
     )
 
+    # In the background: it reads the deploy repo, which may call the forge, and startup never waits on that.
+    from dfe_engine.stack_version_check import report_stack_versions
+
+    app.state.stack_version_report = asyncio.create_task(
+        asyncio.to_thread(report_stack_versions, settings, gitcrud), name="stack-version-report"
+    )
+
+    # Production+team holds a source deploy until its review merges, and main is read
+    # here on a timer for the ones that have.
+    from dfe_engine.gitcrud.auto_merge import gate
+
+    if gitcrud is not None and not gate(settings.env, settings.gitops.mode)[0]:
+        from dfe_engine.api.v1.sources import converge_merged_deploys
+        from dfe_engine.governance.ch.trigger import request_every
+
+        loop = asyncio.get_running_loop()
+
+        def converge_merged_now() -> Any:
+            # On the app's loop, which owns the HyperDX client the deploy writes through.
+            return asyncio.run_coroutine_threadsafe(converge_merged_deploys(app), loop).result()
+
+        app.state.merged_deploy_converge = ReconcileTrigger(
+            converge_merged_now, reconcile="merged_deploys"
+        )
+        app.state.merged_deploy_ticker = asyncio.create_task(
+            request_every(
+                app.state.merged_deploy_converge, settings.gitops.converge_interval_seconds
+            ),
+            name="merged-deploy-ticker",
+        )
+
     health.set_started()
     health.set_ready()
     logger.info(f"DFE Engine API started (port={settings.api.port})")
@@ -734,6 +791,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     if stack_resolution is not None:
         stack_resolution.cancel()
         await asyncio.gather(stack_resolution, return_exceptions=True)
+    stack_version_report = getattr(app.state, "stack_version_report", None)
+    if stack_version_report is not None:
+        stack_version_report.cancel()
+        await asyncio.gather(stack_version_report, return_exceptions=True)
     oidc_group_sync = getattr(app.state, "oidc_group_sync", None)
     if oidc_group_sync is not None:
         # A sync writes group files and asks for a reconcile, so it stops before both close.
@@ -745,8 +806,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         await asyncio.gather(gitops_consolidation, return_exceptions=True)
     engine_sources_registration = getattr(app.state, "engine_sources_registration", None)
     if engine_sources_registration is not None:
-        engine_sources_registration.cancel()
-        await asyncio.gather(engine_sources_registration, return_exceptions=True)
+        await engine_sources_registration.stop()
     stranded_topic_sweep = getattr(app.state, "stranded_topic_sweep", None)
     if stranded_topic_sweep is not None:
         stranded_topic_sweep.cancel()
@@ -755,6 +815,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     if startup_topic_ensure is not None:
         startup_topic_ensure.cancel()
         await asyncio.gather(startup_topic_ensure, return_exceptions=True)
+    merged_deploy_ticker = getattr(app.state, "merged_deploy_ticker", None)
+    if merged_deploy_ticker is not None:
+        merged_deploy_ticker.cancel()
+        await asyncio.gather(merged_deploy_ticker, return_exceptions=True)
+    merged_deploy_converge = getattr(app.state, "merged_deploy_converge", None)
+    if merged_deploy_converge is not None:
+        # A run deploys through the registries and the deploy repo, so it ends before they close.
+        await asyncio.to_thread(merged_deploy_converge.close, 10.0)
     from dfe_engine.governance.ch import TRIGGER_ATTRIBUTES
 
     for attribute in TRIGGER_ATTRIBUTES:
@@ -914,10 +982,10 @@ def create_app(
     # stashes the OAuth state + nonce in request.session across the login/callback
     # redirect. Keyed by session_secret (>= jwt_secret's 32-byte floor when it
     # falls back). Not used by any other request path.
-    from starlette.middleware.sessions import SessionMiddleware
+    from dfe_engine.auth.oidc.session import Sha384SessionMiddleware
 
     app.add_middleware(
-        SessionMiddleware,
+        Sha384SessionMiddleware,
         secret_key=settings.api.session_secret or settings.api.jwt_secret,
         same_site="lax",
         https_only=not is_dev_posture(settings.env),

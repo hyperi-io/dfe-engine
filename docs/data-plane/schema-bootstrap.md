@@ -129,6 +129,7 @@ engine, no tables.
 - `dfe_schema_bootstrap_state` (0 unknown, 1 converged, 2 failed, 3 running,
   4 observed), `dfe_schema_bootstrap_duration_seconds`,
   `dfe_schema_version_info`, `dfe_schema_objects_refused`,
+  `dfe_schema_overlay_refused` (the overlay changes the pass declined),
   `dfe_schema_lease_release_failures_total` (a pass that applied but could not
   release the lease, which then lapses at its expiry)
 

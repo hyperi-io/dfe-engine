@@ -27,6 +27,7 @@ config:
     fontSize: 15px
     lineColor: "#64748B"
     primaryTextColor: "#0F172A"
+    nodeBorder: "#334155"
     clusterBorder: "#0072B2"
     edgeLabelBackground: "#FFFFFF"
   themeCSS: >-
@@ -46,6 +47,8 @@ config:
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
+    .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
+    .icon-shape p{background:transparent!important;color:#0F172A}
     .ingest .label-icon{color:#0E8A7D}
     .xform .label-icon{color:#7B4FB0}
     .load .label-icon{color:#0072B2}
@@ -117,7 +120,7 @@ flowchart TB
 | [schema-sync.md](schema-sync.md) | engine<->loader runtime schema contract |
 | [field-mapping.md](field-mapping.md) | standards translation layer (Sigma / ECS / CIM views) |
 | [sigma.md](sigma.md) | Sigma rule-provider pipeline (feeds -> catalogue -> propagation -> source-views) + query cost leaderboard |
-| [expressions-cel.md](expressions-cel.md) | CEL profile, classifier tiers, SQL transpile |
+| [expressions-cel.md](expressions-cel.md) | [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) profile, classifier tiers, SQL transpile |
 | [query-api.md](query-api.md) | query API surface, and the [in-image Python client](query-api-python.md) |
 | [hunt-runner-scaling.md](hunt-runner-scaling.md) | pull-based runner, deterministic-due scaling, keda-shim fail-safe |
 | [hunt-match-delivery.md](hunt-match-delivery.md) | where a hunt match is written, who sees it, alert destinations and what the runner sends |

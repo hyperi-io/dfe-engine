@@ -1067,7 +1067,9 @@ def _mesh_host(app: AppDescriptor, instance: str, namespace: str) -> str:
     )
 
 
-def push_endpoint(app: AppDescriptor, instance: str, mesh_namespace: str = "") -> str:
+def push_endpoint(
+    app: AppDescriptor, instance: str, mesh_namespace: str = "", *, tls: bool = False
+) -> str:
     """Where a direct-transport stage sends records for this app's *instance*.
 
     A stack-wide app answers on its own Service. A per-config app answers on the
@@ -1078,11 +1080,14 @@ def push_endpoint(app: AppDescriptor, instance: str, mesh_namespace: str = "") -
     that alias on the same port instead: a Service balances per connection and
     gRPC holds one, so every record would otherwise go to the pod the first
     connection landed on.
+
+    With *tls* the scheme is ``https``, which is what turns TLS on in the sender.
     """
+    scheme = "https" if tls else "http"
     endpoint = _push(app)
     if mesh_namespace:
-        return f"http://{_mesh_host(app, instance, mesh_namespace)}:{endpoint.port}"
-    return f"http://{push_address(app, instance)}"
+        return f"{scheme}://{_mesh_host(app, instance, mesh_namespace)}:{endpoint.port}"
+    return f"{scheme}://{push_address(app, instance)}"
 
 
 def push_address(app: AppDescriptor, instance: str = "") -> str:

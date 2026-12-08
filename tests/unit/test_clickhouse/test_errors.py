@@ -15,6 +15,8 @@ These classifiers are the SSoT the CH manager injects into scalo's
 
 from __future__ import annotations
 
+import pytest
+
 from dfe_engine.clickhouse.errors import (
     ChError,
     ErrorCategory,
@@ -23,6 +25,8 @@ from dfe_engine.clickhouse.errors import (
     is_identity_error,
     is_retryable_error,
     parse_code,
+    server_message,
+    unknown_identifier,
     wrap_ch_error,
 )
 
@@ -30,6 +34,69 @@ from dfe_engine.clickhouse.errors import (
 def _exc(code: int, tail: str = "message") -> Exception:
     """A driver-style error string carrying a CH ``Code: NNN`` (what the driver emits)."""
     return Exception(f"Code: {code}. DB::Exception: {tail}")
+
+
+_SERVER_TEXT = "Code: 47. DB::Exception: Unknown identifier `x`. (UNKNOWN_IDENTIFIER)"
+
+
+@pytest.mark.parametrize(
+    ("raw", "shown"),
+    [
+        pytest.param(
+            "Received ClickHouse exception, code: 47, server response: "
+            f"{_SERVER_TEXT} (for url http://127.0.0.1:20022)",
+            _SERVER_TEXT,
+            id="driver-wrapped",
+        ),
+        pytest.param(
+            f"{_SERVER_TEXT} (for url https://ch.internal:8443)", _SERVER_TEXT, id="url-only"
+        ),
+        pytest.param(_SERVER_TEXT, _SERVER_TEXT, id="bare"),
+        pytest.param("  ", "", id="empty"),
+    ],
+)
+def test_the_server_message_carries_no_driver_wrapper_or_url(raw, shown):
+    assert server_message(Exception(raw)) == shown
+
+
+@pytest.mark.parametrize(
+    ("raw", "name"),
+    [
+        pytest.param(
+            "Received ClickHouse exception, code: 47, server response: Code: 47. DB::Exception: "
+            "Unknown expression or function identifier `test` in scope SELECT * FROM dfe.t "
+            "WHERE (test = 'test'). (UNKNOWN_IDENTIFIER) (for url http://127.0.0.1:8123)",
+            "test",
+            id="analyzer-wrapped",
+        ),
+        pytest.param(
+            "Code: 47. DB::Exception: Unknown expression identifier `host.name` in scope "
+            "SELECT 1. (UNKNOWN_IDENTIFIER)",
+            "host.name",
+            id="expression-identifier-dotted",
+        ),
+        pytest.param(
+            "Code: 47. DB::Exception: Missing columns: 'test' while processing query: "
+            "'SELECT 1', required columns: 'test'. (UNKNOWN_IDENTIFIER)",
+            "test",
+            id="older-planner",
+        ),
+        pytest.param(_SERVER_TEXT, "x", id="colon-free-unknown-identifier"),
+        pytest.param(
+            "Code: 47. DB::Exception: something unquoted. (UNKNOWN_IDENTIFIER)",
+            None,
+            id="no-quoted-name",
+        ),
+        pytest.param(
+            "Code: 60. DB::Exception: Unknown identifier `test`. (UNKNOWN_TABLE)",
+            None,
+            id="another-code",
+        ),
+        pytest.param("Connection refused", None, id="no-code"),
+    ],
+)
+def test_the_unknown_identifier_is_the_name_clickhouse_quotes(raw, name):
+    assert unknown_identifier(Exception(raw)) == name
 
 
 class TestParseCode:

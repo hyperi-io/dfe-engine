@@ -65,18 +65,17 @@ class TestOrgModel:
     def test_org_metadata_defaults(self):
         org = Org(name="test")
         assert org.enabled is True
-        assert org.hyperdx_team_id == ""
         assert org.ch_password_env == ""
 
     def test_org_internal_metadata_roundtrip(self):
         org = Org(
             name="acme",
-            hyperdx_team_id="team-abc",
+            hyperdx_team_api_key_env="DFE_ACME_HDX_KEY",
             ch_password_env="DFE_ACME_CH_PASSWORD",
         )
         data = org.model_dump()
-        assert data["hyperdx_team_id"] == "team-abc"
+        assert data["hyperdx_team_api_key_env"] == "DFE_ACME_HDX_KEY"
         assert data["ch_password_env"] == "DFE_ACME_CH_PASSWORD"
         restored = Org.model_validate(data)
-        assert restored.hyperdx_team_id == "team-abc"
+        assert restored.hyperdx_team_api_key_env == "DFE_ACME_HDX_KEY"
         assert restored.ch_password_env == "DFE_ACME_CH_PASSWORD"

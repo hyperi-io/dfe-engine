@@ -1,6 +1,6 @@
 # DFE Expression Language -- CEL
 
-DFE uses **CEL (Common Expression Language)** for conditions across the Python engine, the Rust services and the CLI. CEL is not Turing-complete: no loops, no recursion, no side effects, so every expression terminates. An expression is compiled once and evaluated against every row.
+DFE uses **[CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) (Common Expression Language)** for conditions across the Python engine, the Rust services and the CLI. CEL is not Turing-complete: no loops, no recursion, no side effects, so every expression terminates. An expression is compiled once and evaluated against every row.
 
 | Language | Package | Notes |
 |----------|---------|-------|
@@ -11,7 +11,7 @@ scalo-rs's `Cargo.toml` and scalo-py's `pyproject.toml` carry the versions.
 
 References:
 
-- [CEL Specification](https://github.com/google/cel-spec)
+- [CEL Specification](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md)
 - [CEL Overview](https://cel.dev/overview/cel-overview)
 - [cel crate](https://crates.io/crates/cel)
 - [Python CEL package](https://pypi.org/project/common-expression-language/)
@@ -146,6 +146,7 @@ config:
     fontSize: 15px
     lineColor: "#64748B"
     primaryTextColor: "#0F172A"
+    nodeBorder: "#334155"
     clusterBorder: "#0072B2"
     edgeLabelBackground: "#FFFFFF"
   themeCSS: >-
@@ -165,6 +166,8 @@ config:
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
+    .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
+    .icon-shape p{background:transparent!important;color:#0F172A}
     .ingest .label-icon{color:#0E8A7D}
     .xform .label-icon{color:#7B4FB0}
     .load .label-icon{color:#0072B2}

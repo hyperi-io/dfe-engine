@@ -3,7 +3,7 @@
   "info": {
     "title": "DFE Engine API",
     "description": "Configuration, scheduling and query API for the Data Fusion Engine.\n\nEvery route sits under `/api/v1` on the engine URL your deployment publishes. Get a token with `POST /api/v1/auth/login` (JSON body `username` and `password`, the console's accounts work here), then send it as `Authorization: Bearer <token>` on every other call.",
-    "version": "1.22.93"
+    "version": "1.22.94"
   },
   "paths": {
     "/api/v1/auth/login": {
@@ -1143,10 +1143,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Exact match on the OIDC provider name last used to log the account in",
+              "description": "Exact match on an OIDC provider the account signs in through: its own, or one with a sign-in linked to it",
               "title": "Oidc Id"
             },
-            "description": "Exact match on the OIDC provider name last used to log the account in"
+            "description": "Exact match on an OIDC provider the account signs in through: its own, or one with a sign-in linked to it"
           },
           {
             "name": "org",
@@ -2905,7 +2905,7 @@
           "Groups"
         ],
         "summary": "Create Group",
-        "description": "Create a new RBAC group at a scope.",
+        "description": "Create a new system-wide RBAC group.",
         "operationId": "auth.groups.create",
         "parameters": [
           {
@@ -3377,7 +3377,7 @@
           "Groups"
         ],
         "summary": "Delete Group",
-        "description": "Delete a group (checked at the group's scope).",
+        "description": "Delete a group and drop its members from it (checked at the group's scope).",
         "operationId": "auth.groups.delete",
         "parameters": [
           {
@@ -4654,20 +4654,6 @@
         "summary": "Create Role",
         "description": "Create a new RBAC role granting no more than the caller holds.",
         "operationId": "auth.roles.create",
-        "parameters": [
-          {
-            "name": "X-DFE-Reauth",
-            "in": "header",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "description": "The grant POST /auth/reauth returned for this change",
-              "default": "",
-              "title": "X-Dfe-Reauth"
-            },
-            "description": "The grant POST /auth/reauth returned for this change"
-          }
-        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -5231,7 +5217,7 @@
           "OIDC Providers"
         ],
         "summary": "Create Provider",
-        "description": "Create a new OIDC provider configuration (admin only).\n\nSecret values in the body are written to the secret store before the YAML, and only once the name is free and the provider passes the field rules for its type and mode, so a refused provider leaves nothing behind. A secret named by an env var the engine does not set, with no value sent for it, is refused the same way (``env_var_not_set``).",
+        "description": "Create a new OIDC provider configuration (admin only).\n\nSecret values in the body are written to the secret store before the YAML, and only once the name is free and the provider passes the field rules for its type and mode, so a refused provider leaves nothing behind. A secret named by an env var the engine does not set, with no value sent for it, is refused the same way (``env_var_not_set``).\n\nThe engine fetches the issuer from its own pod, so a caller who does not act across every org may not name one on a loopback, link-local or cloud metadata address (``host_blocked``).",
         "operationId": "auth.oidc-providers.create",
         "parameters": [
           {
@@ -5593,7 +5579,7 @@
           "OIDC Providers"
         ],
         "summary": "Update Provider",
-        "description": "Update an OIDC provider configuration (admin only).\n\nA secret the body omits, value and env var name alike, keeps what the provider already holds, so an update that only flips ``enabled`` does not strand a stored credential. An empty env var name clears the name and keeps the stored copy. A secret the body names an env var for and sends no value for moves onto that env var and its stored copy is deleted once the update is saved, unless the name is the one already held with nothing stored. A move onto an env var the engine does not set is refused (``env_var_not_set``). Any update that touches more than ``enabled``, ``display_name`` and ``trusted_email_domains`` must leave the provider passing the field rules. Both are checked before a secret is written or deleted.",
+        "description": "Update an OIDC provider configuration (admin only).\n\nA secret the body omits, value and env var name alike, keeps what the provider already holds, so an update that only flips ``enabled`` does not strand a stored credential. An empty env var name clears the name and keeps the stored copy. A secret the body names an env var for and sends no value for moves onto that env var and its stored copy is deleted once the update is saved, unless the name is the one already held with nothing stored. A move onto an env var the engine does not set is refused (``env_var_not_set``). Any update that touches more than ``enabled``, ``display_name`` and ``trusted_email_domains`` must leave the provider passing the field rules. Both are checked before a secret is written or deleted.\n\nThe engine fetches the issuer from its own pod, so a caller who does not act across every org may not name one on a loopback, link-local or cloud metadata address (``host_blocked``).",
         "operationId": "auth.oidc-providers.apply",
         "parameters": [
           {
@@ -6565,6 +6551,18 @@
               "type": "string",
               "title": "Name"
             }
+          },
+          {
+            "name": "X-DFE-Reauth",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "The grant POST /auth/reauth returned for this change",
+              "default": "",
+              "title": "X-Dfe-Reauth"
+            },
+            "description": "The grant POST /auth/reauth returned for this change"
           }
         ],
         "requestBody": {
@@ -6666,6 +6664,18 @@
               "type": "string",
               "title": "Name"
             }
+          },
+          {
+            "name": "X-DFE-Reauth",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "The grant POST /auth/reauth returned for this change",
+              "default": "",
+              "title": "X-Dfe-Reauth"
+            },
+            "description": "The grant POST /auth/reauth returned for this change"
           }
         ],
         "responses": {
@@ -7022,6 +7032,18 @@
             "description": "Validate and report the change without committing it"
           },
           {
+            "name": "X-DFE-Reauth",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "The grant POST /auth/reauth returned for this change",
+              "default": "",
+              "title": "X-Dfe-Reauth"
+            },
+            "description": "The grant POST /auth/reauth returned for this change"
+          },
+          {
             "name": "If-Match",
             "in": "header",
             "required": false,
@@ -7181,6 +7203,18 @@
             "description": "Validate and report the change without committing it"
           },
           {
+            "name": "X-DFE-Reauth",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "The grant POST /auth/reauth returned for this change",
+              "default": "",
+              "title": "X-Dfe-Reauth"
+            },
+            "description": "The grant POST /auth/reauth returned for this change"
+          },
+          {
             "name": "If-Match",
             "in": "header",
             "required": false,
@@ -7323,6 +7357,18 @@
               "title": "Dry Run"
             },
             "description": "Validate and report the change without committing it"
+          },
+          {
+            "name": "X-DFE-Reauth",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "The grant POST /auth/reauth returned for this change",
+              "default": "",
+              "title": "X-Dfe-Reauth"
+            },
+            "description": "The grant POST /auth/reauth returned for this change"
           },
           {
             "name": "If-Match",
@@ -8826,7 +8872,7 @@
           "Sources"
         ],
         "summary": "Deploy Source Schema",
-        "description": "Plan (``dry_run=true``) or deploy a source version's schema to ClickHouse.\n\nRuns the v2 YAML -> DDL pipeline. In plan mode the CREATE TABLE (+ any standard\nviews) and validation errors are returned for review WITHOUT touching\nClickHouse. In deploy mode the DDL is applied: an absent table is created, and\nan existing one gains the columns it lacks and moves to the version's TTL, so a\nre-deploy changes only what differs. The engine and the type of an existing\ncolumn are left as created. A schema that failed validation is never deployed.\nA source on the bus transport whose Kafka topics the broker did not create is\nnot marked deployed either, and the call answers 502 naming each topic.",
+        "description": "Plan (``dry_run=true``) or deploy a source version's schema to ClickHouse.\n\nRuns the v2 YAML -> DDL pipeline. In plan mode the CREATE TABLE (+ any standard\nviews) and validation errors are returned for review WITHOUT touching\nClickHouse. In deploy mode the DDL is applied: an absent table is created, and\nan existing one gains the columns it lacks and moves to the version's TTL, so a\nre-deploy changes only what differs. The engine and the type of an existing\ncolumn are left as created. A schema that failed validation is never deployed.\nA source on the bus transport whose Kafka topics the broker did not create is\nnot marked deployed either, and the call answers 502 naming each topic.\n\nIn production with ``DFE_ENGINE_GITOPS_MODE=team`` the deploy is held: the record\ngoes to review with ``review_required``, and no table, topic, app or HyperDX\nsource changes. The engine deploys the version within\n``gitops.converge_interval_seconds`` of the review merging, and a review closed\nunmerged changes nothing.",
         "operationId": "sources.deploy",
         "parameters": [
           {
@@ -12746,7 +12792,7 @@
           "Rules"
         ],
         "summary": "List Rules",
-        "description": "List detection rules with pagination and search.",
+        "description": "List detection rules with pagination and search.\n\nA stored rule with no registered source whose table is a registered source's label is\nlisted under that source. One that names none lists with its stored source as it is.",
         "operationId": "rules.list",
         "parameters": [
           {
@@ -12944,7 +12990,7 @@
           "Rules"
         ],
         "summary": "Create Rule",
-        "description": "Create a new hunt rule via RuleCreationService.\n\nThe rule is written as SQL or as a structured ``condition``, which the engine\ncompiles to the SQL and stores with it. The service sanitizes the SQL,\napplies CEL->SQL transpilation, validates column references, and optionally\nestimates query cost. A rule whose SQL the hunt runner could not compile is\nrefused with 422. The cost preview counts only the orgs the hunts running the\nrule read, cut to the orgs its author may read.\n\nA production+team write is routed to a review branch instead of the branch the\nrunner git-syncs, and the ``X-DFE-Review-Required`` header says so.",
+        "description": "Create a new hunt rule via RuleCreationService.\n\nThe rule is written as SQL, as a ``where_clause`` on ``source``, or as a structured\n``condition``, which the engine compiles to the SQL and stores with it. A named\n``source`` must be a registered source. The service applies CEL->SQL transpilation,\nvalidates column references, and optionally estimates query cost. A rule whose SQL\nthe hunt runner could not compile is refused with 422. A ``_json`` path the source's\nrecent rows never carried comes back as a warning. The cost preview counts only the\norgs the hunts running the rule read, cut to the orgs its author may read.\n\nA production+team write is routed to a review branch instead of the branch the\nrunner git-syncs, and the ``X-DFE-Review-Required`` header says so.",
         "operationId": "rules.create",
         "requestBody": {
           "required": true,
@@ -12988,7 +13034,7 @@
             }
           },
           "422": {
-            "description": "Refused, nothing written. The body failed validation (code validation_error). Or the hunt runner could not compile the rule -- its SQL does not parse as one SELECT, names no <db>.<table> source, names a source that is not a table name (letters, digits, '_' and '-'), has no WHERE to detect with, or calls a function that reads outside the row (url, s3, a dictionary) or sends it to another service (the ai* functions), or carries a CEL filter that does not transpile (code invalid_sql, the errors in sql_errors). Or the rule matches every event in its source (code rule_matches_everything, the source and detection WHERE in context).",
+            "description": "Refused, nothing written. The body failed validation (code validation_error). Or the hunt runner could not compile the rule -- its SQL does not parse as one SELECT, names no <db>.<table> source, names a source that is not a table name (letters, digits, '_' and '-'), has no WHERE to detect with, or calls a function that reads outside the row (url, s3, a dictionary) or sends it to another service (the ai* functions), or carries a CEL filter that does not transpile. A ``source`` that is not a registered source is refused, and so is a ``where_clause`` that is empty, carries a {...} placeholder or a time bound, or holds more than a row filter (code invalid_sql, the errors in sql_errors). Or a search left no filter once the time bounds the hunt window owns were taken out (code rule_empty_filter, the bounds taken out in dropped_bounds). Or the rule matches every event in its source (code rule_matches_everything, the source and detection WHERE in context).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -13030,13 +13076,105 @@
         }
       }
     },
+    "/api/v1/rules/import": {
+      "post": {
+        "tags": [
+          "Rules"
+        ],
+        "summary": "Import a SELECT as a Rule's Fields",
+        "description": "Read a SELECT into the source and WHERE clause a rule is saved with, saving nothing.\n\nThe FROM becomes ``source`` when its table is a registered source. Otherwise\n``source`` is null and the caller picks one. The column list, ORDER BY, LIMIT, SETTINGS,\na ``{timestamp_condition}`` placeholder and time bounds on timestamp columns are dropped\nand listed in ``dropped``. GROUP BY, HAVING, a JOIN, a UNION, a WITH clause and a\nsubquery in FROM are refused with 422 ``import_refused``.",
+        "operationId": "rules.import",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RuleImportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuleImportResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Refused. The body failed validation (code validation_error), or the SELECT has a shape a rule cannot carry: GROUP BY, HAVING, a JOIN, a UNION, a WITH clause or a subquery in FROM (code import_refused, the reason in detail).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "rules",
+          "resource": "rules",
+          "hierarchy": [
+            "rules"
+          ],
+          "verb": "import",
+          "read_only": false,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "rule:validate"
+        }
+      }
+    },
     "/api/v1/rules/from-hyperdx": {
       "post": {
         "tags": [
           "Rules"
         ],
         "summary": "Create Rule From Search",
-        "description": "Create a hunt rule from the SQL a Search view renders to.\n\nWraps the create pipeline with ``source_type='hyperdx'`` and auto-derives a\nunique rule id from the saved-search name, so the caller need not supply one.\nA view whose SQL the hunt runner could not compile, or that matches every\nevent, is refused with 422. RBAC: ``rule:write`` (data_analyst) --\n``org_viewer`` has neither this grant nor the UI button.",
+        "description": "Create a hunt rule from the SQL a Search view renders to.\n\nWraps the create pipeline with ``source_type='hyperdx'`` and auto-derives a\nunique rule id from the saved-search name, so the caller need not supply one.\nA view whose SQL the hunt runner could not compile, or that matches every\nevent, is refused with 422. RBAC: ``rule:write`` (data_analyst) --\n``org_viewer`` has neither this grant nor the UI button.\n``POST /rules/from-hyperdx/validate`` runs the same checks and writes nothing.",
         "operationId": "rules.from-hyperdx",
         "requestBody": {
           "content": {
@@ -13080,7 +13218,7 @@
             }
           },
           "422": {
-            "description": "Refused, nothing written. The body failed validation (code validation_error). Or the hunt runner could not compile the rule -- its SQL does not parse as one SELECT, names no <db>.<table> source, names a source that is not a table name (letters, digits, '_' and '-'), has no WHERE to detect with, or calls a function that reads outside the row (url, s3, a dictionary) or sends it to another service (the ai* functions), or carries a CEL filter that does not transpile (code invalid_sql, the errors in sql_errors). Or the rule matches every event in its source (code rule_matches_everything, the source and detection WHERE in context).",
+            "description": "Refused, nothing written. The body failed validation (code validation_error). Or the hunt runner could not compile the rule -- its SQL does not parse as one SELECT, names no <db>.<table> source, names a source that is not a table name (letters, digits, '_' and '-'), has no WHERE to detect with, or calls a function that reads outside the row (url, s3, a dictionary) or sends it to another service (the ai* functions), or carries a CEL filter that does not transpile. A ``source`` that is not a registered source is refused, and so is a ``where_clause`` that is empty, carries a {...} placeholder or a time bound, or holds more than a row filter (code invalid_sql, the errors in sql_errors). Or a search left no filter once the time bounds the hunt window owns were taken out (code rule_empty_filter, the bounds taken out in dropped_bounds). Or the rule matches every event in its source (code rule_matches_everything, the source and detection WHERE in context).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -13119,6 +13257,99 @@
             "positional": []
           },
           "action": "rule:write"
+        }
+      }
+    },
+    "/api/v1/rules/from-hyperdx/validate": {
+      "post": {
+        "tags": [
+          "Rules"
+        ],
+        "summary": "Validate Rule From Search",
+        "description": "Check the SQL a Search view renders to as ``POST /rules/from-hyperdx`` would, writing nothing.\n\nRuns every check a create runs and answers the same 422 refusals, including\n``rule_empty_filter``. A search that would save answers 200. Nothing is written and\nno alert-volume preview runs, so a Search view can ask before the user presses Create.\nAn engine without this route answers 404, which is how a caller tells it is older.",
+        "operationId": "rules.from-hyperdx.validate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RuleFromHyperdxRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuleFromSearchCheck"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Refused, nothing written. The body failed validation (code validation_error). Or the hunt runner could not compile the rule -- its SQL does not parse as one SELECT, names no <db>.<table> source, names a source that is not a table name (letters, digits, '_' and '-'), has no WHERE to detect with, or calls a function that reads outside the row (url, s3, a dictionary) or sends it to another service (the ai* functions), or carries a CEL filter that does not transpile. A ``source`` that is not a registered source is refused, and so is a ``where_clause`` that is empty, carries a {...} placeholder or a time bound, or holds more than a row filter (code invalid_sql, the errors in sql_errors). Or a search left no filter once the time bounds the hunt window owns were taken out (code rule_empty_filter, the bounds taken out in dropped_bounds). Or the rule matches every event in its source (code rule_matches_everything, the source and detection WHERE in context).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "rules",
+          "resource": "from-hyperdx",
+          "hierarchy": [
+            "rules",
+            "from-hyperdx"
+          ],
+          "verb": "validate",
+          "read_only": false,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "rule:validate"
         }
       }
     },
@@ -13312,7 +13543,7 @@
           "Rules"
         ],
         "summary": "Get Rule",
-        "description": "Get a detection rule by file name.",
+        "description": "Get a detection rule by file name.\n\nA stored rule with no source whose table is a registered source's label is returned\nunder that source.",
         "operationId": "rules.get",
         "parameters": [
           {
@@ -13403,7 +13634,7 @@
           "Rules"
         ],
         "summary": "Update Rule",
-        "description": "Replace a detection rule (re-runs creation pipeline, preserves created_at).\n\nThe replacement is written as SQL or as a ``condition``, as on create, and a\nrule replaced with SQL no longer carries a condition.\n\nA replacement the hunt runner could not compile is refused with 422 and the\nstored rule is left as it was. A production+team write is routed to a review\nbranch instead of the branch the runner git-syncs, and the\n``X-DFE-Review-Required`` header says so.",
+        "description": "Replace a detection rule (re-runs creation pipeline, preserves created_at).\n\nThe replacement is written as SQL, a ``where_clause`` or a ``condition``, as on\ncreate, and a rule replaced with SQL or a WHERE no longer carries a condition. With\nno ``source`` in the body the stored one stands, read as the registered source its\ntable names when it names none. A source the body sets or changes must be registered,\nand SQL on a registered source must read its table. A stored source no longer\nregistered is not checked, so the rule stays editable.\n\nA replacement the hunt runner could not compile is refused with 422 and the\nstored rule is left as it was. A production+team write is routed to a review\nbranch instead of the branch the runner git-syncs, and the\n``X-DFE-Review-Required`` header says so.",
         "operationId": "rules.apply",
         "parameters": [
           {
@@ -13458,7 +13689,7 @@
             }
           },
           "422": {
-            "description": "Refused, nothing written. The body failed validation (code validation_error). Or the hunt runner could not compile the rule -- its SQL does not parse as one SELECT, names no <db>.<table> source, names a source that is not a table name (letters, digits, '_' and '-'), has no WHERE to detect with, or calls a function that reads outside the row (url, s3, a dictionary) or sends it to another service (the ai* functions), or carries a CEL filter that does not transpile (code invalid_sql, the errors in sql_errors). Or the rule matches every event in its source (code rule_matches_everything, the source and detection WHERE in context).",
+            "description": "Refused, nothing written. The body failed validation (code validation_error). Or the hunt runner could not compile the rule -- its SQL does not parse as one SELECT, names no <db>.<table> source, names a source that is not a table name (letters, digits, '_' and '-'), has no WHERE to detect with, or calls a function that reads outside the row (url, s3, a dictionary) or sends it to another service (the ai* functions), or carries a CEL filter that does not transpile. A ``source`` that is not a registered source is refused, and so is a ``where_clause`` that is empty, carries a {...} placeholder or a time bound, or holds more than a row filter (code invalid_sql, the errors in sql_errors). Or a search left no filter once the time bounds the hunt window owns were taken out (code rule_empty_filter, the bounds taken out in dropped_bounds). Or the rule matches every event in its source (code rule_matches_everything, the source and detection WHERE in context).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -13572,6 +13803,1062 @@
           "resource": "rules",
           "hierarchy": [
             "rules"
+          ],
+          "verb": "delete",
+          "read_only": false,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "rule:delete"
+        }
+      }
+    },
+    "/api/v1/rules-v2": {
+      "get": {
+        "tags": [
+          "Rules V2"
+        ],
+        "summary": "List Rules",
+        "description": "List detection rules with pagination and search.\n\nEach rule carries ``associated_hunt_count``, how many hunts name it.",
+        "operationId": "rules-v2.list",
+        "parameters": [
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Case-insensitive search in name, display_name, description, severity",
+              "title": "Search"
+            },
+            "description": "Case-insensitive search in name, display_name, description, severity"
+          },
+          {
+            "name": "severity",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Filter by severity",
+              "title": "Severity"
+            },
+            "description": "Filter by severity"
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Items per page: 0 means 50, above 1000 is cut to it",
+              "default": 0,
+              "title": "Page Size"
+            },
+            "description": "Items per page: 0 means 50, above 1000 is cut to it"
+          },
+          {
+            "name": "page_token",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The next_page_token of the previous page",
+              "title": "Page Token"
+            },
+            "description": "The next_page_token of the previous page"
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Items to skip, after page_token",
+              "default": 0,
+              "title": "Skip"
+            },
+            "description": "Items to skip, after page_token"
+          },
+          {
+            "name": "order_by",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Ordering over created_at, description, display_name, name, severity, each optionally followed by desc",
+              "title": "Order By"
+            },
+            "description": "Ordering over created_at, description, display_name, name, severity, each optionally followed by desc"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_RuleV2Summary_"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "rules-v2",
+          "resource": "rules-v2",
+          "hierarchy": [
+            "rules-v2"
+          ],
+          "verb": "list",
+          "read_only": true,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "rule:read"
+        }
+      },
+      "post": {
+        "tags": [
+          "Rules V2"
+        ],
+        "summary": "Create Rule",
+        "description": "Create a detection rule from one detection form.\n\nThe rule stores that detection and nothing about a source or a hunt. A hunt\nnames the rules it runs and the table they read. A full ``user_sql`` query\nis reduced to its WHERE, and a ``match`` is compiled to one. A filter that\ndoes not transpile, or a detection the hunt runner would refuse, is 422 and\nnothing is written.\n\nA production+team write is routed to a review branch instead of the branch the\nrunner git-syncs, and the ``X-DFE-Review-Required`` header says so.",
+        "operationId": "rules-v2.create",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RuleV2CreateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuleV2CreateResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Refused, nothing written. The body failed validation (code validation_error): give a WHERE fragment, a CEL filter, a full user_sql query, or a match, one of them, and a WHERE fragment is not a full SQL statement. Or the detection was refused -- the WHERE fragment or the SQL does not parse, calls a function that reads outside the row (url, s3, a dictionary) or sends it to another service (the ai* functions), reads another table, the CEL filter does not transpile, or the match does not compile (code invalid_sql, the errors in sql_errors). Or the rule matches every event (code rule_matches_everything, the detection WHERE in context).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "rules-v2",
+          "resource": "rules-v2",
+          "hierarchy": [
+            "rules-v2"
+          ],
+          "verb": "create",
+          "read_only": false,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "rule:write"
+        }
+      }
+    },
+    "/api/v1/rules-v2/from-hyperdx": {
+      "post": {
+        "tags": [
+          "Rules V2"
+        ],
+        "summary": "Create Rule From Search",
+        "description": "Create a rule from the SQL a Search view renders to.\n\nThe pipeline keeps the detection WHERE and drops the query's FROM, so the\nstored rule names no source and no hunt. A view that does not compile, or\nthat matches every event, is refused with 422. RBAC: ``rule:write``\n(data_analyst) -- ``org_viewer`` has neither this grant nor the UI button.",
+        "operationId": "rules-v2.from-hyperdx",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RuleV2FromHyperdxRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuleV2FromHyperdxResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Refused, nothing written. The body failed validation (code validation_error): give a WHERE fragment, a CEL filter, a full user_sql query, or a match, one of them, and a WHERE fragment is not a full SQL statement. Or the detection was refused -- the WHERE fragment or the SQL does not parse, calls a function that reads outside the row (url, s3, a dictionary) or sends it to another service (the ai* functions), reads another table, the CEL filter does not transpile, or the match does not compile (code invalid_sql, the errors in sql_errors). Or the rule matches every event (code rule_matches_everything, the detection WHERE in context).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "rules-v2",
+          "resource": "rules-v2",
+          "hierarchy": [
+            "rules-v2"
+          ],
+          "verb": "from-hyperdx",
+          "read_only": false,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "rule:write"
+        }
+      }
+    },
+    "/api/v1/rules-v2/validate": {
+      "post": {
+        "tags": [
+          "Rules V2"
+        ],
+        "summary": "Validate Rule Sql",
+        "description": "Validate a detection query (SELECT ... FROM ...) without creating a rule.\n\n``FROM {{source}}`` stands in for the table the hunt names. The check fills\nit with the deployment's data database and landing table so the statement\nparses, and does not plan that stand-in table: its columns are not the\nsource's. A named table is planned, and the response lists any syntax errors\nor validation issues.",
+        "operationId": "rules-v2.validate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SqlValidationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SqlValidationResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "rules-v2",
+          "resource": "rules-v2",
+          "hierarchy": [
+            "rules-v2"
+          ],
+          "verb": "validate",
+          "read_only": false,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "rule:validate"
+        }
+      }
+    },
+    "/api/v1/rules-v2/preview": {
+      "post": {
+        "tags": [
+          "Rules V2"
+        ],
+        "summary": "Preview Rule",
+        "description": "Compile a condition and check it exactly as a save would, writing nothing.\n\nRuns the creation pipeline of ``POST /rules-v2`` (compile, parse, the forbidden-keyword\nand column checks, the matches-everything check and the alert-volume preview) under the\nsame org fence, and stops before the save. A condition the save would refuse comes back\nwith 200 and its reasons in ``sql_errors`` or ``matches_everything``, so a builder can\nshow them as the author edits. A body that is not a condition at all is 422.",
+        "operationId": "rules-v2.preview",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RulePreviewRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RulePreviewResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "rules-v2",
+          "resource": "rules-v2",
+          "hierarchy": [
+            "rules-v2"
+          ],
+          "verb": "preview",
+          "read_only": false,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "rule:validate"
+        }
+      }
+    },
+    "/api/v1/rules-v2/run": {
+      "post": {
+        "tags": [
+          "Rules V2"
+        ],
+        "summary": "Run Rule Draft",
+        "description": "Run a stored rule, or a detection that has not been saved, writing nothing.\n\nGive ``rule.name`` to run a stored rule, or one of ``rule.where_clause``,\n``rule.cel_filter``, ``rule.user_sql``, or ``rule.match`` to run that detection\nwithout creating a rule.\nThe source is read the way a sample of it is read: its own table when that\nversion is deployed, otherwise the landing table filtered to the source's\nmatch. The volume estimate and the SELECT of matching rows share the lookback\nwindow, and both are held to the orgs the caller may read. A detection the\nhunt runner would refuse, or a SELECT ClickHouse rejects, comes back with\n200 and the reason in ``sql_errors``.\n\nThe run returns source rows, so it also needs ``schema:read``, as sample-rows\ndoes, and reads only the orgs both grants reach. 403 without it.",
+        "operationId": "rules-v2.run",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RuleV2RunRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuleV2RunResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "rules-v2",
+          "resource": "rules-v2",
+          "hierarchy": [
+            "rules-v2"
+          ],
+          "verb": "run",
+          "read_only": false,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "rule:validate"
+        }
+      }
+    },
+    "/api/v1/rules-v2/{name}/executions": {
+      "get": {
+        "tags": [
+          "Rules V2"
+        ],
+        "summary": "List Rule Executions",
+        "description": "List the finished fires of the hunts that name this rule, newest first.\n\nEach item is one fire of one such hunt, named ``{hunt}:{fire}``: how many rows\nthe fire wrote, the error when it failed, how long it took, and the alert-volume\nestimate over its cost window. A fire runs every rule in its hunt together, so\nthose figures are the fire's, and the rows themselves are not returned. A\nrun-now that is still queued is not a fire yet. A rule no hunt names has an\nempty list.\n\n503 is reserved for ClickHouse actually being unreachable.",
+        "operationId": "rules-v2.executions.list",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Name"
+            }
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Items per page: 0 means 50, above 1000 is cut to it",
+              "default": 0,
+              "title": "Page Size"
+            },
+            "description": "Items per page: 0 means 50, above 1000 is cut to it"
+          },
+          {
+            "name": "page_token",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The next_page_token of the previous page",
+              "title": "Page Token"
+            },
+            "description": "The next_page_token of the previous page"
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Items to skip, after page_token",
+              "default": 0,
+              "title": "Skip"
+            },
+            "description": "Items to skip, after page_token"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_RuleExecution_"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "rules-v2",
+          "resource": "executions",
+          "hierarchy": [
+            "rules-v2",
+            "executions"
+          ],
+          "verb": "list",
+          "read_only": true,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "rule:read"
+        }
+      }
+    },
+    "/api/v1/rules-v2/{name}": {
+      "get": {
+        "tags": [
+          "Rules V2"
+        ],
+        "summary": "Get Rule",
+        "description": "Get a detection rule by file name.\n\n``associated_hunt_count`` is how many hunts name this rule.",
+        "operationId": "rules-v2.get",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuleV2Response"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "rules-v2",
+          "resource": "rules-v2",
+          "hierarchy": [
+            "rules-v2"
+          ],
+          "verb": "get",
+          "read_only": true,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "rule:read"
+        }
+      },
+      "put": {
+        "tags": [
+          "Rules V2"
+        ],
+        "summary": "Update Rule",
+        "description": "Replace a detection rule's label, description, severity, and detection.\n\nThe replacement is one detection form, as on create. It does not record a\nsource or a hunt. A replacement the hunt runner would refuse is 422 and the\nstored rule is left as it was.\n\nA production+team write is routed to a review branch instead of the branch the\nrunner git-syncs, and the ``X-DFE-Review-Required`` header says so.",
+        "operationId": "rules-v2.apply",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RuleV2UpdateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuleV2CreateResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Refused, nothing written. The body failed validation (code validation_error): give a WHERE fragment, a CEL filter, a full user_sql query, or a match, one of them, and a WHERE fragment is not a full SQL statement. Or the detection was refused -- the WHERE fragment or the SQL does not parse, calls a function that reads outside the row (url, s3, a dictionary) or sends it to another service (the ai* functions), reads another table, the CEL filter does not transpile, or the match does not compile (code invalid_sql, the errors in sql_errors). Or the rule matches every event (code rule_matches_everything, the detection WHERE in context).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "rules-v2",
+          "resource": "rules-v2",
+          "hierarchy": [
+            "rules-v2"
+          ],
+          "verb": "apply",
+          "read_only": false,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "rule:write"
+        }
+      },
+      "delete": {
+        "tags": [
+          "Rules V2"
+        ],
+        "summary": "Delete Rule",
+        "description": "Delete a detection rule.\n\nA production+team delete is routed to a review branch, so the runner keeps\ncompiling the rule until that branch is merged, which ``X-DFE-Review-Required`` says.",
+        "operationId": "rules-v2.delete",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Name"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "rules-v2",
+          "resource": "rules-v2",
+          "hierarchy": [
+            "rules-v2"
           ],
           "verb": "delete",
           "read_only": false,
@@ -13770,7 +15057,7 @@
           "Alerts"
         ],
         "summary": "Create Destination",
-        "description": "Create an alert destination.\n\nLinking it to a hunt writes the hunt YAML, so in production+team that link is\nrouted to a review branch and ``X-DFE-Review-Required`` says so.",
+        "description": "Create an alert destination.\n\nLinking it to a hunt writes the hunt YAML, so in production+team that link is\nrouted to a review branch and ``X-DFE-Review-Required`` says so. A URL whose scheme\nApprise has no service for is 422 ``unsupported_url_scheme``, and one naming a\nloopback, link-local or cloud metadata host is 422 ``host_blocked``.",
         "operationId": "alerts.create-destination",
         "requestBody": {
           "required": true,
@@ -13954,7 +15241,7 @@
           "Alerts"
         ],
         "summary": "Update Destination",
-        "description": "Update an alert destination.\n\nLinking it to a hunt writes the hunt YAML, so in production+team that link is\nrouted to a review branch and ``X-DFE-Review-Required`` says so.",
+        "description": "Update an alert destination.\n\nLinking it to a hunt writes the hunt YAML, so in production+team that link is\nrouted to a review branch and ``X-DFE-Review-Required`` says so. A changed URL is\nchecked as a create checks it.",
         "operationId": "alerts.destinations.apply",
         "parameters": [
           {
@@ -14574,15 +15861,29 @@
         "summary": "Put Retention",
         "description": "Store the override in the deploy repo and return, leaving the tables to a background pass.\n\nThe pass brings the engine's own tables and every deployed source's table to the\nstored value with ``ALTER TABLE ... MODIFY TTL`` (or ``REMOVE TTL`` for 0). A table\nthat declares its own TTL is left alone. The pass runs again until every table\nhas it, so a ClickHouse that is down when the value is stored gets it once it is\nback, and a restart does not lose it.",
         "operationId": "system.retention.apply",
+        "parameters": [
+          {
+            "name": "X-DFE-Reauth",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "The grant POST /auth/reauth returned for this change",
+              "default": "",
+              "title": "X-Dfe-Reauth"
+            },
+            "description": "The grant POST /auth/reauth returned for this change"
+          }
+        ],
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/RetentionUpdate"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -14764,7 +16065,7 @@
           "System"
         ],
         "summary": "Put Organisation",
-        "description": "Name a registered, enabled org as yours, the organisation running this deployment.\n\n``If-None-Match: *`` names the first, or replaces a doc that cannot be read or names an org no longer registered, and ``If-Match`` changes it. With gitops on this\nis a direct commit to the deploy repo's ``governance/settings/organisation.yaml``,\nelse that file under the config directory.",
+        "description": "Name a registered, enabled org as yours, the organisation running this deployment.\n\n``If-None-Match: *`` names the first, or replaces a doc that cannot be read or names an org no longer registered, and ``If-Match`` changes it. With gitops on this\nis a direct commit to the deploy repo's ``governance/settings/organisation.yaml``,\nelse that file under the config directory. The apps then recompile, stamping its\nfirst tenant id on every record that names no org.",
         "operationId": "system.organisation.apply",
         "parameters": [
           {
@@ -14778,6 +16079,18 @@
               "title": "Dry Run"
             },
             "description": "Validate and report the change without committing it"
+          },
+          {
+            "name": "X-DFE-Reauth",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "The grant POST /auth/reauth returned for this change",
+              "default": "",
+              "title": "X-Dfe-Reauth"
+            },
+            "description": "The grant POST /auth/reauth returned for this change"
           },
           {
             "name": "If-Match",
@@ -15010,15 +16323,29 @@
         "summary": "Patch Defaults",
         "description": "Store the named defaults. Only ttl_days is applied to live tables.\n\nOmitted fields are left alone. null clears that override. Common-header type,\nversion and engine are what a source inherits the next time it is deployed.\nThis request does not rewrite them onto live tables. A patch that names\nttl_days stores it and returns, and the same background pass as PUT /retention\napplies it.",
         "operationId": "system.defaults.update",
+        "parameters": [
+          {
+            "name": "X-DFE-Reauth",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "The grant POST /auth/reauth returned for this change",
+              "default": "",
+              "title": "X-Dfe-Reauth"
+            },
+            "description": "The grant POST /auth/reauth returned for this change"
+          }
+        ],
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/SystemDefaultsPatch"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -15852,7 +17179,7 @@
           "hunts"
         ],
         "summary": "Create Hunt",
-        "description": "Create a new hunt configuration YAML.\n\nA production+team write is routed to a review branch instead of the branch the\nrunner git-syncs, and the ``X-DFE-Review-Required`` header says so. 422\n``unknown_org`` when a customer names no registered org.",
+        "description": "Create a new hunt configuration YAML.\n\nEach rule the hunt names passes the query check a rule save runs, and the results\ntable is checked against the columns the runner writes (422 ``invalid_sql``,\n``invalid_target``).\n\nA production+team write is routed to a review branch instead of the branch the\nrunner git-syncs, and the ``X-DFE-Review-Required`` header says so. 422\n``unknown_org`` when a customer names no registered org.",
         "operationId": "hunts.create",
         "requestBody": {
           "required": true,
@@ -15938,13 +17265,151 @@
         }
       }
     },
+    "/api/v1/hunts/{name}/executions": {
+      "get": {
+        "tags": [
+          "hunts"
+        ],
+        "summary": "List Hunt Executions",
+        "description": "List one hunt's finished fires, newest first.\n\nEach item is one fire, named ``{hunt}:{fire}``: how many rows it wrote, the error\nwhen it failed, how long it took, and the alert-volume estimate over its cost\nwindow. The rows\nthemselves are not returned. A run-now that is still queued is not a fire yet,\nand a one-off rule run is not a hunt fire, so neither appears here.\n\n503 is reserved for ClickHouse actually being unreachable.",
+        "operationId": "hunts.executions.list",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Name"
+            }
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Items per page: 0 means 50, above 1000 is cut to it",
+              "default": 0,
+              "title": "Page Size"
+            },
+            "description": "Items per page: 0 means 50, above 1000 is cut to it"
+          },
+          {
+            "name": "page_token",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The next_page_token of the previous page",
+              "title": "Page Token"
+            },
+            "description": "The next_page_token of the previous page"
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Items to skip, after page_token",
+              "default": 0,
+              "title": "Skip"
+            },
+            "description": "Items to skip, after page_token"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_HuntExecution_"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "hunts",
+          "resource": "executions",
+          "hierarchy": [
+            "hunts",
+            "executions"
+          ],
+          "verb": "list",
+          "read_only": true,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "hunt:read"
+        }
+      }
+    },
     "/api/v1/hunts/{name}": {
       "get": {
         "tags": [
           "hunts"
         ],
         "summary": "Get Hunt",
-        "description": "Get full hunt configuration by file name, with the runner's stop on it if any.\n\nA hunt naming a rule with no stored rule file carries ``missing_rules`` and an ``error``.",
+        "description": "Get full hunt configuration by file name, with the runner's stop on it if any.\n\nEach rule item carries the stored rule's description. A hunt naming a rule with\nno stored rule file carries ``missing_rules`` and an ``error``, and that item's\ndescription is absent.",
         "operationId": "hunts.get",
         "parameters": [
           {
@@ -16035,7 +17500,7 @@
           "hunts"
         ],
         "summary": "Update Hunt",
-        "description": "Replace an existing hunt configuration, resolving its customers afresh.\n\nA production+team write is routed to a review branch instead of the branch the\nrunner git-syncs, and the ``X-DFE-Review-Required`` header says so. 422\n``unknown_org`` when a customer names no registered org, 422 ``unknown_rule`` when a\nrule newly named has no stored rule file.",
+        "description": "Replace an existing hunt configuration, resolving its customers afresh.\n\nA rule that stays in the hunt keeps its stored entry, per-rule source and target\nincluded. A rule the edit adds is stored by name. The rule and results-table checks\nof the create apply to the kept entries, except that ClickHouse is not asked to plan\na hunt the update leaves disabled.\n\nA production+team write is routed to a review branch instead of the branch the\nrunner git-syncs, and the ``X-DFE-Review-Required`` header says so. 422\n``unknown_org`` when a customer names no registered org, 422 ``unknown_rule`` when a\nrule newly named has no stored rule file.",
         "operationId": "hunts.apply",
         "parameters": [
           {
@@ -17776,7 +19241,7 @@
           "synthetic-data"
         ],
         "summary": "Start Stream",
-        "description": "Start a stream task that posts generated events to an ingest URL.\n\nThe stream presents the engine's own ingest credential, minted for the primary org\non the first stream, unless the request's ``headers`` carry an ``Authorization``.",
+        "description": "Start a stream task that posts generated events to an ingest URL.\n\nA stream to the deployment's own receiver (the host of\n``synthetic_data.autostart_receiver_url`` or one of ``allowed_receiver_hosts``, over\nhttp or https) presents the engine's own ingest credential, minted for the primary\norg on the first such stream, unless the request's ``headers`` carry an\n``Authorization``. Any other host gets no engine credential, whatever the scheme.",
         "operationId": "synthetic-data.stream",
         "requestBody": {
           "content": {
@@ -35264,6 +36729,81 @@
         ]
       }
     },
+    "/api/v1/config/features": {
+      "get": {
+        "tags": [
+          "Client Config"
+        ],
+        "summary": "Feature Flags",
+        "description": "The deployment's feature flags, for the web UI.\n\nEach key is true or false. A flag the deployment did not set is absent, and\ncode treats an absent flag as off. The value is the one ``feature_enabled``\nreturns, so the UI and a code check agree. Authenticated but ungated: every\nconsole pane may read it.",
+        "operationId": "config.features",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "boolean"
+                  },
+                  "type": "object",
+                  "title": "Response Config.Features"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-scalo": {
+          "group": "config",
+          "resource": "config",
+          "hierarchy": [
+            "config"
+          ],
+          "verb": "features",
+          "read_only": true,
+          "cli": {
+            "hidden": true,
+            "aliases": [],
+            "positional": []
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/hyperdx/connection": {
       "get": {
         "tags": [
@@ -36536,6 +38076,12 @@
             "description": "The display name of the org the account is bound to, which for a root account is your org, else that org's name when it has none. Empty while it is bound to none.",
             "default": ""
           },
+          "org_enabled": {
+            "type": "boolean",
+            "title": "Org Enabled",
+            "description": "False while the account's org is disabled, which refuses its sign-in whatever the account's own state",
+            "default": true
+          },
           "external": {
             "type": "boolean",
             "title": "External",
@@ -36585,6 +38131,14 @@
             "description": "True until the account replaces an issued password. The account's own read reports no groups while it is set, as its session holds none.",
             "default": false
           },
+          "linked_groups": {
+            "items": {
+              "$ref": "#/components/schemas/LinkedGroupResponse"
+            },
+            "type": "array",
+            "title": "Linked Groups",
+            "description": "The groups in groups held only through an IdP sign-in, each with its provider, so they change with what the IdP asserts rather than with a membership write"
+          },
           "created_at": {
             "type": "string",
             "title": "Created At"
@@ -36592,6 +38146,12 @@
           "updated_at": {
             "type": "string",
             "title": "Updated At"
+          },
+          "last_login_at": {
+            "type": "string",
+            "title": "Last Login At",
+            "description": "When the account last signed in, by password or through an identity provider, empty if it never has",
+            "default": ""
           }
         },
         "type": "object",
@@ -37189,6 +38749,82 @@
         "type": "object",
         "title": "AppsReconcileResponse",
         "description": "What the reconcile wrote into the deploy repo."
+      },
+      "ArgoCondition": {
+        "properties": {
+          "type": {
+            "type": "string",
+            "title": "Type",
+            "description": "The condition kind, such as ComparisonError, InvalidSpecError or SyncError."
+          },
+          "message": {
+            "type": "string",
+            "title": "Message",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "type"
+        ],
+        "title": "ArgoCondition",
+        "description": "One condition Argo CD writes on an instance's Application."
+      },
+      "ArgoHealth": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "description": "Argo CD's health: Healthy, Progressing, Degraded, Suspended, Missing or Unknown."
+          }
+        },
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "title": "ArgoHealth",
+        "description": "The health Argo CD reports for an instance's Application."
+      },
+      "ArgoSync": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "description": "Argo CD's sync state: Synced, OutOfSync or Unknown."
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revision",
+            "description": "The revision Argo CD last compared, or null before its first compare."
+          },
+          "health": {
+            "$ref": "#/components/schemas/ArgoHealth"
+          },
+          "conditions": {
+            "items": {
+              "$ref": "#/components/schemas/ArgoCondition"
+            },
+            "type": "array",
+            "title": "Conditions",
+            "description": "Argo CD's conditions on the Application, empty when it has none."
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "revision",
+          "health",
+          "conditions"
+        ],
+        "title": "ArgoSync",
+        "description": "What Argo CD says about an instance's Application, read when the status is asked."
       },
       "ArtifactModel": {
         "properties": {
@@ -38279,7 +39915,7 @@
           "dataset": {
             "type": "string",
             "title": "Dataset",
-            "description": "package.data_stream - what a Beats event stamps"
+            "description": "package.data_stream, the dataset a Beats event carries in data_stream.dataset (Elastic Agent) or event.dataset (plain Filebeat)"
           },
           "intakes": {
             "items": {
@@ -38298,26 +39934,6 @@
             ],
             "title": "Default Intake",
             "description": "The intake a create takes when it names none: the first of fetcher, beats and receiver the entry lists"
-          },
-          "framing": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Framing",
-            "description": "Receiver intakes only: whether the pipeline wants the syslog line or the body"
-          },
-          "beats": {
-            "additionalProperties": {
-              "type": "string"
-            },
-            "type": "object",
-            "title": "Beats",
-            "description": "Beats module and fileset carrying the same source, when one does"
           },
           "has_schema": {
             "type": "boolean",
@@ -38769,42 +40385,6 @@
             "type": "array",
             "title": "Fields",
             "description": "Fields referenced by the expression (Tier 2/3)"
-          },
-          "op_kind": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Op Kind",
-            "description": "Recognised Tier 1 operation kind (field_exists, field_equals, etc.)"
-          },
-          "op_field": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Op Field",
-            "description": "Field name in the Tier 1 operation"
-          },
-          "op_value": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Op Value",
-            "description": "Comparison value in the Tier 1 operation"
           },
           "description": {
             "anyOf": [
@@ -39427,6 +41007,21 @@
             "title": "Enum",
             "description": "The values it accepts, where the app declares a closed set"
           },
+          "suggestions": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Suggestions",
+            "description": "Values worth offering for an open option, which still takes any value"
+          },
           "default": {
             "title": "Default",
             "description": "The app's own default, null for a secret"
@@ -39887,6 +41482,7 @@
           },
           "email": {
             "type": "string",
+            "maxLength": 254,
             "title": "Email",
             "description": "Contact email",
             "default": ""
@@ -39896,8 +41492,9 @@
               "type": "string"
             },
             "type": "array",
+            "minItems": 1,
             "title": "Groups",
-            "description": "Group memberships"
+            "description": "Group memberships, at least one: an account holds its roles only through its groups"
           },
           "phone": {
             "type": "string",
@@ -39922,6 +41519,7 @@
         "required": [
           "username",
           "password",
+          "groups",
           "name"
         ],
         "title": "CreateAccountRequest",
@@ -40001,15 +41599,10 @@
           },
           "description": {
             "type": "string",
+            "maxLength": 512,
             "title": "Description",
             "description": "Human-readable description",
             "default": ""
-          },
-          "scope": {
-            "type": "string",
-            "title": "Scope",
-            "description": "'system' (roles bind system-wide) or 'org:<name>' (group exists only inside that org; roles bind at that org's scope)",
-            "default": "system"
           },
           "members": {
             "items": {
@@ -40032,13 +41625,14 @@
             "default": ""
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "name",
           "roles"
         ],
         "title": "CreateGroupRequest",
-        "description": "Body for creating a group."
+        "description": "Body for creating a system-wide group."
       },
       "CreateInstanceRequest": {
         "properties": {
@@ -40064,6 +41658,7 @@
         "properties": {
           "name": {
             "type": "string",
+            "maxLength": 64,
             "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
             "title": "Name",
             "description": "Unique org name (used as identifier)"
@@ -40077,6 +41672,7 @@
           "org_ids": {
             "items": {
               "type": "string",
+              "maxLength": 128,
               "pattern": "^[^\\s,\\x00-\\x1f\\x7f](?:[^,\\x00-\\x1f\\x7f]*[^\\s,\\x00-\\x1f\\x7f])?$"
             },
             "type": "array",
@@ -40238,6 +41834,7 @@
           },
           "description": {
             "type": "string",
+            "maxLength": 512,
             "title": "Description",
             "description": "Human-readable description",
             "default": ""
@@ -40900,6 +42497,27 @@
         "title": "DraftColumn",
         "description": "A ready-to-send meta-schema column derived from a discovered JSON path.\n\nShaped to drop straight into ``MetaSchemaAddVersionRequest.columns`` (the\ncreate-version endpoint) or a new meta-schema's version -- the UI sends these\nverbatim, no field mapping. ``type`` is derived from the first observed\nClickHouse type. For a multi-type path (``is_consistent=false``) confirm it\nbefore saving."
       },
+      "DroppedPartResponse": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "title": "Kind",
+            "description": "columns, order_by, limit, offset, settings, format, distinct, time_bound or time_placeholder"
+          },
+          "text": {
+            "type": "string",
+            "title": "Text",
+            "description": "The piece as written"
+          }
+        },
+        "type": "object",
+        "required": [
+          "kind",
+          "text"
+        ],
+        "title": "DroppedPartResponse",
+        "description": "One piece of the SELECT the rule does not keep."
+      },
       "DryRunEventModel": {
         "properties": {
           "index": {
@@ -41119,7 +42737,7 @@
               }
             ],
             "title": "Org",
-            "description": "The registered org the records belong to; null is the unassigned tenant"
+            "description": "The registered org the records belong to. Null is your org, or the unassigned tenant while none is named"
           },
           "allowed_org_ids": {
             "items": {
@@ -42678,11 +44296,84 @@
         "title": "HuntEngineStatus",
         "description": "Current state of the background hunt scheduler."
       },
+      "HuntExecution": {
+        "properties": {
+          "execution_id": {
+            "type": "string",
+            "title": "Execution Id",
+            "description": "This fire's id: the hunt name and the scheduled fire, as {hunt}:{fire}"
+          },
+          "fire": {
+            "type": "integer",
+            "title": "Fire",
+            "description": "Epoch seconds of the scheduled fire"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "description": "completed, or failed when the fire raised"
+          },
+          "rows_returned": {
+            "type": "integer",
+            "title": "Rows Returned",
+            "description": "Rows the fire wrote. A failed fire is 0"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error",
+            "description": "Why the fire failed. Absent when it completed"
+          },
+          "execution_time_ms": {
+            "type": "number",
+            "title": "Execution Time Ms",
+            "description": "How long the fire took, in milliseconds"
+          },
+          "cost_window_minutes": {
+            "type": "integer",
+            "title": "Cost Window Minutes",
+            "description": "Lookback the alert-volume estimate counted over, 0 when it was not measured"
+          },
+          "cost_estimate": {
+            "$ref": "#/components/schemas/CostEstimate"
+          }
+        },
+        "type": "object",
+        "required": [
+          "execution_id",
+          "fire",
+          "status",
+          "rows_returned",
+          "execution_time_ms",
+          "cost_window_minutes",
+          "cost_estimate"
+        ],
+        "title": "HuntExecution",
+        "description": "One finished fire of a hunt. The rows it wrote are not included."
+      },
       "HuntRuleEntry": {
         "properties": {
           "rule_name": {
             "type": "string",
             "title": "Rule Name"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description",
+            "description": "What the stored rule detects. Absent when the rule file is missing or the rule has no description"
           },
           "target_table_name": {
             "anyOf": [
@@ -42704,7 +44395,8 @@
                 "type": "null"
               }
             ],
-            "title": "Source"
+            "title": "Source",
+            "description": "The table the rule reads in place of the hunt's, stored as source_table_name, the key the runner reads"
           },
           "initial_checkpoint_lookback_minutes": {
             "anyOf": [
@@ -42723,7 +44415,7 @@
           "rule_name"
         ],
         "title": "HuntRuleEntry",
-        "description": "Per-rule hunt configuration as stored in YAML."
+        "description": "One rule a hunt runs, as the hunt YAML names it.\n\n``description`` is read from the stored rule when the detail is built. It is\nnot written back onto the hunt."
       },
       "HuntRunQueued": {
         "properties": {
@@ -44044,6 +45736,32 @@
         "title": "LinkStatusModel",
         "description": "A link, with how the content in the file set compares to the artefact."
       },
+      "LinkedGroupResponse": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "provider": {
+            "type": "string",
+            "title": "Provider",
+            "description": "The provider whose assertion links the group"
+          },
+          "provider_type": {
+            "type": "string",
+            "title": "Provider Type",
+            "description": "The provider's type (google, entra_id, okta or generic), empty once it is no longer registered",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "provider"
+        ],
+        "title": "LinkedGroupResponse",
+        "description": "A group an account holds only through an IdP sign-in."
+      },
       "LinkedIdentityResponse": {
         "properties": {
           "key": {
@@ -44408,6 +46126,39 @@
         ],
         "title": "ManagedBy",
         "description": "Who runs a backing service."
+      },
+      "MatchTest": {
+        "properties": {
+          "field": {
+            "type": "string",
+            "title": "Field",
+            "description": "Field the branch reads, a dotted path into the record"
+          },
+          "operator": {
+            "type": "string",
+            "title": "Operator",
+            "description": "How the branch compares the field (equals, includes, ...)"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value",
+            "description": "Value the branch compares with, null for exists"
+          }
+        },
+        "type": "object",
+        "required": [
+          "field",
+          "operator"
+        ],
+        "title": "MatchTest",
+        "description": "One branch of an any group a sample was filtered on."
       },
       "MeshFacts": {
         "properties": {
@@ -45455,6 +47206,7 @@
           "org_ids": {
             "items": {
               "type": "string",
+              "maxLength": 128,
               "pattern": "^[^\\s,\\x00-\\x1f\\x7f](?:[^,\\x00-\\x1f\\x7f]*[^\\s,\\x00-\\x1f\\x7f])?$"
             },
             "type": "array",
@@ -45464,11 +47216,6 @@
             "type": "boolean",
             "title": "Enabled",
             "default": true
-          },
-          "hyperdx_team_id": {
-            "type": "string",
-            "title": "Hyperdx Team Id",
-            "default": ""
           },
           "hyperdx_team_api_key_env": {
             "type": "string",
@@ -45496,7 +47243,7 @@
           "name"
         ],
         "title": "Org",
-        "description": "A customer organisation.\n\nAttributes:\n    name: Primary identifier (filename stem).\n    display_name: Human-readable label for UI display.\n    org_ids: Tenant IDs used for ClickHouse row-level security filters.\n    enabled: Whether this org is active.\n    hyperdx_team_id: dfe-hyperdx team ID for this org's connection sync.\n    hyperdx_team_api_key_env: Environment variable name holding the org's dfe-hyperdx team API key.\n    ch_password_env: Environment variable name holding the ClickHouse password.\n    created_at: ISO 8601 timestamp of creation.\n    updated_at: ISO 8601 timestamp of last update."
+        "description": "A customer organisation.\n\nAttributes:\n    name: Primary identifier (filename stem).\n    display_name: Human-readable label for UI display.\n    org_ids: Tenant IDs used for ClickHouse row-level security filters.\n    enabled: Whether this org is active.\n    hyperdx_team_api_key_env: Environment variable name holding the org's dfe-hyperdx team API key.\n    ch_password_env: Environment variable name holding the ClickHouse password.\n    created_at: ISO 8601 timestamp of creation.\n    updated_at: ISO 8601 timestamp of last update."
       },
       "OrgResponse": {
         "properties": {
@@ -46333,6 +48080,44 @@
         ],
         "title": "Page[HistoryEntry]"
       },
+      "Page_HuntExecution_": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/HuntExecution"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "next_page_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Page Token"
+          },
+          "total_size": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Size"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "title": "Page[HuntExecution]"
+      },
       "Page_HuntSummary_": {
         "properties": {
           "items": {
@@ -46865,6 +48650,44 @@
         ],
         "title": "Page[RuleBlockResponse]"
       },
+      "Page_RuleExecution_": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RuleExecution"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "next_page_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Page Token"
+          },
+          "total_size": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Size"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "title": "Page[RuleExecution]"
+      },
       "Page_RuleSummary_": {
         "properties": {
           "items": {
@@ -46902,6 +48725,44 @@
           "items"
         ],
         "title": "Page[RuleSummary]"
+      },
+      "Page_RuleV2Summary_": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RuleV2Summary"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "next_page_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Page Token"
+          },
+          "total_size": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Size"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "title": "Page[RuleV2Summary]"
       },
       "Page_SchemaColumn_": {
         "properties": {
@@ -48172,7 +50033,7 @@
           "secret_path": {
             "type": "string",
             "title": "Secret Path",
-            "description": "Path in the secret store holding the token or key",
+            "description": "Path under sigma/ in the secret store holding the token or key",
             "default": ""
           },
           "username": {
@@ -48883,9 +50744,12 @@
         "enum": [
           "account",
           "api_key",
+          "credential",
           "group",
+          "org",
           "provider",
-          "role"
+          "role",
+          "setting"
         ]
       },
       "ReauthRequest": {
@@ -49626,7 +51490,19 @@
               }
             ],
             "title": "User Sql",
-            "description": "Full detection query: SELECT ... FROM <db>.<table> WHERE ... (the FROM names the source table). Give this or ``condition``, not both. A rule saved this way has no ``condition``"
+            "description": "Full detection query: SELECT ... FROM <db>.<table> WHERE ... (the FROM names the source table). Give this, ``where_clause`` or ``condition``, one of the three. A rule saved this way has no ``condition``"
+          },
+          "where_clause": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Where Clause",
+            "description": "The row filter on the table of ``source``, written as the part after WHERE, with no time bound and no {...} placeholder, since the time window comes from the hunt schedule. Give this, ``user_sql`` or ``condition``, one of the three"
           },
           "condition": {
             "anyOf": [
@@ -49637,7 +51513,7 @@
                 "type": "null"
               }
             ],
-            "description": "The rule's structured condition, which the engine compiles to its SQL and stores with it, so the builder reopens on it. Reads the table of ``source``. Give this or ``user_sql``, not both"
+            "description": "The rule's structured condition, which the engine compiles to its SQL and stores with it, so the builder reopens on it. Reads the table of ``source``. Give this, ``user_sql`` or ``where_clause``, one of the three"
           },
           "cel_filter": {
             "anyOf": [
@@ -49673,7 +51549,7 @@
               }
             ],
             "title": "Source",
-            "description": "Source label (e.g. windows_audit)"
+            "description": "Source label (e.g. windows_audit). A label no registered source carries is refused"
           },
           "estimate_cost": {
             "type": "boolean",
@@ -49702,12 +51578,9 @@
           },
           "source_type": {
             "type": "string",
-            "enum": [
-              "raw",
-              "hyperdx"
-            ],
+            "const": "raw",
             "title": "Source Type",
-            "description": "'raw' (plain SQL) or 'hyperdx' (Search saved search format)",
+            "description": "'raw' (plain SQL). SQL a Search view renders goes to POST /rules/from-hyperdx",
             "default": "raw"
           }
         },
@@ -49778,6 +51651,73 @@
         ],
         "title": "RuleEditRequest",
         "description": "Operator edit of a rule's content (marks it locally edited -> survives re-import)."
+      },
+      "RuleExecution": {
+        "properties": {
+          "execution_id": {
+            "type": "string",
+            "title": "Execution Id",
+            "description": "This fire's id: the hunt name and the scheduled fire, as {hunt}:{fire}"
+          },
+          "hunt_name": {
+            "type": "string",
+            "title": "Hunt Name",
+            "description": "Hunt whose fire this is"
+          },
+          "fire": {
+            "type": "integer",
+            "title": "Fire",
+            "description": "Epoch seconds of the scheduled fire"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "description": "completed, or failed when the fire raised"
+          },
+          "rows_returned": {
+            "type": "integer",
+            "title": "Rows Returned",
+            "description": "Rows the fire wrote. A failed fire is 0"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error",
+            "description": "Why the fire failed. Absent when it completed"
+          },
+          "execution_time_ms": {
+            "type": "number",
+            "title": "Execution Time Ms",
+            "description": "How long the fire took, in milliseconds"
+          },
+          "cost_window_minutes": {
+            "type": "integer",
+            "title": "Cost Window Minutes",
+            "description": "Lookback the alert-volume estimate counted over, 0 when it was not measured"
+          },
+          "cost_estimate": {
+            "$ref": "#/components/schemas/CostEstimate"
+          }
+        },
+        "type": "object",
+        "required": [
+          "execution_id",
+          "hunt_name",
+          "fire",
+          "status",
+          "rows_returned",
+          "execution_time_ms",
+          "cost_window_minutes",
+          "cost_estimate"
+        ],
+        "title": "RuleExecution",
+        "description": "One finished fire of a hunt that names this rule. The rows it wrote are not included."
       },
       "RuleFromHyperdxRequest": {
         "properties": {
@@ -49876,6 +51816,101 @@
         ],
         "title": "RuleFromHyperdxResponse",
         "description": "The rule created from a Search query."
+      },
+      "RuleFromSearchCheck": {
+        "properties": {
+          "valid": {
+            "type": "boolean",
+            "const": true,
+            "title": "Valid",
+            "description": "Always true: a refusal is a 422",
+            "default": true
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Warnings",
+            "description": "What to look at before creating the rule"
+          }
+        },
+        "type": "object",
+        "title": "RuleFromSearchCheck",
+        "description": "A search that would make a rule."
+      },
+      "RuleImportRequest": {
+        "properties": {
+          "sql": {
+            "type": "string",
+            "maxLength": 262144,
+            "minLength": 1,
+            "title": "Sql",
+            "description": "One ClickHouse SELECT of a single table, at most 262144 characters, ClickHouse's default max_query_size"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "sql"
+        ],
+        "title": "RuleImportRequest",
+        "description": "A SELECT to read into a source and a WHERE clause."
+      },
+      "RuleImportResponse": {
+        "properties": {
+          "source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source",
+            "description": "The registered source the FROM names. Null when the author must pick one"
+          },
+          "needs_source": {
+            "type": "boolean",
+            "title": "Needs Source",
+            "description": "True when the author must pick a source to save"
+          },
+          "from_table": {
+            "type": "string",
+            "title": "From Table",
+            "description": "The FROM as written, or the placeholders it was"
+          },
+          "where_clause": {
+            "type": "string",
+            "title": "Where Clause",
+            "description": "The row filter with the time window removed, empty when nothing is left"
+          },
+          "dropped": {
+            "items": {
+              "$ref": "#/components/schemas/DroppedPartResponse"
+            },
+            "type": "array",
+            "title": "Dropped",
+            "description": "Everything in the SELECT the rule does not keep"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Warnings",
+            "description": "What to look at before saving the fields"
+          }
+        },
+        "type": "object",
+        "required": [
+          "needs_source",
+          "from_table",
+          "where_clause"
+        ],
+        "title": "RuleImportResponse",
+        "description": "What a SELECT becomes as a rule's fields. Nothing is saved."
       },
       "RuleOrderRequest": {
         "properties": {
@@ -50372,7 +52407,19 @@
               }
             ],
             "title": "User Sql",
-            "description": "Full detection query: SELECT ... FROM <db>.<table> WHERE ... (the FROM names the source table). Give this or ``condition``, not both. A rule saved this way has no ``condition``"
+            "description": "Full detection query: SELECT ... FROM <db>.<table> WHERE ... (the FROM names the source table). Give this, ``where_clause`` or ``condition``, one of the three. A rule saved this way has no ``condition``"
+          },
+          "where_clause": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Where Clause",
+            "description": "The row filter on the table of ``source``, written as the part after WHERE, with no time bound and no {...} placeholder, since the time window comes from the hunt schedule. Give this, ``user_sql`` or ``condition``, one of the three"
           },
           "condition": {
             "anyOf": [
@@ -50383,7 +52430,7 @@
                 "type": "null"
               }
             ],
-            "description": "The rule's structured condition, which the engine compiles to its SQL and stores with it, so the builder reopens on it. Reads the table of ``source``. Give this or ``user_sql``, not both"
+            "description": "The rule's structured condition, which the engine compiles to its SQL and stores with it, so the builder reopens on it. Reads the table of ``source``. Give this, ``user_sql`` or ``where_clause``, one of the three"
           },
           "cel_filter": {
             "anyOf": [
@@ -50419,7 +52466,7 @@
               }
             ],
             "title": "Source",
-            "description": "Source label (e.g. windows_audit)"
+            "description": "Source label (e.g. windows_audit). A label no registered source carries is refused"
           },
           "estimate_cost": {
             "type": "boolean",
@@ -50443,6 +52490,700 @@
         "type": "object",
         "title": "RuleUpdateRequest",
         "description": "Update an existing hunt rule (re-runs creation pipeline, and ``source_type`` is not accepted)."
+      },
+      "RuleV2CreateRequest": {
+        "properties": {
+          "display_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name",
+            "description": "Human-readable label (defaults from ``name`` when omitted on create)"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description",
+            "description": "What the rule detects"
+          },
+          "severity": {
+            "type": "string",
+            "title": "Severity",
+            "description": "low|medium|high|critical",
+            "default": "medium"
+          },
+          "where_clause": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Where Clause",
+            "description": "Detection condition, the SQL after WHERE. The hunt that runs the rule names the table. Not a full SELECT. Give this or one other detection, not more"
+          },
+          "cel_filter": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cel Filter",
+            "description": "CEL expression transpiled to the rule's WHERE. Give this or one other detection, not more"
+          },
+          "user_sql": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User Sql",
+            "description": "Full detection query: SELECT ... FROM <db>.<table> WHERE .... Search sends this when it creates a rule. The stored rule keeps the WHERE and drops the FROM, because the hunt names the table. Set ``source_type`` to 'hyperdx' for SQL a Search view renders. Give this or one other detection, not more"
+          },
+          "source_type": {
+            "type": "string",
+            "enum": [
+              "raw",
+              "hyperdx"
+            ],
+            "title": "Source Type",
+            "description": "'raw' for SQL written by hand, or 'hyperdx' for SQL a Search view renders. Applies to ``user_sql``",
+            "default": "raw"
+          },
+          "match": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuleCondition"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured match, the same shape as a source match: one test of a field, or ``all`` or ``any`` of several, with ``negate``. The engine compiles it to the rule's WHERE and stores the match so a builder can reopen it. Give this or one other detection, not more"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_-]{1,128}$",
+            "title": "Name",
+            "description": "Rule file name (YAML stem); must be unique"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "title": "RuleV2CreateRequest",
+        "description": "Create a detection rule from one detection form."
+      },
+      "RuleV2CreateResponse": {
+        "properties": {
+          "rule": {
+            "$ref": "#/components/schemas/RuleV2Response"
+          },
+          "sanitize_summary": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Sanitize Summary"
+          },
+          "sql_errors": {
+            "items": {
+              "$ref": "#/components/schemas/SqlValidationError"
+            },
+            "type": "array",
+            "title": "Sql Errors"
+          }
+        },
+        "type": "object",
+        "required": [
+          "rule"
+        ],
+        "title": "RuleV2CreateResponse",
+        "description": "The created rule and any validation notes. Nothing here names a hunt or a source."
+      },
+      "RuleV2FromHyperdxRequest": {
+        "properties": {
+          "raw_sql": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Raw Sql",
+            "description": "The ClickHouse SELECT the Search view renders to. Give this or ``user_sql``"
+          },
+          "user_sql": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User Sql",
+            "description": "The same SELECT, under the name the rule pipeline uses. Give this or ``raw_sql``"
+          },
+          "saved_search_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Saved Search Name",
+            "description": "Search saved-search name; seeds the rule id and label"
+          },
+          "severity": {
+            "type": "string",
+            "title": "Severity",
+            "description": "low|medium|high|critical",
+            "default": "medium"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description",
+            "description": "What the rule detects"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "RuleV2FromHyperdxRequest",
+        "description": "Create a hunt rule from the SQL a Search view runs.\n\nSearch renders the view to ``raw_sql`` (or ``user_sql``, the name the rule\npipeline uses) and sends it here. The create pipeline strips the UI meta\n(time bounds, LIMIT, ``__hdx_time_bucket``, SETTINGS) via the dfe-hyperdx\nsanitizer, and the engine derives a unique rule id from the saved-search\nname. The caller gets that id back and opens ``/rules-v2/{id}`` -- no id to\ninvent, no IndexedDB round-trip."
+      },
+      "RuleV2FromHyperdxResponse": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id",
+            "description": "Created rule id (YAML stem); open at /rules-v2/{id}"
+          },
+          "display_name": {
+            "type": "string",
+            "title": "Display Name"
+          },
+          "sanitize_summary": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Sanitize Summary"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Warnings"
+          },
+          "sql_errors": {
+            "items": {
+              "$ref": "#/components/schemas/SqlValidationError"
+            },
+            "type": "array",
+            "title": "Sql Errors"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "display_name"
+        ],
+        "title": "RuleV2FromHyperdxResponse",
+        "description": "The rule created from a Search query."
+      },
+      "RuleV2Response": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "description": "Rule file name (YAML stem)"
+          },
+          "display_name": {
+            "type": "string",
+            "title": "Display Name",
+            "description": "Human-readable rule label"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description",
+            "description": "What the rule detects"
+          },
+          "severity": {
+            "type": "string",
+            "title": "Severity"
+          },
+          "where_clause": {
+            "type": "string",
+            "title": "Where Clause",
+            "description": "Detection condition a hunt runs against its own source"
+          },
+          "cel_filter": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cel Filter",
+            "description": "CEL expression the WHERE was transpiled from, absent when the rule is a WHERE fragment"
+          },
+          "match": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuleCondition"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The structured match the WHERE was compiled from, in the same shape as a source match. Absent when the rule was written as SQL, a WHERE fragment, or CEL"
+          },
+          "source_type": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "raw",
+                  "hyperdx"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Type",
+            "description": "How the rule's SQL was written: raw, or hyperdx for SQL a Search view renders. Absent when the rule is a WHERE fragment, a CEL filter, or a match"
+          },
+          "original_sql": {
+            "type": "string",
+            "title": "Original Sql",
+            "description": "The SQL the rule was written as. Empty when the rule is a WHERE fragment, a CEL filter, or a match",
+            "default": ""
+          },
+          "associated_hunt_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Associated Hunt Count",
+            "description": "Hunts whose rules include this rule",
+            "default": 0
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Warnings"
+          },
+          "sql_errors": {
+            "items": {
+              "$ref": "#/components/schemas/SqlValidationError"
+            },
+            "type": "array",
+            "title": "Sql Errors"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "display_name",
+          "severity",
+          "where_clause",
+          "created_at"
+        ],
+        "title": "RuleV2Response",
+        "description": "A detection rule as the API returns it.\n\n``where_clause`` is the condition a hunt runs. For a CEL rule it is the\nfilter transpiled to SQL, and ``cel_filter`` is the expression the author wrote."
+      },
+      "RuleV2RunRequest": {
+        "properties": {
+          "source": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Source",
+            "description": "Source label whose rows the rule reads"
+          },
+          "cost_window_minutes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Window Minutes",
+            "description": "Lookback window in minutes the volume estimate and the run both use. Absent or 0 uses the deployment's preview window."
+          },
+          "rule": {
+            "$ref": "#/components/schemas/RuleV2RunRule",
+            "description": "Stored rule name, or the detection to run without saving it"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "source",
+          "rule"
+        ],
+        "title": "RuleV2RunRequest",
+        "description": "A source to run against, and the rule to check."
+      },
+      "RuleV2RunResponse": {
+        "properties": {
+          "source": {
+            "type": "string",
+            "title": "Source",
+            "description": "Source label the run read"
+          },
+          "source_db": {
+            "type": "string",
+            "title": "Source Db",
+            "description": "Database the run read"
+          },
+          "source_table": {
+            "type": "string",
+            "title": "Source Table",
+            "description": "Table the run read"
+          },
+          "cost_window_minutes": {
+            "type": "integer",
+            "title": "Cost Window Minutes",
+            "description": "Lookback window, in minutes, the estimate and the run both used"
+          },
+          "cost_estimate": {
+            "$ref": "#/components/schemas/CostEstimate",
+            "description": "Alert-volume estimate over that window on the source's rows"
+          },
+          "sql_errors": {
+            "items": {
+              "$ref": "#/components/schemas/SqlValidationError"
+            },
+            "type": "array",
+            "title": "Sql Errors",
+            "description": "Why the rule was not run, or the ClickHouse error when the SELECT failed. Empty when the run finished"
+          },
+          "columns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Columns",
+            "description": "Column names in each result row. Empty when the run did not finish"
+          },
+          "results": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Results",
+            "description": "Matching rows in the window, each a column name to value. At most the deployment's detections-per-run cap. Empty when nothing matched or the run failed"
+          },
+          "execution_time_ms": {
+            "type": "number",
+            "title": "Execution Time Ms",
+            "description": "How long the SELECT of matching rows took, in milliseconds. Zero when it was not run"
+          },
+          "truncated": {
+            "type": "boolean",
+            "title": "Truncated",
+            "description": "True when the SELECT stopped at the detections-per-run cap, so more rows matched than were returned",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "source",
+          "source_db",
+          "source_table",
+          "cost_window_minutes",
+          "cost_estimate",
+          "execution_time_ms"
+        ],
+        "title": "RuleV2RunResponse",
+        "description": "One on-demand run. Nothing is written, and an unsaved detection is not stored."
+      },
+      "RuleV2RunRule": {
+        "properties": {
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name",
+            "description": "Stored rule to run. Omit it and give one detection (where_clause, cel_filter, user_sql, or match) to run a rule that has not been saved"
+          },
+          "where_clause": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Where Clause",
+            "description": "Detection condition to run, the SQL after WHERE. Give this or one other detection to run a rule that has not been saved"
+          },
+          "cel_filter": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cel Filter",
+            "description": "CEL expression to run. Give this or one other detection, not more"
+          },
+          "user_sql": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User Sql",
+            "description": "Full detection query to run. The FROM is dropped, as on save, and the source in this request names the table. Give this or one other detection, not more"
+          },
+          "source_type": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "raw",
+                  "hyperdx"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Type",
+            "description": "'raw' or 'hyperdx' when the detection is ``user_sql``. Ignored otherwise"
+          },
+          "match": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuleCondition"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured match to run, the same shape as a source match. Give this or one other detection, not more"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "RuleV2RunRule",
+        "description": "The rule a run checks: a stored name, or one detection that has not been saved."
+      },
+      "RuleV2Summary": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "description": "Rule file name (YAML stem)"
+          },
+          "display_name": {
+            "type": "string",
+            "title": "Display Name"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description",
+            "description": "What the rule detects"
+          },
+          "severity": {
+            "type": "string",
+            "title": "Severity"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "associated_hunt_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Associated Hunt Count",
+            "description": "Hunts whose rules include this rule",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "display_name",
+          "severity",
+          "created_at"
+        ],
+        "title": "RuleV2Summary",
+        "description": "A detection rule in a listing."
+      },
+      "RuleV2UpdateRequest": {
+        "properties": {
+          "display_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name",
+            "description": "Human-readable label (defaults from ``name`` when omitted on create)"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description",
+            "description": "What the rule detects"
+          },
+          "severity": {
+            "type": "string",
+            "title": "Severity",
+            "description": "low|medium|high|critical",
+            "default": "medium"
+          },
+          "where_clause": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Where Clause",
+            "description": "Detection condition, the SQL after WHERE. The hunt that runs the rule names the table. Not a full SELECT. Give this or one other detection, not more"
+          },
+          "cel_filter": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cel Filter",
+            "description": "CEL expression transpiled to the rule's WHERE. Give this or one other detection, not more"
+          },
+          "user_sql": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User Sql",
+            "description": "Full detection query: SELECT ... FROM <db>.<table> WHERE .... Search sends this when it creates a rule. The stored rule keeps the WHERE and drops the FROM, because the hunt names the table. Set ``source_type`` to 'hyperdx' for SQL a Search view renders. Give this or one other detection, not more"
+          },
+          "source_type": {
+            "type": "string",
+            "enum": [
+              "raw",
+              "hyperdx"
+            ],
+            "title": "Source Type",
+            "description": "'raw' for SQL written by hand, or 'hyperdx' for SQL a Search view renders. Applies to ``user_sql``",
+            "default": "raw"
+          },
+          "match": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuleCondition"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured match, the same shape as a source match: one test of a field, or ``all`` or ``any`` of several, with ``negate``. The engine compiles it to the rule's WHERE and stores the match so a builder can reopen it. Give this or one other detection, not more"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "RuleV2UpdateRequest",
+        "description": "Replace a detection rule's label, description, severity, and detection."
       },
       "SampleBackend": {
         "type": "string",
@@ -50717,7 +53458,7 @@
               }
             ],
             "title": "Match Field",
-            "description": "Match field rows were filtered on, or null when the source owns its own table (whole-table sample)."
+            "description": "Match field rows were filtered on, or null when the source owns its own table (whole-table sample) or the match is an any group (see match_any)."
           },
           "match_value": {
             "anyOf": [
@@ -50742,6 +53483,14 @@
             ],
             "title": "Match Operator",
             "description": "Match operator used when filtering (equals, exists, includes, ...)."
+          },
+          "match_any": {
+            "items": {
+              "$ref": "#/components/schemas/MatchTest"
+            },
+            "type": "array",
+            "title": "Match Any",
+            "description": "The branches of an any group rows were filtered on: a row is kept when any one holds. Empty for a single test, a whole-table sample or a source that owns its table."
           },
           "columns": {
             "items": {
@@ -51423,7 +54172,7 @@
           "review_required": {
             "type": "boolean",
             "title": "Review Required",
-            "description": "True when production+team sent the deployed-version record to a review branch: the table is live, and main records the version once it merges",
+            "description": "True when production+team sent the deployed-version record to a review branch: nothing is applied yet, and the engine deploys the version once the review merges",
             "default": false
           },
           "pr_url": {
@@ -51551,6 +54300,21 @@
             "title": "Hyperdx Source Error",
             "description": "Why Search was not pointed at the table. Never fails the deploy - the schema is live and Search may be down or not deployed at all."
           },
+          "hyperdx_source_columns": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hyperdx Source Columns",
+            "description": "The column names the Search source was built from, which pick its event-time column. Kept so the engine can send the same source again if Search was away at the deploy."
+          },
           "restart_required": {
             "items": {
               "type": "string"
@@ -51580,6 +54344,14 @@
               }
             ],
             "description": "On a dry run, the table-settings move the deploy would make on the table it already has; null when the settings do not move"
+          },
+          "columns_added": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Columns Added",
+            "description": "The columns this deploy adds (or, on a dry run, would add) to the table it already has, in the order the version declares them. Empty when the table is new or already carries every column"
           },
           "live_table_error": {
             "anyOf": [
@@ -53485,7 +56257,7 @@
               }
             ],
             "title": "Org",
-            "description": "The registered org the pipeline's records belong to. Unset is the unassigned tenant. A record carrying any other _org_id lands here, unless allowed_org_ids lists it"
+            "description": "The registered org the pipeline's records belong to. Unset is your org, or the unassigned tenant while none is named. A record carrying any other _org_id lands here, unless allowed_org_ids lists it"
           },
           "allowed_org_ids": {
             "items": {
@@ -53550,7 +56322,7 @@
               }
             ],
             "title": "Org",
-            "description": "The registered org every fetched record belongs to: the fetcher stamps its first tenant id as _org_id. Unset is the unassigned tenant"
+            "description": "The registered org every fetched record belongs to: the fetcher stamps its first tenant id as _org_id. Unset is your org, or the unassigned tenant while none is named"
           }
         },
         "type": "object",
@@ -54111,7 +56883,7 @@
               }
             ],
             "title": "Derived Schema",
-            "description": "Derived-schema registry path (e.g. derived/beats/filebeat_auth). It SELECTS from the meta schema: the table's columns become exactly the names it lists, in its order, after the common header. It is not an override layer -- everything but the column's index resolves from the base -- and it also carries the _json/_raw capture switches for this table"
+            "description": "Derived-schema registry path (e.g. derived/beats/filebeat_auth). It SELECTS from the meta schema: the table's columns become the names it lists, in its order, after the common header, then any column promoted out of _json since. It is not an override layer -- everything but the column's index resolves from the base -- and it also carries the _json/_raw capture switches for this table"
           },
           "derived_schema_version": {
             "anyOf": [
@@ -54501,7 +57273,7 @@
               }
             ],
             "title": "Org",
-            "description": "The registered org the pipeline's records belong to. Unset is the unassigned tenant. A record carrying any other _org_id lands here, unless allowed_org_ids lists it"
+            "description": "The registered org the pipeline's records belong to. Unset is your org, or the unassigned tenant while none is named. A record carrying any other _org_id lands here, unless allowed_org_ids lists it"
           },
           "allowed_org_ids": {
             "items": {
@@ -55263,6 +58035,30 @@
               }
             ],
             "title": "Suggestion"
+          },
+          "clickhouse_code": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clickhouse Code",
+            "description": "ClickHouse's error code, when the message restates its error"
+          },
+          "clickhouse_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clickhouse Error",
+            "description": "ClickHouse's error name, when the message restates its error"
           }
         },
         "type": "object",
@@ -55373,6 +58169,17 @@
               }
             ],
             "title": "Uptime Seconds"
+          },
+          "sync": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ArgoSync"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What Argo CD says about the instance's Application. Null off Kubernetes, with no service account mounted, or when the Application cannot be read."
           }
         },
         "type": "object",
@@ -56385,14 +59192,15 @@
                 "items": {
                   "type": "string"
                 },
-                "type": "array"
+                "type": "array",
+                "minItems": 1
               },
               {
                 "type": "null"
               }
             ],
             "title": "Groups",
-            "description": "Replace group memberships"
+            "description": "Replace group memberships, with at least one"
           },
           "enabled": {
             "anyOf": [
@@ -56422,6 +59230,7 @@
             "anyOf": [
               {
                 "type": "string",
+                "maxLength": 254,
                 "minLength": 1
               },
               {
@@ -56492,7 +59301,8 @@
           "description": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 512
               },
               {
                 "type": "null"
@@ -56564,6 +59374,7 @@
               {
                 "items": {
                   "type": "string",
+                  "maxLength": 128,
                   "pattern": "^[^\\s,\\x00-\\x1f\\x7f](?:[^,\\x00-\\x1f\\x7f]*[^\\s,\\x00-\\x1f\\x7f])?$"
                 },
                 "type": "array"
@@ -56598,6 +59409,7 @@
             "anyOf": [
               {
                 "type": "string",
+                "maxLength": 254,
                 "minLength": 1
               },
               {
@@ -56785,7 +59597,8 @@
           "description": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 512
               },
               {
                 "type": "null"

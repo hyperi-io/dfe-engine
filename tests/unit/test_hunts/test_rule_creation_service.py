@@ -793,7 +793,10 @@ class TestPlanCheck:
         assert any(c.startswith("EXPLAIN PLAN") for c in client.sent)
         assert bool(result.sql_errors) is blocks
         if blocks:
-            assert "UNKNOWN_IDENTIFIER" in result.sql_errors[0].message
+            assert result.sql_errors[0].message.startswith(
+                "`NotARealColumn` is not a column of this source's table."
+            )
+            assert result.sql_errors[0].clickhouse_error == "UNKNOWN_IDENTIFIER"
 
     def test_the_plan_is_asked_over_the_quoted_source_and_the_condition(self):
         client = _PlanClient()

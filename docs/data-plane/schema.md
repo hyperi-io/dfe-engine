@@ -533,7 +533,7 @@ other word:
 | `@source: field` | Copy from source data, with an optional `\| fallback` | `@source: timestamp \| now()` |
 | `@source: first(a/b/c)` | First present field from a list | `@source: first(user_id/uid/id)` |
 | `@renamed: field` | Source field path(s), the hand-written form of `@source` | `@renamed: logoriginal` |
-| `@computed: expr` | A CEL expression producing the value | `@computed: risk_score > 80` |
+| `@computed: expr` | A [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) expression producing the value | `@computed: risk_score > 80` |
 | `@default: value` | Substitute when the field is null or absent | `@default: unknown` |
 | `@skip` | Leave the column out of the insert | `@skip` |
 | `@coerce: category` | Override the type category for coercion | `@coerce: <category>` |
@@ -682,6 +682,7 @@ config:
     fontSize: 15px
     lineColor: "#64748B"
     primaryTextColor: "#0F172A"
+    nodeBorder: "#334155"
     clusterBorder: "#0072B2"
     edgeLabelBackground: "#FFFFFF"
   themeCSS: >-
@@ -701,6 +702,8 @@ config:
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
+    .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
+    .icon-shape p{background:transparent!important;color:#0F172A}
     .ingest .label-icon{color:#0E8A7D}
     .xform .label-icon{color:#7B4FB0}
     .load .label-icon{color:#0072B2}
@@ -743,7 +746,7 @@ flowchart TB
   style USE fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
-*Figure 1. L4 Detail -- Elastic template conversion. The dashed box comes from outside DFE.* Up: [Data plane](README.md).
+*Figure 1. L4 Detail -- Elastic template conversion. The Elastic index template box comes from outside DFE.* Up: [Data plane](README.md).
 
 The converter flattens the field hierarchy into columns and writes `name`,
 `type`, `attribute`, `use_case` and a `comment` naming the Elastic type.

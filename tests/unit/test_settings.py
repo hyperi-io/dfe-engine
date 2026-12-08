@@ -2,7 +2,6 @@
 
 import os
 from typing import Any
-from unittest import mock
 
 import pytest
 from pydantic import ValidationError
@@ -13,6 +12,7 @@ from dfe_engine.settings import (
     AuthSettings,
     DFESettings,
     HuntsSettings,
+    load_clickhouse_settings,
     load_settings,
     parse_hosted_instances,
     reset_settings,
@@ -196,9 +196,13 @@ class TestEnvOverrides:
                 "hyperdx.base_url",
                 "http://hdx:8080",
             ),
-            ("DFE_ENGINE_CLICKHOUSE_VERIFY", "1", "clickhouse.verify", True),
-            ("DFE_ENGINE_CLICKHOUSE_VERIFY", "false", "clickhouse.verify", False),
-            ("DFE_ENGINE_CLICKHOUSE_VERIFY", "", "clickhouse.verify", None),
+            ("DFE_ENGINE_API_TLS_PROFILE", "cnsa2", "api.tls.profile", CryptoProfile.CNSA2),
+            (
+                "DFE_ENGINE_API_TLS_CA_FILES",
+                "/etc/dfe-tls/ca.crt, /etc/dfe-tls/peer-ca.crt",
+                "api.tls.ca_files",
+                ["/etc/dfe-tls/ca.crt", "/etc/dfe-tls/peer-ca.crt"],
+            ),
             ("DFE_ENGINE_CLICKHOUSE_PASSWORD", "secret123", "clickhouse.password", "secret123"),
             ("DFE_ENGINE_API_JWT_EXPIRE_MINUTES", "60", "api.jwt_expire_minutes", 60),
             ("DFE_ENGINE_HUNTS_DIR", "/custom/hunts", "hunts.hunt_dir", "/custom/hunts"),
@@ -211,6 +215,12 @@ class TestEnvOverrides:
             ("DFE_ENGINE_PROFILE", " mesh ", "deployment.profile", "mesh"),
             ("DFE_ENGINE_UI_VERSION", "v1.5.1", "ui_version", "v1.5.1"),
             ("DFE_ENGINE_STACK_RESOLVE", "false", "stack_resolve", False),
+            (
+                "DFE_ENGINE_STACK_APP_VERSIONS",
+                '{"dfe-loader": "v1.18.75", "dfe-receiver": "v1.15.71"}',
+                "stack_app_versions",
+                {"dfe-loader": "v1.18.75", "dfe-receiver": "v1.15.71"},
+            ),
             (
                 "DFE_ENGINE_STACK_MANIFEST_REPOSITORY",
                 "registry.example/org/dfe-stack-manifest",
@@ -306,15 +316,23 @@ class TestEnvOverrides:
 
     @pytest.mark.parametrize(
         ("value", "expected"),
-        [(None, "prod"), ("prod", "prod"), ("highsec", "highsec"), ("devtest", "devtest")],
+        [
+            (None, CryptoProfile.STANDARD),
+            ("standard", CryptoProfile.STANDARD),
+            ("cnsa2", CryptoProfile.CNSA2),
+            ("cnsa2-strict", CryptoProfile.CNSA2_STRICT),
+            # scalo loads a retired name as its successor, with a warning.
+            ("prod", CryptoProfile.STANDARD),
+            ("highsec", CryptoProfile.CNSA2),
+        ],
     )
     def test_crypto_profile_comes_from_the_environment(self, monkeypatch, value, expected):
         monkeypatch.delenv("DFE_ENGINE_CRYPTO_PROFILE", raising=False)
         if value is not None:
             monkeypatch.setenv("DFE_ENGINE_CRYPTO_PROFILE", value)
-        assert load_settings().crypto_profile is CryptoProfile(expected)
+        assert load_settings().crypto_profile is expected
 
-    @pytest.mark.parametrize("value", ["weak", "PROD", "high-sec"])
+    @pytest.mark.parametrize("value", ["weak", "PROD", "high-sec", "fips"])
     def test_crypto_profile_refuses_an_unknown_name(self, monkeypatch, value):
         monkeypatch.setenv("DFE_ENGINE_CRYPTO_PROFILE", value)
         with pytest.raises(ValidationError):
@@ -554,6 +572,25 @@ class TestEnvOverrides:
     def test_seed_orgs_default_empty(self):
         assert load_settings().orgs.seed_orgs == []
 
+    def test_stack_app_versions_default_empty(self):
+        # Empty is Docker, where each app checks for itself.
+        assert load_settings().stack_app_versions == {}
+
+    @pytest.mark.parametrize(
+        ("raw", "refusal"),
+        [
+            ("{not-json", "not valid JSON"),
+            ('{"dfe-loader": 1}', "stack_app_versions"),
+            ('["dfe-loader"]', "stack_app_versions"),
+        ],
+    )
+    def test_stack_app_versions_that_are_not_a_map_of_strings_fail_loud(
+        self, monkeypatch, raw, refusal
+    ):
+        monkeypatch.setenv("DFE_ENGINE_STACK_APP_VERSIONS", raw)
+        with pytest.raises(ValueError, match=refusal):
+            load_settings()
+
     def test_seed_orgs_malformed_json_fails_loud(self, monkeypatch):
         monkeypatch.setenv("DFE_ENGINE_ORGS_SEED_ORGS", "{not-json")
         with pytest.raises(ValueError, match="not valid JSON"):
@@ -578,11 +615,72 @@ class TestEnvOverrides:
         monkeypatch.setenv("DFE_ENGINE_SIGMA_ENABLED", value)
         assert load_settings().sigma.enabled is expected
 
-    def test_clickhouse_verify_default_is_none(self):
-        # None -> follow the SCALO_TLS_VERIFY escape valve (cert verification ON by
-        # default), never an implicit verify=False.
-        settings = load_settings()
-        assert settings.clickhouse.verify is None
+    @pytest.mark.parametrize("loader", [load_settings, load_clickhouse_settings])
+    @pytest.mark.parametrize(
+        ("name", "value", "replacement"),
+        [
+            ("DFE_ENGINE_CLICKHOUSE_VERIFY", "false", "DFE_ENGINE_CLICKHOUSE_CA_CERT"),
+            ("DFE_ENGINE_CLICKHOUSE_VERIFY", "true", "DFE_ENGINE_CLICKHOUSE_CA_CERT"),
+            ("DFE_ENGINE_TLS_VERIFY", "false", "SSL_CERT_FILE"),
+            ("DFE_ENGINE_TLS_ALLOW_WEAK", "true", "tls.profiles.standard.allow_tls12"),
+        ],
+    )
+    def test_a_removed_tls_variable_fails_the_load_naming_its_replacement(
+        self, monkeypatch, loader, name, value, replacement
+    ):
+        monkeypatch.setenv(name, value)
+        with pytest.raises(ValueError, match=name) as raised:
+            loader()
+        assert replacement in str(raised.value)
+
+    @pytest.mark.parametrize("value", [False, True, None])
+    def test_a_config_file_setting_clickhouse_verify_fails_the_load(self, tmp_path, value):
+        target = _config_file(tmp_path, "clickhouse.verify", value)
+        with pytest.raises(ValidationError, match="DFE_ENGINE_CLICKHOUSE_CA_CERT"):
+            load_settings(target)
+
+    def test_a_removed_variable_set_empty_reads_as_unset(self, monkeypatch):
+        monkeypatch.setenv("DFE_ENGINE_CLICKHOUSE_VERIFY", "")
+        assert load_settings().clickhouse.secure is True
+
+    @pytest.mark.parametrize("loader", [load_settings, load_clickhouse_settings])
+    @pytest.mark.parametrize(
+        ("posture", "operator", "app_env", "production"),
+        [
+            ("production", {}, "production", True),
+            (None, {}, "production", True),
+            ("staging", {}, "production", True),
+            ("dev", {}, "dev", False),
+            ("CI", {}, "ci", False),
+            ("production", {"APP_ENV": "  "}, "production", True),
+            ("production", {"APP_ENV": "development"}, "development", False),
+            ("dev", {"APP_ENV": "production"}, "production", True),
+            ("dev", {"ENVIRONMENT": "prod"}, None, True),
+            ("production", {"ENV": "local"}, None, False),
+        ],
+    )
+    def test_the_posture_reaches_scalo_as_app_env_unless_the_operator_named_one(
+        self, monkeypatch, loader, posture, operator, app_env, production
+    ):
+        from scalo.config.config import is_production
+
+        # setenv records each variable's value first, so teardown puts back what was there.
+        for name in ("APP_ENV", "ENVIRONMENT", "ENV"):
+            monkeypatch.setenv(name, "")
+            monkeypatch.delenv(name)
+        for name, value in operator.items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.delenv("DFE_ENGINE_ENV", raising=False)
+        if posture is not None:
+            monkeypatch.setenv("DFE_ENGINE_ENV", posture)
+        monkeypatch.setenv(
+            "DFE_ENGINE_API_JWT_SECRET", "a-production-secret-at-least-32-bytes-long"
+        )
+
+        loader()
+
+        assert os.environ.get("APP_ENV") == app_env
+        assert is_production() is production
 
     def test_clickhouse_ca_cert_override_flows_to_config(self, monkeypatch):
         monkeypatch.setenv("DFE_ENGINE_CLICKHOUSE_CA_CERT", "/etc/ssl/internal-ca.pem")
@@ -591,28 +689,6 @@ class TestEnvOverrides:
         from dfe_engine.settings import get_clickhouse_config
 
         assert get_clickhouse_config(settings)["ch_ca_cert"] == "/etc/ssl/internal-ca.pem"
-
-    def test_dfe_tls_verify_bridges_to_scalo_env(self, monkeypatch):
-        # The DFE_ENGINE_-prefixed valve maps onto scalo's env mapping so one setting flips
-        # every scalo client. load_settings writes SCALO_TLS_VERIFY straight into
-        # os.environ, which monkeypatch never recorded, so patch.dict removes it.
-        from scalo.crypto import tls_verify_default
-
-        monkeypatch.delenv("SCALO_TLS_VERIFY", raising=False)
-        monkeypatch.setenv("DFE_ENGINE_TLS_VERIFY", "false")
-        with mock.patch.dict(os.environ):
-            load_settings()
-            assert os.environ.get("SCALO_TLS_VERIFY") == "false"
-            assert tls_verify_default() is False
-
-    def test_dfe_tls_allow_weak_bridges_to_scalo_env(self, monkeypatch):
-        from scalo.crypto import tls_allow_weak
-
-        monkeypatch.delenv("SCALO_TLS_ALLOW_WEAK", raising=False)
-        monkeypatch.setenv("DFE_ENGINE_TLS_ALLOW_WEAK", "true")
-        with mock.patch.dict(os.environ):
-            load_settings()
-            assert tls_allow_weak() is True
 
     def test_alert_channels_override(self, monkeypatch):
         monkeypatch.setenv("DFE_ENGINE_HUNTS_ALERT_CHANNELS", "email,slack")
@@ -897,7 +973,7 @@ _FILE_LISTS = {
 }
 
 
-def _config_file(tmp_path, path: str, value: list) -> str:
+def _config_file(tmp_path, path: str, value: Any) -> str:
     """Write a config file that sets one dotted settings path, and return its path."""
     doc: dict = {}
     node = doc
@@ -1182,10 +1258,12 @@ class TestTransportMesh:
 
         monkeypatch.setenv("DFE_ENGINE_MESH_ENABLED", "true")
         monkeypatch.setenv("DFE_ENGINE_MESH_NAMESPACE", "envoy-gateway-system")
+        monkeypatch.setenv("DFE_ENGINE_DIRECT_TLS_CA", "/etc/dfe/tls/ca.crt")
         overrides = _get_env_overrides()
 
         assert overrides["transport"]["mesh_enabled"] is True
         assert overrides["transport"]["mesh_namespace"] == "envoy-gateway-system"
+        assert overrides["transport"]["direct_tls_ca"] == "/etc/dfe/tls/ca.crt"
 
 
 class TestGitopsMode:
@@ -1222,11 +1300,13 @@ class TestGitopsMode:
         monkeypatch.setenv("DFE_ENGINE_GITOPS_WRITE_BUDGET_SECONDS", "45.5")
         monkeypatch.setenv("DFE_ENGINE_GITOPS_WRITE_FAILURE_THRESHOLD", "5")
         monkeypatch.setenv("DFE_ENGINE_GITOPS_WRITE_RESET_TIMEOUT", "90")
+        monkeypatch.setenv("DFE_ENGINE_GITOPS_WRITE_FAILURE_WINDOW_SECONDS", "600")
         write = GitopsSettings(**_get_env_overrides()["gitops"]).write
         assert write.timeout_seconds == 30.0
         assert write.budget_seconds == 45.5
         assert write.failure_threshold == 5
         assert write.reset_timeout == 90.0
+        assert write.failure_window_seconds == 600.0
 
     def test_pack_thresholds_default_to_gits_own(self):
         from dfe_engine.settings import GitopsSettings
@@ -1246,6 +1326,23 @@ class TestGitopsMode:
         assert pack.loose_objects == 1000
         assert pack.packs == 0
         assert pack.interval_seconds == 60.5
+
+    @pytest.mark.parametrize(("env", "seconds"), [(None, 60.0), ("15.5", 15.5)])
+    def test_converge_interval_defaults_and_comes_from_the_environment(
+        self, monkeypatch, env, seconds
+    ):
+        from dfe_engine.settings import GitopsSettings, _get_env_overrides
+
+        if env is not None:
+            monkeypatch.setenv("DFE_ENGINE_GITOPS_CONVERGE_INTERVAL_SECONDS", env)
+        overrides = _get_env_overrides().get("gitops", {})
+        assert GitopsSettings(**overrides).converge_interval_seconds == seconds
+
+    def test_converge_interval_refuses_zero(self):
+        from dfe_engine.settings import GitopsSettings
+
+        with pytest.raises(ValidationError):
+            GitopsSettings(converge_interval_seconds=0)
 
     def test_write_timeout_is_longer_than_the_read_bound(self):
         from dfe_engine.settings import GitopsReadSettings, GitopsWriteSettings
@@ -1370,6 +1467,51 @@ class TestSourceProviderBindings:
         bindings = {"scim": "entra", "legacy": "entra"}
 
         assert AuthSettings(source_provider_bindings=bindings).source_provider_bindings == bindings
+
+
+class TestFeatureFlags:
+    """DFE_ENGINE_FEATURE_FLAGS is a JSON object of boolean flags."""
+
+    def test_unset_means_every_flag_is_off(self):
+        settings = load_settings()
+
+        assert settings.feature_flags == {}
+        assert settings.feature_enabled("rules_v2") is False
+
+    def test_json_object_sets_each_flag(self, monkeypatch):
+        monkeypatch.setenv(
+            "DFE_ENGINE_FEATURE_FLAGS",
+            '{"rules_v2": true, "beta_search": false}',
+        )
+
+        settings = load_settings()
+
+        assert settings.feature_flags == {"rules_v2": True, "beta_search": False}
+        assert settings.feature_enabled("rules_v2") is True
+        assert settings.feature_enabled("beta_search") is False
+        assert settings.feature_enabled("missing") is False
+
+    def test_malformed_json_fails_loud(self, monkeypatch):
+        monkeypatch.setenv("DFE_ENGINE_FEATURE_FLAGS", "{not-json")
+
+        with pytest.raises(ValueError, match="not valid JSON"):
+            load_settings()
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            '{"rules_v2": "true"}',
+            '{"rules_v2": 1}',
+            '{"rules_v2": null}',
+            "[]",
+            "true",
+        ],
+    )
+    def test_only_an_object_of_booleans_is_accepted(self, monkeypatch, raw):
+        monkeypatch.setenv("DFE_ENGINE_FEATURE_FLAGS", raw)
+
+        with pytest.raises(ValueError, match="feature_flags"):
+            load_settings()
 
 
 class TestEverySettingIsRead:

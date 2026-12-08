@@ -11,6 +11,7 @@ from scalo.logger import logger
 from dfe_engine.clickhouse.statements import ddl_settings
 from dfe_engine.schema.applier import (
     LiveTtl,
+    live_columns,
     plan_source_table,
     read_table,
     settings_move_for,
@@ -119,7 +120,8 @@ class SchemaDeployResult(BaseModel):
         default=False,
         description=(
             "True when production+team sent the deployed-version record to a review "
-            "branch: the table is live, and main records the version once it merges"
+            "branch: nothing is applied yet, and the engine deploys the version once "
+            "the review merges"
         ),
     )
     pr_url: str | None = Field(default=None, description="The review PR for that record")
@@ -187,6 +189,14 @@ class SchemaDeployResult(BaseModel):
             "the schema is live and Search may be down or not deployed at all."
         ),
     )
+    hyperdx_source_columns: list[str] | None = Field(
+        default=None,
+        description=(
+            "The column names the Search source was built from, which pick its event-time "
+            "column. Kept so the engine can send the same source again if Search was away "
+            "at the deploy."
+        ),
+    )
     restart_required: list[str] = Field(
         default_factory=list,
         description=(
@@ -207,6 +217,14 @@ class SchemaDeployResult(BaseModel):
         description=(
             "On a dry run, the table-settings move the deploy would make on the "
             "table it already has; null when the settings do not move"
+        ),
+    )
+    columns_added: list[str] = Field(
+        default_factory=list,
+        description=(
+            "The columns this deploy adds (or, on a dry run, would add) to the table "
+            "it already has, in the order the version declares them. Empty when the "
+            "table is new or already carries every column"
         ),
     )
     live_table_error: str | None = Field(
@@ -351,11 +369,12 @@ def artifact_from_build(result: SchemaBuildResult, *, version: str) -> SourceBui
 
 
 class DeployStatements(NamedTuple):
-    """What a deploy of one source version runs, and the TTL move among it."""
+    """What a deploy of one source version runs, and the TTL move and added columns among it."""
 
     statements: list[str]
     table_exists: bool
     ttl_change: TtlChange | None
+    columns_added: tuple[str, ...] = ()
 
 
 def ttl_change_for_table(
@@ -405,6 +424,22 @@ def settings_change_for_table(
     return SettingsChange(assignments=list(move.assignments), statements=list(move.statements))
 
 
+def columns_added_for_table(
+    source: Source,
+    result: SchemaBuildResult,
+    *,
+    db: str,
+    client: Any,
+) -> tuple[str, ...]:
+    """The columns a deploy of *result* adds to the table the server holds, in declared order.
+
+    Raises:
+        SchemaApplyError: ClickHouse could not be read.
+    """
+    live = live_columns(client=client, database=db, table=source.table_name)
+    return tuple(name for name in read_table(result.create_table_ddl).columns if name not in live)
+
+
 def plan_deploy_statements(
     builder: SchemaBuilderV2,
     source: Source,
@@ -426,6 +461,7 @@ def plan_deploy_statements(
     statements: list[str] = [create.strip()] if create.strip() else []
     table_exists = False
     ttl_change: TtlChange | None = None
+    columns_added: tuple[str, ...] = ()
     if ch_client is not None and create:
         planned = plan_source_table(
             ch_client,
@@ -435,6 +471,7 @@ def plan_deploy_statements(
             ttl_days=builder.build_ddl_config_for_version(source, version_id).ttl_days,
         )
         statements, table_exists = list(planned.statements), planned.exists
+        columns_added = planned.columns_added
         if planned.ttl.statement:
             ttl_change = TtlChange(
                 move=planned.ttl.move,
@@ -442,7 +479,9 @@ def plan_deploy_statements(
                 statement=planned.ttl.statement,
             )
     statements += [view_ddl.strip() for view_ddl in (result.view_ddls or {}).values()]
-    return DeployStatements(qualify_ddl_statements(statements, db), table_exists, ttl_change)
+    return DeployStatements(
+        qualify_ddl_statements(statements, db), table_exists, ttl_change, columns_added
+    )
 
 
 def plan_ready_status(

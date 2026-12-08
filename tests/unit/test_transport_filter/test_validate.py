@@ -30,7 +30,7 @@ class TestValidation:
     def test_tier2_rejected_without_opt_in(self) -> None:
         rules = [
             FilterRule(
-                expression='severity > 3 && source != "internal"',
+                expression="user.role == admin_role",
                 action=FilterAction.DROP,
             )
         ]
@@ -42,7 +42,7 @@ class TestValidation:
     def test_tier2_accepted_with_opt_in(self) -> None:
         rules = [
             FilterRule(
-                expression='severity > 3 && source != "internal"',
+                expression="user.role == admin_role",
                 action=FilterAction.DROP,
             )
         ]
@@ -86,7 +86,7 @@ class TestValidation:
         """Tier 2 enabled inbound should NOT enable it outbound."""
         rules = [
             FilterRule(
-                expression="size(items) > 0",
+                expression="user.role == admin_role",
                 action=FilterAction.DROP,
             )
         ]
@@ -100,7 +100,9 @@ class TestValidation:
     def test_multiple_errors_collected(self) -> None:
         rules = [
             FilterRule(expression="has(_table)", action=FilterAction.DROP),  # ok
-            FilterRule(expression="size(items) > 0", action=FilterAction.DROP),  # Tier 2 error
+            FilterRule(
+                expression="user.role == admin_role", action=FilterAction.DROP
+            ),  # Tier 2 error
             FilterRule(
                 expression='field.matches("^p.*")', action=FilterAction.DROP
             ),  # Tier 3 error

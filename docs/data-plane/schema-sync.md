@@ -31,6 +31,7 @@ config:
     fontSize: 15px
     lineColor: "#64748B"
     primaryTextColor: "#0F172A"
+    nodeBorder: "#334155"
     clusterBorder: "#0072B2"
     edgeLabelBackground: "#FFFFFF"
   themeCSS: >-
@@ -50,6 +51,8 @@ config:
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
+    .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
+    .icon-shape p{background:transparent!important;color:#0F172A}
     .ingest .label-icon{color:#0E8A7D}
     .xform .label-icon{color:#7B4FB0}
     .load .label-icon{color:#0072B2}
@@ -104,7 +107,9 @@ dfe-loader reads three things from the table, never a profile YAML or a source d
 2. Column COMMENTs, which hold the loader directives.
 3. The table COMMENT, which holds `@profile` and `@profile_version` for a header-composed table (dfe-schemas `render.py`).
 
-The loader caches that schema for `schema.cache_ttl_secs` (300 by default, dfe-loader `docs/config-schema.yaml`), so an applied change reaches it on the next refresh, and until then it keeps using the schema it holds.
+The loader caches that schema for `schema.cache_ttl_secs` (300 by default, dfe-loader `docs/config-schema.yaml`). A source deploy moves the source's entry in the loader's `routing.table_schema_versions`, and the reload that follows drops that table's cached schema, so a column the deploy added fills from the next record. Any other applied change reaches the loader on the next refresh, and until then it keeps using the schema it holds.
+
+The same reload carries `routing.table_schemas`, the deployed table's columns and comments as the DDL created them ([source-routing.md](source-routing.md)). The loader starts that table's cache from them, so a first burst to a newly deployed table lands without waiting on a ClickHouse read. The read still runs, and its answer replaces the configured columns.
 
 ## What has to agree
 

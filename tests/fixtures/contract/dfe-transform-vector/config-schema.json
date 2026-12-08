@@ -1,11 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Config",
-  "description": "Main configuration.\n\n## Hot-reload behaviour\n\n**Hot-reloaded (takes effect on next poll cycle / SIGHUP):**\n- Transform YAML file contents (modified/added/removed in watched directory)\n- `transforms.dir` -- watcher switches to new directory after successful reload\n- `transforms.files` -- watcher switches to new file list after successful reload\n\n**Requires pod restart:**\n- `source.*` — the consumer or the Push listener is established at startup\n- `sink.*` — the producer or the Push client is established at startup\n- `bridge.*` — the two supervisor-to-Vector legs bind at startup\n- `pipeline.name` — used in consumer group_id and metrics labels at startup\n- `vector.*` — binary path, data_dir, config_dir, API switch and address,\n  log level set at Vector spawn\n- `metrics.address` -- the HTTP server binds at startup\n- `logging.*` -- tracing subscriber configured at startup\n- `reload.poll_interval_secs` -- captured at reload loop start\n- `dlq.*` -- the bridge's dead-letter queue is spawned at startup\n\n**Read by nothing in this process:**\n- `scaling.pressure_threshold` -- no reader. Scale-out is driven by the\n  chart's KEDA ScaledObject (CPU, plus any trigger a deployment adds),\n  gated by the subprocess circuit in [`crate::metrics::spawn_circuit_gate_task`].\n  scalo's runtime reads its own `scaling.enabled` and\n  `scaling.memory_gate_threshold` from the cascade, not this key.",
+  "description": "Main configuration.\n\n## Hot-reload behaviour\n\n**Hot-reloaded (takes effect on next poll cycle / SIGHUP):**\n- Transform YAML file contents (modified/added/removed in watched directory)\n- `transforms.dir` -- watcher switches to new directory after successful reload\n- `transforms.files` -- watcher switches to new file list after successful reload\n\n**Requires pod restart:**\n- `source.*` -- the consumer or the Push listener is established at startup\n- `sink.*` -- the producer or the Push client is established at startup\n- `bridge.*` -- the two supervisor-to-Vector legs bind at startup\n- `pipeline.name` -- used in consumer group_id and metrics labels at startup\n- `vector.*` -- binary path, data_dir, config_dir, API switch and address,\n  log level set at Vector spawn\n- `metrics.address` -- the HTTP server binds at startup\n- `logging.*` -- tracing subscriber configured at startup\n- `reload.poll_interval_secs` -- captured at reload loop start\n- `dlq.*` -- the bridge's dead-letter queue is spawned at startup\n\n**Read by nothing in this process:**\n- `scaling.pressure_threshold` -- no reader. Scale-out is driven by the\n  chart's KEDA ScaledObject (CPU, plus any trigger a deployment adds),\n  gated by the subprocess circuit in [`crate::metrics::spawn_circuit_gate_task`].\n  scalo's runtime reads its own `scaling.enabled` and\n  `scaling.memory_gate_threshold` from the cascade, not this key.",
   "type": "object",
   "properties": {
     "dfe_source": {
-      "description": "DFE source name (e.g. `\"syslog\"`, `\"netflow\"`).\n\nWhen set, derives defaults for fields not explicitly configured:\n- `source.topics` → `[\"{dfe_source}_land\"]`\n- `sink.topic` → `\"{dfe_source}_load\"`\n- `source.group_id` → `\"dfe-transform-vector-{dfe_source}\"`\n\nExplicit values always override the derived defaults.\nSee [`KafkaSource`] for the platform topic naming convention.",
+      "description": "DFE source name (e.g. `\"syslog\"`, `\"netflow\"`).\n\nWhen set, derives defaults for fields not explicitly configured:\n- `source.topics` -> `[\"{dfe_source}_land\"]`\n- `sink.topic` -> `\"{dfe_source}_load\"`\n- `source.group_id` -> `\"dfe-transform-vector-{dfe_source}\"`\n\nExplicit values always override the derived defaults.\nSee [`KafkaSource`] for the platform topic naming convention.",
       "type": [
         "string",
         "null"
@@ -184,8 +184,16 @@
           "enabled": true,
           "path": "/var/spool/scalo/dlq",
           "rotation": "hourly",
-          "max_age_days": 30,
-          "compress_rotated": true
+          "max_age_days": null,
+          "compress_rotated": {
+            "codec": "gzip"
+          },
+          "max_bytes": null,
+          "max_files": null,
+          "naming": "stamped",
+          "durable": false,
+          "file_mode": null,
+          "dir_mode": null
         }
       }
     }
@@ -207,7 +215,7 @@
       "type": "object",
       "properties": {
         "transport": {
-          "description": "`bus` consumes `topics`; `direct` accepts pushes on `listen`.",
+          "description": "`bus` consumes `topics`. `direct` accepts pushes on `listen`.",
           "$ref": "#/$defs/Transport",
           "default": "bus"
         },
@@ -290,7 +298,7 @@
           "default": 5000
         },
         "drain_timeout_ms": {
-          "description": "Drain timeout (ms) — max wait for pending acks during shutdown/rebalance.\nMust be less than session_timeout_ms. Default: half of session_timeout_ms.",
+          "description": "Drain timeout (ms) -- max wait for pending acks during shutdown/rebalance.\nMust be less than session_timeout_ms. Default: half of session_timeout_ms.",
           "type": [
             "integer",
             "null"
@@ -380,7 +388,7 @@
           "default": ""
         },
         "secret_dir": {
-          "description": "Directory holding the credentials as files named `username` and\n`password`, such as a mounted Kubernetes Secret. Vector reads them\nitself; replaces `username` and `password`.",
+          "description": "Directory holding the credentials as files named `username` and\n`password`, such as a mounted Kubernetes Secret. Vector reads them\nitself, in place of `username` and `password`.",
           "type": [
             "string",
             "null"
@@ -445,7 +453,7 @@
       "type": "object",
       "properties": {
         "transport": {
-          "description": "`bus` produces to `topic`; `direct` pushes to `endpoint`.",
+          "description": "`bus` produces to `topic`. `direct` pushes to `endpoint`.",
           "$ref": "#/$defs/Transport",
           "default": "bus"
         },
@@ -775,7 +783,7 @@
       "type": "object",
       "properties": {
         "pressure_threshold": {
-          "description": "Scaling pressure threshold (0.0–1.0). Range-checked, not consumed.",
+          "description": "Scaling pressure threshold (0.0-1.0). Range-checked, not consumed.",
           "type": "number",
           "format": "double",
           "default": 0.8
@@ -856,8 +864,16 @@
             "enabled": true,
             "path": "/var/spool/scalo/dlq",
             "rotation": "hourly",
-            "max_age_days": 30,
-            "compress_rotated": true
+            "max_age_days": null,
+            "compress_rotated": {
+              "codec": "gzip"
+            },
+            "max_bytes": null,
+            "max_files": null,
+            "naming": "stamped",
+            "durable": false,
+            "file_mode": null,
+            "dir_mode": null
           }
         }
       }
@@ -907,33 +923,141 @@
           "default": "hourly"
         },
         "max_age_days": {
-          "description": "Auto-cleanup files older than this many days.",
-          "type": "integer",
+          "description": "Delete rotated files older than this many days, at each rotation.\nUnset: 30, or no age limit under `naming: numbered`, which refuses a\nset value since its names carry no date.",
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "uint32",
           "minimum": 0,
-          "default": 30
+          "default": null
         },
         "compress_rotated": {
-          "description": "Compress rotated files with flate2/gzip.",
+          "description": "Codec for rotated files past the six newest: `none`, `gzip` or `zstd`.\nDefault gzip.",
+          "type": "object",
+          "properties": {
+            "codec": {
+              "description": "Codec for compress_rotated.",
+              "type": "string",
+              "enum": [
+                "none",
+                "gzip",
+                "zstd"
+              ]
+            },
+            "level": {
+              "description": "Level, by codec: gzip 1-9, zstd 1-22. Unset, the codec's default.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "maximum": 22
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "codec"
+          ],
+          "default": {
+            "codec": "gzip"
+          }
+        },
+        "max_bytes": {
+          "description": "Rotate before a write that would take the file past this many bytes.\nA write into an empty file always lands, however large. Unset: no size\nrotation. Works beside the time rotation: either rotates.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        },
+        "max_files": {
+          "description": "Rotated files kept, newest first. Older ones are deleted at each\nrotation. Unset: no count limit, only the age limit. Under `numbered`,\nthe highest number kept, and `0` deletes the file at each rotation.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "default": null
+        },
+        "naming": {
+          "description": "How rotated files are named: `stamped` (default) or `numbered`.",
+          "$ref": "#/$defs/RotatedNaming",
+          "default": "stamped"
+        },
+        "durable": {
+          "description": "Sync the file's data to disk after each write, and its directory after\nthe file is created or rotated, so a write that returned `Ok` survives\npower loss. Costs a disk flush per batch. Off by default.",
           "type": "boolean",
-          "default": true
+          "default": false
+        },
+        "file_mode": {
+          "description": "Mode for files the writer creates, before the umask. Unset: `0666`\nbefore the umask, except in the file transport, where it is `0600`.\nUnix only: a Windows file takes its folder's ACL. Existing files keep\ntheirs.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FileMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "dir_mode": {
+          "description": "Mode for directories the writer creates, before the umask. Unset:\n`0777` before the umask, except in the file transport, where it is\n`0700`. Unix only.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FileMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       }
     },
     "RotationPeriod": {
-      "description": "File rotation period.",
+      "description": "File rotation period, by local time.",
       "oneOf": [
         {
-          "description": "Rotate files every hour.",
+          "description": "Rotate before the first write in a new hour.",
           "type": "string",
           "const": "hourly"
         },
         {
-          "description": "Rotate files every day.",
+          "description": "Rotate before the first write on a new day.",
           "type": "string",
           "const": "daily"
+        },
+        {
+          "description": "No time rotation. `max_bytes` can still rotate the file.",
+          "type": "string",
+          "const": "never"
         }
       ]
+    },
+    "RotatedNaming": {
+      "description": "How rotated files are named.",
+      "oneOf": [
+        {
+          "description": "`<file>.<local YYYYMMDDTHHMMSS>`, adding `.1`, `.2` within one second.",
+          "type": "string",
+          "const": "stamped"
+        },
+        {
+          "description": "`<file>.1` newest to `<file>.<max_files>` oldest. Each rotation moves\nevery number up one. No compression and no age limit: their keys are\nrefused beside it.",
+          "type": "string",
+          "const": "numbered"
+        }
+      ]
+    },
+    "FileMode": {
+      "description": "Unix permission mode in octal, such as \"0600\". Ignored on Windows.",
+      "type": "string",
+      "pattern": "^(0o)?[0-7]{1,4}$"
     }
   }
 }

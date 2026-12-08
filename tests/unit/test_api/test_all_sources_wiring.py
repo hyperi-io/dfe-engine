@@ -123,4 +123,4 @@ class TestLifespan:
             _registries.clear()
 
         # Startup finished with HyperDX down, and shutdown stopped the retry.
-        assert (started, registration.cancelled()) == (True, True)
+        assert (started, registration.task.cancelled()) == (True, True)

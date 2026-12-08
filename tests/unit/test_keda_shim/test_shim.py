@@ -137,7 +137,6 @@ class TestChClientTls:
         ca.write_text("cert")
         settings = DFESettings(env="test")
         settings.clickhouse.secure = True
-        settings.clickhouse.verify = True
         settings.clickhouse.ca_cert = str(ca)
         connect = _ConnectRecorder()
 

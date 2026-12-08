@@ -65,7 +65,7 @@ def _ch_client(
         The client ``connect`` built.
     """
     ch = settings.clickhouse
-    tls = resolve_clickhouse_tls(secure=ch.secure, verify=ch.verify, ca_cert=ch.ca_cert)
+    tls = resolve_clickhouse_tls(secure=ch.secure, ca_cert=ch.ca_cert)
     return connect(
         host=ch.host,
         port=ch.port,

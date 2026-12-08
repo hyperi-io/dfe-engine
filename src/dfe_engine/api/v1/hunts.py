@@ -12,12 +12,13 @@ Hunts execute in the separate dfe-hunt-runner service (pull-based, coordinated v
 ClickHouse), not in this API process. This router provides:
 - Scheduling status (runner liveness via active ClickHouse leases)
 - Hunt configuration CRUD (YAML under ``hunts.hunt_dir``)
-- Paginated hunt list with search, each row carrying its own run state
+- Paginated hunt list with search, each row carrying its current run state
+- One hunt's finished fires: row count, error, duration and cost, without the rows
 - On-demand execution: queue a fire the running runner claims on its next poll
 
-Run state rides the LIST rows rather than a per-hunt endpoint. The page renders a
-table of hunts, so a per-hunt endpoint would be one request per row for something
-one query already answers for all of them.
+Current run state rides the LIST rows. The page renders a table of hunts, so a
+per-hunt status endpoint would be one request per row for something one query
+already answers for all of them. The history of each fire is the executions list.
 """
 
 import time
@@ -25,8 +26,18 @@ from collections.abc import Collection
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Request, Response
-from pydantic import BaseModel, Field, field_validator
-from scalo.api import ListQuery, Page, ProblemError, list_query, paginate, sort_by_order
+from pydantic import AliasChoices, BaseModel, Field, field_validator
+from scalo.api import (
+    ListParams,
+    ListQuery,
+    Page,
+    ProblemError,
+    decode_page_token,
+    encode_page_token,
+    list_query,
+    paginate,
+    sort_by_order,
+)
 from scalo.logger import logger
 
 from dfe_engine.api.conventions import apply_search
@@ -41,6 +52,7 @@ from dfe_engine.api.deps import (
     require_action,
     require_platform_action,
 )
+from dfe_engine.api.errors import ErrorCode
 from dfe_engine.api.review import apply_review_headers, review_audit_detail
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
@@ -53,11 +65,18 @@ from dfe_engine.hunts.hunt_config_registry import (
     default_display_name,
     resolve_display_name,
 )
-from dfe_engine.hunts.rule_names import missing_rules
+from dfe_engine.hunts.hunt_target_check import DETECTION_TABLE
+from dfe_engine.hunts.rule_compiler import RuleTables, detection_clause, rule_tables
+from dfe_engine.hunts.rule_creation_service import CostEstimate, service_from_settings
+from dfe_engine.hunts.rule_names import RuleNameError, missing_rules, rule_file
+from dfe_engine.hunts.rule_registry import RuleNotFoundError
+from dfe_engine.hunts.rule_rewriter import RuleRewriter
 from dfe_engine.hunts.run_status import (
+    HuntExecutionRow,
     RunStatus,
     clear_auto_disable,
     live_runner_count,
+    read_hunt_executions,
     read_run_status,
 )
 from dfe_engine.hunts.schedule import next_due, read_schedule
@@ -65,6 +84,7 @@ from dfe_engine.hunts.spec_loader import interval_seconds_for
 from dfe_engine.hunts.validator import HuntValidator, UnknownRuleError
 from dfe_engine.names import HuntName, InvalidNameError, validate_rule_name
 from dfe_engine.orgs.tenant_scope import tenant_ids_by_org
+from dfe_engine.yaml_utils import YAMLError, yaml_load
 
 
 def _rules_from_stored(rules: Any) -> list[dict[str, Any]]:
@@ -84,6 +104,16 @@ def _rules_from_stored(rules: Any) -> list[dict[str, Any]]:
 
 def _rules_to_yaml(rule_names: list[str]) -> list[dict[str, str]]:
     return [{"rule_name": name} for name in rule_names]
+
+
+def _rules_keeping_entries(rule_names: list[str], stored: dict[str, Any]) -> list[dict[str, Any]]:
+    """*rule_names* as stored rules, each keeping its stored entry and its per-rule overrides.
+
+    The API takes rules by name only, so an edit would otherwise drop a ``source_table_name``
+    or ``target_table_name`` a hunt written straight to the deploy repo gives a rule.
+    """
+    held = {entry["rule_name"]: entry for entry in _rules_from_stored(stored.get("rules"))}
+    return [held.get(name, {"rule_name": name}) for name in rule_names]
 
 
 def _held_rules(stored: dict[str, Any]) -> set[str]:
@@ -165,6 +195,80 @@ def _validate_hunt_config(
         raise ProblemError(422, str(exc), code="validation_error") from exc
 
 
+def _runnable_rules(
+    config: dict[str, Any], settings: Any, rules: Any
+) -> list[tuple[str, str, RuleTables]]:
+    """Each stored rule the hunt names, with its WHERE and its tables as the runner resolves them.
+
+    A rule with no file yet, one the validator already refused, or one the runner resolves
+    to no source or target is left out, since the runner skips it and logs why.
+    """
+    data_database = settings.clickhouse.effective_data_database
+    rewriter = RuleRewriter()
+    directory = _rules_dir(settings, rules)
+    runnable: list[tuple[str, str, RuleTables]] = []
+    for entry in config.get("rules", []):
+        name = str(entry["rule_name"])
+        try:
+            path = rule_file(directory, name, ".yaml")
+            payload = yaml_load(path) if path.is_file() else None
+        except RuleNameError, YAMLError, UnicodeDecodeError, OSError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        where, rule_db, rule_table = detection_clause(payload, rewriter)
+        try:
+            tables = rule_tables(
+                entry,
+                rule_db,
+                rule_table,
+                hunt_source=str(config.get("global_source_table_name") or ""),
+                hunt_target=str(config.get("global_target_table_name") or ""),
+                default_target=f"{data_database}.{DETECTION_TABLE}",
+                default_database=data_database,
+            )
+        except ValueError:
+            continue
+        runnable.append((name, where, tables))
+    return runnable
+
+
+def _check_hunt_will_run(config: dict[str, Any], settings: Any, rules: Any) -> None:
+    """Refuse a hunt the runner could not run.
+
+    Each stored rule passes the query check a save runs against the table the runner reads
+    for it, and each results table a rule writes to is held to the columns the runner's
+    INSERT names. Nothing is checked against ClickHouse where none is configured or reachable.
+
+    Raises:
+        ProblemError: 422 ``invalid_target`` for a table the INSERT does not fit, and 422
+            ``invalid_sql`` for a rule ClickHouse cannot run.
+    """
+    service = service_from_settings(settings)
+    runnable = _runnable_rules(config, settings, rules)
+    targets = dict.fromkeys((tables.target_db, tables.target_table) for _, _, tables in runnable)
+    reasons = [
+        reason for database, table in targets if (reason := service.target_error(database, table))
+    ]
+    if reasons:
+        raise ProblemError(
+            422, "Hunt not saved: " + "; ".join(reasons), code=ErrorCode.INVALID_TARGET
+        )
+    problems: list[dict[str, Any]] = []
+    for name, where, tables in runnable:
+        for error in service.check_stored(tables.source_db, tables.source_table, where):
+            entry_error = error.model_dump(exclude_none=True)
+            entry_error["message"] = f"rule '{name}': {error.message}"
+            problems.append(entry_error)
+    if problems:
+        raise ProblemError(
+            422,
+            "Hunt not saved: " + "; ".join(p["message"] for p in problems),
+            code=ErrorCode.INVALID_SQL,
+            sql_errors=problems,
+        )
+
+
 router = APIRouter(prefix="/hunts", tags=["hunts"], dependencies=[WRITE_TURN])
 
 
@@ -243,11 +347,29 @@ class HuntSummary(BaseModel):
 
 
 class HuntRuleEntry(BaseModel):
-    """Per-rule hunt configuration as stored in YAML."""
+    """One rule a hunt runs, as the hunt YAML names it.
+
+    ``description`` is read from the stored rule when the detail is built. It is
+    not written back onto the hunt.
+    """
 
     rule_name: str
+    description: str | None = Field(
+        default=None,
+        description=(
+            "What the stored rule detects. Absent when the rule file is missing "
+            "or the rule has no description"
+        ),
+    )
     target_table_name: str | None = None
-    source: str | None = None
+    source: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("source_table_name", "source"),
+        description=(
+            "The table the rule reads in place of the hunt's, stored as source_table_name, "
+            "the key the runner reads"
+        ),
+    )
     initial_checkpoint_lookback_minutes: int | None = None
 
 
@@ -405,6 +527,25 @@ class HuntCreateRequest(HuntWriteRequest):
         for name in v:
             validate_rule_name(name)
         return v
+
+
+class HuntExecution(BaseModel):
+    """One finished fire of a hunt. The rows it wrote are not included."""
+
+    execution_id: str = Field(
+        description="This fire's id: the hunt name and the scheduled fire, as {hunt}:{fire}"
+    )
+    fire: int = Field(description="Epoch seconds of the scheduled fire")
+    status: str = Field(description="completed, or failed when the fire raised")
+    rows_returned: int = Field(description="Rows the fire wrote. A failed fire is 0")
+    error: str | None = Field(
+        default=None, description="Why the fire failed. Absent when it completed"
+    )
+    execution_time_ms: float = Field(description="How long the fire took, in milliseconds")
+    cost_window_minutes: int = Field(
+        description="Lookback the alert-volume estimate counted over, 0 when it was not measured"
+    )
+    cost_estimate: CostEstimate
 
 
 class HuntRunQueued(BaseModel):
@@ -585,6 +726,23 @@ def _flag_missing_rules(detail: HuntDetailResponse, rules_dir: Any) -> HuntDetai
     return detail
 
 
+def _attach_rule_descriptions(detail: HuntDetailResponse, rules: Any) -> HuntDetailResponse:
+    """Copy each named rule's description onto the detail. A missing or unloadable file stays blank."""
+    if rules is None:
+        return detail
+    described: list[HuntRuleEntry] = []
+    for entry in detail.rules:
+        try:
+            rule = rules.get(entry.rule_name)
+        except RuleNotFoundError, ValueError:
+            description = None
+        else:
+            description = rule.description or None
+        described.append(entry.model_copy(update={"description": description}))
+    detail.rules = described
+    return detail
+
+
 # -- Endpoints -----------------------------------------------
 
 
@@ -692,6 +850,10 @@ def create_hunt(
 ) -> HuntDetailResponse:
     """Create a new hunt configuration YAML.
 
+    Each rule the hunt names passes the query check a rule save runs, and the results
+    table is checked against the columns the runner writes (422 ``invalid_sql``,
+    ``invalid_target``).
+
     A production+team write is routed to a review branch instead of the branch the
     runner git-syncs, and the ``X-DFE-Review-Required`` header says so. 422
     ``unknown_org`` when a customer names no registered org.
@@ -700,12 +862,97 @@ def create_hunt(
         raise ProblemError(409, f"Hunt '{body.name}' already exists", code="conflict")
     config = body.to_config_dict(hunt_name=body.name)
     _validate_hunt_config(config, settings, rules)
+    _check_hunt_will_run(config, settings, rules)
     _resolve_customers(request, config)
     outcome = registry.save(body.name, config, created_by=user.user_id)
     apply_review_headers(response, outcome)
     audit_resource_change(user.user_id, "hunt", body.name, "created", review_audit_detail(outcome))
-    return _flag_missing_rules(
-        HuntDetailResponse.from_stored_config(body.name, config), _rules_dir(settings, rules)
+    return _attach_rule_descriptions(
+        _flag_missing_rules(
+            HuntDetailResponse.from_stored_config(body.name, config), _rules_dir(settings, rules)
+        ),
+        rules,
+    )
+
+
+def _execution_cost(row: HuntExecutionRow) -> CostEstimate:
+    """The stored estimate, or an unmeasured one when the fire did not record one."""
+    if row.cost_estimate:
+        try:
+            return CostEstimate.model_validate_json(row.cost_estimate)
+        except ValueError as exc:
+            logger.warning(
+                "stored hunt cost estimate does not parse", fire=row.fire, error=str(exc)
+            )
+    return CostEstimate(
+        window_minutes=row.cost_window_minutes,
+        warnings=["The alert volume was not measured for this execution."],
+    )
+
+
+def _execution(name: str, row: HuntExecutionRow) -> HuntExecution:
+    return HuntExecution(
+        execution_id=f"{name}:{row.fire}",
+        fire=row.fire,
+        status=row.status,
+        rows_returned=row.rows_returned,
+        error=row.error or None,
+        execution_time_ms=row.execution_time_ms,
+        cost_window_minutes=row.cost_window_minutes,
+        cost_estimate=_execution_cost(row),
+    )
+
+
+@router.get(
+    "/{name}/executions",
+    response_model=Page[HuntExecution],
+    dependencies=[Depends(require_platform_action(scopes_dict["hunt_read"]))],
+)
+def list_hunt_executions(
+    name: str, registry: HuntConfigReg, query: ListParams
+) -> Page[HuntExecution]:
+    """List one hunt's finished fires, newest first.
+
+    Each item is one fire, named ``{hunt}:{fire}``: how many rows it wrote, the error
+    when it failed, how long it took, and the alert-volume estimate over its cost
+    window. The rows
+    themselves are not returned. A run-now that is still queued is not a fire yet,
+    and a one-off rule run is not a hunt fire, so neither appears here.
+
+    503 is reserved for ClickHouse actually being unreachable.
+    """
+    try:
+        registry.get(name)
+    except HuntConfigNotFoundError:
+        raise ProblemError(404, f"Hunt '{name}' not found", code="not_found") from None
+
+    start = decode_page_token(query) + query.skip
+    try:
+        client, db = _data_database_client()
+        rows, total = read_hunt_executions(client, db, name, limit=query.page_size, offset=start)
+    except Exception as exc:
+        if not _clickhouse_unreachable(exc):
+            logger.exception(f"could not list executions for hunt '{name}': {exc}")
+            raise ProblemError(
+                500,
+                "The executions could not be listed and the cause was not a ClickHouse "
+                "connection failure; the error is in the engine log",
+                code="executions_unavailable",
+            ) from exc
+        logger.error(f"could not list executions for hunt '{name}': {exc}")
+        raise ProblemError(
+            503,
+            "The hunt coordination tables in ClickHouse are unreachable, so the "
+            "executions could not be listed.",
+            code="clickhouse_unreachable",
+        ) from exc
+
+    end = start + query.page_size
+    next_token = encode_page_token(end, query) if end < total else None
+    return Page[HuntExecution](
+        items=[_execution(name, row) for row in rows],
+        next_page_token=next_token,
+        total_size=total,
     )
 
 
@@ -723,14 +970,19 @@ def get_hunt(
 ) -> HuntDetailResponse:
     """Get full hunt configuration by file name, with the runner's stop on it if any.
 
-    A hunt naming a rule with no stored rule file carries ``missing_rules`` and an ``error``.
+    Each rule item carries the stored rule's description. A hunt naming a rule with
+    no stored rule file carries ``missing_rules`` and an ``error``, and that item's
+    description is absent.
     """
     try:
         config = registry.get(name)
     except HuntConfigNotFoundError:
         raise ProblemError(404, f"Hunt '{name}' not found", code="not_found") from None
-    detail = _flag_missing_rules(
-        HuntDetailResponse.from_stored_config(name, config), _rules_dir(settings, rules)
+    detail = _attach_rule_descriptions(
+        _flag_missing_rules(
+            HuntDetailResponse.from_stored_config(name, config), _rules_dir(settings, rules)
+        ),
+        rules,
     )
     run = _run_status_for([name], int(time.time())).get(name)
     if run is not None:
@@ -756,6 +1008,11 @@ def update_hunt(
 ) -> HuntDetailResponse:
     """Replace an existing hunt configuration, resolving its customers afresh.
 
+    A rule that stays in the hunt keeps its stored entry, per-rule source and target
+    included. A rule the edit adds is stored by name. The rule and results-table checks
+    of the create apply to the kept entries, except that ClickHouse is not asked to plan
+    a hunt the update leaves disabled.
+
     A production+team write is routed to a review branch instead of the branch the
     runner git-syncs, and the ``X-DFE-Review-Required`` header says so. 422
     ``unknown_org`` when a customer names no registered org, 422 ``unknown_rule`` when a
@@ -768,16 +1025,23 @@ def update_hunt(
 
     _refuse_new_rule_names(body.rules, stored)
     config = body.to_config_dict(hunt_name=name)
+    config["rules"] = _rules_keeping_entries(body.rules, stored)
     if body.enabled is None and "enabled" in stored:
         config["enabled"] = stored["enabled"]
     _validate_hunt_config(config, settings, rules, _held_rules(stored))
+    # A disabled hunt runs nothing, so one whose rule or target broke can still be switched off.
+    if config.get("enabled", True) is not False:
+        _check_hunt_will_run(config, settings, rules)
     _resolve_customers(request, config)
     outcome = registry.save(name, config, created_by=user.user_id)
     _clear_auto_disable(name, enabled=body.enabled, outcome=outcome)
     apply_review_headers(response, outcome)
     audit_resource_change(user.user_id, "hunt", name, "updated", review_audit_detail(outcome))
-    return _flag_missing_rules(
-        HuntDetailResponse.from_stored_config(name, config), _rules_dir(settings, rules)
+    return _attach_rule_descriptions(
+        _flag_missing_rules(
+            HuntDetailResponse.from_stored_config(name, config), _rules_dir(settings, rules)
+        ),
+        rules,
     )
 
 

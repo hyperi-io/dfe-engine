@@ -41,6 +41,7 @@ from dfe_engine.clickhouse.function_guard import (
 from dfe_engine.core_resources.yaml_resource_type import ResourceType
 from dfe_engine.masking import CREDENTIAL_MAP, credential_name, words
 from dfe_engine.orgs.models import ORG_NAME_PATTERN, TENANT_ID_PATTERN
+from dfe_engine.schema_cache import reseed_clears
 from dfe_engine.source.engine_registry import EngineRegistry, InvalidEngineError
 from dfe_engine.source.type_registry import (
     LOWCARDINALITY_ATTRIBUTE,
@@ -131,6 +132,7 @@ def state_from_enabled(enabled: bool) -> SourceState:
     return "active" if enabled else "disabled"
 
 
+@reseed_clears
 @cache
 def engine_registry() -> EngineRegistry:
     """The permitted-engine registry, loaded on first use rather than at import."""
@@ -140,6 +142,9 @@ def engine_registry() -> EngineRegistry:
 # ---------------------------------------------------------------------------
 # Schema Column (used in meta_schema, derived_schema, additional_fields)
 # ---------------------------------------------------------------------------
+
+# The ``_field_type`` of a column promoted out of ``_json``.
+PROMOTED_FIELD_TYPE = "promoted"
 
 
 class SchemaColumn(BaseModel):
@@ -184,7 +189,7 @@ class SchemaColumn(BaseModel):
     )
     expr: str | None = Field(
         default=None,
-        description="DFE directive (@source, @generated, @captured, @computed, @config)",
+        description="DFE directive (@source, @computed, @generated)",
     )
     comment: str | None = Field(
         default=None,
@@ -332,6 +337,7 @@ class SchemaColumn(BaseModel):
 DEFAULT_HEADER_TYPE = "timeseries"
 
 
+@reseed_clears
 @cache
 def inherited_header_version() -> str:
     """The version of the default header an unauthored source inherits.
@@ -582,11 +588,11 @@ class SourceSchema(BaseModel):
         default=None,
         description=(
             "Derived-schema registry path (e.g. derived/beats/filebeat_auth). It "
-            "SELECTS from the meta schema: the table's columns become exactly the "
-            "names it lists, in its order, after the common header. It is not an "
-            "override layer -- everything but the column's index resolves from the "
-            "base -- and it also carries the _json/_raw capture switches for this "
-            "table"
+            "SELECTS from the meta schema: the table's columns become the names it "
+            "lists, in its order, after the common header, then any column promoted "
+            "out of _json since. It is not an override layer -- everything but the "
+            "column's index resolves from the base -- and it also carries the "
+            "_json/_raw capture switches for this table"
         ),
     )
     derived_schema_version: str | None = Field(
@@ -764,7 +770,8 @@ class ExternalPipeline(BaseModel):
         default=None,
         pattern=ORG_NAME_PATTERN,
         description=(
-            "The registered org the pipeline's records belong to. Unset is the unassigned tenant. "
+            "The registered org the pipeline's records belong to. Unset is your org, or the "
+            "unassigned tenant while none is named. "
             "A record carrying any other _org_id lands here, unless allowed_org_ids lists it"
         ),
     )
@@ -1020,6 +1027,7 @@ A source can have NO origin, and then it is None. That is the catch-all table th
 FetcherTopic = Literal["own", "main"]
 
 
+@reseed_clears
 @lru_cache(maxsize=1)
 def _topic_policy():
     """The declared Kafka naming rule, read from dfe-schemas.
@@ -1219,7 +1227,8 @@ class SourceFetcher(BaseModel):
         pattern=ORG_NAME_PATTERN,
         description=(
             "The registered org every fetched record belongs to: the fetcher stamps its "
-            "first tenant id as _org_id. Unset is the unassigned tenant"
+            "first tenant id as _org_id. Unset is your org, or the unassigned tenant while "
+            "none is named"
         ),
     )
 

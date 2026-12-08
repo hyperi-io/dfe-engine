@@ -128,7 +128,7 @@ class CloudService:
         return HttpClient(
             base_url=self._config.api_base,
             timeout=self._timeout,
-            retries=self._attempts,
+            retries=self._attempts - 1,
             auth=(self._config.api_key_id, self._config.api_key_secret),
         )
 

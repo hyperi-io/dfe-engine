@@ -2,7 +2,7 @@
 
 Where each engine API operation goes in the resource hierarchy. `scripts/route_map.py` generates this page from the engine's routes, `scripts/route-plan.toml` and `scripts/route-consumers.json`: change those and run `uv run python scripts/generate_openapi.py`, never this page.
 
-One row per operation the engine serves today. **New** is where it goes, and its operation id, `dfe` CLI command and MCP tool all come from that path. An MCP tool exists only for an operation that opts in. **Consumers** counts the files in each repo that name the old path, whatever the method (ui = dfe-ui 973f7139f030, infra = dfe-infra a235b788df2a, docker = dfe-docker 4ba5d7ab78f7, cli = dfe-engine 79d5bffd2333).
+One row per operation the engine serves today. **New** is where it goes, and its operation id, `dfe` CLI command and MCP tool all come from that path. An MCP tool exists only for an operation that opts in. **Consumers** counts the files in each repo that name the old path, whatever the method (ui = dfe-ui 8c5e6a4a5bbe, infra = dfe-infra a235b788df2a, docker = dfe-docker 4ba5d7ab78f7, cli = dfe-engine 80f738fbc544).
 
 ## Summary
 
@@ -12,19 +12,19 @@ One row per operation the engine serves today. **New** is where it goes, and its
 | merged into | 10 | Folded into the operation **New** names |
 | unchanged | 44 | Same method and path |
 | frozen | 57 | Kept as it is |
-| decide | 128 | Not placed yet: see its question |
+| decide | 142 | Not placed yet: see its question |
 | removed | 0 | Gone, with nothing in its place |
-| total | 327 | |
+| total | 341 | |
 
 ## Questions
 
 | Question | Operations |
 |---|---|
 | [apps-depth](#apps-depth) | 22 |
+| [detection-rules](#detection-rules) | 20 |
 | [groups-scope](#groups-scope) | 11 |
 | [compute-helpers](#compute-helpers) | 8 |
-| [detection-rules](#detection-rules) | 8 |
-| [hunts-orgs](#hunts-orgs) | 7 |
+| [hunts-orgs](#hunts-orgs) | 8 |
 | [synthetic-data](#synthetic-data) | 7 |
 | [queries](#queries) | 6 |
 | [repository](#repository) | 6 |
@@ -38,12 +38,12 @@ One row per operation the engine serves today. **New** is where it goes, and its
 | [clickhouse-cloud](#clickhouse-cloud) | 3 |
 | [gitops-classes](#gitops-classes) | 3 |
 | [samples](#samples) | 3 |
+| [client-config](#client-config) | 2 |
 | [hyperdx](#hyperdx) | 2 |
 | [lifecycle](#lifecycle) | 2 |
 | [pipeline-templates](#pipeline-templates) | 2 |
 | [source-schema-overlap](#source-schema-overlap) | 2 |
 | [usage-scope](#usage-scope) | 2 |
-| [client-config](#client-config) | 1 |
 | [defaults-apply](#defaults-apply) | 1 |
 | [deployment-facts](#deployment-facts) | 1 |
 
@@ -336,6 +336,33 @@ An instance's children sit 4 levels deep under the `deployment` root: drop `depl
 | `GET /api/v1/apps/{service}/{instance}/status` | - | - | - | - | decide | ui 2 |  |
 | `GET /api/v1/apps/{service}/{instance}/values` | - | - | - | - | decide | 0 |  |
 
+### detection-rules
+
+Detection rules (hunt SQL and CEL): `rules` is kept for routing rules under `sources` and `ingest`, so these need a place of their own.
+
+| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
+|---|---|---|---|---|---|---|---|
+| `GET /api/v1/rules` | - | - | - | - | decide | ui 3, infra 1 |  |
+| `POST /api/v1/rules` | - | - | - | - | decide | ui 3, infra 1 |  |
+| `GET /api/v1/rules-v2` | - | - | - | - | decide | 0 |  |
+| `POST /api/v1/rules-v2` | - | - | - | - | decide | 0 |  |
+| `POST /api/v1/rules-v2/from-hyperdx` | - | - | - | - | decide | 0 |  |
+| `POST /api/v1/rules-v2/preview` | - | - | - | - | decide | 0 |  |
+| `POST /api/v1/rules-v2/run` | - | - | - | - | decide | 0 |  |
+| `POST /api/v1/rules-v2/validate` | - | - | - | - | decide | 0 |  |
+| `DELETE /api/v1/rules-v2/{name}` | - | - | - | - | decide | 0 |  |
+| `GET /api/v1/rules-v2/{name}` | - | - | - | - | decide | 0 |  |
+| `PUT /api/v1/rules-v2/{name}` | - | - | - | - | decide | 0 |  |
+| `GET /api/v1/rules-v2/{name}/executions` | - | - | - | - | decide | 0 |  |
+| `POST /api/v1/rules/from-hyperdx` | - | - | - | - | decide | 0 |  |
+| `POST /api/v1/rules/from-hyperdx/validate` | - | - | - | - | decide | 0 |  |
+| `POST /api/v1/rules/import` | - | - | - | - | decide | 0 |  |
+| `POST /api/v1/rules/preview` | - | - | - | - | decide | 0 |  |
+| `POST /api/v1/rules/validate` | - | - | - | - | decide | ui 2 |  |
+| `DELETE /api/v1/rules/{name}` | - | - | - | - | decide | ui 3 |  |
+| `GET /api/v1/rules/{name}` | - | - | - | - | decide | ui 3 |  |
+| `PUT /api/v1/rules/{name}` | - | - | - | - | decide | ui 3 |  |
+
 ### groups-scope
 
 A group is system- or org-scoped, so `orgs/{org}/groups` cannot own a system group: one `identity/groups/{group}` collection with the scope as a field, or split between the two.
@@ -369,21 +396,6 @@ A compute-only helper that owns no resource: an action on the resource it serves
 | `POST /api/v1/cel/check` | - | - | - | - | decide | 0 |  |
 | `POST /api/v1/cel/check-batch` | - | - | - | - | decide | 0 |  |
 
-### detection-rules
-
-Detection rules (hunt SQL and CEL): `rules` is kept for routing rules under `sources` and `ingest`, so these need a place of their own.
-
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/rules` | - | - | - | - | decide | ui 3, infra 1 |  |
-| `POST /api/v1/rules` | - | - | - | - | decide | ui 3, infra 1 |  |
-| `POST /api/v1/rules/from-hyperdx` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/rules/preview` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/rules/validate` | - | - | - | - | decide | ui 2 |  |
-| `DELETE /api/v1/rules/{name}` | - | - | - | - | decide | ui 3 |  |
-| `GET /api/v1/rules/{name}` | - | - | - | - | decide | ui 3 |  |
-| `PUT /api/v1/rules/{name}` | - | - | - | - | decide | ui 3 |  |
-
 ### hunts-orgs
 
 A hunt can target several customer orgs, so `orgs/{org}/hunts` cannot own every hunt.
@@ -396,6 +408,7 @@ A hunt can target several customer orgs, so `orgs/{org}/hunts` cannot own every 
 | `DELETE /api/v1/hunts/{name}` | - | - | - | - | decide | ui 4 |  |
 | `GET /api/v1/hunts/{name}` | - | - | - | - | decide | ui 4 |  |
 | `PUT /api/v1/hunts/{name}` | - | - | - | - | decide | ui 4 |  |
+| `GET /api/v1/hunts/{name}/executions` | - | - | - | - | decide | 0 |  |
 | `POST /api/v1/hunts/{name}/run` | - | - | - | - | decide | ui 2 |  |
 
 ### synthetic-data
@@ -548,6 +561,15 @@ Sample tasks: fold into `system/operations/{operation}` with the result inline, 
 | `GET /api/v1/samples` | - | - | - | - | decide | infra 1 |  |
 | `GET /api/v1/samples/{task_id}` | - | - | - | - | decide | 0 |  |
 
+### client-config
+
+The console's runtime bootstrap: `system/client-config`, or where the console first reads it.
+
+| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
+|---|---|---|---|---|---|---|---|
+| `GET /api/v1/config/client` | - | - | - | - | decide | ui 2, infra 1 |  |
+| `GET /api/v1/config/features` | - | - | - | - | decide | 0 |  |
+
 ### hyperdx
 
 The Search reads for the caller's org: under `orgs/{org}`, or a root of their own.
@@ -592,14 +614,6 @@ Usage reads the whole deployment or one org, and `orgs/{org}/usage` covers only 
 |---|---|---|---|---|---|---|---|
 | `GET /api/v1/usage` | - | - | - | - | decide | 0 |  |
 | `GET /api/v1/usage/overview` | - | - | - | - | decide | 0 |  |
-
-### client-config
-
-The console's runtime bootstrap: `system/client-config`, or where the console first reads it.
-
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/config/client` | - | - | - | - | decide | ui 2, infra 1 |  |
 
 ### defaults-apply
 

@@ -528,6 +528,7 @@ class TestCompileLoaderRouting:
                 "syslog": "syslog",
                 "crowdstrike-edr": "crowdstrike-edr",
                 "present-src": "present-src",
+                "dormant-src": "dormant-src",
             },
         }
 
@@ -541,13 +542,12 @@ class TestCompileLoaderRouting:
 
     def test_source_to_table_populated(self, registry):
         config = compile_loader_routing(registry)
-        # All ACTIVE sources should appear
         assert "filebeat" in config.source_to_table
         assert "syslog" in config.source_to_table
         assert "crowdstrike-edr" in config.source_to_table
-        # Disabled + dormant excluded
+        # A dormant source keeps its table, and a parent's transform still writes its rows.
+        assert config.source_to_table["dormant-src"] == "dormant-src"
         assert "disabled-src" not in config.source_to_table
-        assert "dormant-src" not in config.source_to_table
 
     def test_custom_db(self, registry):
         config = compile_loader_routing(registry, db="prod")
@@ -558,6 +558,251 @@ class TestCompileLoaderRouting:
         config = compile_loader_routing(empty)
         assert config.source_to_table == {}
         assert config.table_fields == ["_source"]
+
+    @pytest.mark.parametrize("deployed", ["1.0.0", "2.0.0"])
+    def test_a_deploy_moves_its_table_s_schema_version(self, deployed):
+        """The version is what changes the overlay, so the loader re-reads the altered table."""
+        snapshot = {
+            "date_time": "2026-01-01",
+            "match": {"field": "agent.type", "operator": "equals", "value": "fw"},
+        }
+        fw = Source.model_validate(
+            {
+                "source": "fw",
+                "current": deployed,
+                "deployed_version": deployed,
+                "versions": {deployed: snapshot},
+            }
+        )
+        never_deployed = _make_source("draft", match_field="x", match_value="y")
+        config = compile_loader_routing(FakeSourceRegistry([fw, never_deployed]))
+        assert config.table_schema_versions == {"fw": deployed}
+
+    @pytest.mark.parametrize(
+        ("meta_pin", "meta_current", "derived_pin", "derived_current", "expected"),
+        [
+            pytest.param(
+                None, "1.0.0", None, "1.0.0", "2.0.0+1.0.0+1.0.0", id="both-follow-current"
+            ),
+            pytest.param(None, "1.1.0", None, "1.0.0", "2.0.0+1.1.0+1.0.0", id="meta-moves"),
+            pytest.param(None, "1.0.0", None, "1.1.0", "2.0.0+1.0.0+1.1.0", id="derived-moves"),
+            pytest.param("1.0.0", "1.1.0", None, "1.0.0", "2.0.0+1.0.0+1.0.0", id="meta-pin-holds"),
+            pytest.param(
+                None, "1.1.0", "1.0.0", "1.1.0", "2.0.0+1.1.0+1.0.0", id="derived-pin-holds"
+            ),
+            pytest.param("1.1.0", "1.1.0", "1.1.0", "1.1.0", "2.0.0+1.1.0+1.1.0", id="both-pinned"),
+            pytest.param(None, "1.0.0", False, None, "2.0.0+1.0.0", id="no-derived-schema"),
+            pytest.param(False, None, False, None, "2.0.0", id="no-schemas"),
+        ],
+    )
+    def test_the_schema_versions_the_table_was_built_from_are_in_the_string(
+        self, tmp_path, meta_pin, meta_current, derived_pin, derived_current, expected
+    ):
+        """An unpinned schema builds from ``current``, so a new one adds columns on a redeploy.
+
+        ``False`` for a pin leaves that schema off the source.
+        """
+        column = "{ name: %s, type: string }"
+        (tmp_path / "meta").mkdir()
+        (tmp_path / "derived").mkdir()
+        (tmp_path / "meta" / "fw.yaml").write_text(
+            f"current: '{meta_current or '1.0.0'}'\n"
+            "versions:\n"
+            f"  '1.0.0': {{columns: [{column % 'a'}, {column % 'b'}]}}\n"
+            f"  '1.1.0': {{columns: [{column % 'a'}, {column % 'b'}, {column % 'c'}]}}\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "derived" / "fw.yaml").write_text(
+            f"current: '{derived_current or '1.0.0'}'\n"
+            "versions:\n"
+            "  '1.0.0': {select: [{name: a}]}\n"
+            "  '1.1.0': {select: [{name: a}, {name: b}]}\n",
+            encoding="utf-8",
+        )
+        schema: dict = {}
+        if meta_pin is not False:
+            schema["meta_schema"] = "meta/fw"
+            if meta_pin:
+                schema["meta_schema_version"] = meta_pin
+        if derived_pin is not False:
+            schema["derived_schema"] = "derived/fw"
+            if derived_pin:
+                schema["derived_schema_version"] = derived_pin
+        fw = Source.model_validate(
+            {
+                "source": "fw",
+                "current": "2.0.0",
+                "deployed_version": "2.0.0",
+                "versions": {
+                    "2.0.0": {
+                        "date_time": "2026-01-01",
+                        "match": {"field": "agent.type", "operator": "equals", "value": "fw"},
+                        "schema": schema,
+                    }
+                },
+            }
+        )
+        config = compile_loader_routing(
+            FakeSourceRegistry([fw]), schemas_base_dir=tmp_path, derived_base_dir=tmp_path
+        )
+        assert config.table_schema_versions == {"fw": expected}
+
+    @pytest.mark.parametrize(
+        "schema",
+        [
+            pytest.param({"meta_schema": "meta/missing"}, id="meta"),
+            pytest.param({"derived_schema": "derived/missing"}, id="derived"),
+        ],
+    )
+    def test_an_unreadable_schema_leaves_the_deployed_version_alone(self, tmp_path, schema):
+        fw = Source.model_validate(
+            {
+                "source": "fw",
+                "current": "1.0.0",
+                "deployed_version": "1.0.0",
+                "versions": {
+                    "1.0.0": {
+                        "date_time": "2026-01-01",
+                        "match": {"field": "agent.type", "operator": "equals", "value": "fw"},
+                        "schema": schema,
+                    }
+                },
+            }
+        )
+        config = compile_loader_routing(
+            FakeSourceRegistry([fw]), schemas_base_dir=tmp_path, derived_base_dir=tmp_path
+        )
+        assert config.table_schema_versions == {"fw": "1.0.0"}
+        assert config.table_schemas == {}, "the loader reads that table from ClickHouse"
+
+
+def _ddl_column_lines(ddl: str) -> list[str]:
+    """Each column definition in a CREATE TABLE, without its trailing comma."""
+    body = ddl.split("\n(\n", 1)[1].split("\n)\n", 1)[0]
+    lines = [line.strip().rstrip(",") for line in body.splitlines()]
+    return [line for line in lines if not line.startswith(("INDEX ", "PROJECTION "))]
+
+
+class TestLoaderTableSchemas:
+    """``table_schemas`` holds the columns the deploy's CREATE TABLE declares, column for column."""
+
+    _COLUMN = "{ name: %s, type: string }"
+
+    def _write_schemas(self, root, *, meta_current: str) -> None:
+        (root / "meta").mkdir()
+        (root / "derived").mkdir()
+        (root / "meta" / "fw.yaml").write_text(
+            f"current: '{meta_current}'\n"
+            "versions:\n"
+            "  '1.0.0':\n"
+            "    columns:\n"
+            f"      - {self._COLUMN % 'a'}\n"
+            f"      - {self._COLUMN % 'b'}\n"
+            "      - { name: shout, type: string, attribute: [materialized],"
+            " default: 'upper(a)', comment: 'a, loud' }\n"
+            "      - { name: user_id, type: string, _field_type: promoted }\n"
+            "  '1.1.0':\n"
+            "    columns:\n"
+            f"      - {self._COLUMN % 'a'}\n"
+            f"      - {self._COLUMN % 'b'}\n"
+            f"      - {self._COLUMN % 'c'}\n"
+            "      - { name: shout, type: string, attribute: [materialized],"
+            " default: 'upper(a)', comment: 'a, loud' }\n"
+            "      - { name: user_id, type: string, _field_type: promoted }\n",
+            encoding="utf-8",
+        )
+        (root / "derived" / "fw.yaml").write_text(
+            "current: '1.0.0'\n"
+            "versions:\n"
+            "  '1.0.0': {select: [{name: a}, {name: b}, {name: c}, {name: shout}]}\n",
+            encoding="utf-8",
+        )
+
+    @staticmethod
+    def _deployed(schema: dict) -> Source:
+        return Source.model_validate(
+            {
+                "source": "fw",
+                "current": "1.0.0",
+                "deployed_version": "1.0.0",
+                "versions": {
+                    "1.0.0": {
+                        "date_time": "2026-01-01",
+                        "match": {"field": "agent.type", "operator": "equals", "value": "fw"},
+                        "schema": schema,
+                    }
+                },
+            }
+        )
+
+    @pytest.mark.parametrize(
+        ("meta_current", "schema", "added"),
+        [
+            pytest.param("1.0.0", {"meta_schema": "meta/fw"}, set(), id="new-table"),
+            pytest.param("1.1.0", {"meta_schema": "meta/fw"}, {"c"}, id="meta-schema-change"),
+            pytest.param(
+                "1.0.0",
+                {"meta_schema": "meta/fw", "derived_schema": "derived/fw"},
+                set(),
+                id="promoted-column",
+            ),
+        ],
+    )
+    def test_the_emitted_columns_are_the_ddl_s_columns(self, tmp_path, meta_current, schema, added):
+        from dfe_engine.schema.schema_builder_v2 import SchemaBuilderV2
+
+        if schema.get("derived_schema"):
+            # The derived schema selects c, which only 1.1.0 holds.
+            meta_current = "1.1.0"
+        self._write_schemas(tmp_path, meta_current=meta_current)
+        fw = self._deployed(schema)
+        config = compile_loader_routing(
+            FakeSourceRegistry([fw]), schemas_base_dir=tmp_path, derived_base_dir=tmp_path
+        )
+        ddl = (
+            SchemaBuilderV2(schemas_base_dir=tmp_path, derived_base_dir=tmp_path)
+            .build_for_source_version(fw, source_version="1.0.0")
+            .create_table_ddl
+        )
+
+        emitted = config.table_schemas["fw"]
+        lines = _ddl_column_lines(ddl)
+        assert [c.name for c in emitted] == [line.split(" ", 1)[0].strip("`") for line in lines]
+        for column, line in zip(emitted, lines, strict=True):
+            definition = line.split(" ", 1)[1]
+            assert definition.startswith(column.type), f"{column.name}: {line}"
+            kinds = [
+                k for k in ("DEFAULT", "MATERIALIZED", "ALIAS") if f" {k} " in f" {definition} "
+            ]
+            assert kinds == ([column.default_kind] if column.default_kind else []), line
+            assert ("COMMENT '" in definition) == bool(column.comment), line
+            if column.comment:
+                quoted = column.comment.replace("\\", "\\\\").replace("'", "\\'")
+                assert f"COMMENT '{quoted}'" in definition, line
+        names = {c.name for c in emitted}
+        assert {"a", "b", "user_id"} | added <= names, "promoted and new columns are listed"
+        shout = next(c for c in emitted if c.name == "shout")
+        assert (shout.default_kind, shout.comment) == ("MATERIALIZED", "a, loud")
+
+    def test_a_source_never_deployed_lists_no_columns(self, tmp_path):
+        self._write_schemas(tmp_path, meta_current="1.0.0")
+        draft = self._deployed({"meta_schema": "meta/fw"}).model_copy(
+            update={"deployed_version": None}
+        )
+        config = compile_loader_routing(
+            FakeSourceRegistry([draft]), schemas_base_dir=tmp_path, derived_base_dir=tmp_path
+        )
+        assert config.table_schemas == {}
+
+    def test_an_emitted_column_carries_no_null(self, tmp_path):
+        self._write_schemas(tmp_path, meta_current="1.0.0")
+        compiled = compile_loader_routing(
+            FakeSourceRegistry([self._deployed({"meta_schema": "meta/fw"})]),
+            schemas_base_dir=tmp_path,
+            derived_base_dir=tmp_path,
+        ).model_dump(mode="json", exclude_unset=True)
+        a = next(c for c in compiled["table_schemas"]["fw"] if c["name"] == "a")
+        assert set(a) == {"name", "type"}
 
 
 # ---------------------------------------------------------------------------

@@ -89,13 +89,13 @@ match:
 #   routes:                             # Fetched records that belong to ANOTHER source
 #     - match: {field: eventType, operator: starts_with, value: policy.}
 #       source: okta-policy             # Their landing, table and transform, not this source's
-#   org: acme                           # The registered org every fetched record belongs to, unset is the unassigned tenant
+#   org: acme                           # The registered org every fetched record belongs to, unset is your org (unassigned while none is named)
 
 # An external source is written by the customer's own pipeline, which produces to
 # <source>_land past the receiver. Bus only. See external-pipelines.md.
 # external:
 #   credential_ref: vault:kv/acme/kafka/vector   # A reference only: vault:, bao:, openbao:, env: or file:
-#   org: acme                           # The registered org its records belong to, unset is the unassigned tenant
+#   org: acme                           # The registered org its records belong to, unset is your org (unassigned while none is named)
 #   allowed_org_ids: []                 # Further tenant ids a record may keep in _org_id, any other is replaced
 #   allowed_sources: []                 # Further sources a record may keep in _source, any other is replaced
 
@@ -157,8 +157,9 @@ next schema apply moves an existing table onto a changed value with `ALTER
 TABLE ... MODIFY TTL`, and shortening it expires the rows older than the new
 value.
 
-`derived_schema` NARROWS. The table's columns become exactly the names its
-`select` list carries, in that order, after the common header. A name the base
+`derived_schema` NARROWS. The table's columns become the names its
+`select` list carries, in that order, after the common header, then any column
+promoted out of `_json` since the list was written. A name the base
 meta schema does not define is a hard error, never an appended column, and
 `index` is the only per-column key it may set -- `type`, `expr`, `comment` and
 `attribute` all resolve from the base. `additional_fields` is still the append
@@ -212,6 +213,7 @@ config:
     fontSize: 15px
     lineColor: "#64748B"
     primaryTextColor: "#0F172A"
+    nodeBorder: "#334155"
     clusterBorder: "#0072B2"
     edgeLabelBackground: "#FFFFFF"
   themeCSS: >-
@@ -231,6 +233,8 @@ config:
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
+    .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
+    .icon-shape p{background:transparent!important;color:#0F172A}
     .ingest .label-icon{color:#0E8A7D}
     .xform .label-icon{color:#7B4FB0}
     .load .label-icon{color:#0072B2}
@@ -317,7 +321,7 @@ emits the schema YAML, which the source then names. The mapping table is in
 |---|---|
 | `_source` label | unique, and `[a-z]([a-z0-9-]*[a-z0-9])?` up to 40 chars |
 | match rule | no conflict across non-disabled sources (an identical match or `when`). A dormant source HOLDS its match, only disabling releases it |
-| match and `when` | compile to rows scalo.rules accepts under the receiver's CEL Fast profile, at most 32 of them, else 422 `invalid_rule` with each problem's field and span. `always` only on the reserved `main` source |
+| match and `when` | compile to rows scalo.rules accepts under the receiver's [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) Fast profile, at most 32 of them, else 422 `invalid_rule` with each problem's field and span. `always` only on the reserved `main` source |
 | compatibility profiles | each binding names a stored profile, a version it publishes and only opt-in rows it offers, one version of a profile per deployment, and every alias is unique per profile across non-disabled sources (409 `alias_conflict`) |
 | fetcher route | must not name its own source, and compares one field with `equals` |
 | fetcher connector type | one type per source, however many connections it polls. The refusal names the source and the types |

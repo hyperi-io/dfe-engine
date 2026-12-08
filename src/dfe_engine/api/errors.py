@@ -45,11 +45,39 @@ class ErrorCode:
     PASSWORD_CHANGE_REQUIRED = "password_change_required"  # noqa: S105, RUF100 - an error code, not a password
     INVALID_SQL = "invalid_sql"
     RULE_MATCHES_EVERYTHING = "rule_matches_everything"
+    RULE_EMPTY_FILTER = "rule_empty_filter"
+    IMPORT_REFUSED = "import_refused"
+    INVALID_TARGET = "invalid_target"
     INTERNAL_ERROR = "internal_error"
     SERVICE_UNAVAILABLE = "service_unavailable"
     SECRETS_UNAVAILABLE = "secrets_unavailable"
     UNRESOLVED_REFERENCE = "unresolved_reference"
     TOO_MANY_TASKS = "too_many_tasks"
+
+
+def empty_filter_refusal(result: Any) -> ProblemError | None:
+    """The 422 for SQL that left no filter, or None when the checked rule has one.
+
+    The hunt window owns time on every rule, so a search filtered only by time has
+    nothing left to detect with. ``dropped_bounds`` lists the time bounds taken out,
+    empty when the SQL carried no filter at all.
+    """
+    if not result.empty_filter:
+        return None
+    bounds = list(result.dropped_bounds)
+    message = (
+        f"The query filters only on time ({'; '.join(bounds)}). The hunt window already "
+        "bounds time for every rule, so this one would match every event."
+        if bounds
+        else "Rule has empty detection logic (WHERE clause)."
+    )
+    return ProblemError(
+        422,
+        f"Rule not saved: {message}",
+        code=ErrorCode.RULE_EMPTY_FILTER,
+        sql_errors=[{"message": message}],
+        dropped_bounds=bounds,
+    )
 
 
 SERVICE_UNAVAILABLE_MESSAGE = "Backing service is unreachable, retry shortly"
@@ -185,6 +213,18 @@ def _answer(
     return problem_response(error.problem, error.headers)
 
 
+def _distinct_errors(errors: Sequence[Any]) -> list[Any]:
+    """*errors* once each, since a route whose dependencies also declare its body reports each body error once per declaration."""
+    seen = set()
+    kept = []
+    for error in errors:
+        key = (tuple(error.get("loc", ())), error.get("type"), error.get("msg"))
+        if key not in seen:
+            seen.add(key)
+            kept.append(error)
+    return kept
+
+
 def install_exception_handlers(app: FastAPI) -> None:
     """Answer the engine's domain exceptions as problems. Call it after :func:`scalo.api.install`."""
     from scalo.resilience import ServiceUnavailable
@@ -209,6 +249,9 @@ def install_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(RequestValidationError)
     async def validation(request: Request, exc: RequestValidationError):
+        distinct = _distinct_errors(exc.errors())
+        if len(distinct) != len(exc.errors()):
+            exc = RequestValidationError(distinct, body=exc.body)
         if is_floor_refusal(exc.errors()):
             count_floor_refusal(request)
         return await problem_validation(request, exc)  # ty: ignore[invalid-await]  # scalo registers an async handler

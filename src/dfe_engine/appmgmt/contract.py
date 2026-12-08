@@ -30,8 +30,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from scalo.grippo import MASK_VALUE, mask_url_userinfo
 from scalo.logger import logger
-from scalo.logger.filters import MASK_VALUE, mask_url_userinfo
 
 from dfe_engine.appmgmt.appconfig import CONFIG_ROOT, ENV_ROOT, custom_env
 from dfe_engine.appmgmt.catalogue import APP_CATALOGUE, DEPLOY_SERVICE_PATH
@@ -120,8 +120,8 @@ Every DFE chart sets the pair together, and the map holds key names, not credent
 REDACTED = MASK_VALUE
 """What stands in for a credential in a document read back over the API.
 
-scalo's own mask, so an operator sees one spelling for a hidden value wherever it
-is shown.
+The mask the shared log scrubber writes, so an operator sees one spelling for a
+hidden value wherever it is shown.
 """
 
 IDENTITY_KEYS = ("id", "name")
@@ -229,6 +229,7 @@ class ConfigField:
     description: str
     secret: bool
     enum: list[Any] | None
+    suggestions: list[str] | None
     default: Any
     value: Any
     provenance: Provenance
@@ -261,6 +262,7 @@ class DeclaredOption:
     type: str
     enum: list[Any] | None
     nullable: bool
+    accepts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -429,6 +431,22 @@ def _type_of(node: dict, root: dict) -> str:
                 declared = resolved["type"]
                 return declared if isinstance(declared, str) else str(declared[0])
     return ""
+
+
+def _types_of(node: dict, root: dict) -> tuple[str, ...]:
+    """Every non-null type a value may take, so a string-or-list option takes either."""
+    declared = node.get("type")
+    if isinstance(declared, str):
+        return () if declared == "null" else (declared,)
+    if isinstance(declared, list):
+        return tuple(str(t) for t in declared if t != "null")
+    out: list[str] = []
+    for keyword in ("anyOf", "oneOf"):
+        for branch in node.get(keyword) or ():
+            for name in _types_of(_deref(branch, root), root):
+                if name not in out:
+                    out.append(name)
+    return tuple(out)
 
 
 def _enum_of(node: dict, root: dict) -> list[Any] | None:
@@ -1271,13 +1289,12 @@ def config_defaults(schema: dict) -> dict[str, Any]:
     return found if isinstance(found, dict) else {}
 
 
-def catalogue_enums(capabilities: list[Any]) -> dict[str, list[Any]]:
-    """Config paths the capability catalogue constrains, keyed by dotted path.
+def _catalogue_lists(capabilities: list[Any], key: str) -> dict[str, list[Any]]:
+    """Each catalogue field's non-empty ``key`` list, keyed by the dotted config path it names.
 
-    The schemas carry almost no constraint - the loader declares
-    ``clickhouse.protocol`` as a plain string - while the catalogue names the two
-    values it accepts and says which one is refused at startup. The catalogue is
-    the better answer, so where it names a field it wins.
+    A field's ``schema_path`` names its config leaf, and wins over the path built
+    from catalogue names. A ``schema_path`` through an array (``[]``) or a map
+    (``{}``) addresses no single option, because an array or map is one leaf here.
     """
     out: dict[str, list[Any]] = {}
 
@@ -1294,12 +1311,44 @@ def catalogue_enums(capabilities: list[Any]) -> dict[str, list[Any]]:
             for spec in entry.get("fields") or ():
                 if not isinstance(spec, dict):
                     continue
-                values = spec.get("enum_values")
-                if isinstance(values, list) and values and spec.get("name"):
+                values = spec.get(key)
+                if not (isinstance(values, list) and values and spec.get("name")):
+                    continue
+                schema_path = spec.get("schema_path")
+                if not schema_path:
                     out[f"{path}.{spec['name']}"] = list(values)
+                elif "[]" not in schema_path and "{}" not in schema_path:
+                    out[str(schema_path)] = list(values)
             visit(entry.get("children"), path)
 
     visit(capabilities, "")
+    return out
+
+
+def catalogue_enums(capabilities: list[Any]) -> dict[str, list[Any]]:
+    """Config paths the capability catalogue constrains, keyed by dotted path.
+
+    The schemas carry almost no constraint - the loader declares
+    ``clickhouse.protocol`` as a plain string - while the catalogue names the two
+    values it accepts and says which one is refused at startup. The catalogue is
+    the better answer, so where it names a field it wins. Paths are keyed as
+    :func:`_catalogue_lists` describes.
+    """
+    return _catalogue_lists(capabilities, "enum_values")
+
+
+def catalogue_suggestions(capabilities: list[Any]) -> dict[str, list[str]]:
+    """Config paths the catalogue offers values for, keyed as :func:`catalogue_enums` keys them.
+
+    ``suggested_values`` fill a form's dropdown for an open option, which still takes any
+    value, so nothing here reaches :func:`check_value`. A value that is not a string is
+    dropped, since the console renders each one as a choice.
+    """
+    out: dict[str, list[str]] = {}
+    for path, values in _catalogue_lists(capabilities, "suggested_values").items():
+        strings = [value for value in values if isinstance(value, str)]
+        if strings:
+            out[path] = strings
     return out
 
 
@@ -1326,6 +1375,17 @@ def _json_type(value: Any) -> str:
     return "null"
 
 
+def _is_json_type(value: Any, name: str) -> bool:
+    """Whether ``value`` is the JSON Schema type ``name``.
+
+    A bool is an int in Python and is not one here: `true` in a chunk-size field
+    would otherwise be written as 1.
+    """
+    if isinstance(value, bool):
+        return name == "boolean"
+    return isinstance(value, _JSON_TYPES[name])
+
+
 def declared_options(app_contract: AppContract) -> dict[str, DeclaredOption]:
     """Every option the contract declares, keyed by the overlay path a write uses."""
     enums = catalogue_enums(app_contract.capabilities)
@@ -1338,6 +1398,7 @@ def declared_options(app_contract: AppContract) -> dict[str, DeclaredOption]:
             type=_type_of(node, app_contract.schema),
             enum=enums.get(path) or _enum_of(node, app_contract.schema),
             nullable=_nullable(node, app_contract.schema),
+            accepts=_types_of(node, app_contract.schema),
         )
     return out
 
@@ -1350,15 +1411,9 @@ def check_value(option: DeclaredOption, value: Any) -> str:
     """
     if value is None:
         return "" if option.nullable else f"{option.path} does not accept a null"
-    accepted = _JSON_TYPES.get(option.type)
-    if accepted is not None:
-        # A bool is an int in Python and is not one here: `true` in a chunk-size
-        # field would otherwise be written as 1.
-        wrong = not isinstance(value, accepted) or (
-            isinstance(value, bool) and option.type != "boolean"
-        )
-        if wrong:
-            return f"{option.path} takes {option.type}, not {_json_type(value)}"
+    names = [n for n in option.accepts or (option.type,) if n in _JSON_TYPES]
+    if names and not any(_is_json_type(value, name) for name in names):
+        return f"{option.path} takes {' or '.join(names)}, not {_json_type(value)}"
     if option.enum is not None and value not in option.enum:
         offered = ", ".join(repr(v) for v in option.enum)
         return f"{option.path} takes one of {offered}, not {value!r}"
@@ -1631,22 +1686,21 @@ def _chart_value_set(overlay: dict, path: str) -> bool:
 
 
 def chart_supplier(
-    service: str, path: str, overlay: dict | None = None, *, chart_deployed: bool = True
+    service: str, path: str, overlay: dict, *, chart_deployed: bool = True
 ) -> str | None:
     """What the deployment sets this option with, or None where it sets nothing.
 
     ``path`` is the overlay path, ``config.`` rooted, so a caller compares the
     request's own keys rather than re-deriving them. ``overlay`` is the
-    instance's, which decides the options the chart sets only on a value of its own.
+    instance's, which decides the options the chart sets only on a value of its own,
+    so a caller with no overlay passes ``{}`` and says it has none.
     ``chart_deployed`` is as for :func:`_chart_derived`.
     """
     inner = path.split(".", 1)[1] if path.startswith(f"{CONFIG_ROOT}.") else path
-    return _chart_derived(service, overlay or {}, chart_deployed=chart_deployed).get(inner)
+    return _chart_derived(service, overlay, chart_deployed=chart_deployed).get(inner)
 
 
-def chart_env_names(
-    service: str, overlay: dict | None = None, *, chart_deployed: bool = True
-) -> dict[str, str]:
+def chart_env_names(service: str, overlay: dict, *, chart_deployed: bool = True) -> dict[str, str]:
     """Environment names the deployment sets for this app, each with the option it decides.
 
     A supplier in the app's ``deployment_owned`` is either an environment name or a
@@ -1657,7 +1711,7 @@ def chart_env_names(
     ``chart_deployed`` are as for :func:`chart_supplier`.
     """
     out: dict[str, str] = {}
-    derived = _chart_derived(service, overlay or {}, chart_deployed=chart_deployed)
+    derived = _chart_derived(service, overlay, chart_deployed=chart_deployed)
     for inner, supplier in derived.items():
         if ENV_NAME.match(supplier):
             out.setdefault(supplier, f"{CONFIG_ROOT}.{inner}")
@@ -1708,6 +1762,7 @@ def resolve_config(
     block = block if isinstance(block, dict) else {}
     derived = _chart_derived(app_contract.service, overlay, chart_deployed=chart_deployed)
     enums = catalogue_enums(app_contract.capabilities)
+    suggestions = catalogue_suggestions(app_contract.capabilities)
     protected = is_protected or (lambda _path: False)
 
     fields: list[ConfigField] = []
@@ -1746,6 +1801,7 @@ def resolve_config(
                 description=str(node.get("description", "")),
                 secret=secret,
                 enum=enums.get(path) or _enum_of(node, app_contract.schema),
+                suggestions=suggestions.get(path),
                 # A marked secret's schema default is the literal ***REDACTED***,
                 # which rendered as a placeholder tells an operator to type around it.
                 default=None if secret else (default if has_default else None),

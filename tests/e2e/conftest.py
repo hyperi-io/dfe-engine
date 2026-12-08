@@ -20,6 +20,7 @@ Configure via env (typically `dfe-engine`-side of a `single`/`standard` deployme
   DFE_E2E_CH_USER/PASSWORD/DB   ClickHouse creds + database (default db: dfe)
   DFE_E2E_CH_SECURE        1 when that endpoint speaks TLS (default off). Set
                            DFE_E2E_CH_PORT to its HTTPS port too
+  DFE_E2E_CH_CA_FILE       CA file to verify that TLS against, for a private CA
   DFE_E2E_HYPERDX_URL      HyperDX base URL
   DFE_E2E_HYPERDX_API_KEY  HyperDX API key (optional)
   DFE_E2E_ENGINE_URL       dfe-engine API base
@@ -67,6 +68,8 @@ class E2EConfig:
     ch_db: str
     # Whether ClickHouse's HTTP interface is behind TLS, as a managed service's is.
     ch_secure: bool
+    # The private CA an in-cluster ClickHouse is signed by. None trusts the system roots.
+    ch_ca_file: str | None
     hyperdx_url: str | None
     hyperdx_api_key: str | None = field(repr=False)
     engine_url: str | None
@@ -108,6 +111,7 @@ def load_config() -> E2EConfig:
         ch_password=os.getenv("DFE_E2E_CH_PASSWORD"),
         ch_db=os.getenv("DFE_E2E_CH_DB", "dfe"),
         ch_secure=_flag("DFE_E2E_CH_SECURE"),
+        ch_ca_file=os.getenv("DFE_E2E_CH_CA_FILE") or None,
         hyperdx_url=os.getenv("DFE_E2E_HYPERDX_URL"),
         hyperdx_api_key=os.getenv("DFE_E2E_HYPERDX_API_KEY"),
         engine_url=os.getenv("DFE_E2E_ENGINE_URL"),
@@ -388,6 +392,25 @@ def count_rows(
     return int(result.result_rows[0][0]) if result.result_rows else 0
 
 
+def marker_rows_per_replica(ch_client, table: str, marker: str) -> str:
+    """This run's marked rows on each replica of *table*, for a timeout message.
+
+    A read through the service lands on one replica, and a replica whose fetch
+    queue is stuck answers 0 while the others hold the rows. The DFE database is
+    a Replicated database, so its name is the cluster ``clusterAllReplicas`` reads.
+    """
+    db = table.split(".", 1)[0]
+    sql = (
+        f"SELECT hostName() AS replica, countIf({PAYLOAD_TEXT} LIKE %(m)s) "
+        f"FROM clusterAllReplicas('{db}', {table}) GROUP BY replica ORDER BY replica"
+    )
+    try:
+        rows = ch_client.query(sql, parameters={"m": f"%{marker}%"}).result_rows
+    except Exception as exc:
+        return f"per-replica count unavailable ({type(exc).__name__}: {exc})"
+    return ", ".join(f"{replica}={count}" for replica, count in rows) or "no replica answered"
+
+
 def connect_clickhouse(cfg: E2EConfig) -> Client:
     """A clickhouse-connect client against the live ClickHouse (native JSON path)."""
     import clickhouse_connect
@@ -399,6 +422,7 @@ def connect_clickhouse(cfg: E2EConfig) -> Client:
         password=cfg.ch_password or "",
         database=cfg.ch_db,
         secure=cfg.ch_secure,
+        ca_cert=cfg.ch_ca_file,
     )
 
 

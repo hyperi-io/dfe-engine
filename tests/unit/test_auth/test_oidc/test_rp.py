@@ -24,6 +24,7 @@ from dfe_engine.auth.oidc.rp import (
     needs_userinfo,
 )
 from dfe_engine.settings import load_settings
+from tests.support.tls import handshake, mint_pki
 from tests.unit.test_auth.factories import make_oauth_client
 from tests.unit.test_auth.test_oidc.local_idp import LocalIdp
 from tests.unit.test_auth.test_oidc.rp_cases import (
@@ -141,15 +142,11 @@ class TestProviderTls:
     """Every provider call goes out on the TLS profile the settings name."""
 
     @pytest.mark.parametrize(
-        ("profile", "floor"),
-        [
-            (None, ssl.TLSVersion.TLSv1_2),
-            ("prod", ssl.TLSVersion.TLSv1_2),
-            ("highsec", ssl.TLSVersion.TLSv1_3),
-        ],
+        ("profile", "takes_p256"),
+        [(None, True), ("standard", True), ("cnsa2", False)],
     )
     def test_the_provider_client_takes_the_settings_profile(
-        self, tmp_path, monkeypatch, profile, floor
+        self, tmp_path, monkeypatch, profile, takes_p256
     ):
         monkeypatch.delenv("DFE_ENGINE_CRYPTO_PROFILE", raising=False)
         if profile is not None:
@@ -163,4 +160,18 @@ class TestProviderTls:
         assert rp is not None
         session = rp._client("corp-sso")._get_oauth_client()
         context = session._transport._pool._ssl_context
-        assert (context.minimum_version, context.verify_mode) == (floor, ssl.CERT_REQUIRED)
+        assert (context.minimum_version, context.verify_mode) == (
+            ssl.TLSVersion.TLSv1_3,
+            ssl.CERT_REQUIRED,
+        )
+        # standard takes a server with only P-256, and cnsa2 refuses it.
+        pki = mint_pki(tmp_path, p256=True)
+        context.load_verify_locations(cafile=pki.ca_file)
+        server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server.load_cert_chain(pki.server_cert, pki.server_key)
+        server.set_groups("prime256v1")
+        if takes_p256:
+            assert handshake(context, server) == "TLSv1.3"
+        else:
+            with pytest.raises(ssl.SSLError):
+                handshake(context, server)

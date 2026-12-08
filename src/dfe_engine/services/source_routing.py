@@ -36,8 +36,9 @@ from scalo.rules import CompileOptions, RuleDiagnostic
 from scalo.rules import RuleSet as ScaloRuleSet
 
 from dfe_engine.ingest.models import ALIASES_TABLE, IngestRules
-from dfe_engine.orgs.models import UNASSIGNED_ORG_ID
-from dfe_engine.orgs.tenancy import Tenancy, UnknownOrgError
+from dfe_engine.orgs.tenancy import Tenancy, UnknownOrgError, default_tenant_id
+from dfe_engine.schema.schema_builder_v2 import SchemaBuildError, SchemaBuilderV2
+from dfe_engine.schema.schema_loader import SchemaLoadError
 from dfe_engine.services.routing_models import (
     BUS_DESTINATION,
     LOADER_DESTINATION,
@@ -47,6 +48,7 @@ from dfe_engine.services.routing_models import (
     DestinationsConfig,
     LoaderExternalTopic,
     LoaderRoutingConfig,
+    LoaderTableColumn,
     MatchOp,
     ReceiverRoutingConfig,
     Rule,
@@ -584,11 +586,13 @@ def compile_receiver_routing(
     default_source: str = DEFAULT_LANDING_LABEL,
     topic_suffix: str = TOPIC_LAND_SUFFIX,
     source_org_id: SourceOrgId = "disallow",
+    tenancy: Tenancy | None = None,
 ) -> ReceiverRoutingConfig:
     """Compile the receiver's ``routing`` block: defaults, tenancy and topic overrides.
 
-    ``default_org_id`` is ``unassigned``, the same value every app is compiled
-    with. ``source_org_id`` is the deployment's ``ingest.source_org_id``.
+    ``default_org_id`` is the tenant a record naming no org takes
+    (:func:`~dfe_engine.orgs.tenancy.default_tenant_id`), the same value every app
+    is compiled with. ``source_org_id`` is the deployment's ``ingest.source_org_id``.
 
     ``source_to_topic`` is emitted only where a source's landing topic
     deviates from ``{_source}{topic_suffix}``, which is the rule the receiver
@@ -606,7 +610,7 @@ def compile_receiver_routing(
 
     return ReceiverRoutingConfig(
         default_source=default_source,
-        default_org_id=UNASSIGNED_ORG_ID,
+        default_org_id=default_tenant_id(tenancy),
         topic_suffix=topic_suffix,
         source_to_topic=source_to_topic,
         source_org_id=source_org_id,
@@ -670,6 +674,8 @@ def compile_receiver_destinations(registry: SourceReader, settings: Any) -> Dest
                 "endpoint": archiver_endpoint(settings),
                 "confirms_delivery": False,
             }
+            if ca := settings.transport.direct_tls_ca:
+                named[ARCHIVER_SERVICE]["tls"] = {"ca_paths": [ca]}
             destination = [LOADER_DESTINATION, ARCHIVER_SERVICE]
 
         if not has_receiver_rule(source):
@@ -782,6 +788,9 @@ def compile_loader_routing(
     *,
     db: str = "dfe",
     tenancy: Tenancy | None = None,
+    derived_base_dir: Any = None,
+    schemas_base_dir: Any = None,
+    builder_kwargs: Mapping[str, Any] | None = None,
 ) -> LoaderRoutingConfig:
     """Compile Source definitions into a LoaderRoutingConfig.
 
@@ -792,52 +801,148 @@ def compile_loader_routing(
     emitting it for every ACTIVE source keeps the two in step without the
     compile having to know which ones diverge.
 
-    Dormant and disabled sources are left out: their schema stays
-    pre-positioned but they have no live loader path.
+    Dormant sources are listed too: their table is deployed, and a parent
+    source's transform still writes their rows. A loader that is sent
+    ``table_schemas`` routes only to listed tables, so leaving one out sends its
+    rows to the default table. Disabled sources are left out.
 
-    ``default_org_id`` is ``unassigned``, the same value the receiver and fetcher
-    are compiled with, so a record no first hop stamped lands where every other
-    app would have put it.
+    ``default_org_id`` is the tenant a record naming no org takes, the same value
+    the receiver and fetcher are compiled with, so a record no first hop stamped
+    lands where every other app would have put it.
 
     ``external_topics`` holds each topic a customer's own pipeline writes to the
     source's org and name, which only ``tenancy`` can resolve to a tenant id.
 
+    ``table_schema_versions`` maps each deployed source's table to its deployed
+    version, then ``+`` and the meta-schema and derived-schema versions its table was
+    built from. A deploy that adds columns moves the first part. A source that pins no
+    meta or derived version takes that schema's ``current`` at deploy time, so a new one
+    moves its part and the same deploy still changes the string. The loader sees that
+    change, and its reload re-reads the table, so the new columns fill from the next
+    record rather than once the cached schema expires.
+
+    ``table_schemas`` maps each deployed source's table to the columns its deployed
+    version's CREATE TABLE declares, built the way the deploy builds them and with no
+    ClickHouse read. The loader writes to the table from the first record instead of
+    waiting on its own read of it, and ClickHouse's answer replaces these columns.
+
     Args:
         registry: Where the Source definitions are read from.
         db: Default database for the loader.
-        tenancy: The registered orgs, to resolve an external source's org.
+        tenancy: The registered orgs and your org, to resolve an external source's
+            org and the tenant a record naming none takes.
+        derived_base_dir: Root a deployment's own meta-schemas resolve under.
+        schemas_base_dir: The schemas tree, where a meta schema the release ships
+            resolves when the deployment's own store has no copy.
+        builder_kwargs: The deployment's schema-build defaults
+            (``inherited_builder_kwargs``), which pick an unauthored source's header.
     """
+    builder = SchemaBuilderV2(
+        schemas_base_dir=schemas_base_dir,
+        derived_base_dir=derived_base_dir,
+        **dict(builder_kwargs or {}),
+    )
     source_to_table: dict[str, str] = {}
+    schema_versions: dict[str, str] = {}
+    table_schemas: dict[str, list[LoaderTableColumn]] = {}
     external: list[LoaderExternalTopic] = []
-    for source in registry.get_all_sources(states=("active",)):
+    for source in registry.get_all_sources(states=("active", "dormant")):
         source_to_table[source.source] = source.table_name
+        if source.deployed_version is not None:
+            schema_versions[source.table_name] = _loader_schema_version(
+                source, source.deployed_version, builder
+            )
+            columns = _loader_table_columns(source, source.deployed_version, builder)
+            if columns:
+                table_schemas[source.table_name] = columns
+        if source.state != "active":
+            continue
         entry = _external_topic(source, tenancy)
         if entry is not None:
             external.append(entry)
 
     config = LoaderRoutingConfig(
         default_db=db,
-        default_org_id=UNASSIGNED_ORG_ID,
+        default_org_id=default_tenant_id(tenancy),
         source_to_table=source_to_table,
     )
-    # Set only when there is one, so an emitted block with no external source is unchanged.
+    # Each is set only when non-empty, so a block with nothing to carry is unchanged.
+    if schema_versions:
+        config.table_schema_versions = schema_versions
+    if table_schemas:
+        config.table_schemas = table_schemas
     if external:
         config.external_topics = external
     return config
 
 
+def _loader_schema_version(source: Source, deployed: str, builder: SchemaBuilderV2) -> str:
+    """A deployed source's schema version as the loader compares it.
+
+    ``<deployed version>+<meta-schema version>+<derived-schema version>``, each of the
+    last two left out when the source has no such schema. A schema that does not
+    read leaves the deployed version alone, with a warning.
+    """
+    snapshot = source.versions[deployed]
+    try:
+        parts = [
+            deployed,
+            builder.effective_meta_schema_version(snapshot),
+            builder.effective_derived_schema_version(snapshot),
+        ]
+    except SchemaLoadError as exc:
+        logger.warning(
+            f"Source {source.source!r} names a schema that does not read ({exc}) - "
+            f"its schema version carries the deployed version alone"
+        )
+        return deployed
+    return "+".join(part for part in parts if part)
+
+
+def _loader_table_columns(
+    source: Source, deployed: str, builder: SchemaBuilderV2
+) -> list[LoaderTableColumn]:
+    """The columns a deployed source's table was created with, empty when they cannot be built.
+
+    A version with no schema files builds no table. One whose schemas do not build is
+    left out with a warning, and the loader reads that table from ClickHouse instead.
+    """
+    from dfe_engine.source.type_registry import TypeRegistryError
+
+    if not SchemaBuilderV2.version_snapshot_has_schema_files(source.versions[deployed]):
+        return []
+    try:
+        shapes = builder.table_columns_for_source_version(source, source_version=deployed)
+    except (SchemaBuildError, SchemaLoadError, TypeRegistryError) as exc:
+        logger.warning(
+            f"Source {source.source!r} does not build its columns ({exc}) - the loader "
+            f"reads its table from ClickHouse"
+        )
+        return []
+    # Set only when present, so an emitted column carries no null.
+    return [
+        LoaderTableColumn(
+            name=name,
+            type=ch_type,
+            **{key: value for key, value in (("default_kind", kind), ("comment", note)) if value},
+        )
+        for name, ch_type, kind, note in shapes
+    ]
+
+
 def _external_topic(source: Source, tenancy: Tenancy | None) -> LoaderExternalTopic | None:
     """The loader's hold on the topic *source*'s external pipeline writes, or None without one.
 
-    A source whose org is not registered is left out with a warning rather than
-    held to ``unassigned``, which would put its records in a tenant that is not theirs.
+    A source naming no org is held to the tenant a record naming no org takes. One
+    whose org is not registered is left out with a warning rather than held to that
+    tenant, which would put its records in a tenant that is not theirs.
     """
     pipeline = source.external_pipeline()
     if pipeline is None:
         return None
     topic = source.topic_land if source.external is not None else transformed_topic(source.source)
     if pipeline.org is None:
-        org_id = UNASSIGNED_ORG_ID
+        org_id = default_tenant_id(tenancy)
     else:
         try:
             if tenancy is None:

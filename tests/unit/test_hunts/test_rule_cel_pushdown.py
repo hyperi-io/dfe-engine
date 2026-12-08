@@ -12,7 +12,7 @@ Three creation paths:
 import pytest
 
 from dfe_engine.hunts.hunt_output import HuntResultSchema
-from dfe_engine.hunts.rule_model import Rule, RuleCreate
+from dfe_engine.hunts.rule_model import Rule, RuleCreate, transpile_cel
 
 # -- RuleCreate validation ----------------------------------------
 
@@ -130,7 +130,11 @@ CEL_TO_SQL = [
     ('is_admin ? severity == "low" : severity == "critical"', ("if(is_admin,",)),
     ("int(port_str) > 1024", ("toInt64(port_str) > 1024",)),
     ("double(score_str) >= 0.95", ("toFloat64(score_str) >= 0.95",)),
-    ("size(message) > 1000", ("length(message) > 1000",)),
+    # size() counts a string's code points, and an array's or map's entries.
+    (
+        "size(message) > 1000",
+        ("lengthUTF8(toString(message))", "JSONLength(toJSONString(message))", "> 1000"),
+    ),
     ("is_active == true && is_deleted == false", ("is_active = 1", "is_deleted = 0")),
     (
         "a > 1 && b >= 2 && c < 3 && d <= 4 && e == 5 && f != 6",
@@ -166,6 +170,69 @@ def test_a_cel_filter_transpiles_into_the_where_clause(cel, fragments):
 
     for fragment in fragments:
         assert fragment in rule.where_clause
+
+
+_WITH_JSON = frozenset({"_json", "host"})
+
+# (CEL, the source table's columns, a fragment the SQL has, one it must not have)
+JSON_FALLBACK = [
+    ('test == "x"', _WITH_JSON, "_json.test.:String = 'x'", "test = 'x'"),
+    ('host == "a"', _WITH_JSON, "host = 'a'", "_json.host"),
+    ('host == "a" && user.name == "b"', _WITH_JSON, "_json.user.name.:String = 'b'", "_json.host"),
+    ('test == "x"', None, "test = 'x'", "_json"),
+    ('test == "x"', frozenset(), "test = 'x'", "_json"),
+    ('test == "x"', frozenset({"host"}), "test = 'x'", "_json"),
+]
+
+
+@pytest.mark.parametrize(
+    ("cel", "columns", "present", "absent"),
+    JSON_FALLBACK,
+    ids=[f"{cel}|{sorted(columns or ())}" for cel, columns, _, _ in JSON_FALLBACK],
+)
+def test_a_name_the_table_has_no_column_for_reads_from_json(cel, columns, present, absent):
+    sql = transpile_cel(cel, columns)
+
+    assert present in sql
+    assert absent not in sql
+
+
+def test_a_sql_and_cel_rule_reads_its_source_tables_columns():
+    asked: list[tuple[str, str]] = []
+
+    def columns_of(database: str, table: str) -> frozenset[str]:
+        asked.append((database, table))
+        return _WITH_JSON
+
+    rule = Rule.from_create(
+        RuleCreate(
+            name="Both",
+            user_sql="SELECT * FROM dfe.main WHERE host = 'a'",
+            cel_filter='test == "x"',
+        ),
+        rule_id="both_01",
+        columns_of=columns_of,
+    )
+
+    assert asked == [("dfe", "main")]
+    assert "_json.test.:String = 'x'" in rule.where_clause
+
+
+@pytest.mark.parametrize(
+    "create",
+    [
+        RuleCreate(name="No table", cel_filter='test == "x"', source="events"),
+        RuleCreate(name="SQL only", user_sql="SELECT * FROM dfe.main WHERE host = 'a'"),
+    ],
+    ids=["cel-only", "sql-only"],
+)
+def test_a_rule_with_no_table_or_no_cel_reads_no_columns(create):
+    def columns_of(database: str, table: str) -> frozenset[str]:
+        raise AssertionError(f"read {database}.{table}")
+
+    rule = Rule.from_create(create, rule_id="none_01", columns_of=columns_of)
+
+    assert "_json" not in rule.where_clause
 
 
 # -- SQL-only rules (backward compatibility) ----------------------

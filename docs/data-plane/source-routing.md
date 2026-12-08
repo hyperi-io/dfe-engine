@@ -27,7 +27,7 @@ The engine emits four receiver blocks, plus an `auth` block per bearer listener,
 ```yaml
 routing:
   default_source: main            # _source when no rule matches
-  default_org_id: default         # _org_id an unbound sender's records take
+  default_org_id: acme-prod       # _org_id an unbound sender's records take: your org's first tenant id
   topic_suffix: _land             # Topic derives as {_source}{topic_suffix}
   source_to_topic: {}             # Per-source topic overrides (rarely needed)
   source_org_id: disallow         # ingest.source_org_id: whether a sender's _org_id is kept
@@ -69,7 +69,7 @@ A match is one test, or `all` or `any` of several, nested up to four groups deep
 | `negate` on `any` | one row of the negated parts, by de Morgan's laws |
 | `all: [a, any: [b, c]]` | `all: [a, b]` and `all: [a, c]` |
 
-A match that compiles to more than 32 rows is refused at save. Move the `any` outward. A source may carry `when`, a CEL Fast condition, in place of `match`. It compiles to one row with that `when`, and the save checks it under the profile the receiver compiles with, so regex, iteration and time functions are refused with the span of the call.
+A match that compiles to more than 32 rows is refused at save. Move the `any` outward. A source may carry `when`, a [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) Fast condition, in place of `match`. It compiles to one row with that `when`, and the save checks it under the profile the receiver compiles with, so regex, iteration and time functions are refused with the span of the call.
 
 Every save compiles the source's rows and checks them with scalo.rules as the receiver will. A refusal is a 422 `invalid_rule`, each problem with its field and, for `when`, its UTF-16 span in `rule_errors`. A stored block that no longer compiles is left out of the rule set with a loud warning rather than failing the whole receiver config, and `GET /api/v1/ingest/rules` lists it with `compiled: false`.
 
@@ -96,9 +96,9 @@ A compatibility profile is versioned data in the dfe-schemas wheel, copied into 
 
 ## Ingest credentials and bearer listeners
 
-`ingest_bindings` holds each ingest credential's orgs as the tenant ids they own, and its default as its default org's first tenant id. Every record's `_org_id` is held to the binding of the credential that sent it, and a credential with no entry may land records under `unassigned` alone. A credential naming an org that is no longer registered is left out for that reason.
+`ingest_bindings` holds each ingest credential's orgs as the tenant ids they own, and its default as its default org's first tenant id. Every record's `_org_id` is held to the binding of the credential that sent it, and a credential with no entry may land records under `default_org_id` alone. A credential naming an org that is no longer registered is left out for that reason.
 
-Each bearer listener runs `mode: bearer` while a credential whose owning org is registered and enabled lists it, other than the engine's own `dfe-engine-synthetic-data` (see `docs/control-plane/synthetic-data.md`), reading the `<id>:<token>` lines the engine writes to `ingest/bearer-tokens/<listener>`. With none it runs `mode: none`, and every record it takes lands under `unassigned`. `secret_source` follows `DFE_ENGINE_SECRETS_PROVIDER`: `vault:<mount>/...:value` for openbao, `aws:<DFE_ENGINE_SECRETS_NAME_PREFIX>/...` for aws, and `file:/var/run/secrets/dfe/ingest-bearer-tokens/<listener>` for file, where the deployment mounts that one directory read-only into the receiver. On Kubernetes that directory is the Secret `DFE_ENGINE_INGEST_BEARER_SECRET` names, which the engine writes one key per listener into. A credential on any other backend fails the compile, naming the setting to change. The receiver re-reads each listener's secret every 60 seconds (`refresh_interval_secs`), so a deleted, disabled or rotated credential's token stops within about a minute, plus the kubelet's sync of a mounted Secret.
+Each bearer listener runs `mode: bearer` while a credential whose owning org is registered and enabled lists it, other than the engine's own `dfe-engine-synthetic-data` (see `docs/control-plane/synthetic-data.md`), reading the `<id>:<token>` lines the engine writes to `ingest/bearer-tokens/<listener>`. With none it runs `mode: none`, and every record it takes lands under `default_org_id`. `secret_source` follows `DFE_ENGINE_SECRETS_PROVIDER`: `vault:<mount>/...:value` for openbao, `aws:<DFE_ENGINE_SECRETS_NAME_PREFIX>/...` for aws, and `file:/var/run/secrets/dfe/ingest-bearer-tokens/<listener>` for file, where the deployment mounts that one directory read-only into the receiver. On Kubernetes that directory is the Secret `DFE_ENGINE_INGEST_BEARER_SECRET` names, which the engine writes one key per listener into. A credential on any other backend fails the compile, naming the setting to change. The receiver re-reads each listener's secret every 60 seconds (`refresh_interval_secs`), so a deleted, disabled or rotated credential's token stops within about a minute, plus the kubelet's sync of a mounted Secret.
 
 On the direct transport there is no topic between stages, so `destinations.sources` keys each source's landing label to a named endpoint -- the loader, because a source with a transform is refused on direct -- and every name it uses is listed beside it as `<name>: {grpc: {endpoint: <uri>}}`. The key is the `_source` the row set, so the one rule evaluation that labels a record also picks where it goes.
 
@@ -110,20 +110,24 @@ with no lookup at all:
 
 1. The loader reads `_source` from the payload
 2. `_source` is the target table: `{default_db}.{_source}`
-3. `source_to_table` lists just the sources whose table name differs
+3. `source_to_table` maps every active and dormant source to its table. A dormant source's rows still arrive through a parent source's transform, and a loader sent `table_schemas` routes only to the tables these blocks list, sending anything else to `main`
 4. The table's columns come from ClickHouse `system.columns`, which the engine created from the source definition ([schema-sync.md](schema-sync.md))
+5. `table_schema_versions` maps each deployed source's table to `<deployed version>+<meta-schema version>+<derived-schema version>`, so a deploy that adds columns changes the block and the loader re-reads that table. The last two parts are the versions the table was built from: the source's pin, else the schema's `current`, so a new version changes the string for a source that pins none. A part is left out when the source has no such schema
+6. `table_schemas` lists each deployed source's table columns as its DDL created them: `name` and `type`, plus `default_kind` (`MATERIALIZED`, `ALIAS` or `DEFAULT`) and `comment` where the column has one. The engine builds them from the same schema files as the DDL, with no ClickHouse read, so the loader takes a newly deployed table's first records without waiting on `system.columns`. ClickHouse's own read still replaces them
 
 ```yaml
 # The compiled loader block (dfe-loader RoutingConfig):
 routing:
   default_db: dfe                 # Database (or per-org via org_routes)
-  default_org_id: default         # Tenant for a record with no _org_id
-  source_to_table: {}             # ACTIVE sources whose table name differs
+  default_org_id: acme-prod       # Tenant for a record with no _org_id
+  source_to_table: {}             # Every active and dormant source: its table
+  table_schema_versions: {}       # Each deployed source's table: <deployed version>+<meta version>+<derived version>
+  table_schemas: {}               # Each deployed source's table: [{name, type, default_kind, comment}]
 ```
 
-A fetched source's fetcher is compiled with `org_id`, the first tenant id of the org its `fetcher.org` names (`unassigned` when unset), and `default_org_id`.
+A fetched source's fetcher is compiled with `org_id`, the first tenant id of the org its `fetcher.org` names (`default_org_id` when unset), and `default_org_id`.
 
-`default_org_id` is `unassigned` in every app: a record that names no org takes that tenant id, which no org may hold as a name or an org ID, so only a caller reading every org reads those records. With gitops off the engine writes no app overlay, so the apps keep their built-in `default`.
+`default_org_id` is the same in every app: your org's first tenant id, your org being the one `PUT /api/v1/system/organisation` names, so a hunt for your org reads every record that names no org. Naming your org, or changing its org IDs, recompiles the apps. With no org named as yours, or one that is not registered and enabled, it is `unassigned`, which no org may hold as a name or an org ID, so only a caller reading every org reads those records. With gitops off the engine writes no app overlay, so the apps keep their built-in `default`.
 
 Every key the engine emits must exist in dfe-loader's `RoutingConfig`
 (`src/config/pipeline.rs`): serde drops an unknown key without complaint, so an

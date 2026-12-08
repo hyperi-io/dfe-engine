@@ -58,10 +58,12 @@ holding no org's rows.
 """
 
 from collections import Counter
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from scalo.expression import ExpressionError, TranspileError
 from scalo.logger import logger
 
 from dfe_engine.clickhouse.quoting import (
@@ -73,6 +75,7 @@ from dfe_engine.hunts.customers import hunt_tenant_ids
 from dfe_engine.hunts.hunt_output import HuntResultSchema, matching_rows, tenant_condition
 from dfe_engine.hunts.hunt_spec import HuntStatement
 from dfe_engine.hunts.rule_guard import refuse_rule_condition
+from dfe_engine.hunts.rule_model import ColumnLookup, transpile_cel
 from dfe_engine.hunts.rule_names import RuleNameError, rule_file
 from dfe_engine.hunts.rule_rewriter import RuleRewriter, strip_time_placeholder
 from dfe_engine.hunts.validator import rule_source
@@ -142,7 +145,70 @@ def _rule_entries(definition: dict[str, Any]) -> list[dict[str, Any]]:
     return entries
 
 
-def _detection_clause(payload: dict[str, Any], rewriter: RuleRewriter) -> tuple[str, str, str]:
+@dataclass(frozen=True, slots=True)
+class RuleTables:
+    """The table a hunt's rule reads and the table it writes detections to."""
+
+    source_db: str
+    source_table: str
+    target_db: str
+    target_table: str
+
+
+def rule_tables(
+    entry: Mapping[str, Any],
+    rule_db: str,
+    rule_table: str,
+    *,
+    hunt_source: str,
+    hunt_target: str,
+    default_target: str,
+    default_database: str,
+) -> RuleTables:
+    """Where one rule of a hunt reads and writes, as the runner resolves both.
+
+    The source is the entry's ``source_table_name``, else the rule's own table, else
+    the hunt's. The target is the entry's ``target_table_name``, else the hunt's, else
+    ``default_target``. An unqualified source reads ``default_database``, and an
+    unqualified target lands beside its source.
+
+    Args:
+        entry: The hunt's entry for the rule.
+        rule_db: The rule's stored database.
+        rule_table: The rule's stored table.
+        hunt_source: The hunt's ``global_source_table_name``.
+        hunt_target: The hunt's ``global_target_table_name``.
+        default_target: ``db.table`` used when neither the entry nor the hunt names one.
+        default_database: The data database.
+
+    Raises:
+        ValueError: Why the rule resolves to no source or target the runner can use.
+    """
+    source = (
+        str(entry.get("source_table_name") or "") or rule_source(rule_db, rule_table) or hunt_source
+    )
+    # The source reaches FROM as text and can arrive straight from the deploy repo.
+    try:
+        source_db, source_table = plain_source_name(source) if source.strip() else ("", "")
+    except ValueError as exc:
+        raise ValueError(f"source refused: {exc}") from None
+    source_db = source_db or default_database
+    if not source_db or not source_table:
+        raise ValueError("resolves to no db.table source")
+    target = str(entry.get("target_table_name") or "") or hunt_target or default_target
+    if not target.strip():
+        raise ValueError("resolves to no target table")
+    # A hunt YAML can also be committed straight into the deploy repo, so the API's check of
+    # the target is not the only gate it passes.
+    try:
+        target_db, target_table = plain_table_name(target)
+    except ValueError as exc:
+        raise ValueError(f"target refused: {exc}") from None
+    # An unqualified target lands beside its source, never in a guessed database.
+    return RuleTables(source_db, source_table, target_db or source_db, target_table)
+
+
+def detection_clause(payload: dict[str, Any], rewriter: RuleRewriter) -> tuple[str, str, str]:
     """A rule's (where_clause, source_db, source_table).
 
     The registry stores the WHERE the rewriter already extracted. A hand-authored
@@ -204,6 +270,7 @@ def compile_hunt_queries(
     default_database: str = "",
     max_detections: int = MAX_DETECTIONS_PER_RUN,
     lookup_databases: Collection[str] = (),
+    columns_of: ColumnLookup | None = None,
 ) -> list[HuntStatement]:
     """Compile every rule the hunt names into one capped INSERT ... SELECT each.
 
@@ -219,6 +286,9 @@ def compile_hunt_queries(
             to the ceiling by :func:`detection_cap`.
         lookup_databases: ``hunts.lookup_databases``, the databases a rule's
             condition may look values up in.
+        columns_of: Reads a source table's columns. A rule with a CEL filter and
+            no SQL is transpiled again against the source the hunt binds it to, so
+            a name that table has no column for reads from ``_json``.
 
     Returns:
         The statements, in the hunt's own rule order. Empty when any named rule was
@@ -269,7 +339,7 @@ def compile_hunt_queries(
             logger.error(f"hunt {hunt_id}: rule '{rule_name}' is not a YAML mapping")
             continue
 
-        where, rule_db, rule_table = _detection_clause(payload, rewriter)
+        where, rule_db, rule_table = detection_clause(payload, rewriter)
         if not where:
             logger.error(f"hunt {hunt_id}: rule '{rule_name}' has no detection logic")
             continue
@@ -281,35 +351,33 @@ def compile_hunt_queries(
             logger.error(f"hunt {hunt_id}: rule '{rule_name}' refused: {refusal}")
             continue
 
-        source = (
-            str(entry.get("source_table_name") or "")
-            or rule_source(rule_db, rule_table)
-            or hunt_source
-        )
-        # The source reaches FROM as text and can arrive straight from the deploy repo.
         try:
-            source_db, source_table = plain_source_name(source) if source.strip() else ("", "")
+            tables = rule_tables(
+                entry,
+                rule_db,
+                rule_table,
+                hunt_source=hunt_source,
+                hunt_target=hunt_target,
+                default_target=default_target,
+                default_database=default_database,
+            )
         except ValueError as exc:
-            logger.error(f"hunt {hunt_id}: rule '{rule_name}' source refused: {exc}")
+            logger.error(f"hunt {hunt_id}: rule '{rule_name}' {exc}")
             continue
-        source_db = source_db or default_database
-        if not source_db or not source_table:
-            logger.error(f"hunt {hunt_id}: rule '{rule_name}' resolves to no db.table source")
-            continue
+        source_db, source_table = tables.source_db, tables.source_table
+        target_db, target_table = tables.target_db, tables.target_table
 
-        target = str(entry.get("target_table_name") or "") or hunt_target or default_target
-        if not target.strip():
-            logger.error(f"hunt {hunt_id}: rule '{rule_name}' resolves to no target table")
-            continue
-        # A hunt YAML can also be committed straight into the deploy repo, so the
-        # API's check of the target is not the only gate it passes.
-        try:
-            target_db, target_table = plain_table_name(target)
-        except ValueError as exc:
-            logger.error(f"hunt {hunt_id}: rule '{rule_name}' target refused: {exc}")
-            continue
-        # An unqualified target lands beside its source, never in a guessed database.
-        target_db = target_db or source_db
+        cel_filter = str(payload.get("cel_filter") or "")
+        if columns_of is not None and cel_filter and not payload.get("original_sql"):
+            try:
+                where = transpile_cel(cel_filter, columns_of(source_db, source_table))
+            except (ExpressionError, TranspileError) as exc:
+                logger.error(f"hunt {hunt_id}: rule '{rule_name}' CEL filter refused: {exc}")
+                continue
+            refusal = refuse_rule_condition(where, lookup_databases=lookup_databases)
+            if refusal is not None:
+                logger.error(f"hunt {hunt_id}: rule '{rule_name}' refused: {refusal}")
+                continue
 
         display_name = str(payload.get("display_name") or payload.get("name") or rule_name)
         severity = str(payload.get("severity") or "medium")
@@ -343,6 +411,7 @@ def compile_hunt_queries(
                 },
                 source=(source_db, source_table),
                 target=(target_db, target_table),
+                where_clause=where,
             )
         )
     refused = Counter(str(entry["rule_name"]) for entry in entries)

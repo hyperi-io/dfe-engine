@@ -20,6 +20,8 @@ A person finds a match by searching the detection table in Observe, embedded in 
 
 A destination is a name and an [Apprise](https://github.com/caronc/apprise) URL, which covers Slack, email, PagerDuty, Teams and about 90 other services. The URL holds its credential, so the API masks it on every read.
 
+The hunt runner sends from its own pod, so a create or a URL change refuses a scheme Apprise has no service for (422 `unsupported_url_scheme`) and a host on a loopback, link-local or cloud metadata address (422 `host_blocked`). The webhook schemes (`json`, `form`, `xml` and `apprise`, each with its `s` form) have their host resolved for that check. Any other scheme's host is checked as written, because for most services it is part of the credential. A private network host is allowed.
+
 Create destinations through `POST /api/v1/alerts/destinations`, then `PUT` and `DELETE` on `/api/v1/alerts/destinations/{name}`. A name starts with a letter or digit and holds letters, digits, `.`, `_` and `-`, at most 128 characters.
 
 The engine keeps a destination in two places:
@@ -27,7 +29,7 @@ The engine keeps a destination in two places:
 - The URL and the enabled flag, as JSON `{"url": ..., "enabled": ...}`, in the secrets backend (`settings.secrets`) at `alert-destinations/<name>`. With the `file` provider that is `<secrets.path>/alert-destinations/<name>`, with `aws` it is `<name_prefix>/alert-destinations/<name>`, and with `openbao` it is `alert-destinations/<name>` in the KV mount.
 - The description and owning hunt, one YAML file per destination in `hunts.alert_destinations_dir` (`DFE_ENGINE_HUNTS_ALERT_DESTINATIONS_DIR`). The API lists destinations from this directory, and an empty value turns the API off.
 
-A hunt lists the destinations it wants under `alerts.destinations`, with CEL triggers over `result_count`, the rows the fire wrote:
+A hunt lists the destinations it wants under `alerts.destinations`, with [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) triggers over `result_count`, the rows the fire wrote:
 
 ```yaml
 alerts:

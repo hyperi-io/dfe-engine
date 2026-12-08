@@ -11,13 +11,8 @@ import random
 import time
 
 import pytest
-from scalo.logger.filters import (
-    MASK_VALUE,
-    SENSITIVE_FIELDS,
-    is_credential_name,
-    mask_url_userinfo,
-    url_passwords,
-)
+from scalo.grippo import MASK_VALUE, mask_url_userinfo, url_passwords
+from scalo.logger.filters import SENSITIVE_FIELDS, is_credential_name
 
 from dfe_engine import masking
 
@@ -114,7 +109,7 @@ def _reference(text: str, *, whole: bool, mask: str) -> str:
 
 
 def _assert_lists_what_the_reference_reads(text: str) -> None:
-    """scalo's :func:`url_passwords` lists exactly the passwords the reference grammar masks, in order."""
+    """grippo's ``url_passwords`` lists exactly the passwords the reference grammar masks, in order."""
     mask = "\x00"
     pieces = _reference(text, whole=False, mask=mask).split(mask)
     found = url_passwords(text)
@@ -231,6 +226,7 @@ class TestCredentialName:
             ("session_login", "auth"),
             ("client_auth", "tls"),
             ("private_key_id", "auth"),
+            ("pin_sha256", "tls"),
             ("field_mapping", ""),
             ("mappings", "coercion"),
             ("accept_unauthenticated", ""),
@@ -272,9 +268,9 @@ class TestCredentialName:
             "ch_password_env",
         ],
     )
-    def test_scalo_alone_would_mask_each_of_these_settings(self, name):
-        # Each case above is one the engine's own rule shows, not one scalo never matched.
-        assert is_credential_name(name) is True
+    def test_scalo_alone_leaves_each_of_these_settings(self, name):
+        # scalo matches only a credential term at the end of the name, so it agrees.
+        assert is_credential_name(name) is False
 
     def test_no_name_scalo_lists_ends_in_a_setting_word(self):
         # A setting word ending a listed name would show a credential scalo masks.

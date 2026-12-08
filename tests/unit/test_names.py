@@ -80,7 +80,11 @@ def test_every_store_object_is_created_under_exactly_the_store_names(name, accep
     assert _accepted(lambda: CreateRoleRequest(name=name, permissions=[])) is accepted
     assert _accepted(lambda: CreateGroupRequest(name=name, roles=[])) is accepted
     assert (
-        _accepted(lambda: CreateAccountRequest(name="Test User", password=_PASSWORD, username=name))
+        _accepted(
+            lambda: CreateAccountRequest(
+                groups=["dfe-viewers"], name="Test User", password=_PASSWORD, username=name
+            )
+        )
         is accepted
     )
     assert _accepted(lambda: CreateAPIKeyRequest(name=name)) is accepted
@@ -96,7 +100,10 @@ def test_a_rule_and_a_hunt_are_created_under_exactly_the_detection_names(name, a
 
     assert _accepted(lambda: validate_rule_name(name)) is accepted
     assert _accepted(lambda: validate_hunt_name(name)) is accepted
-    assert _accepted(lambda: RuleCreateRequest(name=name, user_sql="SELECT 1")) is accepted
+    assert (
+        _accepted(lambda: RuleCreateRequest(name=name, source="main", where_clause="a = 1"))
+        is accepted
+    )
     assert _accepted(lambda: HuntCreateRequest.model_validate({"name": name, **hunt})) is accepted
 
 

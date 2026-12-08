@@ -20,20 +20,29 @@ _ = _Names()
 
 # Routing blocks the source compile emits: dumped into the YAML each app reads.
 _.default_db, _.default_org_id, _.default_table, _.dlq, _.from_field, _.org_id_field
-_.org_routes, _.table_fields, _.topic_suffixes
+_.org_routes, _.table_fields, _.table_schema_versions, _.topic_suffixes
 
 # API request and response bodies: pydantic fills or emits these fields for clients.
 _.brokers
 _.action_writable, _.api_cors_origins, _.api_host, _.api_port, _.api_token, _.applies_routing
-_.apps_sync_error, _.apps_synced, _.as_of, _.auth_enabled, _.auth_local_enabled
+_.apps_sync_error, _.apps_synced, _.as_of, _.associated_hunt_count
+_.auth_enabled, _.auth_local_enabled
 _.authorization_url, _.availability, _.availability_reason, _.average, _.awaiting_review
 _.bucket_epoch, _.clickhouse_data_database, _.clickhouse_database, _.clickhouse_default_ttl_days
 _.clickhouse_host, _.config_schema, _.consumer_group, _.copy_directives, _.core_tables_altered
 _.create_table, _.deploy_target, _.desired_partitions, _.desired_replication_factor
-_.directory_setting, _.editable, _.expires_in, _.explain_queries, _.field_count, _.groups_skipped
+_.directory_setting, _.editable, _.expires_in, _.execution_id, _.explain_queries
+_.field_count, _.groups_skipped
 _.has_schema, _.header_fields, _.highest, _.highest_7d, _.highest_7d_label, _.hunt_count
 _.json_column, _.json_derived_count, _.landed_in_default, _.mapping_count, _.member_count
-_.min_interval_seconds, _.oidc_type, _.org_display_name, _.orphaned_groups, _.peak_memory
+(
+    _.min_interval_seconds,
+    _.oidc_type,
+    _.org_display_name,
+    _.org_enabled,
+    _.orphaned_groups,
+    _.peak_memory,
+)
 _.pending_reconcile, _.per_source_apps, _.preferences, _.principal, _.principals, _.processes
 _.provider_idle_scaling
 _.provider_max_replica_memory_gb, _.provider_min_replica_memory_gb, _.provider_replicas
@@ -49,7 +58,7 @@ _.break_glass, _.bucket_epoch, _.ch_password_env, _.completed_steps, _.confidenc
 _.create_table, _.current_step, _.current_table_topic_type, _.desired_partitions
 _.desired_replication_factor, _.estimated_cost, _.estimated_improvement, _.estimated_rows
 _.existing_schema, _.explain_duration_ms, _.field_mappings, _.has_transform, _.hinted_columns
-_.hyperdx_source_error, _.hyperdx_source_teams, _.hyperdx_team_api_key_env, _.hyperdx_team_id
+_.hyperdx_source_error, _.hyperdx_source_teams, _.hyperdx_team_api_key_env
 _.inherits, _.initial_setup, _.last_completed_at, _.last_login_at, _.linked_at, _.match_ratio
 _.matched_searchable, _.module_name, _.next_cursor, _.number, _.oidc_providers, _.parser_config
 _.pending_steps, _.placeholder, _.poll_interval_seconds, _.previous_deployed_versions, _.principal
@@ -86,7 +95,7 @@ _.check_cooldown, _.cooldown_td, _.dispatch, _.ensure_table_exists, _.get_ddl, _
 _.max_alerts_per_run, _.record_fire
 
 # Documented library API (docs/data-plane/schema-classes.md, query-api-python.md).
-_.clone_version, _.get_order_by_columns, _.reference_root, _.to_csv, _.to_pandas
+_.get_order_by_columns, _.reference_root, _.to_csv, _.to_pandas
 _.to_pydict, _.to_pylist
 
 # Helpers and constants currently used only by tests.

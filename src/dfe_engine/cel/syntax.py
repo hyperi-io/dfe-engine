@@ -15,8 +15,7 @@ field, the UI POSTs the string, and gets back a structured result with:
 - Profile violations (DFE-disallowed functions)
 - The performance tier (Tier 1 / 2 / 3) -- unique to dfe-engine
 - Referenced fields (for Tier 2/3)
-- Recognised operation (for Tier 1) -- useful for showing a human-friendly
-  description of what the filter will do
+- A one-line description of what the filter does
 - Suggested config changes if the expression needs an opt-in tier
 
 ## Architecture
@@ -32,9 +31,9 @@ This module layers THREE independent checks:
    disallowed functions (regex, iteration, time) when the profile is
    strict.
 
-3. **Tier classification** -- unique to dfe-engine, mirrors scalo-rs's
-   ``src/transport/filter/classify.rs`` byte-for-byte. Classifies
-   expressions into performance tiers for transport filter gating.
+3. **Tier classification** -- scalo-rs's rule from
+   ``src/transport/filter/classify.rs``, run on the same grippo lowering.
+   Classifies expressions into performance tiers for transport filter gating.
 
 All checks are fast (<1ms) -- suitable for live validation as the user
 types in the UI.
@@ -45,11 +44,7 @@ from dataclasses import dataclass, field
 from scalo.expression import ProfileConfig
 from scalo.expression import validate as scalo_validate
 
-from dfe_engine.cel.classify import (
-    FilterTier,
-    Tier1Op,
-    classify_expression,
-)
+from dfe_engine.cel.classify import FilterTier, classify_expression
 
 # Classifying reports a regex, iteration or time call as Tier 3, so only its syntax can fail it.
 _SYNTAX_ONLY = ProfileConfig(allow_regex=True, allow_iteration=True, allow_time=True)
@@ -65,9 +60,6 @@ class SyntaxCheckResult:
         errors: List of error messages (syntax errors + profile violations).
         tier: Performance tier (only set if valid=True).
         fields: Fields referenced by the expression (Tier 2/3 only).
-        op_kind: Recognised Tier 1 operation kind (Tier 1 only).
-        op_field: Field name in the Tier 1 operation (Tier 1 only).
-        op_value: Comparison value in the Tier 1 operation (Tier 1 only).
         description: Human-readable description of what the filter does.
         opt_in_required: Config key the operator needs to enable (if any).
     """
@@ -76,9 +68,6 @@ class SyntaxCheckResult:
     errors: list[str] = field(default_factory=list)
     tier: FilterTier | None = None
     fields: list[str] = field(default_factory=list)
-    op_kind: str | None = None
-    op_field: str | None = None
-    op_value: str | None = None
     description: str | None = None
     opt_in_required: str | None = None
 
@@ -108,8 +97,6 @@ def check_syntax(
         True
         >>> r.tier
         <FilterTier.TIER1: 'tier1'>
-        >>> r.description
-        "matches messages where field '_table' exists"
 
         >>> r = check_syntax("")
         >>> r.valid
@@ -141,45 +128,21 @@ def check_syntax(
     result = SyntaxCheckResult(
         valid=True,
         tier=classification.tier,
-        fields=classification.fields or [],
+        fields=list(classification.fields),
     )
 
-    if classification.op is not None:
-        result.op_kind = classification.op.kind
-        result.op_field = classification.op.field
-        result.op_value = classification.op.value
-        result.description = _describe_tier1(classification.op)
+    if classification.tier == FilterTier.TIER1:
+        result.description = f"{classification.checks} (Tier 1 -- SIMD fast path)"
 
     if classification.tier == FilterTier.TIER2:
-        result.description = _describe_tier2(classification.fields or [])
+        result.description = _describe_tier2(result.fields)
         result.opt_in_required = "expression.allow_cel_filters_in (or _out)"
 
     if classification.tier == FilterTier.TIER3:
-        result.description = _describe_tier3(classification.fields or [])
+        result.description = _describe_tier3(result.fields)
         result.opt_in_required = "expression.allow_complex_filters_in (or _out)"
 
     return result
-
-
-def _describe_tier1(op: Tier1Op) -> str:
-    """Render a human-readable description of a Tier 1 operation."""
-    f = op.field
-    v = op.value
-    if op.kind == "field_exists":
-        return f"matches messages where field '{f}' exists"
-    if op.kind == "field_not_exists":
-        return f"matches messages where field '{f}' does NOT exist"
-    if op.kind == "field_equals":
-        return f"matches messages where '{f}' == \"{v}\""
-    if op.kind == "field_not_equals":
-        return f"matches messages where '{f}' != \"{v}\""
-    if op.kind == "field_starts_with":
-        return f"matches messages where '{f}' starts with \"{v}\""
-    if op.kind == "field_ends_with":
-        return f"matches messages where '{f}' ends with \"{v}\""
-    if op.kind == "field_contains":
-        return f"matches messages where '{f}' contains \"{v}\""
-    return "Tier 1 SIMD operation"
 
 
 def _describe_tier2(fields: list[str]) -> str:

@@ -74,6 +74,44 @@ def test_one_rule_becomes_one_windowed_insert(tmp_path: Path):
     assert "'windows_hunt' AS hunt_name" in statement
 
 
+@pytest.mark.parametrize(
+    ("columns", "present"),
+    [
+        (frozenset({"_json", "host"}), "_json.test.:String = 'x'"),
+        (None, "test = 'x'"),
+    ],
+    ids=["source-has-json", "source-unreadable"],
+)
+def test_a_cel_only_rule_reads_its_hunt_sources_columns(tmp_path: Path, columns, present):
+    _save_rule(
+        tmp_path,
+        rule_id="cel_only",
+        name="CEL Only",
+        cel_filter='test == "x"',
+        where_clause="test = 'x'",
+    )
+    asked: list[tuple[str, str]] = []
+
+    def columns_of(database: str, table: str) -> frozenset[str] | None:
+        asked.append((database, table))
+        return columns
+
+    sql = _compiled_sql(
+        {
+            **resolved_customers("acme"),
+            "rules": [{"rule_name": "cel_only"}],
+            "global_source_table_name": "dfe.main",
+            "global_target_table_name": "dfe.detection",
+        },
+        "h",
+        rules_dir=tmp_path,
+        columns_of=columns_of,
+    )
+
+    assert asked == [("dfe", "main")]
+    assert present in sql[0]
+
+
 def test_the_rule_runs_in_a_subquery_where_no_label_is_in_scope(tmp_path: Path):
     # ClickHouse reads a WHERE name as a SELECT alias before a column, so a label beside
     # the rule would stand in for the source column of the same name.

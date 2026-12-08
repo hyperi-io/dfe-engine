@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from scalo.logger.filters import is_credential_name
+from common.contract_mount import widget_field, write_mount
 
 from dfe_engine.appmgmt import catalogue, contract
 from dfe_engine.gitcrud import GitCrud
@@ -34,7 +34,7 @@ def _env(service: str, name: str) -> str:
 
 # Schemas from the builds that hold each source acknowledgement until delivery,
 # copied byte for byte from each app's docs/config-schema.json: dfe-receiver
-# f61c903, dfe-loader 412f65d82d393b0fde0e0c92deca90d7ce3ff818, dfe-transform-vrl da42bd2, dfe-archiver 29f201a,
+# f61c903, dfe-loader 412f65d82d393b0fde0e0c92deca90d7ce3ff818, dfe-transform-vrl 7d69340, dfe-archiver 29f201a,
 # dfe-transform-vector 36dbfa6, dfe-fetcher 0ab0317.
 HELD = Path(__file__).parents[2] / "fixtures" / "contract-acknowledgements"
 
@@ -60,12 +60,12 @@ HOLDING_BLOCKS = [
 # What each app's contract flattens to. Asserted exactly: these move only when an
 # app changes its own config or the flattener changes what it counts as an option.
 LEAF_COUNTS = {
-    "dfe-receiver": 336,
-    "dfe-loader": 187,
-    "dfe-archiver": 82,
-    "dfe-fetcher": 343,
-    "dfe-transform-vrl": 56,
-    "dfe-transform-vector": 88,
+    "dfe-receiver": 352,
+    "dfe-loader": 198,
+    "dfe-archiver": 95,
+    "dfe-fetcher": 367,
+    "dfe-transform-vrl": 73,
+    "dfe-transform-vector": 95,
 }
 
 APPS = sorted(LEAF_COUNTS)
@@ -433,6 +433,8 @@ class TestProvenance:
             "config.grpc.listen",
             "config.kafka.brokers",
             "config.kafka.tls.enabled",
+            "config.kafka.tls.trust",
+            "config.kafka.tls.ca_paths",
             "config.kafka.sasl.username",
             "config.kafka.sasl.password",
             "config.kafka.sasl.mechanism",
@@ -451,6 +453,8 @@ class TestProvenance:
         assert {
             "config.kafka.brokers",
             "config.kafka.tls.enabled",
+            "config.kafka.tls.trust",
+            "config.kafka.tls.ca_paths",
             "config.kafka.sasl.username",
             "config.kafka.sasl.password",
             "config.kafka.sasl.mechanism",
@@ -470,10 +474,10 @@ class TestProvenance:
     def test_a_listener_address_names_the_contract_port_it_binds(self):
         # The Service and the probes use the contract's port, so a moved
         # address takes the listener off it.
-        assert contract.chart_supplier("dfe-receiver", "config.server.bind_address") == (
+        assert contract.chart_supplier("dfe-receiver", "config.server.bind_address", {}) == (
             "contract port http"
         )
-        assert "contract port http" not in contract.chart_env_names("dfe-receiver")
+        assert "contract port http" not in contract.chart_env_names("dfe-receiver", {})
 
     @pytest.mark.parametrize("service", APPS)
     def test_every_path_the_deployment_owns_is_one_the_app_declares(self, service):
@@ -594,39 +598,46 @@ class TestProvenance:
 
     def test_no_chart_means_nothing_is_the_deployment_s(self):
         # On Compose the deployment's base config sits under the overlay.
-        assert contract.chart_supplier("dfe-loader", "config.kafka.brokers") is not None
+        assert contract.chart_supplier("dfe-loader", "config.kafka.brokers", {}) is not None
         path = "config.kafka.brokers"
-        assert contract.chart_supplier("dfe-loader", path, chart_deployed=False) is None
-        assert contract.chart_env_names("dfe-loader", chart_deployed=False) == {}
+        assert contract.chart_supplier("dfe-loader", path, {}, chart_deployed=False) is None
+        assert contract.chart_env_names("dfe-loader", {}, chart_deployed=False) == {}
         view = contract.resolve_config(_contract("dfe-loader"), {}, chart_deployed=False)
         assert [f.path for f in view.fields if f.provenance == contract.Provenance.CHART] == []
 
     def test_what_supplies_a_chart_path_is_named(self):
         # A refused write has to say what to change instead of the overlay.
-        assert contract.chart_supplier("dfe-receiver", "config.kafka.brokers") == (
+        assert contract.chart_supplier("dfe-receiver", "config.kafka.brokers", {}) == (
             "DFE_RECEIVER_KAFKA_BROKERS"
         )
-        assert contract.chart_supplier("dfe-loader", "config.batch_processing.format") is None
+        assert contract.chart_supplier("dfe-loader", "config.batch_processing.format", {}) is None
 
     def test_the_archiver_topic_filter_is_the_overlay_s(self):
         # Nothing in the deployment sets KAFKA_TOPIC_INCLUDE, and it is an idle_when path.
-        assert contract.chart_supplier("dfe-archiver", "config.kafka.topic_include") is None
+        assert contract.chart_supplier("dfe-archiver", "config.kafka.topic_include", {}) is None
 
     def test_an_app_the_manifest_does_not_list_owns_nothing(self):
-        assert contract.chart_supplier("dfe-no-such-app", "config.kafka.brokers") is None
-        assert contract.chart_env_names("dfe-no-such-app") == {}
+        assert contract.chart_supplier("dfe-no-such-app", "config.kafka.brokers", {}) is None
+        assert contract.chart_env_names("dfe-no-such-app", {}) == {}
+
+    def test_a_caller_with_no_overlay_says_so(self):
+        # A missing overlay is not an empty one: the gated paths turn on its values.
+        with pytest.raises(TypeError):
+            contract.chart_supplier("dfe-receiver", "config.kafka.brokers")  # ty: ignore[missing-argument]
+        with pytest.raises(TypeError):
+            contract.chart_env_names("dfe-loader")  # ty: ignore[missing-argument]
 
     def test_the_env_names_a_chart_sets_are_available_as_data(self):
         # What an extraEnv key is compared against, so the name is a key rather
         # than something to read out of the supplier string.
-        names = contract.chart_env_names("dfe-loader")
+        names = contract.chart_env_names("dfe-loader", {})
         assert names["DFE_LOADER_KAFKA_BROKERS"] == "config.kafka.brokers"
         assert "DFE_LOADER_HOUSE_KEY" not in names
 
     def test_a_values_path_is_not_an_env_name(self):
         # The transforms take three paths from configOverrides, which names no
         # variable an operator could shadow.
-        names = contract.chart_env_names("dfe-transform-vrl")
+        names = contract.chart_env_names("dfe-transform-vrl", {})
         assert "configOverrides.source.transport" not in names
         assert names[_env("dfe-transform-vrl", "SOURCE_BROKERS")] == "config.source.brokers"
 
@@ -964,10 +975,150 @@ class TestJudgingAWrite:
         plain = self._option("dfe-loader", "config.batch_processing.max_chunk_size")
         assert "does not accept a null" in contract.check_value(plain, None)
 
+    @pytest.mark.parametrize(
+        ("spec", "expected"),
+        [
+            (
+                {"name": "protocol", "enum_values": ["http", "native"]},
+                {"clickhouse.protocol": ["http", "native"]},
+            ),
+            (
+                {
+                    "name": "protocol",
+                    "enum_values": ["http"],
+                    "schema_path": "sink.clickhouse.protocol",
+                },
+                {"sink.clickhouse.protocol": ["http"]},
+            ),
+            ({"name": "format", "enum_values": ["csv"], "schema_path": "tables[].format"}, {}),
+            ({"name": "level", "enum_values": ["info"], "schema_path": "outputs{}.levels[]"}, {}),
+            ({"name": "protocol", "enum_values": []}, {}),
+            ({"name": "protocol"}, {}),
+            ({"name": "include", "suggested_values": ["repos", "issues"]}, {}),
+            (
+                {
+                    "name": "protocol",
+                    "enum_values": ["http"],
+                    "suggested_values": ["native"],
+                },
+                {"clickhouse.protocol": ["http"]},
+            ),
+        ],
+        ids=[
+            "name-path",
+            "schema-path-wins",
+            "array-path-skipped",
+            "map-path-skipped",
+            "empty-enum",
+            "no-enum",
+            "suggestions-constrain-nothing",
+            "enum-ignores-suggestions",
+        ],
+    )
+    def test_a_catalogue_enum_keys_on_its_schema_path(self, spec, expected):
+        capabilities = [{"name": "clickhouse", "fields": [spec]}]
+        assert contract.catalogue_enums(capabilities) == expected
+
+    @pytest.mark.parametrize(
+        ("spec", "expected"),
+        [
+            (
+                {"name": "include", "suggested_values": ["repos", "issues"]},
+                {"clickhouse.include": ["repos", "issues"]},
+            ),
+            (
+                {
+                    "name": "include",
+                    "suggested_values": ["repos"],
+                    "schema_path": "sources.github.include",
+                },
+                {"sources.github.include": ["repos"]},
+            ),
+            ({"name": "include", "suggested_values": ["a"], "schema_path": "tables[].kind"}, {}),
+            ({"name": "include", "suggested_values": ["a"], "schema_path": "levels{}.kind"}, {}),
+            ({"name": "include", "suggested_values": []}, {}),
+            ({"name": "include"}, {}),
+            ({"name": "protocol", "enum_values": ["http"]}, {}),
+            (
+                {"name": "include", "enum_values": ["http"], "suggested_values": ["native"]},
+                {"clickhouse.include": ["native"]},
+            ),
+            (
+                {"name": "include", "suggested_values": ["repos", 3, None]},
+                {"clickhouse.include": ["repos"]},
+            ),
+            ({"name": "include", "suggested_values": [3, None]}, {}),
+        ],
+        ids=[
+            "name-path",
+            "schema-path-wins",
+            "array-path-skipped",
+            "map-path-skipped",
+            "empty-list",
+            "no-suggestions",
+            "enum-offers-none",
+            "enum-does-not-hide-them",
+            "non-strings-dropped",
+            "only-non-strings",
+        ],
+    )
+    def test_a_catalogue_suggestion_keys_like_an_enum_and_only_from_suggested_values(
+        self, spec, expected
+    ):
+        capabilities = [{"name": "clickhouse", "fields": [spec]}]
+        assert contract.catalogue_suggestions(capabilities) == expected
+
+    def test_a_suggestion_nests_under_its_children_like_an_enum(self):
+        capabilities = [
+            {
+                "name": "github",
+                "fields": [],
+                "children": [
+                    {"name": "issues", "fields": [{"name": "state", "suggested_values": ["open"]}]}
+                ],
+            }
+        ]
+        assert contract.catalogue_suggestions(capabilities) == {"github.issues.state": ["open"]}
+
+    def test_a_suggested_option_is_reported_open_and_takes_any_string(self, tmp_path):
+        mount = write_mount(tmp_path, "dfe-loader", widget_field(suggested_values=["fast", "slow"]))
+        found = contract.load_contract("dfe-loader", mount)
+
+        reported = {f.path: f for f in contract.resolve_config(found, {}).fields}
+        assert reported["config.widget.mode"].suggestions == ["fast", "slow"]
+        assert reported["config.widget.mode"].enum is None
+
+        option = contract.declared_options(found)["config.widget.mode"]
+        assert contract.check_value(option, "slow") == ""
+        assert contract.check_value(option, "something else entirely") == ""
+        assert "takes string, not integer" in contract.check_value(option, 7)
+
+    def test_an_option_the_catalogue_offers_nothing_for_reports_none(self):
+        by_path = {f.path: f for f in contract.resolve_config(_contract("dfe-loader"), {}).fields}
+        assert by_path["config.clickhouse.hosts"].suggestions is None
+
     def test_an_array_takes_a_list(self):
         option = self._option("dfe-loader", "config.clickhouse.hosts")
         assert contract.check_value(option, ["ch-0:8123"]) == ""
         assert "takes array" in contract.check_value(option, "ch-0:8123")
+
+    @pytest.mark.parametrize(
+        ("value", "reason"),
+        [
+            ("/etc/ssl/ca.pem", ""),
+            (["/etc/ssl/ca.pem", "/etc/ssl/extra.pem"], ""),
+            ([], ""),
+            (5, "takes string or array, not integer"),
+            (True, "takes string or array, not boolean"),
+            ({"path": "/etc/ssl/ca.pem"}, "takes string or array, not object"),
+            (None, "does not accept a null"),
+        ],
+    )
+    def test_a_string_or_list_option_takes_either(self, value, reason):
+        # scalo's ca_paths is one path or a list of them, as anyOf [string, array].
+        option = self._option("dfe-loader", "config.kafka.tls.ca_paths")
+        got = contract.check_value(option, value)
+        assert (reason in got) if reason else got == ""
 
 
 class TestProtectedPaths:
@@ -1018,7 +1169,7 @@ class TestHeldAcknowledgements:
     def test_no_chart_supplies_it(self, service, block):
         # A chart-derived path is refused on write. This one is the operator's.
         path = f"config.{block}.acknowledgements.enabled"
-        assert contract.chart_supplier(service, path) is None
+        assert contract.chart_supplier(service, path, {}) is None
 
 
 class TestRedactingTheOverlay:
@@ -1834,8 +1985,8 @@ class TestTheNameRuleReadsEverySpelling:
         }
 
 
-class TestACredentialWordAnywhereInTheNameIsOne:
-    """scalo's matcher finds a credential word anywhere in a name, in any spelling."""
+class TestACredentialNameInAnySpellingIsOne:
+    """scalo's matcher reads a credential term at the end of a name, in any spelling."""
 
     def test_a_name_that_runs_on_past_its_credential_word_is_masked(self):
         overlay = {
@@ -1855,7 +2006,7 @@ class TestACredentialWordAnywhereInTheNameIsOne:
         }
 
     # Each name in the shipped contracts that holds a credential word and is a setting, with
-    # one block it sits in. scalo's matcher alone would hide every one of them.
+    # one block it sits in.
     @pytest.mark.parametrize(
         ("name", "section", "mapping"),
         [
@@ -1900,7 +2051,6 @@ class TestACredentialWordAnywhereInTheNameIsOne:
         ],
     )
     def test_a_shipped_setting_that_holds_a_credential_word_is_shown(self, name, section, mapping):
-        assert is_credential_name(name, section) is True
         assert contract.secret_name(name, section, mapping=mapping) is False
 
     def test_the_onepassword_source_is_a_section_and_a_scalar_of_that_name_is_masked(self):

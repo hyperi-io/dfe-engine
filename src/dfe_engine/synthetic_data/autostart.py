@@ -40,6 +40,9 @@ async def run_standing_stream(
     retry_seconds: float = _RETRY_SECONDS,
 ) -> None:
     """Stream one pack forever in bounded segments, presenting the token *credential* gives each one. Degrade and retry on errors."""
+    # A receiver that may not carry the token gets none, so none is minted for it.
+    if not (service.presents_credential(request.receiver_url)):
+        credential = None
     while True:
         try:
             held = None if credential is None else await asyncio.to_thread(credential)
@@ -65,7 +68,7 @@ def start_autostart(
     """Launch a standing stream task per configured pack (none when unset).
 
     A credential *credential* mints here reaches the receiver's bindings at the next
-    apps reconcile, and until then its records land under ``unassigned``.
+    apps reconcile, and until then its records land under the receiver's ``default_org_id``.
     """
     refs = [ref.strip() for ref in settings.autostart_schemas.split(",") if ref.strip()]
     if not refs:

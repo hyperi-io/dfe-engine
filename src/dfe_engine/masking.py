@@ -15,16 +15,17 @@ shows those settings by the engine's own rules first, then asks scalo.
 :mod:`dfe_engine.appmgmt.contract` reads documents back masked through it, and
 :mod:`dfe_engine.source.models` refuses a literal credential with it.
 
-scalo's :func:`~scalo.logger.filters.mask_url_userinfo` masks the password in
+grippo's ``mask_url_userinfo`` masks the password in
 ``scheme://user:password@host``, which runs to the last ``@`` the host follows, so a
-password holding ``@`` or ``/`` goes whole. scalo's
-:func:`~scalo.logger.filters.url_passwords` lists the passwords that masker replaces,
-and :func:`hides_a_host` checks a written URL for one that hides its host.
+password holding ``@`` or ``/`` goes whole. grippo's ``url_passwords`` lists the
+passwords that masker replaces, and :func:`hides_a_host` checks a written URL for one
+that hides its host.
 """
 
 import re
 
-from scalo.logger.filters import is_credential_name, url_passwords
+from scalo.grippo import url_passwords
+from scalo.logger.filters import is_credential_name
 
 _NAME_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
 """One word of a name: an acronym, a capitalised or lower-case run, or digits.
@@ -72,9 +73,10 @@ variable holding the password. No name scalo lists ends in one of these.
 """
 
 SHOWN_ENDINGS: frozenset[tuple[str, ...]] = frozenset(
-    {("client", "auth"), ("private", "key", "id")}
+    {("client", "auth"), ("private", "key", "id"), ("pin", "sha", "256")}
 )
-"""Name endings that hold a setting: the TLS client-auth mode, and the public id of a key."""
+"""Name endings that hold a setting: the TLS client-auth mode, the public id of a key, and a
+TLS ``pin_sha256``, the hash of a peer's public key."""
 
 OVERMATCHED_WORDS = frozenset({"mapping", "mappings", "oauth", "unauthenticated"})
 """Words that hold a credential word and are not one, so a name is judged without them.

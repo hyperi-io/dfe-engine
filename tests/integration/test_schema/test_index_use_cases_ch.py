@@ -63,7 +63,9 @@ from tests.support.index_use_cases import (
 # Loading both tables took 263 s on a remote docker host, against the suite's 300 s default.
 _TIMEOUT_S = 900
 
-pytestmark = [pytest.mark.integration, pytest.mark.timeout(_TIMEOUT_S)]
+# The shared load runs in fixture setup, outside the per-test timeout, so a slow load
+# never kills the worker holding it. send_receive_timeout bounds each load statement.
+pytestmark = [pytest.mark.integration, pytest.mark.timeout(_TIMEOUT_S, func_only=True)]
 
 HEADER = ("timeseries", "1.0.3")
 
@@ -181,7 +183,8 @@ def _shared(
     The suite runs under xdist, which hands this module's tests to several workers.
     Each loading its own copy put four loads on one server and timed them all out.
     Every worker holding the database is counted in *state*, and the last one out
-    drops it.
+    drops it. A load marker left behind means its load failed or its worker died, so
+    every later worker fails at once rather than starting another load.
     """
     lock = state.with_suffix(".lock")
     with locked(lock):
@@ -189,8 +192,14 @@ def _shared(
             held = json.loads(state.read_text(encoding="utf-8"))
             database: str = held["database"]
             users: int = held["users"]
+            if held.get("loading"):
+                with suppress(Exception):
+                    drop(database)
+                pytest.fail(f"loading {database} failed in another worker, see its failure")
         else:
             database = f"dfe_index_{datetime.now(tz=UTC):%H%M%S%f}"
+            marker = {"database": database, "users": 0, "loading": True}
+            state.write_text(json.dumps(marker), encoding="utf-8")
             try:
                 load(database)
             except BaseException:

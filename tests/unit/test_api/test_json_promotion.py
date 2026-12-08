@@ -19,11 +19,18 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from dulwich.object_store import tree_lookup_path
+from dulwich.objects import Blob, Commit
+from dulwich.repo import Repo
 from fastapi.testclient import TestClient
 
 from dfe_engine.api.app import create_app
 from dfe_engine.api.deps import _registries, get_clickhouse_client
+from dfe_engine.gitcrud import GitCrud, default_registry
+from dfe_engine.gitcrud.routing import WritePosture
+from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.schema.core_schema import landing_table_name
+from dfe_engine.schema.registry import SchemaRegistry
 from dfe_engine.settings import (
     APISettings,
     AuthSettings,
@@ -35,7 +42,7 @@ from dfe_engine.settings import (
     SourceSettings,
 )
 from dfe_engine.source.models import Source, SourceHeader, SourceSchema, SourceVersion
-from dfe_engine.yaml_utils import yaml_dump
+from dfe_engine.yaml_utils import yaml_dump, yaml_load_string
 from tests.support.accounts import admin_on_its_own_password, session_token
 from tests.support.core_sources import write_landing_definition
 
@@ -549,6 +556,58 @@ class TestSampleRows:
         )
         assert resp.status_code == 404
 
+    def test_a_beats_any_group_samples_rows_matching_either_field(self, app, client, admin_headers):
+        db = app.state.settings.clickhouse.effective_data_database
+        landing = landing_table_name()
+        _registries["source"].save_source(
+            Source.model_validate(
+                {
+                    "source": "cisco-asa-beats",
+                    "match": {
+                        "any": [
+                            {
+                                "field": "data_stream.dataset",
+                                "operator": "equals",
+                                "value": "cisco_asa.log",
+                            },
+                            {
+                                "field": "event.dataset",
+                                "operator": "equals",
+                                "value": "cisco_asa.log",
+                            },
+                        ]
+                    },
+                }
+            )
+        )
+        filebeat_row = {"event": {"dataset": "cisco_asa.log"}}
+        ch = _SampleClient(columns=["_json"], rows=[(filebeat_row,)])
+        app.dependency_overrides[get_clickhouse_client] = lambda: ch
+
+        resp = client.get("/api/v1/schemas/cisco-asa-beats/sample-rows", headers=admin_headers)
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["table"] == f"{db}.{landing}"
+        assert body["match_field"] is None
+        assert body["match_value"] is None
+        assert body["match_operator"] is None
+        assert body["match_any"] == [
+            {"field": "data_stream.dataset", "operator": "equals", "value": "cisco_asa.log"},
+            {"field": "event.dataset", "operator": "equals", "value": "cisco_asa.log"},
+        ]
+        assert body["rows"] == [{"_json": filebeat_row}]
+        sql, params = next(
+            (sql, p) for sql, p in ch.calls if sql.strip().upper().startswith("SELECT *")
+        )
+        # One OR of the two field tests, each value bound by its own parameter.
+        assert ") OR (" in sql
+        assert "`data_stream.dataset`" in sql
+        assert "`event.dataset`" in sql
+        assert "cisco_asa.log" not in sql
+        assert params["match_value_0"] == "cisco_asa.log"
+        assert params["match_value_1"] == "cisco_asa.log"
+
     @pytest.mark.parametrize(
         ("origin", "expected"),
         [
@@ -556,12 +615,50 @@ class TestSampleRows:
                 {
                     "match": {
                         "any": [
-                            {"field": "data_stream.dataset", "value": "cisco_ios.log"},
-                            {"field": "data_stream.dataset", "value": "cisco_ios.debug"},
+                            {"all": [{"field": "data_stream.dataset", "value": "cisco_ios.log"}]},
+                            {"all": [{"field": "data_stream.dataset", "value": "cisco_ios.debug"}]},
                         ]
                     }
                 },
                 "group",
+            ),
+            (
+                {
+                    "match": {
+                        "any": [
+                            {"field": "data_stream.dataset", "value": "cisco_ios.log"},
+                            {"all": [{"field": "agent.type", "value": "filebeat"}]},
+                        ]
+                    }
+                },
+                "group",
+            ),
+            (
+                {
+                    "match": {
+                        "any": [
+                            {"field": "data_stream.dataset", "value": "cisco_ios.log"},
+                            {"field": "data_stream.dataset", "value": "cisco_ios.debug"},
+                        ],
+                        "negate": True,
+                    }
+                },
+                "negated",
+            ),
+            (
+                {
+                    "match": {
+                        "any": [
+                            {
+                                "field": "data_stream.dataset",
+                                "value": "cisco_ios.log",
+                                "negate": True,
+                            },
+                            {"field": "data_stream.dataset", "value": "cisco_ios.debug"},
+                        ]
+                    }
+                },
+                "negated",
             ),
             (
                 {
@@ -576,7 +673,14 @@ class TestSampleRows:
             ),
             ({"when": "data_stream.dataset == 'cisco_ios.log'"}, "when"),
         ],
-        ids=["group", "negated", "when"],
+        ids=[
+            "nested-groups",
+            "mixed-test-and-group",
+            "negated-group",
+            "negated-branch",
+            "negated",
+            "when",
+        ],
     )
     def test_a_condition_no_table_filter_holds_is_refused_before_any_query(
         self, client: TestClient, admin_headers, origin, expected
@@ -591,8 +695,8 @@ class TestSampleRows:
         assert body["code"] == "match_not_sampleable"
         # The console shows the message as written.
         assert body["detail"] == (
-            "Preview is not available for grouped, negated or CEL matches until the source "
-            "is deployed and its own table can be read."
+            "Preview is not available for nested or mixed groups, negated matches or CEL "
+            "matches until the source is deployed and its own table can be read."
         )
         assert body.items() >= {"source": "cisco-ios", "match": expected}.items()
 
@@ -817,6 +921,60 @@ class TestPromoteField:
         schema = src["versions"][cur]["schema"]
         assert schema["meta_schema"] == CORE_FORK_PATH
         assert schema["meta_schema_version"] == "1.1.0"
+
+    @pytest.mark.parametrize(
+        ("environment", "held"),
+        [("production", True), ("dev", False)],
+        ids=["production+team", "dev"],
+    )
+    def test_core_fork_is_one_write_and_goes_to_review_where_main_refuses_it(
+        self, client: TestClient, admin_headers, tmp_path: Path, environment: str, held: bool
+    ):
+        crud = GitCrud(
+            GitopsRepo(local_path=str(tmp_path / "deploy"), push=False), default_registry()
+        )
+        crud.put("sources", "seed", {"source": "seed"}, "seed")
+        previous = _registries["meta_schema"]
+        posture = WritePosture(environment=environment, mode="team")
+        _registries["meta_schema"] = SchemaRegistry(
+            previous._directory, refresh_interval=0, crud=crud, posture=posture
+        )
+        previous.close()
+        before = crud.head_revision()
+
+        resp = client.post(
+            f"/api/v1/schemas/{CORE_SOURCE}/promote-field",
+            json={"json_path": "user.email", "data_type": "string"},
+            headers=admin_headers,
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["schema_version"] == "1.1.0"
+        assert (resp.headers.get("X-DFE-Review-Required") == "true") is held
+        assert (crud.head_revision() == before) is held
+        assert (crud.list("meta_schemas") == []) is held
+        branches = [
+            ref
+            for ref in Repo(str(crud.repo_path)).refs.allkeys()
+            if ref.startswith(b"refs/heads/dfe/")
+        ]
+        assert len(branches) == (1 if held else 0)
+        if held:
+            # The fork and its promoted version are one commit on the branch.
+            repo = Repo(str(crud.repo_path))
+            tip = repo[repo.refs[branches[0]]]
+            assert isinstance(tip, Commit)
+            _mode, blob_id = tree_lookup_path(
+                repo.__getitem__,
+                tip.tree,
+                b"config/schemas/definitions/meta/core-source_core_tpl.yaml",
+            )
+            blob = repo[blob_id]
+            assert isinstance(blob, Blob)
+            assert list(yaml_load_string(blob.data.decode())["versions"]) == [
+                "1.0.0",
+                "1.1.0",
+            ]
 
     def test_core_meta_schema_dry_run_does_not_fork(
         self, settings: DFESettings, client: TestClient, admin_headers
