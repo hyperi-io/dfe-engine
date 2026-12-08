@@ -18,7 +18,7 @@ permissions:
 jobs:
   pr-base:
     name: PR base
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.HYPERCI_RUNNERS)[github.event.repository.visibility == 'public' && 'public' || 'private']['linux-x64'].light }}
     steps:
       - name: Require a base of main
         # ci.yml fires pull_request only for a base of main and a skipped required check counts as satisfied, so a stacked PR reads green with nothing run.
@@ -53,7 +53,7 @@ jobs:
 
   gitlink:
     name: No gitlink
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.HYPERCI_RUNNERS)[github.event.repository.visibility == 'public' && 'public' || 'private']['linux-x64'].light }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Refuse a mode-160000 index entry
