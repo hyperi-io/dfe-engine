@@ -132,7 +132,7 @@ def check_syntax(
     )
 
     if classification.tier == FilterTier.TIER1:
-        result.description = classification.checks
+        result.description = f"{classification.checks} (Tier 1 -- SIMD fast path)"
 
     if classification.tier == FilterTier.TIER2:
         result.description = _describe_tier2(result.fields)

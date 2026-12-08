@@ -93,7 +93,10 @@ def classify_expression(expr: str) -> ClassifyResult:
     else:
         return ClassifyResult(tier=FilterTier.TIER1, checks=program.explain())
 
-    read = names(trimmed)
+    try:
+        read = names(trimmed)
+    except Refusal as exc:
+        raise ValueError(str(exc)) from exc
     restricted = any(call.name in _RESTRICTED_FUNCTIONS for call in read.calls)
     tier = FilterTier.TIER3 if restricted else FilterTier.TIER2
     return ClassifyResult(tier=tier, fields=tuple(read.fields))
