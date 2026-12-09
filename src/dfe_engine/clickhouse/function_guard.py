@@ -195,23 +195,28 @@ _EXPRESSION_LEADS = frozenset(
 _EXPRESSION_LEAD_WORDS = frozenset({"mod"})
 
 # Tokens an operand ends with, so an IN keyword after one is the operator, not an in() call.
+# sqlglot counts IN itself as a name, but the IN operator never ends one: x IN in(a, t) is a call.
 _OPERAND_ENDS = (
-    frozenset(_CLICKHOUSE.parser_class.ID_VAR_TOKENS)
-    | {
-        TokenType.BIT_STRING,
-        TokenType.BYTE_STRING,
-        TokenType.HEREDOC_STRING,
-        TokenType.HEX_STRING,
-        TokenType.NATIONAL_STRING,
-        TokenType.NUMBER,
-        TokenType.RAW_STRING,
-        TokenType.R_BRACE,
-        TokenType.R_BRACKET,
-        TokenType.R_PAREN,
-        TokenType.STRING,
-        TokenType.UNICODE_STRING,
-    }
-) - _EXPRESSION_LEADS
+    (
+        frozenset(_CLICKHOUSE.parser_class.ID_VAR_TOKENS)
+        | {
+            TokenType.BIT_STRING,
+            TokenType.BYTE_STRING,
+            TokenType.HEREDOC_STRING,
+            TokenType.HEX_STRING,
+            TokenType.NATIONAL_STRING,
+            TokenType.NUMBER,
+            TokenType.RAW_STRING,
+            TokenType.R_BRACE,
+            TokenType.R_BRACKET,
+            TokenType.R_PAREN,
+            TokenType.STRING,
+            TokenType.UNICODE_STRING,
+        }
+    )
+    - _EXPRESSION_LEADS
+    - {TokenType.IN}
+)
 
 # Words between an operand and the IN operator: x NOT IN (...), x GLOBAL IN (...).
 _IN_MODIFIERS = frozenset({TokenType.GLOBAL, TokenType.NOT})
