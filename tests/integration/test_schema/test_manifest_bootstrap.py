@@ -31,16 +31,22 @@ Proven here:
 * a lease release that fails after the apply keeps the apply's result
 """
 
+import faulthandler
+import os
 import secrets
+import sys
 import threading
 import time
+import traceback
 import uuid
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import clickhouse_connect
 import pytest
 from dfe_schemas.clickhouse import Platform, create_database
+from pytest_timeout import get_env_settings
 
 from dfe_engine.clickhouse.lease import SETTLE_SECONDS, SlowClaimError
 from dfe_engine.schema import lock as lock_module
@@ -57,6 +63,51 @@ _TABLE_KINDS = ("table", "materialized_view", "view")
 
 # A claim held up by a server stall is a missed attempt, so a caller that must take the lease waits.
 _RIDE_OUT = 10.0
+
+# A thread still running past this is stuck, and failing here names it before pytest-timeout kills the worker.
+_JOIN_SECONDS = 90.0
+
+# pytest-timeout's timer is a Python thread, so it can't fire while a C call holds the GIL.
+_WATCHDOG_MARGIN = 60.0
+
+
+@pytest.fixture(scope="module")
+def _real_stderr(pytestconfig: pytest.Config) -> Iterator[int]:
+    """A copy of the worker's stderr, which output capture does not redirect."""
+    capture = pytestconfig.pluginmanager.getplugin("capturemanager")
+    with capture.global_and_fixture_disabled():
+        fd = os.dup(sys.stderr.fileno())
+    yield fd
+    os.close(fd)
+
+
+@pytest.fixture(autouse=True)
+def _watchdog(pytestconfig: pytest.Config, _real_stderr: int) -> Iterator[None]:
+    """Exit the worker with every thread's stack once a test outlives the run's timeout by the margin."""
+    timeout = get_env_settings(pytestconfig).timeout
+    if not timeout:
+        yield
+        return
+    faulthandler.dump_traceback_later(timeout + _WATCHDOG_MARGIN, exit=True, file=_real_stderr)
+    yield
+    faulthandler.cancel_dump_traceback_later()
+
+
+def _join(*threads: threading.Thread) -> None:
+    """Wait for every thread, and fail naming each one still running, with its stack."""
+    deadline = time.monotonic() + _JOIN_SECONDS
+    for thread in threads:
+        thread.join(max(0.0, deadline - time.monotonic()))
+    stuck = [thread for thread in threads if thread.is_alive()]
+    if not stuck:
+        return
+    frames = sys._current_frames()
+    stacks = "\n".join(
+        f"{thread.name}:\n{''.join(traceback.format_stack(frames[thread.ident]))}"
+        for thread in stuck
+        if thread.ident in frames
+    )
+    pytest.fail(f"still running after {_JOIN_SECONDS:.0f}s: {[t.name for t in stuck]}\n{stacks}")
 
 
 @pytest.fixture
@@ -265,11 +316,13 @@ def test_appliers_that_find_the_lease_free_together_leave_one_holder(
             start.abort()
             outcomes.append(exc)
 
-    threads = [threading.Thread(target=race, args=(f"pod-{n}",)) for n in range(racers)]
+    threads = [
+        threading.Thread(target=race, args=(f"pod-{n}",), name=f"pod-{n}", daemon=True)
+        for n in range(racers)
+    ]
     for thread in threads:
         thread.start()
-    for thread in threads:
-        thread.join()
+    _join(*threads)
 
     errors = [outcome for outcome in outcomes if isinstance(outcome, Exception)]
     assert not errors, errors
@@ -459,11 +512,13 @@ def _race(params: list[tuple[dict, str]], build, *, wait: float) -> dict[str, bo
             start.abort()
             outcomes[holder] = exc
 
-    threads = [threading.Thread(target=race, args=pair) for pair in params]
+    threads = [
+        threading.Thread(target=race, args=(server, holder), name=holder, daemon=True)
+        for server, holder in params
+    ]
     for thread in threads:
         thread.start()
-    for thread in threads:
-        thread.join()
+    _join(*threads)
     return outcomes
 
 
@@ -551,6 +606,8 @@ def test_a_claim_that_lands_slower_than_the_settle_does_not_stand(two_replicas, 
     lease.fetches("STOP", two_replicas.second)
     # Replica 2 resumes fetching after the claim is written, so its quorum lands that late.
     resume = threading.Timer(held_back, lease.fetches, args=("START", two_replicas.second))
+    resume.name = "resume-fetches"
+    resume.daemon = True
     slow = lease.lock(two_replicas.first, "pod-slow")
     resume.start()
     try:
@@ -558,8 +615,8 @@ def test_a_claim_that_lands_slower_than_the_settle_does_not_stand(two_replicas, 
         taken = slow.acquire(wait_seconds=0.0)
         elapsed = time.monotonic() - started
     finally:
-        resume.join()
         lease.fetches("START", two_replicas.second)
+        _join(resume)
 
     assert elapsed >= held_back, f"the claim landed after {elapsed:.2f}s, not held back"
     assert taken is False, "a claim that landed after the settle stood"
@@ -586,13 +643,15 @@ def test_a_slow_claim_is_recognised_as_its_own_and_stands_within_a_settle(
     resume = threading.Timer(
         SETTLE_SECONDS + 1.0, lease.fetches, args=("START", two_replicas.second)
     )
+    resume.name = "resume-fetches"
+    resume.daemon = True
     slow = lease.lock(two_replicas.first, "pod-slow")
     resume.start()
     try:
         assert slow.acquire(wait_seconds=0.0) is False
     finally:
-        resume.join()
         lease.fetches("START", two_replicas.second)
+        _join(resume)
 
     started = time.monotonic()
     taken = slow.acquire(wait_seconds=lock_module.lease_seconds(0.0))
@@ -660,19 +719,23 @@ def test_a_slow_claim_never_frees_a_rival_that_stood(two_replicas, replicated_le
             except Exception as exc:  # X's refusal is the outcome under test
                 outcomes[name] = exc
 
-        y_claims = threading.Thread(target=claim, args=("y", y, now_y, started_y))
+        y_claims = threading.Thread(
+            target=claim, args=("y", y, now_y, started_y), name="pod-y", daemon=True
+        )
         y_claims.start()
         deadline = time.monotonic() + 30
         while observer.read() is None:
             if time.monotonic() >= deadline:
                 pytest.fail("Y's claim never landed")
             time.sleep(0.05)
-        x_claims = threading.Thread(target=claim, args=("x", x, now_x, started_x))
+        x_claims = threading.Thread(
+            target=claim, args=("x", x, now_x, started_x), name="pod-x", daemon=True
+        )
         x_claims.start()
-        y_claims.join()
+        _join(y_claims)
     finally:
         lease.fetches("START", two_replicas.first)
-    x_claims.join()
+    _join(x_claims)
 
     assert outcomes["y"] is True, outcomes
     assert isinstance(outcomes["x"], SlowClaimError), outcomes
