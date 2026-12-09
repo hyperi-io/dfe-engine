@@ -31,22 +31,18 @@ Proven here:
 * a lease release that fails after the apply keeps the apply's result
 """
 
-import faulthandler
-import os
 import secrets
 import sys
 import threading
 import time
 import traceback
 import uuid
-from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import clickhouse_connect
 import pytest
 from dfe_schemas.clickhouse import Platform, create_database
-from pytest_timeout import get_env_settings
 
 from dfe_engine.clickhouse.lease import SETTLE_SECONDS, SlowClaimError
 from dfe_engine.schema import lock as lock_module
@@ -66,31 +62,6 @@ _RIDE_OUT = 10.0
 
 # A thread still running past this is stuck, and failing here names it before pytest-timeout kills the worker.
 _JOIN_SECONDS = 90.0
-
-# pytest-timeout's timer is a Python thread, so it can't fire while a C call holds the GIL.
-_WATCHDOG_MARGIN = 60.0
-
-
-@pytest.fixture(scope="module")
-def _real_stderr(pytestconfig: pytest.Config) -> Iterator[int]:
-    """A copy of the worker's stderr, which output capture does not redirect."""
-    capture = pytestconfig.pluginmanager.getplugin("capturemanager")
-    with capture.global_and_fixture_disabled():
-        fd = os.dup(sys.stderr.fileno())
-    yield fd
-    os.close(fd)
-
-
-@pytest.fixture(autouse=True)
-def _watchdog(pytestconfig: pytest.Config, _real_stderr: int) -> Iterator[None]:
-    """Exit the worker with every thread's stack once a test outlives the run's timeout by the margin."""
-    timeout = get_env_settings(pytestconfig).timeout
-    if not timeout:
-        yield
-        return
-    faulthandler.dump_traceback_later(timeout + _WATCHDOG_MARGIN, exit=True, file=_real_stderr)
-    yield
-    faulthandler.cancel_dump_traceback_later()
 
 
 def _join(*threads: threading.Thread) -> None:
