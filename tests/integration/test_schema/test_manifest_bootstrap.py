@@ -32,10 +32,8 @@ Proven here:
 """
 
 import secrets
-import sys
 import threading
 import time
-import traceback
 import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -51,6 +49,7 @@ from dfe_engine.schema.ledger import MigrationLedger
 from dfe_engine.schema.lock import SchemaLock, SchemaLockError, holder_name
 from dfe_engine.schema.phase import apply_plan
 from dfe_engine.schema.plan import LEDGER_ID, LOCK_ID, build_plan, render_one
+from tests.support.threads import join_or_fail
 
 pytestmark = [pytest.mark.integration, pytest.mark.own_clickhouse]
 
@@ -62,23 +61,6 @@ _RIDE_OUT = 10.0
 
 # A thread still running past this is stuck, and failing here names it before pytest-timeout kills the worker.
 _JOIN_SECONDS = 90.0
-
-
-def _join(*threads: threading.Thread) -> None:
-    """Wait for every thread, and fail naming each one still running, with its stack."""
-    deadline = time.monotonic() + _JOIN_SECONDS
-    for thread in threads:
-        thread.join(max(0.0, deadline - time.monotonic()))
-    stuck = [thread for thread in threads if thread.is_alive()]
-    if not stuck:
-        return
-    frames = sys._current_frames()
-    stacks = "\n".join(
-        f"{thread.name}:\n{''.join(traceback.format_stack(frames[thread.ident]))}"
-        for thread in stuck
-        if thread.ident in frames
-    )
-    pytest.fail(f"still running after {_JOIN_SECONDS:.0f}s: {[t.name for t in stuck]}\n{stacks}")
 
 
 @pytest.fixture
@@ -293,7 +275,7 @@ def test_appliers_that_find_the_lease_free_together_leave_one_holder(
     ]
     for thread in threads:
         thread.start()
-    _join(*threads)
+    join_or_fail(*threads, seconds=_JOIN_SECONDS)
 
     errors = [outcome for outcome in outcomes if isinstance(outcome, Exception)]
     assert not errors, errors
@@ -489,7 +471,7 @@ def _race(params: list[tuple[dict, str]], build, *, wait: float) -> dict[str, bo
     ]
     for thread in threads:
         thread.start()
-    _join(*threads)
+    join_or_fail(*threads, seconds=_JOIN_SECONDS)
     return outcomes
 
 
@@ -587,7 +569,7 @@ def test_a_claim_that_lands_slower_than_the_settle_does_not_stand(two_replicas, 
         elapsed = time.monotonic() - started
     finally:
         lease.fetches("START", two_replicas.second)
-        _join(resume)
+        join_or_fail(resume, seconds=_JOIN_SECONDS)
 
     assert elapsed >= held_back, f"the claim landed after {elapsed:.2f}s, not held back"
     assert taken is False, "a claim that landed after the settle stood"
@@ -622,7 +604,7 @@ def test_a_slow_claim_is_recognised_as_its_own_and_stands_within_a_settle(
         assert slow.acquire(wait_seconds=0.0) is False
     finally:
         lease.fetches("START", two_replicas.second)
-        _join(resume)
+        join_or_fail(resume, seconds=_JOIN_SECONDS)
 
     started = time.monotonic()
     taken = slow.acquire(wait_seconds=lock_module.lease_seconds(0.0))
@@ -703,10 +685,10 @@ def test_a_slow_claim_never_frees_a_rival_that_stood(two_replicas, replicated_le
             target=claim, args=("x", x, now_x, started_x), name="pod-x", daemon=True
         )
         x_claims.start()
-        _join(y_claims)
+        join_or_fail(y_claims, seconds=_JOIN_SECONDS)
     finally:
         lease.fetches("START", two_replicas.first)
-    _join(x_claims)
+    join_or_fail(x_claims, seconds=_JOIN_SECONDS)
 
     assert outcomes["y"] is True, outcomes
     assert isinstance(outcomes["x"], SlowClaimError), outcomes

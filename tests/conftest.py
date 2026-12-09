@@ -191,7 +191,7 @@ def pytest_unconfigure(config: pytest.Config) -> None:
 
 
 def _arm_watchdog(config: pytest.Config, deadline: float) -> None:
-    """Exit the worker with every thread's stack if it is still running at ``deadline``."""
+    """Arm faulthandler to exit the worker with every thread's stack at ``deadline``."""
     seconds = max(deadline - time.monotonic(), 1.0)
     faulthandler.dump_traceback_later(seconds, exit=True, file=config.stash[_WATCHDOG_FD])
 
