@@ -9,10 +9,12 @@
 
 import pytest
 from pydantic import ValidationError
+from scalo.crypto import exception_from_config
 
-from dfe_engine.secrets import build_secrets
+from dfe_engine.secrets import _to_scalo_config, build_secrets
 from dfe_engine.settings import (
     SecretsSettings,
+    TlsExceptionSettings,
     backing_from_environment,
     load_clickhouse_settings,
     load_settings,
@@ -174,3 +176,14 @@ def test_the_file_provider_ignores_the_aws_fields(tmp_path):
     build_secrets(settings).put("ch/orgs/acme", "pw")
 
     assert (tmp_path / "ch" / "orgs" / "acme").read_text(encoding="utf-8") == "pw"
+
+
+@pytest.mark.parametrize("provider", ["openbao", "vault"])
+def test_the_openbao_exception_reaches_scalos_provider_config(provider):
+    exception = TlsExceptionSettings(name="bao", reason="RSA-2048 chain", signatures="public_pki")
+    settings = SecretsSettings(provider=provider, addr="https://bao:8200", tls_exception=exception)
+
+    scfg = _to_scalo_config(settings)
+
+    assert exception_from_config(scfg["openbao"]["tls"]["exception"]) == exception.to_scalo()
+    assert "tls" not in _to_scalo_config(SecretsSettings(provider=provider))["openbao"]

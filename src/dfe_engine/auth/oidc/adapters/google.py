@@ -52,6 +52,7 @@ from dfe_engine.auth.oidc.credential_env import (
 )
 from dfe_engine.auth.oidc.models import GroupInfo, OIDCProvider
 from dfe_engine.http_errors import describe_http_error, http_failure_message
+from dfe_engine.outbound_tls import PUBLIC_SAAS
 
 if TYPE_CHECKING:
     from dfe_engine.secrets import DfeSecrets
@@ -241,7 +242,7 @@ class GoogleAdapter(OIDCGroupAdapter):
         member = f"member_key_id == {_cel_string(email)}"
         query = f"{member} && '{_GOOGLE_GROUP_LABEL}' in labels"
         headers = {"Authorization": f"Bearer {self._access_token}"}
-        async with AsyncHttpClient() as client:
+        async with AsyncHttpClient(**PUBLIC_SAAS.http_kwargs()) as client:
             try:
                 return await self._search(
                     client, headers=headers, method="searchTransitiveGroups", query=query

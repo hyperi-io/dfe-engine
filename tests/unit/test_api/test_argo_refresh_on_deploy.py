@@ -15,6 +15,8 @@ import pytest
 from scalo.crypto import CryptoProfile
 
 from dfe_engine.appmgmt import argo_refresh
+from dfe_engine.outbound_tls import OutboundTls
+from dfe_engine.settings import TlsExceptionSettings
 from tests.unit.test_api.test_app_contracts import _deploy_vrl, _wire
 
 
@@ -56,21 +58,31 @@ def test_a_refresh_the_cluster_refuses_does_not_fail_the_pass(
     _set_state(client, admin_headers, "active")
 
 
-def test_the_refresh_goes_out_on_the_settings_tls_profile(
+def test_the_refresh_goes_out_on_the_settings_kubernetes_tls(
     client, app, admin_headers, tmp_path, monkeypatch
 ):
     _wire(app, tmp_path)
     assert _deploy_vrl(client, admin_headers, "edge").status_code == 200
-    app.state.settings.deployment.target = "kubernetes"
-    app.state.settings.crypto_profile = CryptoProfile.CNSA2
-    profiles: list[CryptoProfile] = []
+    settings = app.state.settings
+    settings.deployment.target = "kubernetes"
+    settings.tls_exceptions = {
+        "kubernetes": TlsExceptionSettings(
+            name="rsa-apiserver",
+            reason="the API server serves an RSA chain",
+            signatures="public_pki",
+        )
+    }
+    postures: list[OutboundTls] = []
     monkeypatch.setattr(
         argo_refresh,
         "refresh_applications",
-        lambda names, *, crypto_profile: profiles.append(crypto_profile) or [],
+        lambda names, *, tls: postures.append(tls) or [],
     )
 
     _set_state(client, admin_headers, "dormant")
     _set_state(client, admin_headers, "active")
 
-    assert profiles == [CryptoProfile.CNSA2]
+    assert postures == [settings.outbound_tls("kubernetes")]
+    assert postures[0].profile is CryptoProfile.CNSA2
+    assert postures[0].exception is not None
+    assert postures[0].exception.name == "rsa-apiserver"

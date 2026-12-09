@@ -198,7 +198,10 @@ def bootstrap_registries(
         alerts = AlertDestinationRegistry(
             secrets=build_secrets(settings.secrets),
             directory=settings.hunts.alert_destinations_dir,
-            mirror=build_secret_mirror(settings.hunts.alert_destinations_secret),
+            mirror=build_secret_mirror(
+                settings.hunts.alert_destinations_secret,
+                settings.outbound_tls("kubernetes").exception,
+            ),
         )
         _registries["alert_destinations"] = alerts
         try:

@@ -56,6 +56,7 @@ from scalo.logger import logger
 from scalo.resilience import CircuitBreaker, CircuitBreakerConfig, CircuitState
 
 from dfe_engine.http_errors import describe_http_error
+from dfe_engine.outbound_tls import OutboundTls
 
 # This is a non-fatal side channel called inside interactive API requests
 # (org create), so an unreachable fork must cost seconds, not the
@@ -89,8 +90,10 @@ class HyperDXClient:
         base_url: str,
         api_key: str = "",
         token_provider: Callable[[], str] | None = None,
+        tls: OutboundTls = OutboundTls(),
     ) -> None:
         self._base_url = base_url.rstrip("/")
+        self._tls = tls
         self._api_key = api_key
         # Engine-minted machine JWT supplier. Wins over any static api_key.
         self._token_provider = token_provider
@@ -228,7 +231,10 @@ class HyperDXClient:
             from scalo.http import AsyncHttpClient
 
             async with AsyncHttpClient(
-                base_url=self._base_url, timeout=_TIMEOUT_SECONDS, retries=_RETRIES
+                base_url=self._base_url,
+                timeout=_TIMEOUT_SECONDS,
+                retries=_RETRIES,
+                **self._tls.http_kwargs(),
             ) as client:
                 verb = getattr(client, method)
                 kwargs: dict[str, Any] = {"headers": self._headers()}

@@ -26,6 +26,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from scalo.crypto import TlsException
 from scalo.logger import logger
 from scalo.secrets import SecretsManager
 from scalo.secrets.exceptions import (
@@ -35,6 +36,7 @@ from scalo.secrets.exceptions import (
     SecretPendingDeletionError,
 )
 
+from dfe_engine.outbound_tls import exception_config
 from dfe_engine.settings import SecretsSettings
 
 # Providers whose "path" is a real filesystem path - prefix with the configured root.
@@ -243,19 +245,26 @@ MIRROR_PROVIDER = "kubernetes"
 """The scalo secrets provider that writes a mirror Secret's keys."""
 
 
-def build_secret_mirror(secret_name: str) -> SecretsManager | None:
+def build_secret_mirror(
+    secret_name: str, exception: TlsException | None = None
+) -> SecretsManager | None:
     """The scalo secrets manager writing the mirror Secret *secret_name*, None when it is unset.
 
     A mirror is a Kubernetes Secret the engine copies some of its secrets into, one data
     key each, for a pod that cannot mount the engine's volume. It authenticates as the
     engine's own service account, in the engine's own namespace. Every read goes to the
     API server, so a Secret reset under it is seen on the next write.
+
+    Args:
+        secret_name: The mirror Secret, or empty for no mirror.
+        exception: What the Kubernetes API server needs beyond cnsa2.
     """
     if not secret_name:
         return None
-    return SecretsManager.from_config(
-        {MIRROR_PROVIDER: {"secret_name": secret_name}, "cache": {"enabled": False}}
-    )
+    section: dict[str, Any] = {"secret_name": secret_name}
+    if exception is not None:
+        section["tls"] = {"exception": exception_config(exception)}
+    return SecretsManager.from_config({MIRROR_PROVIDER: section, "cache": {"enabled": False}})
 
 
 def mirror_put(mirror: SecretsManager, key: str, value: bytes) -> bool:
@@ -317,6 +326,8 @@ def _to_scalo_config(cfg: SecretsSettings) -> dict[str, Any]:
         if cfg.role:
             auth["role_id"] = cfg.role
         scfg["openbao"] = {"address": cfg.addr, "auth": auth}
+        if cfg.tls_exception is not None:
+            scfg["openbao"]["tls"] = {"exception": exception_config(cfg.tls_exception.to_scalo())}
     elif cfg.provider == "aws":
         # Credentials come from the SDK chain (pod identity, profile or env), never config.
         aws: dict[str, Any] = {

@@ -20,16 +20,17 @@ import re
 import string
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 from dfe_schemas.clickhouse import platform_override
-from pydantic import BaseModel, Field, field_validator, model_validator
-from scalo.crypto import CryptoProfile
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from scalo.crypto import CryptoProfile, TlsException, widen
 
 from .names import MAX_NAME_LENGTH
 from .orgs.available_ids import DEFAULT_LIMIT as AVAILABLE_IDS_LIMIT
 from .orgs.available_ids import DEFAULT_TIMEOUT_SECONDS as AVAILABLE_IDS_TIMEOUT_SECONDS
 from .orgs.models import MAX_ORG_NAME_LENGTH, ORG_NAME_PATTERN, TenantId
+from .outbound_tls import OutboundTls
 from .transport import SourceTransport
 from .yaml_utils import yaml_load
 
@@ -56,10 +57,74 @@ _REMOVED_TLS_ENV = {
         "DFE_ENGINE_CLICKHOUSE_CA_CERT for ClickHouse"
     ),
     "DFE_ENGINE_TLS_ALLOW_WEAK": (
-        "DFE_ENGINE_TLS_ALLOW_WEAK is removed: no TLS profile goes below TLS 1.2. Delete it. "
-        "A peer with no TLS 1.3 needs scalo's tls.profiles.standard.allow_tls12"
+        "DFE_ENGINE_TLS_ALLOW_WEAK is removed: no TLS profile goes below TLS 1.3. Delete it. "
+        "A peer with TLS 1.2 only takes an exception with versions: tls12 in "
+        "DFE_ENGINE_TLS_EXCEPTIONS"
     ),
 }
+
+
+class TlsExceptionSettings(BaseModel):
+    """What one peer needs beyond scalo's ``cnsa2`` profile, in the shape of scalo's TLS exception.
+
+    An exception adds names after the profile's own and removes none. Each axis takes one
+    name, a comma-separated string or a list. ``versions: tls12`` and
+    ``signatures: public_pki`` are scalo's presets, and the other names are IANA's or
+    OpenSSL's.
+
+    Attributes:
+        name: Letters, digits, ``.``, ``_`` and ``-``, at most 63. Labels the exception in
+            scalo's startup log line.
+        reason: Why this peer can't do ``cnsa2``, logged with the name.
+        versions: TLS versions to add, such as ``tls12``.
+        ciphers: Cipher suites to add.
+        groups: Key-exchange groups to add, such as ``x25519`` or ``secp256r1``.
+        signatures: Signature schemes to add, such as ``public_pki``.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str
+    reason: str
+    versions: str | int | list[str | int] = Field(default_factory=list)
+    ciphers: str | int | list[str | int] = Field(default_factory=list)
+    groups: str | int | list[str | int] = Field(default_factory=list)
+    signatures: str | int | list[str | int] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _scalo_takes_it(self) -> Self:
+        # scalo's constructor is the one check of name, reason and a widening of nothing.
+        self.to_scalo()
+        return self
+
+    def to_scalo(self) -> TlsException:
+        """Return the exception as scalo's ``TlsException``."""
+        return TlsException(
+            self.name,
+            self.reason,
+            versions=self.versions,
+            ciphers=self.ciphers,
+            groups=self.groups,
+            signatures=self.signatures,
+        )
+
+
+def _profile_named(value: object) -> object:
+    """Read a profile name through scalo, so a retired one fails with scalo's migration message."""
+    return CryptoProfile(value) if isinstance(value, str) else value
+
+
+# The outbound connections whose peer an operator names, each a key of DFESettings.tls_exceptions.
+TlsConnection = Literal[
+    "oidc",
+    "kubernetes",
+    "forge",
+    "hyperdx",
+    "registry",
+    "synthetic-stream",
+    "admin-links",
+    "storage",
+]
 
 
 class ClickHouseCloudSettings(BaseModel):
@@ -2024,7 +2089,8 @@ class ApiTlsSettings(BaseModel):
     and plain HTTP when neither is.
 
     Attributes:
-        profile: scalo TLS profile of the listener (DFE_ENGINE_API_TLS_PROFILE).
+        profile: scalo TLS profile of the listener, cnsa2 or cnsa2-strict
+            (DFE_ENGINE_API_TLS_PROFILE).
         cert_file: PEM certificate chain, leaf first (DFE_ENGINE_API_TLS_CERT_FILE).
         key_file: PEM private key (DFE_ENGINE_API_TLS_KEY_FILE).
         ca_files: PEM CA files a client certificate must chain to
@@ -2032,11 +2098,22 @@ class ApiTlsSettings(BaseModel):
         client_auth: none, optional or required (DFE_ENGINE_API_TLS_CLIENT_AUTH).
     """
 
-    profile: CryptoProfile = Field(default=CryptoProfile.STANDARD)
+    profile: CryptoProfile = Field(default=CryptoProfile.DEFAULT)
     cert_file: str | None = Field(default=None)
     key_file: str | None = Field(default=None)
     ca_files: list[str] = Field(default_factory=list)
     client_auth: Literal["none", "optional", "required"] = Field(default="none")
+
+    @field_validator("profile", mode="before")
+    @classmethod
+    def _named(cls, value: object) -> object:
+        return _profile_named(value)
+
+    @field_validator("profile")
+    @classmethod
+    def _serves(cls, value: CryptoProfile) -> CryptoProfile:
+        value.for_server()
+        return value
 
     @model_validator(mode="after")
     def _complete(self) -> ApiTlsSettings:
@@ -2237,6 +2314,10 @@ class SecretsSettings(BaseModel):
     tags: dict[str, str] = Field(
         default_factory=dict, description="aws tags every secret the engine creates carries"
     )
+    tls_exception: TlsExceptionSettings | None = Field(
+        default=None,
+        description="what the openbao/vault server needs beyond cnsa2, such as an RSA certificate",
+    )
 
     @field_validator("tags", mode="before")
     @classmethod
@@ -2264,6 +2345,11 @@ class SecretsSettings(BaseModel):
     def _check_provider(self) -> SecretsSettings:
         if self.provider == "aws":
             self._check_aws()
+        if self.tls_exception is not None and self.provider not in ("openbao", "vault"):
+            raise ValueError(
+                "DFE_ENGINE_SECRETS_TLS_EXCEPTION applies to the openbao and vault providers, "
+                f"and the provider is {self.provider}"
+            )
         return self
 
     def _check_aws(self) -> None:
@@ -2506,11 +2592,24 @@ class DFESettings(BaseModel):
         ),
     )
     crypto_profile: CryptoProfile = Field(
-        default=CryptoProfile.STANDARD,
+        default=CryptoProfile.DEFAULT,
         description=(
-            "TLS profile of the engine's outbound HTTPS clients: the OIDC providers and "
-            "the Argo refresh. scalo's standard (default), cnsa2 or cnsa2-strict. Every "
-            "profile verifies the peer certificate. DFE_ENGINE_CRYPTO_PROFILE."
+            "TLS profile of the engine's outbound HTTPS clients: scalo's cnsa2 (default), "
+            "cnsa2-strict, which takes no exception, or public-web, which only a client "
+            "uses. A peer that can't do cnsa2 takes a named exception in tls_exceptions. "
+            "The Google, Entra and Okta providers, Valhalla and ClickHouse Cloud run cnsa2 "
+            "with the public-rest exception whatever this says, and so do GitHub's API and "
+            "registry unless tls_exceptions names one. Every profile verifies the peer "
+            "certificate. DFE_ENGINE_CRYPTO_PROFILE."
+        ),
+    )
+    tls_exceptions: dict[TlsConnection, TlsExceptionSettings] = Field(
+        default_factory=dict,
+        description=(
+            "What the peer of one outbound connection needs beyond crypto_profile, keyed by "
+            "connection: oidc, kubernetes, forge, hyperdx, registry, synthetic-stream, "
+            "admin-links or storage. Each value is a name, a reason and the versions, ciphers, "
+            "groups and signatures it adds. DFE_ENGINE_TLS_EXCEPTIONS, a JSON object."
         ),
     )
     feature_flags: dict[str, bool] = Field(
@@ -2529,6 +2628,11 @@ class DFESettings(BaseModel):
             "(seed-admin). DFE_ENGINE_E2E_SERVER. Refused in a production posture."
         ),
     )
+
+    @field_validator("crypto_profile", mode="before")
+    @classmethod
+    def _crypto_profile_named(cls, value: object) -> object:
+        return _profile_named(value)
 
     @field_validator("feature_flags", mode="before")
     @classmethod
@@ -2559,6 +2663,27 @@ class DFESettings(BaseModel):
             The configured value, or False when the key is absent.
         """
         return self.feature_flags.get(name, False)
+
+    def outbound_tls(self, connection: TlsConnection) -> OutboundTls:
+        """Return the TLS posture of one outbound connection.
+
+        Args:
+            connection: The connection, as a key of ``tls_exceptions``.
+
+        Returns:
+            ``crypto_profile`` and the exception an operator set for the connection, if any.
+        """
+        configured = self.tls_exceptions.get(connection)
+        return OutboundTls(self.crypto_profile, configured.to_scalo() if configured else None)
+
+    @model_validator(mode="after")
+    def _exceptions_widen_the_profile(self) -> DFESettings:
+        for connection, configured in self.tls_exceptions.items():
+            try:
+                widen(self.crypto_profile, configured.to_scalo())
+            except ValueError as exc:
+                raise ValueError(f"DFE_ENGINE_TLS_EXCEPTIONS {connection}: {exc}") from exc
+        return self
 
     @model_validator(mode="after")
     def _a_bus_needs_a_broker(self) -> DFESettings:
@@ -2956,6 +3081,8 @@ _ENV_JSON_FIELDS = {
     "DFE_ENGINE_AUTH_SOURCE_PROVIDER_BINDINGS": "auth.source_provider_bindings",
     "DFE_ENGINE_AUTH_LOCAL_SEED_ACCOUNTS": "auth.local.seed_accounts",
     "DFE_ENGINE_FEATURE_FLAGS": "feature_flags",
+    "DFE_ENGINE_TLS_EXCEPTIONS": "tls_exceptions",
+    "DFE_ENGINE_SECRETS_TLS_EXCEPTION": "secrets.tls_exception",
     "DFE_ENGINE_ORGS_SEED_ORGS": "orgs.seed_orgs",
     "DFE_ENGINE_STACK_APP_VERSIONS": "stack_app_versions",
 }

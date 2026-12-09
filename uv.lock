@@ -553,7 +553,7 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0.4" },
     { name = "requests", specifier = ">=2.34.2" },
     { name = "ruamel-yaml", specifier = ">=0.19.1" },
-    { name = "scalo", extras = ["api", "cli", "expression", "http", "kafka", "metrics", "secrets-kubernetes"], specifier = ">=2.32.19,<3" },
+    { name = "scalo", extras = ["api", "cli", "expression", "http", "kafka", "metrics", "secrets-kubernetes"], specifier = ">=2.32.21,<3" },
     { name = "scim2-models", specifier = ">=0.6.12,<0.7" },
     { name = "sqlglot", specifier = ">=30.22.0" },
     { name = "sse-starlette", specifier = ">=3.4.5" },
@@ -1928,7 +1928,7 @@ wheels = [
 
 [[package]]
 name = "scalo"
-version = "2.32.19"
+version = "2.32.21"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -1940,18 +1940,21 @@ dependencies = [
     { name = "mergedeep" },
     { name = "python-dotenv" },
     { name = "pyyaml" },
+    { name = "rich" },
     { name = "tomli-w" },
     { name = "typer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/95/fa/2812ee7f7993a0788a86436bdc7c92fc121171f893e3dceca775ba40d640/scalo-2.32.19.tar.gz", hash = "sha256:9e25ead554cd49615b56953f6aae3bd7ad41376a0f4cecd22f42fbcb18dad1ba", size = 518737, upload-time = "2026-12-08T12:43:27.576Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/25/35/773f092fc1e6dac4e09cb275a54717f7d23a127085a27a52b232736d8c4c/scalo-2.32.21.tar.gz", hash = "sha256:bf0c24a774465b6bacd704a7ef73cf1f5941f400e1a84ef0581c292867946518", size = 540152, upload-time = "2026-12-09T00:29:25.588Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1a/fd/bcb11d2bcf9faffdad6d4eaab1fb9f7585618c1507862394f7d0c125b213/scalo-2.32.19-py3-none-any.whl", hash = "sha256:7ac1dd9fd49f91395f0069faf3b422314b9228cdd0b961cfa97f72e8236aa962", size = 610034, upload-time = "2026-12-08T12:43:25.806Z" },
+    { url = "https://files.pythonhosted.org/packages/54/af/94d7b466e5bf28150dabf45a209ea0404f24ce3d4a3ed956d3d6a125b3cf/scalo-2.32.21-py3-none-any.whl", hash = "sha256:0bb38b1f6d5bda4ba37849881ba7c9d526b985a24263f9f71bb7fd1a609cc3b2", size = 633542, upload-time = "2026-12-09T00:29:22.744Z" },
 ]
 
 [package.optional-dependencies]
 api = [
     { name = "fastapi" },
     { name = "pydantic" },
+    { name = "pydantic-core" },
+    { name = "starlette" },
 ]
 cli = [
     { name = "jmespath" },

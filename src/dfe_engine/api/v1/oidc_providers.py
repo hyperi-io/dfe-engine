@@ -870,7 +870,7 @@ async def _refresh_rp(request: Request) -> None:
             directory_deadline_seconds=(
                 request.app.state.settings.auth.oidc_login_directory_deadline_seconds
             ),
-            crypto_profile=request.app.state.settings.crypto_profile,
+            tls=request.app.state.settings.outbound_tls("oidc"),
         )
     )
 
@@ -1471,8 +1471,11 @@ async def verify_login_config(
         url = f"{provider.issuer.rstrip('/')}/.well-known/openid-configuration"
         from scalo.http import AsyncHttpClient
 
+        from dfe_engine.auth.oidc.rp import provider_tls
+
+        tls = provider_tls(provider, request.app.state.settings.outbound_tls("oidc"))
         try:
-            async with AsyncHttpClient() as client:
+            async with AsyncHttpClient(**tls.http_kwargs()) as client:
                 response = await client.get(url)
                 data = response.json()
             missing = [

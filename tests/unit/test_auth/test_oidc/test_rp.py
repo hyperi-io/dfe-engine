@@ -138,39 +138,56 @@ class TestFillFromUserinfoEndpoint:
         assert claims == case["expected_claims"]
 
 
+P256_IDP = (
+    '{"oidc": {"name": "p256-idp", "reason": "the IdP serves a P-256 chain on P-256 only", '
+    '"signatures": "public_pki", "groups": "secp256r1"}}'
+)
+
+
 class TestProviderTls:
-    """Every provider call goes out on the TLS profile the settings name."""
+    """Every provider call goes out on the TLS posture its type and the settings name."""
 
     @pytest.mark.parametrize(
-        ("profile", "takes_p256"),
-        [(None, True), ("standard", True), ("cnsa2", False)],
+        ("provider_type", "exceptions", "group", "reaches"),
+        [
+            ("generic", None, "prime256v1", False),
+            ("generic", None, "x25519", False),
+            ("generic", P256_IDP, "prime256v1", True),
+            ("generic", P256_IDP, "x25519", False),
+            # Google, Entra and Okta take public-rest: public CA chains and X25519, never P-256.
+            ("google", None, "x25519", True),
+            ("entra_id", None, "x25519", True),
+            ("okta", None, "x25519", True),
+            ("google", None, "prime256v1", False),
+        ],
     )
-    def test_the_provider_client_takes_the_settings_profile(
-        self, tmp_path, monkeypatch, profile, takes_p256
+    def test_the_provider_client_takes_its_type_and_the_settings_exception(
+        self, tmp_path, monkeypatch, provider_type, exceptions, group, reaches
     ):
         monkeypatch.delenv("DFE_ENGINE_CRYPTO_PROFILE", raising=False)
-        if profile is not None:
-            monkeypatch.setenv("DFE_ENGINE_CRYPTO_PROFILE", profile)
+        monkeypatch.delenv("DFE_ENGINE_TLS_EXCEPTIONS", raising=False)
+        if exceptions is not None:
+            monkeypatch.setenv("DFE_ENGINE_TLS_EXCEPTIONS", exceptions)
         settings = load_settings()
         registry = OIDCProviderRegistry(tmp_path / "oidc")
-        registry.create("corp-sso", OIDCProvider(type="generic", issuer="https://sso.example.com"))
+        registry.create(
+            "corp-sso", OIDCProvider(type=provider_type, issuer="https://sso.example.com")
+        )
 
-        rp = build_relying_party(registry, crypto_profile=settings.crypto_profile)
+        rp = build_relying_party(registry, tls=settings.outbound_tls("oidc"))
 
         assert rp is not None
-        session = rp._client("corp-sso")._get_oauth_client()
-        context = session._transport._pool._ssl_context
+        context = rp._client("corp-sso")._get_oauth_client()._transport._pool._ssl_context
         assert (context.minimum_version, context.verify_mode) == (
             ssl.TLSVersion.TLSv1_3,
             ssl.CERT_REQUIRED,
         )
-        # standard takes a server with only P-256, and cnsa2 refuses it.
         pki = mint_pki(tmp_path, p256=True)
         context.load_verify_locations(cafile=pki.ca_file)
         server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         server.load_cert_chain(pki.server_cert, pki.server_key)
-        server.set_groups("prime256v1")
-        if takes_p256:
+        server.set_groups(group)
+        if reaches:
             assert handshake(context, server) == "TLSv1.3"
         else:
             with pytest.raises(ssl.SSLError):

@@ -2495,7 +2495,7 @@ def _argo_sync(request: Request, app: AppInstance) -> ArgoSync | None:
         app.application_name,
         transport=getattr(state, "argo_transport", None),
         service_account=getattr(state, "argo_service_account", argo_refresh.SERVICE_ACCOUNT),
-        crypto_profile=state.settings.crypto_profile,
+        tls=state.settings.outbound_tls("kubernetes"),
     )
     if body is None:
         return None

@@ -25,6 +25,7 @@ Usage::
 
 import functools
 import json
+import ssl
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -61,8 +62,11 @@ from dfe_engine.http_errors import (
     http_failure_message,
     provider_error_code,
 )
+from dfe_engine.outbound_tls import PUBLIC_SAAS
 
 if TYPE_CHECKING:
+    from requests.adapters import _HostParams, _PoolKwargs
+
     from dfe_engine.auth.oidc.models import OIDCProvider
     from dfe_engine.secrets import DfeSecrets
 
@@ -167,13 +171,40 @@ class _EntraHttpClient:
         return response
 
 
+class _ScaloTlsAdapter(HTTPAdapter):
+    """An HTTPS adapter that handshakes with one scalo ``SSLContext`` in place of requests' own."""
+
+    def __init__(self, context: ssl.SSLContext, **kwargs: Any) -> None:
+        """Handshake with ``context``. ``kwargs`` go to :class:`HTTPAdapter`."""
+        self._context = context
+        super().__init__(**kwargs)
+
+    def build_connection_pool_key_attributes(
+        self,
+        request: requests.PreparedRequest,
+        verify: bool | str,
+        cert: str | tuple[str, str] | None = None,
+    ) -> tuple[_HostParams, _PoolKwargs]:
+        """Return requests' pool key with the scalo context as its only trust setting."""
+        host_params, pool_kwargs = super().build_connection_pool_key_attributes(
+            request, verify, cert
+        )
+        pool_kwargs.pop("ca_certs", None)
+        pool_kwargs.pop("ca_cert_dir", None)
+        pool_kwargs["cert_reqs"] = "CERT_REQUIRED"
+        pool_kwargs["ssl_context"] = self._context
+        return host_params, pool_kwargs
+
+
 def _new_http_client() -> _EntraHttpClient:
     """A client for one MSAL application, retrying once as MSAL's own default client does.
 
-    The Entra authority is always https, so only https gets the retrying adapter.
+    The Entra authority is always https, so only https is mounted, on scalo's ``cnsa2``
+    with the ``public-rest`` exception like the adapter's Graph calls.
     """
     session = requests.Session()
-    session.mount("https://", HTTPAdapter(max_retries=1))
+    context = PUBLIC_SAAS.context(connection="entra")
+    session.mount("https://", _ScaloTlsAdapter(context, max_retries=1))
     return _EntraHttpClient(session)
 
 
@@ -304,7 +335,7 @@ class EntraAdapter(OIDCGroupAdapter):
 
         groups: list[GroupInfo] = []
         headers = {"Authorization": f"Bearer {token}"}
-        async with AsyncHttpClient() as client:
+        async with AsyncHttpClient(**PUBLIC_SAAS.http_kwargs()) as client:
             for _page in range(self.MAX_LOGIN_PAGES):
                 try:
                     response = await client.get(url, headers=headers)
@@ -407,7 +438,7 @@ class EntraAdapter(OIDCGroupAdapter):
             f"?$select=id,displayName,mail,description&$top={self._PAGE_SIZE}"
         )
 
-        async with AsyncHttpClient() as client:
+        async with AsyncHttpClient(**PUBLIC_SAAS.http_kwargs()) as client:
             for _page in range(self.MAX_LISTING_PAGES):
                 response = await client.get(url, headers=headers)
                 data = response.json()
@@ -470,7 +501,7 @@ class EntraAdapter(OIDCGroupAdapter):
         url = f"{self.GRAPH_BASE}/groups?$top=1&$select=id"
         headers = {"Authorization": f"Bearer {token}"}
 
-        async with AsyncHttpClient() as client:
+        async with AsyncHttpClient(**PUBLIC_SAAS.http_kwargs()) as client:
             try:
                 response = await client.get(url, headers=headers)
                 data = response.json()

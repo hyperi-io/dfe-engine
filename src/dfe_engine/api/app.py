@@ -216,7 +216,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     try:
         from dfe_engine.gitcrud.forge import build_forge
 
-        app.state.forge = build_forge(settings.gitops) if gitcrud is not None else None
+        app.state.forge = (
+            build_forge(settings.gitops, settings.outbound_tls("forge"))
+            if gitcrud is not None
+            else None
+        )
     except Exception as exc:  # never let forge setup break app startup
         logger.warning("gitops review-PR forge unavailable", error=str(exc))
         app.state.forge = None
@@ -493,7 +497,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     # The one entry point for secrets the engine mints - OIDC provider credentials and
     # sigma provider tokens resolve through it, never through a backend SDK.
     app.state.dfe_secrets = build_secrets(settings.secrets)
-    app.state.bearer_mirror = build_secret_mirror(settings.ingest.bearer_secret)
+    app.state.bearer_mirror = build_secret_mirror(
+        settings.ingest.bearer_secret, settings.outbound_tls("kubernetes").exception
+    )
     _keep_bearer_tokens_in_step(app)
 
     from dfe_engine.governance import PolicyStore
@@ -525,7 +531,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         secrets=app.state.dfe_secrets,
         metrics=app.state.oidc_login_metrics,
         directory_deadline_seconds=settings.auth.oidc_login_directory_deadline_seconds,
-        crypto_profile=settings.crypto_profile,
+        tls=settings.outbound_tls("oidc"),
     )
 
     # Bootstrap HyperDX client (optional)
@@ -538,6 +544,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         app.state.hyperdx_client = HyperDXClient(
             base_url=settings.hyperdx.base_url,
             token_provider=token_source.token,
+            tls=settings.outbound_tls("hyperdx"),
         )
         logger.info("HyperDX client initialized", base_url=settings.hyperdx.base_url)
 
@@ -666,7 +673,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     from dfe_engine.synthetic_data.service import SyntheticDataService, own_receiver_hosts
 
     app.state.synthetic_data = SyntheticDataService(
-        settings.synthetic_data, own_receivers=own_receiver_hosts(settings)
+        settings.synthetic_data,
+        own_receivers=own_receiver_hosts(settings),
+        tls=settings.outbound_tls("synthetic-stream"),
     )
     # Standing demo streams - only when an operator configured autostart.
     app.state.synthetic_autostart = start_autostart(
@@ -952,7 +961,8 @@ def create_app(
     from dfe_engine.admin_links import AdminLinkMetrics, AdminLinks, parse_links
 
     app.state.admin_links = AdminLinks(
-        parse_links(settings.deployment.admin_links, AdminLinkMetrics(metrics_manager))
+        parse_links(settings.deployment.admin_links, AdminLinkMetrics(metrics_manager)),
+        tls=settings.outbound_tls("admin-links"),
     )
 
     # Core-resource write guard (register before CORS so 409 responses still get CORS headers)
