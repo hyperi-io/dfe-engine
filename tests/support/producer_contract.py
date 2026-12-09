@@ -104,13 +104,13 @@ class ProducerFile:
 # release, never to a branch: a branch compares against whatever merged last.
 DFE_LOADER = Producer(
     repo="dfe-loader",
-    ref="v1.18.77",
+    ref="v1.18.78-rc.2",
     dir_env="DFE_LOADER_DIR",
     files=("src/config/pipeline.rs", "docs/config-schema.json"),
 )
 DFE_RECEIVER = Producer(
     repo="dfe-receiver",
-    ref="v1.15.73",
+    ref="v1.15.74-rc.3",
     dir_env="DFE_RECEIVER_DIR",
     files=("docs/config-schema.json",),
 )
@@ -122,19 +122,19 @@ SCALO_RS = Producer(
 )
 DFE_TRANSFORM_VRL = Producer(
     repo="dfe-transform-vrl",
-    ref="v1.1.52",
+    ref="v1.1.53-rc.3",
     dir_env="DFE_TRANSFORM_VRL_DIR",
     files=("docs/config-schema.json",),
 )
 DFE_TRANSFORM_VECTOR = Producer(
     repo="dfe-transform-vector",
-    ref="v1.0.69",
+    ref="v1.0.70-rc.3",
     dir_env="DFE_TRANSFORM_VECTOR_DIR",
     files=("docs/config-schema.json",),
 )
 DFE_DEPLOY = Producer(
     repo="dfe-deploy",
-    ref="v1.0.46",
+    ref="v1.0.48",
     dir_env="DFE_DEPLOY_DIR",
     files=(
         "governance/actions/hunts-pause.yaml",

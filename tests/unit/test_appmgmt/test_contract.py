@@ -60,12 +60,12 @@ HOLDING_BLOCKS = [
 # What each app's contract flattens to. Asserted exactly: these move only when an
 # app changes its own config or the flattener changes what it counts as an option.
 LEAF_COUNTS = {
-    "dfe-receiver": 352,
-    "dfe-loader": 198,
-    "dfe-archiver": 95,
+    "dfe-receiver": 432,
+    "dfe-loader": 228,
+    "dfe-archiver": 133,
     "dfe-fetcher": 367,
-    "dfe-transform-vrl": 73,
-    "dfe-transform-vector": 95,
+    "dfe-transform-vrl": 117,
+    "dfe-transform-vector": 143,
 }
 
 APPS = sorted(LEAF_COUNTS)
@@ -431,6 +431,7 @@ class TestProvenance:
         assert {
             "config.transport",
             "config.grpc.listen",
+            "config.grpc.allow_insecure_transport",
             "config.kafka.brokers",
             "config.kafka.tls.enabled",
             "config.kafka.tls.trust",
@@ -443,6 +444,9 @@ class TestProvenance:
             "config.clickhouse.username",
             "config.clickhouse.password",
             "config.clickhouse.protocol",
+            "config.clickhouse.tls.enabled",
+            "config.clickhouse.tls.profile",
+            "config.clickhouse.tls.ca_paths",
             "config.routing.dlq.topic",
             "config.routing.dlq.mode",
         } == derived
@@ -569,6 +573,8 @@ class TestProvenance:
         assert {
             "config.transport",
             "config.grpc.listen",
+            "config.grpc.allow_insecure_transport",
+            "config.archive.allow_insecure_transport",
             "config.kafka.brokers",
             "config.kafka.security_protocol",
             "config.kafka.sasl_username",
@@ -671,6 +677,7 @@ class TestProvenance:
             "config.source.transport",
             "config.sink.transport",
             "config.source.listen",
+            "config.source.allow_insecure_transport",
             "config.source.brokers",
             "config.sink.brokers",
             "config.source.group_id",
