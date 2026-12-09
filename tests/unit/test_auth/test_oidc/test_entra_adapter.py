@@ -156,7 +156,7 @@ class TestTestConnectionCredentialState:
         adapter = EntraAdapter(_make_provider())
         # MSAL pins an https authority at login.microsoftonline.com, so Entra's refusal
         # cannot come from a loopback server: it arrives as the token call returning None.
-        adapter._get_token = lambda: None  # ty: ignore[invalid-assignment]  # the test replaces this adapter's token fetch
+        adapter._get_token = lambda: None
 
         success, message = await adapter.test_connection()
 
@@ -420,6 +420,22 @@ class TestEntraTokenRequest:
 
         assert transport.token_timeouts == [entra_module._MSAL_TIMEOUT_SECONDS]
 
+    def test_a_token_request_handshakes_on_scalo_tls(self):
+        """MSAL talks to Entra through requests, which would otherwise use its own default context."""
+        session = entra_module._new_http_client()._session
+        adapter = session.get_adapter("https://login.microsoftonline.com/")
+        assert isinstance(adapter, entra_module._ScaloTlsAdapter)
+        request = requests.Request("POST", "https://login.microsoftonline.com/t/oauth2/v2.0/token")
+
+        _, pool_kwargs = adapter.build_connection_pool_key_attributes(request.prepare(), True)
+
+        context = pool_kwargs["ssl_context"]
+        expected = entra_module.PUBLIC_SAAS.context(connection="entra")
+        assert context.minimum_version == expected.minimum_version
+        assert context.get_ciphers() == expected.get_ciphers()
+        assert not {"ca_certs", "ca_cert_dir"} & pool_kwargs.keys()
+        assert pool_kwargs["cert_reqs"] == "CERT_REQUIRED"
+
     async def test_a_slow_token_request_does_not_block_the_event_loop(
         self, canned_entra, entra_credentials, graph
     ):
@@ -497,7 +513,7 @@ def _overage_adapter(
     """An Entra adapter reading Graph at *server*; *app_token* stands in for the client-credentials token."""
     adapter = EntraAdapter(_make_provider(), access_token=token)
     adapter.GRAPH_BASE = server.base_url
-    adapter._get_token = lambda: app_token  # ty: ignore[invalid-assignment]  # the test replaces this adapter's token fetch
+    adapter._get_token = lambda: app_token
     return adapter
 
 
