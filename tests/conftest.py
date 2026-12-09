@@ -19,7 +19,12 @@ Run examples:
     hyperi-ci run test                      # Parallel, workers sized from free CPU and memory
 """
 
+import faulthandler
 import os
+import sys
+import time
+from collections.abc import Generator
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -157,8 +162,15 @@ except ImportError:  # stamina ships with scalo[http], skip if absent
     pass
 
 
+# pytest-timeout's timer is a Python thread: it can't fire while a C call holds the GIL,
+# and a failed setup or call cancels it before teardown. A C watchdog covers both.
+_WATCHDOG_MARGIN = 60.0
+_WATCHDOG_FD = pytest.StashKey[int]()
+_WATCHDOG_DEADLINE = pytest.StashKey[float]()
+
+
 def pytest_configure(config: pytest.Config) -> None:
-    """Cap the HTTP client loggers.
+    """Cap the HTTP client loggers, and keep the stderr the watchdog writes to.
 
     ``log_cli_level`` prints INFO, so without the engine's cap every request URL a
     test sends, a user's login in a directory lookup included, lands in the run's log.
@@ -166,6 +178,43 @@ def pytest_configure(config: pytest.Config) -> None:
     from dfe_engine.api import cap_http_client_loggers
 
     cap_http_client_loggers()
+    # Output capture redirects stderr during a test, and a dump into it dies with the worker.
+    capture = config.pluginmanager.getplugin("capturemanager")
+    with capture.global_and_fixture_disabled() if capture else nullcontext():
+        config.stash[_WATCHDOG_FD] = os.dup(sys.stderr.fileno())
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    """Close the watchdog's stderr."""
+    if _WATCHDOG_FD in config.stash:
+        os.close(config.stash[_WATCHDOG_FD])
+
+
+def _arm_watchdog(config: pytest.Config, deadline: float) -> None:
+    """Arm faulthandler to exit the worker with every thread's stack at ``deadline``."""
+    seconds = max(deadline - time.monotonic(), 1.0)
+    faulthandler.dump_traceback_later(seconds, exit=True, file=config.stash[_WATCHDOG_FD])
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_timeout_set_timer(item: pytest.Item, settings) -> None:
+    """Arm the watchdog wherever pytest-timeout arms its timer, a margin past the item's timeout."""
+    deadline = time.monotonic() + settings.timeout + _WATCHDOG_MARGIN
+    item.stash[_WATCHDOG_DEADLINE] = deadline
+    _arm_watchdog(item.config, deadline)
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_teardown(item: pytest.Item) -> Generator[None]:
+    """Re-arm the watchdog over teardown, which a failed setup or call leaves unguarded."""
+    deadline = item.stash.get(_WATCHDOG_DEADLINE, None)
+    if deadline is None:
+        return (yield)
+    _arm_watchdog(item.config, max(deadline, time.monotonic() + _WATCHDOG_MARGIN))
+    try:
+        return (yield)
+    finally:
+        faulthandler.cancel_dump_traceback_later()
 
 
 def pytest_collection_modifyitems(config, items):

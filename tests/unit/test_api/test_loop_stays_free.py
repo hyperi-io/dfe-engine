@@ -17,7 +17,7 @@ import ast
 import inspect
 import textwrap
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from typing import Any
 
@@ -48,6 +48,7 @@ from dfe_engine.api.v1 import (
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.source import catalogue as source_catalogue_module
 from tests.support.reauth import waive_reauth
+from tests.support.threads import join_or_fail
 
 from .test_e2e_server import (
     _ADMIN_OWN_PASSWORD,
@@ -62,6 +63,8 @@ _WAIT_SECONDS = 10.0
 _PROBE_SECONDS = 5.0
 # A write that ran beside the parked one would touch the repo well inside this.
 _MUST_NOT_HAPPEN_SECONDS = 0.5
+# The app's shutdown waits for every request in flight, so one that never ends fails here.
+_SHUTDOWN_SECONDS = 30.0
 
 _VRL = "/api/v1/apps/dfe-transform-vrl/seedsource"
 _RECEIVER = "/api/v1/apps/dfe-receiver/default"
@@ -130,17 +133,23 @@ def seeded(tmp_path):
             )
         )
     )
+    app_running = ExitStack()
     try:
-        with TestClient(app, raise_server_exceptions=False) as client:
-            for script in (
-                "seed_source_with_transform",
-                "seed_library_artefact",
-                "seed_app_scaling_state",
-            ):
-                _seed(client, script)
-            yield client, _admin(client)
+        client = app_running.enter_context(TestClient(app, raise_server_exceptions=False))
+        for script in (
+            "seed_source_with_transform",
+            "seed_library_artefact",
+            "seed_app_scaling_state",
+        ):
+            _seed(client, script)
+        yield client, _admin(client)
     finally:
-        _registries.clear()
+        shutdown = threading.Thread(target=app_running.close, name="app-shutdown", daemon=True)
+        shutdown.start()
+        try:
+            join_or_fail(shutdown, seconds=_SHUTDOWN_SECONDS)
+        finally:
+            _registries.clear()
 
 
 def _assert_the_loop_answers(
@@ -162,8 +171,8 @@ def _assert_the_loop_answers(
     def probe() -> None:
         answered.append(client.get(probe_path, headers=headers).status_code)
 
-    worker = threading.Thread(target=call, daemon=True)
-    prober = threading.Thread(target=probe, daemon=True)
+    worker = threading.Thread(target=call, name=f"{method} {path}", daemon=True)
+    prober = threading.Thread(target=probe, name=f"GET {probe_path}", daemon=True)
     worker.start()
     try:
         assert park.entered.wait(timeout=_WAIT_SECONDS), f"{method} {path} never reached the park"
@@ -173,9 +182,7 @@ def _assert_the_loop_answers(
         assert handled == []
     finally:
         park.release.set()
-        worker.join(timeout=_WAIT_SECONDS)
-        if prober.is_alive():
-            prober.join(timeout=_WAIT_SECONDS)
+        join_or_fail(worker, prober, seconds=_WAIT_SECONDS)
     assert len(handled) == 1
     return handled[0]
 
@@ -365,11 +372,13 @@ class TestWritesTakeTurns:
         first = threading.Thread(
             target=send,
             args=("first", "PUT", "/api/v1/gitops/auto-merge", {"enabled": True}),
+            name="first write",
             daemon=True,
         )
         second = threading.Thread(
             target=send,
             args=("second", "PUT", _CH_REPLICAS, {"value": 5}),
+            name="second write",
             daemon=True,
         )
         first.start()
@@ -382,8 +391,7 @@ class TestWritesTakeTurns:
             assert client.get("/api/v1/apps", headers=headers).status_code == 200
         finally:
             park.release.set()
-            first.join(timeout=_WAIT_SECONDS)
-            second.join(timeout=_WAIT_SECONDS)
+            join_or_fail(first, second, seconds=_WAIT_SECONDS)
 
         assert results == {"first": 200, "second": 200}
         assert _sample(manager.metrics_text, WRITES_HELD, {"method": "PUT"}) == 1
