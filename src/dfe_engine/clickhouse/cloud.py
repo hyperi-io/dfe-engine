@@ -31,6 +31,7 @@ from typing import Any
 
 from scalo.logger import logger
 
+from ..outbound_tls import PUBLIC_SAAS
 from ..settings import ClickHouseCloudSettings
 
 _RUNNING = "running"
@@ -130,6 +131,7 @@ class CloudService:
             timeout=self._timeout,
             retries=self._attempts - 1,
             auth=(self._config.api_key_id, self._config.api_key_secret),
+            **PUBLIC_SAAS.http_kwargs(),
         )
 
     def _get(self, path: str) -> dict:

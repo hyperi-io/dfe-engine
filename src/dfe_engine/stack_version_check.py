@@ -19,6 +19,7 @@ import threading
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from scalo.config import settings as scalo_settings
 from scalo.logger import logger
 from scalo.version_check import check_on_startup
 from scalo.version_check.checker import VersionCheckConfig
@@ -26,9 +27,11 @@ from scalo.version_check.checker import VersionCheckConfig
 from dfe_engine.appmgmt import instances
 from dfe_engine.appmgmt.scaling import DeployTarget
 from dfe_engine.gitops.pins import component_overrides, load_pins
+from dfe_engine.outbound_tls import PUBLIC_REST, exception_config
 
 ENGINE_PRODUCT = "dfe-engine"
 RELEASES_CHECK_URL = "https://releases.hyperi.io/api/v1/check"
+TLS_EXCEPTION_KEY = "version_check.tls.exception"
 
 _LEADING_V = re.compile(r"^v(?=\d)")
 
@@ -37,8 +40,11 @@ def engine_check_config() -> VersionCheckConfig:
     """Return the cascade's release-check keys over the releases endpoint, as a new object.
 
     A new one each call: ``check_on_startup`` writes the product and version into it
-    and its thread reads them later.
+    and its thread reads them later. The releases endpoint is public SaaS, so
+    ``version_check.tls.exception`` defaults to ``public-rest`` unless a config layer sets one.
     """
+    if scalo_settings.get(TLS_EXCEPTION_KEY, None) is None:
+        scalo_settings.set(TLS_EXCEPTION_KEY, exception_config(PUBLIC_REST))
     return VersionCheckConfig.from_cascade_or(api_url=RELEASES_CHECK_URL)
 
 

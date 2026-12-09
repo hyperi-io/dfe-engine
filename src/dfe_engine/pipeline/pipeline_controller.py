@@ -245,7 +245,9 @@ class PipelineBuilderController:
             )
 
         # Get storage backend with auto-detection
-        backend = get_storage_backend(repo_url, username=username, password=password)
+        backend = get_storage_backend(
+            repo_url, username=username, password=password, tls=settings.outbound_tls("storage")
+        )
 
         # Build remote path and local destination
         remote_file = f"artefacts-{version}.zip"

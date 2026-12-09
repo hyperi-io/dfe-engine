@@ -31,6 +31,8 @@ from ruamel.yaml import YAML, YAMLError
 from scalo.http import HttpClient
 from scalo.logger import logger
 
+from dfe_engine.outbound_tls import OutboundTls
+
 _SEMVER = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$")
 _CHALLENGE_PARAM = re.compile(r'(\w+)="([^"]*)"')
 _MANIFEST_LAYER = re.compile(r"^dfe-manifest-.+\.yaml$")
@@ -195,6 +197,7 @@ class RegistryReader:
         *,
         request_timeout_seconds: float,
         budget_seconds: float,
+        tls: OutboundTls = OutboundTls(),
     ) -> None:
         """Prepare a reader for ``host/path``. No request is sent until it is used.
 
@@ -202,6 +205,8 @@ class RegistryReader:
             repository: ``host/path``, e.g. ``ghcr.io/hyperi-io/dfe-stack-manifest``.
             request_timeout_seconds: Longest one request may take.
             budget_seconds: Longest the whole resolution may take.
+            tls: TLS posture of the registry connection. GHCR takes ``public-rest`` unless
+                it carries an exception.
         """
         self._base, self._path = _split_repository(repository)
         self._request_timeout = request_timeout_seconds
@@ -213,6 +218,7 @@ class RegistryReader:
             timeout=request_timeout_seconds,
             retries=0,
             follow_redirects=True,
+            **tls.for_url(self._base).http_kwargs(),
         )
 
     def __enter__(self) -> RegistryReader:
@@ -316,6 +322,7 @@ def resolve_stack(
     request_timeout_seconds: float,
     budget_seconds: float,
     stop: threading.Event | None = None,
+    tls: OutboundTls = OutboundTls(),
 ) -> str | None:
     """Return the newest published stack whose digests agree with ``images``, or None.
 
@@ -329,6 +336,7 @@ def resolve_stack(
         request_timeout_seconds: Longest one registry request may take.
         budget_seconds: Longest the whole resolution may take.
         stop: When set, the search ends before the next tag and returns None.
+        tls: TLS posture of the registry connection.
 
     Returns:
         The stack tag, or None when no published stack matches every image.
@@ -341,6 +349,7 @@ def resolve_stack(
         repository,
         request_timeout_seconds=request_timeout_seconds,
         budget_seconds=budget_seconds,
+        tls=tls,
     ) as reader:
         for tag in newest_first(reader.tags()):
             if stop is not None and stop.is_set():
@@ -389,6 +398,7 @@ async def resolve_into(
             request_timeout_seconds=settings.stack_resolve_request_timeout_seconds,
             budget_seconds=settings.stack_resolve_budget_seconds,
             stop=stop,
+            tls=settings.outbound_tls("registry"),
         )
     except asyncio.CancelledError:
         # The thread cannot be cancelled, so it is told to stop before its next tag.

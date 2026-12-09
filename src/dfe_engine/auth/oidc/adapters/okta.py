@@ -42,6 +42,7 @@ from dfe_engine.auth.oidc.credential_env import (
 )
 from dfe_engine.auth.oidc.models import GroupInfo
 from dfe_engine.http_errors import describe_http_error, http_failure_message
+from dfe_engine.outbound_tls import PUBLIC_SAAS
 
 
 class OktaAdapter(OIDCGroupAdapter):
@@ -72,7 +73,7 @@ class OktaAdapter(OIDCGroupAdapter):
 
         url: str | None = f"{base}/users/{directory_id}/groups?limit=200"
         try:
-            async with AsyncHttpClient() as client:
+            async with AsyncHttpClient(**PUBLIC_SAAS.http_kwargs()) as client:
                 groups: list[GroupInfo] = []
                 for _page in range(self.MAX_LOGIN_PAGES):
                     response = await client.get(url, headers=headers)
@@ -129,7 +130,7 @@ class OktaAdapter(OIDCGroupAdapter):
         groups: list[GroupInfo] = []
         url: str | None = f"{base}/groups?limit=200"
 
-        async with AsyncHttpClient() as client:
+        async with AsyncHttpClient(**PUBLIC_SAAS.http_kwargs()) as client:
             for _page in range(self.MAX_LISTING_PAGES):
                 response = await client.get(url, headers=headers)
                 data = response.json()
@@ -172,7 +173,7 @@ class OktaAdapter(OIDCGroupAdapter):
 
         url = f"{base}/groups?limit=1"
         try:
-            async with AsyncHttpClient() as client:
+            async with AsyncHttpClient(**PUBLIC_SAAS.http_kwargs()) as client:
                 response = await client.get(url, headers=headers)
                 data = response.json()
                 count = len(data) if isinstance(data, list) else 0

@@ -317,13 +317,10 @@ class TestEnvOverrides:
     @pytest.mark.parametrize(
         ("value", "expected"),
         [
-            (None, CryptoProfile.STANDARD),
-            ("standard", CryptoProfile.STANDARD),
+            (None, CryptoProfile.DEFAULT),
             ("cnsa2", CryptoProfile.CNSA2),
             ("cnsa2-strict", CryptoProfile.CNSA2_STRICT),
-            # scalo loads a retired name as its successor, with a warning.
-            ("prod", CryptoProfile.STANDARD),
-            ("highsec", CryptoProfile.CNSA2),
+            ("public-web", CryptoProfile.PUBLIC_WEB),
         ],
     )
     def test_crypto_profile_comes_from_the_environment(self, monkeypatch, value, expected):
@@ -332,11 +329,87 @@ class TestEnvOverrides:
             monkeypatch.setenv("DFE_ENGINE_CRYPTO_PROFILE", value)
         assert load_settings().crypto_profile is expected
 
-    @pytest.mark.parametrize("value", ["weak", "PROD", "high-sec", "fips"])
-    def test_crypto_profile_refuses_an_unknown_name(self, monkeypatch, value):
+    @pytest.mark.parametrize(
+        ("value", "message"),
+        [
+            ("standard", "retired"),
+            ("prod", "retired"),
+            ("highsec", "retired"),
+            ("weak", "unknown TLS profile"),
+            ("PROD", "unknown TLS profile"),
+            ("high-sec", "unknown TLS profile"),
+            ("fips", "FIPS 140-3"),
+        ],
+    )
+    def test_crypto_profile_refuses_a_retired_or_unknown_name(self, monkeypatch, value, message):
         monkeypatch.setenv("DFE_ENGINE_CRYPTO_PROFILE", value)
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError, match=message):
             load_settings()
+
+    def test_a_connection_takes_the_exception_the_environment_names(self, monkeypatch):
+        monkeypatch.setenv(
+            "DFE_ENGINE_TLS_EXCEPTIONS",
+            '{"oidc": {"name": "corp-idp", "reason": "RSA-2048 chain", '
+            '"signatures": ["public_pki"], "groups": "x25519"}}',
+        )
+        settings = load_settings()
+
+        posture = settings.outbound_tls("oidc")
+        assert posture.profile is CryptoProfile.DEFAULT
+        named = posture.exception
+        assert named is not None
+        assert (named.name, named.signatures, named.groups) == (
+            "corp-idp",
+            ("public_pki",),
+            ("x25519",),
+        )
+        assert settings.outbound_tls("forge").exception is None
+
+    @pytest.mark.parametrize(
+        ("value", "message"),
+        [
+            ('{"oidc": ', "not valid JSON"),
+            ('{"nowhere": {"name": "a", "reason": "b", "groups": "x25519"}}', "tls_exceptions"),
+            ('{"oidc": {"name": "a", "reason": "b", "groups": "x25519", "colour": 1}}', "colour"),
+            ('{"oidc": {"name": "a", "reason": "b"}}', "widens nothing"),
+            ('{"oidc": {"name": "a", "reason": " ", "groups": "x25519"}}', "reason"),
+            ('{"oidc": {"name": "none", "reason": "b", "groups": "x25519"}}', "reserved"),
+            ('{"oidc": {"name": "a", "reason": "b", "groups": "secp384r1"}}', "already in profile"),
+            ('{"oidc": {"name": "a", "reason": "b", "groups": "no-such-group"}}', "not one this"),
+        ],
+    )
+    def test_a_tls_exception_scalo_would_refuse_fails_the_load(self, monkeypatch, value, message):
+        monkeypatch.setenv("DFE_ENGINE_TLS_EXCEPTIONS", value)
+        with pytest.raises(ValueError, match=message):
+            load_settings()
+
+    def test_cnsa2_strict_takes_no_exception(self, monkeypatch):
+        monkeypatch.setenv("DFE_ENGINE_CRYPTO_PROFILE", "cnsa2-strict")
+        monkeypatch.setenv(
+            "DFE_ENGINE_TLS_EXCEPTIONS",
+            '{"forge": {"name": "a", "reason": "b", "groups": "x25519"}}',
+        )
+        with pytest.raises(ValueError, match="takes no exception"):
+            load_settings()
+
+    @pytest.mark.parametrize(
+        ("provider", "accepted"), [("openbao", True), ("vault", True), ("file", False)]
+    )
+    def test_the_secrets_exception_belongs_to_a_backend_with_a_server(
+        self, monkeypatch, provider, accepted
+    ):
+        monkeypatch.setenv("DFE_ENGINE_SECRETS_PROVIDER", provider)
+        monkeypatch.setenv(
+            "DFE_ENGINE_SECRETS_TLS_EXCEPTION",
+            '{"name": "bao", "reason": "RSA-2048 chain", "signatures": "public_pki"}',
+        )
+        if not accepted:
+            with pytest.raises(ValueError, match="DFE_ENGINE_SECRETS_TLS_EXCEPTION"):
+                load_settings()
+            return
+        configured = load_settings().secrets.tls_exception
+        assert configured is not None
+        assert configured.name == "bao"
 
     def test_clickhouse_platform_ships_auto(self, monkeypatch):
         monkeypatch.delenv("DFE_ENGINE_CLICKHOUSE_PLATFORM", raising=False)
@@ -622,7 +695,7 @@ class TestEnvOverrides:
             ("DFE_ENGINE_CLICKHOUSE_VERIFY", "false", "DFE_ENGINE_CLICKHOUSE_CA_CERT"),
             ("DFE_ENGINE_CLICKHOUSE_VERIFY", "true", "DFE_ENGINE_CLICKHOUSE_CA_CERT"),
             ("DFE_ENGINE_TLS_VERIFY", "false", "SSL_CERT_FILE"),
-            ("DFE_ENGINE_TLS_ALLOW_WEAK", "true", "tls.profiles.standard.allow_tls12"),
+            ("DFE_ENGINE_TLS_ALLOW_WEAK", "true", "DFE_ENGINE_TLS_EXCEPTIONS"),
         ],
     )
     def test_a_removed_tls_variable_fails_the_load_naming_its_replacement(
@@ -1531,9 +1604,12 @@ class TestEverySettingIsRead:
     failing the suite over dynamic access.
     """
 
-    # Read inside settings.py by e2e_routes_enabled, which this search skips.
+    # Read inside settings.py, which this search skips: e2e_server by e2e_routes_enabled,
+    # tls_exceptions by outbound_tls, and ciphers by TlsExceptionSettings.to_scalo.
     KNOWN_UNREAD = {
         ("DFESettings", "e2e_server"),
+        ("DFESettings", "tls_exceptions"),
+        ("TlsExceptionSettings", "ciphers"),
     }
 
     # Names a ClickHouse SERVER setting also carries, where SQL naming the

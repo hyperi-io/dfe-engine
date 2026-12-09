@@ -19,15 +19,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
+from scalo.crypto import CryptoProfile, TlsException
 
 from dfe_engine.gitcrud.forge import (
     ForgeError,
     ForgejoForge,
     GitHubForge,
     GitLabForge,
+    _RestForge,
     _split_repo_url,
     build_forge,
 )
+from dfe_engine.outbound_tls import OutboundTls
 from dfe_engine.settings import GitopsSettings
 from tests.support.loopback import stop_server
 
@@ -246,6 +249,31 @@ class TestBuildForge:
         )
         assert isinstance(forge, GitHubForge)
         assert forge._base == "https://ghe.corp:8443/api/v3"
+
+    @pytest.mark.parametrize(
+        ("repo_url", "operator", "expected"),
+        [
+            ("https://github.com/acme/deploy.git", None, "public-rest"),
+            ("https://git.example.com/acme/deploy.git", None, None),
+            ("https://github.com/acme/deploy.git", "corp-proxy", "corp-proxy"),
+            ("https://git.example.com/acme/deploy.git", "corp-proxy", "corp-proxy"),
+        ],
+        ids=["github-api", "self-hosted", "operator-wins-on-github", "operator-on-self-hosted"],
+    )
+    def test_the_tls_exception_is_public_rest_for_github_and_the_operators_otherwise(
+        self, repo_url, operator, expected
+    ):
+        exception = (
+            TlsException("corp-proxy", "the proxy re-signs with P-256", signatures="public_pki")
+            if operator
+            else None
+        )
+
+        forge = build_forge(self._gs(repo_url=repo_url), OutboundTls(exception=exception))
+
+        assert isinstance(forge, _RestForge)
+        assert (forge._tls.exception.name if forge._tls.exception else None) == expected
+        assert forge._tls.profile is CryptoProfile.CNSA2
 
     def test_none_when_push_off(self):
         assert build_forge(self._gs(push=False)) is None

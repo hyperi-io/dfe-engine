@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 
 from scalo.logger import logger
 
+from dfe_engine.outbound_tls import OutboundTls
 from dfe_engine.schema.schema_loader import (
     SchemaLoader,
     SchemaLoadError,
@@ -88,10 +89,14 @@ class SyntheticDataService:
     """Pack discovery + bounded generation against the configured ceilings."""
 
     def __init__(
-        self, settings: SyntheticDataSettings, own_receivers: frozenset[str] = frozenset()
+        self,
+        settings: SyntheticDataSettings,
+        own_receivers: frozenset[str] = frozenset(),
+        tls: OutboundTls = OutboundTls(),
     ) -> None:
         self.settings = settings
         self._own_receivers = own_receivers
+        self._tls = tls
 
     # -- schema resolution -----------------------------------------
 
@@ -287,6 +292,7 @@ class SyntheticDataService:
             headers=headers,
             ndjson=req.ndjson,
             refused_until=refused_until,
+            tls=self._tls,
         )
         rate = min(req.rate_eps or self.settings.default_rate_eps, self.settings.max_rate_eps)
         started = time.monotonic()

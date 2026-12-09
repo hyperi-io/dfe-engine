@@ -15,7 +15,9 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from scalo.crypto import TlsException
 from scalo.secrets import SecretPermissionError, SecretsError
+from scalo.secrets.providers.kubernetes import KubernetesProvider
 
 from dfe_engine.orgs.ingest_credentials import BEARER_LISTENERS, IngestCredential
 from dfe_engine.orgs.ingest_tokens import (
@@ -26,7 +28,7 @@ from dfe_engine.orgs.ingest_tokens import (
     sync_bearer_tokens,
 )
 from dfe_engine.orgs.registry import OrgRegistry
-from dfe_engine.secrets import build_secret_mirror, build_secrets
+from dfe_engine.secrets import MIRROR_PROVIDER, build_secret_mirror, build_secrets
 from dfe_engine.settings import IngestSettings, SecretsSettings, _get_env_overrides
 from tests.support.local_kube_api import LocalKubeApi, local_kube_api, mirror_for
 
@@ -191,6 +193,16 @@ class TestBuild:
         assert mirror is not None
         with pytest.raises(SecretsError, match="KUBERNETES_SERVICE_HOST"):
             mirror.get_sync("http", provider="kubernetes")
+
+    def test_an_exception_for_the_api_server_reaches_the_provider(self):
+        exception = TlsException("rsa-apiserver", "an RSA chain", signatures="public_pki")
+
+        mirror = build_secret_mirror("dfe-ingest-bearer-tokens", exception)
+
+        assert mirror is not None
+        provider = mirror._get_provider(MIRROR_PROVIDER)
+        assert isinstance(provider, KubernetesProvider)
+        assert provider._config.tls_exception == exception
 
 
 class TestSetting:

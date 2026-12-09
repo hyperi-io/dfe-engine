@@ -11,6 +11,8 @@ import httpx
 from scalo.http import HttpClient
 from scalo.logger import logger
 
+from dfe_engine.outbound_tls import OutboundTls
+
 
 class StorageError(Exception):
     """Exception raised for storage operation errors."""
@@ -139,6 +141,7 @@ class HTTPStorageBackend(StorageBackend):
         username: str | None = None,
         password: str | None = None,
         timeout: float = 120.0,
+        tls: OutboundTls = OutboundTls(),
     ):
         """Initialize HTTP storage backend.
 
@@ -147,6 +150,7 @@ class HTTPStorageBackend(StorageBackend):
             username: Optional username for authentication.
             password: Optional password for authentication.
             timeout: Request timeout in seconds.
+            tls: TLS posture of the connection to the storage server.
         """
         self.base_url = base_url.rstrip("/")
         self.username = username
@@ -159,6 +163,7 @@ class HTTPStorageBackend(StorageBackend):
             retries=3,
             auth=self.auth,
             follow_redirects=True,
+            **tls.http_kwargs(),
         )
         logger.info(f"Initialized HTTPStorageBackend with base_url: {self.base_url}")
 
@@ -297,6 +302,7 @@ def get_storage_backend(
     path: str,
     username: str | None = None,
     password: str | None = None,
+    tls: OutboundTls = OutboundTls(),
 ) -> StorageBackend:
     """Auto-detect and return the appropriate storage backend based on the path.
 
@@ -304,6 +310,7 @@ def get_storage_backend(
         path: Storage path - can be local path, HTTP URL, or S3 URI.
         username: Optional username for HTTP auth.
         password: Optional password for HTTP auth.
+        tls: TLS posture of an HTTP backend's connection.
 
     Returns:
         Appropriate StorageBackend instance.
@@ -327,7 +334,7 @@ def get_storage_backend(
     elif path.startswith("http://") or path.startswith("https://"):
         # HTTP/HTTPS URL
         logger.info(f"Auto-detected HTTP storage backend for: {path}")
-        return HTTPStorageBackend(base_url=path, username=username, password=password)
+        return HTTPStorageBackend(base_url=path, username=username, password=password, tls=tls)
 
     else:
         # Local filesystem path (absolute or relative)

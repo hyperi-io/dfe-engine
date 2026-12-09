@@ -14,6 +14,8 @@ endpoint is a real HTTP server, so a check that was never sent shows as an empty
 from typing import Literal
 
 import pytest
+from scalo.config import settings as scalo_settings
+from scalo.crypto import exception_from_config
 from scalo.version_check.checker import VersionCheckConfig
 
 from dfe_engine.appmgmt import instances
@@ -113,6 +115,38 @@ def test_each_check_gets_its_own_settings_object():
     # check_on_startup writes the product and version into the object, and its thread reads them later.
     assert engine_check_config() is not engine_check_config()
     assert engine_check_config().api_url == RELEASES_CHECK_URL
+
+
+@pytest.mark.parametrize(
+    ("operator_sets", "expected"),
+    [
+        (None, "public-rest"),
+        (
+            {
+                "name": "corp-proxy",
+                "reason": "the proxy re-signs with P-256",
+                "signatures": "public_pki",
+            },
+            "corp-proxy",
+        ),
+    ],
+    ids=["default", "operator-wins"],
+)
+def test_the_releases_endpoint_takes_public_rest_unless_an_operator_names_another(
+    operator_sets, expected
+):
+    key = "version_check.tls.exception"
+    scalo_settings.set(key, operator_sets)
+    try:
+        config = engine_check_config()
+        named = exception_from_config(scalo_settings.get(key))
+        assert named is not None
+        assert named.name == expected
+        # Setting the default leaves the other version_check keys as the cascade had them.
+        assert config.enabled is False
+        assert config.api_url == RELEASES_CHECK_URL
+    finally:
+        scalo_settings.set(key, None)
 
 
 def _settings(

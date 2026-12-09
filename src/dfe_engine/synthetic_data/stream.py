@@ -26,6 +26,7 @@ from typing import Any, Protocol
 import httpx
 from scalo.logger import logger
 
+from dfe_engine.outbound_tls import OutboundTls
 from dfe_engine.synthetic_data.models import SyntheticDataError
 from dfe_engine.synthetic_data.schema_source import SchemaEventFactory
 
@@ -70,6 +71,7 @@ class HttpPostSink:
         timeout: Per-request timeout seconds.
         refused_until: Epoch second until which a 401 is retried, while the receiver
             loads a token minted moments ago.
+        tls: TLS posture of the connection to the receiver.
     """
 
     def __init__(
@@ -81,6 +83,7 @@ class HttpPostSink:
         ndjson: bool = False,
         timeout: float = 10.0,
         refused_until: float = 0.0,
+        tls: OutboundTls = OutboundTls(),
     ) -> None:
         if batch_max < 1:
             raise SyntheticDataError("batch_max must be >= 1")
@@ -90,6 +93,7 @@ class HttpPostSink:
         self.ndjson = ndjson
         self.timeout = timeout
         self.refused_until = refused_until
+        self._tls = tls
         self.sent = 0
         self.failed = 0
         self._buffer: list[dict[str, Any]] = []
@@ -109,7 +113,9 @@ class HttpPostSink:
         if self._client is None:
             from scalo.http import AsyncHttpClient
 
-            self._client = AsyncHttpClient(timeout=self.timeout, retries=0)
+            self._client = AsyncHttpClient(
+                timeout=self.timeout, retries=0, **self._tls.http_kwargs()
+            )
             await self._client.__aenter__()
         return self._client
 

@@ -72,14 +72,12 @@ def _get_ping(port: int, client: ssl.SSLContext) -> tuple[str, str] | None:
 @pytest.mark.parametrize(
     ("profile", "client_auth", "client_groups", "client_cert", "served"),
     [
-        ("standard", "none", None, False, True),
         ("cnsa2", "none", None, False, True),
-        ("standard", "none", "prime256v1", False, True),
         # cnsa2 offers no P-256 group, so a client with only P-256 is refused.
         ("cnsa2", "none", "prime256v1", False, False),
-        ("standard", "required", None, False, False),
-        ("standard", "required", None, True, True),
-        ("standard", "optional", None, False, True),
+        ("cnsa2", "required", None, False, False),
+        ("cnsa2", "required", None, True, True),
+        ("cnsa2", "optional", None, False, True),
     ],
 )
 def test_the_listener_serves_on_the_settings_profile_and_client_auth(
@@ -149,6 +147,8 @@ def test_an_unreadable_certificate_stops_the_listener_starting(tmp_path):
         ),
         ({"DFE_ENGINE_API_TLS_CLIENT_AUTH": "sometimes"}, "api.tls.client_auth"),
         ({"DFE_ENGINE_API_TLS_PROFILE": "weak"}, "api.tls.profile"),
+        ({"DFE_ENGINE_API_TLS_PROFILE": "standard"}, "retired"),
+        ({"DFE_ENGINE_API_TLS_PROFILE": "public-web"}, "api.tls.profile"),
     ],
 )
 def test_listener_tls_settings_no_listener_can_honour_fail_the_load(monkeypatch, env, message):

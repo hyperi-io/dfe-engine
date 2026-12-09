@@ -21,6 +21,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from dfe_engine.outbound_tls import OutboundTls
 from dfe_engine.settings import DFESettings
 from dfe_engine.stack_resolve import (
     StackResolveError,
@@ -392,6 +393,7 @@ async def test_any_other_failure_warns_once_with_its_type_and_keeps_the_label(au
         stack_manifest_repository="127.0.0.1:1/org/dfe-stack-manifest",
         stack_resolve_request_timeout_seconds=1.0,
         stack_resolve_budget_seconds="soon",
+        outbound_tls=lambda connection: OutboundTls(),
     )
 
     await resolve_into(state, settings)

@@ -27,8 +27,9 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from scalo.crypto import CryptoProfile, ssl_context
 from scalo.logger import logger
+
+from dfe_engine.outbound_tls import OutboundTls
 
 ARGO_NAMESPACE = "argocd"
 REFRESH_ANNOTATION = "argocd.argoproj.io/refresh"
@@ -58,7 +59,7 @@ def _api_client(
     *,
     transport: httpx.BaseTransport | None,
     service_account: Path,
-    crypto_profile: CryptoProfile,
+    tls: OutboundTls,
     content_type: str | None = None,
 ) -> httpx.Client | None:
     """Return a client that carries the pod's token, or None when there is no cluster to call.
@@ -77,7 +78,7 @@ def _api_client(
     if content_type is not None:
         headers["Content-Type"] = content_type
     try:
-        verify = ssl_context(crypto_profile, cafile=str(ca) if ca.is_file() else None)
+        verify = tls.context(cafile=str(ca) if ca.is_file() else None, connection=host or None)
     except (OSError, ssl.SSLError) as exc:
         _warn_once("ca", "argo client unavailable: the service account CA is unreadable", str(exc))
         return None
@@ -94,7 +95,7 @@ def refresh_applications(
     *,
     transport: httpx.BaseTransport | None = None,
     service_account: Path = SERVICE_ACCOUNT,
-    crypto_profile: CryptoProfile = CryptoProfile.STANDARD,
+    tls: OutboundTls = OutboundTls(),
 ) -> list[str]:
     """Annotate each named Application for a hard refresh and return the ones that failed.
 
@@ -105,7 +106,7 @@ def refresh_applications(
         names: Argo Application names, deduplicated here.
         transport: An httpx transport in place of the cluster connection, for tests.
         service_account: The mounted service account directory.
-        crypto_profile: TLS profile of the connection to the Kubernetes API.
+        tls: TLS posture of the connection to the Kubernetes API.
     """
     wanted = list(dict.fromkeys(names))
     if not wanted:
@@ -116,7 +117,7 @@ def refresh_applications(
         host,
         transport=transport,
         service_account=service_account,
-        crypto_profile=crypto_profile,
+        tls=tls,
         content_type=MERGE_PATCH,
     )
     if client is None:
@@ -140,7 +141,7 @@ def read_application(
     *,
     transport: httpx.BaseTransport | None = None,
     service_account: Path = SERVICE_ACCOUNT,
-    crypto_profile: CryptoProfile = CryptoProfile.STANDARD,
+    tls: OutboundTls = OutboundTls(),
 ) -> dict[str, Any] | None:
     """Return the Argo Application *name* as the Kubernetes API serves it, or None.
 
@@ -152,7 +153,7 @@ def read_application(
         name: Argo Application name.
         transport: An httpx transport in place of the cluster connection, for tests.
         service_account: The mounted service account directory.
-        crypto_profile: TLS profile of the connection to the Kubernetes API.
+        tls: TLS posture of the connection to the Kubernetes API.
 
     Returns:
         The Application object, its ``status`` as Argo CD wrote it.
@@ -162,7 +163,7 @@ def read_application(
         host,
         transport=transport,
         service_account=service_account,
-        crypto_profile=crypto_profile,
+        tls=tls,
     )
     if client is None:
         return None

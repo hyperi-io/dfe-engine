@@ -20,6 +20,7 @@ from typing import Any, Literal
 
 from scalo.cli.openapi import Credential
 
+from dfe_engine.outbound_tls import OutboundTls
 from dfe_engine.query.models import (
     AuthContext,
     QueryMetadata,
@@ -66,11 +67,13 @@ class QueryClient:
         *,
         credential: Credential | None = None,
         api_key_header: str = "X-API-Key",
+        tls: OutboundTls = OutboundTls(),
     ):
         if not base_url and not direct:
             raise ValueError("Must specify base_url or direct=True")
         _refuse_unsendable(credential)
 
+        self.tls = tls
         self.base_url = base_url
         self.direct = direct
         self.timeout_seconds = timeout_seconds
@@ -90,6 +93,7 @@ class QueryClient:
                 timeout=self.timeout_seconds + 10,
                 retries=3,
                 headers=self._auth_headers(),
+                **self.tls.http_kwargs(),
             )
         return self._http_client
 

@@ -18,6 +18,7 @@ from datetime import datetime
 
 import pytest
 
+from dfe_engine.outbound_tls import PUBLIC_SAAS
 from dfe_engine.sigma.providers import (
     AuthKind,
     GitRepoProvider,
@@ -318,7 +319,10 @@ async def test_valhalla_backoff_retries_on_429(monkeypatch):
         httpx.Response(200, json={"rules": [_rule_dict(_UUID_A)]}, request=req),
     ]
 
-    def _ctor(base_url=None):
+    built: list[dict] = []
+
+    def _ctor(base_url=None, **kwargs):
+        built.append(kwargs)
         return _FakeClient(outcomes)
 
     monkeypatch.setattr("scalo.http.AsyncHttpClient", _ctor)
@@ -327,6 +331,8 @@ async def test_valhalla_backoff_retries_on_429(monkeypatch):
     docs = await provider.fetch()
     assert {d.id for d in docs} == {_UUID_A}
     assert outcomes == []  # 429 exception then 200 both consumed
+    # Valhalla is public SaaS, so the client is built on cnsa2 with public-rest.
+    assert built == [PUBLIC_SAAS.http_kwargs()]
 
 
 def test_auth_secret_resolves_via_the_secrets_interface():

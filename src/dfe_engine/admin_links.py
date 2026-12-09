@@ -33,6 +33,8 @@ from pydantic import AfterValidator, BaseModel, Field, ValidationError
 from scalo.http import AsyncHttpClient
 from scalo.logger import logger
 
+from dfe_engine.outbound_tls import OutboundTls
+
 LINKS_DROPPED = "admin_links_dropped_total"
 
 # The engine's other outbound HTTP check, the HyperDX client, allows one attempt of five seconds.
@@ -173,6 +175,7 @@ class AdminLinks:
         *,
         timeout: float = PROBE_TIMEOUT_SECONDS,
         ttl: float = CACHE_TTL_SECONDS,
+        tls: OutboundTls = OutboundTls(),
     ) -> None:
         """Hold *links*. Nothing is probed until the first status is asked for.
 
@@ -180,10 +183,13 @@ class AdminLinks:
             links: the validated entries, in the order the deployer listed them.
             timeout: seconds one probe may take before the UI is reported down.
             ttl: seconds one round of probes answers for.
+            tls: TLS posture of every probe. A console that can't do cnsa2 reads as down
+                until the deployer sets an ``admin-links`` exception.
         """
         self._links = tuple(links)
         self._timeout = timeout
         self._ttl = ttl
+        self._tls = tls
         # One round at a time: a request arriving mid-round waits for it rather than starting another.
         self._lock = asyncio.Lock()
         self._statuses: tuple[AdminLinkStatus, ...] = ()
@@ -205,7 +211,9 @@ class AdminLinks:
     async def _probe_all(self) -> tuple[AdminLinkStatus, ...]:
         if not any(link.probe_url for link in self._links):
             return tuple(AdminLinkStatus.UNKNOWN for _ in self._links)
-        async with AsyncHttpClient(timeout=self._timeout, retries=PROBE_RETRIES) as client:
+        async with AsyncHttpClient(
+            timeout=self._timeout, retries=PROBE_RETRIES, **self._tls.http_kwargs()
+        ) as client:
             async with asyncio.TaskGroup() as group:
                 tasks = [group.create_task(self._probe(client, link)) for link in self._links]
         return tuple(task.result() for task in tasks)

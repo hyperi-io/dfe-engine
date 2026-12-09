@@ -25,6 +25,7 @@ from scalo.http import HttpClient
 from scalo.logger import logger
 
 from dfe_engine.gitops.dulwich_auth import redact_credentials
+from dfe_engine.outbound_tls import OutboundTls
 
 if TYPE_CHECKING:
     from dfe_engine.settings import GitopsSettings
@@ -125,19 +126,21 @@ class _RestForge:
         repo: str,
         token: str = "",
         client: HttpClient | None = None,
+        tls: OutboundTls = OutboundTls(),
     ) -> None:
         self._base = api_base.rstrip("/")
         self._owner = owner
         self._repo = repo
         self._token = token
         self._client = client
+        self._tls = tls
 
     def open_pull_request(self, *, head: str, base: str, title: str, body: str) -> PullRequest:
         """Each provider maps this to its own PR/merge-request REST endpoint."""
         raise NotImplementedError
 
     def _post(self, url: str, *, json: dict, headers: dict[str, str]) -> dict:
-        client = self._client or HttpClient(timeout=15.0)
+        client = self._client or HttpClient(timeout=15.0, **self._tls.http_kwargs())
         try:
             resp = client.post(url, json=json, headers=headers)
         except httpx.HTTPStatusError as exc:
@@ -234,13 +237,14 @@ _FORGES: dict[str, type[_RestForge]] = {
 }
 
 
-def build_forge(gs: GitopsSettings) -> ForgeProvider | None:
+def build_forge(gs: GitopsSettings, tls: OutboundTls = OutboundTls()) -> ForgeProvider | None:
     """Construct the deploy-repo forge client from settings, or None.
 
     None (the engine then refuses production+team direct writes rather than
     silently committing to main) when: gitops is off, push is off, there is no
     remote URL, or the URL cannot be parsed. Provider is ``gs.forge_provider`` or
     inferred from the host. The API base is ``gs.forge_api_base`` or derived.
+    GitHub's API takes ``public-rest`` unless ``tls`` carries an exception.
     """
     if not gs.enabled or not gs.push or not gs.repo_url:
         return None
@@ -271,4 +275,10 @@ def build_forge(gs: GitopsSettings) -> ForgeProvider | None:
     else:
         api_base = f"{coords.scheme}://{coords.authority}"
 
-    return forge_cls(api_base=api_base, owner=coords.owner, repo=coords.repo, token=gs.token)
+    return forge_cls(
+        api_base=api_base,
+        owner=coords.owner,
+        repo=coords.repo,
+        token=gs.token,
+        tls=tls.for_url(api_base),
+    )
