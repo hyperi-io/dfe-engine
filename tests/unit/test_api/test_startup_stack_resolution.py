@@ -37,7 +37,8 @@ from dfe_engine.settings import (
 )
 from tests.support.oci_registry import ALL_V1, FakeRegistry, running, serve_registry
 
-STALL_SECONDS = 3.0
+# Outlasts startup, so a resolution still running in the block means it didn't wait.
+STALL_SECONDS = 120.0
 PINS = 'base:\n  dfe-infra: "2.2.0-rc.13"\n'
 
 
@@ -93,9 +94,7 @@ def test_a_stalled_registry_never_holds_startup_and_shutdown_cancels_the_resolut
     registry.delay_seconds = STALL_SECONDS
     app = create_app(settings=_settings(tmp_path, registry))
     try:
-        began = time.monotonic()
         with TestClient(app, raise_server_exceptions=False) as client:
-            assert time.monotonic() - began < STALL_SECONDS
             assert client.get("/livez").status_code == 200
             resolution = app.state.stack_resolution
             assert not resolution.done()
