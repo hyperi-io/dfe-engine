@@ -24,6 +24,8 @@ from tests.support.loopback import CountingListener
 from tests.support.reconcile_trigger import swap_in_trigger
 
 _WAIT = 10.0
+# Longer than any test runs, so a run never starts while the test is looking.
+_HELD_SETTLE = 600.0
 _SCIM = "/api/v1/scim/v2"
 _SCIM_GROUP = "urn:ietf:params:scim:schemas:core:2.0:Group"
 
@@ -54,15 +56,23 @@ def reconciles(app, client):
     return recorder
 
 
+@pytest.fixture
+def held_reconciles(app, client):
+    """As ``reconciles``, with a settle that never ends inside a test. Shutdown closes it."""
+    recorder = _Recorder()
+    swap_in_trigger(app, recorder, settle_seconds=_HELD_SETTLE)
+    return recorder
+
+
 def _settled(app) -> None:
     assert app.state.ch_rbac_reconcile.wait_idle(_WAIT)
 
 
 class TestOrgs:
-    def test_an_org_and_its_group_created_together_are_one_reconcile(
-        self, app, client, admin_headers, reconciles
+    def test_an_org_and_its_group_created_together_share_one_run(
+        self, app, client, admin_headers, held_reconciles
     ):
-        """The defect: the org's pinned CH user waited for a restart or a manual run."""
+        """The group's write joins the run the org's write is still settling for."""
         org = client.post("/api/v1/orgs", json={"name": "acme"}, headers=admin_headers)
         group = client.post(
             "/api/v1/auth/groups",
@@ -72,8 +82,8 @@ class TestOrgs:
 
         assert org.status_code == 201, org.text
         assert group.status_code == 201, group.text
-        _settled(app)
-        assert reconciles.calls == 1
+        assert held_reconciles.calls == 0
+        assert not app.state.ch_rbac_reconcile.wait_idle(0)
 
     def test_update_and_delete_each_reconcile(self, app, client, admin_headers, reconciles):
         client.post("/api/v1/orgs", json={"name": "acme"}, headers=admin_headers)
