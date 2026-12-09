@@ -9,8 +9,16 @@
       "$ref": "#/$defs/SourceConfig",
       "default": {
         "name": "",
+        "mode": "agent",
+        "detect": {
+          "unmatched": "passthrough",
+          "fallback": "",
+          "candidates": []
+        },
         "transport": "bus",
         "listen": "0.0.0.0:6000",
+        "listen_tls": null,
+        "allow_insecure_transport": false,
         "envelope": "auto",
         "topics": [],
         "batch_size": 20000,
@@ -29,12 +37,13 @@
         "topic": "",
         "transport": "bus",
         "endpoint": "http://dfe-loader:6000",
+        "endpoint_tls": null,
         "brokers": null,
-        "max_message_bytes": 15728640
+        "max_message_bytes": 8000000
       }
     },
     "geoip": {
-      "description": "Which MMDB databases the geoip processors read, and how to obtain them.\n\nscalo's type verbatim: provisioning is shared across the fleet, and the\nlookup engine and its cache stay in `dfe-runtime`. Read once at startup,\nso a change needs a restart.",
+      "description": "Which MMDB databases the geoip processors read, and how to obtain them.\n\nscalo's type verbatim: provisioning is shared across the fleet, and the\nlookup engine and its cache stay in `dfe-runtime`. Read once at startup,\nso a change needs a restart. A key the section leaves out takes\n[`default_geoip`], whose `auto_download.data_dir` is the image's writable\nvolume rather than scalo's `/var/lib/geoip`.",
       "$ref": "#/$defs/GeoIpConfig",
       "default": {
         "enabled": true,
@@ -43,12 +52,48 @@
         "asn_db_path": null,
         "auto_download": {
           "enabled": true,
-          "data_dir": "/var/lib/geoip",
+          "data_dir": "/var/lib/dfe/geoip",
           "maxmind_account_id": null,
           "maxmind_license_key": null,
           "ipinfo_token": null,
-          "max_age_days": 30
+          "max_age_days": 30,
+          "max_database_bytes": 536870912
         }
+      }
+    },
+    "dlq": {
+      "description": "Where a record goes that no retry can deliver: input that is not JSON,\nand an event the sink transport would refuse.\n\nscalo's type verbatim. The default writes NDJSON files under\n`/var/spool/scalo/dlq`, which the deployment contract declares as a\nwritable volume. With `enabled: false` such a record is dropped and\ncounted on `pipeline_dead_letters_dropped_total`.",
+      "$ref": "#/$defs/DlqConfig",
+      "default": {
+        "enabled": true,
+        "mode": "cascade",
+        "queue_capacity": 10000,
+        "batch_size": 256,
+        "flush_interval_ms": 100,
+        "max_payload_bytes": 524288,
+        "file": {
+          "enabled": true,
+          "path": "/var/spool/scalo/dlq",
+          "rotation": "hourly",
+          "max_age_days": null,
+          "compress_rotated": {
+            "codec": "gzip"
+          },
+          "max_bytes": null,
+          "max_files": null,
+          "naming": "stamped",
+          "durable": false,
+          "file_mode": null,
+          "dir_mode": null
+        }
+      }
+    },
+    "kafka": {
+      "description": "The Kafka client settings the file may carry. Absent, the TLS settings\ncome from the environment, as they always have.",
+      "$ref": "#/$defs/KafkaSection",
+      "default": {
+        "tls": null,
+        "allow_insecure_transport": false
       }
     }
   },
@@ -58,9 +103,23 @@
       "type": "object",
       "properties": {
         "name": {
-          "description": "Beats or Agent source whose transform to apply, e.g. `filebeat.okta`.",
+          "description": "Beats or Agent source whose transform to apply, e.g. `filebeat.okta`.\nLeft empty in agentless mode, which picks the source per event.",
           "type": "string",
           "default": ""
+        },
+        "mode": {
+          "description": "`agent` runs the one transform `name` selects. `agentless` detects the\nsource of each event instead, and stamps `_source` with its catalogue\nlabel so dfe-loader routes it to that source's table.",
+          "$ref": "#/$defs/Mode",
+          "default": "agent"
+        },
+        "detect": {
+          "description": "Detection settings, read only in agentless mode.",
+          "$ref": "#/$defs/DetectConfig",
+          "default": {
+            "unmatched": "passthrough",
+            "fallback": "",
+            "candidates": []
+          }
         },
         "transport": {
           "description": "Which transport the inbound side uses: `bus` consumes `topics`, `direct`\naccepts pushes on `listen`.",
@@ -68,9 +127,26 @@
           "default": "bus"
         },
         "listen": {
-          "description": "Address the Push listener binds on the direct transport, ignored on the\nbus. The listener speaks plaintext gRPC with no authentication of its\nown, so it belongs behind the mesh route dfe-infra provisions and never\non an interface reachable from outside the cluster.",
+          "description": "Address the Push listener binds on the direct transport, ignored on the\nbus. Without `listen_tls` the listener speaks plaintext gRPC with no\nauthentication of its own, so it belongs behind the mesh route dfe-infra\nprovisions and never on an interface reachable from outside the cluster.",
           "type": "string",
           "default": "0.0.0.0:6000"
+        },
+        "listen_tls": {
+          "description": "TLS for `listen`: scalo's server `tls` section, with its profile,\ncertificate, key, client CAs and `client_auth`. Unset, the listener\nserves plaintext.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServerTlsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "allow_insecure_transport": {
+          "description": "Let production bind `listen` off loopback with no `listen_tls`, for\nin-cluster traffic a mesh already encrypts. Default `false`.",
+          "type": "boolean",
+          "default": false
         },
         "envelope": {
           "description": "Which producer wrapped the payload. The transform is the same for all\nof them; only the unwrapping differs.\n\nDefaults to `auto`, which reads it off each event. Naming a family\ninstead pins it, and validation then rejects one the source cannot\nactually arrive in.",
@@ -86,14 +162,14 @@
           "default": []
         },
         "batch_size": {
-          "description": "Events pulled per batch.",
+          "description": "The most records one receive takes, and the most parsed events held at once.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
           "default": 20000
         },
         "max_batch_bytes": {
-          "description": "Ceiling on the BYTES one fetch may bring back, the inbound mirror of\n`sink.max_message_bytes`.\n\n`batch_size` bounds the event count and nothing bounds their size, so a\nproducer sending large records decides this service's memory. Applied as\nlibrdkafka's `fetch.max.bytes`, which enforces it at the broker rather\nthan after the bytes have arrived; the pod's memory limit has to cover\nthis plus the parsed document trees, which are several times larger.",
+          "description": "Ceiling on the BYTES one receive may bring back, the inbound mirror of\n`sink.max_message_bytes`.\n\n`batch_size` bounds the record count and nothing bounds their size, so a\nproducer sending large records decides this service's memory. Applied\ntwice: as librdkafka's `fetch.max.bytes`, which the broker enforces per\nfetch, and as the byte budget every receive stops at, which the\nself-regulation governor can lower but never raise. The pod's memory\nlimit has to cover this plus the outbound records built from it.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
@@ -118,8 +194,72 @@
           "default": {
             "enabled": true
           }
+        },
+        "conf": {
+          "description": "Settings the integration's pipeline reads, set as `_conf` on every event\nbefore the transform runs. Elastic Agent sets the same map from the\nintegration's settings, such as `cisco_nexus`'s `tz_map`, which turns a\nzone abbreviation like `AEST` into `Australia/Sydney`:\n\n```yaml\nconf:\n  tz_map:\n    - {tz_short: AEST, tz_long: Australia/Sydney}\n```\n\nEmpty by default, and an empty map costs nothing per event. Startup\nrefuses a top-level key the selected transform never reads, a key named\n`secret`, `password`, `token`, `api_key` or `client_secret` at any depth,\nand a map over 16 KiB. In agentless mode every detected source gets the\nmap and ignores the keys it does not read, and a key none of the\ncandidates read is refused. A `_conf` an event already carries keeps the\nkeys this does not name.",
+          "type": "object",
+          "additionalProperties": true
         }
       }
+    },
+    "Mode": {
+      "description": "Whether one named transform serves the source, or each event picks its own.",
+      "oneOf": [
+        {
+          "description": "`source.name` names the one transform every event runs.",
+          "type": "string",
+          "const": "agent"
+        },
+        {
+          "description": "The source is read off each event's text, and that source's transform\nruns. One dfe-receiver syslog stream can then carry many device types.",
+          "type": "string",
+          "const": "agentless"
+        }
+      ]
+    },
+    "DetectConfig": {
+      "description": "How agentless mode detects each event's source.",
+      "type": "object",
+      "properties": {
+        "unmatched": {
+          "description": "What happens to an event nothing matches.",
+          "$ref": "#/$defs/Unmatched",
+          "default": "passthrough"
+        },
+        "fallback": {
+          "description": "The registered source whose transform runs on an unmatched event.\nRequired when `unmatched` is `fallback`, and refused otherwise.",
+          "type": "string",
+          "default": ""
+        },
+        "candidates": {
+          "description": "Sources the detector may name, by registered name. Empty means every\nsource it knows. Narrowing it hands lines two sources share to the one\nleft, e.g. leaving out `filebeat.cisco_asa.default` lets FTD take them.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      }
+    },
+    "Unmatched": {
+      "description": "What agentless mode does with an event no marker claims.",
+      "oneOf": [
+        {
+          "description": "Emit the event unwrapped to the Beats layout with no transform and no\n`_source`, so dfe-loader lands it under the sink topic's default table.",
+          "type": "string",
+          "const": "passthrough"
+        },
+        {
+          "description": "Run `detect.fallback`'s transform and stamp its label.",
+          "type": "string",
+          "const": "fallback"
+        },
+        {
+          "description": "Stop the service with the block unreleased, so a restart reads it again.",
+          "type": "string",
+          "const": "stop"
+        }
+      ]
     },
     "Transport": {
       "description": "Which transport a side of the service uses.\n\n`bus` is Kafka between the stages; `direct` is a scalo Push listener inbound and a gRPC client outbound, needing no broker at all. The record and the transform are identical either way -- only who hands the record over changes. `kafka` and `grpc` are read as the same two, the names dfe-engine renders, and a config always writes `bus` and `direct` back.",
@@ -142,11 +282,238 @@
         }
       ]
     },
-    "EnvelopeSetting": {
-      "description": "What the operator said about the envelope.\n\n`auto` is the default: the family is read off the first event of each batch,\nso a deployment that changes producer needs no config change. Naming one\npins it, which is the way through for a shape that carries no marker.",
+    "ServerTlsConfig": {
+      "description": "The `tls:` section every TLS server reads: a profile, and where its\ncertificate, key and client CA come from.\n\nThe certificate and key each take a `*_file` path or a `*_secret` spec,\nnever both, and the client CA takes `ca_files` or `ca_secret`. A spec is\nanything `scalo::secrets::resolve` reads (`vault:`, `file:`, `aws:`,\n`env:`) and needs the `secrets` feature.\n\n```yaml\ntls:\n  profile: cnsa2\n  cert_file: /etc/tls/tls.crt       # or cert_secret: vault:kv/app/tls:cert\n  key_file: /etc/tls/tls.key        # or key_secret\n  ca_files: /etc/tls/ca.crt         # or a list, or ca_secret\n  client_auth: none                 # none | optional | required\n  reload_interval_secs: 30\n  handshake_timeout_ms: 10000\n```",
+      "type": "object",
+      "properties": {
+        "profile": {
+          "description": "`cnsa2` (default) or `cnsa2-strict`. `public-web` is for clients\nonly and fails here.",
+          "$ref": "#/$defs/CryptoProfile",
+          "default": "cnsa2"
+        },
+        "exception": {
+          "description": "What this listener adds to `cnsa2` for clients that can't meet it,\nwith the reason, as in [`TlsException`].",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TlsException"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "cert_file": {
+          "description": "PEM certificate chain, leaf first.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "cert_secret": {
+          "description": "Secret spec for the PEM certificate chain.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "key_file": {
+          "description": "PEM private key.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "key_secret": {
+          "description": "Secret spec for the PEM private key.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "ca_files": {
+          "description": "PEM CA files client certificates must chain to. One path or a list.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ],
+          "default": []
+        },
+        "ca_secret": {
+          "description": "Secret spec for the PEM CA bundle.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "client_auth": {
+          "description": "Whether clients are asked for a certificate. Default `none`.",
+          "$ref": "#/$defs/ClientAuth",
+          "default": "none"
+        },
+        "reload_interval_secs": {
+          "description": "How often the sources are re-read, in seconds. `0` turns reload off.\nDefault 30.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 30
+        },
+        "handshake_timeout_ms": {
+          "description": "How long a client has to finish its handshake, in milliseconds.\nDefault 10,000.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 10000
+        }
+      },
+      "additionalProperties": false
+    },
+    "CryptoProfile": {
+      "description": "The TLS profile.",
       "oneOf": [
         {
-          "description": "Detect the family from each batch's first event.",
+          "description": "TLS 1.3 only, AES-256-GCM, ML-KEM-1024 then SecP384r1MLKEM1024 then\nP-384, ECDSA P-384 and ML-DSA-87 signatures. CNSA 2.0 post-quantum key\nexchange with a classical fallback.",
+          "type": "string",
+          "const": "cnsa2"
+        },
+        {
+          "description": "TLS 1.3 only, AES-256-GCM, ML-KEM-1024 and ML-DSA-87 alone: the IETF\nCNSA 2.0 TLS profile, draft-becker-cnsa2-tls-profile. Takes no\nexception.",
+          "type": "string",
+          "const": "cnsa2-strict"
+        },
+        {
+          "description": "Clients only: `cnsa2`, then TLS 1.2, AES-128-GCM, the ECDHE AES-GCM\nTLS 1.2 suites, X25519MLKEM768, X25519 and P-256, and the RSA and\nECDSA schemes public CAs sign with.",
+          "type": "string",
+          "const": "public-web"
+        }
+      ]
+    },
+    "TlsException": {
+      "description": "A [`TlsException`] as config writes it. Each axis takes a list, or one\nstring of comma-separated names, which is how an env var sets it.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Labels the exception's handshakes on `tls_handshakes_total`: letters,\ndigits, `.`, `_` and `-`, at most 63, and not `none`.",
+          "type": "string",
+          "default": ""
+        },
+        "reason": {
+          "description": "Why this peer can't do the profile, logged once at startup.",
+          "type": "string",
+          "default": ""
+        },
+        "versions": {
+          "description": "Versions to add, such as `tls12`.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": [
+                  "string",
+                  "integer"
+                ]
+              }
+            }
+          ],
+          "default": []
+        },
+        "ciphers": {
+          "description": "Cipher suites to add.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": [
+                  "string",
+                  "integer"
+                ]
+              }
+            }
+          ],
+          "default": []
+        },
+        "groups": {
+          "description": "Key-exchange groups to add.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": [
+                  "string",
+                  "integer"
+                ]
+              }
+            }
+          ],
+          "default": []
+        },
+        "signatures": {
+          "description": "Signature schemes to add, such as `public_pki`.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": [
+                  "string",
+                  "integer"
+                ]
+              }
+            }
+          ],
+          "default": []
+        }
+      },
+      "additionalProperties": false
+    },
+    "ClientAuth": {
+      "description": "Whether a server asks clients for a certificate.",
+      "oneOf": [
+        {
+          "description": "No client certificate is asked for.",
+          "type": "string",
+          "const": "none"
+        },
+        {
+          "description": "A client certificate is checked against the CA when one is presented.",
+          "type": "string",
+          "const": "optional"
+        },
+        {
+          "description": "Every client presents a certificate that chains to the CA.",
+          "type": "string",
+          "const": "required"
+        }
+      ]
+    },
+    "EnvelopeSetting": {
+      "description": "What the operator said about the envelope.\n\n`auto` is the default: the family is read off each event, so a deployment\nthat changes producer needs no config change. Naming one\npins it, which is the way through for a shape that carries no marker.",
+      "oneOf": [
+        {
+          "description": "Detect the family from each event.",
           "type": "string",
           "const": "auto"
         },
@@ -193,9 +560,21 @@
           "default": "bus"
         },
         "endpoint": {
-          "description": "Downstream Push listener on the direct transport, ignored on the bus.\nReached in the clear, so it too stays inside the mesh.",
+          "description": "Downstream Push listener on the direct transport, ignored on the bus.\nAn `http://` endpoint is reached in the clear, so it stays inside the\nmesh. An `https://` one runs TLS.",
           "type": "string",
           "default": "http://dfe-loader:6000"
+        },
+        "endpoint_tls": {
+          "description": "Client TLS for an `https://` `endpoint`: scalo's client `tls` section.\nAn `https://` endpoint with none takes scalo's defaults, and a section\nbeside an `http://` endpoint is refused at startup.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClientTlsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "brokers": {
           "description": "Broker list. Defaults to the source brokers when unset.",
@@ -209,13 +588,134 @@
           "default": null
         },
         "max_message_bytes": {
-          "description": "Ceiling on one outbound record. An event that serialises larger is\ndropped and counted on `events_oversize_total`.\n\nThe default fits the stack's 16 MiB record ceiling. Against a broker or\ntopic whose `message.max.bytes` is lower, set this below that limit, or\nthe broker refuses those events instead and they count on\n`send_filtered_dlq_total`.",
+          "description": "Ceiling on one outbound record. An event that serialises larger is\ndead-lettered, with its size and this budget as the reason, and counted\non `events_oversize_total`.\n\nThe default is the DFE record cap, 8,000,000 bytes. Against a broker or\ntopic whose `message.max.bytes` is lower, set this below that limit, or\nthe broker refuses those events instead and they count on\n`send_filtered_dlq_total`. Brokers that carry more can raise it, up to\n16 MiB.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
-          "default": 15728640
+          "default": 8000000
         }
       }
+    },
+    "ClientTlsConfig": {
+      "description": "The `tls:` section every TLS client reads: a profile, a trust choice, CA\nfiles, an optional client certificate, key pins, the name the server's\ncertificate is checked against, and the key share sent first.\n\nA transport that cannot honour a key says so at config load: Kafka takes no\npin, server name or key share, and `platform` trust only on Windows.",
+      "type": "object",
+      "properties": {
+        "profile": {
+          "description": "`cnsa2` (default), `cnsa2-strict`, or `public-web` for an HTTP client\nreaching public sites. A Kafka connection rejects `public-web`.",
+          "$ref": "#/$defs/CryptoProfile",
+          "default": "cnsa2"
+        },
+        "exception": {
+          "description": "What this connection adds to `cnsa2` for a peer that can't meet it,\nwith the reason, as in [`TlsException`]. Kafka takes groups, signatures\nand TLS 1.2 suites, never TLS 1.3 suites.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TlsException"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "trust": {
+          "description": "`native` (default), `platform` or `bundle`, as in [`TrustChoice`].",
+          "$ref": "#/$defs/TrustChoice",
+          "default": "native"
+        },
+        "ca_paths": {
+          "description": "CA PEM files, trusted beside the OS store under `native` and\n`platform`, and alone under `bundle`. One path or a list.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ],
+          "default": []
+        },
+        "client_cert_path": {
+          "description": "Client certificate PEM for mutual TLS, with `client_key_path`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "client_key_path": {
+          "description": "Client private key PEM for mutual TLS, with `client_cert_path`. May\nname the same file when it holds both.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "pin_sha256": {
+          "description": "SHA-256 pins on the server's public key, as in [`SpkiPin`]. Once the\nchain verifies, the key must match one. Empty checks no key.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SpkiPin"
+          },
+          "default": []
+        },
+        "server_name": {
+          "description": "The name checked against the server's certificate and sent as SNI.\nDefault the endpoint's host.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "key_share": {
+          "description": "`profile` (default) sends the profile's first group, a post-quantum\none. `classical` sends a classical share first.",
+          "$ref": "#/$defs/KeyShare",
+          "default": "profile"
+        }
+      },
+      "additionalProperties": false
+    },
+    "TrustChoice": {
+      "description": "Which certificates a client accepts a server's certificate from.\n\nEvery choice trusts the CA files given beside it, and `bundle` trusts\nnothing else.",
+      "oneOf": [
+        {
+          "description": "The OS root store, read through `rustls-native-certs` and checked by\nrustls.",
+          "type": "string",
+          "const": "native"
+        },
+        {
+          "description": "The OS verifier, through `rustls-platform-verifier`, so Windows and\nmacOS apply their own policy and revocation checks.",
+          "type": "string",
+          "const": "platform"
+        },
+        {
+          "description": "Only the CA files given: an exclusive pin, with no OS root trusted.",
+          "type": "string",
+          "const": "bundle"
+        }
+      ]
+    },
+    "SpkiPin": {
+      "description": "SHA-256 of a server certificate's SubjectPublicKeyInfo, in base64 or 64 hex digits.",
+      "type": "string",
+      "pattern": "^([0-9A-Fa-f]{64}|[A-Za-z0-9+/]{43}=)$"
+    },
+    "KeyShare": {
+      "description": "Which key share a client sends first.",
+      "oneOf": [
+        {
+          "description": "The profile's order: a post-quantum group first.",
+          "type": "string",
+          "const": "profile"
+        },
+        {
+          "description": "A classical group first, with the post-quantum groups listed but not\nshared, for a receiver behind a middlebox that drops the larger\nClientHello. A server that prefers a post-quantum group asks for it in\na second round trip.",
+          "type": "string",
+          "const": "classical"
+        }
+      ]
     },
     "GeoIpConfig": {
       "description": "GeoIP database provisioning configuration.\n\n`PartialEq` is part of the contract: a consumer nests this inside its own\nconfig and compares old against new to decide whether a reload needs a\nrestart. Comparing serialised forms instead would read every credential\nchange as no change, because [`SensitiveString`] redacts in `Serialize`.",
@@ -256,7 +756,8 @@
             "maxmind_account_id": null,
             "maxmind_license_key": null,
             "ipinfo_token": null,
-            "max_age_days": 30
+            "max_age_days": 30,
+            "max_database_bytes": 536870912
           }
         }
       }
@@ -275,7 +776,7 @@
           "const": "max_mind_geo_lite2"
         },
         {
-          "description": "IPLocate.io -- free, anonymous, country + ASN only.",
+          "description": "IPLocate.io IP to ASN -- free, anonymous, ASN only, CC BY-SA 4.0.",
           "type": "string",
           "const": "ip_locate"
         },
@@ -285,12 +786,12 @@
           "const": "ip_info_lite"
         },
         {
-          "description": "sapics/ip-location-db -- free CC0, country + ASN only.",
+          "description": "DB-IP Lite ASN as sapics/ip-location-db republishes it -- free,\nanonymous, ASN only, CC BY 4.0.",
           "type": "string",
           "const": "sapics"
         },
         {
-          "description": "Caller supplies the MMDB paths directly; nothing is downloaded.",
+          "description": "Caller supplies the MMDB paths directly. Nothing is downloaded.",
           "type": "string",
           "const": "custom"
         }
@@ -346,8 +847,286 @@
           "format": "uint32",
           "minimum": 0,
           "default": 30
+        },
+        "max_database_bytes": {
+          "description": "Largest download, and largest database decompressed from it, in bytes.\nA transfer past it is abandoned and the local copy kept. Default 512 MiB.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 536870912
         }
       }
+    },
+    "DlqConfig": {
+      "description": "Top-level DLQ configuration.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Whether DLQ is enabled.",
+          "type": "boolean",
+          "default": true
+        },
+        "mode": {
+          "description": "Backend routing mode.",
+          "$ref": "#/$defs/DlqMode",
+          "default": "cascade"
+        },
+        "queue_capacity": {
+          "description": "Bounded mpsc capacity. When the queue is full, `try_send` returns\n`QueueFull` (overflow=Drop). Sized for failure-burst tolerance.\nDefault 10_000.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 10000
+        },
+        "batch_size": {
+          "description": "Drain coalesces up to this many entries into one backend write.\nDefault 256.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 256
+        },
+        "flush_interval_ms": {
+          "description": "Flush a partial batch after this duration, even if not full.\nDefault 100 ms.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 100
+        },
+        "max_payload_bytes": {
+          "description": "Bytes an entry's payload and copied header values keep together: a\nlonger payload is cut and the entry marked `truncated` with its\noriginal length, so it lands where the whole record could not, and a\nheader value that does not fit is left out. `None` keeps every\npayload whole. Default [`DEFAULT_MAX_PAYLOAD_BYTES`].",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "default": 524288
+        },
+        "file": {
+          "description": "File backend configuration.",
+          "$ref": "#/$defs/FileDlqConfig",
+          "default": {
+            "enabled": true,
+            "path": "/var/spool/scalo/dlq",
+            "rotation": "hourly",
+            "max_age_days": null,
+            "compress_rotated": {
+              "codec": "gzip"
+            },
+            "max_bytes": null,
+            "max_files": null,
+            "naming": "stamped",
+            "durable": false,
+            "file_mode": null,
+            "dir_mode": null
+          }
+        }
+      }
+    },
+    "DlqMode": {
+      "description": "How backends are used when multiple are enabled.",
+      "oneOf": [
+        {
+          "description": "Try backends in order. Stop on first success.\nDefault order: Kafka first, file fallback.",
+          "type": "string",
+          "const": "cascade"
+        },
+        {
+          "description": "Write every batch to all enabled backends. The write succeeds when at\nleast one backend takes the whole batch, and fails only when none does.",
+          "type": "string",
+          "const": "fan_out"
+        },
+        {
+          "description": "File backend only (no Kafka dependency).",
+          "type": "string",
+          "const": "file_only"
+        },
+        {
+          "description": "Kafka backend only (matches a typical consumer's current behaviour).",
+          "type": "string",
+          "const": "kafka_only"
+        }
+      ]
+    },
+    "FileDlqConfig": {
+      "description": "File-based DLQ configuration.\n\nWrites NDJSON files with automatic rotation and cleanup.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Enable the file backend.",
+          "type": "boolean",
+          "default": true
+        },
+        "path": {
+          "description": "Base directory for DLQ files.\nService name is appended as a subdirectory. Default `/var/spool/scalo/dlq`.",
+          "type": "string",
+          "default": "/var/spool/scalo/dlq"
+        },
+        "rotation": {
+          "description": "File rotation period.",
+          "$ref": "#/$defs/RotationPeriod",
+          "default": "hourly"
+        },
+        "max_age_days": {
+          "description": "Delete rotated files older than this many days, at each rotation.\nUnset: 30, or no age limit under `naming: numbered`, which refuses a\nset value since its names carry no date.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "default": null
+        },
+        "compress_rotated": {
+          "description": "Codec for rotated files past the six newest: `none`, `gzip` or `zstd`.\nDefault gzip.",
+          "type": "object",
+          "properties": {
+            "codec": {
+              "description": "Codec for compress_rotated.",
+              "type": "string",
+              "enum": [
+                "none",
+                "gzip",
+                "zstd"
+              ]
+            },
+            "level": {
+              "description": "Level, by codec: gzip 1-9, zstd 1-22. Unset, the codec's default.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "maximum": 22
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "codec"
+          ],
+          "default": {
+            "codec": "gzip"
+          }
+        },
+        "max_bytes": {
+          "description": "Rotate before a write that would take the file past this many bytes.\nA write into an empty file always lands, however large. Unset: no size\nrotation. Works beside the time rotation: either rotates.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        },
+        "max_files": {
+          "description": "Rotated files kept, newest first. Older ones are deleted at each\nrotation. Unset: no count limit, only the age limit. Under `numbered`,\nthe highest number kept, and `0` deletes the file at each rotation.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "default": null
+        },
+        "naming": {
+          "description": "How rotated files are named: `stamped` (default) or `numbered`.",
+          "$ref": "#/$defs/RotatedNaming",
+          "default": "stamped"
+        },
+        "durable": {
+          "description": "Sync the file's data to disk after each write, and its directory after\nthe file is created or rotated, so a write that returned `Ok` survives\npower loss. Costs a disk flush per batch. Off by default.",
+          "type": "boolean",
+          "default": false
+        },
+        "file_mode": {
+          "description": "Mode for files the writer creates, before the umask. Unset: `0666`\nbefore the umask, except in the file transport, where it is `0600`.\nUnix only: a Windows file takes its folder's ACL. Existing files keep\ntheirs.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FileMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "dir_mode": {
+          "description": "Mode for directories the writer creates, before the umask. Unset:\n`0777` before the umask, except in the file transport, where it is\n`0700`. Unix only.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FileMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      }
+    },
+    "RotationPeriod": {
+      "description": "File rotation period, by local time.",
+      "oneOf": [
+        {
+          "description": "Rotate before the first write in a new hour.",
+          "type": "string",
+          "const": "hourly"
+        },
+        {
+          "description": "Rotate before the first write on a new day.",
+          "type": "string",
+          "const": "daily"
+        },
+        {
+          "description": "No time rotation. `max_bytes` can still rotate the file.",
+          "type": "string",
+          "const": "never"
+        }
+      ]
+    },
+    "RotatedNaming": {
+      "description": "How rotated files are named.",
+      "oneOf": [
+        {
+          "description": "`<file>.<local YYYYMMDDTHHMMSS>`, adding `.1`, `.2` within one second.",
+          "type": "string",
+          "const": "stamped"
+        },
+        {
+          "description": "`<file>.1` newest to `<file>.<max_files>` oldest. Each rotation moves\nevery number up one. No compression and no age limit: their keys are\nrefused beside it.",
+          "type": "string",
+          "const": "numbered"
+        }
+      ]
+    },
+    "FileMode": {
+      "description": "Unix permission mode in octal, such as \"0600\". Ignored on Windows.",
+      "type": "string",
+      "pattern": "^(0o)?[0-7]{1,4}$"
+    },
+    "KafkaSection": {
+      "description": "The `kafka` section: the client TLS settings and the plaintext opt-in the\nfile may carry.\n\nThe broker list, the wire protocol and the SASL credentials stay in the\nenvironment. When `tls` is set it replaces the TLS settings the environment\ngave, whole, so the section names every setting the client needs.",
+      "type": "object",
+      "properties": {
+        "tls": {
+          "description": "scalo's client TLS section: `profile`, `trust`, `ca_paths`,\n`client_cert_path` and `client_key_path`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClientTlsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "allow_insecure_transport": {
+          "description": "Let production run the Kafka clients over `plaintext` or\n`sasl_plaintext`, for in-cluster traffic a mesh already encrypts.\nDefault `false`. SASL PLAIN still needs TLS.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
     }
   }
 }
