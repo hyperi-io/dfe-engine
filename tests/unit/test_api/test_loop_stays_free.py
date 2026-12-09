@@ -65,6 +65,8 @@ _PROBE_SECONDS = 5.0
 _MUST_NOT_HAPPEN_SECONDS = 0.5
 # The app's shutdown waits for every request in flight, so one that never ends fails here.
 _SHUTDOWN_SECONDS = 30.0
+# A hang guard, not a time limit: a released seed still has fifty bcrypt hashes to run.
+_FINISH_SECONDS = 120.0
 
 _VRL = "/api/v1/apps/dfe-transform-vrl/seedsource"
 _RECEIVER = "/api/v1/apps/dfe-receiver/default"
@@ -182,7 +184,7 @@ def _assert_the_loop_answers(
         assert handled == []
     finally:
         park.release.set()
-        join_or_fail(worker, prober, seconds=_WAIT_SECONDS)
+        join_or_fail(worker, prober, seconds=_FINISH_SECONDS)
     assert len(handled) == 1
     return handled[0]
 
@@ -391,7 +393,7 @@ class TestWritesTakeTurns:
             assert client.get("/api/v1/apps", headers=headers).status_code == 200
         finally:
             park.release.set()
-            join_or_fail(first, second, seconds=_WAIT_SECONDS)
+            join_or_fail(first, second, seconds=_FINISH_SECONDS)
 
         assert results == {"first": 200, "second": 200}
         assert _sample(manager.metrics_text, WRITES_HELD, {"method": "PUT"}) == 1
