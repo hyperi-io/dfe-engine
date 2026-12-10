@@ -7,6 +7,8 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """Planning the deploy-repo writes the source definitions imply."""
 
+from collections import Counter
+from collections.abc import Collection
 from typing import Any
 
 import pytest
@@ -15,6 +17,8 @@ from dfe_engine.appmgmt import derived, instances
 from dfe_engine.gitcrud.engine import get_path
 from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.source.models import Source, SourceWriteRequest, source_from_write
+from dfe_engine.source.reader import SourceSnapshot
+from dfe_engine.source.registry import SourceNotFoundError
 
 from .conftest import FakeRegistry as _Registry
 
@@ -426,6 +430,58 @@ class TestTheStartupReconcileParksAuthoredFiles:
 
         assert f"{VRL}/filebeat: drop parked files" in done
         assert app.parked_name not in crud.list(instances.HELMVARS_CLASS)
+
+
+class _CountingRegistry(_Registry):
+    """Counts each read by source name, and the whole list as ``all``."""
+
+    def __init__(self, sources: list[Source]) -> None:
+        super().__init__(sources)
+        self.reads: Counter[str] = Counter()
+
+    def get_source(self, source_name: str) -> Source:
+        self.reads[source_name] += 1
+        return super().get_source(source_name)
+
+    def get_all_sources(
+        self, enabled_only: bool = False, *, states: Collection[str] | None = None
+    ) -> list[Source]:
+        self.reads["all"] += 1
+        return super().get_all_sources(enabled_only, states=states)
+
+
+class TestAPlanReadsEachSourceOnce:
+    """Every compile reads the sources, and a registry read parses the stored YAML."""
+
+    def test_a_plan_over_stack_and_instance_apps_reads_each_once(self, crud, settings):
+        for service in (RECEIVER, LOADER):
+            app = instances.instance_of(service, "main")
+            _put(crud, app, instances.initial_overlay(app))
+        _apply(crud, _plan(crud, _Registry([_fetcher_source()]), settings))
+        changed = _fetcher_source()
+        fetcher = changed.versions["1.0.0"].fetcher
+        assert fetcher is not None
+        fetcher.config["interval_secs"] = 60
+        registry = _CountingRegistry(
+            [changed, _account_source("crowdstrike-eu", "eu-client"), _receiver_source()]
+        )
+
+        changes = _plan(crud, registry, settings)
+
+        fetched = [(c.app.instance, c.action) for c in changes if c.app.service == FETCHER]
+        assert fetched == [("crates-audit", "sync"), ("crowdstrike-eu", "deploy")]
+        assert registry.reads == {"all": 1, "crates-audit": 1, "crowdstrike-eu": 1, "filebeat": 1}
+
+    def test_a_caller_cannot_change_the_source_the_next_compile_reads(self):
+        snapshot = SourceSnapshot(_Registry([_fetcher_source()]))
+
+        for source in (snapshot.get_source("crates-audit"), snapshot.get_all_sources()[0]):
+            fetcher = source.versions["1.0.0"].fetcher
+            assert fetcher is not None
+            assert fetcher.config["interval_secs"] == 3600
+            fetcher.config["interval_secs"] = 1
+        with pytest.raises(SourceNotFoundError):
+            snapshot.get_source("gone")
 
 
 class TestDescribe:

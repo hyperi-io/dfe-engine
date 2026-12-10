@@ -24,7 +24,9 @@ import os
 import tempfile
 import threading
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -138,9 +140,7 @@ def yaml_load_cached(source: str | Path) -> Any:
         if hit is not None and hit[0] == raw:
             _parsed.move_to_end(name)
             return copy.deepcopy(hit[1])
-    stream = StringIO(raw.decode("utf-8"))
-    stream.name = name  # ruamel names the file in its errors from this.
-    data = _safe().load(stream)
+    data = _load_bytes(raw, name)
     if len(raw) > _PARSED_MAX_FILE_BYTES or b"&" in raw:
         return data  # An anchor lets aliases expand a small file far past its charged size.
     with _parsed_lock:
@@ -157,6 +157,53 @@ def yaml_load_cached(source: str | Path) -> Any:
 
 def _charge(raw: bytes) -> int:
     return max(len(raw), _PARSED_MIN_CHARGE)
+
+
+def _load_bytes(raw: bytes, name: str) -> Any:
+    stream = StringIO(raw.decode("utf-8"))
+    stream.name = name  # ruamel names the file in its errors from this.
+    return _safe().load(stream)
+
+
+_scoped_parses: ContextVar[dict[str, tuple[bytes, Any]] | None] = ContextVar(
+    "yaml_scoped_parses", default=None
+)
+
+
+@contextmanager
+def yaml_parse_scope() -> Generator[None]:
+    """Let :func:`yaml_load_scoped` reuse parses until the block exits.
+
+    A nested block shares the outermost one, and its parses are dropped when that one exits.
+    """
+    if _scoped_parses.get() is not None:
+        yield
+        return
+    token = _scoped_parses.set({})
+    try:
+        yield
+    finally:
+        _scoped_parses.reset(token)
+
+
+def yaml_load_scoped(source: str | Path) -> Any:
+    """Load YAML from a file, reusing its parse inside a :func:`yaml_parse_scope`.
+
+    The parse is reused only while the file's bytes match the ones it was parsed
+    from, and each caller gets its own copy. Outside a scope this is :func:`yaml_load`.
+    """
+    parses = _scoped_parses.get()
+    if parses is None:
+        return yaml_load(source)
+    path = Path(source)
+    name = str(path)
+    raw = path.read_bytes()
+    hit = parses.get(name)
+    if hit is not None and hit[0] == raw:
+        return copy.deepcopy(hit[1])
+    data = _load_bytes(raw, name)
+    parses[name] = (raw, copy.deepcopy(data))
+    return data
 
 
 def yaml_load_string(content: str) -> Any:

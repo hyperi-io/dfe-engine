@@ -60,6 +60,7 @@ from dfe_engine.source.alignment import require_one_type
 from dfe_engine.source.models import Source, SourceTransform
 from dfe_engine.source.reader import SourceReader
 from dfe_engine.source.registry import SourceNotFoundError, require_equals_route
+from dfe_engine.yaml_utils import yaml_parse_scope
 
 from . import catalogue
 from .catalogue import AppDescriptor, CatalogueError
@@ -243,23 +244,25 @@ def _loader(
     from dfe_engine.services.source_routing import compile_loader_capture, compile_loader_routing
 
     db = settings.clickhouse.effective_data_database
-    # Only the keys the sources derive: the block is written whole, so a model
-    # default in it would overwrite the deployment's own setting for that key.
-    compiled = compile_loader_routing(
-        registry,
-        db=db,
-        tenancy=tenancy,
-        derived_base_dir=derived_reference_root(settings),
-        schemas_base_dir=settings.schemas.schemas_dir or None,
-        builder_kwargs=inherited_builder_kwargs(settings),
-    )
+    # Every source on one meta schema reads the same file, so it is parsed once per compile.
+    with yaml_parse_scope():
+        # Only the keys the sources derive: the block is written whole, so a model
+        # default in it would overwrite the deployment's own setting for that key.
+        compiled = compile_loader_routing(
+            registry,
+            db=db,
+            tenancy=tenancy,
+            derived_base_dir=derived_reference_root(settings),
+            schemas_base_dir=settings.schemas.schemas_dir or None,
+            builder_kwargs=inherited_builder_kwargs(settings),
+        )
+        capture = compile_loader_capture(
+            registry,
+            db=db,
+            derived_base_dir=derived_reference_root(settings),
+            schemas_base_dir=settings.schemas.schemas_dir or None,
+        )
     blocks: dict[str, Any] = {"routing": compiled.model_dump(mode="json", exclude_unset=True)}
-    capture = compile_loader_capture(
-        registry,
-        db=db,
-        derived_base_dir=derived_reference_root(settings),
-        schemas_base_dir=settings.schemas.schemas_dir or None,
-    )
     if capture and CAPTURE_BLOCK not in app.routing_paths:
         logger.warning(
             f"{app.service}: {len(capture)} source(s) turn a catch-all column off, and this "
@@ -543,6 +546,11 @@ def status(
 ) -> RoutingStatus:
     """Compare the compiled routing against what the overlay carries."""
     compiled = compile_for(app, registry, settings, instance=instance, tenancy=tenancy)
+    return compare(app, doc, compiled)
+
+
+def compare(app: AppDescriptor, doc: dict, compiled: dict[str, Any]) -> RoutingStatus:
+    """Compare routing :func:`compile_for` already returned against what the overlay carries."""
     deployed: dict[str, Any] = {}
     for name, path in app.routing_paths.items():
         found = get_path(doc, path, default=None)
@@ -582,8 +590,13 @@ def sync(
 
     Returns whether anything changed, so an unchanged sync is not a commit.
     """
-    current = status(app, doc, registry, settings, instance=instance, tenancy=tenancy)
-    if not current.drift:
+    compiled = compile_for(app, registry, settings, instance=instance, tenancy=tenancy)
+    return sync_compiled(app, doc, compiled)
+
+
+def sync_compiled(app: AppDescriptor, doc: dict, compiled: dict[str, Any]) -> bool:
+    """:func:`sync` with routing :func:`compile_for` already returned. Mutates ``doc``."""
+    if not compare(app, doc, compiled).drift:
         return False
-    apply(app, doc, current.compiled)
+    apply(app, doc, compiled)
     return True
