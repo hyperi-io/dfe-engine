@@ -12,6 +12,7 @@ provider's method, path, headers and JSON body are asserted against a real socke
 round-trip, and the response is really parsed.
 """
 
+import base64
 import json
 import threading
 from dataclasses import dataclass, field
@@ -110,12 +111,32 @@ class TestForgejo:
             "body": "why",
         }
 
-    def test_error_status_raises_forge_error(self):
-        srv = _start_server(status=422, response={"message": "branch exists"})
+    def test_a_username_sends_basic_auth(self, server):
+        # The chart hands the engine the push user's password, which the token scheme rejects.
+        forge = ForgejoForge(
+            api_base=server.base_url, owner="acme", repo="deploy", token="PW", username="dfe-admin"
+        )
+        forge.open_pull_request(head="h", base="main", title="t", body="b")
+        expected = base64.b64encode(b"dfe-admin:PW").decode()
+        assert server.captured.headers["authorization"] == f"Basic {expected}"
+
+    @pytest.mark.parametrize(
+        ("status", "response", "leaked"),
+        [
+            (422, {"message": "branch exists"}, None),
+            (401, {"message": "access token does not exist [sha: s3cret-value]"}, "s3cret-value"),
+        ],
+    )
+    def test_error_status_raises_forge_error_without_the_secret(self, status, response, leaked):
+        srv = _start_server(status=status, response=response)
         try:
-            forge = ForgejoForge(api_base=srv.base_url, owner="a", repo="b", token="t")
-            with pytest.raises(ForgeError):
+            forge = ForgejoForge(api_base=srv.base_url, owner="a", repo="b", token="s3cret-value")
+            with pytest.raises(ForgeError) as info:
                 forge.open_pull_request(head="h", base="main", title="t", body="b")
+            assert str(status) in str(info.value)
+            assert "s3cret-value" not in str(info.value)
+            if leaked:
+                assert "[redacted]" in str(info.value)
         finally:
             srv.stop()
 
