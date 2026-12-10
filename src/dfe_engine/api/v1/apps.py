@@ -942,8 +942,13 @@ def commit_overlay(
     summary: str,
     protected: bool = False,
     if_match: str | None = None,
+    render: bool = True,
 ) -> WriteResult:
-    """Write the whole overlay through the governed routing path."""
+    """Write the whole overlay through the governed routing path.
+
+    ``render=False`` leaves the app config render to a caller that writes several
+    overlays and renders once after them.
+    """
     gc = _gitcrud(request)
     settings = request.app.state.settings
     name = app.overlay_name
@@ -993,7 +998,7 @@ def commit_overlay(
         auto_merged=outcome.auto_merged,
         review_required=outcome.review_required,
         pr_url=outcome.pr_url,
-        restart_required=appconfig.render_and_report(gc, settings),
+        restart_required=appconfig.render_and_report(gc, settings) if render else [],
     )
 
 
@@ -1168,8 +1173,9 @@ def remove_overlay(
     app: AppInstance,
     *,
     if_match: str | None = None,
+    render: bool = True,
 ) -> WriteResult:
-    """Delete the whole overlay through the governed routing path."""
+    """Delete the whole overlay through the governed routing path (``render`` as in commit_overlay)."""
     gc = _gitcrud(request)
     settings = request.app.state.settings
     service, instance = app.service, app.instance
@@ -1214,7 +1220,7 @@ def remove_overlay(
         auto_merged=outcome.auto_merged,
         review_required=outcome.review_required,
         pr_url=outcome.pr_url,
-        restart_required=appconfig.render_and_report(gc, settings),
+        restart_required=appconfig.render_and_report(gc, settings) if render else [],
     )
 
 
