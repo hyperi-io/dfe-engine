@@ -24,7 +24,7 @@ import os
 import tempfile
 import threading
 from collections import OrderedDict
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from io import StringIO
@@ -171,7 +171,7 @@ _scoped_parses: ContextVar[dict[str, tuple[bytes, Any]] | None] = ContextVar(
 
 
 @contextmanager
-def yaml_parse_scope() -> Iterator[None]:
+def yaml_parse_scope() -> Generator[None]:
     """Let :func:`yaml_load_scoped` reuse parses until the block exits.
 
     A nested block shares the outermost one, and its parses are dropped when that one exits.
