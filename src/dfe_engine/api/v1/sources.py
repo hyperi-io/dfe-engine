@@ -469,11 +469,9 @@ def reconcile_derived_apps(request: Request, user: Any, registry: Any) -> AppsSy
     not, and the restart each app needs where this deployment renders its config
     files itself. A deployment without a deploy repo has nothing to reconcile.
 
-    The hints are collected from the writes as well as from the render that
-    follows them, because the overlay write renders the app's config on its way
-    through: by the time the reconcile renders again the file is already current,
-    so an app whose config only that write changed would be reported as needing
-    nothing and a Compose stack would leave it on the source it started with.
+    The writes skip their own render and the pass renders once at the end, on
+    every exit, so each app is rendered once per pass rather than once per write.
+    That one render finds every file the writes changed, so its hints cover them all.
 
     A stranded ``_load`` topic is judged on the transform instances the deploy
     repo carried BEFORE this pass's writes, so the pass that removes an instance
@@ -504,23 +502,27 @@ def reconcile_derived_apps(request: Request, user: Any, registry: Any) -> AppsSy
                 continue
             if change.action == "remove":
                 derived.keep_parked(gc, change, user.user_id)
-                written = remove_overlay(request, user, change.app)
+                written = remove_overlay(request, user, change.app, render=False)
             else:
                 # No _enforce: compiled from the sources, and resolve_mode PRs it in production.
                 written = commit_overlay(
-                    request, user, change.app, change.doc or {}, summary=change.summary
+                    request,
+                    user,
+                    change.app,
+                    change.doc or {},
+                    summary=change.summary,
+                    render=False,
                 )
                 # A restore held for review keeps its parked copy until the overlay lands.
                 if change.unpark and not written.review_required:
                     derived.drop_parked(gc, change.app, user.user_id)
                 if written.changed and not written.review_required:
                     pushed.append(change.app.application_name)
-            # Each write renders the app config itself, so its hint is the only
-            # report of that change: the render below finds the file current.
-            hints += written.restart_required
             done.append(change.describe())
     except (ProblemError, SharedInstanceConflictError) as exc:
         logger.warning(f"apps not reconciled with the sources: {exc}")
+        # The writes that did land still need their config rendered.
+        hints += appconfig.render_and_report(gc, settings)
         return AppsSync(changes=done, error=str(exc), restart_required=_one_per_app(hints))
     except Exception as exc:
         # Anything but a ProblemError can be the deploy repo's own text.
@@ -529,6 +531,7 @@ def reconcile_derived_apps(request: Request, user: Any, registry: Any) -> AppsSy
             exc,
             event="apps not reconciled with the sources",
         )
+        hints += appconfig.render_and_report(gc, settings)
         return AppsSync(changes=done, error=error, restart_required=_one_per_app(hints))
     _hard_refresh_pushed(settings, pushed)
     # Re-rendered even when the reconcile wrote nothing: a source deploy changes
