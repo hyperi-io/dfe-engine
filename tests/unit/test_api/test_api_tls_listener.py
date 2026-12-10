@@ -94,6 +94,7 @@ def test_the_listener_serves_on_the_settings_profile_and_client_auth(
         },
     )
     client = ssl.create_default_context(cafile=str(pki.ca_file))
+    client.minimum_version = ssl.TLSVersion.TLSv1_3
     if client_groups:
         client.set_groups(client_groups)
     if client_cert:
