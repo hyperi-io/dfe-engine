@@ -42,7 +42,7 @@ from dfe_engine.gitcrud import GitCrud
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
 from dfe_engine.gitcrud.engine import ResourceNotFoundError
 from dfe_engine.orgs.tenancy import Tenancy
-from dfe_engine.source.reader import SourceReader
+from dfe_engine.source.reader import SourceReader, SourceSnapshot
 
 from . import appconfig, catalogue, files, instances, routing
 from .instances import AppInstance
@@ -89,6 +89,8 @@ def plan(
     gc: GitCrud, registry: SourceReader, settings: Any, *, tenancy: Tenancy
 ) -> list[DerivedChange]:
     """Every overlay write that brings the deploy repo into step with the sources and tenancy."""
+    # Every compile below reads the sources, so each is read and parsed once.
+    registry = SourceSnapshot(registry)
     deployed = instances.list_instances(gc)
     docs = {app: instances.read_overlay(gc, app) for app in deployed}
     changes: list[DerivedChange] = []
@@ -122,7 +124,7 @@ def plan(
         for name, compiled in wanted.items():
             if name in existing:
                 doc = docs[existing[name]]
-                if routing.sync(desc, doc, registry, settings, instance=name, tenancy=tenancy):
+                if routing.sync_compiled(desc, doc, compiled):
                     changes.append(DerivedChange(existing[name], "sync", doc))
                 continue
             app = instances.instance_of(desc.service, name)

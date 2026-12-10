@@ -35,7 +35,7 @@ from scalo.logger import logger
 
 from dfe_engine.source.models import PROMOTED_FIELD_TYPE, SchemaColumn
 from dfe_engine.source.type_registry import current_use_case
-from dfe_engine.yaml_utils import yaml_load
+from dfe_engine.yaml_utils import yaml_load_scoped
 
 # Subdirectories of a dfe-schemas tree, wherever that tree is resolved from.
 _COMMON_HEADER_SUBDIR = "common-header"
@@ -459,7 +459,7 @@ class SchemaLoader:
             raise SchemaLoadError(f"Schema file not found: {path}")
 
         try:
-            data = yaml_load(path)
+            data = yaml_load_scoped(path)
         except Exception as e:
             raise SchemaLoadError(f"Failed to parse YAML: {path}: {e}") from e
 
@@ -579,7 +579,7 @@ class SchemaLoader:
             raise SchemaLoadError(f"Schema file not found: {path}")
 
         try:
-            data = yaml_load(path)
+            data = yaml_load_scoped(path)
         except Exception as e:
             raise SchemaLoadError(f"Failed to parse YAML: {path}: {e}") from e
 
@@ -644,7 +644,7 @@ class SchemaLoader:
     def _derived_version_block(path: Path, version: str | None) -> dict[str, Any]:
         """Resolve a derived schema's version block, defaulting to ``current``."""
         try:
-            data = yaml_load(path)
+            data = yaml_load_scoped(path)
         except Exception as e:
             raise SchemaLoadError(f"Failed to parse YAML: {path}: {e}") from e
         if not data:

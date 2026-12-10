@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from prometheus_client.parser import text_string_to_metric_families
+from ruamel.yaml import YAMLError
 from ruamel.yaml.scalarstring import LiteralScalarString
 from scalo.metrics import create_metrics
 
@@ -21,7 +22,9 @@ from dfe_engine.yaml_utils import (
     yaml_dump_string,
     yaml_load,
     yaml_load_cached,
+    yaml_load_scoped,
     yaml_load_string,
+    yaml_parse_scope,
 )
 
 # A grok line past ruamel's 80-column default, shaped like the bundled filebeat
@@ -360,27 +363,28 @@ class TestDeepMerge:
         assert base == {"a": 1}
 
 
+def _count_parses(monkeypatch) -> list[str]:
+    """The name of each stream ruamel parses from here on."""
+    from ruamel.yaml import YAML
+
+    parsed = []
+    load = YAML.load
+
+    def counting_load(self, stream):
+        parsed.append(stream.name)
+        return load(self, stream)
+
+    monkeypatch.setattr(YAML, "load", counting_load)
+    return parsed
+
+
 class TestYamlLoadCached:
     """A cached parse is reused only while the file is demonstrably the one parsed."""
-
-    @staticmethod
-    def _parses(monkeypatch):
-        from ruamel.yaml import YAML
-
-        parsed = []
-        load = YAML.load
-
-        def counting_load(self, stream):
-            parsed.append(stream.name)
-            return load(self, stream)
-
-        monkeypatch.setattr(YAML, "load", counting_load)
-        return parsed
 
     def test_an_unchanged_file_is_parsed_once(self, tmp_path, monkeypatch):
         path = tmp_path / "a.yaml"
         path.write_text("k: v\n", encoding="utf-8")
-        parsed = self._parses(monkeypatch)
+        parsed = _count_parses(monkeypatch)
 
         assert [yaml_load_cached(path) for _ in range(3)] == [{"k": "v"}] * 3
         assert parsed == [str(path)]
@@ -418,7 +422,7 @@ class TestYamlLoadCached:
 
         path = tmp_path / "a.yaml"
         path.write_text("k: " + "x" * yaml_utils._PARSED_MAX_FILE_BYTES + "\n", encoding="utf-8")
-        parsed = self._parses(monkeypatch)
+        parsed = _count_parses(monkeypatch)
 
         yaml_load_cached(path)
         yaml_load_cached(path)
@@ -438,7 +442,7 @@ class TestYamlLoadCached:
         monkeypatch.setattr(yaml_utils, "_PARSED_MAX_BYTES", 2 * yaml_utils._PARSED_MIN_CHARGE)
         for path in paths:
             yaml_load_cached(path)
-        parsed = self._parses(monkeypatch)
+        parsed = _count_parses(monkeypatch)
 
         yaml_load_cached(paths[2])
         yaml_load_cached(paths[0])
@@ -484,7 +488,7 @@ class TestYamlLoadCached:
             "base: &b {a: 1, b: 2}\n" + "".join(f"m{n}: {{<<: *b}}\n" for n in range(50)),
             encoding="utf-8",
         )
-        parsed = self._parses(monkeypatch)
+        parsed = _count_parses(monkeypatch)
 
         first = yaml_load_cached(path)
         yaml_load_cached(path)
@@ -517,11 +521,57 @@ class TestYamlLoadCached:
             yaml_load_cached(path)
 
     def test_invalid_yaml_raises_every_time(self, tmp_path):
-        from ruamel.yaml import YAMLError
-
         path = tmp_path / "a.yaml"
         path.write_text("k: [unclosed\n", encoding="utf-8")
 
         for _ in range(2):
             with pytest.raises(YAMLError, match=str(path)):
                 yaml_load_cached(path)
+
+
+class TestYamlLoadScoped:
+    """A parse is reused inside a scope, and never once the outermost scope exits."""
+
+    def test_a_file_is_parsed_once_a_scope_and_again_after_it(self, tmp_path, monkeypatch):
+        path = tmp_path / "a.yaml"
+        path.write_text("k: v\n", encoding="utf-8")
+        parsed = _count_parses(monkeypatch)
+
+        with yaml_parse_scope():
+            with yaml_parse_scope():
+                assert yaml_load_scoped(path) == {"k": "v"}
+            assert yaml_load_scoped(path) == {"k": "v"}
+        assert yaml_load_scoped(path) == {"k": "v"}
+
+        assert parsed == [str(path)] * 2
+
+    def test_a_file_rewritten_inside_a_scope_is_read_again(self, tmp_path):
+        path = tmp_path / "a.yaml"
+        path.write_text("k: one\n", encoding="utf-8")
+        with yaml_parse_scope():
+            assert yaml_load_scoped(path) == {"k": "one"}
+            path.write_text("k: two\n", encoding="utf-8")
+            assert yaml_load_scoped(path) == {"k": "two"}
+
+    def test_a_caller_cannot_change_what_the_next_caller_gets(self, tmp_path):
+        path = tmp_path / "a.yaml"
+        path.write_text("k: [1, 2]\n", encoding="utf-8")
+        with yaml_parse_scope():
+            yaml_load_scoped(path)["k"].append(3)
+            first = yaml_load_scoped(path)
+            first["k"].append(4)
+            assert yaml_load_scoped(path) == {"k": [1, 2]}
+
+    @pytest.mark.parametrize(
+        ("body", "error"),
+        [(None, FileNotFoundError), ("k: [unclosed\n", YAMLError)],
+        ids=["missing", "invalid"],
+    )
+    def test_a_bad_file_raises_every_time(self, tmp_path, body, error):
+        path = tmp_path / "a.yaml"
+        if body is not None:
+            path.write_text(body, encoding="utf-8")
+        with yaml_parse_scope():
+            for _ in range(2):
+                with pytest.raises(error, match=str(path)):
+                    yaml_load_scoped(path)
