@@ -553,7 +553,7 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0.4" },
     { name = "requests", specifier = ">=2.34.2" },
     { name = "ruamel-yaml", specifier = ">=0.19.1" },
-    { name = "scalo", extras = ["api", "cli", "expression", "http", "kafka", "metrics", "secrets-kubernetes"], specifier = ">=2.32.21,<3" },
+    { name = "scalo", extras = ["api", "cli", "expression", "http", "kafka", "metrics", "secrets-kubernetes"], specifier = ">=2.32.25,<3" },
     { name = "scim2-models", specifier = ">=0.6.12,<0.7" },
     { name = "sqlglot", specifier = ">=30.22.0" },
     { name = "sse-starlette", specifier = ">=3.4.5" },
@@ -1928,7 +1928,7 @@ wheels = [
 
 [[package]]
 name = "scalo"
-version = "2.32.21"
+version = "2.32.25"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -1944,9 +1944,9 @@ dependencies = [
     { name = "tomli-w" },
     { name = "typer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/25/35/773f092fc1e6dac4e09cb275a54717f7d23a127085a27a52b232736d8c4c/scalo-2.32.21.tar.gz", hash = "sha256:bf0c24a774465b6bacd704a7ef73cf1f5941f400e1a84ef0581c292867946518", size = 540152, upload-time = "2026-12-09T00:29:25.588Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/04/0e/99f0c39d26a7c1c2cde18a25215369c5e3dc072c9f1100dd43260175ae7a/scalo-2.32.25.tar.gz", hash = "sha256:855524cb8a82bd4c713cd5000b68ccbef0dd2a5bd138a1119e041a968fdf027e", size = 548231, upload-time = "2026-12-10T01:14:38.793Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/54/af/94d7b466e5bf28150dabf45a209ea0404f24ce3d4a3ed956d3d6a125b3cf/scalo-2.32.21-py3-none-any.whl", hash = "sha256:0bb38b1f6d5bda4ba37849881ba7c9d526b985a24263f9f71bb7fd1a609cc3b2", size = 633542, upload-time = "2026-12-09T00:29:22.744Z" },
+    { url = "https://files.pythonhosted.org/packages/3d/e3/478e9b6ac40449a00ce559125b86b961a7fb8ceeb40ed776ec71e1b9f303/scalo-2.32.25-py3-none-any.whl", hash = "sha256:c9896c73088e288e831d626745d2bc2a2955590f79d86e55dbf572d4119cee8c", size = 642876, upload-time = "2026-12-10T01:14:36.026Z" },
 ]
 
 [package.optional-dependencies]
