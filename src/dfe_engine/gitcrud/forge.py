@@ -16,6 +16,7 @@ raise_for_status baked in) -- never a git CLI, matching the rest of the gitops
 bridge.
 """
 
+import base64
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, override
 from urllib.parse import quote, urlsplit
@@ -125,6 +126,7 @@ class _RestForge:
         owner: str,
         repo: str,
         token: str = "",
+        username: str = "",
         client: HttpClient | None = None,
         tls: OutboundTls = OutboundTls(),
     ) -> None:
@@ -132,6 +134,7 @@ class _RestForge:
         self._owner = owner
         self._repo = repo
         self._token = token
+        self._username = username
         self._client = client
         self._tls = tls
 
@@ -144,8 +147,14 @@ class _RestForge:
         try:
             resp = client.post(url, json=json, headers=headers)
         except httpx.HTTPStatusError as exc:
+            # Forgejo's 401 body quotes the credential it was sent.
+            text = (
+                exc.response.text.replace(self._token, "[redacted]")
+                if self._token
+                else exc.response.text
+            )
             raise ForgeError(
-                f"{self.provider} PR failed: {exc.response.status_code} {exc.response.text}"
+                f"{self.provider} PR failed: {exc.response.status_code} {text}"
             ) from exc
         except httpx.HTTPError as exc:
             raise ForgeError(f"{self.provider} PR request error: {exc}") from exc
@@ -167,7 +176,11 @@ class ForgejoForge(_RestForge):
     def open_pull_request(self, *, head: str, base: str, title: str, body: str) -> PullRequest:
         url = f"{self._base}/api/v1/repos/{self._owner}/{self._repo}/pulls"
         headers = {"Content-Type": "application/json"}
-        if self._token:
+        if self._token and self._username:
+            # Basic takes the push password or an access token. The token scheme takes only a token.
+            basic = base64.b64encode(f"{self._username}:{self._token}".encode()).decode()
+            headers["Authorization"] = f"Basic {basic}"
+        elif self._token:
             headers["Authorization"] = f"token {self._token}"
         data = self._post(
             url, json={"head": head, "base": base, "title": title, "body": body}, headers=headers
@@ -280,5 +293,6 @@ def build_forge(gs: GitopsSettings, tls: OutboundTls = OutboundTls()) -> ForgePr
         owner=coords.owner,
         repo=coords.repo,
         token=gs.token,
+        username=gs.username,
         tls=tls.for_url(api_base),
     )
