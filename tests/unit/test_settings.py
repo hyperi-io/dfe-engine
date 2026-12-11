@@ -411,6 +411,28 @@ class TestEnvOverrides:
         assert configured is not None
         assert configured.name == "bao"
 
+    def test_the_kafka_exception_comes_from_the_environment(self, monkeypatch):
+        monkeypatch.setenv(
+            "DFE_ENGINE_KAFKA_TLS_EXCEPTION",
+            '{"name": "msk", "reason": "RSA chain", "signatures": "public_pki"}',
+        )
+        settings = load_settings()
+
+        assert settings.kafka.tls_exception is not None
+        assert settings.kafka.tls_section()["exception"]["name"] == "msk"
+
+    def test_no_kafka_exception_gives_an_empty_tls_section(self, monkeypatch):
+        monkeypatch.delenv("DFE_ENGINE_KAFKA_TLS_EXCEPTION", raising=False)
+        assert load_settings().kafka.tls_section() == {}
+
+    def test_cnsa2_strict_takes_no_kafka_exception(self, monkeypatch):
+        monkeypatch.setenv("DFE_ENGINE_CRYPTO_PROFILE", "cnsa2-strict")
+        monkeypatch.setenv(
+            "DFE_ENGINE_KAFKA_TLS_EXCEPTION", '{"name": "a", "reason": "b", "groups": "x25519"}'
+        )
+        with pytest.raises(ValueError, match="DFE_ENGINE_KAFKA_TLS_EXCEPTION"):
+            load_settings()
+
     def test_clickhouse_platform_ships_auto(self, monkeypatch):
         monkeypatch.delenv("DFE_ENGINE_CLICKHOUSE_PLATFORM", raising=False)
         assert load_settings().clickhouse.platform == "auto"

@@ -42,6 +42,8 @@ def librdkafka_config(kafka_settings: Any) -> dict[str, Any]:
         # A SASL mechanism with a PLAINTEXT protocol is almost always a
         # misconfig. Default to SASL_PLAINTEXT so a dev SCRAM broker still works.
         conf.setdefault("security.protocol", "SASL_PLAINTEXT")
+    if tls := kafka_settings.tls_section():
+        conf["tls"] = tls
     return conf
 
 

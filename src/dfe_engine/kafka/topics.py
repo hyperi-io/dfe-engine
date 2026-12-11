@@ -309,6 +309,8 @@ def admin_config(
         conf["sasl.mechanisms"] = mechanism
         conf["sasl.username"] = username or ""
         conf["sasl.password"] = password or ""
+    if tls := ks.tls_section():
+        conf["tls"] = tls
     return conf
 
 

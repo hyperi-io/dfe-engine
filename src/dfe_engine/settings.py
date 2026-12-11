@@ -30,7 +30,7 @@ from .names import MAX_NAME_LENGTH
 from .orgs.available_ids import DEFAULT_LIMIT as AVAILABLE_IDS_LIMIT
 from .orgs.available_ids import DEFAULT_TIMEOUT_SECONDS as AVAILABLE_IDS_TIMEOUT_SECONDS
 from .orgs.models import MAX_ORG_NAME_LENGTH, ORG_NAME_PATTERN, TenantId
-from .outbound_tls import OutboundTls
+from .outbound_tls import OutboundTls, exception_config
 from .transport import SourceTransport
 from .yaml_utils import yaml_load
 
@@ -937,6 +937,15 @@ class KafkaSettings(BaseModel):
     )
     sasl_username: str = Field(default="", description="SASL username")
     sasl_password: str = Field(default="", description="SASL password")
+    tls_exception: TlsExceptionSettings | None = Field(
+        default=None,
+        description=(
+            "What the brokers need beyond cnsa2, such as the groups and signatures of MSK, "
+            "Confluent Cloud or Redpanda Cloud. It widens ssl.curves.list, ssl.sigalgs.list "
+            "and, for a TLS 1.2 broker, ssl.cipher.suites. DFE_ENGINE_KAFKA_TLS_EXCEPTION, a "
+            "JSON object."
+        ),
+    )
     ensure_topics: bool | None = Field(
         default=None,
         description=(
@@ -1028,6 +1037,15 @@ class KafkaSettings(BaseModel):
             "refuses at create."
         ),
     )
+
+    def tls_section(self) -> dict[str, Any]:
+        """Return the ``tls`` section of a scalo Kafka config, empty when no exception is set.
+
+        An empty section leaves scalo to read ``kafka.tls`` from its own cascade.
+        """
+        if self.tls_exception is None:
+            return {}
+        return {"exception": exception_config(self.tls_exception.to_scalo())}
 
     @model_validator(mode="after")
     def _derive_from_provider(self) -> KafkaSettings:
@@ -2686,6 +2704,15 @@ class DFESettings(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _kafka_exception_widens_the_profile(self) -> DFESettings:
+        if self.kafka.tls_exception is not None:
+            try:
+                widen(self.crypto_profile, self.kafka.tls_exception.to_scalo())
+            except ValueError as exc:
+                raise ValueError(f"DFE_ENGINE_KAFKA_TLS_EXCEPTION: {exc}") from exc
+        return self
+
+    @model_validator(mode="after")
     def _a_bus_needs_a_broker(self) -> DFESettings:
         # Otherwise the schema phase waits out the dead-letter window on a broker nobody listed.
         if self.transport.bus_present and not self.kafka.bootstrap_servers:
@@ -3083,6 +3110,7 @@ _ENV_JSON_FIELDS = {
     "DFE_ENGINE_FEATURE_FLAGS": "feature_flags",
     "DFE_ENGINE_TLS_EXCEPTIONS": "tls_exceptions",
     "DFE_ENGINE_SECRETS_TLS_EXCEPTION": "secrets.tls_exception",
+    "DFE_ENGINE_KAFKA_TLS_EXCEPTION": "kafka.tls_exception",
     "DFE_ENGINE_ORGS_SEED_ORGS": "orgs.seed_orgs",
     "DFE_ENGINE_STACK_APP_VERSIONS": "stack_app_versions",
 }

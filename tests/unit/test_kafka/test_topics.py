@@ -945,6 +945,50 @@ class TestAdminConfig:
             admin_config(settings=settings)
 
 
+class TestTlsException:
+    """The exception widens the lists librdkafka is built with, through scalo's own merge."""
+
+    EXCEPTION = {"name": "managed-kafka", "reason": "RSA chain", "signatures": "public_pki"}
+
+    def _built(self, **kafka):
+        from scalo.kafka.config import merge_config
+
+        settings = _settings(provider="strimzi", bootstrap_servers="b:9093", **kafka)
+        return merge_config(admin_config(settings=settings), {})
+
+    def test_an_exception_widens_the_signature_list_the_client_is_built_with(self):
+        plain = self._built()
+        widened = self._built(tls_exception=self.EXCEPTION)
+
+        assert widened["ssl.sigalgs.list"].startswith(plain["ssl.sigalgs.list"])
+        assert len(widened["ssl.sigalgs.list"]) > len(plain["ssl.sigalgs.list"])
+        assert widened["ssl.curves.list"] == plain["ssl.curves.list"]
+
+    def test_no_exception_leaves_the_profile_lists_and_adds_no_tls_section(self):
+        settings = _settings(provider="strimzi", bootstrap_servers="b:9093")
+        assert "tls" not in admin_config(settings=settings)
+
+    def test_a_tls_12_exception_lowers_the_floor_the_client_is_built_under(self):
+        widened = self._built(
+            tls_exception={"name": "tls12-broker", "reason": "TLS 1.2 only", "versions": "tls12"}
+        )
+
+        assert self._built().tls_floor.tls12 is None
+        assert widened.tls_floor is not None
+        assert widened.tls_floor.tls12 == "tls12-broker"
+
+    def test_an_exception_scalo_refuses_fails_the_client_config(self):
+        settings = _settings(
+            provider="strimzi",
+            bootstrap_servers="b:9093",
+            tls_exception={"name": "x", "reason": "y", "ciphers": "TLS_AES_128_GCM_SHA256"},
+        )
+        from scalo.kafka.config import merge_config
+
+        with pytest.raises(ValueError, match=r"TLS 1\.3 suite"):
+            merge_config(admin_config(settings=settings), {})
+
+
 class TestCredentialsFollowTheirBroker:
     """A password issued for one broker must not travel to a different address."""
 
