@@ -93,7 +93,7 @@ class QueryClient:
                 timeout=self.timeout_seconds + 10,
                 retries=3,
                 headers=self._auth_headers(),
-                **self.tls.http_kwargs(),
+                **self.tls.http_kwargs(*([self.base_url] if self.base_url else [])),
             )
         return self._http_client
 

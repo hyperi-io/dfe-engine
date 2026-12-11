@@ -9,8 +9,16 @@
 
 import pytest
 from scalo.crypto import CryptoProfile, TlsException, exception_from_config
+from scalo.http import HttpClient
+from scalo.http.origins import OriginError
 
-from dfe_engine.outbound_tls import PUBLIC_REST, OutboundTls, exception_config
+from dfe_engine.outbound_tls import (
+    GHCR_BLOB_ORIGIN,
+    PUBLIC_REST,
+    OutboundTls,
+    exception_config,
+    registry_origins,
+)
 
 CORP = TlsException("corp-proxy", "the proxy re-signs with P-256", signatures="public_pki")
 
@@ -62,3 +70,34 @@ def test_cnsa2_strict_takes_no_exception():
 
     with pytest.raises(ValueError, match="strict"):
         posture.context()
+
+
+def test_an_exception_client_needs_its_origins():
+    with pytest.raises(ValueError, match="needs the URLs"):
+        OutboundTls(exception=CORP).http_kwargs()
+
+
+def test_a_cnsa2_client_takes_no_origins():
+    assert "origins" not in OutboundTls().http_kwargs("https://git.example.com")
+
+
+@pytest.mark.parametrize(
+    ("base_url", "expected"),
+    [
+        ("https://ghcr.io", ("https://ghcr.io", GHCR_BLOB_ORIGIN)),
+        ("https://GHCR.io", ("https://GHCR.io", GHCR_BLOB_ORIGIN)),
+        ("https://registry.example.com", ("https://registry.example.com",)),
+        ("https://ghcr.io.example.com", ("https://ghcr.io.example.com",)),
+    ],
+)
+def test_ghcr_adds_its_blob_host_to_the_registry_origins(base_url, expected):
+    assert registry_origins(base_url) == expected
+
+
+def test_a_real_client_refuses_a_host_outside_its_origins():
+    client = HttpClient(
+        retries=0, **OutboundTls(exception=CORP).http_kwargs("https://graph.example.com")
+    )
+
+    with pytest.raises(OriginError):
+        client.get("https://other.example.org/")
