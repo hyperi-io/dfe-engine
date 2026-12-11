@@ -18,7 +18,6 @@ from datetime import datetime
 
 import pytest
 
-from dfe_engine.outbound_tls import PUBLIC_SAAS
 from dfe_engine.sigma.providers import (
     AuthKind,
     GitRepoProvider,
@@ -286,53 +285,73 @@ def test_valhalla_extract_rules_tolerates_shapes():
     assert ValhallaProvider._extract_rules("garbage") == []
 
 
-async def test_valhalla_backoff_retries_on_429(monkeypatch):
-    """scalo raises HTTPStatusError on a 429. Valhalla honours Retry-After + retries.
+@pytest.fixture
+def valhalla_server():
+    """A real local HTTP server that answers getsigma with the given statuses in turn, then 200."""
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-    Models the REAL scalo.http behaviour (raise_for_status inside its own retry, so
-    a 4xx surfaces as an exception - scalo never retries 4xx), not a client that
-    returns a 429 response. valhalla catches the 429, backs off, then succeeds.
-    """
+    class Feed(ThreadingHTTPServer):
+        statuses: list[int] = []
+        requests = 0
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            server = self.server
+            assert isinstance(server, Feed)
+            server.requests += 1
+            status = server.statuses.pop(0) if server.statuses else 200
+            body = json.dumps({"rules": [_rule_dict(_UUID_A)]}).encode()
+            self.send_response(status)
+            if status == 429:
+                self.send_header("Retry-After", "0")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    server = Feed(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.mark.parametrize(
+    ("statuses", "requests", "outcome"),
+    [
+        ([], 1, "ok"),
+        ([429], 2, "ok"),
+        ([429, 429], 3, "ok"),
+        ([429, 429, 429], 3, "429"),
+        ([401], 1, "401"),
+    ],
+    ids=["no-429", "one-429", "two-429", "429-until-out-of-retries", "401-not-retried"],
+)
+async def test_valhalla_429_is_retried_by_the_engine_alone(
+    valhalla_server, statuses, requests, outcome
+):
+    """scalo replays only idempotent methods, so getsigma's POST gets one request per engine attempt."""
     import httpx
 
-    req = httpx.Request("POST", "http://valhalla/api/v1/getsigma")
+    valhalla_server.statuses = list(statuses)
+    base = f"http://127.0.0.1:{valhalla_server.server_port}"
+    provider = ValhallaProvider(
+        _valhalla_config(demo=True, base_url=base, backoff_seconds=0, max_retries=3)
+    )
 
-    class _FakeClient:
-        def __init__(self, outcomes):
-            self._outcomes = outcomes
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
-        async def post(self, path, data=None):
-            outcome = self._outcomes.pop(0)
-            if isinstance(outcome, Exception):
-                raise outcome
-            return outcome
-
-    resp_429 = httpx.Response(429, headers={"Retry-After": "0"}, request=req)
-    outcomes = [
-        httpx.HTTPStatusError("429 Too Many Requests", request=req, response=resp_429),
-        httpx.Response(200, json={"rules": [_rule_dict(_UUID_A)]}, request=req),
-    ]
-
-    built: list[dict] = []
-
-    def _ctor(base_url=None, **kwargs):
-        built.append(kwargs)
-        return _FakeClient(outcomes)
-
-    monkeypatch.setattr("scalo.http.AsyncHttpClient", _ctor)
-    # backoff_seconds=0 + Retry-After:0 keeps the retry instant (no real wait).
-    provider = ValhallaProvider(_valhalla_config(demo=True, backoff_seconds=0, max_retries=3))
-    docs = await provider.fetch()
-    assert {d.id for d in docs} == {_UUID_A}
-    assert outcomes == []  # 429 exception then 200 both consumed
-    # Valhalla is public SaaS, so the client is built on cnsa2 with public-rest, limited to its base.
-    assert built == [PUBLIC_SAAS.http_kwargs("https://valhalla.nextron-systems.com")]
+    if outcome == "ok":
+        assert {d.id for d in await provider.fetch()} == {_UUID_A}
+    else:
+        with pytest.raises(httpx.HTTPStatusError) as raised:
+            await provider.fetch()
+        assert raised.value.response.status_code == int(outcome)
+    assert valhalla_server.requests == requests
 
 
 def test_auth_secret_resolves_via_the_secrets_interface():

@@ -113,12 +113,10 @@ class ValhallaProvider(SigmaProvider):
     async def _fetch_raw(self) -> list[dict[str, Any]]:
         """POST getsigma. Return the raw rule dicts. Network call.
 
-        ``scalo.http`` already retries transport + 5xx errors (stamina) and raises
-        for status, so the ONLY thing left to add here is the 429/Retry-After
-        handler valhalla's aggressive rate limiting needs - scalo never retries a
-        4xx. A non-429 4xx (e.g. a bad apikey -> 401) surfaces immediately. Any
-        other error propagates un-retried (scalo already spent its budget - no
-        double retry).
+        scalo replays only idempotent methods, so this POST gets no scalo retries on a
+        429, a 5xx or a transport error. The 429/Retry-After loop here is the only retry,
+        and it honours Retry-After uncapped where scalo caps its own wait at 30 s. A
+        non-429 error, a bad apikey's 401 included, surfaces at once.
         """
         import httpx
         from scalo.http import AsyncHttpClient
