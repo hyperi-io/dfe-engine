@@ -1,74 +1,6 @@
 # Contributing
 
-We welcome contributions to this project. By contributing, you agree to the
-terms outlined below.
-
-## Commit Message Format
-
-HyperI projects use [Conventional Commits](https://www.conventionalcommits.org/)
-and [semantic-release](https://semantic-release.gitbook.io/) for automated
-versioning and changelog generation. All commits must follow this format:
-
-```text
-<type>(<scope>): <subject>
-
-[optional body]
-
-[optional footer(s)]
-```
-
-The types and the release each one cuts:
-
-| Type | Description | Version Bump |
-|------|-------------|--------------|
-| `feat` | A new feature | Minor (0.X.0) |
-| `fix` | A bug fix | Patch (0.0.X) |
-| `docs` | Documentation only | None |
-| `style` | Code style (formatting, semicolons, etc.) | None |
-| `refactor` | Code change that neither fixes a bug nor adds a feature | None |
-| `perf` | Performance improvement | Patch (0.0.X) |
-| `test` | Adding or correcting tests | None |
-| `build` | Changes to build system or dependencies | None |
-| `ci` | Changes to CI configuration | None |
-| `chore` | Other changes that don't modify src or test files | None |
-| `revert` | Reverts a previous commit | Varies |
-
-For breaking changes that require a major version bump, add `!` after the type
-or include `BREAKING CHANGE:` in the footer:
-
-```text
-feat!: remove deprecated API endpoints
-
-BREAKING CHANGE: The /v1/users endpoint has been removed. Use /v2/users instead.
-```
-
-Examples:
-
-```text
-feat(auth): add OAuth2 support for Google login
-
-fix(api): handle null response from upstream service
-
-docs: update installation instructions for Windows
-
-refactor(core)!: restructure module exports
-
-BREAKING CHANGE: Named exports are now used instead of default exports.
-```
-
-Scope is optional but recommended. Use it to indicate the area of the codebase
-affected (e.g., `api`, `auth`, `core`, `cli`, `docs`).
-
-semantic-release works out the version from the commit types, following [Semantic Versioning 2.0.0](https://semver.org/). Never edit a version number by hand.
-
-## License for Contributions
-
-All contributions to this project are licensed under the Business Source
-License 1.1 (BUSL-1.1), the same license that covers the project.
-
-Each version of the software (including your contributions) will automatically
-become available under the Apache License, Version 2.0 on the third
-anniversary of its release.
+This repository follows the [HyperI contributing guide](https://github.com/hyperi-io/.github/blob/main/.github/CONTRIBUTING.md).
 
 ## Running locally
 
@@ -76,19 +8,7 @@ To run the engine as a plain local process (a `uv` virtualenv, no containers or
 Kubernetes), with or without ClickHouse, and wire it to dfe-hyperdx, dfe-ui and a
 local dfe-deploy clone, see [docs/local-dev.md](docs/local-dev.md).
 
-## How to Contribute
-
-Fork the repository and branch from `main`. Commit in the format above, test the
-change, and open a pull request that says what it does.
-A question that is not a bug goes in an issue.
-
-Before you open it, check:
-
-- [ ] Commits follow the conventional commit format
-- [ ] Tests pass (if applicable)
-- [ ] Documentation is updated (if applicable)
-
-### Stacked pull requests
+## Stacked pull requests
 
 Open every pull request against `main`. `.github/workflows/ci.yml` fires `pull_request` only for a base of `main`, so a PR based on another branch gets the branch `push` run instead, which plans `run-checks=false`. Quality, Test, Build and Commit messages then all report `skipped`, the run still concludes `success`, and a skipped required check counts as satisfied - the PR reads green with nothing run. The `PR base` check from `.github/workflows/pr-base-guard.yml` fails on those PRs so the state is visible rather than silent.
 
@@ -106,23 +26,6 @@ see running, gets a full stack: on one host with
 with [dfe-infra](https://github.com/hyperi-io/dfe-infra/blob/main/docs/deployment/README.md).
 Both take the image tag or branch you nominate for each app. Where that stack
 runs is your concern and is never committed here.
-
-## Run the checks locally before you push
-
-HyperI projects gate every push through CI (lint, format, tests, secret scan,
-dependency audit, build). Run the SAME checks locally first so your change lands
-pass CI the first time:
-
-```bash
-hyperi-ci check
-```
-
-`hyperi-ci` is the HyperI CI CLI (public on PyPI). If you do not have it, install
-it once with `uv tool install hyperi-ci` (or `pipx install hyperi-ci`), or run it
-ad hoc with `uvx hyperi-ci check`. It runs the project's full local validation --
-the same suite CI runs -- and reports what to fix. Run it before every push and before opening a
-pull request. It is the single best way to give your change the best chance of
-surviving CI.
 
 ## Releases
 
