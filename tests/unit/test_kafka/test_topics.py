@@ -29,7 +29,12 @@ from dfe_engine.kafka.topics import (
     topics_managed_at_startup,
     update_topics,
 )
-from dfe_engine.settings import DFESettings, KafkaSettings, TransportSettings
+from dfe_engine.settings import (
+    DFESettings,
+    KafkaSettings,
+    TlsExceptionSettings,
+    TransportSettings,
+)
 from dfe_engine.source.models import Source, SourceFetcher, SourceMatch, SourceTransform
 
 
@@ -950,27 +955,32 @@ class TestTlsException:
 
     EXCEPTION = {"name": "managed-kafka", "reason": "RSA chain", "signatures": "public_pki"}
 
-    def _built(self, **kafka):
+    @staticmethod
+    def _settings(exception=None):
+        settings = _settings(provider="strimzi", bootstrap_servers="b:9093")
+        if exception is not None:
+            settings.tls_exceptions = {"kafka": TlsExceptionSettings(**exception)}
+        return settings
+
+    def _built(self, exception=None):
         from scalo.kafka.config import merge_config
 
-        settings = _settings(provider="strimzi", bootstrap_servers="b:9093", **kafka)
-        return merge_config(admin_config(settings=settings), {})
+        return merge_config(admin_config(settings=self._settings(exception)), {})
 
     def test_an_exception_widens_the_signature_list_the_client_is_built_with(self):
         plain = self._built()
-        widened = self._built(tls_exception=self.EXCEPTION)
+        widened = self._built(self.EXCEPTION)
 
         assert widened["ssl.sigalgs.list"].startswith(plain["ssl.sigalgs.list"])
         assert len(widened["ssl.sigalgs.list"]) > len(plain["ssl.sigalgs.list"])
         assert widened["ssl.curves.list"] == plain["ssl.curves.list"]
 
     def test_no_exception_leaves_the_profile_lists_and_adds_no_tls_section(self):
-        settings = _settings(provider="strimzi", bootstrap_servers="b:9093")
-        assert "tls" not in admin_config(settings=settings)
+        assert "tls" not in admin_config(settings=self._settings())
 
     def test_a_tls_12_exception_lowers_the_floor_the_client_is_built_under(self):
         widened = self._built(
-            tls_exception={"name": "tls12-broker", "reason": "TLS 1.2 only", "versions": "tls12"}
+            {"name": "tls12-broker", "reason": "TLS 1.2 only", "versions": "tls12"}
         )
 
         assert self._built().tls_floor.tls12 is None
@@ -978,15 +988,8 @@ class TestTlsException:
         assert widened.tls_floor.tls12 == "tls12-broker"
 
     def test_an_exception_scalo_refuses_fails_the_client_config(self):
-        settings = _settings(
-            provider="strimzi",
-            bootstrap_servers="b:9093",
-            tls_exception={"name": "x", "reason": "y", "ciphers": "TLS_AES_128_GCM_SHA256"},
-        )
-        from scalo.kafka.config import merge_config
-
         with pytest.raises(ValueError, match=r"TLS 1\.3 suite"):
-            merge_config(admin_config(settings=settings), {})
+            self._built({"name": "x", "reason": "y", "ciphers": "TLS_AES_128_GCM_SHA256"})
 
 
 class TestCredentialsFollowTheirBroker:

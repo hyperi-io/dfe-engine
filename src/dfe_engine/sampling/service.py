@@ -25,6 +25,7 @@ from collections.abc import Callable
 from typing import Any
 
 from clickhouse_connect.driver.exceptions import DatabaseError
+from scalo.crypto import TlsException
 from scalo.logger import logger
 
 from dfe_engine.ai.sampling import discover_json_keys
@@ -52,11 +53,16 @@ class Sampler:
     """
 
     def __init__(
-        self, sampler_settings: Any, kafka_settings: Any, clickhouse_settings: Any
+        self,
+        sampler_settings: Any,
+        kafka_settings: Any,
+        clickhouse_settings: Any,
+        kafka_tls_exception: TlsException | None = None,
     ) -> None:
         self._cfg = sampler_settings
         self._kafka = kafka_settings
         self._ch = clickhouse_settings
+        self._kafka_tls_exception = kafka_tls_exception
         # Created lazily on first gated run so it binds to the running loop.
         self._gate: asyncio.Semaphore | None = None
 
@@ -250,7 +256,7 @@ class Sampler:
     def _kafka_fast(
         self, req: SampleRequest, topic: str, limit: int
     ) -> tuple[list[str], dict[str, Any], str | None]:
-        conf = kr.librdkafka_config(self._kafka)
+        conf = kr.librdkafka_config(self._kafka, self._kafka_tls_exception)
         suffix = uuid.uuid4().hex[:8]
         if req.mode == SampleMode.RECENT:
             lines = kr.read_recent(conf, topic, limit=limit, group_suffix=suffix)
@@ -320,7 +326,7 @@ class Sampler:
     ) -> Any:
         suffix = uuid.uuid4().hex[:8]
         if req.backend == SampleBackend.KAFKA:
-            conf = kr.librdkafka_config(self._kafka)
+            conf = kr.librdkafka_config(self._kafka, self._kafka_tls_exception)
             return kr.build_source(
                 conf, target, max_messages=self._cfg.max_scan_rows, group_suffix=suffix
             )

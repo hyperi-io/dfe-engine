@@ -10,19 +10,21 @@
 from scalo.kafka.config import merge_config
 
 from dfe_engine.sampling.kafka_reader import librdkafka_config
-from dfe_engine.settings import KafkaSettings
+from dfe_engine.settings import KafkaSettings, TlsExceptionSettings
 
-EXCEPTION = {"name": "managed-kafka", "reason": "RSA chain", "signatures": "public_pki"}
+EXCEPTION = TlsExceptionSettings(
+    name="managed-kafka", reason="RSA chain", signatures="public_pki"
+).to_scalo()
 
 
-def _merged(**kafka):
-    settings = KafkaSettings(provider="strimzi", bootstrap_servers="b:9093", **kafka)
-    return merge_config(librdkafka_config(settings), {})
+def _merged(exception=None):
+    settings = KafkaSettings(provider="strimzi", bootstrap_servers="b:9093")
+    return merge_config(librdkafka_config(settings, exception), {})
 
 
 def test_an_exception_widens_the_signature_list_the_consumer_is_built_with():
     plain = _merged()
-    widened = _merged(tls_exception=EXCEPTION)
+    widened = _merged(EXCEPTION)
 
     assert widened["ssl.sigalgs.list"].startswith(plain["ssl.sigalgs.list"])
     assert len(widened["ssl.sigalgs.list"]) > len(plain["ssl.sigalgs.list"])

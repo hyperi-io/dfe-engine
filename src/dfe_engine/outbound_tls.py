@@ -93,3 +93,14 @@ def exception_config(exception: TlsException) -> dict[str, Any]:
         if names:
             config[axis.value] = list(names)
     return config
+
+
+def kafka_tls_section(exception: TlsException | None) -> dict[str, Any]:
+    """Return the ``tls`` section of a scalo Kafka config, empty without an exception.
+
+    An empty section leaves scalo to read ``kafka.tls`` from its own cascade.
+
+    Args:
+        exception: The exception set for the ``kafka`` connection, or None.
+    """
+    return {} if exception is None else {"exception": exception_config(exception)}
