@@ -163,7 +163,7 @@ class HTTPStorageBackend(StorageBackend):
             retries=3,
             auth=self.auth,
             follow_redirects=True,
-            **tls.http_kwargs(),
+            **tls.http_kwargs(self.base_url),
         )
         logger.info(f"Initialized HTTPStorageBackend with base_url: {self.base_url}")
 

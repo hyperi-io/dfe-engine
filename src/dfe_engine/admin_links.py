@@ -211,8 +211,11 @@ class AdminLinks:
     async def _probe_all(self) -> tuple[AdminLinkStatus, ...]:
         if not any(link.probe_url for link in self._links):
             return tuple(AdminLinkStatus.UNKNOWN for _ in self._links)
+        probe_urls = [link.probe_url for link in self._links if link.probe_url]
         async with AsyncHttpClient(
-            timeout=self._timeout, retries=PROBE_RETRIES, **self._tls.http_kwargs()
+            timeout=self._timeout,
+            retries=PROBE_RETRIES,
+            **self._tls.http_kwargs(*probe_urls),
         ) as client:
             async with asyncio.TaskGroup() as group:
                 tasks = [group.create_task(self._probe(client, link)) for link in self._links]

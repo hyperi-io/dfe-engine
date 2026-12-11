@@ -31,7 +31,7 @@ from ruamel.yaml import YAML, YAMLError
 from scalo.http import HttpClient
 from scalo.logger import logger
 
-from dfe_engine.outbound_tls import OutboundTls
+from dfe_engine.outbound_tls import OutboundTls, registry_origins
 
 _SEMVER = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$")
 _CHALLENGE_PARAM = re.compile(r'(\w+)="([^"]*)"')
@@ -218,7 +218,7 @@ class RegistryReader:
             timeout=request_timeout_seconds,
             retries=0,
             follow_redirects=True,
-            **tls.for_url(self._base).http_kwargs(),
+            **tls.for_url(self._base).http_kwargs(*registry_origins(self._base)),
         )
 
     def __enter__(self) -> RegistryReader:

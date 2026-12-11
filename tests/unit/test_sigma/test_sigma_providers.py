@@ -331,8 +331,8 @@ async def test_valhalla_backoff_retries_on_429(monkeypatch):
     docs = await provider.fetch()
     assert {d.id for d in docs} == {_UUID_A}
     assert outcomes == []  # 429 exception then 200 both consumed
-    # Valhalla is public SaaS, so the client is built on cnsa2 with public-rest.
-    assert built == [PUBLIC_SAAS.http_kwargs()]
+    # Valhalla is public SaaS, so the client is built on cnsa2 with public-rest, limited to its base.
+    assert built == [PUBLIC_SAAS.http_kwargs("https://valhalla.nextron-systems.com")]
 
 
 def test_auth_secret_resolves_via_the_secrets_interface():

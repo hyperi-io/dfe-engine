@@ -242,7 +242,7 @@ class GoogleAdapter(OIDCGroupAdapter):
         member = f"member_key_id == {_cel_string(email)}"
         query = f"{member} && '{_GOOGLE_GROUP_LABEL}' in labels"
         headers = {"Authorization": f"Bearer {self._access_token}"}
-        async with AsyncHttpClient(**PUBLIC_SAAS.http_kwargs()) as client:
+        async with AsyncHttpClient(**PUBLIC_SAAS.http_kwargs(self.CLOUD_IDENTITY_BASE)) as client:
             try:
                 return await self._search(
                     client, headers=headers, method="searchTransitiveGroups", query=query

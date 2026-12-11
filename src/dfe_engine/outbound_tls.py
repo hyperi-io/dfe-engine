@@ -26,6 +26,9 @@ PUBLIC_REST = TlsException(
     groups="x25519",
 )
 
+# GHCR answers a blob request with a redirect to this host.
+GHCR_BLOB_ORIGIN = "https://pkg-containers.githubusercontent.com"
+
 # Hosts an operator's forge and registry settings default to, which can't do cnsa2.
 _PUBLIC_HOSTS = frozenset({"api.github.com", "ghcr.io"})
 
@@ -42,9 +45,26 @@ class OutboundTls:
     profile: CryptoProfile = CryptoProfile.DEFAULT
     exception: TlsException | None = None
 
-    def http_kwargs(self) -> dict[str, Any]:
-        """Return the arguments scalo's ``HttpClient`` and ``AsyncHttpClient`` take for this posture."""
-        return {"crypto_profile": self.profile, "tls_exception": self.exception}
+    def http_kwargs(self, *origins: str) -> dict[str, Any]:
+        """Return the arguments scalo's ``HttpClient`` and ``AsyncHttpClient`` take for this posture.
+
+        A client with an exception names the URLs it reaches, so the widened handshake
+        goes to no other host. A ``cnsa2`` client is left unrestricted.
+
+        Args:
+            origins: The URLs the client reaches. Needed whenever the posture has an exception.
+
+        Raises:
+            ValueError: The posture has an exception and no origins were given.
+        """
+        kwargs: dict[str, Any] = {"crypto_profile": self.profile, "tls_exception": self.exception}
+        if self.exception is not None:
+            if not origins:
+                raise ValueError(
+                    f"tls exception `{self.exception.name}` needs the URLs the client reaches"
+                )
+            kwargs["origins"] = list(origins)
+        return kwargs
 
     def context(
         self, *, cafile: str | None = None, connection: str | None = None
@@ -75,6 +95,16 @@ class OutboundTls:
             return self
         host = (urlsplit(url).hostname or "").lower()
         return replace(self, exception=PUBLIC_REST) if host in _PUBLIC_HOSTS else self
+
+
+def registry_origins(base_url: str) -> tuple[str, ...]:
+    """Return the origins a registry client reaches: ``base_url``, and GHCR's blob host for GHCR.
+
+    Args:
+        base_url: The registry's base URL.
+    """
+    host = (urlsplit(base_url).hostname or "").lower()
+    return (base_url, GHCR_BLOB_ORIGIN) if host == "ghcr.io" else (base_url,)
 
 
 PUBLIC_SAAS = OutboundTls(exception=PUBLIC_REST)

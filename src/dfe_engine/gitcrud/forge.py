@@ -143,7 +143,7 @@ class _RestForge:
         raise NotImplementedError
 
     def _post(self, url: str, *, json: dict, headers: dict[str, str]) -> dict:
-        client = self._client or HttpClient(timeout=15.0, **self._tls.http_kwargs())
+        client = self._client or HttpClient(timeout=15.0, **self._tls.http_kwargs(self._base))
         try:
             resp = client.post(url, json=json, headers=headers)
         except httpx.HTTPStatusError as exc:

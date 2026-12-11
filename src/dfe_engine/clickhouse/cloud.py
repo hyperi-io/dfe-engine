@@ -131,7 +131,7 @@ class CloudService:
             timeout=self._timeout,
             retries=self._attempts - 1,
             auth=(self._config.api_key_id, self._config.api_key_secret),
-            **PUBLIC_SAAS.http_kwargs(),
+            **PUBLIC_SAAS.http_kwargs(self._config.api_base),
         )
 
     def _get(self, path: str) -> dict:

@@ -234,7 +234,7 @@ class HyperDXClient:
                 base_url=self._base_url,
                 timeout=_TIMEOUT_SECONDS,
                 retries=_RETRIES,
-                **self._tls.http_kwargs(),
+                **self._tls.http_kwargs(self._base_url),
             ) as client:
                 verb = getattr(client, method)
                 kwargs: dict[str, Any] = {"headers": self._headers()}

@@ -114,7 +114,7 @@ class HttpPostSink:
             from scalo.http import AsyncHttpClient
 
             self._client = AsyncHttpClient(
-                timeout=self.timeout, retries=0, **self._tls.http_kwargs()
+                timeout=self.timeout, retries=0, **self._tls.http_kwargs(self.url)
             )
             await self._client.__aenter__()
         return self._client

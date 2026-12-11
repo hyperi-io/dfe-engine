@@ -1475,7 +1475,7 @@ async def verify_login_config(
 
         tls = provider_tls(provider, request.app.state.settings.outbound_tls("oidc"))
         try:
-            async with AsyncHttpClient(**tls.http_kwargs()) as client:
+            async with AsyncHttpClient(**tls.http_kwargs(url)) as client:
                 response = await client.get(url)
                 data = response.json()
             missing = [

@@ -125,7 +125,9 @@ class ValhallaProvider(SigmaProvider):
 
         apikey = self._api_key()
         payload = {"apikey": apikey, "format": "json"}
-        async with AsyncHttpClient(base_url=self._base, **PUBLIC_SAAS.http_kwargs()) as client:
+        async with AsyncHttpClient(
+            base_url=self._base, **PUBLIC_SAAS.http_kwargs(self._base)
+        ) as client:
             for attempt in range(1, self._max_retries + 1):
                 try:
                     resp = await client.post(_GETSIGMA_PATH, data=payload)

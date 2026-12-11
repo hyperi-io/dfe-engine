@@ -335,7 +335,7 @@ class EntraAdapter(OIDCGroupAdapter):
 
         groups: list[GroupInfo] = []
         headers = {"Authorization": f"Bearer {token}"}
-        async with AsyncHttpClient(**PUBLIC_SAAS.http_kwargs()) as client:
+        async with AsyncHttpClient(**PUBLIC_SAAS.http_kwargs(self.GRAPH_BASE)) as client:
             for _page in range(self.MAX_LOGIN_PAGES):
                 try:
                     response = await client.get(url, headers=headers)
@@ -438,7 +438,7 @@ class EntraAdapter(OIDCGroupAdapter):
             f"?$select=id,displayName,mail,description&$top={self._PAGE_SIZE}"
         )
 
-        async with AsyncHttpClient(**PUBLIC_SAAS.http_kwargs()) as client:
+        async with AsyncHttpClient(**PUBLIC_SAAS.http_kwargs(self.GRAPH_BASE)) as client:
             for _page in range(self.MAX_LISTING_PAGES):
                 response = await client.get(url, headers=headers)
                 data = response.json()
@@ -501,7 +501,7 @@ class EntraAdapter(OIDCGroupAdapter):
         url = f"{self.GRAPH_BASE}/groups?$top=1&$select=id"
         headers = {"Authorization": f"Bearer {token}"}
 
-        async with AsyncHttpClient(**PUBLIC_SAAS.http_kwargs()) as client:
+        async with AsyncHttpClient(**PUBLIC_SAAS.http_kwargs(self.GRAPH_BASE)) as client:
             try:
                 response = await client.get(url, headers=headers)
                 data = response.json()
