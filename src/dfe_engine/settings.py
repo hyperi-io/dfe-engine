@@ -124,6 +124,7 @@ TlsConnection = Literal[
     "synthetic-stream",
     "admin-links",
     "storage",
+    "kafka",
 ]
 
 

@@ -665,7 +665,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     # Sampler singleton (holds the shared logreducer concurrency gate)
     from dfe_engine.sampling import Sampler
 
-    app.state.sampler = Sampler(settings.sampler, settings.kafka, settings.clickhouse)
+    app.state.sampler = Sampler(
+        settings.sampler,
+        settings.kafka,
+        settings.clickhouse,
+        settings.outbound_tls("kafka").exception,
+    )
 
     # Synthetic data service (synthetic reference streams, ceilings from settings)
     from dfe_engine.synthetic_data.autostart import start_autostart

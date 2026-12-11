@@ -365,6 +365,16 @@ class TestEnvOverrides:
         )
         assert settings.outbound_tls("forge").exception is None
 
+    def test_the_kafka_connection_takes_an_exception_the_environment_names(self, monkeypatch):
+        monkeypatch.setenv(
+            "DFE_ENGINE_TLS_EXCEPTIONS",
+            '{"kafka": {"name": "msk", "reason": "RSA chain", "signatures": "public_pki"}}',
+        )
+        named = load_settings().outbound_tls("kafka").exception
+
+        assert named is not None
+        assert (named.name, named.signatures) == ("msk", ("public_pki",))
+
     @pytest.mark.parametrize(
         ("value", "message"),
         [

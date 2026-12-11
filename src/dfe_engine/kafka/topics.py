@@ -67,6 +67,7 @@ from scalo.kafka.config import merge_config
 from scalo.kafka.openssl_floor import build_client
 from scalo.logger import logger
 
+from dfe_engine.outbound_tls import kafka_tls_section
 from dfe_engine.source.models import (
     manifest_max_message_bytes,
     manifest_replication_factor,
@@ -269,7 +270,8 @@ def admin_config(
     from dfe_engine.kafka import contract
     from dfe_engine.settings import get_settings
 
-    ks = (settings or get_settings()).kafka
+    resolved = settings or get_settings()
+    ks = resolved.kafka
 
     # A credential belongs to the broker it was issued for. When the caller points
     # somewhere other than the configured broker and brings no credentials of its
@@ -309,6 +311,8 @@ def admin_config(
         conf["sasl.mechanisms"] = mechanism
         conf["sasl.username"] = username or ""
         conf["sasl.password"] = password or ""
+    if tls := kafka_tls_section(resolved.outbound_tls("kafka").exception):
+        conf["tls"] = tls
     return conf
 
 
