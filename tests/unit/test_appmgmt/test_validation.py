@@ -113,7 +113,7 @@ class TestVrl:
         import types
 
         module = types.ModuleType("vectordotdev")
-        module.vrl_check = lambda content: outcome  # ty: ignore[unresolved-attribute]  # a bare ModuleType takes any attribute
+        module.vrl_check = lambda content: outcome  # ty: ignore[missing-attribute]  # a bare ModuleType takes any attribute
         monkeypatch.setitem(sys.modules, "vectordotdev", module)
         assert validation.validate_language("vrl", ".a = 1", enabled=True).status is expected
 
@@ -121,7 +121,7 @@ class TestVrl:
         import types
 
         module = types.ModuleType("vectordotdev")
-        module.vrl_check = lambda content: 42  # ty: ignore[unresolved-attribute]  # a bare ModuleType takes any attribute
+        module.vrl_check = lambda content: 42  # ty: ignore[missing-attribute]  # a bare ModuleType takes any attribute
         monkeypatch.setitem(sys.modules, "vectordotdev", module)
         result = validation.validate_language("vrl", ".a = 1", enabled=True)
         assert result.status is validation.ValidationStatus.UNAVAILABLE
@@ -133,7 +133,7 @@ class TestVrl:
             raise RuntimeError("linked against nothing")
 
         module = types.ModuleType("vectordotdev")
-        module.vrl_check = boom  # ty: ignore[unresolved-attribute]  # a bare ModuleType takes any attribute
+        module.vrl_check = boom  # ty: ignore[missing-attribute]  # a bare ModuleType takes any attribute
         monkeypatch.setitem(sys.modules, "vectordotdev", module)
         result = validation.validate_language("vrl", ".a = 1", enabled=True)
         assert result.status is validation.ValidationStatus.UNAVAILABLE

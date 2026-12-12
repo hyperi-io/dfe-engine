@@ -125,13 +125,13 @@ def _within[T](timeout: float, call: Callable[[], T]) -> T:
         raise TimeoutError(f"no answer within {timeout}s")
     if "error" in box:
         raise box["error"]  # ty: ignore[invalid-raise]  # stored from the except above
-    return box["value"]  # ty: ignore[invalid-return-type]  # set when no error was stored
+    return box["value"]  # ty: ignore[invalid-explicit-return]  # set when no error was stored
 
 
 def _run_vrl(program: str, events: list[str], timeout: float) -> DryRunResult:
     """Execute a VRL program over events through vectordotdev, if it is installed."""
     try:
-        from vectordotdev.native_vector_executor import (  # ty: ignore[unresolved-import]
+        from vectordotdev.native_vector_executor import (  # ty: ignore[import-not-found]
             quick_vrl_test,
         )
     except ImportError as exc:

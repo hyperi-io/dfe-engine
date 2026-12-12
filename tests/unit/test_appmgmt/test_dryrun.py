@@ -31,7 +31,7 @@ def fake_backend(monkeypatch):
 
     def install(fn):
         module = types.ModuleType("vectordotdev.native_vector_executor")
-        module.quick_vrl_test = fn  # ty: ignore[unresolved-attribute]  # a bare ModuleType takes any attribute
+        module.quick_vrl_test = fn  # ty: ignore[missing-attribute]  # a bare ModuleType takes any attribute
         package = types.ModuleType("vectordotdev")
         monkeypatch.setitem(sys.modules, "vectordotdev", package)
         monkeypatch.setitem(sys.modules, "vectordotdev.native_vector_executor", module)

@@ -683,7 +683,7 @@ def _stood_up_as_on_kubernetes(deploy: Path) -> None:
 def _deploy_commits(client: TestClient) -> int:
     from dulwich.repo import Repo
 
-    with Repo(str(client.app.state.gitcrud.repo_path)) as repo:  # ty: ignore[unresolved-attribute]  # TestClient types app as the bare ASGI callable, and this one is the FastAPI app
+    with Repo(str(client.app.state.gitcrud.repo_path)) as repo:  # ty: ignore[missing-attribute]  # TestClient types app as the bare ASGI callable, and this one is the FastAPI app
         return sum(1 for _ in repo.get_walker())
 
 

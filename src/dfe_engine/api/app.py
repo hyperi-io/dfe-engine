@@ -1109,7 +1109,7 @@ def create_app(
             app.openapi_schema = schema
         return app.openapi_schema
 
-    app.openapi = custom_openapi  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]
+    app.openapi = custom_openapi  # type: ignore[method-assign]
     # Wraps custom_openapi, so it must follow it, and the engine's handlers follow scalo's.
     install(app, HIERARCHY, catch_unhandled=False)
     install_exception_handlers(app)

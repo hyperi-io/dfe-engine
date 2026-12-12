@@ -133,7 +133,7 @@ def _refuse_host_functions(content: str) -> ValidationResult | None:
 def _validate_vrl(content: str) -> ValidationResult:
     """Compile-check a VRL program through vectordotdev, if it is installed."""
     try:
-        from vectordotdev import vrl_check  # ty: ignore[unresolved-import]
+        from vectordotdev import vrl_check  # ty: ignore[import-not-found]
     except ImportError as exc:
         return ValidationResult(
             status=ValidationStatus.UNAVAILABLE,

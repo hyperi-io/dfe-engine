@@ -54,10 +54,10 @@ def stub_toolconfig(monkeypatch):
     def emit_kafbat_cluster(provider, conn):
         return {"name": provider, "bootstrapServers": conn.bootstrap_servers, "properties": {}}
 
-    mod.Connection = Connection  # ty: ignore[unresolved-attribute]  # a bare ModuleType takes any attribute
-    mod.emit_librdkafka_properties = emit_librdkafka_properties  # ty: ignore[unresolved-attribute]  # a bare ModuleType takes any attribute
-    mod.emit_kcat = emit_kcat  # ty: ignore[unresolved-attribute]  # a bare ModuleType takes any attribute
-    mod.emit_kafbat_cluster = emit_kafbat_cluster  # ty: ignore[unresolved-attribute]  # a bare ModuleType takes any attribute
+    mod.Connection = Connection  # ty: ignore[missing-attribute]  # a bare ModuleType takes any attribute
+    mod.emit_librdkafka_properties = emit_librdkafka_properties  # ty: ignore[missing-attribute]  # a bare ModuleType takes any attribute
+    mod.emit_kcat = emit_kcat  # ty: ignore[missing-attribute]  # a bare ModuleType takes any attribute
+    mod.emit_kafbat_cluster = emit_kafbat_cluster  # ty: ignore[missing-attribute]  # a bare ModuleType takes any attribute
     monkeypatch.setitem(sys.modules, "scalo.kafka.toolconfig", mod)
     return mod
 
