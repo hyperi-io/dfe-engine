@@ -4,10 +4,11 @@ from dataclasses import replace
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from scalo.api import ProblemError
 
 from dfe_engine.api.deps import _registries
-from dfe_engine.api.v1.sources import _raise_save_validation_http
+from dfe_engine.api.v1.sources import BulkActionRequest, _raise_save_validation_http
 from dfe_engine.appmgmt import catalogue
 from dfe_engine.kafka.topics import TopicRemoveResult
 from dfe_engine.settings import DFESettings
@@ -1446,6 +1447,74 @@ class TestBulkAction:
             headers=admin_headers,
         )
         assert resp.status_code == 422
+
+    @pytest.mark.parametrize(
+        ("action", "sources", "kept"),
+        [
+            ("delete", ["a", "a", "b", "a"], [("a", None), ("b", None)]),
+            (
+                "disable",
+                [{"source": "a", "version": "v1"}, {"source": "a", "version": "v2"}],
+                [("a", "v1")],
+            ),
+            (
+                "deploy",
+                [{"source": "a", "version": "v1"}, {"source": "a", "version": "v1"}],
+                [("a", "v1")],
+            ),
+            ("deploy", ["a", "b", "a"], [("a", None), ("b", None)]),
+            ("deploy", ["a"], [("a", None)]),
+        ],
+    )
+    def test_a_source_named_twice_is_acted_on_once(self, action, sources, kept):
+        request = BulkActionRequest(action=action, sources=sources)
+        assert [(item.source, item.version) for item in request.sources] == kept
+
+    @pytest.mark.parametrize(
+        "sources",
+        [
+            [{"source": "a", "version": "v1"}, {"source": "a", "version": "v2"}],
+            [{"source": "a"}, {"source": "a", "version": "v1"}],
+            ["b", {"source": "a", "version": "v1"}, "a"],
+        ],
+    )
+    def test_a_deploy_naming_one_source_at_two_versions_is_refused(self, sources):
+        with pytest.raises(ValidationError, match="listed with two versions"):
+            BulkActionRequest(action="deploy", sources=sources)
+
+    def test_a_duplicate_name_on_the_route_is_written_once(
+        self, client: TestClient, admin_headers: dict
+    ):
+        client.post(
+            "/api/v1/sources",
+            json={
+                "source": "bulk-dup",
+                "match": {"field": "tags.collector.type", "value": "bulk-dup"},
+            },
+            headers=admin_headers,
+        )
+        resp = client.post(
+            "/api/v1/sources/bulk",
+            json={"action": "disable", "sources": ["bulk-dup", "bulk-dup", "bulk-dup"]},
+            headers=admin_headers,
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["succeeded"] == ["bulk-dup"]
+        assert resp.json()["failed"] == []
+
+        refused = client.post(
+            "/api/v1/sources/bulk",
+            json={
+                "action": "deploy",
+                "sources": [
+                    {"source": "bulk-dup", "version": "v1"},
+                    {"source": "bulk-dup", "version": "v2"},
+                ],
+            },
+            headers=admin_headers,
+        )
+        assert refused.status_code == 422
+        assert "listed with two versions" in refused.text
 
 
 class TestBulkDeploy:

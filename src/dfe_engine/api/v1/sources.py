@@ -743,6 +743,20 @@ class BulkActionRequest(BaseModel):
             return value
         return [{"source": item} if isinstance(item, str) else item for item in value]
 
+    @model_validator(mode="after")
+    def _one_entry_per_source(self) -> BulkActionRequest:
+        """Act on each source once, and refuse a deploy that names one source at two versions."""
+        versions: dict[str, str | None] = {}
+        unique: list[BulkActionItem] = []
+        for item in self.sources:
+            if item.source not in versions:
+                versions[item.source] = item.version
+                unique.append(item)
+            elif self.action == "deploy" and versions[item.source] != item.version:
+                raise ValueError(f"source {item.source!r} is listed with two versions")
+        self.sources = unique
+        return self
+
 
 class BulkDeployTask(BaseModel):
     """One accepted deploy submitted as a background task."""
