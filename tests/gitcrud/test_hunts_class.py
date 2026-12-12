@@ -27,7 +27,7 @@ from dulwich.repo import Repo
 from dfe_engine.gitcrud import GitCrud
 from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.gitops.repo import GitopsRepo
-from dfe_engine.hunts.deploy_repo import DeployRepoStore
+from dfe_engine.hunts.deploy_repo import DeployRepoStore, _mapping
 from dfe_engine.hunts.hunt_config_registry import HuntConfigNotFoundError, HuntConfigRegistry
 from dfe_engine.hunts.rule_compiler import compile_hunt_queries
 from dfe_engine.hunts.rule_model import Rule
@@ -418,3 +418,17 @@ class TestDirectoryBackendUnchanged:
             HuntConfigRegistry()
         with pytest.raises(Exception, match="rules_directory is required"):
             RuleRegistry()
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        pytest.param(None, {}, id="absent"),
+        pytest.param("name: h1\nid: x\n", {"name": "h1", "id": "x"}, id="a-mapping"),
+        pytest.param("- 1\n- 2\n", {}, id="not-a-mapping"),
+        pytest.param("name: [unclosed\n", {}, id="malformed"),
+        pytest.param("a: " + "[" * 5000 + "]" * 5000 + "\n", {}, id="nested-past-the-stack"),
+    ],
+)
+def test_a_branch_file_the_runner_cant_load_reads_as_empty(raw, expected):
+    assert _mapping(raw) == expected
