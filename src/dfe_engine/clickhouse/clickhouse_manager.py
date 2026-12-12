@@ -106,6 +106,14 @@ class ClickHouseClientWrapper:
         kwargs["settings"] = merge_log_comment(kwargs.get("settings"))
         return self._run_resilient(lambda: self._client.query(query, *args, **kwargs))
 
+    def query_row_block_stream(self, query: str, *args, **kwargs):
+        """Stream a SELECT's rows in blocks, so the caller can stop reading part way.
+
+        Not retried: a retry after blocks were consumed would repeat their rows.
+        """
+        kwargs["settings"] = merge_log_comment(kwargs.get("settings"))
+        return self._client.query_row_block_stream(query, *args, **kwargs)
+
     def command(self, statement: str, *args, **kwargs):
         """Raw DDL/DML passthrough to clickhouse-connect's ``command()``."""
         kwargs["settings"] = merge_log_comment(kwargs.get("settings"))

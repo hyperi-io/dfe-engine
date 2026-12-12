@@ -182,6 +182,19 @@ def read_settings(max_execution_time: int) -> dict[str, int]:
     return {"max_execution_time": max_execution_time, "readonly": 1}
 
 
+# Rows in each block a sample read streams, so a read stops at most one block past its cap.
+SAMPLE_BLOCK_ROWS = 64
+
+
+def sample_settings(max_execution_time: int) -> dict[str, int]:
+    """:func:`read_settings` for a sample read, streamed in blocks of ``SAMPLE_BLOCK_ROWS``.
+
+    ClickHouse's own ``max_result_bytes`` doesn't cut a sorted result, which arrives
+    whole, so the byte cap is applied by the reader as the blocks stream in.
+    """
+    return {**read_settings(max_execution_time), "max_block_size": SAMPLE_BLOCK_ROWS}
+
+
 def _raw_client(ch: Any) -> Any:
     """Unwrap the engine's ClickHouseClientWrapper to the clickhouse-connect Client.
 
@@ -255,13 +268,14 @@ def read_recent(
     params: dict[str, Any],
     timestamp_field: str,
     max_execution_time: int,
-) -> list[str]:
+    max_bytes: int,
+) -> tuple[list[str], bool]:
     """Newest ``limit`` ``_json`` rows, ordered by ``timestamp_field`` DESC."""
     sql = (
         f"SELECT toString(_json) FROM {target} {where} "  # noqa: S608 - quoted target, filter rendered by filter_predicate
         f"ORDER BY {column_reference(timestamp_field)} DESC LIMIT {{lim:UInt64}}"
     )
-    return _run(ch, sql, {**params, "lim": limit}, max_execution_time)
+    return _run(ch, sql, {**params, "lim": limit}, max_execution_time, max_bytes)
 
 
 def read_random(
@@ -273,7 +287,8 @@ def read_random(
     params: dict[str, Any],
     seed: int | None,
     max_execution_time: int,
-) -> list[str]:
+    max_bytes: int,
+) -> tuple[list[str], bool]:
     """Uniform-ish random ``limit`` rows via ``ORDER BY rand()``.
 
     A seed makes it reproducible. This is a full scan of the filtered set (CH has
@@ -283,7 +298,7 @@ def read_random(
     """
     rand = f"rand({seed})" if seed is not None else "rand()"
     sql = f"SELECT toString(_json) FROM {target} {where} ORDER BY {rand} LIMIT {{lim:UInt64}}"  # noqa: S608 - quoted target, filter rendered by filter_predicate
-    return _run(ch, sql, {**params, "lim": limit}, max_execution_time)
+    return _run(ch, sql, {**params, "lim": limit}, max_execution_time, max_bytes)
 
 
 def scan_query(
@@ -305,10 +320,24 @@ def scan_query(
     )
 
 
-def _run(ch: Any, sql: str, params: dict[str, Any], max_execution_time: int) -> list[str]:
-    result = ch.query(
-        sql,
-        parameters=params,
-        settings=read_settings(max_execution_time),
-    )
-    return [r[0] for r in result.result_rows if r[0]]
+def _run(
+    ch: Any, sql: str, params: dict[str, Any], max_execution_time: int, max_bytes: int
+) -> tuple[list[str], bool]:
+    """Stream the rows in, stopping before the first that takes them past *max_bytes*.
+
+    Returns:
+        The rows read, and whether the read stopped at the cap.
+    """
+    lines: list[str] = []
+    held = 0
+    settings = sample_settings(max_execution_time)
+    with ch.query_row_block_stream(sql, parameters=params, settings=settings) as stream:
+        for block in stream:
+            for (line,) in block:
+                if not line:
+                    continue
+                held += len(line)
+                if held > max_bytes:
+                    return lines, True
+                lines.append(line)
+    return lines, False

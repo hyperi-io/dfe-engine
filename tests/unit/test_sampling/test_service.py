@@ -27,12 +27,14 @@ from dfe_engine.sampling import (
     SampleRequest,
     SamplerError,
 )
+from dfe_engine.sampling import clickhouse_reader as ch_reader
 from dfe_engine.sampling.clickhouse_reader import build_where, filter_predicate
 from dfe_engine.sampling.kafka_reader import build_source
 from dfe_engine.sampling.service import _reservoir
 from dfe_engine.settings import ClickHouseSettings, KafkaSettings, SamplerSettings
 from dfe_engine.source.registry import SourceNotFoundError
 from tests.support.clickhouse_local import clickhouse_names
+from tests.support.streamed_rows import StreamsQueryRows
 
 
 class _Result:
@@ -40,7 +42,7 @@ class _Result:
         self.result_rows = [[r] for r in rows]
 
 
-class FakeCH:
+class FakeCH(StreamsQueryRows):
     """Minimal stand-in for ClickHouseClientWrapper.query()."""
 
     def __init__(self, rows: list[str]) -> None:
@@ -115,11 +117,15 @@ def test_filter_and_source_label_go_into_where():
 
 
 @pytest.mark.parametrize("mode", [SampleMode.RECENT, SampleMode.RANDOM])
-def test_every_clickhouse_read_is_read_only(mode):
+def test_every_clickhouse_read_is_read_only_and_streamed_in_blocks(mode):
     ch = FakeCH([])
     _run(SampleRequest(mode=mode, table="`db`.`events`"), ch, None)
     [(_, _, settings)] = ch.calls
-    assert settings == {"max_execution_time": SamplerSettings().max_execution_time, "readonly": 1}
+    assert settings == {
+        "max_execution_time": SamplerSettings().max_execution_time,
+        "max_block_size": ch_reader.SAMPLE_BLOCK_ROWS,
+        "readonly": 1,
+    }
 
 
 # -- filter: one condition over the sampled row -----------------

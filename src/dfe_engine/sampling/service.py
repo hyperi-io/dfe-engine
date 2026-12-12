@@ -232,7 +232,7 @@ class Sampler:
             timestamp_field=self._cfg.timestamp_field,
         )
         if req.mode == SampleMode.RECENT:
-            lines = ch_reader.read_recent(
+            lines, capped = ch_reader.read_recent(
                 ch,
                 target,
                 limit=limit,
@@ -240,9 +240,10 @@ class Sampler:
                 params=params,
                 timestamp_field=self._cfg.timestamp_field,
                 max_execution_time=self._cfg.max_execution_time,
+                max_bytes=self._cfg.max_bytes,
             )
         else:  # RANDOM
-            lines = ch_reader.read_random(
+            lines, capped = ch_reader.read_random(
                 ch,
                 target,
                 limit=limit,
@@ -250,8 +251,10 @@ class Sampler:
                 params=params,
                 seed=req.seed,
                 max_execution_time=self._cfg.max_execution_time,
+                max_bytes=self._cfg.max_bytes,
             )
-        return lines, {"scanned": len(lines), "truncated": len(lines) >= limit}, None
+        truncated = capped or len(lines) >= limit
+        return lines, {"scanned": len(lines), "truncated": truncated}, None
 
     def _kafka_fast(
         self, req: SampleRequest, topic: str, limit: int
@@ -259,17 +262,23 @@ class Sampler:
         conf = kr.librdkafka_config(self._kafka, self._kafka_tls_exception)
         suffix = uuid.uuid4().hex[:8]
         if req.mode == SampleMode.RECENT:
-            lines = kr.read_recent(conf, topic, limit=limit, group_suffix=suffix)
-            return lines, {"read": len(lines), "truncated": len(lines) >= limit}, None
+            lines, dropped = kr.read_recent(
+                conf, topic, limit=limit, group_suffix=suffix, max_bytes=self._cfg.max_bytes
+            )
+            return lines, {"read": len(lines), "truncated": dropped or len(lines) >= limit}, None
         # RANDOM over Kafka: read a bounded window from the earliest offset, then
         # sample it. There is no server-side random on a topic, so this is a fair
         # sample of the window, not of all history - say so.
-        window = kr.read_recent(
-            conf, topic, limit=self._cfg.kafka_max_messages, group_suffix=suffix
+        window, dropped = kr.read_recent(
+            conf,
+            topic,
+            limit=self._cfg.kafka_max_messages,
+            group_suffix=suffix,
+            max_bytes=self._cfg.max_bytes,
         )
         lines = _reservoir(window, limit, req.seed)
         note = "random over a bounded tail window, not the whole topic"
-        return lines, {"window": len(window), "truncated": len(window) > limit}, note
+        return lines, {"window": len(window), "truncated": dropped or len(window) > limit}, note
 
     # -- gated modes (smart / anomaly) via logreducer -----------
 

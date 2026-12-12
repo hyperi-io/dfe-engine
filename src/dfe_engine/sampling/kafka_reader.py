@@ -20,6 +20,7 @@ The engine has no long-lived Kafka consumer. These use throwaway,
 non-committing consumer groups so sampling never disturbs real offsets.
 """
 
+from collections import deque
 from typing import Any
 
 from scalo.crypto import TlsException
@@ -61,8 +62,14 @@ def read_recent(
     poll_timeout: float = 1.0,
     metadata_timeout: float = 10.0,
     idle_polls: int = 5,
-) -> list[str]:
-    """Read up to ``limit`` newest messages across all partitions of ``topic``."""
+    max_bytes: int,
+) -> tuple[list[str], bool]:
+    """Read up to ``limit`` newest messages across all partitions of ``topic``.
+
+    Returns:
+        The messages, and whether any were dropped to keep their payloads within
+        *max_bytes*. The newest that fit are kept.
+    """
     try:
         from confluent_kafka import Consumer, KafkaError, TopicPartition
     except ImportError as exc:  # pragma: no cover - confluent-kafka is a hard dep here
@@ -86,7 +93,7 @@ def read_recent(
             raise SamplerError(f"Kafka topic not found or in error: {topic!r}")
         partitions = list(tmeta.partitions.keys())
         if not partitions:
-            return []
+            return [], False
 
         # Ceiling divide so the tail window covers `limit` across all partitions.
         per_partition = max(1, -(-limit // len(partitions)))
@@ -100,7 +107,7 @@ def read_recent(
             assignments.append(TopicPartition(topic, p, max(lo, hi - per_partition)))
         consumer.assign(assignments)
 
-        lines: list[str] = []
+        lines = _NewestWithin(max_bytes)
         # A partition whose start is already at its end contributes nothing.
         done: set[int] = {
             p for p, hi in ends.items() if assignments_start_at_end(assignments, p, hi)
@@ -128,11 +135,38 @@ def read_recent(
                 done.add(partition)
             value = msg.value()
             if value is not None:
-                lines.append(value.decode("utf-8", errors="replace"))
+                lines.add(value.decode("utf-8", errors="replace"), len(value))
+        kept = lines.lines()
         # Keep the newest `limit` if we overshot on the last poll batch.
-        return lines[-limit:] if len(lines) > limit else lines
+        return (kept[-limit:] if len(kept) > limit else kept), lines.dropped
     finally:
         consumer.close()
+
+
+class _NewestWithin:
+    """The newest lines whose payloads fit a byte budget, the oldest dropped first."""
+
+    def __init__(self, max_bytes: int) -> None:
+        self._max_bytes = max_bytes
+        self._held: deque[tuple[str, int]] = deque()
+        self._bytes = 0
+        self.dropped = False
+
+    def __len__(self) -> int:
+        return len(self._held)
+
+    def add(self, line: str, size: int) -> None:
+        """Keep *line*, a payload of *size* bytes, dropping the oldest past the budget."""
+        self._held.append((line, size))
+        self._bytes += size
+        while self._bytes > self._max_bytes:
+            _, oldest = self._held.popleft()
+            self._bytes -= oldest
+            self.dropped = True
+
+    def lines(self) -> list[str]:
+        """The kept lines, oldest first."""
+        return [line for line, _ in self._held]
 
 
 def assignments_start_at_end(assignments: list[Any], partition: int, hi: int) -> bool:
