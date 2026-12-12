@@ -38,6 +38,7 @@ from typing import Any
 
 import apprise
 from pydantic import BaseModel, Field, field_validator
+from scalo.api import ProblemError
 from scalo.expression import (
     evaluate_condition,
 )
@@ -48,6 +49,7 @@ from scalo.logger import logger
 from scalo.secrets import SecretsError, SecretsManager
 
 from dfe_engine.names import MAX_NAME_LENGTH, VALID_NAME
+from dfe_engine.outbound_url import confine_apprise_url
 from dfe_engine.secrets import MIRROR_PROVIDER, DfeSecrets, mirror_put, mirror_remove
 from dfe_engine.text_template import render_template
 from dfe_engine.yaml_utils import contained_yaml_file, yaml_dump
@@ -397,10 +399,22 @@ class AlertDispatcher:
         self._apprise: apprise.Apprise | None = None
 
     def _get_apprise(self) -> apprise.Apprise:
-        """Lazy-init Apprise instance with configured channels."""
+        """Lazy-init Apprise instance with configured channels.
+
+        Each channel goes through the same check the API applies, because a channel
+        written straight to the deploy repo never passed through the API.
+        """
         if self._apprise is None:
             self._apprise = apprise.Apprise()
-            for url in self._config.channels:
+            for index, url in enumerate(self._config.channels):
+                try:
+                    confine_apprise_url(url, "alert channel")
+                except ProblemError as exc:
+                    # The URL can hold a service credential, so only its position is logged.
+                    logger.warning(
+                        f"Alert channel {index} skipped: {exc.problem.detail} ({exc.problem.code})"
+                    )
+                    continue
                 self._apprise.add(url)
         return self._apprise
 
