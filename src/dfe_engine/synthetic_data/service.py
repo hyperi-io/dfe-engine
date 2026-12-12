@@ -20,9 +20,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+from scalo.api import ProblemError
 from scalo.logger import logger
 
 from dfe_engine.outbound_tls import OutboundTls
+from dfe_engine.outbound_url import confine_outbound_url
 from dfe_engine.schema.schema_loader import (
     SchemaLoader,
     SchemaLoadError,
@@ -204,7 +206,14 @@ class SyntheticDataService:
         return GenerateResult(schema_ref="sample", count=len(events), seed=req.seed, events=events)
 
     def validate_stream(self, req: StreamRequest) -> None:
-        """Fail fast on a bad stream request (before it becomes a task)."""
+        """Fail fast on a bad stream request (before it becomes a task).
+
+        A receiver host the caller chose is resolved, so call this off the event loop.
+
+        Raises:
+            SyntheticDataError: An unbounded stream, a ceiling exceeded, a receiver
+                outside the allowlist or on a blocked address, or an unknown schema.
+        """
         if req.count is None and req.duration_s is None:
             raise SyntheticDataError("stream needs a bound: count and/or duration_s")
         if req.count is not None and req.count > self.settings.max_count:
@@ -218,19 +227,33 @@ class SyntheticDataService:
             )
         if not req.receiver_url.startswith(("http://", "https://")):
             raise SyntheticDataError("receiver_url must be http(s)")
+        host = urlsplit(req.receiver_url).hostname or ""
         allowed = self._allowed_hosts()
-        if allowed:
-            host = urlsplit(req.receiver_url).hostname or ""
-            if host not in allowed:
-                raise SyntheticDataError(
-                    f"receiver host {host!r} is not in synthetic_data.allowed_receiver_hosts"
-                )
+        if allowed and host not in allowed:
+            raise SyntheticDataError(
+                f"receiver host {host!r} is not in synthetic_data.allowed_receiver_hosts"
+            )
+        # The operator may point its own receiver at loopback in a local stack, so
+        # only a host the caller chose is confined.
+        if host not in self._own_hosts():
+            try:
+                confine_outbound_url(req.receiver_url, "receiver_url")
+            except ProblemError as exc:
+                raise SyntheticDataError(str(exc)) from exc
         self.resolve_ref(req.schema_ref)
 
     def _allowed_hosts(self) -> set[str]:
         """``allowed_receiver_hosts`` as lower-case hostnames, empty when unset."""
         listed = self.settings.allowed_receiver_hosts.split(",")
         return {host.strip().lower() for host in listed if host.strip()}
+
+    def _own_hosts(self) -> set[str]:
+        """Hosts the operator configured as this deployment's receiver."""
+        own = self._allowed_hosts() | self._own_receivers
+        autostart = urlsplit(self.settings.autostart_receiver_url).hostname
+        if autostart:
+            own.add(autostart)
+        return own
 
     def presents_credential(self, receiver_url: str) -> bool:
         """Whether a stream to *receiver_url* may carry the engine's ingest token.
@@ -243,11 +266,7 @@ class SyntheticDataService:
         target = urlsplit(receiver_url)
         if (target.scheme not in ("http", "https")) or (not target.hostname):
             return False
-        own = self._allowed_hosts() | self._own_receivers
-        autostart = urlsplit(self.settings.autostart_receiver_url).hostname
-        if autostart:
-            own.add(autostart)
-        return target.hostname in own
+        return target.hostname in self._own_hosts()
 
     def stream_auth(
         self, req: StreamRequest, credential: StreamCredential | None
