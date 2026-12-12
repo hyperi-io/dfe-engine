@@ -203,6 +203,23 @@ def test_a_public_pin_check_that_cannot_run_warns_in_ci(local_server):
         check_pin(_PUBLIC, api_base=base_url, base_url=base_url)
 
 
+@pytest.mark.parametrize(
+    ("pin", "reads"),
+    [
+        pytest.param("v1.0.0-rc.1", 1, id="a-candidate-ahead-of-the-release-is-current"),
+        pytest.param("v0.10.0", 1, id="a-later-minor-sorts-numerically"),
+        pytest.param("v0.9.0", 1, id="the-release-itself-is-current"),
+        pytest.param("v0.9.0-rc.2", 3, id="the-release-of-the-pinned-candidate-is-newer"),
+        pytest.param("v0.8.9", 3, id="an-older-release-is-compared"),
+    ],
+)
+def test_only_a_release_newer_than_the_pin_is_compared(local_server, pin, reads):
+    base_url, seen = local_server(200, b'{"tag_name": "v0.9.0"}')
+    producer = Producer(repo="order-probe", ref=pin, dir_env="ORDER_PROBE_DIR", files=(_CEL,))
+    check_pin(producer, api_base=base_url, base_url=base_url)
+    assert len(seen) == reads
+
+
 @pytest.mark.parametrize("producer", PRODUCERS, ids=lambda producer: producer.repo)
 def test_a_pin_behind_a_contract_change_is_reported(producer: Producer):
     check_pin(producer)

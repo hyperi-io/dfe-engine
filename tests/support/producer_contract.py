@@ -227,11 +227,18 @@ def latest_release(producer: Producer, *, api_base: str = API_BASE) -> str:
     return json.loads(_get(url, accept="application/vnd.github+json"))["tag_name"]
 
 
+def _release_order(tag: str) -> tuple[int, ...]:
+    """Return the sort key of a ``vX.Y.Z`` or ``vX.Y.Z-rc.N`` tag, an rc before its release."""
+    core, _, rc = tag.removeprefix("v").partition("-rc.")
+    return (*map(int, core.split(".")), int(rc) if rc else 1 << 31)
+
+
 def check_pin(producer: Producer, *, api_base: str = API_BASE, base_url: str = RAW_BASE) -> None:
     """Warn when the producer's latest release changed a file the engine pins older.
 
     A release that leaves every pinned file alone needs no bump, so it passes quietly. A
-    failure to check skips locally and warns in CI rather than passing as current.
+    pin on a candidate newer than the latest release is current. A failure to check
+    skips locally and warns in CI rather than passing as current.
 
     Args:
         producer: The repo whose pin is checked.
@@ -241,7 +248,7 @@ def check_pin(producer: Producer, *, api_base: str = API_BASE, base_url: str = R
     moved: list[str] = []
     try:
         latest = latest_release(producer, api_base=api_base)
-        if latest != producer.ref:
+        if _release_order(latest) > _release_order(producer.ref):
             pinned = {
                 path: fetch_at(producer.repo, producer.ref, path, base_url)
                 for path in producer.files
