@@ -33,14 +33,20 @@ class TestCreateOrg:
         assert data["org_ids"] == ["acme", "acme-sub"]
         assert data["enabled"] is True
 
-    def test_create_org_with_display_name(self, client, admin_headers):
+    @pytest.mark.parametrize(
+        ("display_name", "status"),
+        [("Acme Corp", 201), ("a" * 256, 201), ("a" * 257, 422)],
+        ids=["plain", "at-cap", "over-cap"],
+    )
+    def test_create_org_with_display_name(self, client, admin_headers, display_name, status):
         resp = client.post(
             "/api/v1/orgs",
-            json={"name": "acme", "display_name": "Acme Corp"},
+            json={"name": "acme", "display_name": display_name},
             headers=admin_headers,
         )
-        assert resp.status_code == 201
-        assert resp.json()["display_name"] == "Acme Corp"
+        assert resp.status_code == status, resp.text
+        if status == 201:
+            assert resp.json()["display_name"] == display_name
 
     def test_create_org_duplicate_returns_409(self, client, admin_headers):
         client.post(
@@ -224,7 +230,12 @@ class TestGetOrg:
 
 
 class TestUpdateOrg:
-    def test_update_display_name(self, client, admin_headers):
+    @pytest.mark.parametrize(
+        ("display_name", "status"),
+        [("Acme Updated", 200), ("a" * 257, 422)],
+        ids=["plain", "over-cap"],
+    )
+    def test_update_display_name(self, client, admin_headers, display_name, status):
         client.post(
             "/api/v1/orgs",
             json={"name": "acme"},
@@ -232,11 +243,12 @@ class TestUpdateOrg:
         )
         resp = client.put(
             "/api/v1/orgs/acme",
-            json={"display_name": "Acme Updated"},
+            json={"display_name": display_name},
             headers=admin_headers,
         )
-        assert resp.status_code == 200
-        assert resp.json()["display_name"] == "Acme Updated"
+        assert resp.status_code == status, resp.text
+        if status == 200:
+            assert resp.json()["display_name"] == display_name
 
     def test_update_org_ids(self, client, admin_headers):
         client.post(
