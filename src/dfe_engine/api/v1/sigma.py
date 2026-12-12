@@ -573,7 +573,7 @@ def _validate_provider_reach(request: Request, config: ProviderConfig) -> None:
             base = Path(getattr(request.app.state.settings, "config_dir", "") or "config").resolve()
             raw = Path(directory)
             target = raw.resolve() if raw.is_absolute() else (base / raw).resolve()
-            if not target.is_relative_to(base):
+            if directory.startswith("~") or not target.is_relative_to(base):
                 raise ProblemError(
                     422, f"local_files directory must resolve under {base}", code="path_escape"
                 )

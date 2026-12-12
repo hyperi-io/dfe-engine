@@ -185,6 +185,32 @@ class TestAnUnexpectedFailure:
         assert "volume went away" not in resp.text
 
 
+def test_a_body_nested_past_the_stack_answers_422():
+    import copy
+    from typing import Any
+
+    from fastapi import FastAPI
+
+    from dfe_engine.api.errors import install_exception_handlers
+
+    app = FastAPI()
+    install_exception_handlers(app)
+
+    @app.post("/api/v1/walk")
+    def _walk(body: dict[str, Any]):
+        return {"keys": len(copy.deepcopy(body))}
+
+    deep = "1"
+    for _ in range(5000):
+        deep = '{"k":' + deep + "}"
+    resp = TestClient(app, raise_server_exceptions=False).post(
+        "/api/v1/walk", content=deep, headers={"content-type": "application/json"}
+    )
+
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["code"] == ErrorCode.VALIDATION_ERROR
+
+
 @pytest.fixture
 def on_a_deploy_repo(api_settings: DFESettings) -> DFESettings:
     """The API fixtures' settings on a local deploy repo. Request it ahead of ``client``."""

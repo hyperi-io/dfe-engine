@@ -53247,7 +53247,8 @@
           "filter": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 16384
               },
               {
                 "type": "null"

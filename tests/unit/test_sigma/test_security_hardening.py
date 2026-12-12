@@ -88,14 +88,14 @@ class TestProviderReachConfinement:
         else:
             _validate_provider_reach(self._request(tmp_path), cfg)
 
-    def test_local_files_dir_escape_rejected(self, tmp_path):
-        import pytest
+    @pytest.mark.parametrize("directory", ["../../etc", "~/x", "~root/x", "/etc"])
+    def test_local_files_dir_escape_rejected(self, tmp_path, directory):
         from scalo.api import ProblemError
 
         from dfe_engine.api.v1.sigma import _validate_provider_reach
 
         cfg = ProviderConfig(
-            name="evil", kind=ProviderKind.LOCAL_FILES, options={"directory": "../../etc"}
+            name="evil", kind=ProviderKind.LOCAL_FILES, options={"directory": directory}
         )
         with pytest.raises(ProblemError) as exc:
             _validate_provider_reach(self._request(tmp_path), cfg)

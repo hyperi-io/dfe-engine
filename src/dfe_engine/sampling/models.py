@@ -21,6 +21,9 @@ from pydantic import BaseModel, Field, field_validator
 
 from .clickhouse_reader import filter_predicate
 
+_MAX_FILTER_LENGTH = 16_384
+"""Longest sample filter. Parsing it runs in the request, at about 0.1 ms per condition."""
+
 
 class SampleMode(str, Enum):
     """How to pick the sample.
@@ -87,6 +90,7 @@ class SampleRequest(BaseModel):
     )
     filter: str | None = Field(
         default=None,
+        max_length=_MAX_FILTER_LENGTH,
         description=(
             "One ClickHouse condition over the sampled table's columns (ClickHouse backend "
             "only). No subquery, alias, query parameter, table function, or dictionary, "

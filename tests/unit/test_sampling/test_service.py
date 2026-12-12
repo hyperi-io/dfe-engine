@@ -227,6 +227,13 @@ def test_a_filter_that_is_not_one_condition_is_refused(filter_sql):
     assert [error["loc"] for error in caught.value.errors()] == [("filter",)]
 
 
+def test_a_filter_past_the_length_cap_is_refused_before_it_is_parsed():
+    long_filter = " AND ".join(["a = 1"] * 4000)
+    with pytest.raises(ValidationError) as caught:
+        SampleRequest(mode=SampleMode.RECENT, table="`db`.`events`", filter=long_filter)
+    assert [error["type"] for error in caught.value.errors()] == ["string_too_long"]
+
+
 @pytest.mark.parametrize("filter_sql", list(REFUSED_FILTERS.values()), ids=list(REFUSED_FILTERS))
 def test_the_where_builder_refuses_it_too(filter_sql):
     with pytest.raises(ValueError, match=r"filter|column name"):
