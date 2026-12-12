@@ -15,6 +15,7 @@ from __future__ import annotations
 import pytest
 
 from dfe_engine.hunts.schedule import (
+    MAX_INTERVAL_SECONDS,
     cron_to_interval_seconds,
     duration_to_seconds,
     is_irregular,
@@ -95,11 +96,21 @@ def test_parse_interval_irregular_cron():
     assert parse_interval("0 9 * * 1-5") == 86400
 
 
-def test_parse_interval_rejects_empty():
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "",
+        "banana",
+        "9" * 310,  # past float range: phase_offset would raise OverflowError
+        MAX_INTERVAL_SECONDS + 1,
+        str(MAX_INTERVAL_SECONDS + 1),
+        "4000d",
+    ],
+)
+def test_parse_interval_rejects(bad: str | int):
     with pytest.raises(ValueError):
-        parse_interval("")
+        parse_interval(bad)
 
 
-def test_parse_interval_rejects_junk():
-    with pytest.raises(ValueError):
-        parse_interval("banana")
+def test_parse_interval_accepts_the_ceiling():
+    assert parse_interval(MAX_INTERVAL_SECONDS) == MAX_INTERVAL_SECONDS

@@ -47,6 +47,7 @@ from dfe_engine.synthetic_data.values import (
     paced_timestamps,
     render_timestamp,
 )
+from dfe_engine.text_template import render_template
 
 _SOURCE_PREFIX = "@source:"
 _SEGMENT_RE = re.compile(r"^(?P<key>[^\[\]]+)(?:\[(?P<idx>\d+)\])?$")
@@ -331,7 +332,7 @@ class SchemaEventFactory:
     @staticmethod
     def _fill(template: str, ctx: EventContext, column_name: str) -> str:
         try:
-            return template.format_map(ctx.template_map())
+            return render_template(template, ctx.template_map(), strict=True)
         except KeyError as e:
             raise SyntheticDataError(
                 f"Unknown template placeholder {e} on column {column_name!r}"
