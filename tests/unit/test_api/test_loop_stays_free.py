@@ -48,6 +48,7 @@ from dfe_engine.api.v1 import (
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.source import catalogue as source_catalogue_module
 from tests.support.reauth import waive_reauth
+from tests.support.streamed_rows import StreamsQueryRows
 from tests.support.threads import join_or_fail
 
 from .test_e2e_server import (
@@ -269,7 +270,7 @@ def test_the_loop_answers_while_a_handler_waits_on_the_deploy_repo(
     assert status < 500, f"{method} {path} answered {status}"
 
 
-class _SampledTable:
+class _SampledTable(StreamsQueryRows):
     """A ClickHouse table carrying ``_org_id``, whose every row read returns one event."""
 
     def query(self, sql, parameters=None, settings=None):

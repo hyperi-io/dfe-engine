@@ -17,6 +17,7 @@ import pytest
 
 from dfe_engine.api.deps import get_clickhouse_client
 from tests.support.held_callers import caller_in_group, define_role
+from tests.support.streamed_rows import StreamsQueryRows
 
 EVENTS = "`db`.`events`"
 
@@ -26,7 +27,7 @@ class _Result:
         self.result_rows = rows
 
 
-class _Table:
+class _Table(StreamsQueryRows):
     """A table carrying ``_org_id``: DESCRIBE answers, and every read returns one row."""
 
     def query(self, sql, parameters=None, settings=None):

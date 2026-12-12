@@ -15,6 +15,7 @@ overridden with a fake so no real CH is needed.
 import pytest
 
 from dfe_engine.api.deps import get_clickhouse_client
+from tests.support.streamed_rows import StreamsQueryRows
 
 
 class _Result:
@@ -22,7 +23,7 @@ class _Result:
         self.result_rows = [[r] for r in rows]
 
 
-class FakeCH:
+class FakeCH(StreamsQueryRows):
     def __init__(self, rows: list[str]) -> None:
         self._rows = rows
         self.calls: list[tuple[str, dict, dict]] = []

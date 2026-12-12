@@ -81,7 +81,7 @@ class TestCreateAPIKey:
         )
         assert resp.status_code == 201
         data = resp.json()
-        expiry = datetime.fromisoformat(data["expires_at"])
+        expiry = datetime.fromisoformat(data["expires_at"]).astimezone(UTC)
         assert before + timedelta(days=90) <= expiry <= datetime.now(UTC) + timedelta(days=90)
         assert data["expired"] is False
 
@@ -92,7 +92,7 @@ class TestCreateAPIKey:
             json={"name": "week-key"},
             headers=admin_headers,
         )
-        expiry = datetime.fromisoformat(resp.json()["expires_at"])
+        expiry = datetime.fromisoformat(resp.json()["expires_at"]).astimezone(UTC)
         assert expiry <= datetime.now(UTC) + timedelta(days=7)
         assert expiry > datetime.now(UTC) + timedelta(days=6)
 

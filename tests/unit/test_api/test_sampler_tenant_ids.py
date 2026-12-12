@@ -19,6 +19,7 @@ import pytest
 from dfe_engine.api.deps import get_clickhouse_client
 from dfe_engine.sampling import Sampler, SampleRequest
 from tests.support.held_callers import caller_in_group, define_role
+from tests.support.streamed_rows import StreamsQueryRows
 from tests.unit.test_api.test_apps import BASE, _deploy, _wire
 
 EVENTS = "`db`.`events`"
@@ -30,7 +31,7 @@ class _Result:
         self.result_rows = rows
 
 
-class _Table:
+class _Table(StreamsQueryRows):
     """One ClickHouse table: DESCRIBE lists ``columns``, and every read is recorded."""
 
     def __init__(self, columns: list[str]) -> None:

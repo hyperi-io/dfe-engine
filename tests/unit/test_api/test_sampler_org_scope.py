@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 from dfe_engine.api.deps import get_clickhouse_client
 from dfe_engine.sampling.clickhouse_reader import build_where
 from tests.support.accounts import session_token
+from tests.support.streamed_rows import StreamsQueryRows
 
 MULTI_ORGS = ["test_org", "test_org_2"]
 ROUTES = ["/api/v1/sample", "/api/v1/sources/filebeat/sample"]
@@ -32,7 +33,7 @@ class _Result:
         self.result_rows = rows
 
 
-class OrgTable:
+class OrgTable(StreamsQueryRows):
     """One ClickHouse table: DESCRIBE lists ``columns``, and every read is recorded."""
 
     def __init__(self, columns: list[str]) -> None:

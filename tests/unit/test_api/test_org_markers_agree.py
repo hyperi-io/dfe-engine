@@ -23,6 +23,7 @@ from dfe_engine.governance.ch.bootstrap import reconcile_from_stores
 from dfe_engine.governance.ch.models import TENANT_SETTING, group_user_name, org_user_name
 from dfe_engine.orgs.models import Org
 from tests.support.held_callers import caller_in_group
+from tests.support.streamed_rows import StreamsQueryRows
 
 EVENTS = "`db`.`events`"
 ACME_TENANTS = ["t-acme-1", "t-acme-2"]
@@ -33,7 +34,7 @@ class _Result:
         self.result_rows = rows
 
 
-class _Table:
+class _Table(StreamsQueryRows):
     """A table carrying ``_org_id``: DESCRIBE answers, and every row read is recorded."""
 
     def __init__(self) -> None:

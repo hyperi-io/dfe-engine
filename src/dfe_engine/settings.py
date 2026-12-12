@@ -1145,6 +1145,14 @@ class SamplerSettings(BaseModel):
     kafka_max_messages: int = Field(
         default=20_000, ge=1, description="Max Kafka messages read per sample pass"
     )
+    max_bytes: int = Field(
+        default=64 * 1024 * 1024,
+        ge=1,
+        description=(
+            "Payload bytes a recent or random sample holds. Past it ClickHouse stops "
+            "returning rows, and a Kafka read keeps its newest messages that fit"
+        ),
+    )
     timestamp_field: str = Field(
         default="_timestamp_load",
         description="Column used to order 'recent' samples (DESC), the common header's load column",
@@ -2931,6 +2939,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_SAMPLER_ANOMALY_MAX_ROWS": "sampler.anomaly_max_rows",
             "DFE_ENGINE_SAMPLER_MAX_CLUSTERS": "sampler.max_clusters",
             "DFE_ENGINE_SAMPLER_KAFKA_MAX_MESSAGES": "sampler.kafka_max_messages",
+            "DFE_ENGINE_SAMPLER_MAX_BYTES": "sampler.max_bytes",
             "DFE_ENGINE_SAMPLER_MAX_EXECUTION_TIME": "sampler.max_execution_time",
             "DFE_ENGINE_SYNTHETIC_DATA_MAX_COUNT": "synthetic_data.max_count",
             "DFE_ENGINE_SYNTHETIC_DATA_AUTOSTART_SEED": "synthetic_data.autostart_seed",
