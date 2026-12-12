@@ -952,7 +952,9 @@ async def refuse_new_provider(
     body: CreateProviderRequest, request: Request, user: CurrentUser
 ) -> None:
     """FastAPI dependency: answer a create's own refusals before its re-auth grant is asked for."""
-    _refuse_new_provider(body=body, request=request, user=user)
+    await run_blocking(
+        functools.partial(_refuse_new_provider, body=body, request=request, user=user)
+    )
 
 
 async def require_new_provider_reauth(
@@ -985,7 +987,9 @@ async def create_provider(
     The engine fetches the issuer from its own pod, so a caller who does not act across every org may not name one on a loopback, link-local or cloud metadata address (``host_blocked``).
     """
     registry = _get_registry(request)
-    provider = _refuse_new_provider(body=body, request=request, user=user)
+    provider = await run_blocking(
+        functools.partial(_refuse_new_provider, body=body, request=request, user=user)
+    )
 
     await run_blocking(
         lambda: _store_group_secrets(groups=body.groups, name=body.name, request=request)
@@ -1187,7 +1191,9 @@ async def refuse_provider_update(
     body: UpdateProviderRequest, name: str, request: Request, user: CurrentUser
 ) -> None:
     """FastAPI dependency: answer an update's own refusals before its re-auth grant is asked for."""
-    _refuse_provider_update(body=body, name=name, request=request, user=user)
+    await run_blocking(
+        functools.partial(_refuse_provider_update, body=body, name=name, request=request, user=user)
+    )
 
 
 @router.put(
@@ -1212,7 +1218,9 @@ async def update_provider(
     The engine fetches the issuer from its own pod, so a caller who does not act across every org may not name one on a loopback, link-local or cloud metadata address (``host_blocked``).
     """
     registry = _get_registry(request)
-    plan = _refuse_provider_update(body=body, name=name, request=request, user=user)
+    plan = await run_blocking(
+        functools.partial(_refuse_provider_update, body=body, name=name, request=request, user=user)
+    )
     stale_paths, update_fields = plan.stale_paths, plan.update_fields
 
     if body.client_secret:
