@@ -6,6 +6,8 @@ from typing import Any
 
 from scalo.logger import logger
 
+from dfe_engine.hunts.schedule import parse_interval
+
 from ..clickhouse.quoting import plain_source_name, plain_table_name
 from ..yaml_utils import YAMLError, yaml_dump_string, yaml_load, yaml_load_string
 from .rule_guard import refuse_direct_query
@@ -262,6 +264,22 @@ class HuntValidator:
         if min_interval is not None:
             if not isinstance(min_interval, (int, float)) or min_interval < 0:
                 raise ValueError(f"Invalid 'min_interval_seconds': {min_interval}. Must be >= 0.")
+
+        # The same values the runner reads (spec_loader._resolve_schedule_value).
+        schedule = hunt_data.get("schedule")
+        if isinstance(schedule, dict):
+            entries = [("schedule.interval", schedule.get("interval"))]
+            entries.append(("schedule.cron", schedule.get("cron")))
+        else:
+            cron = hunt_data.get("cron")
+            flat = cron if isinstance(cron, list) else [cron]
+            entries = [("cron", entry) for entry in flat]
+        for field_name, entry in entries:
+            if isinstance(entry, (str, int)) and str(entry).strip():
+                try:
+                    parse_interval(entry)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid '{field_name}' {entry!r}: {exc}") from exc
 
     @staticmethod
     def validate_rule_file(rule_path: Path) -> None:

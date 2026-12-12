@@ -49,6 +49,7 @@ from scalo.secrets import SecretsError, SecretsManager
 
 from dfe_engine.names import MAX_NAME_LENGTH, VALID_NAME
 from dfe_engine.secrets import MIRROR_PROVIDER, DfeSecrets, mirror_put, mirror_remove
+from dfe_engine.text_template import render_template
 from dfe_engine.yaml_utils import contained_yaml_file, yaml_dump
 
 # -- Destination Registry ------------------------------------------
@@ -380,18 +381,6 @@ class AlertConfig(BaseModel):
     enabled: bool = Field(default=True, description="Enable/disable alerts")
 
 
-class _SafeFormatDict(dict):
-    """Dict that returns '{key}' for missing keys during str.format_map().
-
-    Allows body/title templates to contain optional placeholders like
-    {match_count} or {group_fields} that are only present for grouped
-    alerts without raising KeyError for ungrouped alerts.
-    """
-
-    def __missing__(self, key: str) -> str:
-        return f"{{{key}}}"
-
-
 # -- Dispatcher ----------------------------------------------------
 
 
@@ -466,8 +455,8 @@ class AlertDispatcher:
             group_fields = group_context.get("group_fields", {})
             context["group_fields"] = ", ".join(f"{k}={v}" for k, v in group_fields.items())
 
-        title = self._config.title_template.format_map(_SafeFormatDict(context))
-        body = self._config.body_template.format_map(_SafeFormatDict(context))
+        title = render_template(self._config.title_template, context)
+        body = render_template(self._config.body_template, context)
 
         return self._send(title, body)
 

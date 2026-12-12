@@ -115,6 +115,31 @@ class TestValidatorSchedulingFields:
         with pytest.raises(ValueError, match="min_interval_seconds"):
             HuntValidator.validate_hunt_configuration(data, rule_dir, "timestamp_load")
 
+    @pytest.mark.parametrize(
+        ("cron", "schedule", "accepted"),
+        [
+            ("*/5 * * * *", None, True),
+            (["*/5 * * * *", "0 * * * *"], None, True),
+            ("9" * 310, None, False),  # would crash the runner's phase arithmetic
+            (["*/5 * * * *", "4000d"], None, False),
+            ("banana", None, False),
+            ("9" * 310, {"mode": "anchored"}, True),  # a schedule block wins over cron
+            (None, {"mode": "rate", "interval": "5m"}, True),
+            (None, {"mode": "rate", "interval": "9" * 310}, False),
+            (None, {"mode": "rate", "cron": "4000d"}, False),
+        ],
+    )
+    def test_cron_checked_as_the_runner_reads_it(self, rule_dir, cron, schedule, accepted):
+        data = _base_hunt_data()
+        data["cron"] = cron
+        if schedule is not None:
+            data["schedule"] = schedule
+        if accepted:
+            HuntValidator.validate_hunt_configuration(data, rule_dir, "timestamp_load")
+        else:
+            with pytest.raises(ValueError, match=r"cron|interval"):
+                HuntValidator.validate_hunt_configuration(data, rule_dir, "timestamp_load")
+
     def test_no_scheduling_fields_ok(self, rule_dir):
         """Omitting scheduling fields is fine (uses defaults)."""
         data = _base_hunt_data()

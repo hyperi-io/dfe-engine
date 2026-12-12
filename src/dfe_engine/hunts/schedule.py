@@ -65,6 +65,10 @@ _DURATION_FULL = re.compile(r"(?:\d+[smhd])+$")
 # '-' is a numeric sign, not a range, so it is handled separately by the caller.
 _CRON_METACHARS = frozenset("*/,")
 
+# Ten years: past any real schedule (a 29 February cron fires every 4 to 8 years),
+# and far below the ~1.8e308 where the float phase arithmetic overflows.
+MAX_INTERVAL_SECONDS = 10 * 366 * 86400
+
 
 def duration_to_seconds(value: str) -> int:
     """Parse a duration string ("30s", "5m", "1h30m", "2d12h") to whole seconds.
@@ -130,8 +134,19 @@ def parse_interval(value: str | int) -> int:
       - a string with whitespace (a multi-field cron) OR a cron metacharacter
         (* / , or a non-leading '-') is a cron -> cron_to_interval_seconds;
       - otherwise a duration string -> duration_to_seconds.
-    Raises ValueError if nothing parses, so a bad schedule fails loudly at load.
+    Raises ValueError if nothing parses, or the interval passes
+    MAX_INTERVAL_SECONDS, so a bad schedule fails loudly at load.
     """
+    interval = _parse_interval_unbounded(value)
+    if interval > MAX_INTERVAL_SECONDS:
+        raise ValueError(
+            f"schedule interval {interval}s is over the {MAX_INTERVAL_SECONDS}s ceiling"
+        )
+    return interval
+
+
+def _parse_interval_unbounded(value: str | int) -> int:
+    """Read a schedule value as interval seconds, with no ceiling (parse_interval's body)."""
     if isinstance(value, int):
         return value
 
