@@ -125,20 +125,30 @@ class TestCreateAccount:
         assert resp.status_code == 201
         assert resp.json()["email"] == ""
 
-    def test_create_with_an_email_over_254_characters_returns_422(self, client, admin_headers):
+    @pytest.mark.parametrize(
+        ("field", "value", "status"),
+        [
+            ("email", _TOO_LONG_EMAIL, 422),
+            ("name", "n" * 257, 422),
+            ("name", "n" * 256, 201),
+            ("phone", "1" * 65, 422),
+            ("phone", "1" * 64, 201),
+        ],
+        ids=["email-over", "name-over", "name-at-cap", "phone-over", "phone-at-cap"],
+    )
+    def test_a_contact_field_is_held_to_its_cap(self, client, admin_headers, field, value, status):
+        body = {
+            "groups": ["dfe-viewers"],
+            "name": "Test User",
+            "username": f"long-{field}-{len(value)}",
+            "password": _PASSWORD,
+        }
         resp = client.post(
-            "/api/v1/auth/accounts",
-            json={
-                "groups": ["dfe-viewers"],
-                "name": "Test User",
-                "username": "long-email",
-                "password": _PASSWORD,
-                "email": _TOO_LONG_EMAIL,
-            },
-            headers=admin_headers,
+            "/api/v1/auth/accounts", json={**body, field: value}, headers=admin_headers
         )
-        assert resp.status_code == 422
-        assert [e["field"] for e in resp.json()["errors"]] == ["email"]
+        assert resp.status_code == status, resp.text
+        if status == 422:
+            assert [e["field"] for e in resp.json()["errors"]] == [field]
 
     def test_create_with_email_only(self, client, admin_headers):
         resp = client.post(
@@ -988,8 +998,12 @@ class TestTheGroupsAnAccountShows:
         )
         assert (resp.status_code, resp.json()["phone"]) == (200, "+1")
 
-    @pytest.mark.parametrize("email", ["", _TOO_LONG_EMAIL], ids=["empty", "too-long"])
-    def test_update_email_refused(self, client, admin_headers, email):
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [("email", ""), ("email", _TOO_LONG_EMAIL), ("name", "n" * 257), ("phone", "1" * 65)],
+        ids=["email-empty", "email-over", "name-over", "phone-over"],
+    )
+    def test_update_contact_field_refused(self, client, admin_headers, field, value):
         client.post(
             "/api/v1/auth/accounts",
             json={
@@ -1003,7 +1017,7 @@ class TestTheGroupsAnAccountShows:
         )
         resp = client.put(
             "/api/v1/auth/accounts/email-required",
-            json={"email": email},
+            json={field: value},
             headers=admin_headers,
         )
         assert resp.status_code == 422

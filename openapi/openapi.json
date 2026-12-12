@@ -41499,12 +41499,14 @@
           },
           "phone": {
             "type": "string",
+            "maxLength": 64,
             "title": "Phone",
             "description": "Contact phone",
             "default": ""
           },
           "name": {
             "type": "string",
+            "maxLength": 256,
             "minLength": 1,
             "title": "Name",
             "description": "Display name"
@@ -41666,6 +41668,7 @@
           },
           "display_name": {
             "type": "string",
+            "maxLength": 256,
             "title": "Display Name",
             "description": "Human-readable label",
             "default": ""
@@ -59224,7 +59227,8 @@
           "phone": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 64
               },
               {
                 "type": "null"
@@ -59236,7 +59240,8 @@
           "name": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 256
               },
               {
                 "type": "null"
@@ -59341,7 +59346,8 @@
           "display_name": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 256
               },
               {
                 "type": "null"
@@ -59403,7 +59409,8 @@
           "phone": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 64
               },
               {
                 "type": "null"
@@ -59415,7 +59422,8 @@
           "name": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 256
               },
               {
                 "type": "null"

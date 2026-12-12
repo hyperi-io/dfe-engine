@@ -76,6 +76,7 @@ from dfe_engine.orgs.available_ids import OrgIdDiscoveryError
 from dfe_engine.orgs.available_ids import available_org_ids as discover_available_org_ids
 from dfe_engine.orgs.lifecycle import OrgLifecycleManager
 from dfe_engine.orgs.models import (
+    MAX_ORG_DISPLAY_NAME_LENGTH,
     MAX_ORG_NAME_LENGTH,
     ORG_NAME_PATTERN,
     UNASSIGNED_ORG_ID,
@@ -109,7 +110,9 @@ class CreateOrgRequest(BaseModel):
         max_length=MAX_ORG_NAME_LENGTH,
         pattern=ORG_NAME_PATTERN,
     )
-    display_name: str = Field(default="", description="Human-readable label")
+    display_name: str = Field(
+        default="", description="Human-readable label", max_length=MAX_ORG_DISPLAY_NAME_LENGTH
+    )
     org_ids: list[TenantId] = Field(
         default_factory=list,
         description="Tenant IDs for ClickHouse row-level security",
@@ -128,7 +131,9 @@ class CreateOrgRequest(BaseModel):
 class UpdateOrgRequest(BaseModel):
     """Body for updating an org, where an omitted field keeps its value."""
 
-    display_name: str | None = Field(None, description="Human-readable label")
+    display_name: str | None = Field(
+        None, description="Human-readable label", max_length=MAX_ORG_DISPLAY_NAME_LENGTH
+    )
     org_ids: list[TenantId] | None = Field(None, description="Tenant IDs")
     enabled: bool | None = Field(None, description="Enable or disable the org")
 

@@ -217,6 +217,11 @@ async def _persist_password(
 # The longest address a mail path carries (RFC 5321).
 MAX_EMAIL_LENGTH = 254
 
+MAX_DISPLAY_NAME_LENGTH = 256
+
+# Room for a formatted number with an extension.
+MAX_PHONE_LENGTH = 64
+
 _ORG_DESCRIPTION = (
     "The registered org the account belongs to, which its sessions carry as org_id. "
     "Empty makes it a root account, bound to your org (GET /system/organisation), or "
@@ -242,8 +247,8 @@ class CreateAccountRequest(BaseModel):
         description="Group memberships, at least one: an account holds its roles only through its groups",
         min_length=1,
     )
-    phone: str = Field(default="", description="Contact phone")
-    name: str = Field(min_length=1, description="Display name")
+    phone: str = Field(default="", description="Contact phone", max_length=MAX_PHONE_LENGTH)
+    name: str = Field(min_length=1, description="Display name", max_length=MAX_DISPLAY_NAME_LENGTH)
     org: str = Field(default="", description=_ORG_DESCRIPTION)
 
     @field_validator("name")
@@ -270,8 +275,8 @@ class UpdateAccountRequest(BaseModel):
     email: str | None = Field(
         None, description="Contact email", max_length=MAX_EMAIL_LENGTH, min_length=1
     )
-    phone: str | None = Field(None, description="Contact phone")
-    name: str | None = Field(None, description="Display name")
+    phone: str | None = Field(None, description="Contact phone", max_length=MAX_PHONE_LENGTH)
+    name: str | None = Field(None, description="Display name", max_length=MAX_DISPLAY_NAME_LENGTH)
     org: str | None = Field(None, description=f"Replace the org binding. {_ORG_DESCRIPTION}")
 
 
@@ -281,8 +286,8 @@ class UpdateOwnAccountRequest(BaseModel):
     email: str | None = Field(
         None, description="Contact email", max_length=MAX_EMAIL_LENGTH, min_length=1
     )
-    phone: str | None = Field(None, description="Contact phone")
-    name: str | None = Field(None, description="Display name")
+    phone: str | None = Field(None, description="Contact phone", max_length=MAX_PHONE_LENGTH)
+    name: str | None = Field(None, description="Display name", max_length=MAX_DISPLAY_NAME_LENGTH)
 
 
 class ResetPasswordRequest(BaseModel):
