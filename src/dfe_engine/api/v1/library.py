@@ -242,11 +242,11 @@ def _kind(name: str):
         ) from None
 
 
-def _state(value: str) -> library.LifecycleState:
+def _state(value: str) -> library.ArtifactState:
     try:
-        return library.LifecycleState(value)
+        return library.ArtifactState(value)
     except ValueError:
-        allowed = ", ".join(str(s) for s in library.LifecycleState)
+        allowed = ", ".join(str(s) for s in library.ArtifactState)
         raise ProblemError(400, f"expected one of: {allowed}", code="invalid_state") from None
 
 
@@ -474,7 +474,7 @@ def list_artifacts(
     request: Request,
     kind: str = "",
     group: str = "",
-    state: library.LifecycleState | None = None,
+    state: library.ArtifactState | None = None,
     label: list[str] = Query(
         default_factory=list,
         description="Repeatable 'key' or 'key=value' selector; all must match.",

@@ -95,7 +95,7 @@ _TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
 _FORBIDDEN_TEXT = frozenset(chr(c) for c in range(0x20)) - {"\t", "\n", "\r"}
 
 
-class LifecycleState(StrEnum):
+class ArtifactState(StrEnum):
     """An artefact's availability. Preferred over deletion so history stays intact."""
 
     ENABLED = "enabled"
@@ -162,7 +162,7 @@ class ArtifactSummary:
 
     name: str
     kind: str
-    state: LifecycleState
+    state: ArtifactState
     current: int | None
     versions: tuple[int, ...]
     tags: dict[str, int] = field(default_factory=dict)
@@ -299,7 +299,7 @@ def validate_labels(labels: dict[str, str] | None) -> dict[str, str]:
 def new_artifact(
     artifact_kind: ArtifactKind,
     *,
-    state: LifecycleState = LifecycleState.ENABLED,
+    state: ArtifactState = ArtifactState.ENABLED,
     group: str = "",
     description: str = "",
     labels: dict[str, str] | None = None,
@@ -334,15 +334,15 @@ def artifact_kind_of(env: dict) -> ArtifactKind:
     return kind(str(env.get(_KIND_FIELD, "")))
 
 
-def state_of(env: dict) -> LifecycleState:
+def state_of(env: dict) -> ArtifactState:
     """The artefact's lifecycle state."""
     try:
-        return LifecycleState(str(env.get(_STATE_FIELD, LifecycleState.ENABLED)))
+        return ArtifactState(str(env.get(_STATE_FIELD, ArtifactState.ENABLED)))
     except ValueError as exc:
         raise InvalidArtifactError(f"unknown lifecycle state {env.get(_STATE_FIELD)!r}") from exc
 
 
-def set_state(env: dict, state: LifecycleState) -> bool:
+def set_state(env: dict, state: ArtifactState) -> bool:
     """Set the lifecycle state. Mutates ``env``. Returns whether it changed."""
     if state_of(env) is state:
         return False

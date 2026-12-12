@@ -242,10 +242,10 @@ class TestMetadata:
 
     def test_state_moves_without_touching_content(self, artifact):
         library.publish(artifact, content=VRL_SOURCE, actor="alice")
-        assert library.set_state(artifact, library.LifecycleState.DEPRECATED) is True
-        assert library.set_state(artifact, library.LifecycleState.DEPRECATED) is False
+        assert library.set_state(artifact, library.ArtifactState.DEPRECATED) is True
+        assert library.set_state(artifact, library.ArtifactState.DEPRECATED) is False
         summary = library.summarise("parse", artifact)
-        assert summary.state is library.LifecycleState.DEPRECATED
+        assert summary.state is library.ArtifactState.DEPRECATED
         assert summary.versions == (1,)
 
 
@@ -319,7 +319,7 @@ class TestFilters:
         assert library.matches(summary, text="netflow") is False
 
     def test_state_filter(self):
-        summary = self._summary(state=library.LifecycleState.DEPRECATED)
+        summary = self._summary(state=library.ArtifactState.DEPRECATED)
         assert library.matches(summary, state="deprecated") is True
         assert library.matches(summary, state="enabled") is False
 

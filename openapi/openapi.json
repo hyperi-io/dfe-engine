@@ -33379,7 +33379,7 @@
             "schema": {
               "anyOf": [
                 {
-                  "$ref": "#/components/schemas/dfe_engine__appmgmt__library__LifecycleState"
+                  "$ref": "#/components/schemas/ArtifactState"
                 },
                 {
                   "type": "null"
@@ -39826,6 +39826,16 @@
         ],
         "title": "ArtifactModel",
         "description": "A library artefact, with its versions and tags."
+      },
+      "ArtifactState": {
+        "type": "string",
+        "enum": [
+          "enabled",
+          "disabled",
+          "deprecated"
+        ],
+        "title": "ArtifactState",
+        "description": "An artefact's availability. Preferred over deletion so history stays intact."
       },
       "AuthAccountsListOrderBy": {
         "type": "string",
@@ -46521,7 +46531,7 @@
       "LifecycleRequest": {
         "properties": {
           "state": {
-            "$ref": "#/components/schemas/dfe_engine__governance__lifecycle__LifecycleState"
+            "$ref": "#/components/schemas/LifecycleState"
           }
         },
         "type": "object",
@@ -46570,6 +46580,16 @@
         ],
         "title": "LifecycleResponse",
         "description": "The outcome of a lifecycle change, which applies once Argo reconciles it."
+      },
+      "LifecycleState": {
+        "type": "string",
+        "enum": [
+          "running",
+          "paused",
+          "stopped"
+        ],
+        "title": "LifecycleState",
+        "description": "The gitops state dial value."
       },
       "LinkModel": {
         "properties": {
@@ -62698,26 +62718,6 @@
         ],
         "title": "SeedResponse",
         "description": "Result of seeding built-in sources."
-      },
-      "dfe_engine__appmgmt__library__LifecycleState": {
-        "type": "string",
-        "enum": [
-          "enabled",
-          "disabled",
-          "deprecated"
-        ],
-        "title": "LifecycleState",
-        "description": "An artefact's availability. Preferred over deletion so history stays intact."
-      },
-      "dfe_engine__governance__lifecycle__LifecycleState": {
-        "type": "string",
-        "enum": [
-          "running",
-          "paused",
-          "stopped"
-        ],
-        "title": "LifecycleState",
-        "description": "The gitops state dial value."
       },
       "dfe_engine__schema__models__SchemaColumn-Output": {
         "properties": {

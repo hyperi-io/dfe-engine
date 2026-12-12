@@ -50,7 +50,7 @@ def _publish(env: dict, content: str) -> int:
     return version
 
 
-def _artifact(*contents: str, kind: str = "vrl", state=library.LifecycleState.ENABLED) -> dict:
+def _artifact(*contents: str, kind: str = "vrl", state=library.ArtifactState.ENABLED) -> dict:
     env = library.new_artifact(library.kind(kind), state=state)
     for content in contents:
         _publish(env, content)
@@ -142,14 +142,14 @@ class TestResolve:
             )
 
     def test_a_disabled_artefact_cannot_be_linked(self, overlay, vrl_set):
-        env = _artifact(V1, state=library.LifecycleState.DISABLED)
+        env = _artifact(V1, state=library.ArtifactState.DISABLED)
         with pytest.raises(links.ArtifactNotLinkableError, match="disabled"):
             links.resolve(
                 overlay, vrl_set, name="000.vrl", artifact="parse", env=env, source=_one(env)
             )
 
     def test_a_deprecated_artefact_may_still_be_linked(self, overlay, vrl_set):
-        env = _artifact(V1, state=library.LifecycleState.DEPRECATED)
+        env = _artifact(V1, state=library.ArtifactState.DEPRECATED)
         assert (
             links.resolve(
                 overlay, vrl_set, name="000.vrl", artifact="parse", env=env, source=_one(env)
@@ -263,7 +263,7 @@ class TestRelink:
         env = _artifact(V1)
         links.resolve(overlay, vrl_set, name="000.vrl", artifact="parse", env=env, source=_one(env))
         _publish(env, V2)
-        library.set_state(env, library.LifecycleState.DISABLED)
+        library.set_state(env, library.ArtifactState.DISABLED)
         assert links.relink(overlay, vrl_set, _source(parse=env)) == []
         assert files.read_file(overlay, vrl_set, "000.vrl").content == V1
 
