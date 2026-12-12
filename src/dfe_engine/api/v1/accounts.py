@@ -873,10 +873,17 @@ async def create_account(
     )
 
 
+_SEARCH_FIELDS = ("username", "name", "email")
+
+
 AccountsList = Annotated[
     ListQuery,
     Depends(
-        list_query(order_by=("username", "created_at", "updated_at", "org"), tiebreak="username")
+        list_query(
+            order_by=("username", "created_at", "updated_at", "org"),
+            tiebreak="username",
+            search=_SEARCH_FIELDS,
+        )
     ),
 ]
 
@@ -890,7 +897,6 @@ async def list_accounts(
     user: CurrentUser,
     request: Request,
     query: AccountsList,
-    search: str | None = Query(None, description="Search in username, name, or email"),
     oidc_id: str | None = Query(
         None,
         description="Exact match on an OIDC provider the account signs in through: its own, "
@@ -948,14 +954,13 @@ async def list_accounts(
         ).model_dump()
         for account in accounts
     ]
-    rows = apply_search(rows, search, ["username", "name", "email"])
+    rows = apply_search(rows, query.search, _SEARCH_FIELDS)
     rows = sort_by_order(rows, query.order_by)
     summaries = [AccountResponse.model_validate(row) for row in rows]
     return paginate(
         summaries,
         query,
         bound={
-            "search": search,
             "oidc_id": oidc_id,
             "org": org,
             "blocked": blocked,

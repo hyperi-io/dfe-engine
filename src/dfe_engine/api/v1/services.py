@@ -93,9 +93,18 @@ class SeedResponse(BaseModel):
 # --- Endpoints ---
 
 
+_SEARCH_FIELDS = ("service", "instance")
+
+
 ServiceConfigsList = Annotated[
     ListQuery,
-    Depends(list_query(order_by=("service", "instance", "updated_at"), tiebreak="service")),
+    Depends(
+        list_query(
+            order_by=("service", "instance", "updated_at"),
+            tiebreak="service",
+            search=_SEARCH_FIELDS,
+        )
+    ),
 ]
 
 
@@ -109,11 +118,10 @@ async def list_service_configs(
     registry: ServiceConfigReg,
     query: ServiceConfigsList,
     service: str | None = Query(None, description="Filter by service type"),
-    search: str | None = Query(None, description="Search in service/instance names"),
 ):
     """List service configs with optional filtering."""
     raw = registry.list_configs(service=service)
-    raw = apply_search(raw, search, ["service", "instance"])
+    raw = apply_search(raw, query.search, _SEARCH_FIELDS)
     raw = sort_by_order(raw, query.order_by)
     summaries = [
         ServiceConfigSummary(
@@ -123,7 +131,7 @@ async def list_service_configs(
         )
         for item in raw
     ]
-    return paginate(summaries, query, bound={"service": service, "search": search})
+    return paginate(summaries, query, bound={"service": service})
 
 
 @router.get(

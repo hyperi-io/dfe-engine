@@ -75,7 +75,7 @@ from dfe_engine.hunts.rule_guard import (
     refuse_offbox_calls,
     source_label,
 )
-from dfe_engine.hunts.rule_model import Rule, Severity
+from dfe_engine.hunts.rule_model import Rule, Severity, SeverityName
 from dfe_engine.hunts.rule_model import RuleCreate as StoredRuleCreate
 from dfe_engine.hunts.rule_registry import RuleNotFoundError
 from dfe_engine.hunts.run_status import RuleExecutionRow, read_rule_executions
@@ -577,12 +577,16 @@ class RuleExecution(BaseModel):
 # -- Endpoints ------------------------------------------------
 
 
+_SEARCH_FIELDS = ("name", "display_name", "description", "severity")
+
+
 RulesList = Annotated[
     ListQuery,
     Depends(
         list_query(
             order_by=("name", "display_name", "description", "severity", "created_at"),
             tiebreak="name",
+            search=_SEARCH_FIELDS,
         )
     ),
 ]
@@ -598,11 +602,7 @@ def list_rules(
     registry: RuleReg,
     hunts: OptionalHuntConfigReg,
     query: RulesList,
-    search: str | None = Query(
-        None,
-        description="Case-insensitive search in name, display_name, description, severity",
-    ),
-    severity: str | None = Query(None, description="Filter by severity"),
+    severity: SeverityName | None = Query(None, description="Filter by severity"),
 ):
     """List detection rules with pagination and search.
 
@@ -620,11 +620,11 @@ def list_rules(
         row["description"] = row.get("description") or ""
         row["associated_hunt_count"] = hunt_counts.get(row.get("name") or "", 0)
 
-    raw = apply_search(raw, search, ["name", "display_name", "description", "severity"])
+    raw = apply_search(raw, query.search, _SEARCH_FIELDS)
     raw = sort_by_order(raw, query.order_by)
 
     summaries = [RuleV2Summary.model_validate(row) for row in raw]
-    return paginate(summaries, query, bound={"search": search, "severity": severity})
+    return paginate(summaries, query, bound={"severity": severity})
 
 
 @router.post(

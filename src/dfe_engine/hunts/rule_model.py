@@ -57,6 +57,9 @@ if TYPE_CHECKING:
 
 SEVERITIES = frozenset({"low", "medium", "high", "critical"})
 
+SeverityName = Literal["low", "medium", "high", "critical"]
+"""A severity as a list filter takes it, so the spec carries the values as an enum."""
+
 # A table's column names by database and table, or None when they can't be read.
 type ColumnLookup = Callable[[str, str], Collection[str] | None]
 

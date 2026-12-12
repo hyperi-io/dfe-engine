@@ -24,7 +24,7 @@ values outside a set, the contract must expose the set. VarChange's fields
 carry ``x-dfe-enum-source`` annotations pointing here.
 """
 
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel
@@ -291,7 +291,7 @@ def get_log(
     request: Request,
     limit: int = Query(default=50, ge=1, le=500),
     before: str | None = Query(default=None),
-    group_by: str | None = Query(default=None, pattern="^(scope|actor|type|day)$"),
+    group_by: Literal["scope", "actor", "type", "day"] | None = Query(default=None),
     applied_revision: str | None = Query(default=None),
 ) -> LogResponse | GroupedLogResponse:
     """Gitcrud audit log: every governed-ops git change, newest-first.

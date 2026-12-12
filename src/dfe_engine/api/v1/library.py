@@ -474,7 +474,7 @@ def list_artifacts(
     request: Request,
     kind: str = "",
     group: str = "",
-    state: str = "",
+    state: library.LifecycleState | None = None,
     label: list[str] = Query(
         default_factory=list,
         description="Repeatable 'key' or 'key=value' selector; all must match.",
@@ -489,7 +489,9 @@ def list_artifacts(
             summary = library.summarise(name, gc.get(_CLASS, name))
         except library.InvalidArtifactError, ValueError:
             continue
-        if library.matches(summary, kind_name=kind, group=group, state=state, labels=label, text=q):
+        if library.matches(
+            summary, kind_name=kind, group=group, state=state or "", labels=label, text=q
+        ):
             out.append(_summary_model(summary))
     bound = {"kind": kind, "group": group, "state": state, "label": label, "q": q}
     return paginate(out, query, bound=bound)

@@ -54,9 +54,18 @@ class SeedResponse(BaseModel):
 # -- Endpoints ------------------------------------------------
 
 
+_SEARCH_FIELDS = ("standard", "source")
+
+
 FieldMapsList = Annotated[
     ListQuery,
-    Depends(list_query(order_by=("standard", "source", "mapping_count"), tiebreak="standard")),
+    Depends(
+        list_query(
+            order_by=("standard", "source", "mapping_count"),
+            tiebreak="standard",
+            search=_SEARCH_FIELDS,
+        )
+    ),
 ]
 
 
@@ -70,11 +79,10 @@ async def list_field_maps(
     registry: FieldMapReg,
     query: FieldMapsList,
     standard: str | None = Query(None, description="Filter by mapping standard (e.g. sigma, ecs)"),
-    search: str | None = Query(None, description="Search in standard/source names"),
 ):
     """List field maps with optional filtering."""
     raw = registry.list_maps(standard=standard)
-    raw = apply_search(raw, search, ["standard", "source"])
+    raw = apply_search(raw, query.search, _SEARCH_FIELDS)
     raw = sort_by_order(raw, query.order_by)
     summaries = [
         FieldMapSummary(
@@ -87,7 +95,7 @@ async def list_field_maps(
         )
         for item in raw
     ]
-    return paginate(summaries, query, bound={"standard": standard, "search": search})
+    return paginate(summaries, query, bound={"standard": standard})
 
 
 @router.post(

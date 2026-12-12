@@ -105,8 +105,12 @@ class AlertDestinationSummary(BaseModel):
 # -- Endpoints ------------------------------------------------
 
 
+_SEARCH_FIELDS = ("name", "description")
+
+
 DestinationsList = Annotated[
-    ListQuery, Depends(list_query(order_by=("name", "enabled"), tiebreak="name"))
+    ListQuery,
+    Depends(list_query(order_by=("name", "enabled"), tiebreak="name", search=_SEARCH_FIELDS)),
 ]
 
 
@@ -120,7 +124,6 @@ def list_destinations(
     registry: AlertDestRegistry,
     hunt_registry: OptionalHuntConfigReg,
     query: DestinationsList,
-    search: str | None = Query(None, description="Search in name/description"),
     hunt: str | None = Query(
         None,
         description="Hunt file name (YAML stem); only destinations referenced in that hunt's alerts",
@@ -151,7 +154,7 @@ def list_destinations(
             raise ProblemError(404, f"Hunt '{hunt}' not found", code="not_found") from None
         raw = [item for item in raw if item.get("name") in allowed]
 
-    raw = apply_search(raw, search, ["name", "description"])
+    raw = apply_search(raw, query.search, _SEARCH_FIELDS)
     raw = sort_by_order(raw, query.order_by)
 
     summaries = [
@@ -163,7 +166,7 @@ def list_destinations(
         )
         for item in raw
     ]
-    return paginate(summaries, query, bound={"search": search, "hunt": hunt})
+    return paginate(summaries, query, bound={"hunt": hunt})
 
 
 # Declared, since the path alone names the same action as GET /destinations.

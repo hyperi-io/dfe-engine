@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Query, Response, status
+from fastapi import APIRouter, Depends, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 from scalo.api import ListQuery, Page, ProblemError, list_query, paginate, sort_by_order
 
@@ -207,9 +207,18 @@ def _checked(
 # -- Routes ---------------------------------------------------
 
 
+_SEARCH_FIELDS = ("path", "base")
+
+
 DerivedSchemasList = Annotated[
     ListQuery,
-    Depends(list_query(order_by=("path", "base", "current", "updated_at"), tiebreak="path")),
+    Depends(
+        list_query(
+            order_by=("path", "base", "current", "updated_at"),
+            tiebreak="path",
+            search=_SEARCH_FIELDS,
+        )
+    ),
 ]
 
 
@@ -222,11 +231,12 @@ async def list_derived_schemas(
     user: CurrentUser,
     registry: DerivedSchemaReg,
     query: DerivedSchemasList,
-    search: str | None = Query(None, description="Search in path and base"),
 ) -> Page[DerivedSchemaSummary]:
     """List every stored derived schema."""
-    rows = sort_by_order(apply_search(registry.list(), search, ["path", "base"]), query.order_by)
-    return paginate([DerivedSchemaSummary(**row) for row in rows], query, bound={"search": search})
+    rows = sort_by_order(
+        apply_search(registry.list(), query.search, _SEARCH_FIELDS), query.order_by
+    )
+    return paginate([DerivedSchemaSummary(**row) for row in rows], query)
 
 
 @router.get(

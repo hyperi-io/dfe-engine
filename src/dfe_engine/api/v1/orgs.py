@@ -240,8 +240,18 @@ def _create_hunts_first(
     return store_hunt_tenant_ids(hunts, body.name, tenant_ids, actor)
 
 
+_SEARCH_FIELDS = ("name", "display_name")
+
+
 OrgsList = Annotated[
-    ListQuery, Depends(list_query(order_by=("name", "display_name", "updated_at"), tiebreak="name"))
+    ListQuery,
+    Depends(
+        list_query(
+            order_by=("name", "display_name", "updated_at"),
+            tiebreak="name",
+            search=_SEARCH_FIELDS,
+        )
+    ),
 ]
 
 
@@ -253,7 +263,6 @@ async def list_orgs(
     user: CurrentUser,
     request: Request,
     query: OrgsList,
-    search: str | None = Query(None, description="Search in org name/display name"),
 ):
     """List organisations visible to the caller, paginated.
 
@@ -272,10 +281,10 @@ async def list_orgs(
             )
         ]
     rows = [_org_response(o).model_dump() for o in visible]
-    rows = apply_search(rows, search, ["name", "display_name"])
+    rows = apply_search(rows, query.search, _SEARCH_FIELDS)
     rows = sort_by_order(rows, query.order_by)
     summaries = [OrgResponse.model_validate(row) for row in rows]
-    return paginate(summaries, query, bound={"search": search})
+    return paginate(summaries, query)
 
 
 @router.get(
