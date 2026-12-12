@@ -50,7 +50,7 @@ from dfe_engine.hunts.rule_import import (
     RuleImport,
     import_select,
 )
-from dfe_engine.hunts.rule_model import Severity
+from dfe_engine.hunts.rule_model import Severity, SeverityName
 from dfe_engine.hunts.rule_registry import RuleNotFoundError
 from dfe_engine.hunts.rule_sources import resolved_source, source_check
 from dfe_engine.names import MAX_NAME_LENGTH, RuleName
@@ -400,12 +400,16 @@ class RuleFromSearchCheck(BaseModel):
 # -- Endpoints ------------------------------------------------
 
 
+_SEARCH_FIELDS = ("name", "display_name", "source", "hunt_name", "severity")
+
+
 RulesList = Annotated[
     ListQuery,
     Depends(
         list_query(
             order_by=("name", "display_name", "severity", "source", "hunt_name", "created_at"),
             tiebreak="name",
+            search=_SEARCH_FIELDS,
         )
     ),
 ]
@@ -421,11 +425,7 @@ def list_rules(
     registry: RuleReg,
     sources: OptionalSourceReg,
     query: RulesList,
-    search: str | None = Query(
-        None,
-        description="Case-insensitive search in name, display_name, source, hunt_name, severity",
-    ),
-    severity: str | None = Query(None, description="Filter by severity"),
+    severity: SeverityName | None = Query(None, description="Filter by severity"),
     source: str | None = Query(None, description="Filter by source label"),
 ):
     """List detection rules with pagination and search.
@@ -441,13 +441,11 @@ def list_rules(
     if source is not None:
         raw = [row for row in raw if row.get("source") == source]
 
-    raw = apply_search(raw, search, ["name", "display_name", "source", "hunt_name", "severity"])
+    raw = apply_search(raw, query.search, _SEARCH_FIELDS)
     raw = sort_by_order(raw, query.order_by)
 
     summaries = [RuleSummary.model_validate(row) for row in raw]
-    return paginate(
-        summaries, query, bound={"search": search, "severity": severity, "source": source}
-    )
+    return paginate(summaries, query, bound={"severity": severity, "source": source})
 
 
 @router.post(

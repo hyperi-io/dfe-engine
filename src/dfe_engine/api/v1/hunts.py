@@ -772,11 +772,16 @@ def get_engine_status(
     )
 
 
+_SEARCH_FIELDS = ("name", "display_name", "customers", "rules", "source_table", "target_table")
+
+
 HuntsList = Annotated[
     ListQuery,
     Depends(
         list_query(
-            order_by=("name", "display_name", "source_table", "target_table"), tiebreak="name"
+            order_by=("name", "display_name", "source_table", "target_table"),
+            tiebreak="name",
+            search=_SEARCH_FIELDS,
         )
     ),
 ]
@@ -793,13 +798,6 @@ def list_hunts(
     user: CurrentUser,
     settings: Settings,
     query: HuntsList,
-    search: str | None = Query(
-        None,
-        description=(
-            "Case-insensitive search in name, display_name, customers, rules, "
-            "source_table, target_table"
-        ),
-    ),
     rule: str | None = Query(
         None,
         description="Only the hunts whose rules include this rule, by its exact name",
@@ -817,8 +815,8 @@ def list_hunts(
         raw = [row for row in raw if rule in (row.get("rules") or [])]
     raw = apply_search(
         raw,
-        search,
-        ["name", "display_name", "customers", "rules", "source_table", "target_table"],
+        query.search,
+        _SEARCH_FIELDS,
     )
     raw = sort_by_order(raw, query.order_by)
     now = int(time.time())
@@ -830,7 +828,7 @@ def list_hunts(
         _hunt_row_to_summary(row, status.get(row["name"]), now, fraction, learned, rules_dir)
         for row in raw
     ]
-    return paginate(summaries, query, bound={"search": search, "rule": rule})
+    return paginate(summaries, query, bound={"rule": rule})
 
 
 @router.post(

@@ -1113,24 +1113,6 @@
         "operationId": "auth.accounts.list",
         "parameters": [
           {
-            "name": "search",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Search in username, name, or email",
-              "title": "Search"
-            },
-            "description": "Search in username, name, or email"
-          },
-          {
             "name": "oidc_id",
             "in": "query",
             "required": false,
@@ -1257,6 +1239,24 @@
               "title": "Order By"
             },
             "description": "Ordering over created_at, org, updated_at, username, each optionally followed by desc"
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Text matched against email, name, username",
+              "title": "Search"
+            },
+            "description": "Text matched against email, name, username"
           }
         ],
         "responses": {
@@ -1330,7 +1330,40 @@
             "aliases": [],
             "positional": []
           },
-          "action": "account:read"
+          "action": "account:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false,
+            "order_by": {
+              "fields": [
+                "created_at",
+                "org",
+                "updated_at",
+                "username"
+              ],
+              "directions": [
+                "asc",
+                "desc"
+              ],
+              "default": "username",
+              "multi": true,
+              "field_schema": "#/components/schemas/AuthAccountsListOrderField",
+              "schema": "#/components/schemas/AuthAccountsListOrderBy"
+            },
+            "search": {
+              "param": "search",
+              "fields": [
+                "email",
+                "name",
+                "username"
+              ]
+            }
+          }
         }
       }
     },
@@ -3013,24 +3046,6 @@
         "operationId": "auth.groups.list",
         "parameters": [
           {
-            "name": "search",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Search in group name/description",
-              "title": "Search"
-            },
-            "description": "Search in group name/description"
-          },
-          {
             "name": "page_size",
             "in": "query",
             "required": false,
@@ -3091,6 +3106,24 @@
               "title": "Order By"
             },
             "description": "Ordering over name, scope, each optionally followed by desc"
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Text matched against description, name",
+              "title": "Search"
+            },
+            "description": "Text matched against description, name"
           }
         ],
         "responses": {
@@ -3163,6 +3196,36 @@
             "hidden": false,
             "aliases": [],
             "positional": []
+          },
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false,
+            "order_by": {
+              "fields": [
+                "name",
+                "scope"
+              ],
+              "directions": [
+                "asc",
+                "desc"
+              ],
+              "default": "name",
+              "multi": true,
+              "field_schema": "#/components/schemas/AuthGroupsListOrderField",
+              "schema": "#/components/schemas/AuthGroupsListOrderBy"
+            },
+            "search": {
+              "param": "search",
+              "fields": [
+                "description",
+                "name"
+              ]
+            }
           }
         }
       }
@@ -4227,24 +4290,6 @@
         "operationId": "auth.api-keys.list",
         "parameters": [
           {
-            "name": "search",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Search in key name/description",
-              "title": "Search"
-            },
-            "description": "Search in key name/description"
-          },
-          {
             "name": "page_size",
             "in": "query",
             "required": false,
@@ -4305,6 +4350,24 @@
               "title": "Order By"
             },
             "description": "Ordering over created_at, expires_at, name, each optionally followed by desc"
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Text matched against description, name",
+              "title": "Search"
+            },
+            "description": "Text matched against description, name"
           }
         ],
         "responses": {
@@ -4378,7 +4441,38 @@
             "aliases": [],
             "positional": []
           },
-          "action": "api_key:read"
+          "action": "api_key:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false,
+            "order_by": {
+              "fields": [
+                "created_at",
+                "expires_at",
+                "name"
+              ],
+              "directions": [
+                "asc",
+                "desc"
+              ],
+              "default": "name",
+              "multi": true,
+              "field_schema": "#/components/schemas/AuthApiKeysListOrderField",
+              "schema": "#/components/schemas/AuthApiKeysListOrderBy"
+            },
+            "search": {
+              "param": "search",
+              "fields": [
+                "description",
+                "name"
+              ]
+            }
+          }
         }
       }
     },
@@ -4642,7 +4736,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "role:scopes"
+          "action": "role:scopes",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -4902,7 +5005,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "role:read"
+          "action": "role:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -5326,24 +5438,6 @@
         "operationId": "auth.oidc-providers.list",
         "parameters": [
           {
-            "name": "search",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Search in provider name/display name",
-              "title": "Search"
-            },
-            "description": "Search in provider name/display name"
-          },
-          {
             "name": "page_size",
             "in": "query",
             "required": false,
@@ -5404,6 +5498,24 @@
               "title": "Order By"
             },
             "description": "Ordering over created_at, name, type, each optionally followed by desc"
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Text matched against display_name, name",
+              "title": "Search"
+            },
+            "description": "Text matched against display_name, name"
           }
         ],
         "responses": {
@@ -5477,7 +5589,38 @@
             "aliases": [],
             "positional": []
           },
-          "action": "oidc:read"
+          "action": "oidc:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false,
+            "order_by": {
+              "fields": [
+                "created_at",
+                "name",
+                "type"
+              ],
+              "directions": [
+                "asc",
+                "desc"
+              ],
+              "default": "name",
+              "multi": true,
+              "field_schema": "#/components/schemas/AuthOidcProvidersListOrderField",
+              "schema": "#/components/schemas/AuthOidcProvidersListOrderBy"
+            },
+            "search": {
+              "param": "search",
+              "fields": [
+                "display_name",
+                "name"
+              ]
+            }
+          }
         }
       }
     },
@@ -6187,24 +6330,6 @@
         "operationId": "orgs.list",
         "parameters": [
           {
-            "name": "search",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Search in org name/display name",
-              "title": "Search"
-            },
-            "description": "Search in org name/display name"
-          },
-          {
             "name": "page_size",
             "in": "query",
             "required": false,
@@ -6265,6 +6390,24 @@
               "title": "Order By"
             },
             "description": "Ordering over display_name, name, updated_at, each optionally followed by desc"
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Text matched against display_name, name",
+              "title": "Search"
+            },
+            "description": "Text matched against display_name, name"
           }
         ],
         "responses": {
@@ -6336,6 +6479,37 @@
             "hidden": false,
             "aliases": [],
             "positional": []
+          },
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false,
+            "order_by": {
+              "fields": [
+                "display_name",
+                "name",
+                "updated_at"
+              ],
+              "directions": [
+                "asc",
+                "desc"
+              ],
+              "default": "name",
+              "multi": true,
+              "field_schema": "#/components/schemas/OrgsListOrderField",
+              "schema": "#/components/schemas/OrgsListOrderBy"
+            },
+            "search": {
+              "param": "search",
+              "fields": [
+                "display_name",
+                "name"
+              ]
+            }
           }
         }
       }
@@ -6879,7 +7053,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "org:read"
+          "action": "org:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -7492,24 +7675,6 @@
         "operationId": "sources.list",
         "parameters": [
           {
-            "name": "search",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Search in source name and description",
-              "title": "Search"
-            },
-            "description": "Search in source name and description"
-          },
-          {
             "name": "enabled",
             "in": "query",
             "required": false,
@@ -7588,6 +7753,24 @@
               "title": "Order By"
             },
             "description": "Ordering over current, deployed_version, display_name, enabled, source, updated_at, each optionally followed by desc"
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Text matched against description, display_name, source",
+              "title": "Search"
+            },
+            "description": "Text matched against description, display_name, source"
           }
         ],
         "responses": {
@@ -7660,7 +7843,42 @@
             "aliases": [],
             "positional": []
           },
-          "action": "source:read"
+          "action": "source:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false,
+            "order_by": {
+              "fields": [
+                "current",
+                "deployed_version",
+                "display_name",
+                "enabled",
+                "source",
+                "updated_at"
+              ],
+              "directions": [
+                "asc",
+                "desc"
+              ],
+              "default": "source",
+              "multi": true,
+              "field_schema": "#/components/schemas/SourcesListOrderField",
+              "schema": "#/components/schemas/SourcesListOrderBy"
+            },
+            "search": {
+              "param": "search",
+              "fields": [
+                "description",
+                "display_name",
+                "source"
+              ]
+            }
+          }
         }
       },
       "post": {
@@ -7985,7 +8203,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "source:read"
+          "action": "source:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -8131,7 +8358,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "source:read"
+          "action": "source:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -8259,7 +8495,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "source:read"
+          "action": "source:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -8640,7 +8885,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "source:read"
+          "action": "source:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -10268,7 +10522,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "source:read"
+          "action": "source:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -10792,7 +11055,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "source:read"
+          "action": "source:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -11380,24 +11652,6 @@
             "description": "Filter by service type"
           },
           {
-            "name": "search",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Search in service/instance names",
-              "title": "Search"
-            },
-            "description": "Search in service/instance names"
-          },
-          {
             "name": "page_size",
             "in": "query",
             "required": false,
@@ -11458,6 +11712,24 @@
               "title": "Order By"
             },
             "description": "Ordering over instance, service, updated_at, each optionally followed by desc"
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Text matched against instance, service",
+              "title": "Search"
+            },
+            "description": "Text matched against instance, service"
           }
         ],
         "responses": {
@@ -11530,7 +11802,38 @@
             "aliases": [],
             "positional": []
           },
-          "action": "service:read"
+          "action": "service:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false,
+            "order_by": {
+              "fields": [
+                "instance",
+                "service",
+                "updated_at"
+              ],
+              "directions": [
+                "asc",
+                "desc"
+              ],
+              "default": "service",
+              "multi": true,
+              "field_schema": "#/components/schemas/ServicesListOrderField",
+              "schema": "#/components/schemas/ServicesListOrderBy"
+            },
+            "search": {
+              "param": "search",
+              "fields": [
+                "instance",
+                "service"
+              ]
+            }
+          }
         }
       }
     },
@@ -12150,7 +12453,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "deployment:admin_links:read"
+          "action": "deployment:admin_links:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -12180,24 +12492,6 @@
               "title": "Standard"
             },
             "description": "Filter by mapping standard (e.g. sigma, ecs)"
-          },
-          {
-            "name": "search",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Search in standard/source names",
-              "title": "Search"
-            },
-            "description": "Search in standard/source names"
           },
           {
             "name": "page_size",
@@ -12260,6 +12554,24 @@
               "title": "Order By"
             },
             "description": "Ordering over mapping_count, source, standard, each optionally followed by desc"
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Text matched against source, standard",
+              "title": "Search"
+            },
+            "description": "Text matched against source, standard"
           }
         ],
         "responses": {
@@ -12332,7 +12644,38 @@
             "aliases": [],
             "positional": []
           },
-          "action": "fieldmap:read"
+          "action": "fieldmap:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false,
+            "order_by": {
+              "fields": [
+                "mapping_count",
+                "source",
+                "standard"
+              ],
+              "directions": [
+                "asc",
+                "desc"
+              ],
+              "default": "standard",
+              "multi": true,
+              "field_schema": "#/components/schemas/FieldMapsListOrderField",
+              "schema": "#/components/schemas/FieldMapsListOrderBy"
+            },
+            "search": {
+              "param": "search",
+              "fields": [
+                "source",
+                "standard"
+              ]
+            }
+          }
         }
       },
       "post": {
@@ -12796,30 +13139,18 @@
         "operationId": "rules.list",
         "parameters": [
           {
-            "name": "search",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Case-insensitive search in name, display_name, source, hunt_name, severity",
-              "title": "Search"
-            },
-            "description": "Case-insensitive search in name, display_name, source, hunt_name, severity"
-          },
-          {
             "name": "severity",
             "in": "query",
             "required": false,
             "schema": {
               "anyOf": [
                 {
+                  "enum": [
+                    "low",
+                    "medium",
+                    "high",
+                    "critical"
+                  ],
                   "type": "string"
                 },
                 {
@@ -12910,6 +13241,24 @@
               "title": "Order By"
             },
             "description": "Ordering over created_at, display_name, hunt_name, name, severity, source, each optionally followed by desc"
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Text matched against display_name, hunt_name, name, severity, source",
+              "title": "Search"
+            },
+            "description": "Text matched against display_name, hunt_name, name, severity, source"
           }
         ],
         "responses": {
@@ -12982,7 +13331,44 @@
             "aliases": [],
             "positional": []
           },
-          "action": "rule:read"
+          "action": "rule:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false,
+            "order_by": {
+              "fields": [
+                "created_at",
+                "display_name",
+                "hunt_name",
+                "name",
+                "severity",
+                "source"
+              ],
+              "directions": [
+                "asc",
+                "desc"
+              ],
+              "default": "name",
+              "multi": true,
+              "field_schema": "#/components/schemas/RulesListOrderField",
+              "schema": "#/components/schemas/RulesListOrderBy"
+            },
+            "search": {
+              "param": "search",
+              "fields": [
+                "display_name",
+                "hunt_name",
+                "name",
+                "severity",
+                "source"
+              ]
+            }
+          }
         }
       },
       "post": {
@@ -13825,30 +14211,18 @@
         "operationId": "rules-v2.list",
         "parameters": [
           {
-            "name": "search",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Case-insensitive search in name, display_name, description, severity",
-              "title": "Search"
-            },
-            "description": "Case-insensitive search in name, display_name, description, severity"
-          },
-          {
             "name": "severity",
             "in": "query",
             "required": false,
             "schema": {
               "anyOf": [
                 {
+                  "enum": [
+                    "low",
+                    "medium",
+                    "high",
+                    "critical"
+                  ],
                   "type": "string"
                 },
                 {
@@ -13921,6 +14295,24 @@
               "title": "Order By"
             },
             "description": "Ordering over created_at, description, display_name, name, severity, each optionally followed by desc"
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Text matched against description, display_name, name, severity",
+              "title": "Search"
+            },
+            "description": "Text matched against description, display_name, name, severity"
           }
         ],
         "responses": {
@@ -13993,7 +14385,42 @@
             "aliases": [],
             "positional": []
           },
-          "action": "rule:read"
+          "action": "rule:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false,
+            "order_by": {
+              "fields": [
+                "created_at",
+                "description",
+                "display_name",
+                "name",
+                "severity"
+              ],
+              "directions": [
+                "asc",
+                "desc"
+              ],
+              "default": "name",
+              "multi": true,
+              "field_schema": "#/components/schemas/RulesV2ListOrderField",
+              "schema": "#/components/schemas/RulesV2ListOrderBy"
+            },
+            "search": {
+              "param": "search",
+              "fields": [
+                "description",
+                "display_name",
+                "name",
+                "severity"
+              ]
+            }
+          }
         }
       },
       "post": {
@@ -14589,7 +15016,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "rule:read"
+          "action": "rule:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -14881,24 +15317,6 @@
         "operationId": "alerts.destinations",
         "parameters": [
           {
-            "name": "search",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Search in name/description",
-              "title": "Search"
-            },
-            "description": "Search in name/description"
-          },
-          {
             "name": "hunt",
             "in": "query",
             "required": false,
@@ -14977,6 +15395,24 @@
               "title": "Order By"
             },
             "description": "Ordering over enabled, name, each optionally followed by desc"
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Text matched against description, name",
+              "title": "Search"
+            },
+            "description": "Text matched against description, name"
           }
         ],
         "responses": {
@@ -15049,7 +15485,37 @@
             "aliases": [],
             "positional": []
           },
-          "action": "alert:read"
+          "action": "alert:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false,
+            "order_by": {
+              "fields": [
+                "enabled",
+                "name"
+              ],
+              "directions": [
+                "asc",
+                "desc"
+              ],
+              "default": "name",
+              "multi": true,
+              "field_schema": "#/components/schemas/AlertsDestinationsOrderField",
+              "schema": "#/components/schemas/AlertsDestinationsOrderBy"
+            },
+            "search": {
+              "param": "search",
+              "fields": [
+                "description",
+                "name"
+              ]
+            }
+          }
         }
       },
       "post": {
@@ -16693,7 +17159,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "system:read"
+          "action": "system:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         },
         "security": [
           {
@@ -17003,24 +17478,6 @@
         "operationId": "hunts.list",
         "parameters": [
           {
-            "name": "search",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Case-insensitive search in name, display_name, customers, rules, source_table, target_table",
-              "title": "Search"
-            },
-            "description": "Case-insensitive search in name, display_name, customers, rules, source_table, target_table"
-          },
-          {
             "name": "rule",
             "in": "query",
             "required": false,
@@ -17099,6 +17556,24 @@
               "title": "Order By"
             },
             "description": "Ordering over display_name, name, source_table, target_table, each optionally followed by desc"
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Text matched against customers, display_name, name, rules, source_table, target_table",
+              "title": "Search"
+            },
+            "description": "Text matched against customers, display_name, name, rules, source_table, target_table"
           }
         ],
         "responses": {
@@ -17171,7 +17646,43 @@
             "aliases": [],
             "positional": []
           },
-          "action": "hunt:read"
+          "action": "hunt:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false,
+            "order_by": {
+              "fields": [
+                "display_name",
+                "name",
+                "source_table",
+                "target_table"
+              ],
+              "directions": [
+                "asc",
+                "desc"
+              ],
+              "default": "name",
+              "multi": true,
+              "field_schema": "#/components/schemas/HuntsListOrderField",
+              "schema": "#/components/schemas/HuntsListOrderBy"
+            },
+            "search": {
+              "param": "search",
+              "fields": [
+                "customers",
+                "display_name",
+                "name",
+                "rules",
+                "source_table",
+                "target_table"
+              ]
+            }
+          }
         }
       },
       "post": {
@@ -17399,7 +17910,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "hunt:read"
+          "action": "hunt:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -17916,7 +18436,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "query:read"
+          "action": "query:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -18045,7 +18574,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "query:read"
+          "action": "query:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -18503,7 +19041,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "query:read"
+          "action": "query:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -18919,7 +19466,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "sampler:read"
+          "action": "sampler:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -19047,7 +19603,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "synthetic-data:read"
+          "action": "synthetic-data:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -19459,7 +20024,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "synthetic-data:read"
+          "action": "synthetic-data:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -19775,7 +20349,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "pipeline:read"
+          "action": "pipeline:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -20021,7 +20604,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "task:read"
+          "action": "task:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -20485,24 +21077,6 @@
         "operationId": "schemas.definitions.derived",
         "parameters": [
           {
-            "name": "search",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Search in path and base",
-              "title": "Search"
-            },
-            "description": "Search in path and base"
-          },
-          {
             "name": "page_size",
             "in": "query",
             "required": false,
@@ -20563,6 +21137,24 @@
               "title": "Order By"
             },
             "description": "Ordering over base, current, path, updated_at, each optionally followed by desc"
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Text matched against base, path",
+              "title": "Search"
+            },
+            "description": "Text matched against base, path"
           }
         ],
         "responses": {
@@ -20636,7 +21228,39 @@
             "aliases": [],
             "positional": []
           },
-          "action": "schema:read"
+          "action": "schema:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false,
+            "order_by": {
+              "fields": [
+                "base",
+                "current",
+                "path",
+                "updated_at"
+              ],
+              "directions": [
+                "asc",
+                "desc"
+              ],
+              "default": "path",
+              "multi": true,
+              "field_schema": "#/components/schemas/SchemasDefinitionsDerivedOrderField",
+              "schema": "#/components/schemas/SchemasDefinitionsDerivedOrderBy"
+            },
+            "search": {
+              "param": "search",
+              "fields": [
+                "base",
+                "path"
+              ]
+            }
+          }
         }
       }
     },
@@ -21037,24 +21661,6 @@
         "operationId": "schemas.list",
         "parameters": [
           {
-            "name": "search",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Search in path",
-              "title": "Search"
-            },
-            "description": "Search in path"
-          },
-          {
             "name": "schema_type",
             "in": "query",
             "required": false,
@@ -21136,6 +21742,24 @@
               "title": "Order By"
             },
             "description": "Ordering over current, path, updated_at, each optionally followed by desc"
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Text matched against path",
+              "title": "Search"
+            },
+            "description": "Text matched against path"
           }
         ],
         "responses": {
@@ -21208,7 +21832,37 @@
             "aliases": [],
             "positional": []
           },
-          "action": "schema:read"
+          "action": "schema:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false,
+            "order_by": {
+              "fields": [
+                "current",
+                "path",
+                "updated_at"
+              ],
+              "directions": [
+                "asc",
+                "desc"
+              ],
+              "default": "path",
+              "multi": true,
+              "field_schema": "#/components/schemas/SchemasListOrderField",
+              "schema": "#/components/schemas/SchemasListOrderBy"
+            },
+            "search": {
+              "param": "search",
+              "fields": [
+                "path"
+              ]
+            }
+          }
         }
       }
     },
@@ -21577,7 +22231,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "schema:read"
+          "action": "schema:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -22564,7 +23227,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "source:read"
+          "action": "source:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -24583,7 +25255,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "sigma:read"
+          "action": "sigma:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       },
       "post": {
@@ -25274,7 +25955,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "sigma:read"
+          "action": "sigma:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -25403,7 +26093,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "sigma:read"
+          "action": "sigma:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       },
       "post": {
@@ -26348,7 +27047,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "sigma:read"
+          "action": "sigma:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -27358,7 +28066,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "sigma:read"
+          "action": "sigma:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -27849,7 +28566,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "helmvars:read"
+          "action": "helmvars:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -27988,7 +28714,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "helmvars:read"
+          "action": "helmvars:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -28348,7 +29083,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "helmvars:read"
+          "action": "helmvars:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -28476,7 +29220,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "helmvars:read"
+          "action": "helmvars:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -28615,7 +29368,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "helmvars:read"
+          "action": "helmvars:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -29100,7 +29862,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "deployment:read"
+          "action": "deployment:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -29609,7 +30380,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "helmvars:read"
+          "action": "helmvars:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -30470,7 +31250,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "helmvars:read"
+          "action": "helmvars:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         },
         "security": [
           {
@@ -30632,7 +31421,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "helmvars:read"
+          "action": "helmvars:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -32532,7 +33330,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "library:read"
+          "action": "library:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -32570,8 +33377,14 @@
             "in": "query",
             "required": false,
             "schema": {
-              "type": "string",
-              "default": "",
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/ArtifactState"
+                },
+                {
+                  "type": "null"
+                }
+              ],
               "title": "State"
             }
           },
@@ -32716,7 +33529,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "library:read"
+          "action": "library:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       },
       "post": {
@@ -33357,7 +34179,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "library:read"
+          "action": "library:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       },
       "post": {
@@ -34033,7 +34864,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "library:read"
+          "action": "library:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -34162,7 +35002,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "governance:read"
+          "action": "governance:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -34385,7 +35234,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "governance:read"
+          "action": "governance:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -35422,6 +36280,15 @@
             "hidden": false,
             "aliases": [],
             "positional": []
+          },
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
           }
         }
       }
@@ -35560,6 +36427,15 @@
             "hidden": false,
             "aliases": [],
             "positional": []
+          },
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
           }
         }
       }
@@ -35708,6 +36584,15 @@
             "hidden": false,
             "aliases": [],
             "positional": []
+          },
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
           }
         }
       }
@@ -35756,8 +36641,13 @@
             "schema": {
               "anyOf": [
                 {
-                  "type": "string",
-                  "pattern": "^(scope|actor|type|day)$"
+                  "enum": [
+                    "scope",
+                    "actor",
+                    "type",
+                    "day"
+                  ],
+                  "type": "string"
                 },
                 {
                   "type": "null"
@@ -35990,7 +36880,16 @@
             "aliases": [],
             "positional": []
           },
-          "action": "lifecycle:read"
+          "action": "lifecycle:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
         }
       }
     },
@@ -37290,6 +38189,15 @@
             "hidden": true,
             "aliases": [],
             "positional": []
+          },
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
           }
         },
         "security": [
@@ -38344,6 +39252,26 @@
         "title": "AlertDestinationSummary",
         "description": "An alert destination in a listing, without its URL."
       },
+      "AlertsDestinationsOrderBy": {
+        "type": "string",
+        "enum": [
+          "enabled",
+          "enabled desc",
+          "name",
+          "name desc"
+        ],
+        "title": "AlertsDestinationsOrderBy",
+        "description": "One alerts.destinations order_by item, ascending unless it ends in desc"
+      },
+      "AlertsDestinationsOrderField": {
+        "type": "string",
+        "enum": [
+          "enabled",
+          "name"
+        ],
+        "title": "AlertsDestinationsOrderField",
+        "description": "A field alerts.destinations sorts on"
+      },
       "AppConfigResponse": {
         "properties": {
           "etag": {
@@ -38899,6 +39827,85 @@
         "title": "ArtifactModel",
         "description": "A library artefact, with its versions and tags."
       },
+      "ArtifactState": {
+        "type": "string",
+        "enum": [
+          "enabled",
+          "disabled",
+          "deprecated"
+        ],
+        "title": "ArtifactState",
+        "description": "An artefact's availability. Preferred over deletion so history stays intact."
+      },
+      "AuthAccountsListOrderBy": {
+        "type": "string",
+        "enum": [
+          "created_at",
+          "created_at desc",
+          "org",
+          "org desc",
+          "updated_at",
+          "updated_at desc",
+          "username",
+          "username desc"
+        ],
+        "title": "AuthAccountsListOrderBy",
+        "description": "One auth.accounts.list order_by item, ascending unless it ends in desc"
+      },
+      "AuthAccountsListOrderField": {
+        "type": "string",
+        "enum": [
+          "created_at",
+          "org",
+          "updated_at",
+          "username"
+        ],
+        "title": "AuthAccountsListOrderField",
+        "description": "A field auth.accounts.list sorts on"
+      },
+      "AuthApiKeysListOrderBy": {
+        "type": "string",
+        "enum": [
+          "created_at",
+          "created_at desc",
+          "expires_at",
+          "expires_at desc",
+          "name",
+          "name desc"
+        ],
+        "title": "AuthApiKeysListOrderBy",
+        "description": "One auth.api-keys.list order_by item, ascending unless it ends in desc"
+      },
+      "AuthApiKeysListOrderField": {
+        "type": "string",
+        "enum": [
+          "created_at",
+          "expires_at",
+          "name"
+        ],
+        "title": "AuthApiKeysListOrderField",
+        "description": "A field auth.api-keys.list sorts on"
+      },
+      "AuthGroupsListOrderBy": {
+        "type": "string",
+        "enum": [
+          "name",
+          "name desc",
+          "scope",
+          "scope desc"
+        ],
+        "title": "AuthGroupsListOrderBy",
+        "description": "One auth.groups.list order_by item, ascending unless it ends in desc"
+      },
+      "AuthGroupsListOrderField": {
+        "type": "string",
+        "enum": [
+          "name",
+          "scope"
+        ],
+        "title": "AuthGroupsListOrderField",
+        "description": "A field auth.groups.list sorts on"
+      },
       "AuthKind": {
         "type": "string",
         "enum": [
@@ -38908,6 +39915,29 @@
         ],
         "title": "AuthKind",
         "description": "How a provider authenticates. Secrets are held via the scalo.secrets interface."
+      },
+      "AuthOidcProvidersListOrderBy": {
+        "type": "string",
+        "enum": [
+          "created_at",
+          "created_at desc",
+          "name",
+          "name desc",
+          "type",
+          "type desc"
+        ],
+        "title": "AuthOidcProvidersListOrderBy",
+        "description": "One auth.oidc-providers.list order_by item, ascending unless it ends in desc"
+      },
+      "AuthOidcProvidersListOrderField": {
+        "type": "string",
+        "enum": [
+          "created_at",
+          "name",
+          "type"
+        ],
+        "title": "AuthOidcProvidersListOrderField",
+        "description": "A field auth.oidc-providers.list sorts on"
       },
       "AutoMergeRequest": {
         "properties": {
@@ -43096,6 +44126,29 @@
         "title": "FieldMapping",
         "description": "A single Sigma field -> column mapping."
       },
+      "FieldMapsListOrderBy": {
+        "type": "string",
+        "enum": [
+          "mapping_count",
+          "mapping_count desc",
+          "source",
+          "source desc",
+          "standard",
+          "standard desc"
+        ],
+        "title": "FieldMapsListOrderBy",
+        "description": "One field-maps.list order_by item, ascending unless it ends in desc"
+      },
+      "FieldMapsListOrderField": {
+        "type": "string",
+        "enum": [
+          "mapping_count",
+          "source",
+          "standard"
+        ],
+        "title": "FieldMapsListOrderField",
+        "description": "A field field-maps.list sorts on"
+      },
       "FieldNotApplied": {
         "properties": {
           "field": {
@@ -44754,6 +45807,32 @@
         ],
         "title": "HuntWriteRequest",
         "description": "Hunt scheduler payload for create/update (without hunt file ``name``)."
+      },
+      "HuntsListOrderBy": {
+        "type": "string",
+        "enum": [
+          "display_name",
+          "display_name desc",
+          "name",
+          "name desc",
+          "source_table",
+          "source_table desc",
+          "target_table",
+          "target_table desc"
+        ],
+        "title": "HuntsListOrderBy",
+        "description": "One hunts.list order_by item, ascending unless it ends in desc"
+      },
+      "HuntsListOrderField": {
+        "type": "string",
+        "enum": [
+          "display_name",
+          "name",
+          "source_table",
+          "target_table"
+        ],
+        "title": "HuntsListOrderField",
+        "description": "A field hunts.list sorts on"
       },
       "HyperDXConfig": {
         "properties": {
@@ -47292,6 +48371,29 @@
         ],
         "title": "OrgResponse",
         "description": "An org as the API returns it."
+      },
+      "OrgsListOrderBy": {
+        "type": "string",
+        "enum": [
+          "display_name",
+          "display_name desc",
+          "name",
+          "name desc",
+          "updated_at",
+          "updated_at desc"
+        ],
+        "title": "OrgsListOrderBy",
+        "description": "One orgs.list order_by item, ascending unless it ends in desc"
+      },
+      "OrgsListOrderField": {
+        "type": "string",
+        "enum": [
+          "display_name",
+          "name",
+          "updated_at"
+        ],
+        "title": "OrgsListOrderField",
+        "description": "A field orgs.list sorts on"
       },
       "OrphanedGroupInfo": {
         "properties": {
@@ -53168,6 +54270,67 @@
         "title": "RuleV2UpdateRequest",
         "description": "Replace a detection rule's label, description, severity, and detection."
       },
+      "RulesListOrderBy": {
+        "type": "string",
+        "enum": [
+          "created_at",
+          "created_at desc",
+          "display_name",
+          "display_name desc",
+          "hunt_name",
+          "hunt_name desc",
+          "name",
+          "name desc",
+          "severity",
+          "severity desc",
+          "source",
+          "source desc"
+        ],
+        "title": "RulesListOrderBy",
+        "description": "One rules.list order_by item, ascending unless it ends in desc"
+      },
+      "RulesListOrderField": {
+        "type": "string",
+        "enum": [
+          "created_at",
+          "display_name",
+          "hunt_name",
+          "name",
+          "severity",
+          "source"
+        ],
+        "title": "RulesListOrderField",
+        "description": "A field rules.list sorts on"
+      },
+      "RulesV2ListOrderBy": {
+        "type": "string",
+        "enum": [
+          "created_at",
+          "created_at desc",
+          "description",
+          "description desc",
+          "display_name",
+          "display_name desc",
+          "name",
+          "name desc",
+          "severity",
+          "severity desc"
+        ],
+        "title": "RulesV2ListOrderBy",
+        "description": "One rules-v2.list order_by item, ascending unless it ends in desc"
+      },
+      "RulesV2ListOrderField": {
+        "type": "string",
+        "enum": [
+          "created_at",
+          "description",
+          "display_name",
+          "name",
+          "severity"
+        ],
+        "title": "RulesV2ListOrderField",
+        "description": "A field rules-v2.list sorts on"
+      },
       "SampleBackend": {
         "type": "string",
         "enum": [
@@ -54871,6 +56034,55 @@
         "title": "SchemaVocabulary",
         "description": "What a schema form may offer, read from the dfe-schemas registry the engine runs."
       },
+      "SchemasDefinitionsDerivedOrderBy": {
+        "type": "string",
+        "enum": [
+          "base",
+          "base desc",
+          "current",
+          "current desc",
+          "path",
+          "path desc",
+          "updated_at",
+          "updated_at desc"
+        ],
+        "title": "SchemasDefinitionsDerivedOrderBy",
+        "description": "One schemas.definitions.derived order_by item, ascending unless it ends in desc"
+      },
+      "SchemasDefinitionsDerivedOrderField": {
+        "type": "string",
+        "enum": [
+          "base",
+          "current",
+          "path",
+          "updated_at"
+        ],
+        "title": "SchemasDefinitionsDerivedOrderField",
+        "description": "A field schemas.definitions.derived sorts on"
+      },
+      "SchemasListOrderBy": {
+        "type": "string",
+        "enum": [
+          "current",
+          "current desc",
+          "path",
+          "path desc",
+          "updated_at",
+          "updated_at desc"
+        ],
+        "title": "SchemasListOrderBy",
+        "description": "One schemas.list order_by item, ascending unless it ends in desc"
+      },
+      "SchemasListOrderField": {
+        "type": "string",
+        "enum": [
+          "current",
+          "path",
+          "updated_at"
+        ],
+        "title": "SchemasListOrderField",
+        "description": "A field schemas.list sorts on"
+      },
       "SelectionResponse": {
         "properties": {
           "rules": {
@@ -54966,6 +56178,29 @@
         ],
         "title": "ServiceInfo",
         "description": "A service, its tier and its lifecycle state."
+      },
+      "ServicesListOrderBy": {
+        "type": "string",
+        "enum": [
+          "instance",
+          "instance desc",
+          "service",
+          "service desc",
+          "updated_at",
+          "updated_at desc"
+        ],
+        "title": "ServicesListOrderBy",
+        "description": "One services.list order_by item, ascending unless it ends in desc"
+      },
+      "ServicesListOrderField": {
+        "type": "string",
+        "enum": [
+          "instance",
+          "service",
+          "updated_at"
+        ],
+        "title": "ServicesListOrderField",
+        "description": "A field services.list sorts on"
       },
       "SetVarRequest": {
         "properties": {
@@ -57991,6 +59226,38 @@
         "type": "object",
         "title": "SourceWriteRequest",
         "description": "Flat source definition for create/update API (no version tree).\n\nOn update, an omitted ``header``, ``schema``, ``views``, ``transform``,\n``transport``, ``archive``, ``aliases`` or ``compat_profiles`` keeps the stored\nvalue. ``null`` (or ``[]``, ``{}``, ``false``) clears it, and ``compat_profiles:\nnull`` returns the source to the deployment's list."
+      },
+      "SourcesListOrderBy": {
+        "type": "string",
+        "enum": [
+          "current",
+          "current desc",
+          "deployed_version",
+          "deployed_version desc",
+          "display_name",
+          "display_name desc",
+          "enabled",
+          "enabled desc",
+          "source",
+          "source desc",
+          "updated_at",
+          "updated_at desc"
+        ],
+        "title": "SourcesListOrderBy",
+        "description": "One sources.list order_by item, ascending unless it ends in desc"
+      },
+      "SourcesListOrderField": {
+        "type": "string",
+        "enum": [
+          "current",
+          "deployed_version",
+          "display_name",
+          "enabled",
+          "source",
+          "updated_at"
+        ],
+        "title": "SourcesListOrderField",
+        "description": "A field sources.list sorts on"
       },
       "SqlValidationError": {
         "properties": {

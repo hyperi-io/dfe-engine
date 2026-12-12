@@ -38,11 +38,12 @@ Usage:
 
 from collections.abc import Callable, Collection
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal, get_args
 
 from pydantic import (
     AfterValidator,
     BaseModel,
+    BeforeValidator,
     Field,
     field_serializer,
     field_validator,
@@ -55,7 +56,14 @@ from .rule_rewriter import ParsedRule, RuleRewriter
 if TYPE_CHECKING:
     from scalo.expression import ProfileConfig
 
-SEVERITIES = frozenset({"low", "medium", "high", "critical"})
+_SeverityValue = Literal["low", "medium", "high", "critical"]
+
+SEVERITIES = frozenset(get_args(_SeverityValue))
+
+SeverityName = Annotated[
+    _SeverityValue, BeforeValidator(lambda v: v.lower() if isinstance(v, str) else v)
+]
+"""A severity as a list filter takes it, any case, so the spec carries the values as an enum."""
 
 # A table's column names by database and table, or None when they can't be read.
 type ColumnLookup = Callable[[str, str], Collection[str] | None]

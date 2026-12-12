@@ -30,7 +30,7 @@ from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NamedTuple
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field, field_validator
 from scalo.api import (
@@ -1012,8 +1012,18 @@ async def create_provider(
     return _provider_to_response(body.name, provider)
 
 
+_SEARCH_FIELDS = ("name", "display_name")
+
+
 ProvidersList = Annotated[
-    ListQuery, Depends(list_query(order_by=("name", "type", "created_at"), tiebreak="name"))
+    ListQuery,
+    Depends(
+        list_query(
+            order_by=("name", "type", "created_at"),
+            tiebreak="name",
+            search=_SEARCH_FIELDS,
+        )
+    ),
 ]
 
 
@@ -1026,7 +1036,6 @@ async def list_providers(
     user: CurrentUser,
     request: Request,
     query: ProvidersList,
-    search: str | None = Query(None, description="Search in provider name/display name"),
 ):
     """List the OIDC providers the caller manages, paginated: every one across orgs, else its orgs' own."""
     registry = _get_registry(request)
@@ -1036,10 +1045,10 @@ async def list_providers(
         for name, p in registry.list()
         if reaches_org(action=action, org=p.org, request=request, user=user)
     ]
-    rows = apply_search(rows, search, ["name", "display_name"])
+    rows = apply_search(rows, query.search, _SEARCH_FIELDS)
     rows = sort_by_order(rows, query.order_by)
     summaries = [ProviderResponse.model_validate(row) for row in rows]
-    return paginate(summaries, query, bound={"search": search})
+    return paginate(summaries, query)
 
 
 @router.get(

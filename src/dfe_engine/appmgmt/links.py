@@ -199,7 +199,7 @@ def check_linkable(file_set: ConsumedFileSet, env: dict, name: str) -> None:
     chart would mount a file the app either ignores or cannot parse. A disabled
     artefact is refused outright.
     """
-    if library.state_of(env) is library.LifecycleState.DISABLED:
+    if library.state_of(env) is library.ArtifactState.DISABLED:
         raise ArtifactNotLinkableError("artefact is disabled")
     files.validate_filename(file_set, name)
     artifact_kind = library.artifact_kind_of(env)
@@ -256,7 +256,7 @@ def relink(doc: dict, file_set: ConsumedFileSet, source: LibrarySource) -> list[
     moved: list[Link] = []
     for link in list_links(doc, file_set):
         env = source.envelope(link.artifact)
-        if env is None or library.state_of(env) is library.LifecycleState.DISABLED:
+        if env is None or library.state_of(env) is library.ArtifactState.DISABLED:
             continue
         try:
             target = library.resolve_tag(env, link.tag) if link.tag else _current_of(env)

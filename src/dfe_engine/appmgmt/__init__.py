@@ -51,10 +51,10 @@ from .instances import (
     parse_overlay_name,
 )
 from .library import (
+    ArtifactState,
     ArtifactSummary,
     ArtifactVersion,
     InvalidArtifactError,
-    LifecycleState,
     TagNotFoundError,
     UnknownKindError,
     VersionNotFoundError,
@@ -109,7 +109,7 @@ __all__ = [
     "LOADER_COMPILER",
     "TRANSFORM_COMPILER",
     "InvalidInstanceError",
-    "LifecycleState",
+    "ArtifactState",
     "Link",
     "LinkNotFoundError",
     "LinkStatus",

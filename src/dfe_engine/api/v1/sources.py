@@ -1272,6 +1272,9 @@ class SourceVersionGetDetailResponse(SourceVersionGetResponse):
 # -- Endpoints --
 
 
+_SEARCH_FIELDS = ("source", "display_name", "description")
+
+
 SourcesList = Annotated[
     ListQuery,
     Depends(
@@ -1285,6 +1288,7 @@ SourcesList = Annotated[
                 "updated_at",
             ),
             tiebreak="source",
+            search=_SEARCH_FIELDS,
         )
     ),
 ]
@@ -1300,7 +1304,6 @@ def list_sources(
     user: CurrentUser,
     registry: SourceReg,
     query: SourcesList,
-    search: str | None = Query(None, description="Search in source name and description"),
     enabled: bool | None = Query(None, description="Filter by enabled status"),
 ):
     """List sources with pagination, search, filtering, and a full object tree.
@@ -1316,14 +1319,12 @@ def list_sources(
     if enabled is False:
         raw_sources = [s for s in raw_sources if not s.get("enabled", True)]
 
-    raw_sources = apply_search(raw_sources, search, ["source", "display_name", "description"])
+    raw_sources = apply_search(raw_sources, query.search, _SEARCH_FIELDS)
     raw_sources = sort_by_order(raw_sources, query.order_by)
     raw_sources = _pin_landing_source_first(raw_sources)
 
     summaries = [_to_summary(row) for row in raw_sources]
-    return SourceSummaryPage.from_summaries(
-        summaries, query, bound={"search": search, "enabled": enabled}
-    )
+    return SourceSummaryPage.from_summaries(summaries, query, bound={"enabled": enabled})
 
 
 def held_source_orgs(request: Request, user: AuthContext) -> set[str] | None:

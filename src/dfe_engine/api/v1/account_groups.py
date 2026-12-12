@@ -29,7 +29,7 @@ import unicodedata
 from collections.abc import Iterable
 from typing import Annotated, Any, NamedTuple
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from scalo.api import ListQuery, Page, ProblemError, list_query, paginate, sort_by_order
 from scalo.logger import logger
@@ -656,7 +656,13 @@ async def create_group(
     return _response(group)
 
 
-GroupsList = Annotated[ListQuery, Depends(list_query(order_by=("name", "scope"), tiebreak="name"))]
+_SEARCH_FIELDS = ("name", "description")
+
+
+GroupsList = Annotated[
+    ListQuery,
+    Depends(list_query(order_by=("name", "scope"), tiebreak="name", search=_SEARCH_FIELDS)),
+]
 
 
 @router.get("", response_model=Page[GroupResponse])
@@ -664,7 +670,6 @@ async def list_groups(
     user: CurrentUser,
     request: Request,
     query: GroupsList,
-    search: str | None = Query(None, description="Search in group name/description"),
 ):
     """List groups visible to the caller (own memberships + scope grants), paginated."""
     from dfe_engine.auth.groups import GroupStore
@@ -675,10 +680,10 @@ async def list_groups(
     visible = [g for g in store.list() if _visible(request, user, g, member, held)]
     linked = _link_holders(groups=visible, request=request)
     rows = [_response(g, linked_members=linked.get(g.name, [])).model_dump() for g in visible]
-    rows = apply_search(rows, search, ["name", "description"])
+    rows = apply_search(rows, query.search, _SEARCH_FIELDS)
     rows = sort_by_order(rows, query.order_by)
     summaries = [GroupResponse.model_validate(row) for row in rows]
-    return paginate(summaries, query, bound={"search": search})
+    return paginate(summaries, query)
 
 
 @router.get("/{name}", response_model=GroupResponse)

@@ -27,7 +27,7 @@ authenticating but stays listed (``expired: true``) until it is revoked.
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Annotated
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 from scalo.api import ListQuery, Page, ProblemError, list_query, paginate, sort_by_order
 
@@ -202,8 +202,18 @@ async def create_api_key(
     return APIKeyCreatedResponse(**_response_fields(key_meta), full_key=full_key)
 
 
+_SEARCH_FIELDS = ("name", "description")
+
+
 ApiKeysList = Annotated[
-    ListQuery, Depends(list_query(order_by=("name", "created_at", "expires_at"), tiebreak="name"))
+    ListQuery,
+    Depends(
+        list_query(
+            order_by=("name", "created_at", "expires_at"),
+            tiebreak="name",
+            search=_SEARCH_FIELDS,
+        )
+    ),
 ]
 
 
@@ -216,17 +226,16 @@ async def list_api_keys(
     user: CurrentUser,
     request: Request,
     query: ApiKeysList,
-    search: str | None = Query(None, description="Search in key name/description"),
 ):
     """List API keys, paginated. No key hashes or full keys returned."""
     from dfe_engine.auth.api_keys import APIKeyStore
 
     store: APIKeyStore = request.app.state.api_key_store
     rows = [APIKeyResponse(**_response_fields(k)).model_dump() for k in store.list()]
-    rows = apply_search(rows, search, ["name", "description"])
+    rows = apply_search(rows, query.search, _SEARCH_FIELDS)
     rows = sort_by_order(rows, query.order_by)
     summaries = [APIKeyResponse.model_validate(row) for row in rows]
-    return paginate(summaries, query, bound={"search": search})
+    return paginate(summaries, query)
 
 
 @router.delete(

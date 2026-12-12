@@ -553,8 +553,16 @@ class PromoteFieldResponse(BaseModel):
 
 
 # -- Endpoints -----------------------------------------------
+_SEARCH_FIELDS = ("path",)
+
+
 SchemasList = Annotated[
-    ListQuery, Depends(list_query(order_by=("path", "current", "updated_at"), tiebreak="path"))
+    ListQuery,
+    Depends(
+        list_query(
+            order_by=("path", "current", "updated_at"), tiebreak="path", search=_SEARCH_FIELDS
+        )
+    ),
 ]
 
 
@@ -567,7 +575,6 @@ async def list_schemas(
     user: CurrentUser,
     registry: SchemaReg,
     query: SchemasList,
-    search: str | None = Query(None, description="Search in path"),
     schema_type: list[str] | None = Query(
         None,
         description=(
@@ -582,7 +589,7 @@ async def list_schemas(
         raw = [
             row for row in raw if str(row.get("path", "")).strip("/").split("/")[0] in schema_type
         ]
-    raw = apply_search(raw, search, ["path"])
+    raw = apply_search(raw, query.search, _SEARCH_FIELDS)
     raw = sort_by_order(raw, query.order_by)
     summaries = [
         SchemaSummaryObject(
@@ -595,9 +602,7 @@ async def list_schemas(
         )
         for schema in raw
     ]
-    return SchemaSummaryPage.from_summaries(
-        summaries, query, bound={"search": search, "schema_type": schema_type}
-    )
+    return SchemaSummaryPage.from_summaries(summaries, query, bound={"schema_type": schema_type})
 
 
 class _FromRegistry(BaseModel):
