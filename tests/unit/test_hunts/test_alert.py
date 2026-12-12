@@ -370,6 +370,31 @@ class TestSend:
         d = AlertDispatcher(config)
         assert d._send("title", "body") is False
 
+    @pytest.mark.parametrize(
+        ("channels", "kept"),
+        [
+            pytest.param(["json://169.254.169.254/latest/meta-data"], 0, id="metadata"),
+            pytest.param(["jsons://localhost:8443/hook"], 0, id="localhost"),
+            pytest.param(["form://127.0.0.1:9000/"], 0, id="loopback-form"),
+            pytest.param(["xml://[::1]/x"], 0, id="loopback-v6"),
+            pytest.param(["ntfy://169.254.169.254/topic"], 0, id="any-scheme-literal-ip"),
+            pytest.param(["file:///etc/passwd"], 0, id="file"),
+            pytest.param(["http://hooks.example.test/x"], 0, id="bare-http"),
+            pytest.param(["jsons://hooks.example.test/x"], 1, id="external-webhook"),
+            pytest.param(["json://10.0.0.5:8080/hook"], 1, id="private-network-webhook"),
+            pytest.param(["slack://T00000000/B00000000/X0000000000000000000000/"], 1, id="slack"),
+            pytest.param(
+                ["json://169.254.169.254/x", "jsons://hooks.example.test/x"],
+                1,
+                id="refused-channel-keeps-the-rest",
+            ),
+        ],
+    )
+    def test_a_channel_the_api_would_refuse_is_never_sent_to(self, channels, kept):
+        dispatcher = AlertDispatcher(AlertConfig(channels=channels))
+
+        assert len(dispatcher._get_apprise()) == kept
+
 
 # -- build_alert_config --------------------------------------------
 

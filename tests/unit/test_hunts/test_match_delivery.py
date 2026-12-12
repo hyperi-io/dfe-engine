@@ -14,6 +14,7 @@ delivery depends on the rows a fire reports and not on where they went.
 """
 
 import json
+import socket
 import threading
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -42,6 +43,16 @@ alerts:
 """
 
 
+def _host_address() -> str:
+    """The address this host routes from, found with a UDP connect that sends nothing."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.connect(("192.0.2.1", 9))
+        except OSError:
+            pytest.skip("this host has no route off loopback")
+        return probe.getsockname()[0]
+
+
 class _Webhook:
     """Records every POST body it receives."""
 
@@ -59,8 +70,10 @@ class _Webhook:
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
-        self._server = HTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"json://127.0.0.1:{self._server.server_port}/hook"
+        # The alert channel guard refuses loopback, so listen on the host's own address.
+        host = _host_address()
+        self._server = HTTPServer((host, 0), Handler)
+        self.url = f"json://{host}:{self._server.server_port}/hook"
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
     def __enter__(self) -> _Webhook:

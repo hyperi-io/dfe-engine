@@ -17,7 +17,7 @@ because internal feeds and IdPs are legitimate.
 import ipaddress
 import socket
 from collections.abc import Collection
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 from scalo.api import ProblemError
 
@@ -92,3 +92,47 @@ def confine_outbound_url(url: str, field: str, *, allowed_hosts: Collection[str]
         raise ProblemError(
             422, f"{field} host {host!r} is not an allowed host", code="host_not_allowed"
         )
+
+
+# Apprise schemes that POST to whatever host the URL names, with the plain HTTP scheme each maps to.
+_WEBHOOK_SCHEMES = {
+    "apprise": "http",
+    "apprises": "https",
+    "form": "http",
+    "forms": "https",
+    "json": "http",
+    "jsons": "https",
+    "xml": "http",
+    "xmls": "https",
+}
+
+
+def confine_apprise_url(url: str, field: str) -> None:
+    """Refuse an Apprise URL with no service behind it, or one the hunt runner would send to its own pod.
+
+    A webhook scheme's host is checked as an outbound URL is, resolved included. Any
+    other scheme's host is checked as written, never resolved, because for most
+    services it is part of the credential.
+
+    Args:
+        url: The Apprise URL.
+        field: The field it came from, named in the refusal.
+
+    Raises:
+        ProblemError: 422 ``unsupported_url_scheme``, ``host_blocked`` or ``bad_url``.
+    """
+    from apprise.manager_plugins import NotificationManager
+
+    parsed = urlsplit(url.strip())
+    scheme = parsed.scheme.lower()
+    if scheme not in NotificationManager().schemas():
+        raise ProblemError(
+            422,
+            f"{field} scheme {scheme!r} is not an Apprise service",
+            code="unsupported_url_scheme",
+        )
+    webhook = _WEBHOOK_SCHEMES.get(scheme)
+    if webhook is not None:
+        confine_outbound_url(f"{webhook}{url.strip()[len(scheme) :]}", field)
+    elif parsed.hostname:
+        refuse_blocked_host(parsed.hostname, field)
