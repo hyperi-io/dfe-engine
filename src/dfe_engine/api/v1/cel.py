@@ -30,6 +30,7 @@ from dfe_engine.api.deps import CurrentUser, require_action
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.cel import FilterTier
 from dfe_engine.cel.syntax import SyntaxCheckResult, check_syntax
+from dfe_engine.clickhouse.statements import CLICKHOUSE_DEFAULT_MAX_QUERY_SIZE
 
 router = APIRouter(prefix="/cel", tags=["cel"])
 
@@ -43,6 +44,7 @@ class CelCheckRequest(BaseModel):
     expression: str = Field(
         description="CEL expression to validate",
         examples=["has(_table)", 'severity > 3 && source != "internal"'],
+        max_length=CLICKHOUSE_DEFAULT_MAX_QUERY_SIZE,
     )
     check_profile: bool = Field(
         default=False,

@@ -22,9 +22,9 @@ Tests cover:
 * Field extraction is exposed in the response
 """
 
-from __future__ import annotations
-
 from fastapi.testclient import TestClient
+
+from dfe_engine.clickhouse.statements import CLICKHOUSE_DEFAULT_MAX_QUERY_SIZE
 
 
 class TestCelCheckEndpoint:
@@ -207,3 +207,13 @@ class TestCelCheckBatchEndpoint:
             headers=admin_headers,
         )
         assert resp.status_code == 422  # Pydantic validation error
+
+    def test_an_expression_past_the_query_size_is_refused(
+        self, client: TestClient, admin_headers: dict[str, str]
+    ) -> None:
+        resp = client.post(
+            "/api/v1/cel/check",
+            json={"expression": "a" * (CLICKHOUSE_DEFAULT_MAX_QUERY_SIZE + 1)},
+            headers=admin_headers,
+        )
+        assert resp.status_code == 422

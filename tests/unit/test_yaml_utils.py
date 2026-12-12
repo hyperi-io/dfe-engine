@@ -15,6 +15,7 @@ from scalo.metrics import create_metrics
 
 from dfe_engine.yaml_health import WRITE_FAILURES, YamlWriteMetrics, write_health
 from dfe_engine.yaml_utils import (
+    YamlLimitError,
     YamlWriteError,
     deep_merge,
     literal_block,
@@ -34,6 +35,52 @@ _LONG_LINE = (
     "    value, err = parse_groks(value: .message, patterns: [s'" + (_CHUNK * 2) + ".*?$'])"
 )
 _BODY = "# a transform file\n" + _LONG_LINE + "\n"
+
+
+_LAUGHS = "a: &a [x,x,x,x,x,x,x,x,x,x]\n" + "".join(
+    f"{chr(98 + i)}: &{chr(98 + i)} [{','.join(['*' + chr(97 + i)] * 10)}]\n" for i in range(8)
+)
+
+
+class TestHostileDocumentsAreBounded:
+    """Aliases and nesting can make a few KiB cost without bound, so every load caps both."""
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            _LAUGHS,
+            "a: &a [1, *a]\n",
+            "a: &a {k: *a}\n",
+            "[" * 5000 + "]" * 5000,
+            "{a: " * 5000 + "1" + "}" * 5000,
+        ],
+        ids=["billion-laughs", "list-loop", "map-loop", "deep-seq", "deep-map"],
+    )
+    def test_hostile_documents_are_refused(self, text, tmp_path):
+        path = tmp_path / "bomb.yaml"
+        path.write_text(text, encoding="utf-8")
+        for load in (yaml_load, yaml_load_cached):
+            with pytest.raises(YamlLimitError):
+                load(path)
+        with pytest.raises(YamlLimitError):
+            yaml_load_string(text)
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("d: &d {x: 1}\ne: *d\n", {"d": {"x": 1}, "e": {"x": 1}}),
+            ("d: &d {x: 1}\ne: {<<: *d, y: 2}\n", {"d": {"x": 1}, "e": {"x": 1, "y": 2}}),
+            ("k: &k 1\nv: [" + ", ".join(["*k"] * 1000) + "]\n", {"k": 1, "v": [1] * 1000}),
+            ("a: b & c\n", {"a": "b & c"}),
+        ],
+        ids=["shared-map", "merge-key", "scalar-alias", "ampersand-in-a-string"],
+    )
+    def test_ordinary_anchors_load(self, text, expected):
+        assert yaml_load_string(text) == expected
+
+    def test_a_large_document_with_one_anchor_loads(self):
+        text = "k: &k 1\nv:\n" + "".join(f"  - {i}\n" for i in range(20_000))
+        assert len(yaml_load_string(text)["v"]) == 20_000
 
 
 class TestLongScalarsAreNotFolded:

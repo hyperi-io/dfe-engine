@@ -1,11 +1,12 @@
 """Tests for core resource mutation guards."""
 
-from __future__ import annotations
+import pytest
 
 from dfe_engine.core_resources.policy import (
     core_schema_current_only_patch,
     fieldmap_target_is_core,
     match_api_core_mutation,
+    parse_fieldmap_post_body,
     schema_registry_path_is_core,
 )
 from dfe_engine.core_resources.yaml_resource_type import config_is_core
@@ -210,6 +211,23 @@ class TestCoreSchemaPatchCurrent:
         assert core_schema_current_only_patch(b'{"current": "1.1.0", "summary": "x"}') is False
         assert core_schema_current_only_patch(b'{"summary": "x"}') is False
         assert core_schema_current_only_patch(b"{}") is False
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            b"",
+            b"[]",
+            b"\xff\xfe",
+            b'{"current": ',
+            b"[" * 2_000_000 + b"]" * 2_000_000,
+            b'{"a":' * 1_000_000 + b"1" + b"}" * 1_000_000,
+        ],
+        ids=["empty", "array", "not-utf8", "truncated", "deep-array", "deep-object"],
+    )
+    def test_hostile_bodies_read_as_no_object(self, body):
+        """The guard runs before auth, so a body it can't read is the route's to refuse."""
+        assert core_schema_current_only_patch(body) is False
+        assert parse_fieldmap_post_body(body) == (None, None)
 
 
 class TestFieldmapTargetIsCore:

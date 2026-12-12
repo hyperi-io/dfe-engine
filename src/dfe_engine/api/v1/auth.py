@@ -105,12 +105,20 @@ RequestTime = Annotated[int, Depends(request_time)]
 
 # -- Request / Response models ---------------------------------
 
+# An email's limit, longer than any account name.
+_USERNAME_MAX_LENGTH = 254
+# bcrypt reads 72 bytes. Past this the body is refused before it is hashed.
+_PASSWORD_MAX_LENGTH = 1024
+
 
 class LoginRequest(BaseModel):
     """Body for a local login."""
 
-    username: str = Field(description="Account name, or the email of a local account")
-    password: str = Field(description="Plaintext password")
+    username: str = Field(
+        description="Account name, or the email of a local account",
+        max_length=_USERNAME_MAX_LENGTH,
+    )
+    password: str = Field(description="Plaintext password", max_length=_PASSWORD_MAX_LENGTH)
 
 
 class TokenResponse(BaseModel):

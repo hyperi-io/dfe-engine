@@ -40319,6 +40319,7 @@
         "properties": {
           "expression": {
             "type": "string",
+            "maxLength": 262144,
             "title": "Expression",
             "description": "CEL expression to validate",
             "examples": [
@@ -45992,11 +45993,13 @@
         "properties": {
           "username": {
             "type": "string",
+            "maxLength": 254,
             "title": "Username",
             "description": "Account name, or the email of a local account"
           },
           "password": {
             "type": "string",
+            "maxLength": 1024,
             "title": "Password",
             "description": "Plaintext password"
           }
