@@ -638,7 +638,7 @@ async def register_provider(
     body: ProviderConfig, request: Request, response: Response, user: CurrentUser
 ) -> ProviderConfig:
     """Register (or overwrite) a provider config."""
-    _validate_provider_reach(request, body)
+    await asyncio.to_thread(_validate_provider_reach, request, body)
     store = _provider_store(request)
     saved = await asyncio.to_thread(store.save_config, body, user.user_id)
     audit_resource_change(user.user_id, "sigma_provider", body.name, "registered")
@@ -661,7 +661,7 @@ async def update_provider(
 ) -> ProviderConfig:
     """Update a provider config. The path name wins over the body name."""
     config = body.model_copy(update={"name": name})
-    _validate_provider_reach(request, config)
+    await asyncio.to_thread(_validate_provider_reach, request, config)
     store = _provider_store(request)
     saved = await asyncio.to_thread(store.save_config, config, user.user_id)
     audit_resource_change(user.user_id, "sigma_provider", name, "updated")

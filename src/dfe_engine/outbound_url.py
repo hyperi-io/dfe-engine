@@ -69,6 +69,8 @@ def refuse_blocked_host(host: str, field: str, *, resolve_port: int | None = Non
 def confine_outbound_url(url: str, field: str, *, allowed_hosts: Collection[str] = ()) -> None:
     """Refuse *url* unless it is http(s) to a host the engine may call.
 
+    It resolves the host, so an async caller runs it off the event loop.
+
     Args:
         url: The URL as the caller sent it.
         field: The request field, named in the refusal.
