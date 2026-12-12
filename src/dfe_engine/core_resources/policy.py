@@ -78,7 +78,7 @@ def _json_object(body: bytes) -> dict[str, Any] | None:
         return None
     try:
         data = json.loads(body)
-    except ValueError:  # malformed JSON, or bytes that are not UTF-8
+    except ValueError, RecursionError:  # malformed, not UTF-8, or nested past the stack
         return None
     return data if isinstance(data, dict) else None
 

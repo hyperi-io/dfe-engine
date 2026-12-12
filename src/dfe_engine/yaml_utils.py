@@ -76,6 +76,62 @@ def _rt() -> YAML:
     return inst
 
 
+_MAX_ALIAS_NODES = 100_000
+"""Nodes aliases may add to a document beyond the ones it spells out."""
+
+
+class YamlLimitError(YAMLError):
+    """A document nested past the parser's stack, or whose aliases loop or expand past :data:`_MAX_ALIAS_NODES`."""
+
+
+def _alias_bounded(data: Any, text: str, name: str) -> Any:
+    """Return *data*, refusing alias loops and alias expansion past the budget.
+
+    The safe loader shares one object per anchor, so a few KiB of aliases can stand for
+    billions of nodes in any later walk. Sizes are memoised by object, so this walk is
+    linear in the nodes the document spells out.
+    """
+    if "&" not in text:
+        return data
+    sizes: dict[int, int] = {}
+    open_nodes: set[int] = set()
+    spelled = 0
+    stack: list[tuple[Any, bool]] = [(data, False)]
+    while stack:
+        node, children_done = stack.pop()
+        if not isinstance(node, dict | list):
+            continue
+        key = id(node)
+        children = list(node.values()) if isinstance(node, dict) else node
+        if children_done:
+            sizes[key] = 1 + sum(sizes.get(id(child), 1) for child in children)
+            spelled += 1 + sum(not isinstance(child, dict | list) for child in children)
+            continue
+        if key in sizes:
+            continue
+        if key in open_nodes:
+            raise YamlLimitError(f"{name}: an alias refers to a node that contains it")
+        open_nodes.add(key)
+        stack.append((node, True))
+        stack.extend((child, False) for child in children)
+    added = sizes.get(id(data), 1) - max(spelled, 1)
+    if added > _MAX_ALIAS_NODES:
+        raise YamlLimitError(
+            f"{name}: aliases expand it by {added} nodes, past the {_MAX_ALIAS_NODES} allowed"
+        )
+    return data
+
+
+def _safe_load(text: str, name: str) -> Any:
+    stream = StringIO(text)
+    stream.name = name  # ruamel names the file in its errors from this.
+    try:
+        data = _safe().load(stream)
+    except RecursionError as exc:  # ruamel recurses per nesting level, and 1,000 levels hit it
+        raise YamlLimitError(f"{name}: nested deeper than the parser can follow") from exc
+    return _alias_bounded(data, text, name)
+
+
 def yaml_load(source: str | Path) -> Any:
     """Load YAML from a file path.
 
@@ -86,12 +142,12 @@ def yaml_load(source: str | Path) -> Any:
         Parsed YAML content
 
     Raises:
-        YAMLError: If the YAML is invalid
+        YAMLError: If the YAML is invalid, or its aliases loop or expand past the budget
         FileNotFoundError: If the file doesn't exist
     """
     path = Path(source)
     with open(path, encoding="utf-8") as f:
-        return _safe().load(f)
+        return _safe_load(f.read(), str(path))
 
 
 _PARSED_MAX_BYTES = 4 * 1024 * 1024
@@ -160,9 +216,7 @@ def _charge(raw: bytes) -> int:
 
 
 def _load_bytes(raw: bytes, name: str) -> Any:
-    stream = StringIO(raw.decode("utf-8"))
-    stream.name = name  # ruamel names the file in its errors from this.
-    return _safe().load(stream)
+    return _safe_load(raw.decode("utf-8"), name)
 
 
 _scoped_parses: ContextVar[dict[str, tuple[bytes, Any]] | None] = ContextVar(
@@ -216,9 +270,9 @@ def yaml_load_string(content: str) -> Any:
         Parsed YAML content
 
     Raises:
-        YAMLError: If the YAML is invalid
+        YAMLError: If the YAML is invalid, or its aliases loop or expand past the budget
     """
-    return _safe().load(StringIO(content))
+    return _safe_load(content, "<string>")
 
 
 class YamlWriteError(YAMLError):

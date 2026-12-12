@@ -148,6 +148,20 @@ class TestLogin:
         assert long.status_code == 401, long.text
         assert long.json() == wrong.json()
 
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"username": "u" * 255, "password": "wrong"},
+            {"username": "admin", "password": "p" * 1025},
+        ],
+        ids=["username", "password"],
+    )
+    def test_an_oversized_login_field_is_refused_unhashed(self, client: TestClient, body):
+        resp = client.post("/api/v1/auth/login", json=body)
+
+        assert resp.status_code == 422, resp.text
+        assert "p" * 1025 not in resp.text
+
     def test_the_first_72_bytes_never_authenticate_a_longer_password(self, app, client):
         """bcrypt stops at 72 bytes, so a candidate that only starts with the password must fail."""
         password = "p" * 72
