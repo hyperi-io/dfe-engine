@@ -25,6 +25,8 @@ their DirectoryConfigStore over the shared config volume the docker runner reads
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+from ruamel.yaml import YAMLError
+
 from dfe_engine.gitcrud.commit_policy import CommitContext, CommitPolicyError, build_message
 from dfe_engine.gitcrud.engine import ResourceNotFoundError
 from dfe_engine.gitcrud.routing import WriteOutcome, WritePosture
@@ -59,7 +61,7 @@ def _mapping(raw: str | None) -> dict[str, Any]:
         return {}
     try:
         doc = yaml_load_string(raw)
-    except Exception:  # an unparsable hunt is one the runner refuses, so it holds no ids
+    except YAMLError:  # an unparsable hunt is one the runner refuses, so it holds no ids
         return {}
     return doc if isinstance(doc, dict) else {}
 

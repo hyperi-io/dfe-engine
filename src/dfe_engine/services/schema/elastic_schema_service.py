@@ -300,10 +300,13 @@ class ElasticSchemaService:
         props = _extract_mappings_properties(doc)
         wanted = set(roots) if roots is not None else None
         columns: list[SchemaColumn] = []
-        for field_name, field_mapping in props.items():
-            if wanted is not None and field_name not in wanted:
-                continue
-            _walk_mapping(field_name, field_mapping, columns)
+        try:
+            for field_name, field_mapping in props.items():
+                if wanted is not None and field_name not in wanted:
+                    continue
+                _walk_mapping(field_name, field_mapping, columns)
+        except RecursionError as exc:
+            raise ElasticSchemaConversionError("mapping is nested too deeply") from exc
         columns.sort(key=lambda c: c.name)
         return columns
 
@@ -314,14 +317,13 @@ class ElasticSchemaService:
         """Columns from an ES index template given as JSON text, bytes or a parsed dict."""
         if isinstance(raw, dict):
             return ElasticSchemaService.template_dict_to_columns(raw, roots)
-        if isinstance(raw, bytes):
-            text = raw.decode("utf-8")
-        else:
-            text = raw
         try:
+            text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
             doc = json.loads(text)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise ElasticSchemaConversionError(f"Invalid JSON: {exc}") from exc
+        except RecursionError as exc:
+            raise ElasticSchemaConversionError("JSON is nested too deeply") from exc
         if not isinstance(doc, dict):
             raise ElasticSchemaConversionError("JSON root must be an object")
         return ElasticSchemaService.template_dict_to_columns(doc, roots)

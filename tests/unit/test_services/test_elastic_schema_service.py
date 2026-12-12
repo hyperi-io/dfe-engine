@@ -75,9 +75,29 @@ def test_template_json_to_columns_from_json_string() -> None:
     assert "timestamp" in names
 
 
-def test_invalid_json_raises() -> None:
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param("not json {{{", id="malformed"),
+        pytest.param(b'{"mappings": "\xff\xfe"}', id="not-utf8"),
+    ],
+)
+def test_invalid_json_raises(raw) -> None:
     with pytest.raises(ElasticSchemaConversionError, match="Invalid JSON"):
-        ElasticSchemaService.template_json_to_columns("not json {{{")
+        ElasticSchemaService.template_json_to_columns(raw)
+
+
+def _nested_properties(depth: int) -> str:
+    return (
+        '{"mappings":' + '{"properties":{"a":' * depth + '{"type":"keyword"}' + "}}" * depth + "}"
+    )
+
+
+@pytest.mark.parametrize("depth", [5_000, 200_000], ids=["past-the-walk", "past-the-parser"])
+def test_a_mapping_nested_past_the_stack_is_a_conversion_error(depth) -> None:
+    # Which of the JSON parser and the walk runs out first depends on the host's stack size.
+    with pytest.raises(ElasticSchemaConversionError, match="nested too deeply"):
+        ElasticSchemaService.template_json_to_columns(_nested_properties(depth))
 
 
 def test_missing_mappings_raises() -> None:
