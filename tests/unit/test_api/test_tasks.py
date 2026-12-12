@@ -319,3 +319,20 @@ class TestPipelineRouter:
         assert detail is not None, "no response"
         assert detail.status_code == 200, detail.text
         assert detail.json()["metadata"]["kind"] == "pipeline:build"
+
+    @pytest.mark.parametrize(
+        "steer",
+        [
+            {"config_path": "/etc/passwd"},
+            {"output_path": "/tmp/dfe-escape"},
+            {"config_path": "../../dfe_package.yaml", "output_path": "../../out"},
+        ],
+    )
+    def test_build_rejects_caller_chosen_paths(self, client, admin_headers, steer):
+        """The package and output paths are engine config, never the request's."""
+        resp = client.post(
+            "/api/v1/pipeline/build",
+            json={"build_core": False, **steer},
+            headers=admin_headers,
+        )
+        assert resp.status_code == 422, resp.text

@@ -298,19 +298,11 @@ class TestTaskManagerWorkflow:
         )
         return {"Authorization": f"Bearer {resp.json()['access_token']}"}
 
-    def test_pipeline_build_task_lifecycle(self, e2e_client, e2e_settings):
+    def test_pipeline_build_task_lifecycle(self, e2e_client):
         headers = self._login(e2e_client)
-        config_dir = Path(e2e_settings.config_dir)
 
-        # Trigger async pipeline build
         resp = e2e_client.post(
-            "/api/v1/pipeline/build",
-            json={
-                "build_core": False,
-                "config_path": str(config_dir / "dfe_package.yaml"),
-                "output_path": str(config_dir / "pipelines_out"),
-            },
-            headers=headers,
+            "/api/v1/pipeline/build", json={"build_core": False}, headers=headers
         )
         assert resp.status_code == 202
         operation = resp.headers["location"]

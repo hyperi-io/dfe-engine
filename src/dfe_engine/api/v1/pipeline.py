@@ -12,10 +12,8 @@ Wraps ``PipelineBuilderController`` for REST access to pipeline template
 management. A build is a long-running operation (202 and the operation to poll).
 """
 
-from __future__ import annotations
-
 from fastapi import APIRouter, Depends, Request, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from scalo.api import ACCEPTED_RESPONSES, ListParams, Page, paginate
 
 from dfe_engine.api.deps import CurrentUser, require_action
@@ -37,16 +35,10 @@ class PipelineTemplate(BaseModel):
 
 
 class PipelineBuildRequest(BaseModel):
-    """Request to build pipeline manifests."""
+    """Request to build pipeline manifests from the engine's configured paths."""
 
-    config_path: str | None = Field(
-        default=None,
-        description="Path to dfe_package.yaml (uses default if not provided)",
-    )
-    output_path: str | None = Field(
-        default=None,
-        description="Output directory for rendered manifests",
-    )
+    model_config = ConfigDict(extra="forbid")
+
     build_core: bool = Field(
         default=False,
         description="Build core templates (vs custom only)",
@@ -109,24 +101,12 @@ async def build_pipeline(
 ) -> TaskOperation:
     """Start pipeline manifest generation, answering the operation to poll."""
     manager = _get_task_manager(request)
-    task_info = manager.submit(
-        "pipeline:build",
-        _build_pipeline,
-        body.config_path,
-        body.output_path,
-        body.build_core,
-    )
+    task_info = manager.submit("pipeline:build", _build_pipeline, body.build_core)
     audit_resource_change(user.user_id, "pipeline", "all", "executed")
     return accept_task(response, task_info)
 
 
-async def _build_pipeline(
-    config_path: str | None,
-    output_path: str | None,
-    build_core: bool,
-    *,
-    task,
-) -> dict:
+async def _build_pipeline(build_core: bool, *, task) -> dict:
     """Run pipeline build. Called by TaskManager."""
     import asyncio
 
@@ -136,8 +116,8 @@ async def _build_pipeline(
 
     def _do_build():
         PipelineBuilderController.build_ingestion_pipelines(
-            args_dfe_package_file_path=config_path or "",
-            args_ingestion_output_path=output_path,
+            args_dfe_package_file_path="",
+            args_ingestion_output_path=None,
             args_log_path="",
             args_build_core=build_core,
         )
@@ -146,4 +126,4 @@ async def _build_pipeline(
     await asyncio.to_thread(_do_build)
     task.set_progress(90, "Pipeline build complete")
 
-    return {"status": "built", "output_path": output_path or "default"}
+    return {"status": "built"}
