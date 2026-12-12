@@ -37,7 +37,7 @@ class LocalFilesProvider(SigmaProvider):
 
     @override
     async def fetch(self, since: datetime | None = None) -> list[SigmaRuleDoc]:
-        directory = Path(str(self.config.options.get("directory", ""))).expanduser()
+        directory = Path(str(self.config.options.get("directory", "")))
         docs: list[SigmaRuleDoc] = []
         warnings: list[str] = []
         if not directory.is_dir():
@@ -51,8 +51,10 @@ class LocalFilesProvider(SigmaProvider):
         # De-dup .yml/.yaml (a file could theoretically match both globs is impossible,
         # but sorting a merged set keeps a stable, deterministic scan order).
         paths = sorted({*directory.rglob("*.yml"), *directory.rglob("*.yaml")})
+        root = directory.resolve()
         for path in paths:
-            if not path.is_file():
+            # A symlink can point anywhere on the engine's disk, so it is never followed.
+            if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root):
                 continue
             try:
                 text = path.read_text(encoding="utf-8")

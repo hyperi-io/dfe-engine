@@ -135,6 +135,23 @@ async def test_local_files_provider_scans_dir(tmp_path):
     assert all(doc.origin == "file" for doc in docs)
 
 
+async def test_a_local_scan_never_follows_a_symlink(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "b.yml").write_text(_rule_yaml(_UUID_B), encoding="utf-8")
+    d = tmp_path / "import"
+    d.mkdir()
+    (d / "a.yml").write_text(_rule_yaml(_UUID_A), encoding="utf-8")
+    (d / "leak.yml").symlink_to(outside / "b.yml")
+    provider = LocalFilesProvider(
+        ProviderConfig(name="file", kind=ProviderKind.LOCAL_FILES, options={"directory": str(d)})
+    )
+
+    docs = await provider.fetch()
+
+    assert [doc.id for doc in docs] == [_UUID_A]
+
+
 async def test_local_files_provider_since_filter(tmp_path):
     d = tmp_path / "import"
     d.mkdir()

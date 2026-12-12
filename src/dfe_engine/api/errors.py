@@ -350,6 +350,14 @@ def install_exception_handlers(app: FastAPI) -> None:
     async def resource_not_found(_request: Request, _exc: ResourceNotFoundError):
         return _answer(404, ErrorCode.NOT_FOUND, "The resource does not exist")
 
+    # A request body nested past the interpreter's stack, met by whichever walk reaches it first.
+    @app.exception_handler(RecursionError)
+    async def nested_too_deep(request: Request, _exc: RecursionError):
+        message = "The request is nested too deeply"
+        if is_scim(request):
+            return scim_error(422, message)
+        return _answer(422, ErrorCode.VALIDATION_ERROR, message)
+
     # Registered here, not by scalo, so a SCIM client gets the RFC 7644 envelope.
     @app.exception_handler(Exception)
     async def unhandled(request: Request, exc: Exception):
