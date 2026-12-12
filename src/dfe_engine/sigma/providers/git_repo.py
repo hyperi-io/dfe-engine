@@ -34,7 +34,7 @@ from dfe_engine.gitops.dulwich_auth import (
     scrub_remote_credentials,
 )
 
-from .base import ProviderConfig, SigmaProvider, SigmaRuleDoc, modified_since, parse_sigma_yaml
+from .base import ProviderConfig, SigmaProvider, SigmaRuleDoc, modified_since, parse_sigma_file
 
 
 class GitRepoProvider(SigmaProvider):
@@ -153,15 +153,9 @@ class GitRepoProvider(SigmaProvider):
             # A symlink in the repo can point anywhere on the engine's disk, so it is never followed.
             if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(clone):
                 continue
-            try:
-                text = path.read_text(encoding="utf-8")
-            except OSError as exc:
-                warnings.append(f"read failed {path}: {exc}")
-                continue
-            source_ref = str(path.relative_to(clone))
-            parsed, warns = parse_sigma_yaml(text, self.origin, source_ref)
+            parsed, warns = parse_sigma_file(path, self.origin, str(path.relative_to(clone)))
             docs.extend(parsed)
-            warnings.extend(f"{source_ref}: {w}" for w in warns)
+            warnings.extend(warns)
         if since is not None:
             docs = [d for d in docs if modified_since(d, since)]
         self.last_warnings = warnings
