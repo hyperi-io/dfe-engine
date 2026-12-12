@@ -20,7 +20,7 @@ from typing import override
 
 from scalo.logger import logger
 
-from .base import ProviderConfig, SigmaProvider, SigmaRuleDoc, modified_since, parse_sigma_yaml
+from .base import ProviderConfig, SigmaProvider, SigmaRuleDoc, modified_since, parse_sigma_file
 
 
 class LocalFilesProvider(SigmaProvider):
@@ -56,15 +56,9 @@ class LocalFilesProvider(SigmaProvider):
             # A symlink can point anywhere on the engine's disk, so it is never followed.
             if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root):
                 continue
-            try:
-                text = path.read_text(encoding="utf-8")
-            except OSError as exc:
-                warnings.append(f"read failed {path}: {exc}")
-                continue
-            source_ref = str(path.relative_to(directory))
-            parsed, warns = parse_sigma_yaml(text, self.origin, source_ref)
+            parsed, warns = parse_sigma_file(path, self.origin, str(path.relative_to(directory)))
             docs.extend(parsed)
-            warnings.extend(f"{source_ref}: {w}" for w in warns)
+            warnings.extend(warns)
         if since is not None:
             docs = [d for d in docs if modified_since(d, since)]
         self.last_warnings = warnings

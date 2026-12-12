@@ -164,6 +164,31 @@ async def test_local_files_provider_since_filter(tmp_path):
     assert {doc.id for doc in docs} == {_UUID_B}
 
 
+_UNPARSEABLE = [
+    pytest.param(b"title: [unclosed\n", "ParserError", id="malformed-yaml"),
+    pytest.param(b"a: " + b"[" * 20000 + b"]" * 20000 + b"\n", "RecursionError", id="deep-nest"),
+    pytest.param(b"title: \xff\xfe bad\n", "UnicodeDecodeError", id="not-utf8"),
+]
+
+
+@pytest.mark.parametrize(("content", "error"), _UNPARSEABLE)
+async def test_a_bad_file_is_skipped_and_the_rest_still_load(tmp_path, content, error):
+    d = tmp_path / "import"
+    d.mkdir()
+    (d / "a.yml").write_text(_rule_yaml(_UUID_A), encoding="utf-8")
+    (d / "bad.yml").write_bytes(content)
+    (d / "c.yml").write_text(_rule_yaml(_UUID_B), encoding="utf-8")
+    provider = LocalFilesProvider(
+        ProviderConfig(name="file", kind=ProviderKind.LOCAL_FILES, options={"directory": str(d)})
+    )
+
+    docs = await provider.fetch()
+
+    assert {doc.id for doc in docs} == {_UUID_A, _UUID_B}
+    assert [w.split(",")[0] for w in provider.last_warnings] == ["bad.yml: skipped"]
+    assert error in provider.last_warnings[0]
+
+
 async def test_local_files_provider_missing_dir_is_empty(tmp_path):
     provider = LocalFilesProvider(
         ProviderConfig(
@@ -194,6 +219,26 @@ async def test_git_repo_provider_clones_and_scans(tmp_path):
     docs = await provider.fetch()
     assert [doc.id for doc in docs] == [_UUID_A]
     assert docs[0].source_ref.startswith("rules/")
+
+
+async def test_a_bad_file_in_the_repo_does_not_abort_the_sync(tmp_path):
+    repo = tmp_path / "src"
+    branch = _make_git_repo(
+        repo, {"rules/a.yml": _rule_yaml(_UUID_A), "rules/bad.yml": "title: [unclosed\n"}
+    )
+    provider = GitRepoProvider(
+        ProviderConfig(
+            name="localrepo",
+            kind=ProviderKind.GIT_REPO,
+            options={"url": str(repo), "branch": branch, "subdir": "rules"},
+        ),
+        work_dir=tmp_path / "cache",
+    )
+
+    docs = await provider.fetch()
+
+    assert [doc.id for doc in docs] == [_UUID_A]
+    assert provider.last_warnings[0].startswith("rules/bad.yml: skipped, ParserError")
 
 
 @pytest.mark.parametrize(

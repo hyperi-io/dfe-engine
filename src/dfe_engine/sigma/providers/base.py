@@ -24,8 +24,10 @@ the provider config holds only a secret PATH, never a secret value.
 import abc
 from datetime import date, datetime
 from enum import Enum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import yaml
 from pydantic import BaseModel, Field, model_validator
 from scalo.logger import logger
 from sigma.collection import SigmaCollection
@@ -156,6 +158,17 @@ def parse_sigma_yaml(
     """
     collection = SigmaCollection.from_yaml(text, collect_errors=True, resolve_references=False)
     return docs_from_collection(collection, origin, source_ref)
+
+
+def parse_sigma_file(
+    path: Path, origin: str, source_ref: str
+) -> tuple[list[SigmaRuleDoc], list[str]]:
+    """Read and parse one rule file, skipping with a warning a file that won't read or parse."""
+    try:
+        parsed, warns = parse_sigma_yaml(path.read_text(encoding="utf-8"), origin, source_ref)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, RecursionError) as exc:
+        return [], [f"{source_ref}: skipped, {type(exc).__name__}: {str(exc)[:200]}"]
+    return parsed, [f"{source_ref}: {w}" for w in warns]
 
 
 def parse_sigma_dicts(
