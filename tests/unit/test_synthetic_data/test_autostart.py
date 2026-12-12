@@ -14,7 +14,7 @@ from dfe_engine.schema.schema_loader import _resolve_package_schemas_root
 from dfe_engine.settings import DFESettings, SyntheticDataSettings
 from dfe_engine.synthetic_data.autostart import run_standing_stream, start_autostart
 from dfe_engine.synthetic_data.credential import StreamCredential
-from dfe_engine.synthetic_data.models import StreamRequest
+from dfe_engine.synthetic_data.models import StreamRequest, SyntheticDataError
 from dfe_engine.synthetic_data.service import SyntheticDataService, own_receiver_hosts
 from tests.unit.test_synthetic_data.factories import make_stream_credential
 
@@ -71,6 +71,43 @@ _OWN = "https://receiver.dfe.example/ingest"
 )
 def test_the_credential_goes_only_to_the_own_receiver(settings, url, presents):
     assert service(**settings).presents_credential(url) is presents
+
+
+@needs_packs
+@pytest.mark.parametrize(
+    ("settings", "url", "refused"),
+    [
+        ({}, "http://127.0.0.1:9/ingest", True),
+        ({}, "http://[::1]:9/ingest", True),
+        ({}, "http://localhost:9/ingest", True),
+        ({}, "http://0.0.0.0:9/ingest", True),
+        ({}, "http://169.254.169.254/latest/meta-data/", True),
+        ({}, "http://metadata.google.internal/computeMetadata/v1/", True),
+        ({"autostart_receiver_url": _OWN}, "http://127.0.0.1:9/ingest", True),
+        ({}, "http://10.1.2.3:8080/ingest", False),
+        ({"allowed_receiver_hosts": "127.0.0.1"}, "http://127.0.0.1:9/ingest", False),
+        ({"autostart_receiver_url": "http://localhost:8080/"}, "http://localhost:9/", False),
+    ],
+    ids=[
+        "loopback_v4",
+        "loopback_v6",
+        "localhost",
+        "unspecified",
+        "link_local_metadata",
+        "metadata_name",
+        "loopback_beside_another_own_host",
+        "private_address",
+        "listed_loopback",
+        "autostart_loopback",
+    ],
+)
+def test_a_receiver_the_caller_chose_is_confined(settings, url, refused):
+    request = StreamRequest(schema="meta/syslog", count=1, receiver_url=url)
+    if refused:
+        with pytest.raises(SyntheticDataError, match="blocked"):
+            service(**settings).validate_stream(request)
+    else:
+        service(**settings).validate_stream(request)
 
 
 _IN_CLUSTER = {
@@ -177,7 +214,7 @@ class TestStartAutostart:
             autostart_schemas="meta/nonexistent, meta/syslog",
             autostart_receiver_url="http://127.0.0.1:9/ingest",
         )
-        tasks = start_autostart(service(), settings)
+        tasks = start_autostart(SyntheticDataService(settings), settings)
         try:
             assert len(tasks) == 1
             assert tasks[0].get_name() == "synthetic-autostart:meta/syslog"
@@ -191,7 +228,7 @@ class TestStartAutostart:
             autostart_schemas="meta/syslog",
             autostart_receiver_url="http://127.0.0.1:9/ingest",
         )
-        tasks = start_autostart(service(), settings)
+        tasks = start_autostart(SyntheticDataService(settings), settings)
         await asyncio.sleep(0.2)
         for task in tasks:
             task.cancel()

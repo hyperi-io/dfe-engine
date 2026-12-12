@@ -147,12 +147,14 @@ async def start_stream(
     ``synthetic_data.autostart_receiver_url`` or one of ``allowed_receiver_hosts``, over
     http or https) presents the engine's own ingest credential, minted for the primary
     org on the first such stream, unless the request's ``headers`` carry an
-    ``Authorization``. Any other host gets no engine credential, whatever the scheme.
+    ``Authorization``. Any other host gets no engine credential, whatever the scheme,
+    and is refused when it is or resolves to a loopback, link-local, unspecified,
+    multicast or reserved address.
     """
     service = _service(request)
     try:
         # Fail fast on a bad request rather than burying it in a task.
-        service.validate_stream(body)
+        await run_blocking(functools.partial(service.validate_stream, body))
     except SyntheticDataError as exc:
         raise _bad_request(exc) from exc
 

@@ -59,6 +59,14 @@ def receiver() -> Iterator[tuple[str, list[str]]]:
     server.server_close()
 
 
+@pytest.fixture
+def loopback_is_own(app, client) -> None:
+    """Name loopback as this deployment's receiver, as a local stack does."""
+    app.state.synthetic_data = SyntheticDataService(
+        SyntheticDataSettings(allowed_receiver_hosts="127.0.0.1")
+    )
+
+
 @needs_packs
 class TestPacks:
     def test_lists_reference_packs(self, client, admin_headers):
@@ -178,6 +186,7 @@ class TestLookalike:
 
 @needs_packs
 class TestStream:
+    @pytest.mark.usefixtures("loopback_is_own")
     def test_stream_degrades_on_unreachable_receiver(self, client, admin_headers):
         # Port 9 (discard) is closed - a real connection failure, no mocks.
         r = client.post(
@@ -205,22 +214,16 @@ class TestStream:
         [
             ({"allowed_receiver_hosts": "127.0.0.1"}, {}, "engine"),
             ({"autostart_receiver_url": "http://127.0.0.1:1/ingest"}, {}, "engine"),
-            ({}, {}, ""),
-            ({"autostart_receiver_url": "http://receiver.dfe.example/ingest"}, {}, ""),
             (
                 {"allowed_receiver_hosts": "127.0.0.1"},
                 {"Authorization": "Bearer mine"},
                 "Bearer mine",
             ),
-            ({}, {"Authorization": "Bearer mine"}, "Bearer mine"),
         ],
         ids=[
             "listed_receiver_over_http",
             "autostart_host_over_http",
-            "nothing_configured",
-            "foreign_receiver_over_http",
             "caller_auth_stands_on_own",
-            "caller_auth_stands_on_foreign",
         ],
     )
     def test_receiver_auth(self, admin_headers, app, client, receiver, own, sent, expected):
@@ -249,6 +252,29 @@ class TestStream:
         assert (r.json()["response"]["sent"], set(seen)) == (2, {expected})
 
     @pytest.mark.parametrize(
+        ("own", "sent"),
+        [
+            ({}, {}),
+            ({"autostart_receiver_url": "http://receiver.dfe.example/ingest"}, {}),
+            ({}, {"Authorization": "Bearer mine"}),
+        ],
+        ids=["nothing_configured", "another_host_is_own", "caller_auth_on_foreign"],
+    )
+    def test_a_loopback_receiver_the_operator_did_not_name_is_refused(
+        self, admin_headers, app, client, receiver, own, sent
+    ):
+        url, seen = receiver
+        name_your_org(app=app)
+        app.state.synthetic_data = SyntheticDataService(SyntheticDataSettings(**own))
+        r = client.post(
+            "/api/v1/synthetic-data/stream",
+            json={"count": 1, "headers": sent, "receiver_url": url, "schema": "meta/syslog"},
+            headers=admin_headers,
+        )
+        held = app.state.org_registry.ingest_credentials.get(SYNTHETIC_DATA_CREDENTIAL)
+        assert (r.status_code, "blocked" in r.text, seen, held) == (400, True, [], None)
+
+    @pytest.mark.parametrize(
         ("named", "minted"),
         [(True, True), (False, False)],
         ids=["engine_credential_minted", "no_primary_org"],
@@ -275,6 +301,7 @@ class TestStream:
         held = app.state.org_registry.ingest_credentials.get(SYNTHETIC_DATA_CREDENTIAL)
         assert (r.status_code, held is not None) == (202, minted)
 
+    @pytest.mark.usefixtures("loopback_is_own")
     def test_stream_task_is_pollable_and_listed(self, client, admin_headers):
         submit = client.post(
             "/api/v1/synthetic-data/stream",
@@ -337,6 +364,7 @@ class TestStream:
         )
         assert r.status_code == 400
 
+    @pytest.mark.usefixtures("loopback_is_own")
     def test_concurrent_stream_cap_enforced(self, client, admin_headers):
         # Long low-rate streams stay RUNNING. The default cap is 3.
         started = []
@@ -383,6 +411,7 @@ class TestStream:
 
 
 @needs_packs
+@pytest.mark.usefixtures("loopback_is_own")
 def test_a_submission_past_the_task_cap_is_429(client, admin_headers):
     """The task manager's own cap, not the stream cap, refuses the second stream."""
     from dfe_engine.api.task_manager import TaskManager
