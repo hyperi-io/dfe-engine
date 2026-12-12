@@ -998,7 +998,7 @@ class GitopsRepo:
         # the real bound four times the timeout.
         manager.connection_pool_kw["retries"] = False
         # dulwich returns its auth wrapper only for auth callbacks, and none are passed here.
-        return manager  # ty: ignore[invalid-return-type]
+        return manager  # ty: ignore[invalid-explicit-return]
 
     def refresh(self) -> bool:
         """Take the remote's head when it has moved. Returns whether this clone moved.

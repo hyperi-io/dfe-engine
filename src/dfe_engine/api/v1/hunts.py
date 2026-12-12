@@ -453,7 +453,7 @@ class HuntDetailResponse(_HuntConfigFields):
     """Full hunt configuration returned from GET/create/update."""
 
     name: str = Field(description="Hunt file name (YAML stem)")
-    display_name: str = Field(description="Resolved human-readable label")  # ty: ignore[invalid-mutable-override]  # the response model narrows the field, never writes it
+    display_name: str = Field(description="Resolved human-readable label")  # ty: ignore[incompatible-mutable-override]  # the response model narrows the field, never writes it
     enabled: bool = Field(
         default=True,
         description=(

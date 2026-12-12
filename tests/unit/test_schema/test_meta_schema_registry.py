@@ -355,7 +355,7 @@ class TestSchemaRegistryCoverage:
         def yaml_path_with_stat_failure(table: str) -> Path:
             path = orig_yaml_path(table)
             if table == "stat/break":
-                return _StatDeniedPath(path)  # ty: ignore[invalid-return-type]  # a stand-in path whose stat is refused
+                return _StatDeniedPath(path)  # ty: ignore[invalid-explicit-return]  # a stand-in path whose stat is refused
             return path
 
         monkeypatch.setattr(registry, "_yaml_path", yaml_path_with_stat_failure)

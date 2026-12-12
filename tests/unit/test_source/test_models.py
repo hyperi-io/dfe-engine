@@ -1742,7 +1742,7 @@ class TestSourceVersioning:
             versions={},
         )
         with pytest.raises(ValueError, match="at least one"):
-            Source._validate_versions_and_display_name(src)  # ty: ignore[call-non-callable]  # pydantic leaves the validator callable on the built class
+            Source._validate_versions_and_display_name(src)  # ty: ignore[not-callable]  # pydantic leaves the validator callable on the built class
 
     def test_version_lookup_unknown_id(self):
         with pytest.raises(ValueError, match=r"Source version '9\.9\.9' is not defined"):
