@@ -94,6 +94,8 @@ interface Page<T> {
 
 Query parameters: `page_size` (0 or absent is 50, above 1000 is cut to 1000), `page_token` (the previous `next_page_token`), `skip`, and `order_by` (`"display_name desc, name"`) on a list that sorts. A list's own filters, such as `search`, are bound into the token, so change them and start again from the first page.
 
+Each list operation's `x-scalo.list` block in `openapi.json` says what it takes: the `order_by` fields and default, the `search` fields, and the `page_size` default and cap. Sortable lists get `<OperationId>OrderField` and `<OperationId>OrderBy` schemas, such as `SourcesListOrderField`, and filters with a fixed set of values are enums. Build list controls from the generated types, and an option the engine rejects fails `tsc`.
+
 ```typescript
 const { data, fetchNextPage } = useInfiniteQuery({
   queryKey: ['sources'],

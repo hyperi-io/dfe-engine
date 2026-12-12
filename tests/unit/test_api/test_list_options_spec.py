@@ -67,11 +67,10 @@ def _operations(spec: dict):
                 yield method, path, operation
 
 
-def _query_parameter(operation: dict, name: str) -> dict | None:
-    return next(
-        (p for p in operation.get("parameters", []) if p["in"] == "query" and p["name"] == name),
-        None,
-    )
+def _query_parameter(operation: dict, name: str) -> dict:
+    found = [p for p in operation.get("parameters", []) if p["in"] == "query" and p["name"] == name]
+    assert found, f"no query parameter {name!r}"
+    return found[0]
 
 
 @pytest.mark.parametrize("operation_id", sorted(SEARCHABLE_LISTS))
@@ -84,7 +83,7 @@ def test_a_list_route_publishes_its_search_and_sort_options(spec, operation_id):
     assert operation["operationId"] == operation_id
     assert set(options["search"]["fields"]) == search_fields
     assert options["search"]["param"] == "search"
-    assert _query_parameter(operation, "search") is not None
+    _query_parameter(operation, "search")
     assert options["page_size"]["over_max"] == "capped"
     assert options["skip"] is True
 
@@ -100,7 +99,9 @@ def test_every_list_operation_carries_x_scalo_list(spec):
     missing = [
         operation["operationId"]
         for method, _path, operation in _operations(spec)
-        if _query_parameter(operation, "page_size") is not None
+        if any(
+            p["in"] == "query" and p["name"] == "page_size" for p in operation.get("parameters", [])
+        )
         and "list" not in operation.get(EXTENSION, {})
     ]
 
