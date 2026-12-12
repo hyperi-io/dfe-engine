@@ -267,6 +267,10 @@ class GitopsDivergedError(GitopsRemoteError):
         self.remote = remote
 
 
+class GitopsPathEscapeError(ValueError):
+    """A write's directory resolves, through a committed symlink, outside the checkout."""
+
+
 class GitopsHeadMovedError(Exception):
     """A conditional write found the deploy repo's head moved off the revision it was made on.
 
@@ -1609,11 +1613,24 @@ class GitopsRepo:
         artifacts: Mapping[str, str | bytes],
         deletions: list[str] | None,
     ) -> list[str]:
-        """Write and stage the artifacts, and stage the removals. Returns the paths touched."""
+        """Write and stage the artifacts, and stage the removals. Returns the paths touched.
+
+        A checkout writes a committed symlink as a real link, so a write would follow
+        one onto the engine's own volume. A linked file is replaced by the written one,
+        and a linked directory leading outside the checkout is refused.
+
+        Raises:
+            GitopsPathEscapeError: An artifact's directory resolves outside the checkout.
+        """
+        root = self._path.resolve()
         written: list[str] = []
         for rel, content in sorted(artifacts.items()):
             target = self._path / rel
+            if not target.parent.resolve().is_relative_to(root):
+                raise GitopsPathEscapeError(f"{rel} is written through a link out of the repo")
             target.parent.mkdir(parents=True, exist_ok=True)
+            if target.is_symlink():
+                target.unlink()
             if isinstance(content, bytes):
                 target.write_bytes(content)
             else:

@@ -210,6 +210,14 @@ class GitCrud:
     def _file(self, cls: ResourceClass, name: str) -> Path:
         return self._repo.path / self._rel(cls, name)
 
+    def _readable(self, path: Path) -> bool:
+        """Whether *path* is a file that, symlinks resolved, stays inside the checkout.
+
+        A checkout writes a committed symlink as a real link, so without this a
+        resource file linked to the engine's own volume would be read as that file.
+        """
+        return path.is_file() and path.resolve().is_relative_to(self._repo.path.resolve())
+
     def check(self, cls_name: str, name: str, doc: dict) -> None:
         """Run the class's own ``check`` on a doc about to be written, where it names one.
 
@@ -292,7 +300,9 @@ class GitCrud:
             if not directory.is_dir():
                 return []
             if cls.is_bundle:
-                return sorted(p.name for p in directory.iterdir() if (p / cls.manifest).is_file())
+                return sorted(
+                    p.name for p in directory.iterdir() if self._readable(p / cls.manifest)
+                )
             n = len(cls.suffix)
             # A nested class keeps its resources in a tree, so the name a caller
             # reads back is the path from the class directory, not the filename.
@@ -300,7 +310,7 @@ class GitCrud:
             return sorted(
                 p.relative_to(directory).as_posix()[:-n]
                 for p in directory.glob(pattern)
-                if p.is_file()
+                if self._readable(p)
             )
 
     def get(self, cls_name: str, name: str) -> dict:
@@ -312,7 +322,7 @@ class GitCrud:
     def _read_doc(self, cls: ResourceClass, name: str) -> dict:
         """Load a resource's YAML doc off the working tree. Caller holds the guard."""
         f = self._file(cls, name)
-        if not f.is_file():
+        if not self._readable(f):
             raise ResourceNotFoundError(self._rel(cls, name))
         return yaml_load(f) or {}
 
@@ -365,7 +375,7 @@ class GitCrud:
         # One guard over both, so the doc handed back is the one at that head.
         with self.reading():
             head = self._repo.head_revision()
-            current = self._read_doc(cls, name) if self._file(cls, name).is_file() else {}
+            current = self._read_doc(cls, name) if self._readable(self._file(cls, name)) else {}
         return ConcurrencyConflictError(cls_name, name, current, head)
 
     def _publish(
@@ -536,7 +546,7 @@ class GitCrud:
         # The doc is read before it is written, so a stale tree here writes back a
         # resource another replica's doc has moved on from.
         with self.reading():
-            doc = self._read_doc(cls, name) if self._file(cls, name).is_file() else {}
+            doc = self._read_doc(cls, name) if self._readable(self._file(cls, name)) else {}
         _set_path(doc, dotpath, value)
         msg = message or f"{cls.name}({name}): set {dotpath} by {actor}"
         rel = self._rel(cls, name)
