@@ -20,7 +20,7 @@ from dfe_engine.gitcrud import (
     flatten,
 )
 from dfe_engine.gitcrud.commit_policy import CommitPolicyError
-from dfe_engine.gitops.repo import GitopsRepo
+from dfe_engine.gitops.repo import GitopsPathEscapeError, GitopsRepo
 
 
 @pytest.fixture
@@ -123,6 +123,54 @@ def test_vars_flattens_a_resource(crud):
 def test_get_missing_raises(crud):
     with pytest.raises(ResourceNotFoundError):
         crud.get("helmvars", "nope")
+
+
+@pytest.fixture
+def linked(crud, tmp_path):
+    """A checkout holding a resource linked outside it, one linked inside, and the outside file."""
+    crud.put("helmvars", "real", {"a": 1}, actor="x")
+    outside = tmp_path / "engine-volume.yaml"
+    outside.write_text("secret: hunter2\n")
+    values = crud.repo_path / "values"
+    (values / "leak.yaml").symlink_to(outside)
+    (values / "alias.yaml").symlink_to(values / "real.yaml")
+    return crud, outside
+
+
+def test_a_resource_linked_outside_the_checkout_is_never_read(linked):
+    crud, _ = linked
+
+    assert crud.list("helmvars") == ["alias", "real"]
+    assert crud.get("helmvars", "alias") == {"a": 1}
+    with pytest.raises(ResourceNotFoundError):
+        crud.get("helmvars", "leak")
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        pytest.param(lambda c: c.put("helmvars", "leak", {"b": 2}, actor="x"), id="put"),
+        pytest.param(lambda c: c.set_key("helmvars", "leak", "b", 2, actor="x"), id="set_key"),
+    ],
+)
+def test_a_write_replaces_a_link_rather_than_writing_through_it(linked, write):
+    crud, outside = linked
+
+    write(crud)
+
+    assert outside.read_text() == "secret: hunter2\n"
+    assert not (crud.repo_path / "values" / "leak.yaml").is_symlink()
+    assert crud.get("helmvars", "leak") == {"b": 2}
+
+
+def test_a_write_under_a_directory_linked_outside_is_refused(crud, tmp_path):
+    outside = tmp_path / "engine-dir"
+    outside.mkdir()
+    (crud.repo_path / "governance").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(GitopsPathEscapeError):
+        crud.put("governance", "role-admin", {"a": 1}, actor="x")
+    assert list(outside.iterdir()) == []
 
 
 def test_delete_removes_resource(crud):
