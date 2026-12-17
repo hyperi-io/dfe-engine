@@ -36,7 +36,7 @@ from scalo.http import AsyncHttpClient
 from dfe_engine.api import init_scalo_logger
 
 init_scalo_logger("dfe-test", otel_tracing=False)
-from scalo.logger import logger
+from scalo.logger import flush, logger
 
 
 class Directory(http.server.BaseHTTPRequestHandler):
@@ -65,7 +65,7 @@ async def lookups():
 
 asyncio.run(lookups())
 logger.info("{_PROBE}")
-logger.complete()
+flush()
 server.shutdown()
 """
 
