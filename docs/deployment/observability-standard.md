@@ -98,8 +98,11 @@ The daemonset reads container stdout and forwards it to the gateway, which takes
 
 | Deployment | Collector | Database | Set by |
 | --- | --- | --- | --- |
-| Kubernetes (dfe-infra) | `otel-collector` gateway and daemonset, in the `otel` namespace | `dfe` | `clickhouse.database` in `argocd/values/common.yaml` |
-| Docker (dfe-docker) | the bundled `otel-collector`, on a profile that declares `otel` or with `DFE_OTEL_ENABLED=true` | `dfe` | `DFE_OTEL_DATABASE` |
+| Kubernetes (dfe-infra) | `otel-collector` gateway and daemonset | `dfe` | `clickhouse.database` |
+| Docker (dfe-docker) | the bundled `otel-collector` | `dfe` | `DFE_OTEL_DATABASE` |
+
+- Kubernetes: the collector runs in the `otel` namespace, and `clickhouse.database` is in `argocd/values/common.yaml`.
+- Docker: the collector runs on a profile that declares `otel`, or with `DFE_OTEL_ENABLED=true`.
 
 Both write `dfe.otel_*` by default, not dfe-hyperdx's `default` database. dfe-schemas declares the tables and dfe-engine applies them at its startup. The collector runs with `create_schema: false`, so it inserts and creates nothing.
 
@@ -111,10 +114,14 @@ On Kubernetes the gateway reads ClickHouse system tables as well, the Kubernetes
 
 | `telemetry.mode` | Apps export to | Override |
 | --- | --- | --- |
-| `hyperdx` (default) | the stack's collector, `<project>-otel-collector-gateway.otel.svc.cluster.local:4317` | `telemetry.hyperdxEndpoint`, or `telemetry.collectorNamespace` for the namespace |
-| `receiver` | `dfe-receiver.<release namespace>.svc.cluster.local:4317` | `telemetry.receiverEndpoint` |
-| `external` | the deployer's OTLP backend | `telemetry.externalEndpoint`, empty by default |
-| `prometheus` | nothing, apps are scraped instead | none |
+| `hyperdx` (default) | the stack's collector gateway | `telemetry.hyperdxEndpoint` |
+| `receiver` | `dfe-receiver` on port 4317 | `telemetry.receiverEndpoint` |
+| `external` | the deployer's OTLP backend | `telemetry.externalEndpoint` |
+| `prometheus` | nothing, apps are scraped instead | - |
+
+- `hyperdx`: the gateway is `<project>-otel-collector-gateway.otel.svc.cluster.local:4317`. `telemetry.collectorNamespace` sets the namespace.
+- `receiver`: the endpoint is `dfe-receiver.<release namespace>.svc.cluster.local:4317`.
+- `external`: `telemetry.externalEndpoint` is empty by default.
 
 An app with an empty endpoint exports nothing over OTLP. `external` with no `externalEndpoint` resolves to one and renders, so it exports nothing with no error.
 
@@ -137,13 +144,13 @@ Stdout is the log path, so an app needs no OTLP logging SDK to reach `otel_logs`
 
 The infra provider's logs are a second feed into the same otel tables, off the DFE ingest path. The cluster annotation `dfe.hyperi.io/provider_logs_flavour` picks the receiver, run in a separate collector so a failed receiver restarts alone:
 
-| Flavour | Receiver and source |
-|---|---|
-| `none` (default) | nothing renders |
-| `aws` | `aws_cloudwatch`, polling the EKS audit and CloudTrail log groups |
-| `azure` | `azure_event_hub`, fed by a diagnostic setting |
-| `gcp` | `googlecloudpubsub`, fed by a log sink into a Pub/Sub subscription |
-| `rancher` | `filelog` on the control-plane nodes, reading the kube-apiserver audit log |
+| Flavour | Receiver | Source |
+| --- | --- | --- |
+| `none` (default) | - | nothing renders |
+| `aws` | `aws_cloudwatch` | the EKS audit and CloudTrail log groups, polled |
+| `azure` | `azure_event_hub` | fed by a diagnostic setting |
+| `gcp` | `googlecloudpubsub` | a log sink into a Pub/Sub subscription |
+| `rancher` | `filelog` | the kube-apiserver audit log on the control-plane nodes |
 
 ## Metrics, traces and identity
 
@@ -162,12 +169,12 @@ The runner has no HTTP listener, so nothing scrapes it. It pushes on the OTLP en
 | Metric | Labels | Counts or records |
 |---|---|---|
 | `dfe_hunt_runs_total` | `hunt_id`, `outcome` | runs |
-| `dfe_hunt_run_duration_seconds` | | run time |
-| `dfe_hunt_rows_written_total` | | rows written |
-| `dfe_hunt_overruns_total` | | runs that overran their interval |
+| `dfe_hunt_run_duration_seconds` | - | run time |
+| `dfe_hunt_rows_written_total` | - | rows written |
+| `dfe_hunt_overruns_total` | - | runs that overran their interval |
 | `dfe_hunt_claims_total` | `hunt_id`, `outcome` | fire claims |
-| `dfe_hunt_backlog` | | due fires |
-| `dfe_hunt_tick_duration_seconds` | | poll time |
+| `dfe_hunt_backlog` | - | due fires |
+| `dfe_hunt_tick_duration_seconds` | - | poll time |
 | `dfe_hunt_clickhouse_unavailable_total` | `stage`, `reason` | ClickHouse outages |
 | `dfe_hunt_fire_failures_total` | `hunt_id`, `reason` | failed fires |
 | `dfe_hunt_fires_held_total` | `hunt_id` | fires held after a failure |
@@ -176,36 +183,7 @@ The runner has no HTTP listener, so nothing scrapes it. It pushes on the OTLP en
 
 A ClickHouse the runner cannot use never ends the process. At startup an outage (`reason=connection`), a refused login (`reason=authentication`, the runner's user not made yet) or a full server (`reason=capacity`) is retried on the `clickhouse.resilience` back-off, jittered and with no budget, and a tick that hits one is skipped until the next poll. Each adds 1 to `dfe_hunt_clickhouse_unavailable_total` with `stage` `connect` or `tick`, and the outage logs one WARN line when it starts.
 
-## Failed fires and the detection cap
-
-A fire that fails holds its watermark, so the same fire stays due. The runner retries `hunts.failure_backoff_initial_seconds` (default 30, env `DFE_ENGINE_HUNTS_FAILURE_BACKOFF_INITIAL_SECONDS`) after the first failure, doubling to `hunts.failure_backoff_max_seconds` (default 600, env `DFE_ENGINE_HUNTS_FAILURE_BACKOFF_MAX_SECONDS`), jittered. The failure's `reason` is the ClickHouse error category (`not_found` for a missing table) or the hunt's refusal (`empty_query`, which one refused rule gives as well, `no_customers`, `unknown_customers`). It logs one line when it starts, again when its cause changes and every `hunts.failure_reminder_seconds` (default 3600, env `DFE_ENGINE_HUNTS_FAILURE_REMINDER_SECONDS`) for as long as it lasts, then one INFO line when the hunt runs again. A missing table logs at WARN, since the hunt runs once the table exists, and any other cause at ERROR. An operator's run-now request goes through the wait once. It stays queued until a fire succeeds, and each failed attempt lists in the hunt's executions with its error.
-
-`hunts.measure_fire_cost` (default off, env `DFE_ENGINE_HUNTS_MEASURE_FIRE_COST`) runs the detection guard's alert-volume preview after every fire and stores it on the fire's execution row. It costs one count per compiled rule inside the fire's lease, so a fire with it off records no estimate.
-
-A rule compiled into a hunt writes at most `hunts.max_detections_per_run` detection rows per run (default 1000, env `DFE_ENGINE_HUNTS_MAX_DETECTIONS_PER_RUN`), cut to `hunts.max_detections_per_run_ceiling` (default 10000, env `DFE_ENGINE_HUNTS_MAX_DETECTIONS_PER_RUN_CEILING`). A rule that matches more writes the cap plus one summary row: nil `matched_uuid`, `_json` of `{"dfe_capped": true, "matched": N, "written": cap, "rule_id": ...}`, and an `_org_id` when every match shares one, else none. The run logs one WARN line with the counts.
-
-The watermark advances and the run records as `completed`, so the same flood is not re-run whole next fire. The next fire's overlap re-reads the end of it, and writes up to the cap again from the matches the cap left out there. A hunt with a direct `query` rather than `rules` runs uncapped, and says so in an INFO line each time its specs load.
-
-## Late rows: the safe horizon and the overlap
-
-A row with its `_timestamp_load` inside a fire's window, but not yet on the replica the hunt reads, is otherwise never matched. Two layers stop that, both on by default.
-
-The safe horizon is the newest `_timestamp_load` every replica holds, and a hunt never reads past it. The runner reads it before claiming a fire, as the server clock less the largest `absolute_delay` in `system.replicas` over the hunt's source and detection tables, less a 10 s commit allowance. When the horizon is short of the fire, the fire stays due and unclaimed. A hunt held for `hunts.safe_horizon_max_deferral_seconds` (default 300, cut to the hunt's interval, env `DFE_ENGINE_HUNTS_SAFE_HORIZON_MAX_DEFERRAL_SECONDS`), counted from the first poll it held across every fire since, runs anyway, logs one WARN line and records the horizon it ran short of, so the next fire re-reads from there. A read that fails holds the fire as unknown lag, timed on the runner's clock, and if the cap lets it run, the next fire re-reads its whole window. `hunts.safe_horizon` (env `DFE_ENGINE_HUNTS_SAFE_HORIZON`) turns the layer off.
-
-Each rule re-reads `hunts.window_overlap_seconds` before its watermark (default 120, at least 10, env `DFE_ENGINE_HUNTS_WINDOW_OVERLAP_SECONDS`) and leaves out every source row it detected before, keyed on hunt, rule and the matched row's `_uuid`. A row that becomes readable within the overlap plus the deferral cap is never missed, and a later one is. The dedupe reads the answering replica's detections, so a duplicate detection and notification is possible when the cap lets a fire run as that replica's detection table lags, and at no other time. A direct `query` cannot skip what it saw, so it reads no overlap.
-
-| Metric | Counts or records |
-|---|---|
-| `dfe_hunt_safe_horizon_deferrals_total` | polls that held a fire |
-| `dfe_hunt_safe_horizon_deferrals_per_fire` | polls a fire waited before it ran |
-| `dfe_hunt_safe_horizon_cap_reached_total` | fires the deferral cap let run short of the horizon |
-| `dfe_hunt_safe_horizon_seconds_behind` | lag at each read |
-| `dfe_hunt_safe_horizon_query_duration_seconds` | time of each read |
-| `dfe_hunt_safe_horizon_unreadable_total` | reads that failed |
-| `dfe_hunt_safe_horizon_cap_ran_with_target_lag_total` | capped fires run as the detection table lagged |
-| `dfe_hunt_overlap_rows_reread_total` | source rows re-read in the overlap |
-| `dfe_hunt_duplicates_skipped_total` | detections found in the read window |
-| `dfe_hunt_detection_latency_seconds` | a matched row's `_timestamp_load` to its detection's insert |
+The runner's failed-fire back-off, the detection cap and the late-row metrics are in [Hunt runner reliability](hunt-runner-reliability.md).
 
 ## Acceptance tests
 

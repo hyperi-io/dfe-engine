@@ -10,13 +10,16 @@ the network model. The system map is [../architecture.md](../architecture.md).
 The pages in this area:
 
 | Doc | Covers |
-|---|---|
+| --- | --- |
 | [backing-services.md](backing-services.md) | per-backend swap matrix |
-| [transports.md](transports.md) | profile x transport, the Kafka provider swap and receiver buffers |
-| [keda-scaling.md](keda-scaling.md) | CPU plus ScalingPressure via dfe-keda-shim, on by default for the ingest apps |
+| [transports.md](transports.md) | profile x transport, Kafka provider swap, receiver buffers |
+| [keda-scaling.md](keda-scaling.md) | CPU and ScalingPressure scaling via dfe-keda-shim |
 | [observability-standard.md](observability-standard.md) | one OTel destination, modes, log schema |
+| [hunt-runner-reliability.md](hunt-runner-reliability.md) | failed fires, the detection cap, late rows |
 | [supply-chain-pinning.md](supply-chain-pinning.md) | pick-latest-per-rules then SHA-pin |
 | [e2e-acceptance.md](e2e-acceptance.md) | the two sign-off scenarios (k8s + docker) |
+
+KEDA scaling is on by default for the ingest apps.
 
 ## Layered deployment model
 
@@ -110,8 +113,7 @@ flowchart LR
 
 *Figure 1. L4 Detail -- Deployment layers. Read each layer top to bottom, then the next layer to the right.* Up: [L2 Services -- dfe-engine](../architecture.md).
 
-Layer 0 is the platform baseline. The deployment assumes a bare cluster and nothing more. `bootstrap/bootstrap.sh` (in
-dfe-infra) lays down the baseline with a **detect-or-install** probe for every
+Layer 0 is the platform baseline. The deployment assumes a bare cluster and nothing more. dfe-infra `bootstrap/bootstrap.sh` lays down the baseline with a **detect-or-install** probe for every
 dependency: if a healthy controller and its CRDs are present, ADOPT it and create
 DFE's CRs alone. If absent, INSTALL a DFE-owned copy. Covered: a default
 StorageClass (local-path fallback), cert-manager, External Secrets, and Argo
@@ -159,12 +161,17 @@ Docker, and the rest are Kubernetes profiles selected by the cluster secret's
 `dfe.hyperi.io/profile`. Transport
 per tier: [transports.md](transports.md).
 
-| Tier | Platform | Transport | Kafka | Sizing | Fits |
-|------|----------|-----------|-------|--------|-------|
-| **dfe-docker** | Docker Compose (NOT k8s) | four profiles: `slim-grpc`, `slim-kafka`, `single-grpc`, `single-kafka` (the default) | per profile | minimal | SME / single-host, anything smaller than `slim` |
-| **slim** | k8s | gRPC (receiver->loader direct) | **no** | minimum-viable + safety | bare-minimum k8s. Smallest |
-| **single** | k8s | Kafka | **yes** (single broker) | reliability | one node of everything, with Kafka |
-| **scale** | k8s | Kafka | **yes** (multi-broker cluster) | reliability | everything clustered (ReplicatedMergeTree + dedicated Keeper) |
+| Tier | Platform | Transport | Kafka | Sizing |
+| --- | --- | --- | --- | --- |
+| dfe-docker | Docker Compose, not k8s | gRPC or Kafka, by profile | per profile | minimal |
+| slim | k8s | gRPC | no | minimum-viable and safety |
+| single | k8s | Kafka | yes (single broker) | reliability |
+| scale | k8s | Kafka | yes (multi-broker cluster) | reliability |
+
+- dfe-docker: four profiles, `slim-grpc`, `slim-kafka`, `single-grpc` and `single-kafka` (the default). It fits an SME, a single host, or anything smaller than `slim`.
+- slim: gRPC runs receiver to loader direct. It fits bare-minimum k8s and is the smallest k8s tier.
+- single: one node of everything, with Kafka.
+- scale: everything clustered, with ReplicatedMergeTree and a dedicated Keeper.
 
 A tier sets defaults, and a deployer overrides any single dial.
 
@@ -176,7 +183,7 @@ A tier sets defaults, and a deployer overrides any single dial.
 - `-` is refused on this tier.
 
 | Component | dfe-docker | slim | single | scale |
-|-----------|:---:|:---:|:---:|:---:|
+| --- | --- | --- | --- | --- |
 | dfe-engine (control plane) | on | on | on | on |
 | dfe-ui | on | on | on | on |
 | Observe (explore UI and self-telemetry view) | on | on | on | on |
@@ -285,14 +292,11 @@ cluster-secret annotations). Full swap matrix:
 - CGNAT `100.64.0.0/10` is reserved SOLELY for edge-VPN clients, never
   for DFE pod/service ranges. The opt-in edge-fleet VPN (culvert) carves its
   tunnel subnets out of it.
-- Receiver exposure is `exposure.groups.ingest`, defaulted in dfe-infra's
-  `argocd/values/common.yaml` and overridden in the deploy repo's
-  `infra/common.yaml`. Its `door` is one of three. `loadbalancer` (the
-  default) is a LoadBalancer Service for the receiver, rendered when
-  `allow` lists CIDRs and not otherwise. `gateway` is `receiver.{domain}` on the gateway.
-  `tunnel` is no public door, for a fleet that dials in over the edge VPN.
-  The receiver then talks to internal Kafka (ClusterIP, private), and
-  isolation is by NetworkPolicy.
+- Receiver exposure is `exposure.groups.ingest`. dfe-infra `argocd/values/common.yaml` sets the default and the deploy repo's `infra/common.yaml` overrides it. Its `door` is one of three:
+  - `loadbalancer` (the default) is a LoadBalancer Service for the receiver, rendered when `allow` lists CIDRs and not otherwise.
+  - `gateway` is `receiver.{domain}` on the gateway.
+  - `tunnel` is no public door, for a fleet that dials in over the edge VPN.
+- The receiver then talks to internal Kafka (ClusterIP, private), and isolation is by NetworkPolicy.
 - Engine ports: the API listens on 8000. Health (`/livez`, `/readyz`) and
   `/metrics` are on 9090, apart from the API traffic.
 
