@@ -99,7 +99,7 @@ flowchart LR
   style OUT fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
-*Figure 1. L3 Components -- Hunt runner. Alert destinations are outside DFE.* Up: [L2 Services -- dfe-engine](architecture.md). Down: none.
+*Figure 1. L3 Components -- Hunt runner. Alert destinations are outside DFE.* Up: [L2 Services -- dfe-engine](architecture.md). Down: [Hunt runner internals](hunt-runner-internals.md).
 
 ## How it works
 
@@ -137,6 +137,7 @@ flowchart LR
 
 ## Related
 
+- [Hunt runner internals](hunt-runner-internals.md): the claim, the run, the fire lifecycle and the coordination tables.
 - [Hunt-runner scaling](data-plane/hunt-runner-scaling.md): the leases, the schedule table and KEDA.
 - [Hunt schedule smoothing](data-plane/hunt-schedule-smoothing.md).
 - [How a hunt match reaches a person](data-plane/hunt-match-delivery.md).

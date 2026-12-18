@@ -320,7 +320,9 @@ The pages in this area:
 
 | Doc | Covers |
 |---|---|
-| [governed-ops-design.md](governed-ops-design.md) | GitCrud, the governance layer and curated actions |
+| [governed-ops-design.md](governed-ops-design.md) | GitCrud and the write path for helm vars |
+| [governed-ops-actions.md](governed-ops-actions.md) | curated actions, protected vars and action params |
+| [rbac-clickhouse.md](rbac-clickhouse.md) | the ClickHouse tier and tenant per identity |
 | [gitops-commit-standard.md](gitops-commit-standard.md) | machine-commit conventions for gitops repos |
 | [oidc-rbac-architecture.md](oidc-rbac-architecture.md) | OIDC and RBAC: the auth model, the two RBAC planes, the provider registry and adapters |
 | [oidc-provider-operations.md](oidc-provider-operations.md) | the OIDC provider management API and the infrastructure a deployment provides |
