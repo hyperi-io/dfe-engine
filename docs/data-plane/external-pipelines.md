@@ -115,11 +115,13 @@ An external transform takes none of `variant`, `mode`, `detect`, `config_file`, 
 
 ## Connecting your pipeline
 
-| | External origin | External transform |
-|---|---|---|
+The table gives what each kind of external pipeline reads, writes and joins.
+
+| - | External origin | External transform |
+| --- | --- | --- |
 | Your pipeline reads | nothing of DFE's | `<source>_land` |
 | Your pipeline writes | `<source>_land` | `<source>_load` |
-| Consumer group | none | `dfe-external-<source>` |
+| Consumer group | - | `dfe-external-<source>` |
 
 DFE creates both topics when the source deploys and removes them when it's deleted, the same as for any source ([topic-contract.md](topic-contract.md)). The group name is fixed rather than yours to choose. The engine reads that group's lag, and before it deletes a `_load` topic you've stopped writing, it checks the group has no live member and nothing left to read.
 
@@ -129,16 +131,22 @@ Set your consumer's `auto.offset.reset` to `earliest`. Most Kafka clients defaul
 
 `GET /api/v1/sources/{name}` carries a `connection` block for a source with either one. The DFE console shows it on the source.
 
+The table lists the `connection` fields. The list under it gives the detail for the long ones.
+
 | Field | What it is |
-|---|---|
+| --- | --- |
 | `role` | `origin` or `transform` |
 | `reads`, `writes` | The topics above |
 | `consumer_group` | `dfe-external-<source>` for a transform, null for an origin |
-| `bootstrap` | `kafka.external_bootstrap_servers`, the address a pipeline outside the deployment reaches the brokers on. Unset, it's `kafka.bootstrap_servers` |
-| `security_protocol`, `sasl_mechanism` | What the broker contract derives for this deployment's provider. On every DFE-owned broker that's SASL with SCRAM-SHA-512 |
+| `bootstrap` | The broker address a pipeline outside the deployment uses |
+| `security_protocol`, `sasl_mechanism` | What the broker contract derives |
 | `credential_ref` | Where you keep the credential, as you set it |
 | `org`, `allowed_org_ids`, `allowed_sources` | The tenant rule below |
-| `header_fields`, `sample_record` | The table under "Where to comply", and a record carrying every field |
+| `header_fields`, `sample_record` | Header fields, and a sample record |
+
+- `bootstrap` is `kafka.external_bootstrap_servers`, the address a pipeline outside the deployment reaches the brokers on. Unset, it's `kafka.bootstrap_servers`.
+- `security_protocol` and `sasl_mechanism` are what the broker contract derives for this deployment's provider. On every DFE-owned broker that's SASL with SCRAM-SHA-512.
+- `header_fields` is the table under "Where to comply". `sample_record` is a record carrying every field.
 
 You bring the Kafka principal and its credential. DFE never mints one, never reads one and never stores one. `credential_ref` is a pointer for whoever runs the pipeline: `vault:`, `bao:`, `openbao:`, `env:` or `file:`, such as `vault:kv/acme/kafka/vector`. Anything else is refused, so a pasted password never reaches the source definition, which is committed to git and returned on every read.
 
@@ -169,13 +177,21 @@ Both lists start empty. A tenant id takes no comma, control character or surroun
 
 Nothing makes your records carry the DFE common header. The loader fills in a missing field exactly as it does for any producer, so a bare record still lands. Each field you set yourself gets you something the default can't.
 
-| Field | Missing, the loader | Set, you get |
-|---|---|---|
-| `_timestamp` | reads `timestamp`, and takes the load time when it is not there | the event's time, so time-range queries and retention follow when it happened |
-| `_org_id` | reads `_org_id`, and lands the record in the source's org when it is not there | the source's org or one `allowed_org_ids` lists, which is how a provider lands each customer in that customer's org |
-| `_source` | reads `_source`, and takes the topic name, which is this source, when it is not there | this source or one `allowed_sources` lists, which picks the table |
-| `_tags` | reads `_tags`, then `tags`, then `meta`, then `metadata.tags`, and leaves it empty when none is there | tags a query or an alert can filter on without parsing the payload |
-| `_timestamp_received` | reads `_timestamp_received`, then `timestamp_received`, then `received_at`, and takes the load time when none is there | when your pipeline first saw the event, so you can measure the delay before DFE |
+The table gives what you get for each field you set. The list under it gives what the loader does when the field is missing.
+
+| Field | Set, you get |
+| --- | --- |
+| `_timestamp` | The event's time |
+| `_org_id` | The source's org, or one `allowed_org_ids` lists |
+| `_source` | This source, or one `allowed_sources` lists |
+| `_tags` | Tags a query or alert can filter on |
+| `_timestamp_received` | When your pipeline first saw the event |
+
+- `_timestamp`: set, time-range queries and retention follow when the event happened. Missing, the loader reads `timestamp`, and takes the load time when it is not there.
+- `_org_id`: set, a provider lands each customer in that customer's org. Missing, the loader reads `_org_id`, and lands the record in the source's org when it is not there.
+- `_source`: set, the value picks the table. Missing, the loader reads `_source`, and takes the topic name, which is this source, when it is not there.
+- `_tags`: set, a query or an alert can filter on them without parsing the payload. Missing, the loader reads `_tags`, then `tags`, then `meta`, then `metadata.tags`, and leaves it empty when none is there.
+- `_timestamp_received`: set, you can measure the delay before DFE. Missing, the loader reads `_timestamp_received`, then `timestamp_received`, then `received_at`, and takes the load time when none is there.
 
 `_timestamp_load`, `_uuid`, `_json` and `_raw` are always written by the loader and ClickHouse, and a value you send isn't read. The columns and the order the loader reads them in come from the source's header profile in dfe-schemas (`common-header/`), and the default profile is `timeseries`.
 
@@ -194,12 +210,14 @@ A compliant record looks like this:
 
 Send it as one JSON object per Kafka message. DFE is JSON-only on the bus.
 
-When it goes wrong, it's usually one of these.
+When it goes wrong, it's usually one of these. The table gives the symptom and its cause.
 
 | You see | It's because |
-|---|---|
+| --- | --- |
 | A 422 naming the bus at save | The source is on the direct transport. Set `transport: bus` |
-| A 422 on `credential_ref` | It holds a secret or an unknown scheme rather than a reference |
+| A 422 on `credential_ref` | It holds a secret or an unknown scheme |
 | A 422 `unknown_org` | `org` names an org the registry doesn't hold |
-| Lag climbing with no members | Your transform isn't running, or it joined a group other than `dfe-external-<source>` |
-| Records in the source's org you meant for another | That tenant id isn't in `allowed_org_ids`. Check the replaced counter |
+| Lag climbing, no members | Your transform isn't running, or joined another group |
+| Records in the source's org you meant for another | That tenant id isn't in `allowed_org_ids` |
+
+A transform's group must be `dfe-external-<source>`. For records in the wrong org, check the replaced counter.

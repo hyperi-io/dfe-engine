@@ -18,7 +18,7 @@ source. Their config says *how*: brokers, connection strings, TLS, buffer
 sizes, scaling.
 
 | Service | Role |
-|---------|------|
+| --- | --- |
 | receiver | HTTP/gRPC ingestion, match routing, `_source` injection |
 | loader | landing records to ClickHouse, schema-aware insert |
 | archiver | landing records to S3 or a file archive |
@@ -26,14 +26,22 @@ sizes, scaling.
 **Sources** say *what*. Each one holds its scoped components rather
 than being listed inside a service's config:
 
+The table lists the components of a source and whether each is required. The list under it gives the detail.
+
 | Component | Required | Purpose |
-|-----------|----------|---------|
+| --- | --- | --- |
 | identity | Yes | `_source` label, display name |
-| origin | Yes | Exactly one of a receiver `match` rule, a `fetcher`, or `external` for your own pipeline. See [external-pipelines.md](external-pipelines.md) |
-| schema | Yes | ClickHouse table definition (starts as the common header alone). See [schema.md](schema.md) |
-| transform | No | Enrichment or normalisation stage: a DFE transform app, or `engine: external` for your own |
-| flow | No | `transport` (bus or direct) and `archive`. Unset takes the deployment default. See [source-flow.md](source-flow.md) |
-| views | No | Naming-standard views (sigma, ecs, cim, ocsf) with per-source overrides |
+| origin | Yes | Where records come from |
+| schema | Yes | ClickHouse table definition |
+| transform | No | Enrichment or normalisation stage |
+| flow | No | Transport and archive |
+| views | No | Naming-standard views |
+
+- origin: exactly one of a receiver `match` rule, a `fetcher`, or `external` for your own pipeline. See [external pipelines](external-pipelines.md).
+- schema: starts as the common header alone. See [the schema system](schema.md).
+- transform: a DFE transform app, or `engine: external` for your own.
+- flow: `transport` (bus or direct) and `archive`. Unset takes the deployment default. See [source flow](source-flow.md).
+- views: sigma, ecs, cim and ocsf, with per-source overrides.
 
 A source-scoped component is logical config, not a deployment the operator
 manages. One transform-vector deployment may run the transforms of twenty
@@ -45,12 +53,14 @@ file under `config/rules/`), and a hunt runs rules on a schedule
 ([source-detections.md](source-detections.md)).
 
 | Source component | Runs on | How |
-|-----------------|---------|-----|
+| --- | --- | --- |
 | `source.match` | the receiver pool | compiled into a receiver `rules` row |
-| `source.fetcher` | one fetcher instance per source | the stanza, and the org `fetcher.org` names, are compiled into its overlay |
-| `source.transform` | one transform instance per source | the stanza is compiled into its overlay |
+| `source.fetcher` | one fetcher instance per source | compiled into its overlay (see below) |
+| `source.transform` | one transform instance per source | compiled into its overlay |
 | `source.schema` | dfe-engine | DDL generated and applied by the engine |
 | `source.views` | dfe-engine | naming-standard compatibility views |
+
+The fetcher overlay holds the stanza and the org `fetcher.org` names.
 
 ## The `_source` label
 
@@ -75,7 +85,7 @@ read it directly and carry no routing config.
 
 The naming rules:
 
-- A Kubernetes DNS-1123 label starting with a letter: `[a-z]([a-z0-9-]*[a-z0-9])?`
+- A Kubernetes DNS-1123 label: it starts with a lowercase letter, ends with a lowercase letter or digit, and holds only lowercase letters, digits and hyphens between (`_SOURCE_PATTERN` in `src/dfe_engine/source/models.py`)
 - Hyphens, never underscores. A source-bound app deploys one instance named for
   the source, and that name becomes an Argo Application and a set of Kubernetes
   object names, so the charset has to be a subset of what a label allows.
@@ -89,10 +99,10 @@ A hyphenated name has to be quoted in a ClickHouse identifier position, so the D
 Where to read next:
 
 | Doc | Covers |
-|---|---|
-| [source-definition.md](source-definition.md) | the source YAML, field by field, and what a write is validated against |
-| [source-registry.md](source-registry.md) | states, storage backends, CRUD, topics on deploy, the API surface |
-| [source-flow.md](source-flow.md) | the two transports, what the engine compiles, how a change reaches a pod |
-| [source-routing.md](source-routing.md) | the exact receiver and loader config a source compiles into |
-| [external-pipelines.md](external-pipelines.md) | your own Vector, Fluentd or Logstash as the origin or the transform |
-| [source-detections.md](source-detections.md) | rules, hunts, and Sigma views |
+| --- | --- |
+| [Source definition](source-definition.md) | The source YAML and what a write is validated against |
+| [Source registry](source-registry.md) | States, storage backends, CRUD, deploy topics, the API |
+| [Source flow](source-flow.md) | The two transports and how a change reaches a pod |
+| [Source routing](source-routing.md) | The exact receiver and loader config it compiles into |
+| [External pipelines](external-pipelines.md) | Your own Vector, Fluentd or Logstash as origin or transform |
+| [Source detections](source-detections.md) | Rules, hunts and Sigma views |

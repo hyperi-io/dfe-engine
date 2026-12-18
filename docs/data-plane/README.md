@@ -105,23 +105,61 @@ flowchart TB
 
 ## Documents in this area
 
+Three tables list the pages by topic, each with what it covers.
+
+### Sources and ingest
+
+The pages on defining a source and getting records in.
+
 | Doc | Covers |
-|---|---|
-| [source.md](source.md) | Source as the top-level data abstraction |
-| [source-definition.md](source-definition.md) | the source YAML field by field, and what a write is validated against |
-| [source-registry.md](source-registry.md) | states, storage backends, CRUD, topics on deploy, the API surface |
-| [source-flow.md](source-flow.md) | INPUT, optional TRANSFORM, OUTPUT on the Kafka or gRPC transport. What compiles from a source. How a change reaches a pod |
-| [source-routing.md](source-routing.md) | the exact receiver and loader config a source compiles into |
-| [topic-contract.md](topic-contract.md) | the Kafka topics a source implies: ensure, converge, status, remove, and the dials |
-| [external-pipelines.md](external-pipelines.md) | the customer's own Vector, Fluentd or Logstash as a source's origin or transform on Kafka |
-| [source-detections.md](source-detections.md) | rules, hunts and Sigma views on a source |
-| [schema.md](schema.md) | schema type system: primitives, attributes, use cases, DDL |
-| [schema-classes.md](schema-classes.md) | engine class reference for the schema system (SchemaLoader, SchemaBuilderV2, DDL generation) |
-| [schema-sync.md](schema-sync.md) | engine<->loader runtime schema contract |
-| [field-mapping.md](field-mapping.md) | standards translation layer (Sigma / ECS / CIM views) |
-| [sigma.md](sigma.md) | Sigma rule-provider pipeline (feeds -> catalogue -> propagation -> source-views) + query cost leaderboard |
-| [expressions-cel.md](expressions-cel.md) | [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) profile, classifier tiers, SQL transpile |
-| [query-api.md](query-api.md) | query API surface, and the [in-image Python client](query-api-python.md) |
-| [hunt-runner-scaling.md](hunt-runner-scaling.md) | pull-based runner, deterministic-due scaling, keda-shim fail-safe |
-| [hunt-match-delivery.md](hunt-match-delivery.md) | where a hunt match is written, who sees it, alert destinations and what the runner sends |
-| [hunt-schedule-smoothing.md](hunt-schedule-smoothing.md) | phase-drift load smoothing (incl. the reference derivation) |
+| --- | --- |
+| [Source](source.md) | Source as the top-level data abstraction |
+| [Source definition](source-definition.md) | The source YAML field by field, and write validation |
+| [Source registry](source-registry.md) | States, storage, CRUD, deploy topics, the API |
+| [Source flow](source-flow.md) | INPUT, TRANSFORM, OUTPUT, and how a change reaches a pod |
+| [Source catalogue](source-catalogue.md) | The catalogue, the library seed and pinned content |
+| [Source routing](source-routing.md) | The exact receiver and loader config a source compiles to |
+| [Topic contract](topic-contract.md) | The Kafka topics a source implies, and the dials |
+| [External pipelines](external-pipelines.md) | Your own Vector, Fluentd or Logstash on Kafka |
+| [Source detections](source-detections.md) | Rules, hunts and Sigma views on a source |
+
+### Schema and mapping
+
+The pages on tables, columns and standard field names.
+
+| Doc | Covers |
+| --- | --- |
+| [Schema](schema.md) | Primitives, attributes, use cases, DDL |
+| [Schema classes](schema-classes.md) | Engine classes for the schema system |
+| [Schema sync](schema-sync.md) | The engine to loader runtime schema contract |
+| [Field mapping](field-mapping.md) | Standards translation layer (Sigma, ECS, CIM views) |
+| [Sigma](sigma.md) | Rule-provider pipeline and query cost leaderboard |
+| [Expressions](expressions-cel.md) | CEL profile, classifier tiers, SQL transpile |
+
+### Query and hunts
+
+The pages on reading data back and scheduled detections.
+
+| Doc | Covers |
+| --- | --- |
+| [Query API](query-api.md) | The query API, and the Python client |
+| [Hunt runner scaling](hunt-runner-scaling.md) | Pull-based runner, deterministic-due scaling |
+| [Hunt match delivery](hunt-match-delivery.md) | Where a match is written, who sees it, alert destinations |
+| [Hunt schedule smoothing](hunt-schedule-smoothing.md) | Phase-drift load smoothing and its derivation |
+
+Details the tables cut, for the source pages:
+
+- Source flow also covers what compiles from a source, on the Kafka or gRPC transport.
+- Source routing is the exact receiver and loader config.
+- External pipelines are the customer's own tools as a source's origin or transform.
+- The topic contract covers ensure, converge, status and remove.
+
+Details the tables cut, for the schema, query and hunt pages:
+
+- Schema classes cover `SchemaLoader`, `SchemaBuilderV2` and DDL generation.
+- Schema sync is the engine<->loader runtime schema contract.
+- Sigma runs feeds, then catalogue, then propagation, then source views.
+- Expressions link the [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) language definition.
+- The Python client is the [in-image Python client](query-api-python.md).
+- Hunt match delivery also covers what the runner sends.
+- Hunt runner scaling also covers the keda-shim fail-safe.
