@@ -7,11 +7,11 @@ The DFE control plane: an API and CLI that turn operator changes into git commit
 
 ## What it does
 
-- Sources are defined once, and the receiver's and loader's routing compiles from them.
-- Every config change is a git commit Argo CD applies, so git history audits it.
+- Sources are defined once and the receiver's and loader's routing compiles from them.
+- With GitOps on, every config change is a commit in the deploy repo.
 - The engine applies ClickHouse DDL and holds its own auth state and secrets.
-- Boot applies the dfe-schemas manifest: core tables, Kafka topics, each deployed source's table.
-- Sampling reads a source's table or topic, with logreducer in `smart` and `anomaly` modes.
+- Boot applies the dfe-schemas manifest and Kafka topics, each behind its own switch.
+- Sampling reads a table or topic: `smart` (default) is representative, `anomaly` finds outliers.
 - A hunt runner spreads scheduled hunts across their interval and coordinates through ClickHouse alone.
 - OIDC login, SCIM 2.0 provisioning for accounts and groups, and scoped RBAC.
 - The `dfe` CLI, generated from the API's OpenAPI spec.

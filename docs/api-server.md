@@ -2,12 +2,16 @@
 
 The API server is the part of [dfe-engine](architecture.md) that every operator change goes through: it keeps the deployment's config, compiles what the data apps read, and applies it.
 
-- Repo: [hyperi-io/dfe-engine](https://github.com/hyperi-io/dfe-engine).
-- Image: `ghcr.io/hyperi-io/dfe-engine`, entry point `dfe-engine`.
-- Chart: `oci://ghcr.io/hyperi-io/charts/dfe-engine`.
-- Config: `DFE_ENGINE_` environment variables, read in `src/dfe_engine/settings.py`.
-- Endpoints: the API under `/api/v1` on `:8000` ([route map](reference/api-route-map.md)), and `/livez`, `/readyz` and `/metrics` on `:9090`.
-- Metrics: Prometheus `/metrics` and OTLP, names prefixed `dfe_` ([observability standard](deployment/observability-standard.md)).
+| | |
+| --- | --- |
+| Repo | [dfe-engine](https://github.com/hyperi-io/dfe-engine) |
+| Image | `ghcr.io/hyperi-io/dfe-engine` |
+| Entry point | `dfe-engine` |
+| Chart | `oci://ghcr.io/hyperi-io/charts/dfe-engine` |
+| Config | `DFE_ENGINE_` variables, `src/dfe_engine/settings.py` |
+| API | `/api/v1` on `:8000` ([routes](reference/api-route-map.md)) |
+| Health | `/livez`, `/readyz` and `/metrics` on `:9090` |
+| Metrics | Prometheus `/metrics` and OTLP |
 
 Every change enters through the routes and leaves as a commit or as DDL.
 

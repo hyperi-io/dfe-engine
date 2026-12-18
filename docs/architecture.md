@@ -112,22 +112,22 @@ flowchart LR
 
 ## Components
 
-The engine is four programs. Each row names one and its job.
+Four programs make up the engine, all shipped in one image.
 
 | Part | Role | Page |
 | --- | --- | --- |
 | API server | Registries, compilers and the GitOps writer behind `/api/v1` | [API server](api-server.md) |
 | Hunt runner | Runs scheduled hunts in ClickHouse | [Hunt runner](hunt-runner.md) |
 | KEDA shim | Answers KEDA's `metrics-api` scaler from ClickHouse | - |
-| dfe CLI | Every API operation from a terminal | - |
+| dfe CLI | Each API operation not marked hidden | - |
 
-The API server also runs the provisioners. The hunt runner coordinates through leases in ClickHouse. The KEDA shim holds its last good value when a query fails. The CLI adds the offline `local` and `schema` groups.
+The API server also runs the provisioners. The hunt runner coordinates through leases in ClickHouse. On a failed query the KEDA shim returns its last good value, or `cold_hold` (default 0) when none is cached. The CLI adds the offline `local` and `schema` groups.
 
 All four ship in one image, `ghcr.io/hyperi-io/dfe-engine`, as the entry points `dfe-engine`, `dfe-hunt-runner`, `dfe-keda-shim` and `dfe` (`pyproject.toml`, `[project.scripts]`). The engine chart renders the API server. dfe-infra's `dfe-extras` chart renders the hunt runner and the shim as their own pods.
 
 ## External dependencies
 
-Each row is a service the engine talks to, when it needs it, and the choices a deployment has.
+**Needed** says when a deployment can't run the engine without it.
 
 | Dependency | Needed | Choices |
 | --- | --- | --- |
@@ -144,7 +144,7 @@ Each row is a service the engine talks to, when it needs it, and the choices a d
 
 ## Deployment variants
 
-Each row is a deployment variant and what it changes in the engine's behaviour.
+The engine reads its tier from the deployment.
 
 | Variant | Engine change |
 | --- | --- |
@@ -153,9 +153,9 @@ Each row is a deployment variant and what it changes in the engine's behaviour.
 | single | Kafka with one broker |
 | scale | ClickHouse is a cluster |
 
-On Docker the engine commits to a local deploy repo in its config volume. On slim it refuses to save a source that needs a fetcher or a transform. On single it creates each source's topics. On scale the hunt coordination tables are replicated across the ClickHouse nodes.
+On Docker the engine commits to a local deploy repo in its config volume. On slim it refuses to save a source that needs a fetcher or a transform. On single it creates each source's topics by default, and `DFE_ENGINE_KAFKA_ENSURE_TOPICS` overrides that. On scale the hunt coordination tables are replicated across the ClickHouse nodes.
 
-Each tier sets defaults, and a deployer overrides any one dial in the deploy repo's overlay. The hunt runner is one steady pod on every Kubernetes tier. The full composition per tier is in [Deployment](deployment/README.md).
+Each tier sets defaults and a deployer overrides any one dial in the deploy repo's overlay. The hunt runner is one steady pod on every Kubernetes tier. The full composition per tier is in [Deployment](deployment/README.md).
 
 ## Design considerations
 
