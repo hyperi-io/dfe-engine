@@ -101,7 +101,7 @@ The daemonset reads container stdout and forwards it to the gateway, which takes
 | Kubernetes (dfe-infra) | `otel-collector` gateway and daemonset | `dfe` | `clickhouse.database` |
 | Docker (dfe-docker) | the bundled `otel-collector` | `dfe` | `DFE_OTEL_DATABASE` |
 
-- Kubernetes: the collector runs in the `otel` namespace, and `clickhouse.database` is in `argocd/values/common.yaml`.
+- Kubernetes: the collector runs in the `otel` namespace, and `clickhouse.database` is in dfe-infra `argocd/values/common.yaml`.
 - Docker: the collector runs on a profile that declares `otel`, or with `DFE_OTEL_ENABLED=true`.
 
 Both write `dfe.otel_*` by default, not dfe-hyperdx's `default` database. dfe-schemas declares the tables and dfe-engine applies them at its startup. The collector runs with `create_schema: false`, so it inserts and creates nothing.
@@ -119,9 +119,9 @@ On Kubernetes the gateway reads ClickHouse system tables as well, the Kubernetes
 | `external` | the deployer's OTLP backend | `telemetry.externalEndpoint` |
 | `prometheus` | nothing, apps are scraped instead | - |
 
-- `hyperdx`: the gateway is `<project>-otel-collector-gateway.otel.svc.cluster.local:4317`. `telemetry.collectorNamespace` sets the namespace.
+- `hyperdx`: the gateway is `<project>-otel-collector-gateway.otel.svc.cluster.local:4317`. dfe-infra `telemetry.collectorNamespace` sets the namespace.
 - `receiver`: the endpoint is `dfe-receiver.<release namespace>.svc.cluster.local:4317`.
-- `external`: `telemetry.externalEndpoint` is empty by default.
+- `external`: dfe-infra `telemetry.externalEndpoint` is empty by default.
 
 An app with an empty endpoint exports nothing over OTLP. `external` with no `externalEndpoint` resolves to one and renders, so it exports nothing with no error.
 
