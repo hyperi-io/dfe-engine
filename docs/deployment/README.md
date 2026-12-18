@@ -296,7 +296,7 @@ cluster-secret annotations). Full swap matrix:
   - `loadbalancer` (the default) is a LoadBalancer Service for the receiver, rendered when `allow` lists CIDRs and not otherwise.
   - `gateway` is `receiver.{domain}` on the gateway.
   - `tunnel` is no public door, for a fleet that dials in over the edge VPN.
-- The receiver then talks to internal Kafka (ClusterIP, private), and isolation is by NetworkPolicy.
+- On a Kafka tier the receiver then talks to internal Kafka (ClusterIP, private), and isolation is by NetworkPolicy.
 - Engine ports: the API listens on 8000. Health (`/livez`, `/readyz`) and
   `/metrics` are on 9090, apart from the API traffic.
 

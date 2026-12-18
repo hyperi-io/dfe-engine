@@ -114,7 +114,7 @@ flowchart LR
 Size and platform are independent. Size sets the composition, and platform sets
 which product fills each row of the matrix below.
 
-A deployment picks a size, which sets the composition, and a platform, which sets the product behind each service. Size runs from dfe-docker through slim and single to scale. Platform runs on-prem or Rancher, AWS, GCP and Azure.
+Size runs from dfe-docker through slim and single to scale. Platform runs on-prem or Rancher, AWS, GCP and Azure.
 
 Size is the three dfe-infra profiles (`argocd/values/profile-slim|single|scale.yaml`)
 plus `dfe-docker`, which is not Kubernetes. It changes replica counts, single node
