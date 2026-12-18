@@ -15,9 +15,16 @@ that the skip policy fails a run on any skip a fixture did not declare.
 
 from __future__ import annotations
 
+import base64
+import json
 import re
+import threading
+import time
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import httpx
 import pytest
 import yaml
 
@@ -25,8 +32,14 @@ from dfe_engine.appmgmt import catalogue
 from dfe_engine.settings import DFESettings
 from dfe_engine.source.flow import FlowError, resolve_flow
 from dfe_engine.source.models import Source
-from tests.e2e.flows import shapes
-from tests.e2e.flows.conftest import undeclared_skips
+from tests.e2e.flows import shapes, test_flows
+from tests.e2e.flows.conftest import (
+    FlowEngine,
+    Forge,
+    held_review,
+    merge_review,
+    undeclared_skips,
+)
 
 # What a deployment of the whole catalogue offers, so a case about the transport
 # rule is not also making a statement about which apps are deployed.
@@ -411,3 +424,392 @@ class TestTheNamesTheDeploymentGives:
                     f"{shape.name}: {expectation.table} is the catch-all's name, which "
                     "belongs to the deployment - write {catchall}"
                 )
+
+
+# --- a deployment that holds writes for review ---------------------------------------------
+
+LINK = "http://dfe-forgejo.forgejo.svc.cluster.local:3000/dfe-admin/deploy/pulls/7"
+FORGE_USER, FORGE_PASSWORD = "dfe-admin", "forge-pass-0123456789"
+# What the engine's deploy record carries once the deploy applied.
+APPLIED = {
+    "applied": True,
+    "version": "1.0.0",
+    "topics_ensured": ["s_land"],
+    "apps_synced": [],
+    "apps_sync_error": None,
+}
+
+
+class _Served:
+    """A loopback server answering from a function of (method, path, body, login)."""
+
+    def __init__(self, answer) -> None:
+        served = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def _serve(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b""
+                body = json.loads(raw) if raw else None
+                status, headers, document = answer(
+                    self.command, self.path, body, self.headers.get("Authorization", "")
+                )
+                payload = json.dumps(document).encode() if document is not None else b""
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                served.calls.append((self.command, self.path))
+
+            def do_GET(self) -> None:
+                self._serve()
+
+            def do_POST(self) -> None:
+                self._serve()
+
+            def do_PUT(self) -> None:
+                self._serve()
+
+            def do_DELETE(self) -> None:
+                self._serve()
+
+        self.calls: list[tuple[str, str]] = []
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self._server.server_port}"
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+
+class _Forge:
+    """The slice of forgejo the flow suite merges through: pulls, merge, and its refusals."""
+
+    def __init__(self, busy: int = 0) -> None:
+        self.busy = busy
+        self.pulls: dict[int, str] = {}
+        self.merges = 0
+        self.server = _Served(self.answer)
+
+    @property
+    def forge(self) -> Forge:
+        return Forge(self.server.url, FORGE_USER, FORGE_PASSWORD)
+
+    def open(self, index: int) -> str:
+        self.pulls[index] = "open"
+        return LINK.replace("/7", f"/{index}")
+
+    def answer(self, method, path, body, login):
+        wanted = "Basic " + base64.b64encode(f"{FORGE_USER}:{FORGE_PASSWORD}".encode()).decode()
+        if login != wanted:
+            # As forgejo does, the refusal quotes the login it was sent.
+            return 401, {}, {"message": f"user does not exist [{login}]"}
+        found = re.fullmatch(r"/api/v1/repos/dfe-admin/deploy/pulls/(\d+)(/merge)?", path)
+        if found is None:
+            return 404, {}, {"message": "not found"}
+        index = int(found[1])
+        state = self.pulls.get(index)
+        if state is None:
+            return 404, {}, {"message": "pull does not exist"}
+        if method == "GET":
+            return (
+                200,
+                {},
+                {"merged": state == "merged", "state": "closed" if state != "open" else state},
+            )
+        self.merges += 1
+        if state != "open":
+            return 405, {}, {"message": f"pull request is {state}"}
+        if self.busy > 0:
+            self.busy -= 1
+            return 405, {}, {"message": "Please try again later"}
+        self.pulls[index] = "merged"
+        return 200, {}, None
+
+
+class TestWhichRepliesWereHeld:
+    HEADERS = {"X-DFE-Review-Required": "true", "X-DFE-PR-Url": LINK}
+
+    @pytest.mark.parametrize(
+        ("response", "link"),
+        [
+            pytest.param(httpx.Response(202, headers=HEADERS), LINK, id="headers-only"),
+            pytest.param(
+                httpx.Response(200, json={"review_required": True, "pr_url": LINK}),
+                LINK,
+                id="write-result-body",
+            ),
+            pytest.param(
+                httpx.Response(202, headers={"X-DFE-Review-Required": "true"}), "", id="no-link"
+            ),
+            pytest.param(httpx.Response(201, json={"source": "s1"}), None, id="direct-write"),
+            pytest.param(
+                httpx.Response(200, json={"review_required": False, "pr_url": LINK}),
+                None,
+                id="body-says-false",
+            ),
+            pytest.param(httpx.Response(204), None, id="no-body"),
+        ],
+    )
+    def test_a_reply_that_names_a_review_is_held(self, response, link) -> None:
+        assert held_review(response) == link
+
+
+class TestMergingAHeldReview:
+    @pytest.fixture
+    def forge(self) -> Iterator[_Forge]:
+        forge = _Forge()
+        yield forge
+        forge.server.close()
+
+    def test_the_pull_is_merged_on_the_forwarded_forge_not_the_host_the_link_names(
+        self, forge: _Forge
+    ) -> None:
+        link = forge.open(7)
+
+        assert merge_review(forge.forge, link) == "merged (200)"
+        assert forge.pulls[7] == "merged"
+
+    def test_a_forge_still_checking_the_branch_is_retried_until_it_takes_the_merge(
+        self, forge: _Forge
+    ) -> None:
+        forge.busy = 2
+
+        assert merge_review(forge.forge, forge.open(7), interval=0.0) == "merged (200)"
+        assert forge.merges == 3
+
+    def test_a_pull_somebody_already_merged_is_merged(self, forge: _Forge) -> None:
+        forge.open(7)
+        forge.pulls[7] = "merged"
+
+        assert "already merged" in merge_review(forge.forge, LINK, interval=0.0)
+
+    @pytest.mark.parametrize(
+        ("state", "said"),
+        [("closed", "closed without being merged"), (None, "404")],
+        ids=["closed-unmerged", "no-such-pull"],
+    )
+    def test_a_review_that_cannot_be_merged_fails_the_case_and_says_why(
+        self, forge: _Forge, state: str | None, said: str
+    ) -> None:
+        if state:
+            forge.pulls[7] = state
+
+        with pytest.raises(pytest.fail.Exception, match=said):
+            merge_review(forge.forge, LINK, interval=0.0)
+
+    def test_a_wrong_login_fails_at_once_and_its_reply_never_shows_the_password(
+        self, forge: _Forge
+    ) -> None:
+        forge.open(7)
+        wrong = Forge(forge.server.url, FORGE_USER, FORGE_PASSWORD + "-wrong")
+
+        with pytest.raises(pytest.fail.Exception, match="401") as refused:
+            merge_review(wrong, LINK)
+
+        assert wrong.password not in str(refused.value)
+        assert forge.merges == 0
+
+    def test_a_forge_that_never_answers_fails_at_the_deadline(self) -> None:
+        with pytest.raises(pytest.fail.Exception, match=r"within 0s.*did not answer"):
+            merge_review(Forge("http://127.0.0.1:9", "u", "p"), LINK, deadline=0.0, interval=0.0)
+
+    def test_with_no_forge_named_the_case_fails_saying_it_cannot_be_reached(self) -> None:
+        with pytest.raises(pytest.fail.Exception, match="DFE_E2E_FORGE_URL is unset"):
+            merge_review(None, LINK)
+
+    def test_a_link_that_names_no_pull_fails_the_case(self, forge: _Forge) -> None:
+        with pytest.raises(pytest.fail.Exception, match="names no pull request"):
+            merge_review(forge.forge, "http://forge/dfe-admin/deploy")
+
+
+class _Engine:
+    """The engine's source routes, on a deployment that holds writes for review or commits them.
+
+    A held create shows once its pull merged, and a held deploy is applied by the converge
+    tick a few reads after its pull merged, as the real engine does.
+    """
+
+    def __init__(self, forge: _Forge | None, *, held: bool) -> None:
+        self.forge, self.held = forge, held
+        self.sources: dict[str, int] = {}
+        self.deploys: dict[str, int] = {}
+        self.reads_since_merge: dict[str, int] = {}
+        self.server = _Served(self.answer)
+
+    def _review(self) -> tuple[dict[str, str], str]:
+        assert self.forge is not None
+        link = self.forge.open(len(self.forge.pulls) + 1)
+        return {"X-DFE-Review-Required": "true", "X-DFE-PR-Url": link}, link
+
+    def _merged(self, index: int | None) -> bool:
+        return index is None or (self.forge is not None and self.forge.pulls[index] == "merged")
+
+    def answer(self, method, path, body, login):
+        route = path.removeprefix("/api/v1")
+        if method == "POST" and route == "/sources":
+            name = body["source"]
+            if not self.held:
+                self.sources[name] = 0
+                return 201, {}, {"source": name}
+            headers, link = self._review()
+            self.sources[name] = int(link.rsplit("/", 1)[1])
+            return 202, headers, {"source": name, "review_required": True, "pr_url": link}
+        if method == "POST" and route.endswith("/deploy"):
+            name = route.split("/")[2]
+            if not self.held:
+                return 200, {}, {**APPLIED, "topics_ensured": []}
+            headers, link = self._review()
+            self.deploys[name] = int(link.rsplit("/", 1)[1])
+            held = {"applied": False, "version": "1.0.0", "review_required": True, "pr_url": link}
+            return 200, headers, held
+        if method == "GET" and route.startswith("/sources/"):
+            name = route.rsplit("/", 1)[1]
+            if name not in self.sources or not self._merged(self.sources[name] or None):
+                return 404, {}, {"message": "not found"}
+            applied = name not in self.deploys
+            if not applied and self._merged(self.deploys[name]):
+                self.reads_since_merge[name] = self.reads_since_merge.get(name, 0) + 1
+                applied = self.reads_since_merge[name] > 2
+            record = {**APPLIED, "applied": applied}
+            return 200, {}, {"versions": {"1.0.0": {"source_deployment": record}}}
+        if method == "DELETE":
+            name = route.rsplit("/", 1)[1]
+            if not self.held:
+                return 200, {}, {"source": name}
+            headers, link = self._review()
+            return 200, headers, {"source": name, "review_required": True, "pr_url": link}
+        return 404, {}, {"message": f"unscripted {method} {path}"}
+
+
+@pytest.fixture
+def no_waiting(monkeypatch: pytest.MonkeyPatch) -> None:
+    """poll_until sleeps two seconds between reads, which a case about its outcome does not need."""
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+
+
+@pytest.fixture
+def held_deployment(no_waiting) -> Iterator[tuple[FlowEngine, _Forge, _Engine]]:
+    forge = _Forge()
+    fake = _Engine(forge, held=True)
+    engine = FlowEngine(base=fake.server.url, user="admin", password="pw", verify=False, token="t")
+    engine.forge = forge.forge
+    yield engine, forge, fake
+    fake.server.close()
+    forge.server.close()
+
+
+class TestAWriteTheDeploymentHeld:
+    def test_a_held_create_is_merged_and_waited_for_until_the_source_reads_back(
+        self, held_deployment
+    ) -> None:
+        engine, forge, fake = held_deployment
+
+        response = engine.write(
+            "POST", "/sources", {"source": "s1"}, landed=engine.source_read("s1")
+        )
+
+        assert response.status_code == 202
+        assert forge.pulls == {1: "merged"}
+        assert ("GET", "/api/v1/sources/s1") in fake.server.calls
+
+    def test_a_direct_write_makes_no_forge_call_and_no_wait(self, no_waiting) -> None:
+        forge = _Forge()
+        fake = _Engine(forge, held=False)
+        engine = FlowEngine(
+            base=fake.server.url, user="admin", password="pw", verify=False, token="t"
+        )
+        engine.forge = forge.forge
+        try:
+            response = engine.write(
+                "POST", "/sources", {"source": "s1"}, landed=engine.source_read("s1")
+            )
+        finally:
+            fake.server.close()
+            forge.server.close()
+
+        assert response.status_code == 201
+        assert forge.server.calls == []
+        assert fake.server.calls == [("POST", "/api/v1/sources")]
+
+    def test_a_held_write_with_no_forge_named_fails_the_case(self, held_deployment) -> None:
+        engine, _forge, _fake = held_deployment
+        engine.forge = None
+
+        with pytest.raises(pytest.fail.Exception, match="DFE_E2E_FORGE_URL is unset"):
+            engine.write("POST", "/sources", {"source": "s1"})
+
+    def test_a_write_the_engine_never_shows_fails_after_the_merge(self, held_deployment) -> None:
+        engine, forge, _fake = held_deployment
+
+        with pytest.raises(AssertionError, match="to show POST /sources after its review merged"):
+            engine.write(
+                "POST", "/sources", {"source": "s1"}, landed=lambda _held: False, deadline=0.0
+            )
+
+        assert forge.pulls == {1: "merged"}
+
+    def test_a_held_deploy_reads_the_record_the_engine_wrote_when_it_applied(
+        self, held_deployment
+    ) -> None:
+        engine, forge, fake = held_deployment
+        engine.write("POST", "/sources", {"source": "s1"}, landed=engine.source_read("s1"))
+
+        deployed = engine.deploy("s1")
+
+        assert deployed["applied"] is True
+        assert deployed["topics_ensured"] == ["s_land"]
+        assert forge.pulls == {1: "merged", 2: "merged"}
+
+    def test_a_direct_deploy_answers_as_it_always_did(self, no_waiting) -> None:
+        fake = _Engine(None, held=False)
+        engine = FlowEngine(
+            base=fake.server.url, user="admin", password="pw", verify=False, token="t"
+        )
+        try:
+            deployed = engine.deploy("s1")
+        finally:
+            fake.server.close()
+
+        assert deployed == {**APPLIED, "topics_ensured": []}
+
+
+class TestTheFlowCasesOnADeploymentThatHoldsWrites:
+    @pytest.mark.parametrize("held", [False, True], ids=["direct", "held"])
+    def test_every_source_of_a_shape_is_created_and_deployed_either_way(
+        self, no_waiting, held: bool
+    ) -> None:
+        forge = _Forge()
+        fake = _Engine(forge, held=held)
+        engine = FlowEngine(
+            base=fake.server.url, user="admin", password="pw", verify=False, token="t"
+        )
+        engine.forge = forge.forge
+        shape = next(s for s in shapes.load_shapes() if s.origin == "receiver")
+        try:
+            deploys = test_flows._create_and_deploy(engine, shape, "direct")
+        finally:
+            fake.server.close()
+            forge.server.close()
+
+        assert len(deploys) == len(shape.sources)
+        assert all(deploy["applied"] for deploy in deploys)
+        # One review for each create and one for each deploy where the engine holds, none where it commits.
+        assert len(forge.pulls) == (2 * len(shape.sources) if held else 0)
+        assert all(state == "merged" for state in forge.pulls.values())
+
+    def test_a_deleted_source_the_engine_held_is_merged_too(self, held_deployment) -> None:
+        engine, forge, _fake = held_deployment
+
+        test_flows._delete(engine, ("s1",))
+
+        assert forge.pulls == {1: "merged"}

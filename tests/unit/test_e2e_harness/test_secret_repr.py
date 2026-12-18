@@ -28,6 +28,7 @@ _SECRET_FIELDS: dict[type[DataclassInstance], set[str]] = {
         "engine_password",
         "engine_new_password",
         "deploy_repo_token",
+        "forge_password",
     },
     OIDCFixtureLogin: {"password"},
     EngineAPI: {"password", "token", "new_password"},

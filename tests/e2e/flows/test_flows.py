@@ -54,9 +54,8 @@ from tests.e2e.conftest import (
     post_ndjson,
     require,
 )
-from tests.e2e.engine_api import EngineAPI
 from tests.e2e.flows import shapes
-from tests.e2e.flows.conftest import app_instance, catalogue
+from tests.e2e.flows.conftest import FlowEngine, app_instance, catalogue, held_review
 
 # Argo polls the deploy repo every 300 s with up to 60 s of jitter, and the pod
 # then rolls on the new ConfigMap checksum, so a routing change is minutes away.
@@ -98,42 +97,51 @@ def _bodies(shape: shapes.FlowShape, marker: str) -> list[dict[str, Any]]:
     return [json.loads(json.dumps(record).replace("{marker}", marker)) for record in shape.payload]
 
 
-def _delete(engine: EngineAPI, names: tuple[str, ...]) -> None:
+def _delete(engine: FlowEngine, names: tuple[str, ...]) -> None:
     """Remove each source, tolerating one that is not there."""
     for name in names:
-        response = engine.call("DELETE", f"/sources/{name}")
+        response = engine.write("DELETE", f"/sources/{name}")
         assert response.status_code in (200, 204, 404), (
             f"could not remove {name}: {response.status_code} {response.text}"
         )
 
 
-def _receiver_instance(engine: EngineAPI) -> str:
+def _receiver_instance(engine: FlowEngine) -> str:
     """The stack's single receiver instance, as the catalogue names it."""
     return app_instance(engine, "dfe-receiver")
 
 
-def _instances(engine: EngineAPI, service: str) -> list[str]:
+def _instances(engine: FlowEngine, service: str) -> list[str]:
     apps = catalogue(engine)
     entry = next((a for a in apps if a["service"] == service), None)
     return [str(i) for i in (entry or {}).get("instances", [])]
 
 
 def _create_and_deploy(
-    engine: EngineAPI, shape: shapes.FlowShape, transport: str
+    engine: FlowEngine, shape: shapes.FlowShape, transport: str
 ) -> list[dict[str, Any]]:
     """Create every source of the shape on *transport*, then deploy each.
+
+    A deployment that holds writes for review answers a create 202 and a deploy with the
+    record as held. Each review is merged and waited for, so the next step finds the source.
 
     Returns one deploy result per source, in creation order.
     """
     deploys: list[dict[str, Any]] = []
     for body in shape.sources:
-        created = engine.call("POST", "/sources", {**body, "transport": transport})
-        assert created.status_code == 201, (
+        name = str(body["source"])
+        created = engine.write(
+            "POST",
+            "/sources",
+            {**body, "transport": transport},
+            landed=engine.source_read(name),
+        )
+        expected = 202 if held_review(created) is not None else 201
+        assert created.status_code == expected, (
             f"the deployment refused {body['source']!r} on {transport}: "
             f"{created.status_code} {created.text}"
         )
-        name = str(body["source"])
-        deployed = engine.json("POST", f"/sources/{name}/deploy")
+        deployed = engine.deploy(name)
         assert deployed["applied"], f"{name}: deploy did not apply: {deployed}"
         assert not deployed["apps_sync_error"], (
             f"{name}: the apps could not follow the source: {deployed['apps_sync_error']}"
@@ -142,7 +150,7 @@ def _create_and_deploy(
     return deploys
 
 
-def _upload_transform(engine: EngineAPI, shape: shapes.FlowShape) -> None:
+def _upload_transform(engine: FlowEngine, shape: shapes.FlowShape) -> None:
     """Put the shape's program into each transform instance the deploy created."""
     if shape.transform_file is None:
         return
@@ -152,10 +160,14 @@ def _upload_transform(engine: EngineAPI, shape: shapes.FlowShape) -> None:
         if not transform:
             continue
         service = f"dfe-transform-{transform['engine']}"
-        engine.json(
+        written = engine.write(
             "PUT",
             f"/apps/{service}/{body['source']}/files/transforms/{filename}",
             {"content": content},
+        )
+        assert written.status_code < 300, (
+            f"the {filename} upload to {service}/{body['source']} was refused: "
+            f"{written.status_code} {written.text}"
         )
 
 
@@ -188,7 +200,7 @@ def _assert_topics(deployed: dict[str, Any], expectation: shapes.FlowExpectation
 
 
 def _assert_receiver_routing(
-    engine: EngineAPI,
+    engine: FlowEngine,
     instance: str,
     transport: str,
     expectation: shapes.FlowExpectation,
@@ -247,7 +259,7 @@ def _wait_until_routed(e2e, ch_client, shape: shapes.FlowShape, expectation) -> 
 
 
 @pytest.fixture
-def flow_sources(engine: EngineAPI, e2e, ch_client):
+def flow_sources(engine: FlowEngine, e2e, ch_client):
     """Every source a case creates, removed when it ends however it ended.
 
     The table goes with it. Deleting a source deliberately leaves its table in
@@ -441,20 +453,28 @@ class TestFlows:
         )
         shipped = [row for row in usable if row.get("availability") == "available"]
         entry = str(((shipped) or (usable))[0]["name"])
-        created = engine.call(
+        created = engine.write(
             "POST",
             "/sources/from-catalogue",
             {"entries": [{"entry": entry, "intake": intake, "transport": transport}]},
+            landed=lambda held: all(
+                engine.source_read(str(held_name))(held)
+                for held_name in held.json().get("awaiting_review") or []
+            ),
         )
         assert created.status_code in (200, 201), (
             f"the catalogue entry {entry!r} would not compile into a source: "
             f"{created.status_code} {created.text}"
         )
-        created_rows = created.json().get("created") or []
-        assert created_rows, created.text
-        name = str(created_rows[0]["source"])
+        # A held create names its source under awaiting_review until the review merges.
+        made = created.json()
+        named = [str(row["source"]) for row in made.get("created") or []] or [
+            str(held_name) for held_name in made.get("awaiting_review") or []
+        ]
+        assert named, created.text
+        name = named[0]
         flow_sources.append(name)
-        deployed = engine.json("POST", f"/sources/{name}/deploy")
+        deployed = engine.deploy(name)
         assert deployed["applied"], f"{name}: deploy did not apply: {deployed}"
         expectation = shape.expect[0].substitute(entry=name)
         if transport == "bus":

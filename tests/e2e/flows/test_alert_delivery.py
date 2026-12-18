@@ -30,14 +30,12 @@ from __future__ import annotations
 import os
 import uuid
 from collections.abc import Callable, Iterator
-from typing import Any
 from urllib.parse import quote, urlsplit
 
 import pytest
 
 from tests.e2e.conftest import PAYLOAD_TEXT, E2EConfig, count_rows, poll_until, post_events, require
-from tests.e2e.engine_api import EngineAPI
-from tests.e2e.flows import shapes
+from tests.e2e.flows.conftest import FlowEngine
 
 # The runner's git-sync period, its reload tick and Argo's poll each stand between a
 # hunt write and its first fire, so the first alert is minutes away.
@@ -76,7 +74,7 @@ def apprise_url(receiver_url: str, *, token: str | None, verify: bool) -> str:
 
 
 def _tenant_org(
-    engine: EngineAPI, ch_client, table: str, marker: str, post_probe: Callable[[], None]
+    engine: FlowEngine, ch_client, table: str, marker: str, post_probe: Callable[[], None]
 ) -> str:
     """The registered org whose tenant ids hold an ``_org_id`` the receiver stamped.
 
@@ -114,7 +112,7 @@ def _tenant_org(
 
 
 @pytest.fixture
-def hunt_parts(engine: EngineAPI) -> Iterator[dict[str, str]]:
+def hunt_parts(engine: FlowEngine) -> Iterator[dict[str, str]]:
     """The rule, hunt and destination this case creates, removed however it ended."""
     token = _token()
     parts = {
@@ -129,22 +127,9 @@ def hunt_parts(engine: EngineAPI) -> Iterator[dict[str, str]]:
         f"/alerts/destinations/{parts['destination']}",
         f"/rules/{parts['rule']}",
     ):
-        response = engine.call("DELETE", path)
+        response = engine.write("DELETE", path)
         assert response.status_code in (200, 204, 404), (
             f"could not remove {path}: {response.status_code} {response.text}"
-        )
-
-
-def _skip_on_review(response: Any, what: str) -> None:
-    """Skip, declared, where the deployment routes the write to a review branch.
-
-    The runner git-syncs the branch the engine commits to, so a write held for review
-    never reaches it and there is no fire to wait for.
-    """
-    if response.headers.get("X-DFE-Review-Required") == "true":
-        pytest.skip(
-            f"{shapes.EXPECTED_SKIP} this deployment routes the {what} write to a review "
-            "branch, so the hunt runner never sees it until a person merges it"
         )
 
 
@@ -153,7 +138,7 @@ class TestAlertDelivery:
 
     def test_a_hunt_match_reaches_its_alert_destination(
         self,
-        engine: EngineAPI,
+        engine: FlowEngine,
         e2e: E2EConfig,
         ch_client,
         catchall: tuple[str, str],
@@ -178,7 +163,7 @@ class TestAlertDelivery:
         )
         customer = _tenant_org(engine, ch_client, table, marker, post_probe)
 
-        rule = engine.call(
+        rule = engine.write(
             "POST",
             "/rules",
             {
@@ -189,8 +174,7 @@ class TestAlertDelivery:
             },
         )
         assert rule.status_code == 201, f"the rule was refused: {rule.status_code} {rule.text}"
-        _skip_on_review(rule, "rule")
-        hunt = engine.call(
+        hunt = engine.write(
             "POST",
             "/hunts",
             {
@@ -202,11 +186,10 @@ class TestAlertDelivery:
             },
         )
         assert hunt.status_code == 201, f"the hunt was refused: {hunt.status_code} {hunt.text}"
-        _skip_on_review(hunt, "hunt")
 
         sink = os.getenv("DFE_E2E_ALERT_SINK_URL") or e2e.receiver_url
         assert sink is not None
-        destination = engine.call(
+        destination = engine.write(
             "POST",
             "/alerts/destinations",
             {
@@ -219,7 +202,6 @@ class TestAlertDelivery:
         assert destination.status_code == 201, (
             f"the destination was refused: {destination.status_code} {destination.text}"
         )
-        _skip_on_review(destination, "hunt link")
 
         def delivered() -> int:
             # A fresh record each pass, so one posted after the runner loaded the hunt exists.
