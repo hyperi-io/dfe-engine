@@ -14,16 +14,27 @@ individual tests did.
 
 Waiting is the shared ``poll_until`` from the parent conftest - a flow case waits
 on Argo's next poll, which is minutes away and not a duration to sleep for.
+
+In production with gitops mode team the engine answers a governed write with a
+review on the deploy repo's forgejo and leaves main alone. ``FlowEngine.write`` merges
+that review through the forge's API and waits for the engine to show the write, so a
+case runs the same on a deployment that holds writes as on one that commits them.
 """
 
 from __future__ import annotations
 
+import base64
 import os
+import re
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any
 
+import httpx
 import pytest
 
-from tests.e2e.conftest import E2EConfig
+from tests.e2e.conftest import E2EConfig, poll_until
 from tests.e2e.engine_api import EngineAPI
 from tests.e2e.flows import shapes
 
@@ -33,8 +44,206 @@ from tests.e2e.flows import shapes
 _SKIPS: list[tuple[str, str]] = []
 
 
+# The response headers dfe-engine's api/review.py sets on a write it held.
+REVIEW_HEADER = "X-DFE-Review-Required"
+PR_URL_HEADER = "X-DFE-PR-Url"
+# How long the forge gets to take a merge, which it refuses while it still checks the branch.
+MERGE_DEADLINE = 60.0
+# How long a merged create gets to show in an engine read.
+CREATE_DEADLINE = 60.0
+# Three of the engine's default gitops.converge_interval_seconds (60), the tick that applies a merged deploy.
+DEPLOY_DEADLINE = 180.0
+MERGE_POLL = 2.0
+# The review link as the forge prints it: the owner, the repo and the pull number.
+_PULL = re.compile(r"/([^/]+)/([^/]+)/pulls/(\d+)/?$")
+
+
+@dataclass(frozen=True)
+class Forge:
+    """The deploy repo's forgejo, and the login the engine itself pushes to it with."""
+
+    base: str
+    user: str
+    password: str = field(repr=False)
+
+
+def held_review(response: httpx.Response) -> str | None:
+    """The review a write was sent to, or None when it went to main.
+
+    The engine says it in headers where the body is the resource itself, and in the
+    body's ``review_required`` and ``pr_url`` where the body is a write result.
+
+    Returns:
+        The review link, empty when the engine held the write and named none.
+    """
+    try:
+        body = response.json() if response.content else None
+    except ValueError:
+        body = None
+    fields = body if isinstance(body, dict) else {}
+    held = response.headers.get(REVIEW_HEADER, "").lower() == "true"
+    if not (held or fields.get("review_required") is True):
+        return None
+    return str(response.headers.get(PR_URL_HEADER) or fields.get("pr_url") or "")
+
+
+def merge_review(
+    forge: Forge | None,
+    url: str,
+    *,
+    deadline: float = MERGE_DEADLINE,
+    interval: float = MERGE_POLL,
+) -> str:
+    """Merge the review a held write opened, through the forge's API, and say what happened.
+
+    The host in *url* is the in-cluster or public one, so only its owner, repo and
+    pull number are used and the call goes to the forwarded forge. The forge refuses a
+    merge while it is still checking the branch, so that answer is retried until
+    *deadline*. Redirects are never followed: the login would go with them.
+
+    Args:
+        forge: The forge to merge on, or None when the run was given none.
+        url: The review link the engine reported.
+        deadline: Seconds the forge gets to take the merge.
+        interval: Seconds between tries.
+
+    Returns:
+        One phrase for the result, such as ``merged (200)``.
+    """
+    if forge is None:
+        pytest.fail(
+            f"the engine held this write for review at {url or '(no link)'}, and the forge is "
+            "not reachable: DFE_E2E_FORGE_URL is unset, so nothing here can merge it"
+        )
+    pull = _PULL.search(url.split("?")[0])
+    if pull is None:
+        pytest.fail(f"the review link {url!r} names no pull request to merge")
+    route = f"{forge.base.rstrip('/')}/api/v1/repos/{pull[1]}/{pull[2]}/pulls/{pull[3]}"
+    until = time.monotonic() + deadline
+    login = (forge.user, forge.password)
+    # The forge's 401 can quote the Authorization header, which carries the login encoded.
+    encoded = base64.b64encode(f"{forge.user}:{forge.password}".encode()).decode()
+    with httpx.Client(auth=login, timeout=30.0, follow_redirects=False) as client:
+        while True:
+            try:
+                answer = client.post(f"{route}/merge", json={"Do": "merge"})
+                status, reading = answer.status_code, " ".join(answer.text.split())[:160]
+            except httpx.TransportError as exc:
+                status, reading = 0, f"{forge.base} did not answer ({type(exc).__name__})"
+            for secret in (forge.password, encoded):
+                if secret:
+                    reading = reading.replace(secret, "[redacted]")
+            if 200 <= status < 300:
+                return f"merged ({status})"
+            if status in (401, 403, 404):
+                # A wrong credential or a wrong pull answers the same on every try.
+                pytest.fail(f"the forge refused to merge {url}: {status} {reading}")
+            state = _pull_state(client, route)
+            if state == "merged":
+                return f"merged (already merged, the merge call answered {status})"
+            if state == "closed":
+                pytest.fail(f"the review {url} was closed without being merged")
+            if time.monotonic() >= until:
+                pytest.fail(
+                    f"the forge did not take the merge of {url} within {deadline:.0f}s, "
+                    f"last answer {status or 'none'} {reading}"
+                )
+            time.sleep(interval)
+
+
+def _pull_state(client: httpx.Client, route: str) -> str:
+    """``merged``, the pull's own state, or empty when the forge would not say."""
+    try:
+        answer = client.get(route)
+        document = answer.json() if answer.status_code == 200 else None
+    except httpx.TransportError, ValueError:
+        return ""
+    if not isinstance(document, dict):
+        return ""
+    return "merged" if document.get("merged") else str(document.get("state") or "")
+
+
+@dataclass
+class FlowEngine(EngineAPI):
+    """The engine API, finishing a write the deployment held for review.
+
+    A direct write (a dev environment, or auto-merge on) opens no review, so
+    ``write`` is ``call`` for it: no forge call and no wait.
+    """
+
+    forge: Forge | None = None
+
+    def write(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        *,
+        landed: Callable[[httpx.Response], bool] | None = None,
+        deadline: float = CREATE_DEADLINE,
+    ) -> httpx.Response:
+        """One write. When the engine holds it for review, merge the review and wait for the engine to show it.
+
+        Args:
+            method: The HTTP verb.
+            path: The route under /api/v1.
+            body: The JSON body.
+            landed: A read, given the held reply, that is true once the engine shows the
+                write. None where the case's own wait covers it.
+            deadline: Seconds the engine gets to show the write once it merged.
+
+        Returns:
+            The engine's own reply, whatever its status: a held create answers 202.
+        """
+        response = self.call(method, path, body)
+        url = held_review(response)
+        if url is None:
+            return response
+        what = f"{method} {path}"
+        print(f"{what} was held for review {url or '(no link)'}: {merge_review(self.forge, url)}")
+        if landed is not None:
+            poll_until(
+                lambda: landed(response),
+                timeout=deadline,
+                desc=f"the engine to show {what} after its review merged",
+            )
+        return response
+
+    def source_read(self, name: str) -> Callable[[httpx.Response], bool]:
+        """A read that is true once source *name* is there."""
+        return lambda _held: self.call("GET", f"/sources/{name}").status_code == 200
+
+    def deploy(self, name: str) -> dict[str, Any]:
+        """Deploy a source and return what the deploy did.
+
+        A deployment that holds writes answers with the record as held, applied false.
+        Its engine applies the version on its next converge tick once the review merges
+        and overwrites that record, so the result is read from there.
+        """
+        response = self.write(
+            "POST",
+            f"/sources/{name}/deploy",
+            landed=lambda held: self._applied(name, str(held.json()["version"])),
+            deadline=DEPLOY_DEADLINE,
+        )
+        assert response.status_code < 300, (
+            f"POST /sources/{name}/deploy -> {response.status_code}: {response.text}"
+        )
+        body = response.json()
+        if held_review(response) is None:
+            return body
+        return dict(self._deploy_record(name, str(body["version"])))
+
+    def _deploy_record(self, name: str, version: str) -> dict[str, Any]:
+        source = self.call("GET", f"/sources/{name}").json()
+        return source["versions"][version].get("source_deployment") or {}
+
+    def _applied(self, name: str, version: str) -> bool:
+        return self._deploy_record(name, version).get("applied") is True
+
+
 @pytest.fixture(scope="session")
-def engine(e2e: E2EConfig) -> EngineAPI:
+def engine(e2e: E2EConfig) -> FlowEngine:
     """An authenticated engine API, or the reason the suite cannot run.
 
     Fails rather than skips: the caller named a transport to prove, so a run that
@@ -45,12 +254,16 @@ def engine(e2e: E2EConfig) -> EngineAPI:
             "the flow suite writes sources through the engine, so it needs "
             "DFE_E2E_ENGINE_URL and DFE_E2E_ENGINE_PASSWORD"
         )
-    api = EngineAPI(
+    forge = (
+        Forge(e2e.forge_url, e2e.forge_user, e2e.forge_password or "") if e2e.forge_url else None
+    )
+    api = FlowEngine(
         base=e2e.engine_url.rstrip("/"),
         user=e2e.engine_user,
         password=e2e.engine_password,
         verify=e2e.verify,
         new_password=e2e.engine_new_password,
+        forge=forge,
     )
     api.login()
     return api

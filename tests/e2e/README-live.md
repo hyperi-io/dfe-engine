@@ -120,10 +120,16 @@ repo. The filebeat file additionally needs a transform app deployed for the
     export DFE_E2E_HYPERDX_URL=https://hyperdx.<domain>       # + _HYPERDX_API_KEY
     export DFE_E2E_ENGINE_URL=https://dfe.<domain>            # + _ENGINE_TOKEN
     export DFE_E2E_DEPLOY_REPO_URL=https://.../deploy.git     # + _DEPLOY_REPO_TOKEN/_USER
+    export DFE_E2E_FORGE_URL=http://localhost:13000           # + _FORGE_USER/_FORGE_PASSWORD
     export DFE_E2E_TRANSFORM=dfe-transform-vrl                # which transform is deployed
     uv run pytest tests/e2e -m live -o addopts=""
 
 Each var that is missing skips the tests that need it and no others.
+`DFE_E2E_FORGE_URL` is the exception: the flow suite needs it only where the engine
+holds writes for review (production with `DFE_ENGINE_GITOPS_MODE=team`). There it merges
+each review through the deploy repo's forgejo with the login the engine pushes with, and
+waits for the engine to show the write. Unset, the first held write fails the case and
+names the forge. A deployment that commits straight to main never calls it.
 `DFE_E2E_VERIFY=1` enforces TLS verification. It is left OFF above because a
 deployment usually fronts these with a private CA and the tests assert the data
 path, not the cert chain. Set it when the endpoints have a publicly-rooted certificate.
