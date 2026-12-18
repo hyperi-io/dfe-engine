@@ -328,8 +328,6 @@ flowchart TB
 
 When the API changes, change the routes, regenerate `openapi.json`, and every consumer follows.
 
-The pages in this area:
-
 ## Pages in this area
 
 The auth and RBAC pages, and what each covers:

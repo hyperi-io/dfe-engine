@@ -6,7 +6,7 @@ The curated Tier 2 write path: an action is a named, permissioned set of var cha
 
 An `ActionDef` (`src/dfe_engine/governance/`) is a name, the permission needed to run it (`required_action`) and a list of `VarChange`s. `ActionStore.invoke` applies them all in one commit and honours the protected-var policy, so one violation aborts the whole action, and `dry_run` returns the diff without writing.
 
-An action invoke checks the caller's grant and every change, then writes them all in one commit.
+An action invoke checks the caller's grant and every change, then writes them all in one commit, or on one review branch in production with `DFE_ENGINE_GITOPS_MODE=team`.
 
 ```mermaid
 ---
@@ -57,7 +57,7 @@ No grant lifts three rejections. A lower node or broker count is rejected with a
 
 ## Action params and the closed sets
 
-An action may declare `params`, each closed: an enum lists its values, a numeric both bounds, and there is no free-string type. A `VarChange.value` references a param as `{"$param": "level"}`, whole-value only, or with a `map` turning an enum value into a per-var literal. Substitution never reaches `cls`, `name` or `path` and there is no string interpolation, so params add no injection surface. A dangling reference or a map that misses an enum value is rejected at define time, and only the caller's values can fail an invoke (422 `invalid_params`).
+An action may declare `params`, each closed: an enum lists its values, a numeric both bounds, and there is no free-string type. A `VarChange.value` references a param as `{"$param": "level"}`, whole-value only, or with a `map` turning an enum value into a per-var literal. Substitution never reaches `cls`, `name` or `path` and there is no string interpolation, so params add no injection surface. A dangling reference or a map that misses an enum value is rejected at define time, and at invoke only the caller's param values can fail (422 `invalid_params`).
 
 A value of `{"$unset": true}` removes the path, handing the var back to the layer beneath, and an emptied parent map goes with it. `required_action` left empty derives `action:invoke:<name>`, which the shipped `dfe_operator` and `infra_admin` roles grant as `action:invoke:*`.
 
