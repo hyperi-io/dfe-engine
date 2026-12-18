@@ -143,9 +143,12 @@ The pages on reading data back and scheduled detections.
 | Doc | Covers |
 | --- | --- |
 | [Query API](query-api.md) | The query API, and the Python client |
+| [Query API pagination](query-api-pagination.md) | Offset and keyset paging |
 | [Hunt runner scaling](hunt-runner-scaling.md) | Pull-based runner, deterministic-due scaling |
 | [Hunt match delivery](hunt-match-delivery.md) | Where a match is written, who sees it, alert destinations |
 | [Hunt schedule smoothing](hunt-schedule-smoothing.md) | Phase-drift load smoothing and its derivation |
+| [Smoothing reference](hunt-schedule-smoothing-reference.md) | Hunt cost, settings, auto-disable and metrics |
+| [Smoothing evidence](hunt-schedule-smoothing-evidence.md) | The tests and the load run behind smoothing |
 
 Details the tables cut, for the source pages:
 

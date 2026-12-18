@@ -125,10 +125,12 @@ pySigma into a `SigmaRuleDoc` (a mandatory UUID `id` plus `modified`/`date` chan
 signals, tagged with a provenance `origin`). Three kinds are built, and each works through the API with `sigma.enabled` on. The console has no page for providers or their sync status yet.
 
 | Kind | Source | Auth |
-|---|---|---|
-| `git_repo` | any git repo of `*.yml` (default: `github.com/SigmaHQ/sigma`), cloned via dulwich | git token via the scalo.secrets |
-| `local_files` | a directory of `*.yml/*.yaml` under the config dir | none |
+| --- | --- | --- |
+| `git_repo` | any git repo of `*.yml`, cloned via dulwich | git token via the scalo.secrets |
+| `local_files` | a directory of `*.yml/*.yaml` under the config dir | - |
 | `valhalla` | the Nextron Valhalla JSON feed | api key via the secrets store |
+
+The default `git_repo` is `github.com/SigmaHQ/sigma`.
 
 A provider config holds only a secret PATH, never a value. Reach is confined at
 register time (`_validate_provider_reach`): a `local_files` directory must resolve
