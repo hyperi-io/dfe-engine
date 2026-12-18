@@ -454,6 +454,8 @@ class _Served:
                 length = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(length) if length else b""
                 body = json.loads(raw) if raw else None
+                # Recorded before the reply, so a client that has its answer sees the call.
+                served.calls.append((self.command, self.path))
                 status, headers, document = answer(
                     self.command, self.path, body, self.headers.get("Authorization", "")
                 )
@@ -464,7 +466,6 @@ class _Served:
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
-                served.calls.append((self.command, self.path))
 
             def do_GET(self) -> None:
                 self._serve()
