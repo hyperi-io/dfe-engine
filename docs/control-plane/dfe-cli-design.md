@@ -35,8 +35,10 @@ Profiles live under `~/.config/dfe` (`DFE_ENGINE_CONFIG_HOME` moves the root): a
 | Setting | Order |
 |---|---|
 | Endpoint | `--endpoint-url`, `DFE_ENGINE_API_URL`, the profile's `url` |
-| Credential | `DFE_ENGINE_API_KEY`, `DFE_ENGINE_API_TOKEN`, the stored credential of the profile's account |
+| Credential | `DFE_ENGINE_API_KEY`, `DFE_ENGINE_API_TOKEN`, stored |
 | Profile | `--profile`, `DFE_ENGINE_PROFILE`, `active_config` |
+
+A stored credential is the one saved for the profile's account.
 
 `dfe login` stores an API key (`--api-key`), or exchanges `--username` and `--password` for a JWT through `POST /api/v1/auth/login`. `dfe config set | get | list | configurations` reads and writes profiles.
 

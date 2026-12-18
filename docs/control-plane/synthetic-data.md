@@ -102,10 +102,17 @@ flowchart TB
 
 From the receiver, a synthetic event takes the same path as any other: the loader writes it to ClickHouse.
 
+The two modes differ in what they read and where realism comes from.
+
 | Mode | Input | Realism source |
-|------|-------|----------------|
-| Reference packs (default) | A dfe-schemas meta schema (`meta/syslog`, `meta/otel/logs`, `meta/beats/filebeat`, the cyber sets) | `@source:` expressions give the event fields, name and type heuristics pick typed generators, and schema-authored `synthetic:` hints and scenarios hold vocabularies and message templates |
-| Lookalike | A sample's parsed `rows` or raw `lines` (the sampler's output) | The sample's distributions: enums replay weighted, numerics fit the observed range, free text keeps its structure with identity tokens substituted in place |
+| --- | --- | --- |
+| Reference packs (default) | A dfe-schemas meta schema | The schema's expressions and hints |
+| Lookalike | A sample's `rows` or `lines` | The sample's distributions |
+
+- A reference pack is a meta schema such as `meta/syslog`, `meta/otel/logs`, `meta/beats/filebeat` or one of the cyber sets.
+- In a reference pack, `@source:` expressions give the event fields and name and type heuristics pick typed generators. Schema-authored `synthetic:` hints and scenarios hold vocabularies and message templates.
+- Lookalike reads the sampler's output, parsed `rows` or raw `lines`.
+- In lookalike, enums replay weighted, numerics fit the observed range, and free text keeps its structure with identity tokens substituted in place.
 
 Both draw from a seeded entity pool: a generated host keeps its FQDN, IP, MAC and users across the whole stream, and an identical seed reproduces an identical stream. Lookalike mode never replays sample identities. IPs, MACs, UUIDs, emails and name-identified user and host keys are synthesised, so it doubles as a scrub.
 
@@ -119,4 +126,13 @@ Correlated columns must not draw independently (an sshd message under `appname: 
 
 ## Receiver auth
 
-A stream to the deployment's own receiver presents the engine's own ingest credential, `dfe-engine-synthetic-data`, owned by and binding the primary org on the HTTP listener, so its records land in that org. The own receiver is any name the receiver's Service answers on, read from the app manifest: `dfe-receiver`, its forms in the engine's namespace, and its mesh listener alias. The host of `synthetic_data.autostart_receiver_url` and any listed in `synthetic_data.allowed_receiver_hosts` count too, over http or https. A stream to any other host carries no engine credential, whatever the scheme, so a caller can't have the token sent to a host it picked. The engine mints it on the first such stream once a primary org is named, and again when its token is gone or the primary org changes. It never turns the listener's auth on, so on a listener running `mode: none` its token is ignored and records land under the receiver's `default_org_id`, your org's first tenant id. The receiver reads a new token within 60 seconds, and a stream retries a 401 for 90 seconds after a mint. A request whose `headers` carry its own `Authorization` presents that instead. No org can create a credential with this id (409 `credential_id_taken`).
+A stream to the deployment's own receiver presents the engine's ingest credential, `dfe-engine-synthetic-data`. The primary org owns it and it binds that org on the HTTP listener, so its records land in that org.
+
+- The own receiver is any name the receiver's Service answers on, read from the app manifest: `dfe-receiver`, its forms in the engine's namespace, and its mesh listener alias.
+- The host of `synthetic_data.autostart_receiver_url` and each host in `synthetic_data.allowed_receiver_hosts` count too, over http or https.
+- A stream to any other host carries no engine credential, whatever the scheme. A caller can't have the token sent to a host it picked.
+- The engine mints the credential on the first such stream once a primary org is named. It mints again when the token is gone or the primary org changes.
+- The engine never turns the listener's auth on. On a listener running `mode: none` the token is ignored and records land under the receiver's `default_org_id`, your org's first tenant id.
+- The receiver reads a new token within 60 seconds, and a stream retries a 401 for 90 seconds after a mint.
+- A request whose `headers` carry its own `Authorization` presents that instead.
+- No org can create a credential with this id (409 `credential_id_taken`).
