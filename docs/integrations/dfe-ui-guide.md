@@ -24,7 +24,7 @@ It is built from:
 
 ## How it talks to the engine
 
-- The engine publishes an **OpenAPI spec** (`dfe-engine/openapi/openapi.json`) --
+- The engine publishes an **OpenAPI spec** (`openapi/openapi.json` in this repo) --
   a machine-readable description of every endpoint, its inputs and outputs.
 - dfe-ui runs a tool (`openapi-typescript`) that turns that spec into TypeScript
   **types** (`packages/dfe-engine-types`). So the UI code knows, at compile time,
@@ -67,11 +67,11 @@ Every dfe-ui release publishes the image `ghcr.io/hyperi-io/dfe-ui` and the Helm
 hyperi-ci renders the chart from dfe-ui's committed deployment contract,
 `deploy/contract.json`.
 
-- Health: `src/core/health.ts` serves scalo's probe contract on the app's one
+- Health: `apps/dfe-core-ui/src/core/health.ts` serves scalo's probe contract on the app's one
   port, 3000: `/livez` answers 200 while the process runs, and `/readyz` answers 200
   until the pod is told to drain. Neither checks the engine, so an engine outage does
   not pull the UI from its Service. The startup probe reuses `/livez`. Both paths
-  bypass the auth middleware (`src/proxy.ts`), so a probe never reads a login redirect
+  bypass the auth middleware (`apps/dfe-core-ui/src/proxy.ts`), so a probe never reads a login redirect
   as success.
 - NEXTAUTH_SECRET: The contract declares it as a required secret (group
   `nextauth`, key `secret`), so the chart injects it into the pod's environment.
