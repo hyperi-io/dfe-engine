@@ -28,10 +28,10 @@ replaces it:
   deployment. When present it takes precedence, but the local and key paths stay live.
 - Groups from both sources unify. An IdP group takes a DFE group's roles
   through that group file's `source_provider` + `source_id` link and no other
-  way. A matching name grants nothing (rbac-sign-in.md section 2.1).
+  way. A matching name grants nothing ([section 2.1](rbac-sign-in.md#21-identity-resolution-chain)).
 
 The four auth paths, their precedence and the header-trust precondition are in
-rbac.md section 1.
+[rbac.md section 1](rbac.md#1-auth-flow).
 
 ## 2. The layered pipeline
 
@@ -224,12 +224,12 @@ both planes. A group file holds `roles`, `org_ids` and `scope`
 
 - Control plane: `roles.yaml` and the wildcard `permission_matches` gate
   the dfe-engine API (manage sources, hunts, config and deploys). Static roles.
-- Data plane: `org_ids` drive data-only access. A caller fenced to one org (an `org_viewer`, or any role bound at that org's scope) browses Observe as the org's pinned ClickHouse user. That user's READONLY tenant setting and the shared RESTRICTIVE row policies filter every query to that org (rbac.md section 5). Read-only, with no control-plane power.
+- Data plane: `org_ids` drive data-only access. A caller fenced to one org (an `org_viewer`, or any role bound at that org's scope) browses Observe as the org's pinned ClickHouse user. That user's READONLY tenant setting and the shared RESTRICTIVE row policies filter every query to that org ([section 5](rbac-clickhouse.md#5-clickhouse-tenant-isolation)). Read-only, with no control-plane power.
 
 Both planes resolve from the group files. The re-minted token holds
 `{sub, email, groups}` plus the `role` claim dfe-hyperdx reads (see
 [auth-envoy-topology.md](../auth-envoy-topology.md)). Roles and `org_ids` derive
-engine-side from the group files, not the token. Full detail: rbac.md sections 2, 5, 6 and 7.
+engine-side from the group files, not the token. Full detail: [section 2](rbac-roles.md), [section 5](rbac-clickhouse.md), [section 6](rbac-orgs.md#6-org-lifecycle) and [section 7](rbac-orgs.md#7-dfe-hyperdx-integration).
 
 ## 6. The management API and infrastructure
 

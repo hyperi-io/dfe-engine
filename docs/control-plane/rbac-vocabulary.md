@@ -13,8 +13,8 @@ bug.
 > renaming anything starts here and in them, never in a consumer.
 
 Related: [oidc-rbac-architecture.md](oidc-rbac-architecture.md) for how external
-identities reach these roles, and [rbac.md](rbac.md) for enforcement and the
-ClickHouse tenant model.
+identities reach these roles, and [rbac.md](rbac.md) for enforcement. The ClickHouse tenant model is in
+[rbac-clickhouse.md](rbac-clickhouse.md).
 
 Roles split across two planes, and conflating them is the most common modelling
 mistake. The control plane is what you can DO: static roles granting API actions,
@@ -49,7 +49,7 @@ Four roles carry more than a cell holds:
 - `dfe_operator` invokes shipped actions and reads governed state.
 - `ingest_admin` mints and rotates an org's ingest credentials (`org:ingest_credentials:write`) and creates and edits sources. It cannot create or delete an org.
 
-`org_viewer` is the one role hard-tied to the org CRUD: a user or group holding it is associated with one or more `org_ids`, and that association IS the grant. When such a user browses data through the Observe iframe inside dfe-ui, dfe-hyperdx connects as that org's pinned ClickHouse user. That user's READONLY tenant setting and the shared RESTRICTIVE row policies filter every query to the org's `_org_id` values. There is no unfiltered path: the scoping lives in the ClickHouse user, not in anything the UI or the user sends ([rbac.md](rbac.md) sections 5 and 6).
+`org_viewer` is the one role hard-tied to the org CRUD: a user or group holding it is associated with one or more `org_ids`, and that association IS the grant. When such a user browses data through the Observe iframe inside dfe-ui, dfe-hyperdx connects as that org's pinned ClickHouse user. That user's READONLY tenant setting and the shared RESTRICTIVE row policies filter every query to the org's `_org_id` values. There is no unfiltered path: the scoping lives in the ClickHouse user, not in anything the UI or the user sends ([section 5](rbac-clickhouse.md#5-clickhouse-tenant-isolation) and [section 6](rbac-orgs.md#6-org-lifecycle)).
 
 The engine SEEDS the first five default groups on bootstrap when the group store is empty.
 They are not suggestions: a fresh install has them, so every consumer can rely

@@ -117,7 +117,7 @@ Four details sit behind the table:
 - A bearer JWT's verified `sub` binds an account.
 - The account's groups for a bearer JWT are the group files listing it as a member, plus the groups an IdP asserts when an IdP owns it.
 
-The roles step takes member groups by name and IdP identifiers by linked `source_id`, and unions their roles, scoped grants and `org_ids`. `authorize(auth, action)` then matches the action against the roles' permissions with `permission_matches()`, wildcards included ([rbac.md, section 2.5](rbac.md#25-authorization-engine)).
+The roles step takes member groups by name and IdP identifiers by linked `source_id`, and unions their roles, scoped grants and `org_ids`. `authorize(auth, action)` then matches the action against the roles' permissions with `permission_matches()`, wildcards included ([rbac.md, section 2.5](rbac-roles.md#25-authorization-engine)).
 
 ## How an IdP group links
 

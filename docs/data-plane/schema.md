@@ -633,7 +633,7 @@ It declares `_timestamp_load`, `_timestamp`, `_timestamp_received`, `_org_id`, `
 
 The engine rebuilds it after every source deploy or delete. At startup it rebuilds once the [schema bootstrap](schema-bootstrap.md) converges or is switched off, never after a failed pass. Each rebuild reads the registry as it stands then. Concurrent rebuilds in one engine fold into one. A deleted source leaves the members while its table stays.
 
-Each rebuild applies the tenant row policy ([rbac.md](../control-plane/rbac.md)) to `all_sources` itself. Member tables keep their own policies, which also fence a read through it.
+Each rebuild applies the tenant row policy ([rbac-clickhouse.md](../control-plane/rbac-clickhouse.md)) to `all_sources` itself. Member tables keep their own policies, which also fence a read through it.
 
 The engine registers it on every team as the Observe source `all_sources`, timed on `_timestamp_load` because `_timestamp` reads as epoch 0 for a passthrough member. Registration retries with a growing backoff until dfe-hyperdx accepts it (`src/dfe_engine/hyperdx/engine_sources.py`).
 
