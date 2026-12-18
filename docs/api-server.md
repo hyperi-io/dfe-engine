@@ -64,16 +64,11 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L3 Components -- API server
-  accDescr: dfe-ui and the dfe CLI call the routes. The routes drive the config registries and the compilers. The GitOps writer commits registry changes and compiled overlays to the deploy repo, and the provisioners apply DDL to ClickHouse and create Kafka topics.
-  subgraph CALLERS["Callers"]
-    direction LR
-    ui("<b>dfe-ui</b><br/><span>the DFE console</span>")
-    cli("<b>dfe CLI</b><br/><span>every operation</span>")
-  end
+  accDescr: The routes drive the config registries and the compilers. The GitOps writer commits registry changes and compiled overlays to the deploy repo, and the provisioners apply DDL to ClickHouse and create Kafka topics.
   subgraph API["API server"]
-    direction TB
+    direction LR
     routes("<b>Routes and auth</b><br/><span>/api/v1, RBAC</span>")
     registries("<b>Config registries</b><br/><span>sources, hunts, rules</span>")
     compilers("<b>Compilers</b><br/><span>routing, DDL, Sigma</span>")
@@ -86,17 +81,15 @@ flowchart TB
     compilers --> provisioners
   end
   subgraph TARGETS["Deploy and store"]
-    direction LR
+    direction TB
     repo[("<b>Deploy repo</b><br/><span>git</span>")]
     ch[("<b>ClickHouse</b>")]
     kafka[("<b>Kafka</b><br/><span>optional</span>")]
   end
-  CALLERS -->|calls| routes
   writer -->|commits| repo
   provisioners -->|DDL| ch
   provisioners -.->|topics| kafka
-  class ui ui
-  class cli,repo control
+  class repo control
   class routes,registries,compilers,writer,provisioners part
   class ch store
   class kafka bus
@@ -111,12 +104,11 @@ flowchart TB
   classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
   classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
   classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
-  style CALLERS fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
   style API fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
   style TARGETS fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
-*Figure 1. L3 Components -- API server. The arrow to Kafka runs only where the deployment has Kafka.* Up: [L2 Services -- dfe-engine](architecture.md). Down: none.
+*Figure 1. L3 Components -- API server. dfe-ui and the dfe CLI call the routes, as Figure 1 of the architecture page shows. The arrow to Kafka runs only where the deployment has Kafka.* Up: [L2 Services -- dfe-engine](architecture.md). Down: none.
 
 ## How it works
 

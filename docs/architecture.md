@@ -51,25 +51,25 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart LR
+flowchart TB
   accTitle: L2 Services -- dfe-engine
   accDescr: dfe-ui and the dfe CLI call the engine, and KEDA polls it. The engine's API server, hunt runner and KEDA shim write to the deploy repo, ClickHouse and Kafka.
   subgraph CALLERS["Callers"]
-    direction TB
+    direction LR
     ui("<b>dfe-ui</b><br/><span>the DFE console</span>")
     cli("<b>dfe CLI</b><br/><span>every operation</span>")
     keda("<b>KEDA</b><br/><span>autoscaler</span>")
     ui ~~~ cli ~~~ keda
   end
   subgraph ENGINE["dfe-engine"]
-    direction TB
+    direction LR
     api("<b>API server</b><br/><span>config and schema</span>")
     runner("<b>Hunt runner</b><br/><span>scheduled hunts</span>")
     shim("<b>KEDA shim</b><br/><span>scaling metrics</span>")
     api ~~~ runner ~~~ shim
   end
   subgraph STATE["Deploy and store"]
-    direction TB
+    direction LR
     repo[("<b>Deploy repo</b><br/><span>git</span>")]
     ch[("<b>ClickHouse</b>")]
     kafka[("<b>Kafka</b><br/><span>optional</span>")]
