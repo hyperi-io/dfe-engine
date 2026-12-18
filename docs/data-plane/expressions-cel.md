@@ -3,7 +3,7 @@
 DFE uses **[CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) (Common Expression Language)** for conditions across the Python engine, the Rust services and the CLI. CEL is not Turing-complete: no loops, no recursion, no side effects, so every expression terminates. An expression is compiled once and evaluated against every row.
 
 | Language | Package | Notes |
-|----------|---------|-------|
+| --- | --- | --- |
 | Rust | `cel` | Native implementation, through `scalo::expression` |
 | Python | `common-expression-language` | PyO3 bindings, through `scalo.expression` |
 
@@ -18,11 +18,11 @@ References:
 
 ---
 
-CEL does not replace these:
+CEL does not replace these. The `@directive: body` DSL covers `@source`, `@generated` and the rest.
 
 | System | Reason |
-|--------|--------|
-| `@directive: body` DSL (`@source`, `@generated`, etc.) | Schema metadata -- column mapping instructions, not boolean conditions |
+| --- | --- |
+| `@directive: body` DSL | Column mapping instructions, not boolean conditions |
 | ClickHouse SQL in `@generated` expressions | Runs in ClickHouse, not our evaluator |
 | Hunt SQL queries / rule_rewriter | ClickHouse-native SQL |
 | Duration strings (`"1h"`, `"30m"`) | Simple config values, not expressions |
@@ -36,7 +36,7 @@ DFE uses a **subset** of CEL. Expressions outside this profile are rejected at v
 Allowed operations:
 
 | Category | Operations | Examples |
-|----------|-----------|---------|
+| --- | --- | --- |
 | Comparison | `==`, `!=`, `<`, `<=`, `>`, `>=` | `severity == "critical"` |
 | Logical | `&&`, `\|\|`, `!` | `amount > 1000 && !is_test` |
 | Membership | `in` | `status in ["active", "pending"]` |
@@ -46,11 +46,11 @@ Allowed operations:
 Allowed functions:
 
 | Function | Purpose | Example |
-|----------|---------|---------|
+| --- | --- | --- |
 | `contains()` | Substring check | `message.contains("error")` |
 | `startsWith()` | Prefix check | `path.startsWith("/api/")` |
 | `endsWith()` | Suffix check | `file.endsWith(".log")` |
-| `matches()` | Regex match. A hunt rule's filter takes it. An alert condition takes it only when the config cascade sets `expression.allow_regex: true` | `hostname.matches("^web-[0-9]+$")` |
+| `matches()` | Regex match (see below) | `hostname.matches("^web-[0-9]+$")` |
 | `size()` | Length of string or list | `size(tags) > 0` |
 | `has()` | Field existence | `has(event.user_id)` |
 | `int()` | Cast to integer | `int(port_str) == 443` |
@@ -58,18 +58,20 @@ Allowed functions:
 | `string()` | Cast to string | `string(code) == "200"` |
 | `bool()` | Cast to boolean | `bool(enabled)` |
 
+A hunt rule's filter takes `matches()`. An alert condition takes it only when the config cascade sets `expression.allow_regex: true`.
+
 Rejected at validation:
 
 | Feature | Reason |
-|---------|--------|
-| `map()`, `filter()`, `exists()`, `all()` | Per-element iteration -- unpredictable performance on large lists |
+| --- | --- |
+| `map()`, `filter()`, `exists()`, `all()` | Per-element iteration, unpredictable on large lists |
 | `timestamp()`, `duration()` | ClickHouse handles time natively -- no need to duplicate |
 | Macros | Complexity with no benefit for DFE use cases |
 
 Supported types:
 
 | CEL Type | Python | Rust | ClickHouse |
-|----------|--------|------|------------|
+| --- | --- | --- | --- |
 | `int` | `int` | `i64` | `Int64` |
 | `double` | `float` | `f64` | `Float64` |
 | `string` | `str` | `String` | `String` |
@@ -109,7 +111,7 @@ columns:
 CEL expressions can be mechanically converted to ClickHouse WHERE clauses for query pushdown:
 
 | CEL | ClickHouse SQL |
-|-----|---------------|
+| --- | --- |
 | `severity == "critical"` | `severity = 'critical'` |
 | `amount > 10000 && !is_test` | `amount > 10000 AND NOT is_test` |
 | `status in ["active", "pending"]` | `status IN ('active', 'pending')` |

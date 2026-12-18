@@ -8,19 +8,34 @@ overview: [schema.md](schema.md).
 
 ## File map
 
+The table lists each source file that holds a schema class, and what the file defines. Paths are under `src/dfe_engine/` unless the row names dfe-schemas.
+
 | File | What it contains |
-|------|-----------------|
-| `src/dfe_engine/source/models.py` | `SchemaColumn`, `SourceSchema`, `SourceHeader`, `Source` Pydantic models |
-| `src/dfe_engine/source/type_registry.py` | `TypeRegistry` class, `ResolvedType` dataclass |
-| dfe-schemas `registries/types.yaml` | the primitives, use_case constraints, attribute constraints, ch_override catalogue |
-| `src/dfe_engine/source/engine_registry.py` | `EngineRegistry` - permitted table engines and their argument rules, from dfe-schemas `registries/engines.yaml` |
-| `src/dfe_engine/schema/schema_loader.py` | `SchemaLoader` - YAML loading, composition, validation |
-| `src/dfe_engine/schema/schema_ddl.py` | `DDLGenerator`, `DDLConfig` - column/index/view DDL generation |
-| `src/dfe_engine/schema/schema_builder_v2.py` | `SchemaBuilderV2`, `SchemaBuildResult` - Source -> DDL orchestration |
-| `src/dfe_engine/schema/schema_manager.py` | In-memory version edits (add, delete, set current, fork) |
-| `src/dfe_engine/schema/applier.py` | `SchemaApplier`, `ManifestApplier`, `plan_source_table`, `read_table` - brings a live table to its CREATE TABLE, for a source deploy and the manifest alike |
-| dfe-schemas `dfe_schemas/clickhouse.py` | `PlatformProbe` (Cloud or self-hosted, probed once per connection), `engine_clause` (the one `Replicated*` form), `create_database`, the settings realign |
-| `src/dfe_engine/fieldmap/view_generator.py` | `ViewGenerator` - standard field map -> view DDL |
+| --- | --- |
+| `source/models.py` | `SchemaColumn`, `SourceSchema`, `Source` and more |
+| `source/type_registry.py` | `TypeRegistry`, `ResolvedType` |
+| dfe-schemas `registries/types.yaml` | Primitives and the constraints on them |
+| `source/engine_registry.py` | `EngineRegistry` |
+| `schema/schema_loader.py` | `SchemaLoader` |
+| `schema/schema_ddl.py` | `DDLGenerator`, `DDLConfig` |
+| `schema/schema_builder_v2.py` | `SchemaBuilderV2`, `SchemaBuildResult` |
+| `schema/schema_manager.py` | In-memory version edits |
+| `schema/applier.py` | `SchemaApplier`, `ManifestApplier`, `plan_source_table` |
+| dfe-schemas `dfe_schemas/clickhouse.py` | `PlatformProbe`, `engine_clause` and more |
+| `fieldmap/view_generator.py` | `ViewGenerator` |
+
+What each file does:
+
+- `models.py` holds the Pydantic models `SchemaColumn`, `SourceSchema`, `SourceHeader` and `Source`.
+- `types.yaml` lists the primitives, the use_case constraints, the attribute constraints and the `ch_override` catalogue.
+- `engine_registry.py` holds the permitted table engines and their argument rules, read from dfe-schemas `registries/engines.yaml`.
+- `schema_loader.py` does the YAML loading, composition and validation.
+- `schema_ddl.py` generates the column, index and view DDL.
+- `schema_builder_v2.py` orchestrates Source to DDL.
+- `schema_manager.py` adds, deletes, sets current and forks versions.
+- `applier.py` brings a live table to its CREATE TABLE, for a source deploy and the manifest alike. It also holds `read_table`.
+- `clickhouse.py` holds `PlatformProbe` (Cloud or self-hosted, probed once per connection), `engine_clause` (the one `Replicated*` form), `create_database` and the settings realign.
+- `view_generator.py` turns a standard field map into view DDL.
 
 ## Build pipeline
 
