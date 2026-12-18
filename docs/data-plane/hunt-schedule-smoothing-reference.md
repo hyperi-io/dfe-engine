@@ -33,7 +33,7 @@ On ClickHouse Cloud `system.query_log` is per node, and a server upgrade can ren
 
 ## Settings
 
-The table gives each setting, its default and what it does. The list under it gives the detail.
+The table gives each setting, its default and what it does.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |

@@ -109,7 +109,7 @@ Simple pagination using `limit` and `offset`. Best for small datasets.
 
 The response has:
 
-- `has_more: true` if more rows available
+- `has_more: true` when the page holds `limit` rows, so the next page may be empty
 - `next_offset: 100` for next page
 
 ### 2. Keyset Pagination
@@ -132,5 +132,5 @@ The rules a keyset page follows:
 - `after_key` is a string or a number, compared as the `order_by` column's type. Send a timestamp as `2024-01-15T12:00:00`, with a fraction if the column has one. A cursor that does not parse as the column's type is refused with 400 `invalid_options`.
 - The key must be non-NULL: a row whose key is NULL is never returned.
 - Without a tiebreak the key must be unique: a row tying with the cursor is skipped. For a key that is not unique, add `tiebreak_by` (a unique, non-NULL second column) and send `after_tiebreak` with `after_key`.
-- `after_key` and `offset` cannot be combined.
-- A view that declares a `limit` parameter caps its rows before any outer paging, so `order_by`, `after_key` and `offset` on it are refused with 400. Page it with `limit` alone.
+- `after_key` cannot be combined with a positive `offset`. `offset: 0` is accepted.
+- A view that declares a `limit` parameter caps its rows before any outer paging, so `order_by`, `after_key` and a positive `offset` on it are refused with 400. Page it with `limit` alone.

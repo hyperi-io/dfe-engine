@@ -327,7 +327,7 @@ emits the schema YAML, which the source then names. The mapping table is in
 
 ## What a write is validated against
 
-The table names each thing a write is validated against and the rule in brief. The lists give the rule in full, and the fetcher and the flow, transform and schema rules have their own sections below. The label rule is `_SOURCE_PATTERN` in `src/dfe_engine/source/models.py`.
+The table names each thing a write is validated against and the rule in brief. The fetcher rules and the flow, transform and schema rules have their own sections below. The label rule is `_SOURCE_PATTERN` in `src/dfe_engine/source/models.py`.
 
 | What | Rule |
 | --- | --- |

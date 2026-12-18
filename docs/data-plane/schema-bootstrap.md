@@ -96,7 +96,7 @@ install with no deploy repo boots core-only.
 
 ## Dials
 
-The table lists the environment variables, their defaults and what each does. The list under it gives the detail.
+The table lists the environment variables, their defaults and what each does.
 
 | Variable | Default | What it does |
 | --- | --- | --- |

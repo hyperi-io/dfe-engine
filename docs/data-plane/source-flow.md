@@ -223,7 +223,7 @@ The source records bus or direct and nothing more. Which bus (Kafka) and which d
 
 ## Naming is generated, never typed
 
-The table names each generated thing and where its name comes from. The list under it gives the detail.
+The table names each generated thing and where its name comes from.
 
 | Thing | Name | Source |
 | --- | --- | --- |
@@ -252,7 +252,7 @@ With no sources defined, every record the receiver accepts is stamped `_source: 
 
 ## What the engine compiles
 
-The table gives what each source field compiles into. The list under it gives the detail.
+The table gives what each source field compiles into.
 
 | Source field | Compiles into |
 | --- | --- |

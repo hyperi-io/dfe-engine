@@ -277,7 +277,7 @@ interface RawQueryRequest {
 interface QueryOptions {
   // Pagination - offset-based
   limit?: number;      // 1-100000
-  offset?: number;     // >= 0, default 0; not combinable with after_key
+  offset?: number;     // >= 0, default 0; a positive offset is not combinable with after_key
 
   // Pagination - keyset-based
   order_by?: string;            // Column to order and page by
@@ -433,7 +433,7 @@ The table lists each step type an EXPLAIN plan can hold.
 
 A failure is an RFC 9457 problem response with a stable `code`:
 
-The table gives each status, its `code` and the cause in brief. The list under it gives the detail.
+The table gives each status, its `code` and the cause in brief.
 
 | HTTP Status | `code` | Cause |
 | ---: | --- | --- |
@@ -444,20 +444,12 @@ The table gives each status, its `code` and the cause in brief. The list under i
 | 500 | `query_error` | ClickHouse failed the view |
 | 503 | `reader_unprovisioned`, `not_configured` | The reader has no password, or no connection |
 
-- 400 `invalid_options`: for example a keyset cursor that does not parse or `after_key` with `offset`.
+- 400 `invalid_options`: for example a keyset cursor that does not parse or `after_key` with a positive `offset`.
 - 403: the caller lacks the route's scope, or the view's org is not granted.
 - 422: for example `limit` above 100000.
 - 500 `query_error`: includes a missing or mistyped view parameter. The engine log has its reason.
 - 503 `reader_unprovisioned`: the restricted reader has no password yet. 503 `not_configured`: no ClickHouse connection.
 
---- | --- | --- |
-| 404 | `not_found` | No view with that label |
-| 400 | `invalid_options` | A paging option the executor refuses, for example a keyset cursor that does not parse or `after_key` with `offset` |
-| 422 | - | The request body fails the request model, for example `limit` above 100000 |
-| 403 | - | The caller lacks the route's scope, or the view's org is not granted |
-| 500 | `query_error` | ClickHouse failed the view, including a missing or mistyped view parameter. The engine log has its reason |
-| 503 | `reader_unprovisioned` | The restricted reader has no password yet |
-| 503 | `not_configured` | No ClickHouse connection |
 
 ---
 
@@ -595,7 +587,7 @@ the JSON response body - not in headers or a separate schema:
 | --- | --- |
 | `row_count` | Number of rows |
 | `query_duration_ms` | Query execution time |
-| `has_more` | Whether more rows are available |
+| `has_more` | The page held `limit` rows, so more may follow |
 | `next_offset` | Offset for the next page (if `has_more`) |
 | `request_id` | Request correlation ID |
 

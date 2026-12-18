@@ -131,7 +131,7 @@ Set your consumer's `auto.offset.reset` to `earliest`. Most Kafka clients defaul
 
 `GET /api/v1/sources/{name}` carries a `connection` block for a source with either one. The DFE console shows it on the source.
 
-The table lists the `connection` fields. The list under it gives the detail for the long ones.
+The table lists the `connection` fields.
 
 | Field | What it is |
 | --- | --- |

@@ -26,7 +26,7 @@ sizes, scaling.
 **Sources** say *what*. Each one holds its scoped components rather
 than being listed inside a service's config:
 
-The table lists the components of a source and whether each is required. The list under it gives the detail.
+The table lists the components of a source and whether each is required.
 
 | Component | Required | Purpose |
 | --- | --- | --- |

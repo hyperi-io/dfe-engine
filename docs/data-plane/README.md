@@ -105,8 +105,6 @@ flowchart TB
 
 ## Documents in this area
 
-Three tables list the pages by topic, each with what it covers.
-
 ### Sources and ingest
 
 The pages on defining a source and getting records in.

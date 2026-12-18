@@ -21,7 +21,7 @@ Once `_load` is gone the loader reads `_land` from `earliest`, the scalo-rs cons
 
 ## The surface
 
-Four routes make up the surface. The table gives what each one does, and the list under it gives the detail.
+Four routes make up the surface.
 
 | Route | What it does |
 | --- | --- |
@@ -65,7 +65,7 @@ two in different places.
 
 ## The dials
 
-The table lists the settings that govern the topics DFE creates. The list under it gives the detail.
+The table lists the settings that govern the topics DFE creates.
 
 | Setting | Effect |
 | --- | --- |

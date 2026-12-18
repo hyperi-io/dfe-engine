@@ -479,6 +479,8 @@ combinations:
 | `key_search` | `map` | The keys and values of a map column |
 | `similarity_search` | `vector` | Nearest neighbours in an embedding space |
 
+`exact_match` is for point lookups on high-cardinality identifiers, numeric ids and addresses.
+
 If you specify `word_search` on an `integer` column, the engine rejects it
 at validation time with a clear error.
 
@@ -489,7 +491,7 @@ engine developers and anyone curious about what happens behind the scenes. It
 is what the engine emits today, on the ClickHouse the stack pins -- not part of the
 vocabulary.
 
-The table gives the index each use case generates and its granularity. The list under it gives the notes.
+The table gives the index each use case generates and its granularity.
 
 | Use Case | ClickHouse Index Generated | Granularity |
 | --- | --- | ---: |

@@ -16,7 +16,7 @@ deployed apps, and the surface that changes it. The file itself is
 
 A source has a tri-state lifecycle, not a boolean toggle:
 
-The table gives what each state does to the table, the routing and the receiver match. The list under it gives the detail.
+The table gives what each state does to the table, the routing and the receiver match.
 
 | State | Schema (table) | Routing and transform | Receiver match |
 | --- | --- | --- | --- |
@@ -88,7 +88,7 @@ One YAML file per source, managed by `SourceRegistry` over two backends:
 
 ## Operations
 
-The table gives what each operation does. The list under it gives the detail.
+The table gives what each operation does.
 
 | Operation | Effect |
 | --- | --- |

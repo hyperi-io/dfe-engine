@@ -149,7 +149,7 @@ Parameters:
 | `cache` | `bool` | Allow cached results (default: `True`) |
 
 - `params`: undeclared names are dropped, and values are not validated.
-- `offset`: not combinable with `after_key`.
+- `offset`: a positive offset is not combinable with `after_key`.
 - `tiebreak_by`: the unique second column for an `order_by` key that is not unique.
 - `cache`: no server-side result cache exists, so it changes nothing.
 
@@ -219,7 +219,7 @@ The table lists each field of the metadata.
 | `truncated` | `bool` | Results truncated by limit |
 | `cached` | `bool` | Result served from cache |
 | `request_id` | `str` | Request tracking ID |
-| `has_more` | `bool` | More pages available |
+| `has_more` | `bool` | The page held the limit, more may follow |
 | `next_offset` | `int \| None` | Offset for next page (offset-based) |
 | `total_count` | `int \| None` | Total rows (if available) |
 
