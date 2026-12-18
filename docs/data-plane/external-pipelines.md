@@ -55,17 +55,17 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart LR
+flowchart TB
   accTitle: L4 Detail -- External pipeline plug-in points
   accDescr: As an origin, your pipeline produces to the source's landing topic and the loader reads it. As a transform, the receiver produces to the landing topic, your pipeline reads it and produces to the transformed topic, and the loader reads that.
 
   subgraph origin["External origin"]
-    direction TB
+    direction LR
     pipe1["<b>Your pipeline</b>"] --> land1[("<b>acme-logs_land</b>")] --> loader1["<b>dfe-loader</b>"]
   end
 
   subgraph transform["External transform"]
-    direction TB
+    direction LR
     receiver["<b>dfe-receiver</b>"] --> land2[("<b>acme-logs_land</b>")] --> pipe2["<b>Your pipeline</b>"] --> load2[("<b>acme-logs_load</b>")] --> loader2["<b>dfe-loader</b>"]
   end
 

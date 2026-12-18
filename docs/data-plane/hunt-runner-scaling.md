@@ -132,7 +132,7 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L4 Detail -- Hunt runner autoscaling
   accDescr: The KEDA shim reads the due hunts from ClickHouse's hunt_schedule and coordination tables and serves the due count. KEDA's metrics-api trigger reads it and sets the hunt runner Deployment's replicas. On a failure the shim serves the last good value, or holds cold.
 
@@ -140,13 +140,13 @@ flowchart TB
     hs[("<b>hunt_schedule</b><br/><span>and hunt_lease, watermark, state</span>")]
   end
   subgraph SHIM["Shim"]
-    direction LR
+    direction TB
     shim["<b>dfe-keda-shim</b><br/><span>GET /keda/hunt-backlog</span>"]
     cache("<b>Last good value</b><br/><span>or cold_hold</span>")
     shim -.->|on failure| cache
   end
   subgraph KEDA["KEDA"]
-    direction LR
+    direction TB
     ko["<b>metrics-api trigger</b><br/><span>dfe-hunt-runner-scaler</span>"]
     hr["<b>dfe-hunt-runner</b><br/><span>replicas: N</span>"]
     ko -->|AverageValue| hr

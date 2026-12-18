@@ -154,7 +154,7 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L4 Detail -- Query routes
   accDescr: A client calls the query routes. A view execution goes to the ViewExecutor, which runs the view on ClickHouse. A raw query goes to a datasource adapter, which reads ClickHouse or lists S3, MinIO or a local directory.
 
@@ -163,13 +163,13 @@ flowchart TB
   api["<b>Query routes</b>"]
 
   subgraph handlers["Handlers"]
-    direction LR
+    direction TB
     executor["<b>ViewExecutor</b>"]
     adapters["<b>Datasource adapters</b>"]
   end
 
   subgraph stores["Stores"]
-    direction LR
+    direction TB
     ch[("<b>ClickHouse</b>")]
     storage[("<b>S3, MinIO or files</b>")]
   end
@@ -568,7 +568,7 @@ flowchart TB
   style runq fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
-*Figure 4. L4 Detail -- Query route authorisation. The arrow to 403 is the refusal.* Up: [Data plane](README.md).
+*Figure 3. L4 Detail -- Query route authorisation. The arrow to 403 is the refusal.* Up: [Data plane](README.md).
 
 Tenant isolation is structural, not per-query config: the executor injects
 `org_id` from the authenticated context (never client-settable), and the

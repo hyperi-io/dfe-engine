@@ -31,20 +31,69 @@ The table gives what each state does to the table, the routing and the receiver 
 A source moves freely between active, dormant and disabled, and its table stays in every state.
 
 ```mermaid
+---
+config:
+  theme: base
+  fontFamily: Inter, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif
+  themeVariables:
+    fontSize: 15px
+    lineColor: "#64748B"
+    primaryTextColor: "#0F172A"
+    actorBkg: "#FFFFFF"
+    actorBorder: "#94A3B8"
+    actorTextColor: "#0F172A"
+    actorLineColor: "#64748B"
+    signalColor: "#64748B"
+    signalTextColor: "#0F172A"
+    noteBkgColor: "#FFFFFF"
+    noteBorderColor: "#94A3B8"
+    noteTextColor: "#0F172A"
+  themeCSS: >-
+    .messageText{paint-order:stroke;stroke:#FFFFFF;stroke-width:3px;stroke-linejoin:round}
+---
 stateDiagram-v2
     direction LR
-    accTitle: L4 Detail -- Source lifecycle
-    accDescr: A source is created active. It can move between active, dormant and disabled in any direction, and its table stays in every state.
+    accTitle: L4 Detail -- Source lifecycle through active
+    accDescr: A source is created active. It moves between active and dormant, and between active and disabled, and its table stays in every state.
     [*] --> Active: create
     Active --> Dormant: pause
     Dormant --> Active: resume
     Active --> Disabled: turn off
     Disabled --> Active: re-enable
+```
+
+*Figure 1. L4 Detail -- Source lifecycle through active. Each move is a `PATCH /api/v1/sources/{name}` naming the target `state`.* Up: [Data plane](README.md).
+
+```mermaid
+---
+config:
+  theme: base
+  fontFamily: Inter, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif
+  themeVariables:
+    fontSize: 15px
+    lineColor: "#64748B"
+    primaryTextColor: "#0F172A"
+    actorBkg: "#FFFFFF"
+    actorBorder: "#94A3B8"
+    actorTextColor: "#0F172A"
+    actorLineColor: "#64748B"
+    signalColor: "#64748B"
+    signalTextColor: "#0F172A"
+    noteBkgColor: "#FFFFFF"
+    noteBorderColor: "#94A3B8"
+    noteTextColor: "#0F172A"
+  themeCSS: >-
+    .messageText{paint-order:stroke;stroke:#FFFFFF;stroke-width:3px;stroke-linejoin:round}
+---
+stateDiagram-v2
+    direction LR
+    accTitle: L4 Detail -- Source lifecycle between dormant and disabled
+    accDescr: A source moves directly between dormant and disabled in either direction, and its table stays in both states.
     Dormant --> Disabled: turn off
     Disabled --> Dormant: pause
 ```
 
-*Figure 1. L4 Detail -- Source lifecycle. Each move is a `PATCH /api/v1/sources/{name}` naming the target `state`.* Up: [Data plane](README.md).
+*Figure 2. L4 Detail -- Source lifecycle between dormant and disabled. Each move is a `PATCH /api/v1/sources/{name}` naming the target `state`.* Up: [Data plane](README.md).
 
 Materialisation derives from the declared state alone: CREATE on active, and
 no DDL on dormant or disabled. Creates are idempotent, and nothing drops a

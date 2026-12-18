@@ -65,12 +65,12 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L4 Detail -- Source flow on the bus
   accDescr: The receiver pool and the source's fetcher write the source's landing topic. The source's transform reads it and writes the transformed topic, which the loader pool reads. The archiver reads the landing topic.
 
   subgraph input["Input"]
-    direction LR
+    direction TB
     receiver["<b>Receiver pool</b>"]
     fetcher["<b>Fetcher</b><br/><span>one per source</span>"]
     receiver ~~~ fetcher
@@ -79,7 +79,7 @@ flowchart TB
   land[("<b>source_land</b>")]
 
   subgraph landreaders["Read the landing topic"]
-    direction LR
+    direction TB
     transform["<b>Transform</b><br/><span>one per source</span>"]
     archiver["<b>Archiver</b>"]
   end
