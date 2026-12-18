@@ -28,6 +28,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
+from scalo.config import settings as scalo_settings
 from scalo.logger import logger
 
 # Shared RBAC test fixtures (client_as + the canonical fixture identities).
@@ -57,9 +58,10 @@ for _otel_key, _otel_val in (
     os.environ.setdefault(_otel_key, _otel_val)
 
 # Never post to the release endpoint. Each ServiceApp reads version_check.enabled
-# under its own env prefix, and code that runs before an app starts reads the bare key.
-for _prefix in ("", "DFE_ENGINE_API_", "DFE_ENGINE_"):
+# under its own env prefix, and code run outside an app reads no env var, so pin it there too.
+for _prefix in ("DFE_ENGINE_API_", "DFE_ENGINE_"):
     os.environ.setdefault(f"{_prefix}VERSION_CHECK__ENABLED", "false")
+scalo_settings.set("version_check.enabled", False)
 
 # --------------------------------------------------------------------------
 # Declare the dev posture explicitly. `DFE_ENGINE_ENV` defaults to "production", and
