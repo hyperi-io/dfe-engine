@@ -67,8 +67,8 @@ def init_scalo_logger(service_name: str, *, otel_tracing: bool) -> None:
         scalo.cli.error.ConfigError: If the config cascade cannot be loaded.
         scalo.cli.error.LoggerError: If the logger cannot be initialised.
     """
-    # Before the prefix is set, so a bare DOTENV_CASCADE adds ~/.env as it does for the daemon.
-    get_config()
+    # Before the global prefix is set, so a bare DOTENV_CASCADE adds ~/.env as it does for the daemon.
+    get_config(env_prefix=ENV_PREFIX)
     args = CommonArgs(
         log_level=os.environ.get("LOG_LEVEL"),
         log_format=os.environ.get("LOG_FORMAT"),
