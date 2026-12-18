@@ -106,28 +106,28 @@ flowchart LR
 
 1. dfe-ui and the dfe CLI call the API server on port 8000. The CLI is generated from the API's OpenAPI spec. Its `local` and `schema` groups work with no engine running, as the break-glass path.
 2. The API server writes each change as one attributed commit to the deploy repo, and Argo CD syncs the repo into the cluster. A commit is not a deployment: an organisation's approval gate can sit between the commit and the sync.
-3. The API server applies ClickHouse DDL itself, the dfe-schemas manifest at every start and a source's table when that source is deployed. On a tier with Kafka it creates the topics too.
+3. The API server applies ClickHouse DDL itself, the dfe-schemas manifest at every start unless `DFE_ENGINE_CLICKHOUSE_BOOTSTRAP_TABLES` is off, and a source's table when that source is deployed. On a tier with Kafka it creates the topics too.
 4. The hunt runner reads hunts and rules from the deploy repo through a git-sync sidecar. It runs them inside ClickHouse, writes the matches to a detection table and sends an alert for each fire that matched.
 5. KEDA polls the KEDA shim, which answers from ClickHouse. Scaling never waits on the API server.
 
 ## Components
 
-Four programs make up the engine, all shipped in one image.
+Four programs make up the engine.
 
 | Part | Role | Page |
 | --- | --- | --- |
 | API server | Registries, compilers and the GitOps writer behind `/api/v1` | [API server](api-server.md) |
 | Hunt runner | Runs scheduled hunts in ClickHouse | [Hunt runner](hunt-runner.md) |
 | KEDA shim | Answers KEDA's `metrics-api` scaler from ClickHouse | - |
-| dfe CLI | Each API operation not marked hidden | - |
+| dfe CLI | Every API operation bar the console's settings | - |
 
-The API server also runs the provisioners. The hunt runner coordinates through leases in ClickHouse. On a failed query the KEDA shim returns its last good value, or `cold_hold` (default 0) when none is cached. The CLI adds the offline `local` and `schema` groups.
+The provisioners run in the API server. The hunt runner coordinates through leases in ClickHouse. On a failed query the KEDA shim returns its last good value, or `cold_hold` (default 0) when none is cached. The CLI adds the offline `local` and `schema` groups.
 
 All four ship in one image, `ghcr.io/hyperi-io/dfe-engine`, as the entry points `dfe-engine`, `dfe-hunt-runner`, `dfe-keda-shim` and `dfe` (`pyproject.toml`, `[project.scripts]`). The engine chart renders the API server. dfe-infra's `dfe-extras` chart renders the hunt runner and the shim as their own pods.
 
 ## External dependencies
 
-**Needed** says when a deployment can't run the engine without it.
+**Needed** says when a deployment uses it. The engine's Argo CD calls are best effort, so it runs without Argo CD.
 
 | Dependency | Needed | Choices |
 | --- | --- | --- |
@@ -144,7 +144,7 @@ All four ship in one image, `ghcr.io/hyperi-io/dfe-engine`, as the entry points 
 
 ## Deployment variants
 
-The engine reads its tier from the deployment.
+The deployment sets these differences. The engine reports its tier (`DFE_ENGINE_PROFILE`) and doesn't act on it.
 
 | Variant | Engine change |
 | --- | --- |
@@ -153,7 +153,7 @@ The engine reads its tier from the deployment.
 | single | Kafka with one broker |
 | scale | ClickHouse is a cluster |
 
-On Docker the engine commits to a local deploy repo in its config volume. On slim it refuses to save a source that needs a fetcher or a transform. On single it creates each source's topics by default, and `DFE_ENGINE_KAFKA_ENSURE_TOPICS` overrides that. On scale the hunt coordination tables are replicated across the ClickHouse nodes.
+On Docker the engine commits to a local deploy repo in its config volume. On slim it refuses to save a source that needs a fetcher or a transform. With a broker present, on single and scale, it creates each source's topics. `DFE_ENGINE_KAFKA_ENSURE_TOPICS` overrides that. On scale the hunt coordination tables are replicated across the ClickHouse nodes.
 
 Each tier sets defaults and a deployer overrides any one dial in the deploy repo's overlay. The hunt runner is one steady pod on every Kubernetes tier. The full composition per tier is in [Deployment](deployment/README.md).
 

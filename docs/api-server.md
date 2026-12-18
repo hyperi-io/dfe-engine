@@ -10,8 +10,8 @@ The API server is the part of [dfe-engine](architecture.md) that every operator 
 | Chart | `oci://ghcr.io/hyperi-io/charts/dfe-engine` |
 | Config | `DFE_ENGINE_` variables, `src/dfe_engine/settings.py` |
 | API | `/api/v1` on `:8000` ([routes](reference/api-route-map.md)) |
-| Health | `/livez`, `/readyz` and `/metrics` on `:9090` |
-| Metrics | Prometheus `/metrics` and OTLP |
+| Health | `/livez` and `/readyz` on `:9090` |
+| Metrics | Prometheus `/metrics` on `:9090` and OTLP |
 
 Every change enters through the routes and leaves as a commit or as DDL.
 
@@ -324,7 +324,7 @@ The file is `values/<service>-<instance>-values.yaml`, and dfe-infra's git-files
 
 ## Key metrics
 
-`/readyz` reports `clickhouse: false` while ClickHouse is unreachable. `api_bearer_tokens_refused_total{reason}` counts refused bearer tokens. The rest are listed in the [observability standard](deployment/observability-standard.md).
+`/readyz` reports `clickhouse: false` while ClickHouse is unreachable. `api_bearer_tokens_refused_total{reason}` counts refused bearer tokens. The API also counts `api_writes_held_total`, `api_password_change_refusals_total`, `api_password_floor_refusals_total` and `api_sign_in_throttled_total` (`src/dfe_engine/api/metrics.py`).
 
 ## Related
 
