@@ -62,7 +62,7 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L4 Detail -- Acceptance scenarios
   accDescr: A local dev hybrid is not sufficient for acceptance. The full Kubernetes deploy reads its config and credentials from the deployment's private config and secrets backend, and the standalone docker run feeds what it learns back to dfe-docker. Both must pass.
 
@@ -70,7 +70,7 @@ flowchart TB
   hybrid["<b>Local dev hybrid</b>"]
 
   subgraph accept["Acceptance, both must pass"]
-    direction LR
+    direction TB
     k8s["<b>Clustered k8s</b><br/><span>dfe-infra deploy</span>"]
     docker["<b>Single-host docker</b>"]
   end

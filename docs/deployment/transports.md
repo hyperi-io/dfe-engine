@@ -81,12 +81,12 @@ flowchart LR
   single[("<b>One broker</b><br/><span>StatefulSet</span>")]
 
   subgraph deployed["Operator-deployed"]
-    direction TB
+    direction LR
     strimzi[("<b>Strimzi</b><br/><span>default</span>")] ~~~ redpanda[("<b>Redpanda</b><br/><span>licence gate</span>")]
   end
 
   subgraph supplied["Supplied broker"]
-    direction TB
+    direction LR
     msk[("<b>MSK</b><br/><span>provisioned</span>")] ~~~ confluent[("<b>Confluent Cloud</b>")] ~~~ rpcloud[("<b>Redpanda Cloud</b>")]
   end
 
