@@ -112,38 +112,50 @@ flowchart LR
 
 ## Components
 
+The engine is four programs. Each row names one and its job.
+
 | Part | Role | Page |
-|---|---|---|
-| API server | The registries, compilers, GitOps writer and provisioners behind `/api/v1` | [API server](api-server.md) |
-| Hunt runner | Runs scheduled hunts in ClickHouse, coordinated through leases in ClickHouse | [Hunt runner](hunt-runner.md) |
-| KEDA shim | Answers KEDA's `metrics-api` scaler from ClickHouse, and holds its last good value when a query fails | none |
-| dfe CLI | Every API operation from a terminal, plus the offline `local` and `schema` groups | none |
+| --- | --- | --- |
+| API server | Registries, compilers and the GitOps writer behind `/api/v1` | [API server](api-server.md) |
+| Hunt runner | Runs scheduled hunts in ClickHouse | [Hunt runner](hunt-runner.md) |
+| KEDA shim | Answers KEDA's `metrics-api` scaler from ClickHouse | - |
+| dfe CLI | Every API operation from a terminal | - |
+
+The API server also runs the provisioners. The hunt runner coordinates through leases in ClickHouse. The KEDA shim holds its last good value when a query fails. The CLI adds the offline `local` and `schema` groups.
 
 All four ship in one image, `ghcr.io/hyperi-io/dfe-engine`, as the entry points `dfe-engine`, `dfe-hunt-runner`, `dfe-keda-shim` and `dfe` (`pyproject.toml`, `[project.scripts]`). The engine chart renders the API server. dfe-infra's `dfe-extras` chart renders the hunt runner and the shim as their own pods.
 
 ## External dependencies
 
+Each row is a service the engine talks to, when it needs it, and the choices a deployment has.
+
 | Dependency | Needed | Choices |
-|---|---|---|
+| --- | --- | --- |
 | ClickHouse | Always | In-cluster single node or cluster, or an external server |
 | Git host for the deploy repo | On Kubernetes | GitHub, GitLab, or the in-cluster Forgejo |
 | Argo CD | On Kubernetes | Installed by dfe-infra, or an existing one adopted |
-| Secrets backend | Always | `file` (default), OpenBao or Vault, or AWS Secrets Manager (`DFE_ENGINE_SECRETS_PROVIDER`) |
+| Secrets backend | Always | `file` (default), OpenBao or Vault, or AWS Secrets Manager |
 | Kafka | single and scale tiers | In-cluster broker or cluster |
 | Identity provider | When OIDC sign-in is on | Any OIDC provider. Local accounts and API keys need none |
 | KEDA | When autoscaling is on | Installed by dfe-infra |
 | Alert destinations | When a hunt names one | Any Apprise URL: Slack, email, PagerDuty, Teams and others |
 
+`DFE_ENGINE_SECRETS_PROVIDER` picks the secrets backend.
+
 ## Deployment variants
 
-| Variant | What changes for the engine |
-|---|---|
-| Docker (dfe-docker) | No Argo CD and no KEDA shim. The engine commits to a local deploy repo in its config volume |
-| slim | No Kafka, so every source uses the direct gRPC transport. Saving a source that needs a fetcher or a transform is refused |
-| single | Kafka with one broker. The engine creates each source's topics |
-| scale | ClickHouse is a cluster, so the hunt coordination tables are replicated across its nodes |
+Each row is a deployment variant and what it changes in the engine's behaviour.
 
-Each tier sets defaults, and a deployer overrides any one dial in the deploy repo's overlay. The hunt runner is one steady pod on every Kubernetes tier. [Deployment](deployment/README.md) has the full composition per tier.
+| Variant | Engine change |
+| --- | --- |
+| Docker (dfe-docker) | No Argo CD and no KEDA shim |
+| slim | No Kafka, every source on direct gRPC |
+| single | Kafka with one broker |
+| scale | ClickHouse is a cluster |
+
+On Docker the engine commits to a local deploy repo in its config volume. On slim it refuses to save a source that needs a fetcher or a transform. On single it creates each source's topics. On scale the hunt coordination tables are replicated across the ClickHouse nodes.
+
+Each tier sets defaults, and a deployer overrides any one dial in the deploy repo's overlay. The hunt runner is one steady pod on every Kubernetes tier. The full composition per tier is in [Deployment](deployment/README.md).
 
 ## Design considerations
 

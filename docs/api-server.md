@@ -2,13 +2,12 @@
 
 The API server is the part of [dfe-engine](architecture.md) that every operator change goes through: it keeps the deployment's config, compiles what the data apps read, and applies it.
 
-| | |
-|---|---|
-| Repo | [hyperi-io/dfe-engine](https://github.com/hyperi-io/dfe-engine) |
-| Image and chart | `ghcr.io/hyperi-io/dfe-engine`, entry point `dfe-engine`. Chart `oci://ghcr.io/hyperi-io/charts/dfe-engine` |
-| Config reference | `DFE_ENGINE_` environment variables, `src/dfe_engine/settings.py` |
-| Endpoints | `:8000` the API under `/api/v1` ([route map](reference/api-route-map.md)). `:9090` `/livez`, `/readyz` and `/metrics` |
-| Metrics | Prometheus `/metrics` and OTLP, names prefixed `dfe_` ([observability standard](deployment/observability-standard.md)) |
+- Repo: [hyperi-io/dfe-engine](https://github.com/hyperi-io/dfe-engine).
+- Image: `ghcr.io/hyperi-io/dfe-engine`, entry point `dfe-engine`.
+- Chart: `oci://ghcr.io/hyperi-io/charts/dfe-engine`.
+- Config: `DFE_ENGINE_` environment variables, read in `src/dfe_engine/settings.py`.
+- Endpoints: the API under `/api/v1` on `:8000` ([route map](reference/api-route-map.md)), and `/livez`, `/readyz` and `/metrics` on `:9090`.
+- Metrics: Prometheus `/metrics` and OTLP, names prefixed `dfe_` ([observability standard](deployment/observability-standard.md)).
 
 Every change enters through the routes and leaves as a commit or as DDL.
 
@@ -321,7 +320,7 @@ The file is `values/<service>-<instance>-values.yaml`, and dfe-infra's git-files
 
 ## Key metrics
 
-`/readyz` reports `clickhouse: false` while ClickHouse is unreachable. `api_bearer_tokens_refused_total{reason}` counts refused bearer tokens. The [observability standard](deployment/observability-standard.md) lists the rest.
+`/readyz` reports `clickhouse: false` while ClickHouse is unreachable. `api_bearer_tokens_refused_total{reason}` counts refused bearer tokens. The rest are listed in the [observability standard](deployment/observability-standard.md).
 
 ## Related
 
