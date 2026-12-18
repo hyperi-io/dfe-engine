@@ -83,8 +83,9 @@ flowchart LR
     storage["<b>StorageClass</b>"] --> certs["<b>cert-manager, ESO</b>"] --> argo["<b>Argo CD</b>"] --> ops["<b>Operators</b>"]
   end
   subgraph l1["Layer 1 backing services"]
-    direction TB
-    ch[("<b>ClickHouse</b>")] ~~~ kafka[("<b>Kafka</b>")] ~~~ docdb[("<b>DocumentDB</b>")] ~~~ otel["<b>OTel collector</b>"]
+    direction LR
+    ch[("<b>ClickHouse</b>")] ~~~ kafka[("<b>Kafka</b>")]
+    docdb[("<b>DocumentDB</b>")] ~~~ otel["<b>OTel collector</b>"]
   end
   subgraph l2["Layer 2 apps"]
     direction TB
@@ -111,7 +112,7 @@ flowchart LR
   style l2 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
-*Figure 1. L4 Detail -- Deployment layers. Read each layer top to bottom, then the next layer to the right.* Up: [L2 Services -- dfe-engine](../architecture.md).
+*Figure 1. L4 Detail -- Deployment layers. Layers run left to right. Layer 0 runs top to bottom.* Up: [L2 Services -- dfe-engine](../architecture.md).
 
 Layer 0 is the platform baseline. The deployment assumes a bare cluster and nothing more. dfe-infra `bootstrap/bootstrap.sh` lays down the baseline with a **detect-or-install** probe for every
 dependency: if a healthy controller and its CRDs are present, ADOPT it and create

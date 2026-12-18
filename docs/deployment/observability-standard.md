@@ -56,14 +56,14 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L4 Detail -- Telemetry path
   accDescr: DFE apps push OTLP to the collector gateway, which scrapes their metrics as well, and their stdout reaches it through the collector daemonset. The gateway's ClickHouse exporter writes the otel tables in the DFE database. Observe and the engine's KEDA shim read those tables.
 
   apps["<b>DFE apps</b>"]
 
   subgraph collector["OTel collector"]
-    direction LR
+    direction TB
     ds["<b>Daemonset</b>"] --> gw["<b>Gateway</b>"]
   end
 

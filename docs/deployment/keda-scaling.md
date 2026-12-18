@@ -92,17 +92,17 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L4 Detail -- KEDA triggers
   accDescr: metrics-server feeds the CPU trigger on every app. The scaling_pressure gauge rows in otel_metrics_gauge feed dfe-keda-shim, which serves the pressure on the ingest apps. KEDA's ScaledObject takes the higher of the two and sets the app Deployment's replicas.
 
   subgraph signals["Signals"]
-    direction LR
+    direction TB
     ms["<b>metrics-server</b>"]
     gauge[("<b>otel_metrics_gauge</b>")]
   end
   subgraph triggers["Triggers"]
-    direction LR
+    direction TB
     cpu["<b>CPU trigger</b><br/><span>every app</span>"]
     shim["<b>dfe-keda-shim</b>"]
   end
