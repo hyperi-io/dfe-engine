@@ -28,23 +28,32 @@ different axis.
 
 Roles are defined in `roles.yaml`. `scoped: true` means the role never reads across orgs: its holders are held to their orgs wherever it is bound, system-wide included.
 
+The nine roles, the plane each acts on and what each is for:
+
 | Role | Plane | For |
 |---|---|---|
 | `admin` | control | Full access to all resources and all orgs |
-| `infra_admin` | control | Service configs, deployments, Helm, Argo CD, orgs, groups, Governed Ops |
+| `infra_admin` | control | Service configs, deployments and orgs (detail below) |
 | `infra_viewer` | control | Infrastructure read-only |
-| `data_analyst` | control | Hunt, query, source, fieldmap, alert, rule, transform CRUD |
+| `data_analyst` | control | Hunt, query, source and rule CRUD (detail below) |
 | `data_analyst_viewer` | control | Analyst scope, read-only |
 | `data_viewer` | data | Search dashboards and query execution |
-| `dfe_operator` | control | Curated operational dials - invoke shipped actions, read governed state |
-| `ingest_admin` | control | Machine feeds: mint and rotate an org's ingest credentials (`org:ingest_credentials:write`), create and edit sources. No org create or delete |
+| `dfe_operator` | control | Curated operational dials (detail below) |
+| `ingest_admin` | control | Machine feeds (detail below) |
 | `org_viewer` | data | Org-restricted data viewer (`scoped: true`) |
+
+Four roles carry more than a cell holds:
+
+- `infra_admin` also covers Helm, Argo CD, groups and Governed Ops.
+- `data_analyst` creates, reads, updates and deletes hunts, queries, sources, fieldmaps, alerts, rules and transforms.
+- `dfe_operator` invokes shipped actions and reads governed state.
+- `ingest_admin` mints and rotates an org's ingest credentials (`org:ingest_credentials:write`) and creates and edits sources. It cannot create or delete an org.
 
 `org_viewer` is the one role hard-tied to the org CRUD: a user or group holding it is associated with one or more `org_ids`, and that association IS the grant. When such a user browses data through the Observe iframe inside dfe-ui, dfe-hyperdx connects as that org's pinned ClickHouse user. That user's READONLY tenant setting and the shared RESTRICTIVE row policies filter every query to the org's `_org_id` values. There is no unfiltered path: the scoping lives in the ClickHouse user, not in anything the UI or the user sends ([rbac.md](rbac.md) sections 5 and 6).
 
 The engine SEEDS the first five default groups on bootstrap when the group store is empty.
 They are not suggestions: a fresh install has them, so every consumer can rely
-on them existing.
+on them existing. The nine default groups, the role each grants, whether the engine seeds it and what it is for:
 
 | Group | Roles | Seeded | For |
 |---|---|---|---|
@@ -52,11 +61,13 @@ on them existing.
 | `dfe-analysts` | `data_analyst` | yes | Analyst control plane |
 | `dfe-viewers` | `data_viewer` | yes | Dashboards and query |
 | `dfe-infra` | `infra_admin` | yes | Service and deployment management |
-| `dfe-ingest` | `ingest_admin` | yes | Machine feeds, for an API key that mints ingest credentials and edits sources |
+| `dfe-ingest` | `ingest_admin` | yes | Machine feeds (an API key) |
 | `dfe-infra-viewers` | `infra_viewer` | no | Infrastructure read-only |
 | `dfe-analyst-viewers` | `data_analyst_viewer` | no | Analyst read-only |
 | `dfe-operators` | `dfe_operator` | no | Curated ops dials |
-| `dfe-<org>-viewers` | `org_viewer` | no | Per-org data plane, `scope: org:<org>` |
+| `dfe-<org>-viewers` | `org_viewer` | no | Per-org data plane (`scope: org:<org>`) |
+
+`dfe-ingest` suits an API key that mints ingest credentials and edits sources.
 
 The admin group is `dfe-infra`, not `dfe-infra-admins`. The engine seeded that
 name first and it stands, because a parallel name would mean two groups granting
@@ -88,11 +99,9 @@ Four rules follow:
 
 Each repo consumes the vocabulary this way:
 
-| Repo | Consumes | How |
-|---|---|---|
-| dfe-engine | roles + groups | Defines them, enforces via `_resolve_group_grants` and `RoleConfig` |
-| dfe-ui | roles | Shows/hides UI by resolved role from `GET /auth/me`, and must not hardcode names of its making |
-| dfe-infra | groups | `adminGroups` in `argocd/values/common.yaml` (`dfe-admins`, `dfe-infra`) and the Argo CD `policy.csv` that `bootstrap/argocd_login.py` writes |
-| dfe-deploy | nothing | Ships no group files. The engine seeds the default groups at boot |
-| dfe-schemas | orgs | `org_id` column semantics for tenant row policies |
-| Test environments | groups | dfe-infra's `dfe-ops idp` fixture renders these group names for its dex test IdP (`bootstrap/fixtures/tester-idp-groups.toml`) |
+- dfe-engine consumes roles and groups. It defines them and enforces through `_resolve_group_grants` and `RoleConfig`.
+- dfe-ui consumes roles. It shows or hides UI by the resolved role from `GET /auth/me` and must not hardcode names of its making.
+- dfe-infra consumes groups. `adminGroups` in `argocd/values/common.yaml` holds `dfe-admins` and `dfe-infra`, and the Argo CD `policy.csv` is written by `bootstrap/argocd_login.py`.
+- dfe-deploy consumes nothing. It ships no group files, and the engine seeds the default groups at boot.
+- dfe-schemas consumes orgs. The `org_id` column semantics drive the tenant row policies.
+- Test environments consume groups. dfe-infra's `dfe-ops idp` fixture renders these group names for its dex test IdP (`bootstrap/fixtures/tester-idp-groups.toml`).

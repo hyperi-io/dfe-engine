@@ -616,7 +616,7 @@ The two seeded accounts, `admin` and `breakglass`, are both in `dfe-admins` (sec
 
 ### 3.5 First Login: the two seeded accounts
 
-Moved to [rbac-sign-in.md](rbac-sign-in.md#35-first-login-the-two-seeded-accounts).
+Moved to [rbac-first-login.md](rbac-first-login.md#35-first-login-the-two-seeded-accounts).
 
 ---
 

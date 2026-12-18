@@ -130,13 +130,13 @@ flowchart LR
 
 *Figure 1. L4 Detail -- OIDC sign-in layers. The provider adapter is the one layer that knows the provider.* Up: [rbac.md](rbac.md).
 
-| Layer | What it does |
-|---|---|
-| Relying party | Validates the IdP's id_token against its JWKS and re-mints an ES384 engine token. `NormalizedIdentity` holds the subject, email, name and raw group references |
-| Provider adapter | Turns raw references (names, ids or nothing) into group ids. In `token_claim` mode the references are in the token. In `api` mode the adapter calls the provider's directory API |
-| Group files | `config/auth/groups/*.yaml` map a linked group id to roles, `org_ids` and a scope |
-| Control plane | Static roles (`admin`, `data_analyst`, `infra_admin`, ...) to permissions: what you can DO with sources, hunts, config and deploys |
-| Data plane | `org_ids` to the org's dfe-hyperdx team and pinned ClickHouse user: a row-filtered view of data, read-only, with no control |
+The five layers, in the order a sign-in meets them:
+
+- Relying party: validates the IdP's id_token against its JWKS and re-mints an ES384 engine token. `NormalizedIdentity` holds the subject, email, name and raw group references.
+- Provider adapter: turns raw references (names, ids or nothing) into group ids. In `token_claim` mode the references are in the token. In `api` mode the adapter calls the provider's directory API.
+- Group files: `config/auth/groups/*.yaml` map a linked group id to roles, `org_ids` and a scope.
+- Control plane: static roles (`admin`, `data_analyst`, `infra_admin`, ...) to permissions, meaning what you can DO with sources, hunts, config and deploys.
+- Data plane: `org_ids` to the org's dfe-hyperdx team and pinned ClickHouse user, a row-filtered view of data that is read-only and has no control.
 
 Two principles follow. Adding a provider is one adapter, and nothing else changes.
 The control plane and data plane are orthogonal: the same group membership feeds
@@ -190,18 +190,31 @@ keeps the token's groups, else the account's, and anything else replaces them.
 `list_all_groups` serves the sync and raises when a page fails, so the sync
 never reads a short listing as the whole directory.
 
-`src/dfe_engine/auth/oidc/sync.py` lists a provider's groups in api mode. It creates a group file for each unseen group, linked by `source_provider` and `source_id`, and updates the files linked to that IdP group, keeping their roles ([rbac-groups.md](rbac-groups.md#44-group-sync-process) has the skips). Detaching a provider does NOT delete its groups: they orphan with `source_provider` set, and the delete answer lists them. Sign-in needs the engine, the relying party and one token issuer, so with the engine down nobody can sign in and provider CRUD and group sync stop as well. Running pipelines keep running, because the data path does not call the engine.
+`src/dfe_engine/auth/oidc/sync.py` lists a provider's groups in api mode. It creates a group file for each unseen group, linked by `source_provider` and `source_id`, and updates the files linked to that IdP group, keeping their roles. The skips are in the [group sync section](rbac-groups.md#44-group-sync-process).
 
-The adapter is where the provider quirks live:
+Detaching a provider does NOT delete its groups: they orphan with `source_provider` set, and the delete answer lists them. Sign-in needs the engine, the relying party and one token issuer, so with the engine down nobody can sign in and provider CRUD and group sync stop as well. Running pipelines keep running, because the data path does not call the engine.
 
-| Quirk | Cause | Adapter's job | Status |
-|-------|-----------|---------------|--------|
-| refs are names (dex, Okta) vs ids (Entra) vs absent (Google) | provider design | resolve ids by `source_id`, and call the directory API when the token lacks the name | built: id resolution by `source_id` match |
-| id stable, name mutable | directories rename groups | map roles on `id`, display `name` | built: `source_id` is the stable key |
-| overage (Entra over 200 groups gives a Graph pointer) | token size limits | detect the marker, fall back to the directory API | built: `rp.py` detects `_claim_names` and fetches `transitiveMemberOf` with the user's login token (`/me`: User.Read returns each group's id, which is all role resolution needs, and `GroupMember.Read.All` adds names), falling back to app credentials (tenant id + client secret) when Graph turns that token down |
-| nested groups | AD, Entra and Google nesting | take the closure the provider emits, or walk it when it does not | built: Entra emits the full closure in the token, and it is honoured per provider, not by a global toggle |
-| name collisions across tenants | bare names are not unique | namespace the key (source + domain) | partial: a name held by a group not linked to that IdP group is skipped (`name_taken`). Namespacing is not built |
-| non-role groups (mailing lists) | not all groups grant access | filter by group type | not built |
+## 4.1 Adapter quirks
+
+The adapter is where the provider quirks live. Six quirks, their cause and whether the adapter handles each:
+
+| Quirk | Cause | Status |
+|---|---|---|
+| Refs are names, ids or absent | Provider design | Built |
+| Id stable, name mutable | Directories rename groups | Built |
+| Overage over 200 groups | Token size limits | Built |
+| Nested groups | AD, Entra and Google nesting | Built |
+| Name collisions across tenants | Bare names are not unique | Partial |
+| Non-role groups (mailing lists) | Not all groups grant access | Not built |
+
+What the adapter does for each:
+
+- Refs are names (dex, Okta), ids (Entra) or absent (Google). The adapter resolves ids by `source_id` and calls the directory API when the token lacks the name. Built: id resolution by `source_id` match.
+- The id is stable and the name mutable. The adapter maps roles on `id` and displays `name`. Built: `source_id` is the stable key.
+- Entra gives a Graph pointer over 200 groups. The adapter detects the marker and falls back to the directory API. Built: `rp.py` detects `_claim_names` and fetches `transitiveMemberOf` with the user's login token. On `/me`, User.Read returns each group's id, which is all role resolution needs, and `GroupMember.Read.All` adds names. It falls back to app credentials (tenant id + client secret) when Graph turns that token down.
+- AD, Entra and Google nest groups. The adapter takes the closure the provider emits, or walks it when it does not. Built: Entra emits the full closure in the token, and it is honoured per provider, not by a global toggle.
+- Bare names are not unique across tenants, so the key should be namespaced (source + domain). Partial: a name held by a group not linked to that IdP group is skipped (`name_taken`). Namespacing is not built.
+- Not all groups grant access, so the adapter should filter by group type. Not built.
 
 ## 5. The two RBAC planes
 
@@ -218,55 +231,11 @@ Both planes resolve from the group files. The re-minted token holds
 [auth-envoy-topology.md](../auth-envoy-topology.md)). Roles and `org_ids` derive
 engine-side from the group files, not the token. Full detail: rbac.md sections 2, 5, 6 and 7.
 
-## 6. The management API and CLI
+## 6. The management API and infrastructure
 
-Admin CRUD is at `/api/v1/auth/oidc-providers` (`src/dfe_engine/api/v1/oidc_providers.py`):
-create, list, get, update, delete (which lists orphaned groups), `{name}/sync`,
-`{name}/test` and `{name}/verify-login`, under the RBAC scopes
-`oidc_read`, `oidc_write` and `oidc_delete`, with an audit event on every mutation and pagination on list. The `dfe`
-CLI is generated from `openapi.json`, so UI and CLI share one CRUD surface.
-Create and update take the credential VALUES (`client_secret`, the Okta API
-token, the Entra client secret, the Google service account JSON), write them to
-the secret store and record the path, then re-register the provider with the
-relying party. A provider configured through the API alone completes a login with
-no env edit and no restart. A `*_env` field takes an environment variable NAME,
-and a credential pasted there is a 422 naming the field. Detach deletes the
-provider's stored secrets.
+Provider CRUD, the sync and the login checks are at `/api/v1/auth/oidc-providers`, and the `dfe` CLI is generated from the same `openapi.json`. A deployment supplies the client credentials, the cloud IAM, the callback DNS and TLS, and the egress to the IdP directories. The operations detail is in the [provider management and infrastructure guide](oidc-provider-operations.md).
 
-Two checks help an onboard or offboard:
-
-- `GET /{name}/verify-login` reports whether the client_id and client_secret
-  resolve (the value is never returned) and whether the issuer's discovery
-  document is reachable and well-formed. `{name}/test` checks the group-directory
-  credentials, and does nothing for a generic provider.
-- No single endpoint returns raw claims, groups, resolved roles and
-  `org_ids` for a login. Assemble them from the callback JSON
-  (`{subject,email,groups}`) and `GET /auth/me` (roles and `org_ids`).
-
-## 7. Infrastructure requirements
-
-A deployment provides these, dfe-infra owns them and the engine consumes them:
-
-- OIDC client credentials per provider, as env vars from a K8s Secret
-  (materialised by ESO from OpenBao or a cloud secrets manager), or sent to the API. The provider config gives the env var NAMES, and the chart mounts the values. The tofu modules define the per-provider secret keys (client-id, client-secret, and extras such as the Google service account JSON, the Entra tenant-id and the Okta api-token).
-- Cloud IAM provisioning in tofu: `tf-oidc-google` (the OAuth client is
-  console-only, so the module creates the group-resolver service account), `tf-oidc-entra` (app
-  registration and admin-consented `GroupMember.Read.All`) and `tf-oidc-okta` (OIDC
-  app, groups claim and API token), under dfe-infra `terraform/modules/`. The engine reads the resulting credentials.
-- DNS and TLS for the callback host. The relying-party callback is
-  `https://{dfe_host}/api/v1/auth/oidc/{provider}/callback` (plus localhost for dev).
-- Network egress to the IdP directory APIs for api-mode group resolution:
-  `cloudidentity.googleapis.com`, the Admin SDK at `www.googleapis.com` when a
-  service account is set, `graph.microsoft.com` and `{org}.okta.com`.
-- The edge header path, a fallback. dfe-infra's gateway can verify an
-  IdP token and inject `X-Oidc-Subject` (`jwtAuthn`, off by default), and the
-  engine trusts it with `auth.trust_proxy_auth_headers` on and not otherwise. Envoy Gateway cannot
-  map an array claim to a header, so `X-Oidc-Groups` never arrives and such a login
-  holds no roles (dfe-infra `helm/edge/gateway/values.yaml`). The
-  relying party is the login path. When the header path is used, Envoy must be
-  the one way to reach the engine (NetworkPolicy), or the headers can be forged.
-
-## 8. Provider-agnostic onboarding recipe
+## 7. Provider-agnostic onboarding recipe
 
 Because the provider code stays in the adapter, onboarding an external OIDC IdP
 takes four steps:

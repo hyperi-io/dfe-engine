@@ -322,9 +322,11 @@ The pages in this area:
 |---|---|
 | [governed-ops-design.md](governed-ops-design.md) | GitCrud, the governance layer and curated actions |
 | [gitops-commit-standard.md](gitops-commit-standard.md) | machine-commit conventions for gitops repos |
-| [oidc-rbac-architecture.md](oidc-rbac-architecture.md) | OIDC and RBAC: the auth model, the two RBAC planes, the provider registry and adapters, the management API, infra requirements |
+| [oidc-rbac-architecture.md](oidc-rbac-architecture.md) | OIDC and RBAC: the auth model, the two RBAC planes, the provider registry and adapters |
+| [oidc-provider-operations.md](oidc-provider-operations.md) | the OIDC provider management API and the infrastructure a deployment provides |
 | [rbac.md](rbac.md) | auth paths, the RBAC model, multi-tenant ClickHouse, stores |
-| [rbac-sign-in.md](rbac-sign-in.md) | identity resolution, the sign-in allowlist, first login and password changes |
+| [rbac-sign-in.md](rbac-sign-in.md) | identity resolution, group links, the sign-in allowlist and linked sign-ins |
+| [rbac-first-login.md](rbac-first-login.md) | the two seeded accounts, startup checks and password changes |
 | [rbac-groups.md](rbac-groups.md) | IdP group sync, linking a group to an IdP group, the checks on a link |
 | [rbac-engine-reads.md](rbac-engine-reads.md) | the engine's ClickHouse reads and how they bind to a caller's orgs |
 | [idp-setup/](idp-setup/README.md): [google.md](idp-setup/google.md), [entra.md](idp-setup/entra.md), [okta.md](idp-setup/okta.md) | one-time setup for a customer's IdP admin: sign-in client, groups, the values to send the operator |
