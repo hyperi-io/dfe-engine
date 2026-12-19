@@ -22,6 +22,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -45,6 +47,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -61,12 +64,7 @@ flowchart LR
   accDescr: DFE apps push OTLP to the collector gateway, which scrapes their metrics as well, and their stdout reaches it through the collector daemonset. The gateway's ClickHouse exporter writes the otel tables in the DFE database. Observe and the engine's KEDA shim read those tables.
 
   apps["<b>DFE apps</b>"]
-
-  subgraph collector["OTel collector"]
-    direction TB
-    ds["<b>Daemonset</b>"] --> gw["<b>Gateway</b>"]
-  end
-
+  collector["<b>OTel collector</b><br/><span>daemonset and gateway</span>"]
   otel[("<b>otel_* tables</b>")]
   observe["<b>Observe</b>"]
   shim["<b>KEDA shim</b>"]
@@ -77,7 +75,7 @@ flowchart LR
   otel --> shim
   class otel store
   class observe ui
-  class apps,ds,gw,shim part
+  class apps,collector,shim part
   classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
   classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
   classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
@@ -89,7 +87,6 @@ flowchart LR
   classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
   classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
   classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
-  style collector fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
 *Figure 1. L4 Detail -- Telemetry path.* Up: [Deployment](README.md).
@@ -107,6 +104,12 @@ The daemonset reads container stdout and forwards it to the gateway, which takes
 Both write `dfe.otel_*` by default, not dfe-hyperdx's `default` database. dfe-schemas declares the tables and dfe-engine applies them at its startup. The collector runs with `create_schema: false`, so it inserts and creates nothing.
 
 On Kubernetes the gateway reads ClickHouse system tables as well, the Kubernetes API and the data operators' metrics endpoints. It re-exposes every metric on a Prometheus exporter for an external scraper.
+
+## Why DFE's own telemetry stays out of channel
+
+By default DFE's own telemetry goes through the collector to the `otel_*` tables, never through the data path it reports on. So when the receiver, Kafka or the loader is stuck or down, the logs and metrics that show why still arrive. Self-monitoring never takes data path capacity from your data either.
+
+High-volume OTel takes the normal source path. OTel from other systems is your data: send it to the receiver's OTLP listener as a source, routed like any other, and KEDA scales the receiver with the load (dfe-infra `apps.yaml`, `scale_deployed: true`). `receiver` mode below sends DFE's own push the same way, for a deployment whose telemetry outgrows one collector gateway. It gives up the out-of-channel guarantee, so a stalled data path delays the telemetry that would show the stall.
 
 ## Choosing the destination
 
