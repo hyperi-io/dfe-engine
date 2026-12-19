@@ -513,7 +513,8 @@ class AlertDispatcher:
                 logger.warning(f"Alert dispatch failed: {title}")
             return bool(result)
         except Exception as e:
-            logger.error(f"Alert dispatch error: {e}")
+            # Apprise errors can quote the channel URL and its credential, so only the type is logged.
+            logger.error(f"Alert dispatch error: {type(e).__name__} sending {title}")
             return False
 
 
