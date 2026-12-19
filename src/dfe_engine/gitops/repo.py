@@ -32,7 +32,6 @@ import sys
 import threading
 import time
 import zlib
-from collections import deque
 from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -92,30 +91,6 @@ _BREAKER_PROBES = 1
 # An object that does not read back, which is damage to the clone rather than a disk
 # refusing a write.
 _CORRUPT_OBJECT = (ChecksumMismatch, FileFormatException, ObjectFormatException, zlib.error)
-
-
-class _FailureWindow:
-    """The writes that ran out of budget recently enough to count towards the breaker.
-
-    scalo's breaker counts consecutive failures with no expiry, so the engine keeps
-    the count and tells the breaker only once the threshold is reached inside the window.
-    """
-
-    def __init__(self, window_seconds: float) -> None:
-        self._window = window_seconds
-        self._at: deque[float] = deque()
-
-    def add(self) -> int:
-        """Record a failure now. Returns how many, this one included, are inside the window."""
-        now = time.monotonic()
-        while self._at and now - self._at[0] >= self._window:
-            self._at.popleft()
-        self._at.append(now)
-        return len(self._at)
-
-    def clear(self) -> None:
-        """Forget every failure."""
-        self._at.clear()
 
 
 @dataclass(slots=True)
@@ -457,16 +432,15 @@ class GitopsRepo:
             unavailable_exc=GitopsUnavailableError,
             sleep=jittered_sleep,
         )
-        # The window below decides when to open it, so it opens on the first failure told.
         self._write_breaker = CircuitBreaker(
             "gitops.write",
             CircuitBreakerConfig(
-                failure_threshold=1,
+                failure_threshold=self._write.failure_threshold,
+                failure_window=self._write.failure_window_seconds,
                 reset_timeout=self._write.reset_timeout,
                 half_open_max_calls=_BREAKER_PROBES,
             ),
         )
-        self._failures = _FailureWindow(self._write.failure_window_seconds)
         # The open write's breaker outcome, held under the writer lock.
         self._outcome: _WriteOutcome | None = None
         # When the write breaker last opened, so a rejection can say when to come back.
@@ -754,7 +728,6 @@ class GitopsRepo:
         """
         before = self._write_breaker.state
         self._write_breaker.record_success()
-        self._failures.clear()
         if before is CircuitState.HALF_OPEN:
             self._metrics.write_breaker("closed")
             logger.info("Deploy repo answered a probe write; writes call it again")
@@ -770,10 +743,6 @@ class GitopsRepo:
             return self._write_breaker.state is not CircuitState.CLOSED
         outcome.failed = True
         before = self._write_breaker.state
-        if before is CircuitState.CLOSED:
-            if self._failures.add() < self._write.failure_threshold:
-                return False
-            self._failures.clear()
         self._write_breaker.record_failure()
         opened = before is CircuitState.HALF_OPEN or (
             self._write_breaker.state is not CircuitState.CLOSED

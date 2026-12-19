@@ -23,13 +23,14 @@ retries for a bounded window first, which is what a stack whose datastore starts
 in the same wave needs.
 """
 
-import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from dfe_schemas.clickhouse import ReplicationNotConfiguredError
 from scalo.logger import logger
+from scalo.resilience import ReconnectingResilience, ResilienceConfig, ServiceUnavailable
 
 from dfe_engine import __version__ as engine_version
 from dfe_engine.clickhouse.errors import is_retryable_error, parse_code
@@ -66,7 +67,7 @@ DEAD_LETTER_TOPIC_KIND = "dlq"
 """The dfe-schemas topic kind every app's dead-letter topic is declared under."""
 
 
-class DeadLetterPathError(Exception):
+class DeadLetterPathError(ServiceUnavailable):
     """A declared dead-letter topic is not on the broker, so a dead letter would be lost."""
 
 
@@ -249,6 +250,32 @@ def _set_state(state: SchemaBootstrapState) -> None:
     _state = state
 
 
+def _retry_for(
+    wait_seconds: float,
+    name: str,
+    *,
+    transient: Callable[[Exception], bool],
+    unavailable: type[ServiceUnavailable] = ServiceUnavailable,
+) -> ReconnectingResilience:
+    """A retry that tries every step of a bounded window until *wait_seconds* is spent."""
+    step = min(5.0, max(wait_seconds / 10.0, 1.0))
+    return ReconnectingResilience(
+        ResilienceConfig(
+            wait_initial=step,
+            wait_max=step,
+            wait_multiplier=1.0,
+            budget_seconds=max(wait_seconds, 0.0),
+            waking_budget_seconds=max(wait_seconds, 0.0),
+        ),
+        name=name,
+        is_transient=transient,
+        # Each attempt builds its own client, so there is no pooled one to rebuild.
+        is_reconnectable=lambda _exc: False,
+        reconnect=lambda: None,
+        unavailable_exc=unavailable,
+    )
+
+
 def _connect(settings: DFESettings, *, wait_seconds: float) -> Any:
     """A live ClickHouse client, retrying for a bounded window.
 
@@ -258,20 +285,23 @@ def _connect(settings: DFESettings, *, wait_seconds: float) -> Any:
     from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
     from dfe_engine.settings import get_clickhouse_config
 
-    deadline = time.monotonic() + max(wait_seconds, 0.0)
+    def attempt() -> Any:
+        try:
+            manager = ClickHouseManager.get_instance(get_clickhouse_config(settings=settings))
+            client = manager.get_clickhouse_client()
+            client.command("SELECT 1")
+            return client
+        except Exception as exc:
+            logger.info("waiting for ClickHouse before the schema apply", error=str(exc))
+            raise
+
+    retrying = _retry_for(wait_seconds, "ClickHouse", transient=lambda _exc: True)
     # Nothing is written until this returns, so a stop may end it here.
     with stoppable_wait():
-        while True:
-            try:
-                manager = ClickHouseManager.get_instance(get_clickhouse_config(settings=settings))
-                client = manager.get_clickhouse_client()
-                client.command("SELECT 1")
-                return client
-            except Exception as exc:
-                if time.monotonic() >= deadline:
-                    raise SchemaApplyError(f"ClickHouse did not answer: {exc}") from exc
-                logger.info("waiting for ClickHouse before the schema apply", error=str(exc))
-                time.sleep(min(5.0, max(wait_seconds / 10.0, 1.0)))
+        try:
+            return retrying.run(attempt)
+        except ServiceUnavailable as exc:
+            raise SchemaApplyError(f"ClickHouse did not answer: {exc.__cause__}") from exc.__cause__
 
 
 def apply_plan(
@@ -466,24 +496,29 @@ def require_dead_letter_topics(
     specs = _bootstrap_specs(plan, settings, kind=DEAD_LETTER_TOPIC_KIND)
     if not specs:
         return []
-    deadline = time.monotonic() + max(wait_seconds, 0.0)
+
+    def attempt() -> list[str]:
+        result = ensure_topics(specs, admin=admin, settings=settings)
+        if result.ok:
+            return sorted(result.created + result.existing)
+        logger.info(
+            "waiting for the broker to hold the dead-letter topics",
+            missing=[name for name, _ in result.failed],
+        )
+        missing = "; ".join(f"{name}: {error}" for name, error in result.failed)
+        raise DeadLetterPathError(
+            f"dead-letter topic(s) are not on the broker, so a dead letter would be lost: {missing}"
+        )
+
+    retrying = _retry_for(
+        wait_seconds,
+        "dead-letter topics",
+        transient=lambda exc: isinstance(exc, DeadLetterPathError),
+        unavailable=DeadLetterPathError,
+    )
     # A topic create is all-or-nothing and the next start repeats it, so a stop may end it here.
     with stoppable_wait():
-        while True:
-            result = ensure_topics(specs, admin=admin, settings=settings)
-            if result.ok:
-                return sorted(result.created + result.existing)
-            if time.monotonic() >= deadline:
-                missing = "; ".join(f"{name}: {error}" for name, error in result.failed)
-                raise DeadLetterPathError(
-                    f"dead-letter topic(s) are not on the broker, so a dead letter would be "
-                    f"lost: {missing}"
-                )
-            logger.info(
-                "waiting for the broker to hold the dead-letter topics",
-                missing=[name for name, _ in result.failed],
-            )
-            time.sleep(min(5.0, max(wait_seconds / 10.0, 1.0)))
+        return retrying.run(attempt)
 
 
 def run_bootstrap(
