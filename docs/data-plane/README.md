@@ -114,7 +114,7 @@ The pages on defining a source and getting records in.
 | [Source](source.md) | Source as the top-level data abstraction |
 | [Source definition](source-definition.md) | The source YAML field by field, and write validation |
 | [Source registry](source-registry.md) | States, storage, CRUD, deploy topics, the API |
-| [Source flow](source-flow.md) | INPUT, TRANSFORM, OUTPUT, and how a change reaches a pod |
+| [Source flow](source-flow.md) | INPUT, optional TRANSFORM, OUTPUT, and delivery to a pod |
 | [Source catalogue](source-catalogue.md) | The catalogue, the library seed and pinned content |
 | [Source routing](source-routing.md) | The exact receiver and loader config a source compiles to |
 | [Topic contract](topic-contract.md) | The Kafka topics a source implies, and the dials |
@@ -148,17 +148,15 @@ The pages on reading data back and scheduled detections.
 | [Smoothing reference](hunt-schedule-smoothing-reference.md) | Hunt cost, settings, auto-disable and metrics |
 | [Smoothing evidence](hunt-schedule-smoothing-evidence.md) | The tests and the load run behind smoothing |
 
-Details the tables cut, for the source pages:
+More on the source pages:
 
 - Source flow also covers what compiles from a source, on the Kafka or gRPC transport.
-- Source routing is the exact receiver and loader config.
 - External pipelines are the customer's own tools as a source's origin or transform.
 - The topic contract covers ensure, converge, status and remove.
 
-Details the tables cut, for the schema, query and hunt pages:
+More on the schema, query and hunt pages:
 
 - Schema classes cover `SchemaLoader`, `SchemaBuilderV2` and DDL generation.
-- Schema sync is the engine<->loader runtime schema contract.
 - Sigma runs feeds, then catalogue, then propagation, then source views.
 - Expressions link the [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) language definition.
 - The Python client is the [in-image Python client](query-api-python.md).

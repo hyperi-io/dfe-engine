@@ -14,7 +14,7 @@ Without the flag the schedule is the fixed offset: each rate hunt fires at an of
 
 Rate hunts (`schedule.mode: rate`, the default) fire on fixed intervals. Left alone, the heavy ones stack into ClickHouse CPU and memory peaks. Smoothing learns what each hunt costs and drifts WHEN it fires, never how often, so the sum flattens over time. Anchored hunts and one-off monsters are meant to spike, so the loop leaves them alone.
 
-Still design only, not in the 2.2.3 beta: the ClickHouse `WORKLOAD 'hunts'` backstop and promoting a settled schedule into git. Auto-disable ships in 2.2.3, outside this flag, and is described in the [reference](hunt-schedule-smoothing-reference.md#auto-disable).
+Still design only, not in the 2.2.3 beta: the ClickHouse `WORKLOAD 'hunts'` backstop and promoting a settled schedule into git. Auto-disable ships in 2.2.3, outside this flag and is described in the [reference](hunt-schedule-smoothing-reference.md#auto-disable).
 
 ## The picture
 
@@ -187,11 +187,11 @@ well, not the initial hash guess) and bounds overlay growth.
 ## Useful Links and References
 
 - Resource smoothing (operations research / project scheduling): shift tasks
-  within slack to flatten a resource histogram; classic objective sum over t of R_t squared, via
+  within slack to flatten a resource histogram. The classic objective is the sum over t of R_t squared, via
   right/left-shift heuristics and MINSLK -
   [PMI](https://www.pmi.org/learning/library/time-constrained-approach-resource-leveling-1737).
 - Valley-filling / demand response (smart grid): flatten aggregate demand by
-  minimising the L2 norm; decentralised water-filling one load at a time against a
+  minimising the L2 norm. Decentralised water-filling one load at a time against a
   shared signal, with the avalanche caveat - this one is pretty cool, sometimes
   a side study pays off in places you least expect -
   [decentralised EV charging](https://arxiv.org/pdf/1710.05533),

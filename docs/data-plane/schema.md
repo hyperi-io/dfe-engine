@@ -20,7 +20,7 @@ there's an escape hatch (`ch_override`). Most columns never need it.
 
 ### A meta schema instead of a schema registry
 
-A schema registry asks one question of every record at the door: does it match a registered schema, and which version. DFE does not ask it. Every record is accepted as it arrives and lands whole in `_json` under the common header, so nothing is rejected or versioned on the way in. The schema question moves up one level. The common header carries what every table needs (timestamps, source, org, tags, partitioning, TTL), a meta schema per source names the fields worth a real column, and the engine turns the two into DDL. A field the meta schema does not name is still in `_json`, queryable, and can be promoted to a column later with no reindex ([data-evolution](../data-evolution.md)).
+A schema registry asks one question of every record at the door: does it match a registered schema and which version. DFE does not ask it. Every record is accepted as it arrives and lands whole in `_json` under the common header, so nothing is rejected or versioned on the way in. The schema question moves up one level. The common header carries what every table needs (timestamps, source, org, tags, partitioning, TTL), a meta schema per source names the fields worth a real column, and the engine turns the two into DDL. A field the meta schema does not name is still in `_json`, queryable, and can be promoted to a column later with no reindex ([data-evolution](../data-evolution.md)).
 
 So there is **no schema registry** -- no CRUD service, no sync state, no
 intermediate store. Two sources of truth exist, and that's it:
@@ -509,7 +509,7 @@ The table gives the index each use case generates and its granularity.
 - `range`: stores min/max per granule.
 - `word_search`: a native text index. Deterministic, no false positives, row-level filtering.
 - `substring_search`: a character n-gram text index for substring matching.
-- `key_search`: `text(tokenizer=array)` over `mapKeys(col)` and over `mapValues(col)`. A text index refuses a `Map` column itself, so the keys and the values are indexed apart.
+- `key_search`: `text(tokenizer=array)` over `mapKeys(col)` and over `mapValues(col)`. A text index refuses a `Map` column itself so the keys and the values are indexed apart.
 - `similarity_search`: one index per part. `hnsw` is the only method the pinned ClickHouse implements.
 
 `word_search` and `substring_search` generate the GA
@@ -541,10 +541,10 @@ older than the new value.
 Changing the default:
 
 - An admin sets it with `PUT /api/v1/system/retention` (`system:write`, which only the `admin` role holds by default). `GET` reports the effective value, the console value and the deployment value. `null` clears it.
-- The console value is committed to the deploy repo at `governance/settings/retention.yaml` (`default_ttl_days`), so it survives the loss of the engine and every change is an audited commit.
+- The console value is committed to the deploy repo at `governance/settings/retention.yaml` (`default_ttl_days`) so it survives the loss of the engine and every change is an audited commit.
 - The PUT stores the value and returns. A background pass then brings every table that follows the default to it, with `ALTER TABLE ... MODIFY TTL` (`REMOVE TTL` for 0). That covers the engine's own time-series tables and each deployed source's table.
 - The pass holds the schema lease and renews it between tables. It runs after every change and at every start, and again until every table has the value, so a ClickHouse that is down when the value is stored takes it once it is back.
-- It reads the console value once it holds the lease, so the newest committed value wins. It applies nothing while that value or the deploy repo's remote cannot be read.
+- It reads the console value once it holds the lease so the newest committed value wins. It applies nothing while that value or the deploy repo's remote cannot be read.
 - Every later build, plan, deploy and boot reads the same value.
 
 At every start the same pass brings the engine's own tables and every deployed source's table to the effective default. The schema apply still refuses a changed default on the engine's own tables as drift, and the pass then applies it, so a changed `DFE_ENGINE_CLICKHOUSE_DEFAULT_TTL_DAYS` reaches every table on the next start. `dfe schema plan` and `dfe schema apply` read the deployment settings, never the deploy repo, so while a console value is set they report the engine's time-series tables as TTL drift, and `dfe schema apply --allow-drift` rewrites those TTLs to the deployment default.

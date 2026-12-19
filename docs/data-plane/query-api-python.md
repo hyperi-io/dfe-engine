@@ -148,10 +148,9 @@ Parameters:
 | `timeout_seconds` | `int` | Query timeout (clamped to query/global max) |
 | `cache` | `bool` | Allow cached results (default: `True`) |
 
-- `params`: undeclared names are dropped, and values are not validated.
+- `params`: undeclared names are dropped and values are not validated.
 - `offset`: a positive offset is not combinable with `after_key`.
-- `tiebreak_by`: the unique second column for an `order_by` key that is not unique.
-- `cache`: no server-side result cache exists, so it changes nothing.
+- `cache`: no server-side result cache exists so it changes nothing.
 
 To get a pandas DataFrame directly, call `.to_pandas()` on the `QueryResult`:
 
@@ -346,7 +345,7 @@ while result.metadata.has_more:
     )
 ```
 
-`after_key` is compared as the `order_by` column's type, so a timestamp goes as `"2024-01-15T12:00:00"` (with a fraction if the column has one), never a `datetime` or pandas `Timestamp` object. The key must be non-NULL, and without `tiebreak_by` it must be unique, or rows tying with the cursor are skipped. A view that declares a `limit` parameter refuses keyset and offset paging.
+`after_key` is compared as the `order_by` column's type, so a timestamp goes as `"2024-01-15T12:00:00"` (with a fraction if the column has one), never a `datetime` or pandas `Timestamp` object. The key must be non-NULL, and without `tiebreak_by` it must be unique, or rows tying with the cursor are skipped. A view that declares a `limit` parameter refuses `order_by`, `after_key` and a positive `offset`.
 
 ### Pagination Recommendations
 

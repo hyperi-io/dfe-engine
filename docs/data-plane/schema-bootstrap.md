@@ -111,10 +111,10 @@ The table lists the environment variables, their defaults and what each does.
 
 - `..._BOOTSTRAP_TABLES`: off reports the schema state as unknown and gates nothing.
 - `..._BOOTSTRAP_WAIT_SECONDS`: how long to keep retrying an unreachable ClickHouse before reporting the pass failed.
-- `..._DDL_MAX_QUERY_SIZE`: a statement over ClickHouse's 256 KiB default, such as a wide Elastic meta schema's table, is sent with its size plus 4 KiB, by the manifest apply and by a source deploy alike. One that would need more is refused before it is sent. A caller's SQL never gets the setting.
+- `..._DDL_MAX_QUERY_SIZE`: a statement over ClickHouse's 256 KiB default, such as a wide Elastic meta schema's table, is sent with its size plus 4 KiB. The manifest apply and a source deploy both do this. One that would need more is refused before it is sent. A caller's SQL never gets the setting.
 - `..._PLATFORM`: `auto` probes the server, then reads the hostname. `cloud` or `self_hosted` pins it, for a server the probe reads wrongly. Anything else refuses to start.
 - `..._KAFKA_BOOTSTRAP_TOPICS`: create-only.
-- `..._KAFKA_TIERED_STORAGE`: the brokers tier to object storage, so the landing topic is created with `remote.storage.enable`. Off leaves the key unset rather than false, which is what a broker-level setting needs.
+- `..._KAFKA_TIERED_STORAGE`: the brokers tier to object storage so the landing topic is created with `remote.storage.enable`. Off leaves the key unset rather than false, which is what a broker-level setting needs.
 - `..._TOPIC_MAX_MESSAGE_BYTES`: covers this set and each source's `_land` and `_load`. Set it to the deployment's message size: a managed broker capped below the manifest's refuses the create, and the dead-letter set then holds the engine NotReady.
 
 The two bootstrap dials are separate rather than one: they fail for different

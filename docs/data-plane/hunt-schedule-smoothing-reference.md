@@ -57,10 +57,9 @@ The table gives each setting, its default and what it does.
 - `hysteresis`: the least relative drop in the objective that keeps a move.
 - `memory_cap_bytes`: 0 reads `max_server_memory_usage`.
 - `horizon_max_seconds`: the cap on H, the least common multiple of the intervals.
-- `hunts.autodisable.enabled`: the runner stops a hunt that keeps tripping a resource limit, outside the smoothing flag.
-- `hunts.autodisable.failures`: resource-limit failures inside the window that stop it.
+- `hunts.autodisable.enabled`: outside the smoothing flag.
 
-Environment form: `DFE_ENGINE_HUNTS_SMOOTHING_<SETTING>`. Fixed in code, not settings: the tie-break blurs the curve 3, 7 and 15 buckets wide, and the two observed gauges look back one hour.
+Environment form: `DFE_ENGINE_HUNTS_SMOOTHING_<SETTING>` and `DFE_ENGINE_HUNTS_AUTODISABLE_<SETTING>`. Fixed in code, not settings: the tie-break blurs the curve 3, 7 and 15 buckets wide, and the two observed gauges look back one hour.
 
 ## Auto-disable
 

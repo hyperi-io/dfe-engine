@@ -8,7 +8,7 @@ overview: [schema.md](schema.md).
 
 ## File map
 
-The table lists each source file that holds a schema class, and what the file defines. Paths are under `src/dfe_engine/` unless the row names dfe-schemas.
+The table lists each source file that holds a schema class and what the file defines. Paths are under `src/dfe_engine/` unless the row names dfe-schemas.
 
 | File | What it contains |
 | --- | --- |
@@ -27,9 +27,9 @@ The table lists each source file that holds a schema class, and what the file de
 What each file does:
 
 - `models.py` holds the Pydantic models `SchemaColumn`, `SourceSchema`, `SourceHeader` and `Source`.
+- `type_registry.py` holds `TypeRegistry` and the `ResolvedType` dataclass.
 - `types.yaml` lists the primitives, the use_case constraints, the attribute constraints and the `ch_override` catalogue.
 - `engine_registry.py` holds the permitted table engines and their argument rules, read from dfe-schemas `registries/engines.yaml`.
-- `type_registry.py` holds `TypeRegistry` and the `ResolvedType` dataclass.
 - `schema_loader.py` does the YAML loading, composition and validation.
 - `schema_ddl.py` generates the column, index and view DDL.
 - `schema_builder_v2.py` orchestrates Source to DDL.

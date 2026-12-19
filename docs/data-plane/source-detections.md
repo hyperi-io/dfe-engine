@@ -61,9 +61,9 @@ The `RuleCondition` schema in `openapi.json` publishes the operators, the kind o
 
 A field is a column of the source table when the table has one by that name, otherwise a path inside `_json` (`_json.` in front is accepted). A path is read as the type of its operand.
 
-- A row without the field fails every test but `exists`, and `negate` does not change that, so `exists` negated finds the rows that lack it.
-- Every value is quoted and every field name is split into identifier parts, so no operand reaches the SQL as text.
-- The hunt window bounds time for every rule, so a condition cannot compare `_timestamp` or the other time columns with `lt`, `lte`, `gt` or `gte`, and a save or preview says so.
+- A row without the field fails every test but `exists` and `negate` does not change that so `exists` negated finds the rows that lack it.
+- Every value is quoted and every field name is split into identifier parts so no operand reaches the SQL as text.
+- The hunt window bounds time for every rule, so a condition cannot compare `_timestamp` or the other time columns with `lt`, `lte`, `gt` or `gte`. A save or preview says so.
 - A text operand cannot hold `{window}` or `{unseen}`, which the runner fills in wherever they sit.
 - A condition is always `source_type` `raw`.
 
@@ -214,8 +214,7 @@ A rule condition reads its row and one more kind of table: a table of a database
 
 The runner's ClickHouse user reads every org, so a listed database must hold shared reference data, such as threat-intel indicators, and no org's rows.
 
-- Each of its tables must hold its rows itself, on a `MergeTree`-family, `Log`, `TinyLog`, `StripeLog`, `Memory` or `EmbeddedRocksDB` engine, with no `_org_id` column.
-- So a view, `Merge`, `Distributed`, `Set` or `Join` table is refused. The runner refuses to start while one is there, and stops at the reload that first finds one.
+- Each of its tables must hold its rows itself, on a `MergeTree`-family, `Log`, `TinyLog`, `StripeLog`, `Memory` or `EmbeddedRocksDB` engine, with no `_org_id` column. A view, `Merge`, `Distributed`, `Set` or `Join` table is refused. The runner refuses to start while one is there, and stops at the reload that first finds one.
 - The engine refuses to start too when ClickHouse answers at its start. When it does not, the engine starts with the check unrun and logs a warning, and the runner's check still applies.
 - `system`, `information_schema` and the data database cannot be listed.
 - The runner's `hunt_runner` service role needs `SELECT` on each listed database, added to its grants as a governed-ops edit.

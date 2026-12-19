@@ -85,7 +85,7 @@ read it directly and carry no routing config.
 
 The naming rules:
 
-- A Kubernetes DNS-1123 label: it starts with a lowercase letter, ends with a lowercase letter or digit, and holds only lowercase letters, digits and hyphens between (`_SOURCE_PATTERN` in `src/dfe_engine/source/models.py`)
+- A Kubernetes DNS-1123 label: it starts with a lowercase letter, ends with a lowercase letter or digit and holds only lowercase letters, digits and hyphens between (`_SOURCE_PATTERN` in `src/dfe_engine/source/models.py`)
 - Hyphens, never underscores. A source-bound app deploys one instance named for
   the source, and that name becomes an Argo Application and a set of Kubernetes
   object names, so the charset has to be a subset of what a label allows.
@@ -103,6 +103,7 @@ Where to read next:
 | [Source definition](source-definition.md) | The source YAML and what a write is validated against |
 | [Source registry](source-registry.md) | States, storage backends, CRUD, deploy topics, the API |
 | [Source flow](source-flow.md) | The two transports and how a change reaches a pod |
+| [Source catalogue](source-catalogue.md) | The catalogue, the library seed and pinned content |
 | [Source routing](source-routing.md) | The exact receiver and loader config it compiles into |
 | [External pipelines](external-pipelines.md) | Your own Vector, Fluentd or Logstash as origin or transform |
 | [Source detections](source-detections.md) | Rules, hunts and Sigma views |

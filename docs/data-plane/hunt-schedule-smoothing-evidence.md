@@ -20,17 +20,17 @@ The optimiser is handed fleets built to hurt: ten identical hunts stacked on one
 - No move leaves its bound or its step.
 - Hysteresis holds a tiny gain, cool-down holds a hunt just moved, the memory cap holds a move that would stack memory.
 - A hundred identical hunts move one per cycle and never herd.
-- The stacked ten go from a peak 20 times the mean to twice the mean, the best the window allows, and then the loop stops on its own.
+- The stacked ten go from a peak 20 times the mean to twice the mean, the best the window allows and then the loop stops on its own.
 
 ## The scheduler on a real ClickHouse
 
-Time is driven by a clock the test owns, so nothing races a real second.
+Time is driven by a clock the test owns so nothing races a real second.
 
-- With the flag off the table holds exactly the hash offsets, and turning the flag off puts them back.
+- With the flag off the table holds exactly the hash offsets and turning the flag off puts them back.
 - Materialise keeps a learned offset for an unchanged hunt and drops it when the interval changes.
 - Real hunt fires leave the archive rows the cost model reads, grouped per fire.
 - A cycle moves one of two colliding hunts and leaves a hunt with no cost where it is.
-- Two runners race for the lease and exactly one leads. The lease lasts a whole cycle, so a second runner ticking seconds later does not run another.
+- Two runners race for the lease and exactly one leads. The lease lasts a whole cycle so a second runner ticking seconds later does not run another.
 
 ## Real load
 
@@ -47,7 +47,7 @@ Memory is the one that tracks the model. The overlap count weighs a light hunt t
 
 ## What this does not prove
 
-The size of the benefit at PB/day, and the code 241 cliff under a real server memory limit. Those wait for a cycle at scale, and the beta flag is what lets this ship without them.
+The size of the benefit at PB/day and the code 241 cliff under a real server memory limit. Those wait for a cycle at scale, and the beta flag is what lets this ship without them.
 
 One move per cycle across the fleet also means settling time grows with fleet size. 30 colliding hunts took about two hours at the 5 minute cycle, so a fleet of hundreds settles over days at the defaults.
 

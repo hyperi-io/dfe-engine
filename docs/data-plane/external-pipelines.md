@@ -187,11 +187,11 @@ The table gives what you get for each field you set. The list under it gives wha
 | `_tags` | Tags a query or alert can filter on |
 | `_timestamp_received` | When your pipeline first saw the event |
 
-- `_timestamp`: set, time-range queries and retention follow when the event happened. Missing, the loader reads `timestamp`, and takes the load time when it is not there.
-- `_org_id`: set, a provider lands each customer in that customer's org. Missing, the loader reads `_org_id`, and lands the record in the source's org when it is not there.
-- `_source`: set, the value picks the table. Missing, the loader reads `_source`, and takes the topic name, which is this source, when it is not there.
-- `_tags`: set, a query or an alert can filter on them without parsing the payload. Missing, the loader reads `_tags`, then `tags`, then `meta`, then `metadata.tags`, and leaves it empty when none is there.
-- `_timestamp_received`: set, you can measure the delay before DFE. Missing, the loader reads `_timestamp_received`, then `timestamp_received`, then `received_at`, and takes the load time when none is there.
+- `_timestamp`: set, time-range queries and retention follow when the event happened. Missing, the loader reads `timestamp` and takes the load time when it is not there.
+- `_org_id`: set, a provider lands each customer in that customer's org. Missing, the loader reads `_org_id` and lands the record in the source's org when it is not there.
+- `_source`: set, the value picks the table. Missing, the loader reads `_source` and takes the topic name, which is this source, when it is not there.
+- `_tags`: set, a query or an alert can filter on them without parsing the payload. Missing, the loader reads `_tags`, then `tags`, then `meta`, then `metadata.tags` and leaves it empty when none is there.
+- `_timestamp_received`: set, you can measure the delay before DFE. Missing, the loader reads `_timestamp_received`, then `timestamp_received`, then `received_at` and takes the load time when none is there.
 
 `_timestamp_load`, `_uuid`, `_json` and `_raw` are always written by the loader and ClickHouse, and a value you send isn't read. The columns and the order the loader reads them in come from the source's header profile in dfe-schemas (`common-header/`), and the default profile is `timeseries`.
 

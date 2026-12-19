@@ -26,7 +26,7 @@ The table gives what each state does to the table, the routing and the receiver 
 
 - `active`: the table is materialised by an idempotent CREATE. The match is held and conflict-checked.
 - `dormant`: the table is retained, pre-positioned and never dropped. The match is held and conflict-checked, because the source may activate later.
-- `disabled`: the table is retained and nothing drops it. Drop it by hand if the data is not wanted. The match is released, so another source may claim it.
+- `disabled`: the table is retained and nothing drops it. Drop it by hand if the data is not wanted. The match is released so another source may claim it.
 
 A source moves freely between active, dormant and disabled, and its table stays in every state.
 
@@ -150,10 +150,10 @@ The table gives what each operation does.
 | List | All sources with status overlay |
 
 - Create: validates the definition and updates receiver match rules. No topics, no DDL, because those land on deploy.
-- Create from catalogue: reads one file of the dfe-schemas `catalogue/` tree the engine installs, which is the write body for the entry. It swaps in the match rule the chosen intake derives (beats before receiver when no intake is named) and the variant the caller picks, then takes the ordinary create path. A variant the deployed transform's contract does not list is refused with 409 `missing_variant` ([source catalogue](source-catalogue.md)).
+- Create from catalogue: reads one file of the dfe-schemas `catalogue/` tree the engine installs, which is the write body for the entry. It swaps in the match rule the chosen intake derives (beats before receiver when no intake is named) and the variant the caller picks, then takes the ordinary create path. An entry whose transform variant the deployed contract does not list is refused as `missing_variant` in `failed`. The request answers 409 only when every entry is refused as a conflict or a missing variant ([source catalogue](source-catalogue.md)).
 - Deploy: runs the schema DDL, then creates that source's Kafka topics for the version being deployed.
 - Read: the definition plus a status overlay (topic exists, table exists, transform running).
-- Update: validates, migrates the schema if fields changed, and recompiles receiver and transform config.
+- Update: validates, migrates the schema if fields changed and recompiles receiver and transform config.
 - Delete: removes the definition (one attributed git commit on the gitcrud backend) and the topics its deploys created. The table and data are preserved. To pause instead, set `state: dormant` or `disabled`.
 - List: all sources with the status overlay (healthy, degraded, disabled).
 
@@ -161,9 +161,9 @@ The table gives what each operation does.
 
 **Topics are created on deploy.** DFE creates `<source>_land` (unless the source lands on the shared topic, which the landing source owns) and `<source>_load` when that version has a transform. It does not leave them to the broker's `auto.create.topics.enable`, which yields mis-partitioned unmanaged topics and on Confluent Cloud non-Dedicated is not available at all.
 
-- A source on the bus transport fails its deploy when a topic is not created. The call answers 502 `topics_not_created`, naming each topic and the broker's error code, and the source is not marked deployed, because its receiver would answer 503 for every record. The table is already in place, so the next deploy re-runs both steps.
+- A source on the bus transport fails its deploy when a topic is not created. The call answers 502 `topics_not_created`, naming each topic and the broker's error code and the source is not marked deployed, because its receiver would answer 503 for every record. The table is already in place, so the next deploy re-runs both steps.
 - Off the bus a topic that could not be created comes back in `topics_failed` and the deploy goes ahead.
-- Width comes from `DFE_ENGINE_KAFKA_TOPIC_PARTITIONS` and `DFE_ENGINE_KAFKA_TOPIC_REPLICATION_FACTOR`, and the message size from `DFE_ENGINE_KAFKA_TOPIC_MAX_MESSAGE_BYTES`, the same size the bootstrap topics carry.
+- Width comes from `DFE_ENGINE_KAFKA_TOPIC_PARTITIONS` and `DFE_ENGINE_KAFKA_TOPIC_REPLICATION_FACTOR` and the message size from `DFE_ENGINE_KAFKA_TOPIC_MAX_MESSAGE_BYTES`, the same size the bootstrap topics carry.
 - A brokerless profile (`DFE_ENGINE_TRANSPORT_BUS_PRESENT=false`) skips it, since reaching for a broker that is not there costs every deploy the admin timeout.
 - `DFE_ENGINE_KAFKA_ENSURE_TOPICS=false` turns it off where a broker does exist.
 

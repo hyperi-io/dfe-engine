@@ -18,14 +18,16 @@ References:
 
 ---
 
-CEL does not replace these. The `@directive: body` DSL covers `@source`, `@generated` and the rest.
+CEL does not replace these:
 
 | System | Reason |
 | --- | --- |
-| `@directive: body` DSL | Column mapping instructions, not boolean conditions |
+| `@directive: body` DSL | Schema metadata: column mapping, not conditions |
 | ClickHouse SQL in `@generated` expressions | Runs in ClickHouse, not our evaluator |
 | Hunt SQL queries / rule_rewriter | ClickHouse-native SQL |
 | Duration strings (`"1h"`, `"30m"`) | Simple config values, not expressions |
+
+The `@directive: body` DSL covers `@source`, `@generated` and the rest.
 
 ---
 
@@ -64,7 +66,7 @@ Rejected at validation:
 
 | Feature | Reason |
 | --- | --- |
-| `map()`, `filter()`, `exists()`, `all()` | Per-element iteration, unpredictable on large lists |
+| `map()`, `filter()`, `exists()`, `all()` | Per-element iteration, slow on large lists |
 | `timestamp()`, `duration()` | ClickHouse handles time natively -- no need to duplicate |
 | Macros | Complexity with no benefit for DFE use cases |
 

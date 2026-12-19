@@ -217,7 +217,7 @@ A source declares `transport: bus` or `transport: direct`. Left unset, it takes 
 | single | bus | Kafka topics on one broker | consumer groups |
 | scale | bus | Kafka topics on a broker cluster | consumer groups |
 
-On `slim` the KEDA ceiling of two would pin senders to pods, so it runs one replica.
+On `slim` the KEDA ceiling of two would pin senders to pods so it runs one replica.
 
 The source records bus or direct and nothing more. Which bus (Kafka) and which direct protocol (gRPC) are deployment facts, so a second bus provider joins behind the same `transport: bus` value with no change to the source model.
 
@@ -233,8 +233,8 @@ The table names each generated thing and where its name comes from.
 | Service and port per app | manifest `endpoints` | apps.yaml |
 | unmatched records | source `main`, table `main` | the main flow |
 
-- The landing topic is `<label>_land` on the landing label, so `main_land` for a main-pushing fetcher.
-- An app instance is per-source apps only, for example `dfe-transform-vrl-auth`. The name comes from the instance overlay's `fullnameOverride` (and `component` for the dfe-common charts). Stack-wide apps such as the receiver have no suffix.
+- The landing topic is `<label>_land` on the landing label so `main_land` for a main-pushing fetcher.
+- The `dfe-<component>-<source>` name is for per-source apps, for example `dfe-transform-vrl-auth`. The name comes from the instance overlay's `fullnameOverride` (and `component` for the dfe-common charts). Stack-wide apps such as the receiver have no suffix.
 
 The engine sets `<source>_load` when the source has a transform. The loader's topic discovery drops `_land` whenever a `_load` topic for the same source exists. So a `_load` topic left on the broker after a transform is removed starves the source until the topic is deleted.
 
@@ -263,22 +263,22 @@ The table gives what each source field compiles into.
 | landing label | Loader routing, source to table |
 | `archive: true` | The archiver's topic list, or a destination |
 
-- `match` or `when`: the receiver `rules` rows that label the record, and on direct a `destinations.sources` entry sending that label to the loader. The entry keys on the label, so any match reaches it.
-- `compat_profiles` and `aliases`: the bound profiles' `rules` rows, and each profile's alias lookup ([source routing](source-routing.md)).
-- `fetcher` (source_type, config, topic, routes, org): the `org_id` the instance stamps, and one `output.destinations` entry plus the `output.routes` rule naming it per data-match route.
+- `match` or `when`: the receiver `rules` rows that label the record, and on direct a `destinations.sources` entry sending that label to the loader. The entry keys on the label so any match reaches it.
+- `compat_profiles` and `aliases`: the bound profiles' `rules` rows and each profile's alias lookup ([source routing](source-routing.md)).
+- `fetcher` (source_type, config, topic, routes, org): the `org_id` the instance stamps and one `output.destinations` entry plus the `output.routes` rule naming it per data-match route.
 - `transform` (engine, variant, config): `_land` in and `_load` out, bus only.
 - `archive: true`: the archiver's topic list on the bus. On direct a second destination on the source's own rule.
 
 A fetcher's composed config holds ONE connector type, because its source does. The composition rejects a second type, naming the source and the types, unless `DFE_ENGINE_SOURCE_ALLOW_MIXED_FETCHER_TYPES` says otherwise ([source-definition.md](source-definition.md)).
 
-Every compiled block lands in the deploy repo under `values/`, and Argo CD applies it on Kubernetes. A hand edit to one is reported as drift and re-synced on the next source write. A block holds just the keys the sources derive, so the deployment's other settings survive it.
+Every compiled block lands in the deploy repo under `values/` and Argo CD applies it on Kubernetes. A hand edit to one is reported as drift and re-synced on the next source write. A block holds just the keys the sources derive, so the deployment's other settings survive it.
 
 Compose has no Argo:
 
 - The engine renders each app's config file from those blocks into a directory the containers mount.
 - One fetcher polls every fetched source from one merged file (apps.yaml `shared_instance`).
-- A transform needs a container per source, so a published install rejects a transformed source outside `DFE_ENGINE_DEPLOYMENT_HOSTED_INSTANCES`.
-- A Compose deployment with no engine-rendered config runs its apps on the static files the stack mounts. A source compiles but never reaches the receiver, and `GET /api/v1/system/deployment` reports `applies_routing: false`.
+- A transform needs a container per source so a published install rejects a transformed source outside `DFE_ENGINE_DEPLOYMENT_HOSTED_INSTANCES`.
+- A Compose deployment with no engine-rendered config runs its apps on the static files the stack mounts. A source compiles but never reaches the receiver and `GET /api/v1/system/deployment` reports `applies_routing: false`.
 
 The receiver's destinations are a named set: the loader and the archiver are destinations, and a rule sends a matched record to one by name. The fetcher has the same named set as `output.routes` over its default destination.
 

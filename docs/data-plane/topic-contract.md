@@ -32,7 +32,7 @@ Four routes make up the surface.
 
 - The GET reports per-topic existence, partitions, replication factor, config and drift against what the source asks for.
 - Ensure is idempotent and never reshapes an existing topic.
-- Update does an incremental alter of the configs the spec names, and a partition increase.
+- Update does an incremental alter of the configs the spec names and a partition increase.
 - Remove needs `confirm=true`. The records on the topics go with them.
 
 Each takes `?source=` to narrow to one source and `?dry_run=true` to report without
@@ -48,7 +48,7 @@ to make its topics exist. The CLI is generated from the same spec, so
 A deployment that runs no bus answers 503 rather than an empty list, so "no topics
 needed" and "not this deployment's job" are never confused.
 
-A converge rejects three changes. The table names each one, and the list gives the reason.
+A converge rejects three changes. The table names each one and the list gives the reason.
 
 | Rejected change | Reason |
 | --- | --- |
@@ -56,7 +56,7 @@ A converge rejects three changes. The table names each one, and the list gives t
 | Replication-factor change | A partition reassignment |
 | Creating a topic that does not exist | That is `ensure` |
 
-- Kafka has no partition decrease, and the records assigned to the partitions it would drop have nowhere to go.
+- Kafka has no partition decrease and the records assigned to the partitions it would drop have nowhere to go.
 - A replication-factor change is a partition reassignment, not a topic alter.
 - Creating a missing topic is `ensure`. Doing it in a converge would hide a source that never deployed.
 
@@ -77,7 +77,7 @@ The table lists the settings that govern the topics DFE creates.
 | `kafka.ensure_topics` | Whether the topics are DFE's to manage |
 
 - `kafka.topic_partitions`: a converge widens an existing topic to it.
-- `kafka.topic_replication_factor`: unset takes the dfe-schemas landing default (3) clamped to the broker count the bus reports, so a managed broker that rejects fewer than 3 replicas gets 3. A converge reports a difference and changes nothing.
+- `kafka.topic_replication_factor`: unset takes the dfe-schemas landing default (3) clamped to the broker count the bus reports so a managed broker that rejects fewer than 3 replicas gets 3. A converge reports a difference and changes nothing.
 - `kafka.topic_retention_ms`: applies to the topics DFE creates and converges. Unset leaves the broker default.
 - `kafka.topic_cleanup_policy`: applies to the same topics as retention.
 - `kafka.topic_compression_type`: applies to the topics DFE creates and converges. Default `producer`: the broker stores each batch in the codec its producer chose (zstd level 3 across DFE) and never recompresses it. Empty leaves the broker default.

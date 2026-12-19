@@ -73,9 +73,9 @@ Every worker and the shim must see the same coordination tables. On the scale ti
 
 - It is idempotent and diff-aware: it writes only the rows that differ from the table, so a hunt whose row is already right keeps its `updated` time and the smoother's cool-down, and it tombstones hunts that vanished from config.
 - With smoothing on, an offset the smoother learned for a hunt whose interval is unchanged is kept.
-- A ClickHouse the runner cannot reach leaves the publish owed, logged once and retried on each tick, and the runner keeps firing its hunts.
-- A publish the engine cannot complete is logged once and retried every `hunts.runner_poll_seconds` until it lands, and the hunt change stands either way.
-- A retry does not survive an engine restart, so a runner start repairs the table then.
+- A ClickHouse the runner cannot reach leaves the publish owed, logged once and retried on each tick and the runner keeps firing its hunts.
+- A publish the engine cannot complete is logged once and retried every `hunts.runner_poll_seconds` until it lands and the hunt change stands either way.
+- A retry does not survive an engine restart so a runner start repairs the table then.
 
 ## The ScaledObject
 

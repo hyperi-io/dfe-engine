@@ -215,6 +215,7 @@ All routes live under `/api/v1/queries`:
 | `GET /api/v1/queries/views/{label}` | `query:read` | one view definition with parameters |
 | `POST /api/v1/queries/views/{label}/execute` | `query:execute` | execute a parameterized view |
 | `POST /api/v1/queries/raw` | `raw_query:execute` | ad-hoc read-only query against a datasource adapter |
+| `GET /api/v1/queries/cost-leaderboard` | `query:read` | top query-cost consumers (see [Sigma](sigma.md)) |
 
 The raw query runs as the engine's ClickHouse user.
 
@@ -431,25 +432,23 @@ The table lists each step type an EXPLAIN plan can hold.
 
 ## Error Handling
 
-A failure is an RFC 9457 problem response with a stable `code`:
-
-The table gives each status, its `code` and the cause in brief.
+A failure is an RFC 9457 problem response with a stable `code`. The table gives each status, its `code` and the cause in brief.
 
 | HTTP Status | `code` | Cause |
 | ---: | --- | --- |
-| 400 | `invalid_options` | A paging option the executor refuses |
+| 400 | `invalid_options`, `invalid_datasource` | A bad paging option or unknown datasource |
 | 403 | - | The caller lacks the route's scope or the view's org |
 | 404 | `not_found` | No view with that label |
 | 422 | - | The request body fails the request model |
-| 500 | `query_error` | ClickHouse failed the view |
+| 500 | `query_error` | The view or the raw query failed |
 | 503 | `reader_unprovisioned`, `not_configured` | The reader has no password, or no connection |
 
 - 400 `invalid_options`: for example a keyset cursor that does not parse or `after_key` with a positive `offset`.
+- 400 `invalid_datasource`: the raw route names a datasource the engine has no adapter for.
 - 403: the caller lacks the route's scope, or the view's org is not granted.
 - 422: for example `limit` above 100000.
 - 500 `query_error`: includes a missing or mistyped view parameter. The engine log has its reason.
 - 503 `reader_unprovisioned`: the restricted reader has no password yet. 503 `not_configured`: no ClickHouse connection.
-
 
 ---
 
@@ -587,9 +586,11 @@ the JSON response body - not in headers or a separate schema:
 | --- | --- |
 | `row_count` | Number of rows |
 | `query_duration_ms` | Query execution time |
-| `has_more` | The page held `limit` rows, so more may follow |
+| `has_more` | View: the page held `limit` rows. Raw: more rows exist |
 | `next_offset` | Offset for the next page (if `has_more`) |
 | `request_id` | Request correlation ID |
+
+On the view route `has_more` means more may follow. The raw route fetches one extra row so its `has_more` is exact and it never sets `next_offset`.
 
 ---
 
@@ -613,10 +614,10 @@ The table gives each security property and how it is achieved.
 | No arbitrary queries | Only the views ClickHouse holds can be executed |
 | Type safety | ClickHouse types each parameter |
 
-- No SQL injection: clients send parameters to a server-side parameterised view, never SQL.
-- AuthZ: `query:read` and `query:execute` scopes, `raw_query:execute` for the raw route.
-- Least privilege: views run as `dfe_query_reader`, `SELECT` only and no `SOURCES` grant.
-- Type safety: ClickHouse types each parameter from the view's placeholder.
+- No SQL injection: the parameters go to a server-side parameterised view.
+- AuthZ: `query:read` and `query:execute` and `raw_query:execute` for the raw route.
+- Least privilege: `SELECT` only and no `SOURCES` grant.
+- Type safety: from the view's placeholder.
 
 ---
 

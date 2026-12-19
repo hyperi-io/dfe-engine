@@ -94,7 +94,7 @@ flowchart TB
 
 *Figure 1. L4 Detail -- Offset and keyset paging. ts1 and ts2 are the last `order_by` values of pages 1 and 2.* Up: [Data plane](README.md).
 
-### 1. Offset-Based Pagination
+## Offset paging
 
 Simple pagination using `limit` and `offset`. Best for small datasets.
 
@@ -109,10 +109,10 @@ Simple pagination using `limit` and `offset`. Best for small datasets.
 
 The response has:
 
-- `has_more: true` when the page holds `limit` rows, so the next page may be empty
+- `has_more: true` when the page holds `limit` rows so the next page may be empty
 - `next_offset: 100` for next page
 
-### 2. Keyset Pagination
+## Keyset paging
 
 Stable pagination on a sort key. Send `order_by` from the first page, then `after_key` set to the previous page's last `order_by` value.
 
@@ -130,7 +130,7 @@ Stable pagination on a sort key. Send `order_by` from the first page, then `afte
 The rules a keyset page follows:
 
 - `after_key` is a string or a number, compared as the `order_by` column's type. Send a timestamp as `2024-01-15T12:00:00`, with a fraction if the column has one. A cursor that does not parse as the column's type is refused with 400 `invalid_options`.
-- The key must be non-NULL: a row whose key is NULL is never returned.
+- The key must be non-NULL: a row whose key is NULL can show on the first page and is never returned after it.
 - Without a tiebreak the key must be unique: a row tying with the cursor is skipped. For a key that is not unique, add `tiebreak_by` (a unique, non-NULL second column) and send `after_tiebreak` with `after_key`.
 - `after_key` cannot be combined with a positive `offset`. `offset: 0` is accepted.
-- A view that declares a `limit` parameter caps its rows before any outer paging, so `order_by`, `after_key` and a positive `offset` on it are refused with 400. Page it with `limit` alone.
+- A view that declares a `limit` parameter caps its rows before any outer paging so `order_by`, `after_key` and a positive `offset` on it are refused with 400. Page it with `limit` alone.

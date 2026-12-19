@@ -8,7 +8,7 @@
 
 # The source catalogue and seeded content
 
-What the engine installs from dfe-infra and dfe-schemas, and how a catalogue entry becomes a source. The flow a source compiles into is in [the source flow](source-flow.md).
+What the engine installs from dfe-infra and dfe-schemas and how a catalogue entry becomes a source. The flow a source compiles into is in [the source flow](source-flow.md).
 
 ## Content from dfe-infra and dfe-schemas
 
@@ -18,7 +18,7 @@ The source catalogue is the `catalogue/` tree of the installed dfe-schemas packa
 
 A create with no intake takes the first of fetcher, beats and receiver the entry lists. The match depends on the intake:
 
-- Beats matches either `data_stream.dataset`, which Elastic Agent stamps, or `event.dataset`, which a plain Filebeat module stamps, so the match is `any` of the two.
+- Beats matches either `data_stream.dataset`, which Elastic Agent stamps, or `event.dataset`, which a plain Filebeat module stamps so the match is `any` of the two.
 - Receiver matches `_source` on the source name.
 - An entry whose sole intake is receiver keeps the `match` it is written with instead, one `equals` test on a field its shipper sends, such as `@edgestream.event.src_type`.
 

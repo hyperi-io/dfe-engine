@@ -315,7 +315,7 @@ full type system, the primitive-to-ClickHouse mapping and the use cases are in
 | disabled | none, routing and transforms turn off |
 | deleted | none, the table is retained |
 
-- schema YAML updated: the schema applier (`src/dfe_engine/schema/applier.py`) adds the columns the table lacks with their indexes, and moves its TTL.
+- schema YAML updated: the schema applier (`src/dfe_engine/schema/applier.py`) adds the columns the table lacks with their indexes and moves its TTL.
 - dormant: the table is retained, pre-positioned for reactivation.
 - disabled: routing and transforms turn off. The table and its data stay.
 - deleted: the table is retained. Drop it by hand if the data is not wanted.
@@ -327,7 +327,7 @@ emits the schema YAML, which the source then names. The mapping table is in
 
 ## What a write is validated against
 
-The table names each thing a write is validated against and the rule in brief. The fetcher rules and the flow, transform and schema rules have their own sections below. The label rule is `_SOURCE_PATTERN` in `src/dfe_engine/source/models.py`.
+The table names each thing a write is validated against and the rule in brief. The fetcher rules and the flow, transform, catalogue and schema rules have their own sections below. The label rule is `_SOURCE_PATTERN` in `src/dfe_engine/source/models.py`.
 
 | What | Rule |
 | --- | --- |
@@ -344,14 +344,14 @@ The table names each thing a write is validated against and the rule in brief. T
 | catalogue entry | Intake, variant and source name are legal |
 | schema | Files exist and pass `SchemaBuilderV2` validation |
 
-- `_source` label: unique, and a valid label (it starts with a lowercase letter, ends with a lowercase letter or digit and holds lowercase letters, digits and hyphens between) up to 40 chars.
+- `_source` label: unique and up to 40 chars. It starts with a lowercase letter, ends with a lowercase letter or digit and holds only lowercase letters, digits and hyphens.
 - match rule: no conflict across non-disabled sources (an identical match or `when`). A dormant source HOLDS its match, only disabling releases it.
 - match and `when`: compile to rows scalo.rules accepts under the receiver's [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) Fast profile, at most 32 of them, else 422 `invalid_rule` with each problem's field and span. `always` only on the reserved `main` source.
-- compatibility profiles: each binding names a stored profile, a version it publishes and only opt-in rows it offers. There is one version of a profile per deployment, and every alias is unique per profile across non-disabled sources (409 `alias_conflict`).
+- compatibility profiles: each binding names a stored profile, a version it publishes and only opt-in rows it offers. There is one version of a profile per deployment and every alias is unique per profile across non-disabled sources (409 `alias_conflict`).
 
 ## Fetcher write rules
 
-- fetcher route: must not name its own source, and compares one field with `equals`.
+- fetcher route: must not name its own source and compares one field with `equals`.
 - fetcher connector type: one type per source, however many connections it polls. The refusal names the source and the types.
 
 The connector-type rule is the source-schema alignment, enforced: one source is
@@ -362,11 +362,11 @@ turns the enforcement off for a deployment that knowingly wants a mixed fetcher,
 and past that dial there is no suite support, no schema alignment,
 and dfe-fetcher's own many-to-many semantics apply to what lands in the table.
 
-## Flow, transform and schema write rules
+## Flow, transform, catalogue and schema write rules
 
 - flow: runnable here, meaning the deployment offers the transport and every app in the flow carries it.
 - transform: the engine must be one the app manifest catalogues (`vrl`, `vector`, `elastic`).
 - transform mode and detect: `mode` and `detect` only for an app whose manifest declares `mode_path` and `detect_path` (`elastic`). `detect` only with `mode: agentless`, which takes no `variant`. `detect.fallback` is required when `unmatched` is `fallback` and refused otherwise. `candidates` holds distinct non-blank names.
 - transform conf: `conf` only for an app whose manifest declares `conf_path` (`elastic`), at most 16 KiB serialised and 16 levels deep, with no key named `secret`, `password`, `token`, `api_key` or `client_secret` at any depth. The app refuses, at start, a key its variant never reads.
-- catalogue entry: the intake must be one the entry arrives by, the variant one it compiles to and not one a mounted contract of the deployed transform leaves out (409 `missing_variant`), and the source name a legal label.
-- schema: files exist and pass `SchemaBuilderV2` validation, and carry `_source` as a column (injected if missing).
+- catalogue entry: the intake must be one the entry arrives by. The variant must be one it compiles to and not one a mounted contract of the deployed transform leaves out (refused as `missing_variant`). The source name must be a legal label.
+- schema: files exist and pass `SchemaBuilderV2` validation and carry `_source` as a column (injected if missing).

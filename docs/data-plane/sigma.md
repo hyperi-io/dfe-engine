@@ -15,9 +15,9 @@ What works today is the source mapping. A `sigma` entry in a source's `views` is
 
 The design turns community and commercial Sigma rules into DFE detections. External
 feeds are pulled into an operator-curated catalogue. The operator SELECTS the
-rules they want. Propagation then generates a DFE detection rule and a per-source
-hunt for each selection, running against a per-source Sigma VIEW that exposes the
-Sigma-aligned columns. Everything is stored in the deploy repo via gitcrud, so
+rules they want. Propagation then generates a DFE detection rule for each selected rule and each
+source it matches and binds each rule into that source's one hunt, running
+against a per-source Sigma VIEW that exposes the Sigma-aligned columns. Everything is stored in the deploy repo via gitcrud, so
 every change is one attributed commit (survivable + audited).
 
 ```mermaid
@@ -73,10 +73,12 @@ flowchart LR
   accTitle: L4 Detail -- Sigma collection and selection
   accDescr: Providers pull rules from SigmaHQ git, a local directory and the Valhalla API, normalise them and upsert them into the catalogue. The operator selects rules from the catalogue.
 
-  GIT[("<b>SigmaHQ git</b>")]
-  LOCAL[("<b>local dir</b>")]
-  VAL[("<b>Valhalla API</b>")]
-  P["<b>providers</b>"]
+  subgraph COLLECT["Collect"]
+    GIT[("<b>SigmaHQ git</b>")]
+    LOCAL[("<b>local dir</b>")]
+    VAL[("<b>Valhalla API</b>")]
+    P["<b>providers</b>"]
+  end
   CAT[("<b>catalogue</b><br/><span>id-keyed gitcrud</span>")]
   SEL["<b>selection</b>"]
   GIT --> P
@@ -99,6 +101,7 @@ flowchart LR
   classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
   classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
   classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
+  style COLLECT fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
   %% merrow:end
 ```
 
@@ -155,13 +158,15 @@ config:
 ---
 flowchart LR
   accTitle: L4 Detail -- Sigma propagation and run
-  accDescr: Propagation generates a DFE rule and a hunt for each selection. The hunt runner runs them against each source's Sigma view over the source's _json.
+  accDescr: Propagation generates a DFE rule for each selected rule and each source it matches, and binds the rule into that source's one Sigma hunt. The hunt runner runs it against the source's Sigma view over the source's _json.
 
   SEL["<b>selection</b>"]
   RULES["<b>DFE rules + hunts</b>"]
-  HR["<b>hunt runner</b>"]
-  VIEW[("<b>{source}_sigma view</b>")]
-  SRC[("<b>source _json</b>")]
+  subgraph RUN["Run"]
+    HR["<b>hunt runner</b>"]
+    VIEW[("<b>{source}_sigma view</b>")]
+    SRC[("<b>source _json</b>")]
+  end
   SEL -->|propagate| RULES
   RULES --> HR
   HR --> VIEW
@@ -180,11 +185,11 @@ flowchart LR
   classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
   classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
   classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
+  style RUN fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
   %% merrow:end
 ```
 
 *Figure 2. L4 Detail -- Sigma propagation and run.* Up: [Data plane](README.md).
-
 
 ## Providers - pull external feeds
 
@@ -255,7 +260,7 @@ The `/api/v1/sigma` router exposes provider CRUD + sync, catalogue browse/edit/
 adopt, selection, view-definition CRUD + generate, and propagate + bindings.
 Reads need `sigma:read`, mutations `sigma:write`, and the URL/path-accepting
 provider register/update/delete need `sigma:admin` (admin-only via the `*`
-wildcard - the SSRF/path-reach surface). See [rbac.md](../control-plane/rbac.md).
+wildcard - the SSRF/path-reach surface). See [the permission taxonomy](../control-plane/rbac-roles.md#23-permission-taxonomy).
 
 ## Query cost attribution + the cost leaderboard
 
