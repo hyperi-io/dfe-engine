@@ -45,12 +45,12 @@ sequenceDiagram
     participant E as Entra ID
     participant G as Microsoft Graph
     U->>D: Open DFE sign-in
-    D->>E: Redirect with scopes openid email profile
+    D->>E: Redirect, scopes openid email profile
     E-->>D: Authorisation code, via the redirect URI
-    D->>E: Exchange the code with the client ID and secret
-    E-->>D: ID token with the groups claim, and the user's access token
+    D->>E: Exchange the code, client ID and secret
+    E-->>D: ID token with groups claim, access token
     alt User in more than 200 groups
-        D->>G: GET /me/transitiveMemberOf with the user's token
+        D->>G: GET /me/transitiveMemberOf, user's token
         G-->>D: Group object ids
     end
     D-->>U: Signed in, roles from the linked groups
