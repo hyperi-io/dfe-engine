@@ -177,7 +177,7 @@ The runner has no HTTP listener, so nothing scrapes it. It pushes on the OTLP en
 | `dfe_hunt_tick_duration_seconds` | - | poll time |
 | `dfe_hunt_clickhouse_unavailable_total` | `stage`, `reason` | ClickHouse outages |
 
-A ClickHouse the runner cannot use never ends the process. At startup an outage (`reason=connection`), a refused login (`reason=authentication`, the runner's user not made yet) or a full server (`reason=capacity`) is retried on the `clickhouse.resilience` back-off, jittered and with no budget, and a tick that hits one is skipped until the next poll. Each adds 1 to `dfe_hunt_clickhouse_unavailable_total` with `stage` `connect` or `tick`, and the outage logs one WARN line when it starts.
+A ClickHouse the runner cannot use never ends the process. At startup an outage (`reason=connection`), a refused login (`reason=authentication`, the runner's user not made yet) or a full server (`reason=capacity`) is retried on the `clickhouse.resilience` back-off, jittered and with no budget. A tick that hits one is skipped until the next poll. Each adds 1 to `dfe_hunt_clickhouse_unavailable_total` with `stage` `connect` or `tick`, and the outage logs one WARN line when it starts.
 
 The failed-fire, detection-cap and late-row metrics are in [Hunt runner reliability](hunt-runner-reliability.md), with the behaviour behind each.
 
