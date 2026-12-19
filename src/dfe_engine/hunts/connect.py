@@ -17,12 +17,12 @@ else -- a bad config, a missing table -- still surfaces.
 """
 
 import math
+import time
 from collections.abc import Callable
 
 from scalo.logger import logger
 from scalo.resilience import ReconnectingResilience, ResilienceConfig
 
-from dfe_engine.backoff import jittered_sleep
 from dfe_engine.clickhouse.errors import is_connection_error, is_identity_error, parse_code
 from dfe_engine.hunts.runner_metrics import HuntRunnerMetrics
 from dfe_engine.settings import ClickHouseResilienceSettings
@@ -53,7 +53,7 @@ def connect_when_available[T](
     resilience: ClickHouseResilienceSettings,
     metrics: HuntRunnerMetrics,
     user: str,
-    sleep: Callable[[float], None] = jittered_sleep,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> T:
     """Run *attempt* until it gets through, backing off while ClickHouse cannot be used.
 
