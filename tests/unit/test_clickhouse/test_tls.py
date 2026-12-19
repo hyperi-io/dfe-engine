@@ -12,6 +12,7 @@ clickhouse-connect client site in the engine goes through.
 
 import ssl
 from pathlib import Path
+from typing import Any
 
 import pytest
 from scalo.crypto import CryptoProfile, TlsException, server_ssl_context
@@ -35,6 +36,13 @@ def _resolve(
     return resolve_clickhouse_tls(
         secure=secure, ca_cert=ca_cert, host=host, outbound=outbound or OutboundTls()
     )
+
+
+def _context(**kwargs: Any) -> ssl.SSLContext:
+    """The client context of a secure posture resolved with ``kwargs``."""
+    context = _resolve(secure=True, **kwargs).context
+    assert context is not None
+    return context
 
 
 def _p256_server(directory: Path) -> tuple[str, ssl.SSLContext]:
@@ -98,35 +106,35 @@ class TestProfile:
         server = server_ssl_context(
             CryptoProfile.CNSA2, cert_file=str(pki.server_cert), key_file=str(pki.server_key)
         )
-        tls = _resolve(secure=True, ca_cert=str(pki.ca_file))
-        assert handshake(tls.context, server) == "TLSv1.3"
+        context = _context(ca_cert=str(pki.ca_file))
+        assert handshake(context, server) == "TLSv1.3"
 
     def test_cnsa2_refuses_a_p256_server(self, tmp_path):
         ca, server = _p256_server(tmp_path)
-        tls = _resolve(secure=True, ca_cert=ca)
+        context = _context(ca_cert=ca)
         with pytest.raises(ssl.SSLError):
-            handshake(tls.context, server)
+            handshake(context, server)
 
     def test_the_configured_exception_widens_the_profile(self, tmp_path):
         ca, server = _p256_server(tmp_path)
         exception = TlsException("ch-p256", "P-256 chain", signatures="public_pki")
-        tls = _resolve(secure=True, ca_cert=ca, outbound=OutboundTls(exception=exception))
-        assert handshake(tls.context, server) == "TLSv1.3"
+        context = _context(ca_cert=ca, outbound=OutboundTls(exception=exception))
+        assert handshake(context, server) == "TLSv1.3"
 
     @pytest.mark.parametrize(
         "host", ["abc123.us-west-2.aws.clickhouse.cloud", "ABC.eu-west-1.aws.ClickHouse.Cloud"]
     )
     def test_clickhouse_cloud_takes_public_rest(self, tmp_path, host):
         ca, server = _p256_server(tmp_path)
-        tls = _resolve(secure=True, ca_cert=ca, host=host)
-        assert handshake(tls.context, server) == "TLSv1.3"
+        context = _context(ca_cert=ca, host=host)
+        assert handshake(context, server) == "TLSv1.3"
 
     @pytest.mark.parametrize("host", ["clickhouse.cloud.example.com", "notclickhouse.cloud"])
     def test_a_lookalike_host_stays_on_cnsa2(self, tmp_path, host):
         ca, server = _p256_server(tmp_path)
-        tls = _resolve(secure=True, ca_cert=ca, host=host)
+        context = _context(ca_cert=ca, host=host)
         with pytest.raises(ssl.SSLError):
-            handshake(tls.context, server)
+            handshake(context, server)
 
     def test_cnsa2_strict_refuses_clickhouse_cloud(self):
         strict = OutboundTls(CryptoProfile.CNSA2_STRICT)
