@@ -14,7 +14,7 @@ Leave it off for a password a tool minted into a shared file or Secret (dfe-dock
 
 ## The break-glass account
 
-`breakglass` is the recovery admin, verified against a bcrypt hash committed at `governance/settings/auth.yaml` in the deploy repo, so it survives losing the engine, the UI and the secret store:
+`breakglass` is the recovery account, verified against a bcrypt hash committed at `governance/settings/auth.yaml` in the deploy repo, so it survives losing the engine, the UI and the secret store:
 
 ```yaml
 breakglass:
@@ -23,6 +23,17 @@ breakglass:
 ```
 
 `DFE_ENGINE_AUTH_BREAKGLASS_PASSWORD` mints that hash on the first boot with none committed and is ignored afterwards. Gitops off means no hash and no break-glass account. Every attempt is audit-logged (`auth.breakglass.login`). With `enabled: false` the login answers `403 breakglass_disabled`, giving the setting and the file that turn the account back on.
+
+### The recovery session
+
+Signing in as `breakglass` opens a recovery session, never an admin one. The login answers `recovery_session: true` and no roles, and the token carries a `recovery_session` claim and no roles, groups or orgs. The session reaches two routes:
+
+- `POST /api/v1/auth/recovery/admin` with `username` and `password`. A new name is created in `dfe-admins`. An existing local account holding a system-scope admin group takes the password and is enabled and unblocked. `breakglass`, `admin`, an IdP's account and any other account answer `409` (`protected_account`, `external_account`, `not_a_local_admin`).
+- `POST /api/v1/auth/logout`.
+
+Every other authenticated route answers `403 recovery_session`, and an ordinary session on the recovery route answers `403 recovery_session_required`. The gate is in `get_current_user` (`api/recovery_session.py`), which every authenticated route depends on, and it keys on the account rather than the token, so a break-glass token minted before it holds no more. A recovery session therefore can't change its own password or the recovery tokens.
+
+Making the admin ends every break-glass session, so each admin is one sign-in and one `auth.recovery.admin` audit event (warning). A leaked password buys that event, not standing access.
 
 ## Startup checks and setup-status
 

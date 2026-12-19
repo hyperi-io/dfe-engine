@@ -28,6 +28,7 @@ from support.deploy_remote import seeded_remote
 
 from dfe_engine.api.app import create_app
 from dfe_engine.api.deps import _registries
+from dfe_engine.auth.reauth import REAUTH_HEADER
 from dfe_engine.settings import (
     APISettings,
     AuthSettings,
@@ -197,15 +198,23 @@ class TestPasswordChangeUnderReview:
             _assert_ended(client, held)
 
     def test_the_breakglass_change_outlives_a_restart(self, deployment):
+        with deployment.boot(_FIRST) as client:
+            _, chosen = _admin_on_its_own_password(client)
+
         with deployment.boot(_FIRST, env="production", mode="team") as client:
             held = _sign_in(client, "breakglass", MINTED_BREAKGLASS)
+            # A break-glass session cannot change its own password, so the admin does.
+            admin = _sign_in(client, "admin", chosen)
+            grant = client.post(
+                "/api/v1/auth/reauth",
+                json={"password": chosen, "target": "breakglass"},
+                headers=admin,
+            )
+            assert grant.status_code == 200, grant.text
             resp = client.post(
-                _OWN_CHANGE,
-                json={
-                    "current_password": MINTED_BREAKGLASS,
-                    "new_password": secrets.token_urlsafe(16),
-                },
-                headers=held,
+                "/api/v1/auth/accounts/breakglass/reset-password",
+                json={"new_password": secrets.token_urlsafe(16)},
+                headers={**admin, REAUTH_HEADER: grant.json()["grant"]},
             )
             assert resp.status_code == 200, resp.text
             assert resp.json()["git"]["merged"] is False

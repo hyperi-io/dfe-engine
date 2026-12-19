@@ -1,12 +1,15 @@
 #  Project:      dfe-engine
 #  File:         tests/unit/test_api/test_recovery_account_passwords.py
-#  Purpose:      Changing the admin and break-glass passwords on every deployment shape
+#  Purpose:      The admin and break-glass passwords, and the recovery sessions they open
 #  Language:     Python
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
 """The console's password action on the two recovery accounts, end to end over the API.
+
+The recovery session break-glass or a recovery token opens is tested here too: it
+reaches the admin it exists to make and its own sign-out, and nothing else.
 
 Each shape is a booted app over a real local deploy repo and the file secrets
 backend: gitops off, a direct-commit deployment, and a review deployment with and
@@ -18,17 +21,21 @@ whoever copies the fixture next.
 """
 
 import contextlib
+import re
 import secrets
 from collections.abc import Generator
 from pathlib import Path
 from typing import Literal
 
+import jwt
 import pytest
 from fastapi import FastAPI
+from fastapi.routing import APIRoute, iter_route_contexts
 from fastapi.testclient import TestClient
+from scalo.logger import logger
 
 from dfe_engine.api.app import create_app
-from dfe_engine.api.deps import _registries
+from dfe_engine.api.deps import _registries, requires_session
 from dfe_engine.auth import breakglass
 from dfe_engine.auth.accounts import matches_digest
 from dfe_engine.gitcrud.forge import PullRequest
@@ -257,7 +264,8 @@ class TestBreakglassOnADirectCommitDeployment:
             assert resp.status_code == 200, resp.text
             assert (resp.json()["enabled"], resp.json()["merged"]) == (True, True)
 
-    def test_breakglass_changing_its_own_password_keeps_it(self, tmp_path):
+    def test_breakglass_cannot_change_its_own_password(self, tmp_path):
+        """A leaked break-glass password must not let its holder lock the operator out (#347)."""
         settings = _settings(tmp_path, gitops=True)
         new = secrets.token_urlsafe(16)
         with _booted(settings) as (app, client):
@@ -266,11 +274,12 @@ class TestBreakglassOnADirectCommitDeployment:
                 json={"current_password": MINTED_BREAKGLASS, "new_password": new},
                 headers=_headers(app, settings, "breakglass"),
             )
-            assert resp.status_code == 200, resp.text
+            assert (resp.status_code, resp.json()["code"]) == (403, "recovery_session")
 
         rebuilt = _settings(tmp_path, gitops=True, auth_sub="rebuilt-auth")
         with _booted(rebuilt) as (app, client):
-            assert _logs_in(client, "breakglass", new)
+            assert _logs_in(client, "breakglass", MINTED_BREAKGLASS)
+            assert not _logs_in(client, "breakglass", new)
 
 
 class TestBreakglassOnAReviewDeployment:
@@ -457,3 +466,208 @@ class TestTheE2eResetKeepsBothRecoveryAccounts:
             assert not _logs_in(client, "breakglass", changed)
             assert "breakglass" in app.state.group_store.get("dfe-admins").members
             assert matches_digest(MINTED_BREAKGLASS, breakglass.stored_hash(app.state.gitcrud))
+
+
+# -- Recovery sessions: break-glass and recovery tokens -------
+
+_RECOVERY = "/api/v1/auth/recovery"
+# The only routes a recovery session reaches: the admin it exists to make, and signing out.
+_RECOVERY_ROUTES = frozenset({("POST", f"{_RECOVERY}/admin"), ("POST", "/api/v1/auth/logout")})
+
+
+def _bearer(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _breakglass_session(client: TestClient) -> dict[str, str]:
+    resp = _login(client, breakglass.USERNAME, MINTED_BREAKGLASS)
+    assert resp.status_code == 200, resp.text
+    return _bearer(resp.json()["access_token"])
+
+
+def _session_routes(app: FastAPI) -> list[tuple[str, str]]:
+    """Every method and path the app serves behind a session, as mounted."""
+    served = []
+    for route in iter_route_contexts(app.router.routes):
+        if not isinstance(route.original_route, APIRoute) or route.path_format is None:
+            continue
+        if not requires_session(route.dependant):
+            continue
+        served.extend((method, route.path_format) for method in route.methods or ())
+    return sorted(served)
+
+
+def _filled(path: str) -> str:
+    """*path* with each parameter given a value, so the request reaches its route."""
+    return re.sub(r"\{[^}]+\}", "x", path)
+
+
+@contextlib.contextmanager
+def _audited() -> Generator[list[dict]]:
+    """The audit events logged inside the block, each as its message and fields."""
+    lines: list = []
+    sink = logger.add(lines.append, level="INFO")
+    events: list[dict] = []
+    try:
+        yield events
+    finally:
+        logger.remove(sink)
+        events.extend(
+            {"event": m.record["message"], **m.record["extra"]}
+            for m in lines
+            if m.record["message"].startswith("auth.")
+        )
+
+
+_KINDS = ["breakglass"]
+
+
+def _session_of(kind: str, app: FastAPI, client: TestClient, settings: DFESettings):
+    """A recovery session of *kind*: the break-glass password."""
+    return _breakglass_session(client)
+
+
+def _make_admin(client: TestClient, headers: dict[str, str], username: str, password: str):
+    return client.post(
+        f"{_RECOVERY}/admin", json={"username": username, "password": password}, headers=headers
+    )
+
+
+class TestARecoverySessionIsNarrow:
+    """Break-glass and a recovery token buy one admin, never the deployment (#347)."""
+
+    def test_a_breakglass_login_is_a_recovery_session_with_no_standing(self, tmp_path):
+        settings = _settings(tmp_path, gitops=True)
+        with _booted(settings) as (_app, client):
+            resp = _login(client, breakglass.USERNAME, MINTED_BREAKGLASS)
+
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["recovery_session"] is True
+        assert body["roles"] == []
+        claims = jwt.decode(body["access_token"], options={"verify_signature": False})
+        assert claims["recovery_session"] is True
+        assert (claims["roles"], claims["groups"], claims["org_ids"]) == ([], [], [])
+
+    def test_an_ordinary_login_is_not_a_recovery_session(self, tmp_path):
+        settings = _settings(tmp_path, gitops=True)
+        with _booted(settings) as (app, client):
+            _alice(app, settings)
+            resp = _login(client, "alice", MINTED_USER)
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["recovery_session"] is False
+
+    @pytest.mark.parametrize("kind", _KINDS)
+    def test_every_other_route_refuses_it(self, tmp_path, kind):
+        settings = _settings(tmp_path, gitops=True)
+        with _booted(settings) as (app, client):
+            headers = _session_of(kind, app, client, settings)
+            routes = [route for route in _session_routes(app) if route not in _RECOVERY_ROUTES]
+            answered = {
+                (method, path): client.request(method, _filled(path), headers=headers)
+                for method, path in routes
+            }
+
+        assert len(routes) > 100
+        reached = {
+            route: (resp.status_code, resp.json().get("code"))
+            for route, resp in answered.items()
+            if (resp.status_code, resp.json().get("code")) != (403, "recovery_session")
+        }
+        assert reached == {}
+
+    @pytest.mark.parametrize("kind", _KINDS)
+    def test_it_cannot_rotate_the_recovery_credentials(self, tmp_path, kind):
+        settings = _settings(tmp_path, gitops=True)
+        with _booted(settings) as (app, client):
+            headers = _session_of(kind, app, client, settings)
+            own = client.post(
+                f"{_ACCOUNTS}/reset-password",
+                json={"current_password": MINTED_BREAKGLASS, "new_password": MINTED_USER},
+                headers=headers,
+            )
+            other = client.post(
+                f"{_ACCOUNTS}/breakglass/reset-password",
+                json={"new_password": MINTED_USER},
+                headers=headers,
+            )
+            still = _logs_in(client, breakglass.USERNAME, MINTED_BREAKGLASS)
+
+        for resp in (own, other):
+            assert (resp.status_code, resp.json()["code"]) == (403, "recovery_session")
+        assert still
+
+    @pytest.mark.parametrize("kind", _KINDS)
+    def test_it_creates_a_local_admin_once_and_ends(self, tmp_path, kind):
+        settings = _settings(tmp_path, gitops=True)
+        password = secrets.token_urlsafe(16)
+        with _booted(settings) as (app, client):
+            headers = _session_of(kind, app, client, settings)
+            with _audited() as events:
+                made = _make_admin(client, headers, "ops", password)
+            again = _make_admin(client, headers, "ops2", password)
+            signed_in = _login(client, "ops", password)
+            me = client.get("/api/v1/auth/me", headers=_bearer(signed_in.json()["access_token"]))
+
+        assert made.status_code == 200, made.text
+        assert made.json() == {"username": "ops", "action": "created"}
+        assert (again.status_code, again.json()["code"]) == (401, "session_ended")
+        assert "admin" in me.json()["roles"]
+        recovered = [e for e in events if e["event"] == "auth.recovery.admin"]
+        assert [(e["username"], e["action"]) for e in recovered] == [("ops", "created")]
+
+    def test_it_resets_a_locked_out_local_admin(self, tmp_path):
+        settings = _settings(tmp_path, gitops=True)
+        password = secrets.token_urlsafe(16)
+        with _booted(settings) as (app, client):
+            _alice(app, settings)
+            app.state.account_store.update("alice", enabled=False, blocked=True)
+            headers = _breakglass_session(client)
+
+            resp = _make_admin(client, headers, "alice", password)
+
+            assert resp.status_code == 200, resp.text
+            assert resp.json() == {"username": "alice", "action": "reset"}
+            assert _logs_in(client, "alice", password)
+            assert not _logs_in(client, "alice", MINTED_USER)
+
+    @pytest.mark.parametrize(
+        ("username", "code"),
+        [
+            pytest.param("breakglass", "protected_account", id="breakglass"),
+            pytest.param("admin", "protected_account", id="bootstrap-admin"),
+            pytest.param("viewer", "not_a_local_admin", id="not-an-admin"),
+        ],
+    )
+    def test_it_refuses_any_other_account(self, tmp_path, username, code):
+        settings = _settings(tmp_path, gitops=True)
+        with _booted(settings) as (app, client):
+            app.state.account_store.create("viewer", MINTED_USER, groups=["dfe-viewers"])
+            app.state.group_store.add_member("dfe-viewers", "viewer")
+            headers = _breakglass_session(client)
+
+            resp = _make_admin(client, headers, username, secrets.token_urlsafe(16))
+
+            assert (resp.status_code, resp.json()["code"]) == (409, code)
+            assert _logs_in(client, breakglass.USERNAME, MINTED_BREAKGLASS)
+
+    def test_an_ordinary_admin_cannot_take_the_recovery_route(self, tmp_path):
+        settings = _settings(tmp_path, gitops=True)
+        with _booted(settings) as (app, client):
+            resp = _make_admin(client, _alice(app, settings), "ops", secrets.token_urlsafe(16))
+            created = app.state.account_store.get("ops")
+
+        assert (resp.status_code, resp.json()["code"]) == (403, "recovery_session_required")
+        assert created is None
+
+    @pytest.mark.parametrize("kind", _KINDS)
+    def test_signing_out_ends_it(self, tmp_path, kind):
+        settings = _settings(tmp_path, gitops=True)
+        with _booted(settings) as (app, client):
+            headers = _session_of(kind, app, client, settings)
+            out = client.post("/api/v1/auth/logout", headers=headers)
+            after = _make_admin(client, headers, "ops", secrets.token_urlsafe(16))
+
+        assert out.status_code == 204, out.text
+        assert (after.status_code, after.json()["code"]) == (401, "session_ended")

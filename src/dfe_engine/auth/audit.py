@@ -105,6 +105,32 @@ def audit_breakglass_login(
     )
 
 
+def audit_recovery_admin(
+    actor: str,
+    username: str,
+    action: str,
+    client_ip: str | None,
+) -> None:
+    """Emit an audit event for the local admin a recovery session made or reset.
+
+    The one change break-glass or a recovery token may make, so it is logged at
+    warning to stand out, as the break-glass login is.
+
+    Args:
+        actor: The recovery session's subject.
+        username: The local admin it created or reset.
+        action: ``created`` or ``reset``.
+        client_ip: Client IP address, or None if unavailable.
+    """
+    logger.warning(
+        "auth.recovery.admin",
+        user_id=actor,
+        username=username,
+        action=action,
+        client_ip=client_ip,
+    )
+
+
 def audit_permission_denied(
     user_id: str,
     action: str,

@@ -25,6 +25,7 @@ from starlette.routing import BaseRoute
 from dfe_engine.api.errors import backend_failure
 from dfe_engine.api.metrics import ApiMetrics
 from dfe_engine.api.password_change import refuse_until_password_changed
+from dfe_engine.api.recovery_session import refuse_outside_recovery
 from dfe_engine.auth import AuthContext, AuthorizationError, Scope, ScopedGrant, authorize
 from dfe_engine.auth.api_keys import APIKeyStore
 from dfe_engine.auth.audit import (
@@ -32,6 +33,7 @@ from dfe_engine.auth.audit import (
     audit_login_denied,
     audit_permission_denied,
 )
+from dfe_engine.auth.breakglass import USERNAME as BREAKGLASS_USERNAME
 from dfe_engine.auth.groups import Group, GroupStore
 from dfe_engine.auth.identity_links import linked_person, linked_through
 from dfe_engine.auth.jit import (
@@ -677,6 +679,26 @@ def refuse_denied_account(*, account: Any, request: Request) -> None:
     )
 
 
+def recovery_context(request: Request, user_id: str, *, email: str | None = None) -> AuthContext:
+    """The context of a break-glass or recovery-token session, once the gate lets its route through.
+
+    It carries no roles, groups or orgs, so an authorisation check anywhere refuses
+    it as well (:mod:`dfe_engine.api.recovery_session`).
+
+    Raises:
+        ProblemError: 403 ``recovery_session`` on any route but the two it may call.
+    """
+    refuse_outside_recovery(request, user_id)
+    return AuthContext(
+        user_id=user_id,
+        email=email,
+        recovery_session=True,
+        request_id=request.headers.get("X-Request-ID"),
+        client_ip=_get_client_ip(request),
+        user_agent=request.headers.get("User-Agent"),
+    )
+
+
 def throttled(request: Request, wait: int) -> ProblemError:
     """The 429 a sign-in or password check answers while its caller must wait, counted."""
     metrics = getattr(request.app.state, "api_metrics", None) or ApiMetrics()
@@ -772,6 +794,8 @@ async def get_current_user(request: Request) -> AuthContext:
                 ) from exc
 
         bound = require_local_account_enabled(request, oidc_subject)
+        if bound is not None and bound.username == BREAKGLASS_USERNAME:
+            return recovery_context(request, oidc_subject, email=oidc_email)
         # The token path's resolution, so a member an operator added by hand holds the group here too.
         live = resolve_live_grants_for_user(request, oidc_subject, groups=listed)
         logger.debug("OIDC auth", user_id=oidc_subject, groups=live.groups, roles=live.roles)
@@ -890,6 +914,9 @@ async def get_current_user(request: Request) -> AuthContext:
         refuse_denied_account(account=named, request=request)
         # The refresh route carries the session's sign-in time forward from these.
         request.state.token_claims = payload
+        if account is not None and account.username == BREAKGLASS_USERNAME:
+            # Decided by the account, not the token, so no break-glass token holds more.
+            return recovery_context(request, jwt_user_id, email=jwt_email)
         refuse_until_password_changed(request, account)
         if account is not None and account.password_change_required:
             # Its token carries no roles, groups or orgs, so neither does the session.

@@ -11,10 +11,10 @@ One row per operation the engine serves today. **New** is where it goes, and its
 | moved | 88 | A new path, method or both |
 | merged into | 10 | Folded into the operation **New** names |
 | unchanged | 44 | Same method and path |
-| frozen | 57 | Kept as it is |
+| frozen | 58 | Kept as it is |
 | decide | 142 | Not placed yet: see its question |
 | removed | 0 | Gone, with nothing in its place |
-| total | 341 | |
+| total | 342 | |
 
 ## Questions
 
@@ -267,6 +267,14 @@ Protocol surface: token issue, OIDC or SCIM (RFC 7644) fixes its shape.
 | `GET /api/v1/scim/v2/Users/{user_id}` | `GET /api/v1/scim/v2/Users/{user_id}` | `scim.v2.users.get` | `dfe scim v2 users get` | - | frozen | 0 |  |
 | `PATCH /api/v1/scim/v2/Users/{user_id}` | `PATCH /api/v1/scim/v2/Users/{user_id}` | `scim.v2.users.update` | `dfe scim v2 users update` | - | frozen | 0 |  |
 | `PUT /api/v1/scim/v2/Users/{user_id}` | `PUT /api/v1/scim/v2/Users/{user_id}` | `scim.v2.users.apply` | `dfe scim v2 users apply` | - | frozen | 0 |  |
+
+## Frozen: recovery
+
+Recovery sign-in: the break-glass and recovery-token session gate names these paths.
+
+| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
+|---|---|---|---|---|---|---|---|
+| `POST /api/v1/auth/recovery/admin` | `POST /api/v1/auth/recovery/admin` | `auth.recovery.admin` | `dfe auth recovery admin` | - | frozen | 0 |  |
 
 ## Frozen: sigma
 

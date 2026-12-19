@@ -33,6 +33,7 @@ from dfe_engine.api.v1.operations import router as operations_router
 from dfe_engine.api.v1.orgs import router as orgs_router
 from dfe_engine.api.v1.pipeline import router as pipeline_router
 from dfe_engine.api.v1.queries import router as queries_router
+from dfe_engine.api.v1.recovery import router as recovery_router
 from dfe_engine.api.v1.repository import router as repository_router
 from dfe_engine.api.v1.roles import router as roles_router
 from dfe_engine.api.v1.rules import router as rules_router
@@ -85,6 +86,8 @@ _auth_sub.include_router(account_groups_router)
 _auth_sub.include_router(api_keys_router)
 _auth_sub.include_router(roles_router)
 _auth_sub.include_router(oidc_providers_router)
+# What a break-glass session may do: make one local admin
+_auth_sub.include_router(recovery_router)
 
 
 def build_v1_router(settings: DFESettings) -> APIRouter:

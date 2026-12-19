@@ -474,7 +474,9 @@ def test_break_glass_logs_in_from_the_committed_hash(tmp_path):
             )
 
             assert resp.status_code == 200, resp.text
-            assert resp.json()["roles"] == ["admin"]
+            # A recovery session: it may make one local admin, and holds no roles itself.
+            assert resp.json()["recovery_session"] is True
+            assert resp.json()["roles"] == []
     finally:
         _registries.clear()
 
