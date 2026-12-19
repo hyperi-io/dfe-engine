@@ -699,7 +699,7 @@ class SourceDeploymentStore:
             merged_versions[vid] = data
         if not merged_versions:
             return None
-        latest = max(merged_versions.keys())
+        latest = max(merged_versions, key=_semver_sort_key)
         out: dict[str, Any] = {
             "source": source_name,
             "current": latest,
@@ -768,7 +768,7 @@ class SourceDeploymentStore:
                 path.unlink()
             return True
         if doc.current not in doc.versions:
-            doc.current = sorted(doc.versions.keys())[-1]
+            doc.current = max(doc.versions, key=_semver_sort_key)
         yaml_dump(doc.model_dump(mode="json"), path)
         return True
 
