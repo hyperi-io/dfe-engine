@@ -89,6 +89,7 @@ def _complete_setup(app) -> None:
     """
     name_your_org(app=app)
     app.state.account_store.create("alice", "a-strong-user-password", groups=["dfe-admins"])
+    app.state.group_store.add_member("dfe-admins", "alice")
     # The admin password is injected config, so moving off the default is a config change.
     app.state.settings.auth.local.admin_password = MINTED_ADMIN
 
@@ -408,7 +409,7 @@ def test_an_org_created_through_the_api_is_listed_until_setup_completes(tmp_path
             user = client.post(
                 "/api/v1/auth/accounts",
                 json={
-                    "groups": ["dfe-viewers"],
+                    "groups": ["dfe-admins"],
                     "name": "Test User",
                     "username": "alexops",
                     "password": secrets.token_urlsafe(16),
@@ -435,6 +436,7 @@ def test_setup_status_never_returns_accounts(tmp_path):
     try:
         with TestClient(app, raise_server_exceptions=False) as client:
             app.state.account_store.create("alice", "a-strong-user-password")
+            app.state.group_store.add_member("dfe-admins", "alice")
 
             body = client.get("/api/v1/auth/setup-status").json()
 
@@ -535,8 +537,8 @@ def test_setup_status_keeps_oidc_login_options_once_complete(tmp_path):
 def test_setup_status_does_not_reparse_unchanged_account_files(tmp_path, monkeypatch):
     """The public probe runs on every console page load, so its cost cannot scale with accounts.
 
-    With setup complete and a deploy repo, the retire-admin hint walks every account
-    when none of them is an admin, and the OIDC registry is read for the wizard, the
+    With setup complete and a deploy repo, the first-user step and the retire-admin
+    hint walk every account when only the last is an admin, and the OIDC registry is read for the wizard, the
     login options and the step state. Each call lists the providers once and reuses
     every file's parse from the last call, parsing again only a file that changed.
     """
@@ -547,6 +549,7 @@ def test_setup_status_does_not_reparse_unchanged_account_files(tmp_path, monkeyp
             name_your_org(app=app)
             for n in range(25):
                 app.state.account_store.put(Account(username=f"user{n:02d}", password_hash="x"))
+            app.state.group_store.add_member("dfe-admins", "user24")
             for n in range(20):
                 app.state.oidc_provider_registry.create(
                     f"idp{n:02d}", OIDCProvider(enabled=n % 2 == 0, issuer=f"https://idp{n}")

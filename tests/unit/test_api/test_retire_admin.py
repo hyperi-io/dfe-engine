@@ -157,6 +157,19 @@ class TestRetireAdmin:
         )
         assert resp.status_code == 401
 
+    def test_the_retired_admins_sessions_end_with_it(self, wired, tmp_path):
+        app, client, settings = wired
+        admin = _admin_after_its_change(client, settings)
+        assert client.get("/api/v1/auth/me", headers=admin).status_code == 200
+
+        resp = client.post(
+            "/api/v1/auth/setup/retire-admin", headers=_token(app, settings, "alice")
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert client.get("/api/v1/auth/me", headers=admin).status_code == 401
+        assert client.post("/api/v1/auth/refresh", headers=admin).status_code == 401
+
     def test_the_admin_may_retire_itself(self, wired, tmp_path):
         app, client, settings = wired
 

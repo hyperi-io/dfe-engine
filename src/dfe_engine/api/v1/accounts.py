@@ -1100,6 +1100,12 @@ def _refuse_account_update(
     if deactivates and is_own_account(request=request, user=user, username=username):
         raise ProblemError(403, "Cannot deactivate your own account", code="self_deactivate")
     bindings = provider_bindings(request)
+    # Recovery credentials before last-admin: locking out admin/breakglass is 403, not 409.
+    store.protected.check_account_update(
+        username,
+        body.model_dump(include={"blocked", "enabled", "groups"}, exclude_none=True),
+        existing.groups,
+    )
     if admin_retirement.locks_out_last_admin(
         existing,
         store,
@@ -1111,7 +1117,7 @@ def _refuse_account_update(
         raise ProblemError(
             409,
             f"Cannot deactivate '{username}': it is the last usable account "
-            "with the system admin role",
+            "other than break-glass with the system admin role",
             code="last_admin",
         )
     held_after = None
@@ -1142,7 +1148,8 @@ def _refuse_account_update(
             raise ProblemError(
                 409,
                 f"Cannot remove the system admin group from '{username}': "
-                "it is the last usable account with the system admin role",
+                "it is the last usable account other than break-glass with the "
+                "system admin role",
                 code="last_admin",
             )
     if (body.groups is not None) or (body.org is not None):
@@ -1516,7 +1523,7 @@ async def delete_account(
 
     Refused when the caller targets their own account, when the account holds the
     system admin role and no other usable admin-role account would remain
-    (bootstrap admin and break-glass count when they can sign in), or when the
+    (the bootstrap admin counts while it can sign in, break-glass never), or when the
     store refuses a recovery credential.
     """
     from dfe_engine.auth import admin_retirement
@@ -1535,16 +1542,16 @@ async def delete_account(
     bindings = provider_bindings(request)
     held = groups_held(existing, groups, bindings=bindings)
     check_group_changes(after=(), before=held, groups=groups, request=request, user=user)
-    if admin_retirement.account_holds_system_admin(existing, groups, bindings=bindings):
-        if not admin_retirement.other_usable_admin_exists(
-            store, group_store, bindings=bindings, excluding=username
-        ):
-            raise ProblemError(
-                409,
-                f"Cannot delete '{username}': it is the last usable account "
-                "with the system admin role",
-                code="last_admin",
-            )
+    store.protected.check_account_delete(username)
+    if admin_retirement.locks_out_last_admin(
+        existing, store, group_store, bindings=bindings, enabled=False
+    ):
+        raise ProblemError(
+            409,
+            f"Cannot delete '{username}': it is the last usable account "
+            "other than break-glass with the system admin role",
+            code="last_admin",
+        )
     # The store refuses the local admin and breakglass, the accounts the deploy repo carries.
     store.delete(username)
     delete_link_records(store, existing)

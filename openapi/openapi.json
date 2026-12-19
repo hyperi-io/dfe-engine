@@ -387,7 +387,7 @@
           "Auth"
         ],
         "summary": "Get Setup Status",
-        "description": "Report first-run setup state and what is configured (no auth -- pre-login UI).\n\nDriven by the setup state machine (``state_machines/setup.py``). The\nregistries the wizard renders -- OIDC providers and organisations -- are\nreturned while setup is outstanding and dropped once it completes, so a\nconfigured deployment does not serve its inventory to anonymous callers.\nThe exception is the name and display name of each enabled OIDC provider,\nwhich stay (no configuration) because the login screen needs to know which\nIdPs to offer and what to call them. Accounts are never returned. The\n``first_user`` step reports whether a real (non break-glass) user exists.",
+        "description": "Report first-run setup state and what is configured (no auth -- pre-login UI).\n\nDriven by the setup state machine (``state_machines/setup.py``). The\nregistries the wizard renders -- OIDC providers and organisations -- are\nreturned while setup is outstanding and dropped once it completes, so a\nconfigured deployment does not serve its inventory to anonymous callers.\nThe exception is the name and display name of each enabled OIDC provider,\nwhich stay (no configuration) because the login screen needs to know which\nIdPs to offer and what to call them. Accounts are never returned. The\n``first_user`` step reports whether a real system admin of the deployment's own exists.",
         "operationId": "auth.setup-status.list",
         "responses": {
           "200": {
@@ -1860,7 +1860,7 @@
           "Accounts"
         ],
         "summary": "Delete Account",
-        "description": "Delete an account (admin only).\n\nRefused when the caller targets their own account, when the account holds the\nsystem admin role and no other usable admin-role account would remain\n(bootstrap admin and break-glass count when they can sign in), or when the\nstore refuses a recovery credential.",
+        "description": "Delete an account (admin only).\n\nRefused when the caller targets their own account, when the account holds the\nsystem admin role and no other usable admin-role account would remain\n(the bootstrap admin counts while it can sign in, break-glass never), or when the\nstore refuses a recovery credential.",
         "operationId": "auth.accounts.delete",
         "parameters": [
           {
@@ -3393,6 +3393,16 @@
               }
             }
           },
+          "409": {
+            "description": "last_admin: the change would leave no usable system admin other than break-glass",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -3481,6 +3491,16 @@
           },
           "403": {
             "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "last_admin: deleting the group would leave no usable system admin other than break-glass",
             "content": {
               "application/problem+json": {
                 "schema": {

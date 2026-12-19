@@ -506,6 +506,28 @@ def refuse_org_role_members(*, group: Group, members: Iterable[str], request: Re
         raise ProblemError(422, refusal, code="org_role_only")
 
 
+def _refuse_last_admin_group_change(
+    request: Request, *, group_name: str, after: Group | None
+) -> None:
+    """Raise 409 ``last_admin`` when replacing *group_name* with *after* (None deletes it) leaves no usable system admin."""
+    from dfe_engine.auth import admin_retirement
+
+    if not admin_retirement.locks_out_last_admin_by_group_change(
+        request.app.state.account_store,
+        request.app.state.group_store,
+        bindings=provider_bindings(request),
+        group_name=group_name,
+        after=after,
+    ):
+        return
+    raise ProblemError(
+        409,
+        f"Cannot change '{group_name}': it would leave no usable system admin "
+        "other than break-glass",
+        code="last_admin",
+    )
+
+
 def _refuse_last_admin_member_removals(
     request: Request,
     *,
@@ -527,7 +549,9 @@ def _refuse_last_admin_member_removals(
     ):
         return
     raise ProblemError(
-        409, f"Cannot remove the last usable system admin from '{group_name}'", code="last_admin"
+        409,
+        f"Cannot remove the last usable system admin other than break-glass from '{group_name}'",
+        code="last_admin",
     )
 
 
@@ -767,13 +791,24 @@ def _refuse_group_update(
         )
         members = body.members if body.members is not None else existing.members
         refuse_org_role_members(group=stored, members=[*members, *linked], request=request)
+    kept = existing.members
+    # Recovery credentials before last-admin: de-roling the admin group is 403, not 409.
+    if body.roles is not None:
+        store.protected.check_group_update(name, {"roles": body.roles})
     if body.members is not None:
         kept = list(dict.fromkeys(body.members))
         # Recovery credentials before last-admin: a drop of admin/breakglass is 403, not 409.
         store.protected.check_members_replaced(name, existing.members, kept)
-        _refuse_last_admin_member_removals(
-            request, group_name=name, removed=set(existing.members) - set(kept)
+    if (body.roles is not None) or (changes_members) or (changes_link):
+        after = existing.model_copy(
+            update={
+                "members": kept,
+                "roles": body.roles if body.roles is not None else existing.roles,
+                "source_id": source_id,
+                "source_provider": source_provider,
+            }
         )
+        _refuse_last_admin_group_change(request, group_name=name, after=after)
     return _GroupChange(
         changes_source_id=changes_source_id,
         changes_source_provider=changes_source_provider,
@@ -794,6 +829,13 @@ async def refuse_group_update(
     "/{name}",
     response_model=GroupResponse,
     dependencies=[Depends(refuse_group_update), Depends(require_group_reauth)],
+    responses={
+        409: {
+            "description": (
+                "last_admin: the change would leave no usable system admin other than break-glass"
+            ),
+        },
+    },
 )
 async def update_group(
     name: str,
@@ -940,7 +982,19 @@ async def remove_member(
     return _response(group)
 
 
-@router.delete("/{name}", status_code=204, dependencies=[Depends(require_group_reauth)])
+@router.delete(
+    "/{name}",
+    status_code=204,
+    dependencies=[Depends(require_group_reauth)],
+    responses={
+        409: {
+            "description": (
+                "last_admin: deleting the group would leave no usable system admin other "
+                "than break-glass"
+            ),
+        },
+    },
+)
 async def delete_group(
     name: str,
     user: CurrentUser,
@@ -960,10 +1014,10 @@ async def delete_group(
             request=request, roles=existing.roles, scope=scope_of(group=existing), user=user
         )
     members = list(existing.members)
+    # The whole removal is checked before any of it is applied, as a member removal is.
+    store.protected.check_member_removal(name, members)
+    _refuse_last_admin_group_change(request, group_name=name, after=None)
     if members:
-        # The whole removal is checked before any of it is applied, as a member removal is.
-        store.protected.check_member_removal(name, members)
-        _refuse_last_admin_member_removals(request, group_name=name, removed=members)
         store.update(name, members=[])
         sync_account_groups_for_membership_change(
             request.app.state.account_store, name, removed=members
