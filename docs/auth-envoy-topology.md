@@ -29,6 +29,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -52,6 +54,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -63,7 +66,7 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L4 Detail -- Token check at the edge
   accDescr: The browser calls the edge proxy, which routes API paths to dfe-engine, the rest to dfe-ui, and the embed to dfe-hyperdx. The engine publishes its JWKS, and dfe-hyperdx verifies the dfe_token cookie against it.
 
@@ -71,7 +74,6 @@ flowchart TB
   proxy["<b>Edge proxy</b>"]
 
   subgraph apps["Apps"]
-    direction LR
     engine["<b>dfe-engine</b>"]
     ui["<b>dfe-ui</b>"]
     hyperdx["<b>dfe-hyperdx</b>"]
@@ -79,9 +81,9 @@ flowchart TB
 
   jwks[("<b>JWKS</b>")]
 
-  browser -->|requests| proxy
-  proxy -->|api paths| engine
-  proxy -->|other paths| ui
+  browser -->|request| proxy
+  proxy -->|api| engine
+  proxy -->|rest| ui
   proxy -->|embed| hyperdx
   engine -->|publishes| jwks
   hyperdx -.->|verifies| jwks
@@ -153,4 +155,4 @@ For local tools, the engine API is published on the host's loopback, port `DFE_E
 Related:
 
 - The embedded HyperDX fork: the dfe-hyperdx repo, `docs/fork/`.
-- RBAC and sign-in: [control-plane/rbac-sign-in.md](control-plane/rbac-sign-in.md).
+- RBAC and sign-in: [control-plane/rbac-sign-in.md](control-plane/rbac-sign-in.md) and [control-plane/rbac-first-login.md](control-plane/rbac-first-login.md).

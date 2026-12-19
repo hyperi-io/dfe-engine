@@ -12,7 +12,7 @@ dfe-engine is the source of truth for the HTTP API contract and the RBAC scope c
 uv run python scripts/generate_openapi.py
 ```
 
-The Prism mock, the contract test (`tests/unit/test_openapi_spec_committed.py`) and dfe-ui's `openapi-typescript` generation read the committed files. A change to the Python API alone does not start the sync: commit the regenerated specs with the code change. [ui-api-guide.md](ui-api-guide.md) covers the local mock.
+The Prism mock, the contract test (`tests/unit/test_openapi_spec_committed.py`) and dfe-ui's `openapi-typescript` generation read the committed files. A change to the Python API alone does not start the sync: commit the regenerated specs with the code change. The local mock is in the [UI API guide](ui-api-guide.md).
 
 ## The sync workflow
 
