@@ -2025,7 +2025,9 @@ class GitopsSettings(BaseModel):
     branch: str = Field(default="main", description="Branch to commit/push")
     local_path: str = Field(default="", description="Working clone path")
     push: bool = Field(default=True, description="Push after commit")
-    username: str = Field(default="", description="HTTPS push username")
+    username: str = Field(
+        default="", description="HTTPS push username, x-access-token when empty and a token is set"
+    )
     token: str = Field(default="", description="HTTPS push token/password")
     author_name: str = Field(default="dfe-engine", description="Commit author name")
     author_email: str = Field(default="dfe-engine@hyperi.io", description="Commit author email")
