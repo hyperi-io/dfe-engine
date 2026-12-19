@@ -265,8 +265,11 @@ class _RecordingForge:
 
 
 class _Store:
-    def save_deploy(self, result, source) -> None:
-        return None
+    def __init__(self) -> None:
+        self.saved: list[tuple[bool, bool | None]] = []
+
+    def save_deploy(self, result, source, *, deployed: bool | None = None) -> None:
+        self.saved.append((result.applied, deployed))
 
 
 GHOST = "dfe-fetcher-ghost-values"
@@ -313,14 +316,14 @@ class TestAMergedReviewsOverlaysCommitToMain:
         app.state.forge = forge
         return gc, forge, _registries["source"]
 
-    def _reconcile(self, app, registry, follows_review: MergedReview | None):
+    def _reconcile(self, app, registry, follows_review: MergedReview | None, store=None):
         """The apps reconcile a source deploy ends in, run as the converge runs it."""
         from dfe_engine.api.v1 import sources as sources_module
         from dfe_engine.auth.models import AuthContext
         from dfe_engine.source.deployment import SchemaDeployResult
 
         return sources_module._record_source_deploy(
-            _Store(),  # ty: ignore[invalid-argument-type]  # a stand-in carrying only the call this path makes
+            store or _Store(),  # ty: ignore[invalid-argument-type]  # a stand-in carrying only the call this path makes
             SchemaDeployResult(
                 source_name="crates", version="1.0.0", dry_run=False, applied=True, create_table=""
             ),
@@ -333,6 +336,45 @@ class TestAMergedReviewsOverlaysCommitToMain:
             ReviewRouting(),
             follows_review=follows_review,
         )
+
+    def test_the_record_reads_applied_only_once_the_apps_reconcile(
+        self, client, app, admin_headers, tmp_path
+    ):
+        # A reader polling for applied must not see it before the overlays land.
+        _gc, _forge, registry = self._held_deploy_merged(client, app, admin_headers, tmp_path)
+        store = _Store()
+
+        self._reconcile(app, registry, MERGED, store)
+
+        assert store.saved == [(False, True)]
+
+    def test_the_converge_commits_drift_from_a_direct_write_and_opens_no_review(
+        self, client, app, admin_headers, tmp_path
+    ):
+        # An overlay out of step with main and no merged deploy pending: a home-org
+        # recompile in production+team leaves exactly this behind.
+        import asyncio
+
+        from dfe_engine.api.v1 import sources as sources_module
+
+        gc, forge, _registry = self._held_deploy_merged(client, app, admin_headers, tmp_path)
+        before = gc.head_revision()
+
+        outcome = asyncio.run(
+            sources_module._converge_derived_drift(
+                app, Request({"type": "http", "app": app, "headers": []}), _registry
+            )
+        )
+
+        assert "dfe-receiver/main: sync routing" in outcome
+        assert forge.heads == []
+        assert _rules(gc) == ["crates"]
+        commits = _commits_since(gc, before)
+        assert commits
+        for message in commits:
+            assert any(
+                line.startswith("DFE-Follows-Review: main@") for line in message.splitlines()
+            )
 
     def test_the_converge_commits_every_overlay_to_main_and_opens_no_review(
         self, client, app, admin_headers, tmp_path

@@ -2732,10 +2732,12 @@ class MergedDeploysPass:
     Attributes:
         deployed: ``source@version`` for each deploy the pass ran.
         errors: ``source@version: reason`` for each deploy that failed, which the trigger runs again.
+        drift: The derived overlay writes the pass made to bring the apps in step with main.
     """
 
     deployed: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    drift: list[str] = field(default_factory=list)
 
 
 def merged_deploys(registry: Any, store: SourceDeploymentStore) -> list[tuple[str, str]]:
@@ -2792,7 +2794,35 @@ async def converge_merged_deploys(app: Any) -> MergedDeploysPass:
             continue
         logger.info("merged source deploy applied", source=name, version=version)
         outcome.deployed.append(label)
+    outcome.drift = await _converge_derived_drift(app, request, registry)
     return outcome
+
+
+async def _converge_derived_drift(app: Any, request: Request, registry: Any) -> list[str]:
+    """Bring the derived overlays in step with main, committing any change directly.
+
+    A direct write such as the home org's recompiles the tenancy, and in production+team
+    that recompile would wait on a review nothing merges. Derived config takes no review,
+    so this pass commits it citing main's head. An unchanged overlay is no commit.
+    """
+    gc = getattr(app.state, "gitcrud", None)
+    if gc is None:
+        return []
+    head = await run_blocking(gc.head_revision)
+    apps = await run_blocking(
+        functools.partial(
+            reconcile_derived_apps,
+            request,
+            _CONVERGE_ACTOR,
+            registry,
+            follows_review=MergedReview("main", head[:12] if head else "unborn"),
+        )
+    )
+    if apps.error is not None:
+        logger.warning("derived drift not converged", error=apps.error)
+    elif apps.changes:
+        logger.info("derived drift converged", changes=apps.changes)
+    return list(apps.changes)
 
 
 def _topics_not_created(name: str, failed: list[tuple[str, str]]) -> ProblemError:
@@ -2930,7 +2960,13 @@ def _record_source_deploy(
     is not written again, since that write would go to review too. ``follows_review``
     is the converge's, as :func:`reconcile_derived_apps` takes it.
     """
-    store.save_deploy(deploy_result, source)
+    # Applied waits for the caller's save after the apps reconcile: a reader polling it
+    # would otherwise act on overlays that haven't landed.
+    store.save_deploy(
+        deploy_result.model_copy(update={"applied": False}),
+        source,
+        deployed=deploy_result.applied,
+    )
     if source.deployed_version != version_id:
         try:
             registry.set_deployed_version(
