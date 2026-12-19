@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 
 import route_map
+from fastapi import FastAPI
 
 from dfe_engine.api.app import create_app
 from dfe_engine.api.e2e_docs import build_e2e_spec
@@ -63,15 +64,20 @@ def _spec_version(reported: str) -> str:
     )
 
 
-def product_spec() -> dict:
-    """The product spec, stamped with the release version, as the committed file holds it."""
+def product_app() -> FastAPI:
+    """The app the product spec describes, with every operation a deployment can switch on."""
     # Schema export only -- avoid production posture guard on dev JWT placeholder.
     os.environ["DFE_ENGINE_ENV"] = "dev"
     # The spec describes every operation a deployment can switch on, sigma included.
     settings = load_settings().model_copy(
         update={"e2e_server": False, "sigma": SigmaSettings(enabled=True)}
     )
-    app = create_app(settings=settings)
+    return create_app(settings=settings)
+
+
+def product_spec(app: FastAPI | None = None) -> dict:
+    """The product spec, stamped with the release version, as the committed file holds it."""
+    app = app or product_app()
 
     # Health probes are excluded from the schema at their include
     # (include_in_schema=False in app.py). Nothing to strip here. Clear any
@@ -87,7 +93,8 @@ def product_spec() -> dict:
 
 def main() -> None:
     """Write both specs and the route map."""
-    spec = product_spec()
+    app = product_app()
+    spec = product_spec(app)
     version = spec["info"]["version"]
     _dump(SPEC_FILE, spec)
     print(f"OpenAPI spec written to {SPEC_FILE} ({len(spec.get('paths', {}))} paths, v{version})")
@@ -97,7 +104,9 @@ def main() -> None:
     print(f"E2E OpenAPI spec written to {E2E_SPEC_FILE} ({len(e2e_spec.get('paths', {}))} paths)")
 
     try:
-        print(f"Route map written to {route_map.write(spec)}")
+        print(
+            f"Route map written to {route_map.write(spec, route_map.unlisted_operations(app, spec))}"
+        )
     except route_map.RouteMapError as exc:
         raise SystemExit(f"route map refused, fix scripts/route-plan.toml:\n{exc}") from exc
 
