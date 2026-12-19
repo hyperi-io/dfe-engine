@@ -29,8 +29,8 @@ PUBLIC_REST = TlsException(
 # GHCR answers a blob request with a redirect to this host.
 GHCR_BLOB_ORIGIN = "https://pkg-containers.githubusercontent.com"
 
-# Hosts an operator's forge and registry settings default to, which can't do cnsa2.
-_PUBLIC_HOSTS = frozenset({"github.com", "api.github.com", "ghcr.io"})
+# Public forge and registry hosts, which can't do cnsa2.
+_PUBLIC_HOSTS = frozenset({"github.com", "api.github.com", "gitlab.com", "ghcr.io"})
 
 # ClickHouse Cloud's certificate chain and key exchange are both outside cnsa2.
 _PUBLIC_DOMAINS = (".clickhouse.cloud",)
@@ -96,9 +96,9 @@ class OutboundTls:
     def for_host(self, host: str) -> OutboundTls:
         """Return this posture with ``public-rest`` where ``host`` is a public service's.
 
-        The public services are GitHub's git host, API and registry, and ClickHouse Cloud.
-        An exception the operator set for the connection is kept, and so is a ``public-web``
-        profile, which already takes what ``public-rest`` adds.
+        The public services are GitHub's git host, API and registry, gitlab.com, and
+        ClickHouse Cloud. An exception the operator set for the connection is kept, and so is
+        a ``public-web`` profile, which already takes what ``public-rest`` adds.
 
         Args:
             host: The host the connection is made to.
