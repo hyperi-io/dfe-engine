@@ -3,8 +3,7 @@
 # app's own routes. One row per operation the engine serves: `old` is today's method and
 # path, `new` the method and path it moves to, `verb` the action a GET there declares.
 # status: moved | merged | unchanged | frozen | decide | removed. `note` names an entry
-# in [notes]: the question a decide row waits on, or what a row's move means. `hidden`
-# keeps a frozen row out of the CLI.
+# in [notes]: the question a decide row waits on, or what a row's move means.
 
 routes = [
   { old = "GET /api/v1/alerts/destinations", status = "decide", note = "alert-destinations" },
@@ -269,36 +268,36 @@ routes = [
   { old = "GET /api/v1/services/{service}/{instance}", status = "decide", note = "services-overlap" },
   { old = "PUT /api/v1/services/{service}/{instance}", status = "decide", note = "services-overlap" },
   { old = "POST /api/v1/services/{service}/{instance}/validate", status = "decide", note = "services-overlap" },
-  { old = "GET /api/v1/sigma/bindings", status = "frozen", note = "sigma", hidden = true },
-  { old = "DELETE /api/v1/sigma/bindings/{rule_id}", status = "frozen", note = "sigma", hidden = true },
-  { old = "GET /api/v1/sigma/bindings/{rule_id}", status = "frozen", note = "sigma", hidden = true },
-  { old = "GET /api/v1/sigma/catalogue", status = "frozen", note = "sigma", hidden = true },
-  { old = "DELETE /api/v1/sigma/catalogue/{rule_id}", status = "frozen", note = "sigma", hidden = true },
-  { old = "GET /api/v1/sigma/catalogue/{rule_id}", status = "frozen", note = "sigma", hidden = true },
-  { old = "PUT /api/v1/sigma/catalogue/{rule_id}", status = "frozen", note = "sigma", hidden = true },
-  { old = "POST /api/v1/sigma/catalogue/{rule_id}/adopt", status = "frozen", note = "sigma", hidden = true },
-  { old = "POST /api/v1/sigma/catalogue/{rule_id}/deselect", status = "frozen", note = "sigma", hidden = true },
-  { old = "POST /api/v1/sigma/catalogue/{rule_id}/select", status = "frozen", note = "sigma", hidden = true },
-  { old = "GET /api/v1/sigma/logsource", status = "frozen", note = "sigma", hidden = true },
-  { old = "GET /api/v1/sigma/mappings/{source_name}", status = "frozen", note = "sigma", hidden = true },
-  { old = "POST /api/v1/sigma/propagate", status = "frozen", note = "sigma", hidden = true },
-  { old = "GET /api/v1/sigma/propagations/{task_id}", status = "frozen", note = "sigma", hidden = true },
-  { old = "GET /api/v1/sigma/providers", status = "frozen", note = "sigma", hidden = true },
-  { old = "POST /api/v1/sigma/providers", status = "frozen", note = "sigma", hidden = true },
-  { old = "DELETE /api/v1/sigma/providers/{name}", status = "frozen", note = "sigma", hidden = true },
-  { old = "GET /api/v1/sigma/providers/{name}", status = "frozen", note = "sigma", hidden = true },
-  { old = "PUT /api/v1/sigma/providers/{name}", status = "frozen", note = "sigma", hidden = true },
-  { old = "POST /api/v1/sigma/providers/{name}/disable", status = "frozen", note = "sigma", hidden = true },
-  { old = "POST /api/v1/sigma/providers/{name}/enable", status = "frozen", note = "sigma", hidden = true },
-  { old = "POST /api/v1/sigma/providers/{name}/sync", status = "frozen", note = "sigma", hidden = true },
-  { old = "GET /api/v1/sigma/selected", status = "frozen", note = "sigma", hidden = true },
-  { old = "GET /api/v1/sigma/syncs/{task_id}", status = "frozen", note = "sigma", hidden = true },
-  { old = "GET /api/v1/sigma/views", status = "frozen", note = "sigma", hidden = true },
-  { old = "POST /api/v1/sigma/views", status = "frozen", note = "sigma", hidden = true },
-  { old = "DELETE /api/v1/sigma/views/{source_name}", status = "frozen", note = "sigma", hidden = true },
-  { old = "GET /api/v1/sigma/views/{source_name}", status = "frozen", note = "sigma", hidden = true },
-  { old = "POST /api/v1/sigma/views/{source_name}", status = "frozen", note = "sigma", hidden = true },
-  { old = "PUT /api/v1/sigma/views/{source_name}", status = "frozen", note = "sigma", hidden = true },
+  { old = "GET /api/v1/sigma/bindings", status = "frozen", note = "sigma" },
+  { old = "DELETE /api/v1/sigma/bindings/{rule_id}", status = "frozen", note = "sigma" },
+  { old = "GET /api/v1/sigma/bindings/{rule_id}", status = "frozen", note = "sigma" },
+  { old = "GET /api/v1/sigma/catalogue", status = "frozen", note = "sigma" },
+  { old = "DELETE /api/v1/sigma/catalogue/{rule_id}", status = "frozen", note = "sigma" },
+  { old = "GET /api/v1/sigma/catalogue/{rule_id}", status = "frozen", note = "sigma" },
+  { old = "PUT /api/v1/sigma/catalogue/{rule_id}", status = "frozen", note = "sigma" },
+  { old = "POST /api/v1/sigma/catalogue/{rule_id}/adopt", status = "frozen", note = "sigma" },
+  { old = "POST /api/v1/sigma/catalogue/{rule_id}/deselect", status = "frozen", note = "sigma" },
+  { old = "POST /api/v1/sigma/catalogue/{rule_id}/select", status = "frozen", note = "sigma" },
+  { old = "GET /api/v1/sigma/logsource", status = "frozen", note = "sigma" },
+  { old = "GET /api/v1/sigma/mappings/{source_name}", status = "frozen", note = "sigma" },
+  { old = "POST /api/v1/sigma/propagate", status = "frozen", note = "sigma" },
+  { old = "GET /api/v1/sigma/propagations/{task_id}", status = "frozen", note = "sigma" },
+  { old = "GET /api/v1/sigma/providers", status = "frozen", note = "sigma" },
+  { old = "POST /api/v1/sigma/providers", status = "frozen", note = "sigma" },
+  { old = "DELETE /api/v1/sigma/providers/{name}", status = "frozen", note = "sigma" },
+  { old = "GET /api/v1/sigma/providers/{name}", status = "frozen", note = "sigma" },
+  { old = "PUT /api/v1/sigma/providers/{name}", status = "frozen", note = "sigma" },
+  { old = "POST /api/v1/sigma/providers/{name}/disable", status = "frozen", note = "sigma" },
+  { old = "POST /api/v1/sigma/providers/{name}/enable", status = "frozen", note = "sigma" },
+  { old = "POST /api/v1/sigma/providers/{name}/sync", status = "frozen", note = "sigma" },
+  { old = "GET /api/v1/sigma/selected", status = "frozen", note = "sigma" },
+  { old = "GET /api/v1/sigma/syncs/{task_id}", status = "frozen", note = "sigma" },
+  { old = "GET /api/v1/sigma/views", status = "frozen", note = "sigma" },
+  { old = "POST /api/v1/sigma/views", status = "frozen", note = "sigma" },
+  { old = "DELETE /api/v1/sigma/views/{source_name}", status = "frozen", note = "sigma" },
+  { old = "GET /api/v1/sigma/views/{source_name}", status = "frozen", note = "sigma" },
+  { old = "POST /api/v1/sigma/views/{source_name}", status = "frozen", note = "sigma" },
+  { old = "PUT /api/v1/sigma/views/{source_name}", status = "frozen", note = "sigma" },
   { old = "GET /api/v1/sources", status = "unchanged" },
   { old = "POST /api/v1/sources", new = "PUT /api/v1/sources/{source}", status = "merged", note = "apply-creates" },
   { old = "POST /api/v1/sources/bulk", status = "unchanged" },
@@ -352,8 +351,8 @@ routes = [
 ]
 
 [notes]
-protocol = "Protocol surface: token issue, OIDC or SCIM (RFC 7644) fixes its shape."
-sigma = "Inert for 2.2.1 and hidden from the CLI and MCP. Placed when sigma returns."
+protocol = "Protocol surface: token issue, OIDC or SCIM (RFC 7644) fixes its format."
+sigma = "Inert for 2.2.1. The routes mount only when `sigma.enabled` is on, and the CLI builds from the default settings, so it has no sigma commands until then. Placed when sigma returns."
 apply-creates = "One PUT creates (`If-None-Match: *`) and replaces (`If-Match`)."
 patch-apply = "PATCH folds into the apply, which takes the whole desired state."
 validate-dry-run = "Validation is the apply with `dry_run=true`."
