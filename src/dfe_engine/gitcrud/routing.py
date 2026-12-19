@@ -14,7 +14,8 @@ hatch: a governed write must not land straight on the deploy repo's main
 before the write: when the gate refuses, the write is committed to a short-lived
 branch and a review PR is opened through the forge interface. If no forge is
 configured it HARD-FAILS (never main). Dev / solo / effective auto-merge commit
-straight to main.
+straight to main. In production+team, only a write the engine compiles from what a
+merged review changed (:class:`MergedReview`) commits to main.
 """
 
 import re
@@ -26,7 +27,7 @@ from typing import TYPE_CHECKING, Protocol
 from scalo.logger import logger
 
 from .auto_merge import apply_auto_merge, gate, resolve_state
-from .commit_policy import resolve_mode
+from .commit_policy import resolve_mode, validate_name, validate_resource_path
 
 if TYPE_CHECKING:
     from dfe_engine.settings import DFESettings
@@ -99,6 +100,39 @@ class ReviewRouting:
         return self.pr_urls[0] if self.pr_urls else None
 
 
+@dataclass(frozen=True, slots=True)
+class MergedReview:
+    """A review that merged to main, cited by each write the engine compiles from its change.
+
+    The engine builds one from what main records, never from request input, so an
+    operator's write can't claim one.
+
+    Attributes:
+        resource: What the review changed, such as ``sources/fw-logs``.
+        version: The version main records for it.
+
+    Raises:
+        ResourceNameError: Either field holds anything a resource name can't, so
+            neither can add a line to a commit message.
+    """
+
+    resource: str
+    version: str
+
+    def __post_init__(self) -> None:
+        validate_resource_path(self.resource)
+        validate_name(self.version)
+
+    def __str__(self) -> str:
+        """``sources/fw-logs@1.0.0``."""
+        return f"{self.resource}@{self.version}"
+
+    @property
+    def trailer(self) -> dict[str, str]:
+        """The commit trailer naming the review a write follows."""
+        return {"DFE-Follows-Review": str(self)}
+
+
 def pr_branch_name(rbac_class: str, resource: str, request_id: str) -> str:
     """``dfe/<class>/<slug>/<request-id>`` -- a safe, unique review-branch name."""
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", resource).strip("-") or "resource"
@@ -120,6 +154,7 @@ def route_write(
     write: Callable[[str], _Published],
     protected: bool = False,
     request_id: str = "",
+    follows_review: bool = False,
 ) -> WriteOutcome:
     """Resolve direct-vs-PR, then perform the write on the chosen target.
 
@@ -128,6 +163,10 @@ def route_write(
     must return an object exposing ``changed`` + ``commit_sha`` (PublishResult or
     InvokeResult). Enforcement is scoped to the auto-merge gate refusal (team +
     production). Every other posture keeps its current direct-to-main behaviour.
+
+    ``follows_review`` is True only for a write the engine compiles from what a
+    merged review changed. In production+team it commits to main rather than
+    opening a second review, unless the write is protected or governance-class.
     """
     state = resolve_state(gc, environment=environment, mode=mode)
     resolved = resolve_mode(
@@ -140,7 +179,11 @@ def route_write(
     # sanctioned there), False only in production+team -- the posture this guard
     # exists for. Route to a PR ONLY when the gate refuses AND the change would
     # otherwise have gone direct to main.
-    if resolved != "pr" or state.allowed:
+    held = resolved == "pr" and not state.allowed
+    # Following a merged review lifts the production posture's PR, never a protected
+    # or governance write's.
+    lifted = held and follows_review and not protected and rbac_class != "governance"
+    if not held or lifted:
         res = write("")
         auto_merged = False
         if res.changed:
@@ -153,6 +196,13 @@ def route_write(
                 resource=resource,
                 commit_sha=res.commit_sha,
             )
+            if lifted:
+                logger.info(
+                    "production+team write committed to main: it follows a merged review",
+                    actor=actor,
+                    resource=resource,
+                    commit=res.commit_sha,
+                )
         return WriteOutcome(changed=res.changed, commit_sha=res.commit_sha, auto_merged=auto_merged)
 
     # Production + team: refuse direct-to-main. Route to a review branch + PR.
