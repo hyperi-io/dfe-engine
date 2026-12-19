@@ -185,6 +185,7 @@ POST   /api/v1/sources                  # Create source (flat write body; views/
 GET    /api/v1/sources/catalogue        # Sources DFE ships ready to create, each saying whether the deployed transform ships its variant, omitting entries already stored unless include_stored is set (filter: intake, search, tags, engine)
 GET    /api/v1/sources/catalogue-tags   # Directories under catalogue/ (id, display name, description), plus untagged for files in the catalogue root (filter: name prefix)
 POST   /api/v1/sources/from-catalogue   # Create sources from catalogue entries, at most 50 in one request
+GET    /api/v1/sources/reserved-names   # Table names the core schema owns, which a source may not take (a save named for one is a 409 conflict)
 GET    /api/v1/sources/{name}           # Get source (deployed-version accessors + state + enabled)
 GET    /api/v1/sources/{name}/versions/{version}  # One immutable version snapshot
 GET    /api/v1/sources/{name}/columns   # Composed schema columns for a version

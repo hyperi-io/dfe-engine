@@ -10,11 +10,11 @@ One row per operation the engine serves today. **New** is where it goes, and its
 |---|---|---|
 | moved | 88 | A new path, method or both |
 | merged into | 10 | Folded into the operation **New** names |
-| unchanged | 44 | Same method and path |
+| unchanged | 45 | Same method and path |
 | frozen | 57 | Kept as it is |
 | decide | 142 | Not placed yet: see its question |
 | removed | 0 | Gone, with nothing in its place |
-| total | 341 | |
+| total | 342 | |
 
 ## Questions
 
@@ -202,6 +202,7 @@ One row per operation the engine serves today. **New** is where it goes, and its
 | `POST /api/v1/sources/from-catalogue` | `POST /api/v1/sources/from-catalogue` | `sources.from-catalogue` | `dfe sources from-catalogue` | `dfe_sources_from_catalogue` | unchanged | ui 2 |  |
 | `POST /api/v1/sources/import` | `POST /api/v1/sources/import` | `sources.import` | `dfe sources import` | `dfe_sources_import` | unchanged | 0 |  |
 | `POST /api/v1/sources/reconcile-apps` | `POST /api/v1/sources/reconcile-apps` | `sources.reconcile-apps` | `dfe sources reconcile-apps` | `dfe_sources_reconcile_apps` | unchanged | 0 |  |
+| `GET /api/v1/sources/reserved-names` | `GET /api/v1/sources/reserved-names` | `sources.reserved-names` | `dfe sources reserved-names` | `dfe_sources_reserved_names` | unchanged | 0 |  |
 | `POST /api/v1/sources/seed` | `POST /api/v1/sources/seed` | `sources.seed` | `dfe sources seed` | `dfe_sources_seed` | unchanged | ui 2 |  |
 | `DELETE /api/v1/sources/{name}` | `DELETE /api/v1/sources/{source}` | `sources.delete` | `dfe sources delete` | `dfe_sources_delete` | moved | ui 8, infra 2, docker 1 | Same URL: the path parameter is renamed. |
 | `GET /api/v1/sources/{name}` | `GET /api/v1/sources/{source}` | `sources.get` | `dfe sources get` | `dfe_sources_get` | moved | ui 8, infra 2, docker 1 | Same URL: the path parameter is renamed. |
