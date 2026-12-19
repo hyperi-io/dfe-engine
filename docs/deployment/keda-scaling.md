@@ -4,6 +4,8 @@ Every KEDA-scaled app scales on CPU. The ingest apps scale on scalo ScalingPress
 
 ## What DFE scales
 
+KEDA scales the apps and the Strimzi brokers. Everything else is sized, scaled by hand or left to the platform:
+
 | Component | Scales out | Scales in |
 |---|---|---|
 | DFE apps | KEDA, on CPU and ScalingPressure | KEDA, at the scalo-service scale-down pace |
@@ -18,7 +20,7 @@ scalo-service paces that HPA's scale-down. It waits out a 300 second stabilisati
 
 On Strimzi, KEDA scales the broker KafkaNodePool on consumer lag in each landing source's transform group, from `kafka.replicas` up to `kafka.autoscaling.maxBrokers` (dfe-infra `helm/charts/kafka/templates/kafka-autoscaler.yaml`). It's on by default and renders once a landing source is declared. A change to the pool's replica count fires Strimzi's Cruise Control autoRebalance, which moves partitions onto an added broker and off a leaving one before Strimzi removes it (`kafka.yaml`, `kafka-rebalance-templates.yaml`).
 
-Broker scale-in is a human decision. Brokers KEDA adds stay until someone sets `kafka.autoscaling.scaleIn.enabled`, which then applies an 1800 second stabilisation window (dfe-infra `helm/charts/kafka/values.yaml`). The [broker autoscaling guide](https://github.com/hyperi-io/dfe-infra/blob/main/docs/deployment/kafka/autoscaling.md) covers the triggers and what has to hold before a scale-in.
+Broker scale-in is a human decision. Brokers KEDA adds stay until someone sets `kafka.autoscaling.scaleIn.enabled`, which then applies an 1800 second stabilisation window (dfe-infra `helm/charts/kafka/values.yaml`). The triggers and what has to hold before a scale-in are in the [broker autoscaling guide](https://github.com/hyperi-io/dfe-infra/blob/main/docs/deployment/kafka/autoscaling.md).
 
 The broker autoscaler renders for `kafka.provider: strimzi` alone, so Redpanda brokers are sized by hand. Redpanda's guidance is to keep Kubernetes autoscalers off its brokers ([scaling Redpanda](https://docs.redpanda.com/streaming/current/manage/kubernetes/k-scale-redpanda/)) and to decommission one broker at a time ([decommissioning brokers](https://docs.redpanda.com/streaming/current/manage/kubernetes/k-decommission-brokers/)).
 
@@ -56,6 +58,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -79,6 +83,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -90,17 +95,17 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L4 Detail -- KEDA triggers
   accDescr: metrics-server feeds the CPU trigger on every app. The scaling_pressure gauge rows in otel_metrics_gauge feed dfe-keda-shim, which serves the pressure on the ingest apps. KEDA's ScaledObject takes the higher of the two and sets the app Deployment's replicas.
 
   subgraph signals["Signals"]
-    direction LR
+    direction TB
     ms["<b>metrics-server</b>"]
     gauge[("<b>otel_metrics_gauge</b>")]
   end
   subgraph triggers["Triggers"]
-    direction LR
+    direction TB
     cpu["<b>CPU trigger</b><br/><span>every app</span>"]
     shim["<b>dfe-keda-shim</b>"]
   end
@@ -132,28 +137,28 @@ flowchart TB
 
 *Figure 1. L4 Detail -- KEDA triggers.* Up: [Deployment](README.md).
 
+## Reading the gauge
+
 scalo registers the composite as a bare `scaling_pressure` gauge. An app emits it under that name, or as `<namespace>_scaling_pressure` when its deployment sets a metrics namespace. The shim reads every series of the gauge for one service and returns the hottest:
 
-| Part | Rule |
-|---|---|
-| Name | The bare `scaling_pressure`, plus any name ending in `_scaling_pressure`, whatever its prefix. A name that ends in `scaling_pressure` without the underscore separator does not match. |
-| Service | `ServiceName` is the app instance, matched exactly. |
-| Series | One metric name, one attribute set and one pod. A push over OTLP names the pod in the resource (`service.instance.id`), a Prometheus scrape names it in the data-point attributes, and rows that name no pod share one series. |
-| Reduction | Each series is averaged over a 120s window, then the MAX across series is returned, so the hottest pod sets the value. The window is two of scalo's 60s export intervals, so every live pod has a reading in it. Averaging the pods together would report a busy pod and an idle one as one lukewarm number. |
+- Name: the bare `scaling_pressure` and any name ending in `_scaling_pressure`, whatever its prefix. A name ending in `scaling_pressure` with no underscore separator doesn't match.
+- Service: `ServiceName` is the app instance, matched exactly.
+- Series: one metric name, one attribute set and one pod. A push over OTLP names the pod in the resource (`service.instance.id`). A Prometheus scrape names it in the data-point attributes. Rows that name no pod share one series.
+- Reduction: each series is averaged over a 120s window, then the MAX across series is returned, so the hottest pod sets the value. The window is two of scalo's 60s export intervals, so every live pod has a reading in it. Averaging the pods together would report a busy pod and an idle one as one lukewarm number.
 
 With no matching rows the query answers 0. That is a successful answer, so it replaces the cached value rather than holding it, and the CPU trigger sets the replica count. A failed query (ClickHouse unreachable, a timeout, a bad query) alone returns the last-good value, or the `cold_hold` of 0 when there is none yet.
 
+## Shim queries
+
 The charts' pressure trigger polls `GET /keda/pressure?service=<app>` (dfe-infra `argocd/values/apps/_fragments/pressure-trigger.yaml`), the alias for the `pressure` query of the generic `GET /q/{name}` route, and `/keda/hunt-backlog` is the alias for `backlog`. Its built-in queries are in `src/dfe_engine/keda_shim/queries.yaml`, and a YAML file at `DFE_ENGINE_KEDA_SHIM_QUERY_CONFIG` is deep-merged over them, so a changed query or a new signal is a config edit with no rebuild. A list in the override replaces the built-in list. Each query takes these keys:
 
-| Key | Meaning |
-|---|---|
-| `database` | `otel`, `data` or a literal name. `otel` and `data` both resolve to the engine's data database, which replaces `__DB__` in the SQL |
-| `sql` or `builtin` | The ClickHouse SQL, or a named query in code: `hunt_backlog` is `schedule.due_query` |
-| `params`, `binds` | Request parameters and fixed values, bound as ClickHouse parameters and never interpolated |
-| `result_field` | The column of row 0 that holds the value, 0 by default |
-| `clamp_min`, `clamp_max` | The band the value is clamped into |
-| `cold_hold` | The value on a failure with no cached last-good, 0 by default |
-| `timeout_seconds` | ClickHouse `max_execution_time` |
+- `database`: `otel`, `data` or a literal name. `otel` and `data` both resolve to the engine's data database, which replaces `__DB__` in the SQL.
+- `sql` or `builtin`: the ClickHouse SQL, or a named query in code. `hunt_backlog` is `schedule.due_query`.
+- `params`, `binds`: request parameters and fixed values, bound as ClickHouse parameters and never interpolated.
+- `result_field`: the column of row 0 that holds the value, 0 by default.
+- `clamp_min`, `clamp_max`: the band the value is clamped into.
+- `cold_hold`: the value on a failure with no cached last-good, 0 by default.
+- `timeout_seconds`: ClickHouse `max_execution_time`.
 
 The rule lives in `src/dfe_engine/scaling_pressure.py` and is substituted into both query catalogues (the shim's and the app-management reader's), so the autoscaler and the console match the same rows. The reader matches any prefix, so no app has to rename its gauge.
 
@@ -165,29 +170,35 @@ The docs site fills the table below from the dfe-infra chart renders at the stac
 
 <!-- dfe-keda-table -->
 | App | KEDA | Triggers by default |
-|-----|------|---------------------|
-| dfe-receiver / dfe-loader | on | CPU ~70% and scalo ScalingPressure (shim, target 70) |
-| dfe-archiver, dfe-transform-elastic / vrl / vector | on | CPU ~70%, plus ScalingPressure on the single and scale profiles |
+| --- | --- | --- |
+| dfe-receiver / dfe-loader | on | CPU ~70%, ScalingPressure on single and scale |
+| dfe-archiver, dfe-transform-elastic / vrl / vector | on | CPU ~70%, ScalingPressure on single and scale |
 | dfe-ui | on | CPU ~70% |
 <!-- /dfe-keda-table -->
+
+ScalingPressure is read through the shim, with a target of 70.
 
 Apps that never autoscale:
 
 | App | KEDA | Triggers by default |
-|-----|------|---------------------|
-| dfe-engine | off - control-plane singleton, always one pod | - |
-| dfe-fetcher | off - one pod per fetcher config. The deployer turns KEDA on in that config's values, and solely for a source with a fetch that supports competing consumers | CPU ~70% once turned on |
-| dfe-hunt-runner | off - one static pod | BETA, `huntRunner.autoscaling.enabled`: due-hunt backlog via the shim (`metrics-api`, `AverageValue`). Keep it off while it is a beta: the engine and each running runner publish the schedule it reads, so a hunt changed through the API wakes a pod at `minReplicaCount: 0` - see [hunt-runner-scaling](../data-plane/hunt-runner-scaling.md) |
+| --- | --- | --- |
+| dfe-engine | off | - |
+| dfe-fetcher | off | CPU ~70% once turned on |
+| dfe-hunt-runner | off | Beta backlog trigger when enabled |
+
+- dfe-engine: a control-plane singleton, always one pod.
+- dfe-fetcher: one pod per fetcher config. The deployer turns KEDA on in that config's values, and solely for a source with a fetch that supports competing consumers.
+- dfe-hunt-runner: one static pod. The BETA `huntRunner.autoscaling.enabled` scales on the due-hunt backlog via the shim (`metrics-api`, `AverageValue`). Keep it off while it is a beta: the engine and each running runner publish the schedule it reads, so a hunt changed through the API wakes a pod at `minReplicaCount: 0`. See [hunt-runner-scaling](../data-plane/hunt-runner-scaling.md).
 
 Replica bounds come from dfe-infra `argocd/values/common.yaml` and the tier profile:
 
 | Tier | minReplicaCount | maxReplicaCount | Pressure target |
-|------|-----------------|-----------------|-----------------|
+| --- | ---: | ---: | ---: |
 | common default | 1 | 5 | 70 |
-| slim | 1 | 2 | 75 (unused, slim clears the trigger) |
+| slim | 1 | 2 | 75 |
 | single | 1 | 3 | 70 |
 | scale | 2 | 12 | 70 |
 
-No tier scales to zero.
+On slim the 75 target is unused, because slim clears the ScalingPressure trigger. No tier scales to zero.
 
 A per-app `keda.triggers` list is passed through verbatim and replaces the default triggers outright, CPU included. The engine never sets one by default: consumer-group lag rises when a downstream stage is broken as well, and more pods cannot help there.

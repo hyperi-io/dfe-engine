@@ -67,7 +67,15 @@ If the engine pod is down, running hunt-runner pods keep firing hunts. What you 
 
 Every worker and the shim must see the same coordination tables. On the scale tier's multi-node cluster behind a round-robin load balancer, a plain `ReplacingMergeTree` lands on one node, and workers connected to other nodes see an empty or absent table (`UNKNOWN_DATABASE`, missing leases). The schema phase therefore creates the coordination tables as `ReplicatedReplacingMergeTree` inside a Replicated database on every deployment, so lease, watermark and schedule state is shared across nodes (<https://github.com/hyperi-io/dfe-schemas/blob/main/docs/clickhouse-platform.md>).
 
-`schedule.publish_schedule(ch, db, specs)` is the only function that writes `hunt_schedule`. Its callers are the engine API (`StoredHuntSchedule` in `schedule_publish.py`), the runner (`runner_cli.py`), `dfe-hunt-runner materialise` and the phase smoother (`smoothing.py`). It is idempotent and diff-aware: it writes only the rows that differ from the table, so a hunt whose row is already right keeps its `updated` time and the smoother's cool-down, and it tombstones hunts that vanished from config. With smoothing on, an offset the smoother learned for a hunt whose interval is unchanged is kept. A ClickHouse the runner cannot reach leaves the publish owed, logged once and retried on each tick, and the runner keeps firing its hunts. A publish the engine cannot complete is logged once and retried every `hunts.runner_poll_seconds` until it lands, and the hunt change stands either way. A retry does not survive an engine restart, so a runner start repairs the table then.
+## Publishing the schedule
+
+`schedule.publish_schedule(ch, db, specs)` is the only function that writes `hunt_schedule`. Its callers are the engine API (`StoredHuntSchedule` in `schedule_publish.py`), the runner (`runner_cli.py`), `dfe-hunt-runner materialise` and the phase smoother (`smoothing.py`).
+
+- It is idempotent and diff-aware: it writes only the rows that differ from the table, so a hunt whose row is already right keeps its `updated` time and the smoother's cool-down, and it tombstones hunts that vanished from config.
+- With smoothing on, an offset the smoother learned for a hunt whose interval is unchanged is kept.
+- A ClickHouse the runner cannot reach leaves the publish owed, logged once and retried on each tick and the runner keeps firing its hunts.
+- A publish the engine cannot complete is logged once and retried every `hunts.runner_poll_seconds` until it lands and the hunt change stands either way.
+- A retry does not survive an engine restart so a runner start repairs the table then.
 
 ## The ScaledObject
 
@@ -90,6 +98,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -113,6 +123,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -124,7 +135,7 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L4 Detail -- Hunt runner autoscaling
   accDescr: The KEDA shim reads the due hunts from ClickHouse's hunt_schedule and coordination tables and serves the due count. KEDA's metrics-api trigger reads it and sets the hunt runner Deployment's replicas. On a failure the shim serves the last good value, or holds cold.
 
@@ -132,13 +143,13 @@ flowchart TB
     hs[("<b>hunt_schedule</b><br/><span>and hunt_lease, watermark, state</span>")]
   end
   subgraph SHIM["Shim"]
-    direction LR
+    direction TB
     shim["<b>dfe-keda-shim</b><br/><span>GET /keda/hunt-backlog</span>"]
     cache("<b>Last good value</b><br/><span>or cold_hold</span>")
     shim -.->|on failure| cache
   end
   subgraph KEDA["KEDA"]
-    direction LR
+    direction TB
     ko["<b>metrics-api trigger</b><br/><span>dfe-hunt-runner-scaler</span>"]
     hr["<b>dfe-hunt-runner</b><br/><span>replicas: N</span>"]
     ko -->|AverageValue| hr

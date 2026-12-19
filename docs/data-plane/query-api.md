@@ -14,8 +14,10 @@ A label-based query interface over ClickHouse parameterised views, with multi-te
 
 ### Supported Datasources
 
+The table lists each datasource, what it is and the wire format it returns.
+
 | Datasource | Description | Wire Format |
-|------------|-------------|-------------|
+| --- | --- | --- |
 | `clickhouse` | ClickHouse: parameterised views, and raw read-only queries | JSON |
 | `s3` | S3 bucket directory listing, on the raw route | JSON |
 | `minio` | MinIO (S3-compatible) listing, on the raw route | JSON |
@@ -118,6 +120,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -141,6 +145,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -152,7 +157,7 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L4 Detail -- Query routes
   accDescr: A client calls the query routes. A view execution goes to the ViewExecutor, which runs the view on ClickHouse. A raw query goes to a datasource adapter, which reads ClickHouse or lists S3, MinIO or a local directory.
 
@@ -161,13 +166,13 @@ flowchart TB
   api["<b>Query routes</b>"]
 
   subgraph handlers["Handlers"]
-    direction LR
+    direction TB
     executor["<b>ViewExecutor</b>"]
     adapters["<b>Datasource adapters</b>"]
   end
 
   subgraph stores["Stores"]
-    direction LR
+    direction TB
     ch[("<b>ClickHouse</b>")]
     storage[("<b>S3, MinIO or files</b>")]
   end
@@ -207,12 +212,15 @@ The executor looks each view up in the `ViewCatalog`, which discovers the views 
 All routes live under `/api/v1/queries`:
 
 | Route | Scope | Purpose |
-|---|---|---|
+| --- | --- | --- |
 | `GET /api/v1/queries/views` | `query:read` | list parameterized views (optional `?namespace=`) |
 | `GET /api/v1/queries/views/namespaces` | `query:read` | list view namespaces |
 | `GET /api/v1/queries/views/{label}` | `query:read` | one view definition with parameters |
 | `POST /api/v1/queries/views/{label}/execute` | `query:execute` | execute a parameterized view |
-| `POST /api/v1/queries/raw` | `raw_query:execute` | ad-hoc read-only query against a datasource adapter, as the engine's ClickHouse user |
+| `POST /api/v1/queries/raw` | `raw_query:execute` | ad-hoc read-only query against a datasource adapter |
+| `GET /api/v1/queries/cost-leaderboard` | `query:read` | top query-cost consumers (see [Sigma](sigma.md)) |
+
+The raw query runs as the engine's ClickHouse user.
 
 ### Execute a view
 
@@ -251,6 +259,9 @@ Response: JSON body (metadata embedded alongside rows, no custom headers)
 
 ### Request models
 
+<details>
+<summary>The request model types</summary>
+
 ```typescript
 interface ViewExecuteRequest {
   // View parameters (those the view declares are passed on)
@@ -270,7 +281,7 @@ interface RawQueryRequest {
 interface QueryOptions {
   // Pagination - offset-based
   limit?: number;      // 1-100000
-  offset?: number;     // >= 0, default 0; not combinable with after_key
+  offset?: number;     // >= 0, default 0; a positive offset is not combinable with after_key
 
   // Pagination - keyset-based
   order_by?: string;            // Column to order and page by
@@ -293,6 +304,8 @@ interface QueryOptions {
   store?: string;
 }
 ```
+
+</details>
 
 ### Query Response Metadata
 
@@ -321,130 +334,7 @@ interface QueryMetadata {
 
 ## Pagination
 
-The API pages two ways. Offset paging sends a growing offset, and keyset paging sends the last `order_by` value as the next `after_key`.
-
-```mermaid
----
-config:
-  theme: base
-  look: neo
-  fontFamily: Inter, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif
-  flowchart:
-    curve: linear
-    nodeSpacing: 40
-    rankSpacing: 64
-    padding: 18
-    wrappingWidth: 280
-    htmlLabels: true
-  elk:
-    preset: modelOrder
-  themeVariables:
-    fontSize: 15px
-    lineColor: "#64748B"
-    primaryTextColor: "#0F172A"
-    nodeBorder: "#334155"
-    clusterBorder: "#0072B2"
-    edgeLabelBackground: "#FFFFFF"
-  themeCSS: >-
-    p{margin:0}
-    .node[data-look] rect,.node[data-look] path,.node[data-look] polygon,.node[data-look] .outer-path{filter:drop-shadow(0 1px 2px rgba(15,23,42,.10)) drop-shadow(0 6px 14px rgba(15,23,42,.10))}
-    .node rect{rx:10px;ry:10px}
-    .cluster rect{rx:16px;ry:16px}
-    .node .label div{min-width:150px}
-    .node.decision .label div{min-width:0}
-    .cluster[data-look] rect{filter:none}
-    .nodeLabel{line-height:1.35}
-    .nodeLabel b{font-weight:600;font-size:15px;letter-spacing:-0.01em}
-    .nodeLabel span{font-size:12.5px;font-weight:400;color:#334155}
-    .cluster-label span.nodeLabel{display:inline-block;background:#FFFFFF;color:#0B2A3F;border:1.5px solid #0072B2;border-radius:999px;padding:2px 12px;font-size:11.5px;font-weight:700;letter-spacing:.09em;text-transform:uppercase}
-    .flowchart-link{stroke-width:1.75px}
-    .labelBkg{background:transparent!important}
-    span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
-    span.edgeLabel p{background:transparent!important}
-    .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
-    .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
-    .icon-shape p{background:transparent!important;color:#0F172A}
-    .ingest .label-icon{color:#0E8A7D}
-    .xform .label-icon{color:#7B4FB0}
-    .load .label-icon{color:#0072B2}
-    .bus .label-icon{color:#A8517F}
-    .store .label-icon{color:#00785A}
-    .ui .label-icon{color:#D9480F}
-    .ext .label-icon{color:#64748B}
----
-flowchart TB
-  accTitle: L4 Detail -- Offset and keyset paging
-  accDescr: Offset paging sends offset 0, then 100, then 200. Keyset paging sends no after_key for the first page, then the last order_by value of each page as the next page's after_key.
-
-  subgraph offset["Offset"]
-    direction LR
-    o1["<b>Page 1</b><br/><span>offset 0</span>"] --> o2["<b>Page 2</b><br/><span>offset 100</span>"] --> o3["<b>Page 3</b><br/><span>offset 200</span>"]
-  end
-
-  subgraph keyset["Keyset"]
-    direction LR
-    k1["<b>Page 1</b><br/><span>no after_key</span>"] --> k2["<b>Page 2</b><br/><span>after_key ts1</span>"] --> k3["<b>Page 3</b><br/><span>after_key ts2</span>"]
-  end
-
-  offset ~~~ keyset
-  class o1,o2,o3,k1,k2,k3 part
-  classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
-  classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
-  classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
-  classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
-  classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
-  classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
-  classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
-  classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
-  classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
-  classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
-  classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
-  style offset fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style keyset fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-```
-
-*Figure 3. L4 Detail -- Offset and keyset paging. ts1 and ts2 are the last `order_by` values of pages 1 and 2.* Up: [Data plane](README.md).
-
-### 1. Offset-Based Pagination
-
-Simple pagination using `limit` and `offset`. Best for small datasets.
-
-```json
-{
-  "options": {
-    "limit": 100,
-    "offset": 0
-  }
-}
-```
-
-The response has:
-
-- `has_more: true` if more rows available
-- `next_offset: 100` for next page
-
-### 2. Keyset Pagination
-
-Stable pagination on a sort key. Send `order_by` from the first page, then `after_key` set to the previous page's last `order_by` value.
-
-```json
-{
-  "options": {
-    "limit": 100,
-    "order_by": "timestamp",
-    "order_dir": "desc",
-    "after_key": "2024-01-15T12:00:00"
-  }
-}
-```
-
-The rules a keyset page follows:
-
-- `after_key` is a string or a number, compared as the `order_by` column's type. Send a timestamp as `2024-01-15T12:00:00`, with a fraction if the column has one. A cursor that does not parse as the column's type is refused with 400 `invalid_options`.
-- The key must be non-NULL: a row whose key is NULL is never returned.
-- Without a tiebreak the key must be unique: a row tying with the cursor is skipped. For a key that is not unique, add `tiebreak_by` (a unique, non-NULL second column) and send `after_tiebreak` with `after_key`.
-- `after_key` and `offset` cannot be combined.
-- A view that declares a `limit` parameter caps its rows before any outer paging, so `order_by`, `after_key` and `offset` on it are refused with 400. Page it with `limit` alone.
+The API pages by offset or by keyset. The rules, the paging diagram and the request bodies are in [query API pagination](query-api-pagination.md).
 
 ---
 
@@ -463,9 +353,11 @@ POST /api/v1/queries/views/analytics/user_activity/execute
 Directory listings run on the raw route against a storage datasource, so they need `raw_query:execute`. The datasource names the bucket or root (`s3:<bucket>`, `minio:<bucket>`, `file:<root>`), and `params` narrow it:
 
 | Datasource | Params |
-|---|---|
-| `s3`, `minio` | `bucket`, `prefix` (default ""), `delimiter` (default "/") |
-| `file` | `path` (default ""), `recursive` (default false), `pattern` (default "*") |
+| --- | --- |
+| `s3`, `minio` | `bucket`, `prefix`, `delimiter` |
+| `file` | `path`, `recursive`, `pattern` |
+
+The defaults are: `prefix` "", `delimiter` "/", `path` "", `recursive` false and `pattern` "*".
 
 ```json
 {
@@ -481,7 +373,7 @@ Directory listings run on the raw route against a storage datasource, so they ne
 All storage adapters return a consistent JSON schema:
 
 | Column | Type | Description |
-|--------|------|-------------|
+| --- | --- | --- |
 | `name` | string | File/directory name |
 | `path` | string | Full path |
 | `type` | string | "file" or "directory" |
@@ -526,8 +418,10 @@ The API does not return EXPLAIN plans. In Python, the ClickHouse datasource adap
 
 ### Step Types
 
+The table lists each step type an EXPLAIN plan can hold.
+
 | Type | Description |
-|------|-------------|
+| --- | --- |
 | `read` | Table/index scan |
 | `filter` | WHERE/PREWHERE clause |
 | `aggregate` | GROUP BY operation |
@@ -541,17 +435,23 @@ The API does not return EXPLAIN plans. In Python, the ClickHouse datasource adap
 
 ## Error Handling
 
-A failure is an RFC 9457 problem response with a stable `code`:
+A failure is an RFC 9457 problem response with a stable `code`. The table gives each status, its `code` and the cause in brief.
 
 | HTTP Status | `code` | Cause |
-|-------------|--------|-------|
+| ---: | --- | --- |
+| 400 | `invalid_options`, `invalid_datasource` | A bad paging option or unknown datasource |
+| 403 | - | The caller lacks the route's scope or the view's org |
 | 404 | `not_found` | No view with that label |
-| 400 | `invalid_options` | A paging option the executor refuses, for example a keyset cursor that does not parse or `after_key` with `offset` |
-| 422 | - | The request body fails the request model, for example `limit` above 100000 |
-| 403 | - | The caller lacks the route's scope, or the view's org is not granted |
-| 500 | `query_error` | ClickHouse failed the view, including a missing or mistyped view parameter. The engine log has its reason |
-| 503 | `reader_unprovisioned` | The restricted reader has no password yet |
-| 503 | `not_configured` | No ClickHouse connection |
+| 422 | - | The request body fails the request model |
+| 500 | `query_error` | The view or the raw query failed |
+| 503 | `reader_unprovisioned`, `not_configured` | The reader has no password, or no connection |
+
+- 400 `invalid_options`: for example a keyset cursor that does not parse or `after_key` with a positive `offset`.
+- 400 `invalid_datasource`: the raw route names a datasource the engine has no adapter for.
+- 403: the caller lacks the route's scope, or the view's org is not granted.
+- 422: for example `limit` above 100000.
+- 500 `query_error`: includes a missing or mistyped view parameter. The engine log has its reason.
+- 503 `reader_unprovisioned`: the restricted reader has no password yet. 503 `not_configured`: no ClickHouse connection.
 
 ---
 
@@ -576,7 +476,7 @@ Authorisation is scope-based, enforced by `require_action` on every route -
 there is no per-query role list:
 
 | Scope | Grants |
-|---|---|
+| --- | --- |
 | `query:read` | browse the view catalog (list/get views, namespaces) |
 | `query:execute` | execute views |
 | `raw_query:execute` | run raw datasource queries. Only `admin` holds it |
@@ -598,6 +498,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -621,6 +523,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -670,7 +573,7 @@ flowchart TB
   style runq fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
-*Figure 4. L4 Detail -- Query route authorisation. The arrow to 403 is the refusal.* Up: [Data plane](README.md).
+*Figure 3. L4 Detail -- Query route authorisation. The arrow to 403 is the refusal.* Up: [Data plane](README.md).
 
 Tenant isolation is structural, not per-query config: the executor injects
 `org_id` from the authenticated context (never client-settable), and the
@@ -686,12 +589,14 @@ Query metadata is returned as top-level fields alongside `rows` and `columns` in
 the JSON response body - not in headers or a separate schema:
 
 | Field | Description |
-|-------|-------------|
+| --- | --- |
 | `row_count` | Number of rows |
 | `query_duration_ms` | Query execution time |
-| `has_more` | Whether more rows are available |
+| `has_more` | View: the page held `limit` rows. Raw: more rows exist |
 | `next_offset` | Offset for the next page (if `has_more`) |
 | `request_id` | Request correlation ID |
+
+On the view route `has_more` means more may follow. The raw route fetches one extra row so its `has_more` is exact and it never sets `next_offset`.
 
 ---
 
@@ -703,15 +608,22 @@ No SDK is published. Any HTTP client calls the routes above with a bearer token 
 
 ## Security Properties
 
+The table gives each security property and how it is achieved.
+
 | Property | How Achieved |
-|----------|--------------|
-| No SQL injection | Clients send parameters to a server-side parameterised view, never SQL |
+| --- | --- |
+| No SQL injection | Clients send parameters, never SQL |
 | Tenant isolation | Mandatory `org_id` injection from the session's bound org |
-| AuthZ | `query:read` / `query:execute` scopes, `raw_query:execute` for the raw route |
-| Least privilege | Views run as `dfe_query_reader`, `SELECT` only and no `SOURCES` grant |
+| AuthZ | Scopes on every route |
+| Least privilege | Views run as `dfe_query_reader` |
 | Resource limits | Per-request timeout (1-300 s) and limit (1-100000) |
 | No arbitrary queries | Only the views ClickHouse holds can be executed |
-| Type safety | ClickHouse types each parameter from the view's placeholder |
+| Type safety | ClickHouse types each parameter |
+
+- No SQL injection: the parameters go to a server-side parameterised view.
+- AuthZ: `query:read` and `query:execute` and `raw_query:execute` for the raw route.
+- Least privilege: `SELECT` only and no `SOURCES` grant.
+- Type safety: from the view's placeholder.
 
 ---
 

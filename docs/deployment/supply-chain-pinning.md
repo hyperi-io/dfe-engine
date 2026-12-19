@@ -17,12 +17,18 @@ latest version that passes the supply-chain rules, then pin it by SHA or digest.
      which serves cached release pages.
 2. Pin that version by SHA or digest, so a moved tag cannot swap it after review.
 
+What each kind of artefact is pinned by:
+
 | Artefact | Pin |
-|---|---|
-| PyPI package | The committed `uv.lock` holds a `hash = "sha256:..."` per package, and `pyproject.toml` sets `>=` floors at the pinned version. The lock is the pin |
+| --- | --- |
+| PyPI package | `uv.lock` hashes, `>=` floors in `pyproject.toml` |
 | Container image | `repo/name:tag@sha256:<digest>` |
-| GitHub Action | The full 40-character commit SHA, never `@vN`. hyperi-ci's reusable-workflow caller stays on `@main` |
-| Helm chart or operator | A digest where the registry has one, else the version string the same rules chose |
+| GitHub Action | The full 40-character commit SHA, never `@vN` |
+| Helm chart or operator | A digest if the registry has one, else a version |
+
+A chart or operator without a digest is pinned to the version the same rules chose.
+
+The committed `uv.lock` is the PyPI pin, with the floors at the pinned version. The one GitHub Action exception is the hyperi-ci reusable workflow, which stays on `@main`.
 
 ## Where each repo stands
 

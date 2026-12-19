@@ -123,7 +123,7 @@ SEMVER_PATTERN = r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
 # Tri-state source lifecycle:
 # - active   - schema materialised + receiver redirect + transform all ON.
 # - dormant  - schema RETAINED (pre-positioned), redirect + transform OFF.
-# - disabled - all off, table reclaimed.
+# - disabled - all off, table retained.
 SourceState = Literal["active", "dormant", "disabled"]
 
 
@@ -1963,7 +1963,7 @@ class Source(BaseModel):
     state: SourceState = Field(
         default="active",
         description="Lifecycle state: active (all on), dormant (schema pre-positioned, "
-        "routing/transform off), disabled (all off, table reclaimed)",
+        "routing/transform off), disabled (all off, table retained)",
     )
     deployed_version: str | None = Field(
         default=None,

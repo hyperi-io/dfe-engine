@@ -51407,7 +51407,7 @@
               }
             ],
             "title": "Offset",
-            "description": "Not combinable with after_key"
+            "description": "A positive offset cannot be combined with after_key"
           },
           "after_key": {
             "anyOf": [
@@ -51509,7 +51509,7 @@
         },
         "type": "object",
         "title": "QueryOptions",
-        "description": "Query execution options.\n\nThese are standard parameters available for all queries.\nServer enforces maximums from query definition and global config.\n\nPagination modes:\n- Offset-based: Use `limit` and `offset` for simple pagination\n- Keyset: Use `order_by` with `after_key` (and `tiebreak_by` with\n  `after_tiebreak` when the key is not unique) for stable pagination\n\nA view that declares its own `limit` parameter caps its rows before any outer\npaging applies, so `order_by`, `after_key` and `offset` are refused on it."
+        "description": "Query execution options.\n\nThese are standard parameters available for all queries.\nServer enforces maximums from query definition and global config.\n\nPagination modes:\n- Offset-based: Use `limit` and `offset` for simple pagination\n- Keyset: Use `order_by` with `after_key` (and `tiebreak_by` with\n  `after_tiebreak` when the key is not unique) for stable pagination\n\nA view that declares its own `limit` parameter caps its rows before any outer\npaging applies, so `order_by`, `after_key` and a positive `offset` are refused on it."
       },
       "QueryResponse": {
         "properties": {
@@ -57268,7 +57268,7 @@
               "disabled"
             ],
             "title": "State",
-            "description": "Lifecycle state: active (all on), dormant (schema pre-positioned, routing/transform off), disabled (all off, table reclaimed)",
+            "description": "Lifecycle state: active (all on), dormant (schema pre-positioned, routing/transform off), disabled (all off, table retained)",
             "default": "active"
           },
           "deployed_version": {

@@ -65,6 +65,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -88,6 +90,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -99,30 +102,21 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L4 Detail -- Group sync decision
   accDescr: A remote group linked to a stored group through this provider updates that group. One with an id linked to another provider is skipped as provider_mismatch. Otherwise a free name creates a linked group, and a name already held is skipped as name_taken.
 
-  subgraph q1["Linked here"]
-    direction LR
-    linked{"<b>Linked here?</b>"}
-    update(["<b>Update description</b>"])
-  end
-  subgraph q2["Linked elsewhere"]
-    direction LR
-    other{"<b>Id linked elsewhere?</b>"}
-    mismatch(["<b>Skip provider_mismatch</b>"])
-  end
-  subgraph q3["Name free"]
-    direction LR
-    free{"<b>Name free?</b>"}
-    create(["<b>Create, linked</b>"])
-    taken(["<b>Skip name_taken</b>"])
-  end
+  linked{"<b>Linked here?</b>"}
+  update(["<b>Update description</b>"])
+  other{"<b>Id linked elsewhere?</b>"}
+  mismatch(["<b>Skip provider_mismatch</b>"])
+  free{"<b>Name free?</b>"}
+  create(["<b>Create, linked</b>"])
+  taken(["<b>Skip name_taken</b>"])
 
-  q1 -->|no| q2
   linked -->|yes| update
-  q2 -->|no| q3
+  linked -->|no| other
+  other -->|no| free
   other -.->|yes| mismatch
   free -->|yes| create
   free -.->|no| taken
@@ -140,9 +134,6 @@ flowchart TB
   classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
   classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
   classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
-  style q1 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style q2 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style q3 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
 *Figure 2. L4 Detail -- Group sync decision. Only Skip provider_mismatch and Skip name_taken skip the group.* Up: [rbac.md](rbac.md).

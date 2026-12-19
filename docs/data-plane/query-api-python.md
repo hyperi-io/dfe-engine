@@ -15,8 +15,10 @@
 
 ## Requirements
 
+The table lists each requirement and what it is for.
+
 | Package | Purpose |
-|---------|---------|
+| --- | --- |
 | `pandas` | DataFrame conversion (optional) |
 | Python | Runtime |
 
@@ -131,20 +133,24 @@ result = client.query(
 Parameters:
 
 | Parameter | Type | Description |
-|-----------|------|-------------|
+| --- | --- | --- |
 | `query_label` | `str` | Query identifier (e.g., `"analytics/user_activity"`) |
-| `params` | `dict` | The view's parameters. Undeclared names are dropped, and values are not validated |
+| `params` | `dict` | The view's parameters |
 | `limit` | `int` | Maximum rows (clamped to query/global max) |
-| `offset` | `int` | Skip first N rows (offset-based pagination). Not combinable with `after_key` |
+| `offset` | `int` | Skip first N rows (offset paging) |
 | `order_by` | `str` | Column to order and page by (keyset pagination) |
 | `order_dir` | `str` | Sort direction: `"asc"` or `"desc"` (default: `"asc"`) |
 | `after_key` | `str \| int \| float` | `order_by` value of the previous page's last row |
-| `tiebreak_by` | `str` | Unique second column for an `order_by` key that is not unique |
+| `tiebreak_by` | `str` | Unique second column for a tied `order_by` key |
 | `after_tiebreak` | `str \| int \| float` | `tiebreak_by` value of the previous page's last row |
 | `time_from` | `str` | Start time (ISO8601) for time-bounded queries |
 | `time_to` | `str` | End time (ISO8601), defaults to now |
 | `timeout_seconds` | `int` | Query timeout (clamped to query/global max) |
-| `cache` | `bool` | Allow cached results (default: `True`). No server-side result cache exists, so it changes nothing |
+| `cache` | `bool` | Allow cached results (default: `True`) |
+
+- `params`: undeclared names are dropped and values are not validated.
+- `offset`: a positive offset is not combinable with `after_key`.
+- `cache`: no server-side result cache exists so it changes nothing.
 
 To get a pandas DataFrame directly, call `.to_pandas()` on the `QueryResult`:
 
@@ -187,8 +193,10 @@ Returned by `query()`.
 
 ### Properties
 
+The table lists each property of the result.
+
 | Property | Type | Description |
-|----------|------|-------------|
+| --- | --- | --- |
 | `rows` | `list[dict[str, Any]]` | Result rows (native clickhouse-connect dicts) |
 | `columns` | `list[str]` | Column names |
 | `num_rows` | `int` | Number of rows |
@@ -198,8 +206,10 @@ Returned by `query()`.
 
 ### QueryMetadata
 
+The table lists each field of the metadata.
+
 | Field | Type | Description |
-|-------|------|-------------|
+| --- | --- | --- |
 | `row_count` | `int` | Number of rows returned |
 | `query_duration_ms` | `int` | Query execution time |
 | `query_label` | `str` | Executed query label |
@@ -208,7 +218,7 @@ Returned by `query()`.
 | `truncated` | `bool` | Results truncated by limit |
 | `cached` | `bool` | Result served from cache |
 | `request_id` | `str` | Request tracking ID |
-| `has_more` | `bool` | More pages available |
+| `has_more` | `bool` | The page held the limit, more may follow |
 | `next_offset` | `int \| None` | Offset for next page (offset-based) |
 | `total_count` | `int \| None` | Total rows (if available) |
 
@@ -267,8 +277,10 @@ class ExplainStep(BaseModel):
 
 ### Step Types
 
+The table lists each step type an EXPLAIN plan can hold.
+
 | Type | Description |
-|------|-------------|
+| --- | --- |
 | `READ` | Table/index scan |
 | `FILTER` | WHERE/PREWHERE clause |
 | `AGGREGATE` | GROUP BY operation |
@@ -333,12 +345,14 @@ while result.metadata.has_more:
     )
 ```
 
-`after_key` is compared as the `order_by` column's type, so a timestamp goes as `"2024-01-15T12:00:00"` (with a fraction if the column has one), never a `datetime` or pandas `Timestamp` object. The key must be non-NULL, and without `tiebreak_by` it must be unique, or rows tying with the cursor are skipped. A view that declares a `limit` parameter refuses keyset and offset paging.
+`after_key` is compared as the `order_by` column's type, so a timestamp goes as `"2024-01-15T12:00:00"` (with a fraction if the column has one), never a `datetime` or pandas `Timestamp` object. The key must be non-NULL, and without `tiebreak_by` it must be unique, or rows tying with the cursor are skipped. A view that declares a `limit` parameter refuses `order_by`, `after_key` and a positive `offset`.
 
 ### Pagination Recommendations
 
+The table gives the paging mode for each use case and why.
+
 | Use Case | Mode | Reason |
-|----------|------|--------|
+| --- | --- | --- |
 | Time-series data | Keyset | Stable under inserts, fast on indexed columns |
 | Admin UIs | Offset | Simple, allows jumping to pages |
 | Export/ETL | Keyset | Constant cost per page at any depth |

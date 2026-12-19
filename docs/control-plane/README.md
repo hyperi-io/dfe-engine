@@ -21,6 +21,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -44,6 +46,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -55,12 +58,11 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L4 Detail -- Control-plane repos
   accDescr: dfe-ui calls the engine API and dfe-schemas ships the schema trees the engine reads. The engine commits config to the deploy repo, which Argo CD syncs from dfe-infra's ApplicationSets.
 
   subgraph inputs["Inputs"]
-    direction LR
     ui["<b>dfe-ui</b>"]
     schemas["<b>dfe-schemas</b>"]
   end
@@ -94,25 +96,29 @@ flowchart TB
 
 *Figure 1. L4 Detail -- Control-plane repos.* Up: [L2 Services -- dfe-engine](../architecture.md).
 
-| Repo | Role in the layer |
-|---|---|
-| dfe-engine | The config control plane and the sole authorisation decision point. Hosts the FastAPI API and the generated `dfe` CLI. Everything else in the layer keys off its API. |
-| dfe-schemas | The schema source of truth: the common event header, the hunt-results DDL, the profiles. The engine reads the version-pinned `dfe-schemas` wheel and creates the ClickHouse objects from it. |
-| dfe-ui | The operator console, a window over the engine API that decides nothing. It holds the engine-minted JWT and reads its expiry, and the engine verifies it. |
-| dfe-infra | The charts, ApplicationSets and bootstrap that deploy the suite through Argo CD. Never a config authority. |
-| dfe-deploy | The per-deployment read-write gitops repo the running engine commits to. dfe-deploy ships its starting content, and each deployment owns its copy. |
+- dfe-engine is the config control plane and the sole authorisation decision point. It hosts the FastAPI API and the generated `dfe` CLI. Everything else in the layer keys off its API.
+- dfe-schemas is the schema source of truth: the common event header, the hunt-results DDL and the profiles. The engine reads the version-pinned `dfe-schemas` wheel and creates the ClickHouse objects from it.
+- dfe-ui is the operator console, a window over the engine API that decides nothing. It holds the engine-minted JWT and reads its expiry, and the engine verifies it.
+- dfe-infra holds the charts, ApplicationSets and bootstrap that deploy the suite through Argo CD. It is never a config authority.
+- dfe-deploy is the per-deployment read-write gitops repo the running engine commits to. dfe-deploy ships its starting content, and each deployment owns its copy.
 
 ## Each source of truth has one writer
 
 Each holds one kind of authoritative state, every other component reads it or an artefact generated from it, and each has exactly one write path, so a change is auditable and consumers cannot diverge.
 
-| Source of truth | Lives in | Consumed by | Written by |
-|---|---|---|---|
-| API surface, `openapi.json` | dfe-engine `openapi/` | dfe-ui types, the Prism contract mock, the route map | `scripts/generate_openapi.py` from the FastAPI routes, never by hand |
-| Schema: event header, hunt-results DDL, profiles | dfe-schemas, the `dfe-schemas` wheel pinned in `uv.lock` | the engine, which creates the ClickHouse objects at startup, and `dfe schema` | dfe-schemas commits |
-| Deployment definition: Helm charts and values | each app's thin chart, built from its deployment contract, plus dfe-infra values and the deploy-repo overlays | Argo CD | each app's release for its chart, dfe-infra for its values, the engine for the overlays (one `values/<service>-<instance>-values.yaml` per app instance, each write a gitops commit). Where no chart runs (Compose), `src/dfe_engine/appmgmt/appconfig.py` merges an overlay's `config:` over the base config into the app's config file |
-| Deployed state, the gitops YAML | dfe-deploy, one per deployment | Argo CD, and the engine for current state | the engine API, every mutation a git commit, and `dfe local` break-glass when the daemon is down |
-| AuthZ: RBAC roles and scopes | roles in `rbac/roles.yaml` under `DFE_CONFIG_DIR`, seeded from `src/dfe_engine/auth/resources/roles.yaml`. Scopes in `src/dfe_engine/auth/rbac_scopes/scope_constants.py` | the API (`require_action`), the CLI | the engine's role API for roles, a code change for scopes |
+| Source of truth | Lives in | Written by |
+|---|---|---|
+| API surface, `openapi.json` | dfe-engine `openapi/` | `scripts/generate_openapi.py` |
+| Schema: header, DDL, profiles | The `dfe-schemas` wheel | dfe-schemas commits |
+| Deployment definition | Charts, values, overlays | Each app, dfe-infra, the engine |
+| Deployed state, gitops YAML | dfe-deploy, one per deployment | The engine API, `dfe local` |
+| AuthZ: RBAC roles and scopes | `rbac/roles.yaml`, scope constants | The role API, a code change |
+
+- API surface: `openapi.json` is consumed by dfe-ui types, the Prism contract mock and the route map. It is generated from the FastAPI routes, never written by hand.
+- Schema: the event header, the hunt-results DDL and the profiles live in dfe-schemas, in the `dfe-schemas` wheel pinned in `uv.lock`. The engine creates the ClickHouse objects from it at startup and `dfe schema` reads it.
+- Deployment definition: it lives in each app's thin chart, built from its deployment contract, plus dfe-infra values and the deploy-repo overlays. Argo CD consumes it. Each app's release writes its chart, dfe-infra writes its values and the engine writes the overlays (one `values/<service>-<instance>-values.yaml` per app instance, each write a gitops commit). Where no chart runs (Compose), `src/dfe_engine/appmgmt/appconfig.py` merges an overlay's `config:` over the base config into the app's config file.
+- Deployed state: dfe-deploy holds one per deployment. Argo CD consumes it and the engine reads it for current state. Every mutation is a git commit through the engine API and `dfe local` is the break-glass path when the daemon is down.
+- AuthZ: roles live in `rbac/roles.yaml` under `DFE_CONFIG_DIR`, seeded from `src/dfe_engine/auth/resources/roles.yaml`. Scopes live in `src/dfe_engine/auth/rbac_scopes/scope_constants.py`. The API (`require_action`) and the CLI consume them. The engine's role API writes roles and a code change writes scopes.
 
 The engine reads dfe-schemas and the RBAC roles, and Argo CD syncs the deploy repo with the charts and dfe-infra values.
 
@@ -131,6 +137,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -154,6 +162,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -165,12 +174,11 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L4 Detail -- Control-plane sources of truth
   accDescr: The engine reads the dfe-schemas trees and the RBAC roles, and commits overlays and config to the deploy repo. Argo CD syncs the deploy repo together with the charts and dfe-infra values.
 
   subgraph engreads["Read by the engine"]
-    direction LR
     schemas[("<b>dfe-schemas</b>")]
     rbac[("<b>RBAC roles</b>")]
   end
@@ -178,9 +186,8 @@ flowchart TB
   engine["<b>dfe-engine</b>"]
 
   subgraph argoreads["Read by Argo CD"]
-    direction LR
     deploy[("<b>Deploy repo</b>")]
-    charts[("<b>Charts and dfe-infra values</b>")]
+    charts[("<b>Charts</b><br/><span>and dfe-infra values</span>")]
   end
 
   argo["<b>Argo CD</b>"]
@@ -212,7 +219,9 @@ flowchart TB
 
 To change one, go through its writer: edit the routes and regenerate the spec, commit to dfe-schemas, turn the engine's dials, or edit roles through the API. Never hand-edit a generated artefact such as `openapi.json` or a compiled overlay.
 
-`openapi/openapi.json`, the API source of truth, is generated from the FastAPI app (`uv run python scripts/generate_openapi.py`) and committed. The routes feed it, and every consumer keys off the routes or the file, never off a hand-kept copy.
+## The API source of truth
+
+`openapi/openapi.json` is generated from the FastAPI app (`uv run python scripts/generate_openapi.py`) and committed. The routes feed it, and every consumer keys off the routes or the file, never off a hand-kept copy.
 
 The dfe CLI and Swagger UI read the live routes, and dfe-ui and the Prism mock read the committed `openapi.json`.
 
@@ -231,6 +240,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -254,6 +265,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -265,21 +277,19 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L4 Detail -- openapi.json and its consumers
   accDescr: The FastAPI routes generate openapi.json and feed the dfe CLI and Swagger UI directly. dfe-ui types and the Prism mock read the committed file.
 
   routes["<b>FastAPI routes</b>"]
 
   subgraph fromroutes["From the routes"]
-    direction LR
     spec[("<b>openapi.json</b>")]
     cli["<b>dfe CLI</b>"]
     swagger["<b>Swagger UI</b>"]
   end
 
   subgraph fromspec["From openapi.json"]
-    direction LR
     ui["<b>dfe-ui types</b>"]
     mock["<b>Prism mock</b>"]
   end
@@ -316,22 +326,39 @@ flowchart TB
 
 When the API changes, change the routes, regenerate `openapi.json`, and every consumer follows.
 
-The pages in this area:
+## Pages in this area
+
+The RBAC pages share one section numbering. The [RBAC overview](rbac.md) maps each number to its page.
 
 | Doc | Covers |
 |---|---|
-| [governed-ops-design.md](governed-ops-design.md) | GitCrud, the governance layer and curated actions |
+| [oidc-rbac-architecture.md](oidc-rbac-architecture.md) | the OIDC auth model, registry and adapters |
+| [oidc-provider-operations.md](oidc-provider-operations.md) | the OIDC provider API and its infrastructure |
+| [rbac.md](rbac.md) | auth paths, and where each RBAC section lives |
+| [rbac-stores.md](rbac-stores.md) | credential storage and the account, group and key stores |
+| [rbac-roles.md](rbac-roles.md) | roles, permissions and the authorization engine |
+| [rbac-sign-in.md](rbac-sign-in.md) | identity resolution, group links, the sign-in allowlist |
+| [rbac-first-login.md](rbac-first-login.md) | the seeded accounts, startup checks, passwords |
+| [rbac-oidc-providers.md](rbac-oidc-providers.md) | provider config, secrets and adapters |
+| [rbac-groups.md](rbac-groups.md) | IdP group sync and the checks on a link |
+| [rbac-clickhouse.md](rbac-clickhouse.md) | ClickHouse tiers, tenants and who reads as whom |
+| [rbac-engine-reads.md](rbac-engine-reads.md) | the engine's ClickHouse reads bound to a caller's orgs |
+| [rbac-orgs.md](rbac-orgs.md) | org lifecycle and the dfe-hyperdx integration |
+| [rbac-operations.md](rbac-operations.md) | audit, settings, module map and edge cases |
+| [rbac-vocabulary.md](rbac-vocabulary.md) | role and group names and terms across the suite |
+
+Frontend work starts at the [UI API guide](ui-api-guide.md).
+
+| Doc | Covers |
+|---|---|
+| [governed-ops-design.md](governed-ops-design.md) | GitCrud and the write path for helm vars |
+| [governed-ops-actions.md](governed-ops-actions.md) | curated actions, protected vars, action params |
 | [gitops-commit-standard.md](gitops-commit-standard.md) | machine-commit conventions for gitops repos |
-| [oidc-rbac-architecture.md](oidc-rbac-architecture.md) | OIDC and RBAC: the auth model, the two RBAC planes, the provider registry and adapters, the management API, infra requirements |
-| [rbac.md](rbac.md) | auth paths, the RBAC model, multi-tenant ClickHouse, stores |
-| [rbac-sign-in.md](rbac-sign-in.md) | identity resolution, the sign-in allowlist, first login and password changes |
-| [rbac-groups.md](rbac-groups.md) | IdP group sync, linking a group to an IdP group, the checks on a link |
-| [rbac-engine-reads.md](rbac-engine-reads.md) | the engine's ClickHouse reads and how they bind to a caller's orgs |
-| [idp-setup/](idp-setup/README.md): [google.md](idp-setup/google.md), [entra.md](idp-setup/entra.md), [okta.md](idp-setup/okta.md) | one-time setup for a customer's IdP admin: sign-in client, groups, the values to send the operator |
-| [rbac-vocabulary.md](rbac-vocabulary.md) | role and group names and terms across engine, ui, infra, deploy, schemas and test envs |
-| [synthetic-data.md](synthetic-data.md) | synthetic data: reference packs, lookalike scrub, standing demo streams |
+| [synthetic-data.md](synthetic-data.md) | reference packs, lookalike scrub, demo streams |
 | [ui-api-guide.md](ui-api-guide.md) | frontend integration guide and endpoint reference |
 | [type-safety-sync.md](type-safety-sync.md) | OpenAPI and RBAC-scope type sync to dfe-ui |
 | [dfe-cli-design.md](dfe-cli-design.md) | how the `dfe` client CLI is built and resolves profiles |
+
+One-time IdP setup for a customer's IdP admin is in the [idp-setup guides](idp-setup/README.md): [Google](idp-setup/google.md), [Entra](idp-setup/entra.md) and [Okta](idp-setup/okta.md). They cover the sign-in client, groups and the values to send the operator.
 
 The system map is [../architecture.md](../architecture.md).

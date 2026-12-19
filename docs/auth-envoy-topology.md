@@ -154,4 +154,4 @@ For local tools, the engine API is published on the host's loopback, port `DFE_E
 Related:
 
 - The embedded HyperDX fork: the dfe-hyperdx repo, `docs/fork/`.
-- RBAC and sign-in: [control-plane/rbac-sign-in.md](control-plane/rbac-sign-in.md).
+- RBAC and sign-in: [control-plane/rbac-sign-in.md](control-plane/rbac-sign-in.md) and [control-plane/rbac-first-login.md](control-plane/rbac-first-login.md).
