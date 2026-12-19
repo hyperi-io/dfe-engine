@@ -11,14 +11,15 @@ r"""Write ``docs/reference/api-route-map.md``: where each API operation goes in 
 
 The page joins three inputs and is never edited by hand:
 
-- the app's own spec, so every operation the engine serves has exactly one row;
-- ``route-plan.toml``, where each operation goes and why;
-- ``route-consumers.json``, how many files in each consumer repo name each path.
+- the app's own spec, so every operation in it has exactly one row
+- ``route-plan.toml``, where each operation goes and why
+- ``route-consumers.json``, how many files in each consumer repo name each path
 
-A row's operation id, CLI command and MCP tool all come from its new path, parsed
-by the ``HIERARCHY`` the app names its own operations with. A new path that breaks
-a hierarchy rule, an operation with no row and a row for no operation all stop the
-run, so the page cannot drift from the code.
+A row's operation id and CLI command come from its new path, parsed by the
+``HIERARCHY`` the app names its own operations with. A new path that breaks a
+hierarchy rule, an operation with no row and a row for no operation all stop the
+run, so the page cannot drift from the code. A route the app serves but leaves out
+of the spec has no row, and the page lists it under its own heading.
 
 Usage::
 
@@ -39,10 +40,12 @@ import subprocess
 import sys
 import tomllib
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from fastapi.routing import APIRoute, iter_route_contexts
 from scalo.api import OperationName
 
 from dfe_engine.api.conventions import HIERARCHY
@@ -93,7 +96,6 @@ class Row:
     new_path: str
     verb: str | None
     note: str | None
-    hidden: bool
 
     @property
     def key(self) -> str:
@@ -140,18 +142,7 @@ def load_plan(path: Path = PLAN_FILE) -> tuple[list[Row], dict[str, str]]:
                 raise RouteMapError(f"{entry['old']}: a {status} row names its note")
             if note and note not in notes:
                 raise RouteMapError(f"{entry['old']}: no note {note!r} in [notes]")
-            rows.append(
-                Row(
-                    method,
-                    old,
-                    status,
-                    new_method,
-                    new_path,
-                    entry.get("verb"),
-                    note,
-                    entry.get("hidden", False),
-                )
-            )
+            rows.append(Row(method, old, status, new_method, new_path, entry.get("verb"), note))
         except (KeyError, RouteMapError) as exc:
             errors.append(str(exc) if isinstance(exc, RouteMapError) else f"{entry}: missing {exc}")
     unused = sorted(set(notes) - {row.note for row in rows})
@@ -174,7 +165,7 @@ def check_plan(rows: list[Row], operations: set[str]) -> None:
 
     Raises:
         RouteMapError: Naming every operation with no row, row for no operation,
-            new path the hierarchy refuses, shared target and dangling merge.
+            new path the hierarchy refuses, shared target, dangling merge and question named for a root.
     """
     errors: list[str] = []
     seen = Counter(row.key for row in rows)
@@ -208,6 +199,12 @@ def check_plan(rows: list[Row], operations: set[str]) -> None:
             errors.append(
                 f"{row.key}: merged into {row.target}, which no moved or unchanged row produces"
             )
+    roots = {_target_name(row).group for row in rows if row.status in PLACED}
+    questions = {row.note for row in rows if row.status == "decide"}
+    errors.extend(
+        f"{name}: a question named for a root takes the root's heading anchor"
+        for name in sorted(roots & questions)
+    )
     if errors:
         raise RouteMapError("\n".join(errors))
 
@@ -289,11 +286,13 @@ def scan_consumer(
     return commit, counts, sorted(unmatched)
 
 
-def refresh_consumers(spec: dict[str, Any], repos: dict[str, Path], ref: str) -> dict[str, Any]:
-    """Search every consumer and write ``route-consumers.json``."""
-    templates = [
-        (path, template_parts(path)) for path in spec["paths"] if path.startswith("/api/v1/")
-    ]
+def refresh_consumers(
+    spec: dict[str, Any], repos: dict[str, Path], ref: str, unlisted: Sequence[str] = ()
+) -> dict[str, Any]:
+    """Search every consumer for each served path and write ``route-consumers.json``."""
+    paths = [path for path in spec["paths"] if path.startswith("/api/v1/")]
+    paths += [key.split(" ", 1)[1] for key in unlisted]
+    templates = [(path, template_parts(path)) for path in dict.fromkeys(paths)]
     snapshot: dict[str, Any] = {"repos": {}, "counts": defaultdict(dict), "unmatched": {}}
     for name in CONSUMERS:
         repo, at = (REPO_ROOT, "HEAD") if name == SELF else (repos[name], ref)
@@ -340,7 +339,6 @@ class Cells:
     new: str
     operation_id: str
     cli: str
-    tool: str
     status: str
     consumers: str
     note: str
@@ -349,6 +347,18 @@ class Cells:
 def _short(path: str) -> str:
     """``path`` below ``/api/v1``, the prefix every path on the page shares."""
     return path.removeprefix(API_PREFIX) or "/"
+
+
+def _command(hierarchy: Sequence[str], verb: str) -> str:
+    return _code(f"dfe {' '.join(hierarchy)} {verb}")
+
+
+def _spec_command(operation: dict[str, Any]) -> str:
+    """The ``dfe`` command the spec gives an operation, or ``-`` where it hides it from the CLI."""
+    declared = operation.get("x-scalo", {})
+    if declared.get("cli", {}).get("hidden") or "hierarchy" not in declared:
+        return "-"
+    return _command(declared["hierarchy"], declared["verb"])
 
 
 def _row_cells(row: Row, operations: dict[str, Any], notes: dict[str, str], used: str) -> Cells:
@@ -362,18 +372,16 @@ def _row_cells(row: Row, operations: dict[str, Any], notes: dict[str, str], used
             old,
             _code(f"{row.new_method} {_short(row.new_path)}"),
             _code(name.operation_id),
-            _code(f"dfe {' '.join(name.hierarchy)} {name.verb}"),
-            _code(HIERARCHY.tool_name(name)),
+            _command(name.hierarchy, name.verb),
             STATUS_LABELS.get(row.status, row.status),
             used,
             note,
         )
     if row.status == "frozen":
-        current = operations.get(row.key, {}).get("operationId", "-")
-        name = HIERARCHY.parse(row.path, row.method)
-        cli = "-" if row.hidden else _code(f"dfe {' '.join(name.hierarchy)} {name.verb}")
-        return Cells(old, old, _code(current), cli, "-", "frozen", used, "")
-    return Cells(old, "-", "-", "-", "-", row.status, used, "")
+        operation = operations.get(row.key, {})
+        current = _code(operation.get("operationId", "-"))
+        return Cells(old, old, current, _spec_command(operation), "frozen", used, "")
+    return Cells(old, "-", "-", "-", row.status, used, "")
 
 
 def _ordered(rows: list[Row]) -> list[Row]:
@@ -416,26 +424,23 @@ def _routing_table(rows: list[Row], cells: dict[str, Cells], lead: str, summary:
         if cell.note:
             status += f" [{numbers.setdefault(cell.note, len(numbers) + 1)}]"
         body.append([cell.old, cell.new, status, cell.consumers])
-    lines = [
-        lead,
-        "",
-        *_grid(["Old", "New", "Status", "Consumers"], body, True),
-    ]
+    lines = [lead, "", *_grid(["Old", "New", "Status", "Consumers"], body, True)]
     if numbers:
         lines += ["", "Notes:", ""]
         lines += [f"{number}. {note}" for note, number in numbers.items()]
     return _fold(summary, lines, len(rows))
 
 
-def _identity_table(rows: list[Row], cells: dict[str, Cells], lead: str, summary: str) -> list[str]:
-    """The operation id, CLI command and MCP tool of each new path, once for a path many rows reach."""
-    seen: dict[tuple[str, str, str, str], None] = {}
+def _names_table(rows: list[Row], cells: dict[str, Cells], lead: str, summary: str) -> list[str]:
+    """The operation id and CLI command of each new path, once for a path many rows reach."""
+    seen: dict[tuple[str, str], list[str]] = {}
     for row in rows:
         cell = cells[row.key]
-        key = (f"`{row.new_method} {_short(row.new_path)}`", cell.operation_id, cell.cli, cell.tool)
-        seen[key] = None
-    body = [list(key) for key in sorted(seen)]
-    lines = [lead, "", *_grid(["New", "Operation id", "CLI", "MCP tool"], body)]
+        key = (row.new_path, row.new_method)
+        seen[key] = [f"`{row.new_method} {_short(row.new_path)}`", cell.operation_id, cell.cli]
+    ordered = sorted(seen, key=lambda key: (key[0], METHOD_ORDER.index(key[1])))
+    body = [seen[key] for key in ordered]
+    lines = [lead, "", *_grid(["New", "Operation id", "CLI"], body)]
     return _fold(summary, lines, len(body))
 
 
@@ -453,12 +458,18 @@ def _frozen_table(rows: list[Row], cells: dict[str, Cells], lead: str, summary: 
 
 
 def _open_table(rows: list[Row], cells: dict[str, Cells], lead: str, summary: str) -> list[str]:
-    body = [
-        [cells[row.key].old, cells[row.key].status, cells[row.key].consumers]
-        for row in _ordered(rows)
-    ]
-    lines = [lead, "", *_grid(["Operation", "Status", "Consumers"], body, True)]
+    body = [[cells[row.key].old, cells[row.key].consumers] for row in _ordered(rows)]
+    lines = [lead, "", *_grid(["Operation", "Consumers"], body, True)]
     return _fold(summary, lines, len(rows))
+
+
+def _unlisted_table(unlisted: Sequence[str], counts: dict[str, dict[str, int]]) -> list[str]:
+    """The served operations the spec leaves out, with the consumer files naming each path."""
+    body = []
+    for key in sorted(unlisted, key=lambda key: (key.split(" ", 1)[1], key)):
+        method, path = key.split(" ", 1)
+        body.append([_code(f"{method} {_short(path)}"), _consumers(path, counts)])
+    return _grid(["Operation", "Consumers"], body, True)
 
 
 def _count(n: int, what: str) -> str:
@@ -466,9 +477,24 @@ def _count(n: int, what: str) -> str:
 
 
 def render(
-    spec: dict[str, Any], rows: list[Row], notes: dict[str, str], consumers: dict[str, Any]
+    spec: dict[str, Any],
+    rows: list[Row],
+    notes: dict[str, str],
+    consumers: dict[str, Any],
+    unlisted: Sequence[str] = (),
 ) -> str:
-    """The route map page for ``spec`` under the plan, deterministic for the same inputs."""
+    """The route map page for ``spec`` under the plan, deterministic for the same inputs.
+
+    Args:
+        spec: The app's OpenAPI document.
+        rows: The plan's rows.
+        notes: The plan's notes.
+        consumers: The consumer snapshot.
+        unlisted: ``"<METHOD> <path>"`` for each route the app serves that ``spec`` leaves out.
+
+    Returns:
+        The page's Markdown.
+    """
     operations = {
         f"{m.upper()} {p}": op for p, item in spec["paths"].items() for m, op in item.items()
     }
@@ -496,6 +522,12 @@ def render(
         for name in CONSUMERS
         if name in repos
     )
+    left_out = (
+        " An operation the engine serves but the schema leaves out is listed under "
+        "[Not in the schema](#not-in-the-schema)."
+        if unlisted
+        else ""
+    )
     lines = [
         "# API route map",
         "",
@@ -504,16 +536,15 @@ def render(
         "`scripts/route-plan.toml` and `scripts/route-consumers.json`: "
         "change those and run `uv run python scripts/generate_openapi.py`, never this page.",
         "",
-        "One row per operation the engine serves today. **New** is where it goes, and its operation id, "
-        "`dfe` CLI command and MCP tool all come from that path. "
-        "An MCP tool exists only for an operation that opts in. "
+        "One row per operation in the app's spec, which holds every operation a deployment can serve. "
+        "**New** is where it goes, and its operation id and `dfe` CLI command come from that path. "
         "**Consumers** counts the files in each repo that name the old path, whatever the method "
         f"({sources or 'not searched yet'}). "
-        f"Every path is below `{API_PREFIX}`.",
+        f"Every path is below `{API_PREFIX}`.{left_out}",
         "",
         "## Summary",
         "",
-        f"The {len(rows)} operations, by what happens to each:",
+        f"The {_count(len(rows), 'operation')}, by what happens to each:",
         "",
         "| Status | Operations | Meaning |",
         "| --- | ---: | --- |",
@@ -537,7 +568,7 @@ def render(
         lines += [
             "## Questions",
             "",
-            f"The {len(questions)} open questions, with the operations each holds:",
+            f"The {_count(len(questions), 'open question')}, with the operations each holds:",
             "",
             "| Question | Operations |",
             "| --- | ---: |",
@@ -555,14 +586,14 @@ def render(
                 cells,
                 f"{_count(len(members), 'operation')} under {root}, where each goes and how many "
                 "consumer files name its old path:",
-                f"The routing of the {_count(len(members), 'operation')} under {root}",
+                f"Routing under {root}",
             ),
             "",
-            *_identity_table(
+            *_names_table(
                 members,
                 cells,
-                f"The operation id, CLI command and MCP tool of each new path under {root}:",
-                f"The identity of each new path under {root}",
+                f"The operation id and CLI command of each new path under {root}:",
+                f"Names under {root}",
             ),
             "",
         ]
@@ -575,8 +606,9 @@ def render(
             *_frozen_table(
                 members,
                 cells,
-                f"The {_count(len(members), 'frozen operation')}. A frozen operation keeps its path and has no MCP tool:",
-                f"The {_count(len(members), 'frozen operation')} under {note}",
+                f"The {_count(len(members), 'frozen operation')} "
+                f"{'keeps its path' if len(members) == 1 else 'keep their paths'}:",
+                f"Frozen operations under {note}",
             ),
             "",
         ]
@@ -588,7 +620,7 @@ def render(
                 removed,
                 cells,
                 f"The {_count(len(removed), 'removed operation')}, with nothing in place:",
-                "The removed operations",
+                "Removed operations",
             ),
             "",
         ]
@@ -604,15 +636,46 @@ def render(
                     members,
                     cells,
                     f"The {_count(len(members), 'operation')} this question holds:",
-                    f"The {_count(len(members), 'operation')} under {key}",
+                    f"Operations under {key}",
                 ),
                 "",
             ]
+    if unlisted:
+        lines += [
+            "## Not in the schema",
+            "",
+            f"The {_count(len(unlisted), 'operation')} the engine serves that `openapi.json` "
+            "leaves out, so the plan holds no row for it:",
+            "",
+            *_unlisted_table(unlisted, counts),
+            "",
+        ]
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
-def build(spec: dict[str, Any]) -> str:
+def unlisted_operations(app: Any, spec: dict[str, Any]) -> list[str]:
+    """``"<METHOD> <path>"`` for each ``/api/v1`` route the app serves that ``spec`` leaves out."""
+    listed = {f"{m.upper()} {p}" for p, item in spec["paths"].items() for m in item}
+    found: set[str] = set()
+    for context in iter_route_contexts(app.routes):
+        path, methods = context.path_format, context.methods
+        if not isinstance(context.original_route, APIRoute) or path is None or methods is None:
+            continue
+        if not path.startswith(f"{API_PREFIX}/"):
+            continue
+        found.update(f"{method} {path}" for method in methods & METHODS)
+    return sorted(found - listed)
+
+
+def build(spec: dict[str, Any], unlisted: Sequence[str] = ()) -> str:
     """The page for ``spec`` from the committed plan and consumer counts.
+
+    Args:
+        spec: The app's OpenAPI document.
+        unlisted: The routes the app serves that ``spec`` leaves out.
+
+    Returns:
+        The page's Markdown.
 
     Raises:
         RouteMapError: When the plan disagrees with the spec or the hierarchy.
@@ -623,21 +686,23 @@ def build(spec: dict[str, Any]) -> str:
     consumers = (
         json.loads(CONSUMERS_FILE.read_text(encoding="utf-8")) if CONSUMERS_FILE.exists() else {}
     )
-    return render(spec, rows, notes, consumers)
+    return render(spec, rows, notes, consumers, unlisted)
 
 
-def write(spec: dict[str, Any]) -> Path:
+def write(spec: dict[str, Any], unlisted: Sequence[str] = ()) -> Path:
     """Write the page for ``spec`` and return its path."""
     MAP_FILE.parent.mkdir(parents=True, exist_ok=True)
-    MAP_FILE.write_text(build(spec), encoding="utf-8", newline="\n")
+    MAP_FILE.write_text(build(spec, unlisted), encoding="utf-8", newline="\n")
     return MAP_FILE
 
 
-def _spec() -> dict[str, Any]:
+def _product() -> tuple[Any, dict[str, Any]]:
+    """The product app and its spec, as ``generate_openapi.py`` builds them."""
     sys.path.insert(0, str(SPEC_DIR))
-    from generate_openapi import product_spec
+    from generate_openapi import product_app, product_spec
 
-    return product_spec()
+    app = product_app()
+    return app, product_spec(app)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -662,19 +727,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    spec = _spec()
+    app, spec = _product()
+    unlisted = unlisted_operations(app, spec)
     if args.refresh_consumers:
         repos = dict(item.split("=", 1) for item in args.repo)
         missing = [name for name in CONSUMERS if name != SELF and name not in repos]
         if missing:
             parser.error(f"--refresh-consumers needs --repo for {', '.join(missing)}")
         snapshot = refresh_consumers(
-            spec, {name: Path(path) for name, path in repos.items()}, args.ref
+            spec, {name: Path(path) for name, path in repos.items()}, args.ref, unlisted
         )
         unmatched = {name: len(paths) for name, paths in snapshot["unmatched"].items()}
         print(f"Consumer counts written to {CONSUMERS_FILE} (unmatched /api/v1 paths: {unmatched})")
     try:
-        path = write(spec)
+        path = write(spec, unlisted)
     except RouteMapError as exc:
         print(f"route map refused:\n{exc}", file=sys.stderr)
         return 1
