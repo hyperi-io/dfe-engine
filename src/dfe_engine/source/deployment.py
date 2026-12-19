@@ -818,8 +818,14 @@ class SourceDeploymentStore:
             return None
         return _plan_artifact_from_record(source_name, version, doc.versions[version])
 
-    def save_deploy(self, result: SchemaDeployResult, source: Source) -> Path:
-        """Store a deploy result, recording its version as deployed when it applied."""
+    def save_deploy(
+        self, result: SchemaDeployResult, source: Source, *, deployed: bool | None = None
+    ) -> Path:
+        """Store a deploy result, recording its version as deployed when it applied.
+
+        ``deployed`` marks the version deployed in place of ``result.applied``, so a
+        record can be stored before its apps reconcile without reading as applied.
+        """
         _assert_version_on_source(source, result.version)
         doc = self._read_document(
             self.deploys_dir,
@@ -832,7 +838,7 @@ class SourceDeploymentStore:
             versions={},
         )
         doc.versions[result.version] = result
-        if result.applied:
+        if result.applied if deployed is None else deployed:
             doc.deployed_version = result.version
         doc.versions = _prune_versions_to_source(doc.versions, source)
         path = self._source_file(self.deploys_dir, source.source)
