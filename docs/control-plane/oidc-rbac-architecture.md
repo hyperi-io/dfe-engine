@@ -198,7 +198,7 @@ The adapter is where the provider quirks live:
 |-------|-----------|---------------|--------|
 | refs are names (dex, Okta) vs ids (Entra) vs absent (Google) | provider design | resolve ids by `source_id`, and call the directory API when the token lacks the name | built: id resolution by `source_id` match |
 | id stable, name mutable | directories rename groups | map roles on `id`, display `name` | built: `source_id` is the stable key |
-| overage (Entra over 200 groups gives a Graph pointer) | token size limits | detect the marker, fall back to the directory API | built: `rp.py` detects `_claim_names` and fetches `transitiveMemberOf` with the user's login token (`/me`: User.Read returns each group's id, which is all role resolution needs, and `GroupMember.Read.All` adds names), falling back to app credentials (tenant id + client secret) when Graph turns that token down |
+| overage (Entra over 200 groups gives a Graph pointer) | token size limits | detect the marker, fall back to the directory API | built: `rp.py` detects `_claim_names` and fetches `transitiveMemberOf` with the user's login token (`/me`: User.Read returns each group's id, which is all role resolution needs, and `GroupMember.Read.All` adds names), falling back to app credentials (tenant id + client secret, with the `GroupMember.Read.All` and `User.Read.All` application permissions) when Graph turns that token down |
 | nested groups | AD, Entra and Google nesting | take the closure the provider emits, or walk it when it does not | built: Entra emits the full closure in the token, and it is honoured per provider, not by a global toggle |
 | name collisions across tenants | bare names are not unique | namespace the key (source + domain) | partial: a name held by a group not linked to that IdP group is skipped (`name_taken`). Namespacing is not built |
 | non-role groups (mailing lists) | not all groups grant access | filter by group type | not built |
@@ -251,7 +251,7 @@ A deployment provides these, dfe-infra owns them and the engine consumes them:
   (materialised by ESO from OpenBao or a cloud secrets manager), or sent to the API. The provider config gives the env var NAMES, and the chart mounts the values. The tofu modules define the per-provider secret keys (client-id, client-secret, and extras such as the Google service account JSON, the Entra tenant-id and the Okta api-token).
 - Cloud IAM provisioning in tofu: `tf-oidc-google` (the OAuth client is
   console-only, so the module creates the group-resolver service account), `tf-oidc-entra` (app
-  registration and admin-consented `GroupMember.Read.All`) and `tf-oidc-okta` (OIDC
+  registration requesting `GroupMember.Read.All` and `User.Read.All`, which an admin consents to) and `tf-oidc-okta` (OIDC
   app, groups claim and API token), under dfe-infra `terraform/modules/`. The engine reads the resulting credentials.
 - DNS and TLS for the callback host. The relying-party callback is
   `https://{dfe_host}/api/v1/auth/oidc/{provider}/callback` (plus localhost for dev).
