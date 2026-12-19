@@ -26,7 +26,6 @@ through.
 
 import math
 import re
-import ssl
 import stat
 import sys
 import threading
