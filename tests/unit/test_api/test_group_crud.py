@@ -2151,6 +2151,54 @@ class TestLastAdminGroupMembership:
         assert recovery_accounts.state.group_store.get("ops-admins").members == ["ops"]
         assert "ops-admins" in store.get("ops").groups
 
+    @pytest.mark.parametrize(
+        ("method", "body"),
+        [
+            pytest.param("PUT", {"roles": ["viewer"]}, id="admin-role-removed"),
+            pytest.param("PUT", {"members": []}, id="members-dropped"),
+            pytest.param("DELETE", None, id="group-deleted"),
+        ],
+    )
+    def test_a_group_write_demoting_the_last_non_breakglass_admin_is_refused(
+        self, recovery_accounts, client, app, method, body
+    ):
+        """Break-glass can still sign in, and it does not count toward the floor (#347)."""
+        groups = recovery_accounts.state.group_store
+        store = recovery_accounts.state.account_store
+        groups.create("ops-admins", ["admin"], members=["ops"])
+        store.create("ops", secrets.token_urlsafe(16), groups=["ops-admins"])
+        store.update("admin", enabled=False, allow_protected=True)
+        assert store.get("breakglass").enabled is True
+        token = session_token(app, app.state.settings, {"sub": "breakglass", "org_id": "test-org"})
+
+        resp = client.request(
+            method,
+            "/api/v1/auth/groups/ops-admins",
+            json=body,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["code"] == "last_admin"
+        assert "break-glass" in resp.json()["detail"]
+        kept = groups.get("ops-admins")
+        assert (kept.roles, kept.members) == (["admin"], ["ops"])
+
+    def test_a_role_edit_is_allowed_while_another_admin_remains(
+        self, recovery_accounts, client, admin_headers
+    ):
+        recovery_accounts.state.group_store.create("ops-admins", ["admin"], members=["ops"])
+        recovery_accounts.state.account_store.create(
+            "ops", secrets.token_urlsafe(16), groups=["ops-admins"]
+        )
+
+        resp = client.put(
+            "/api/v1/auth/groups/ops-admins", json={"roles": ["viewer"]}, headers=admin_headers
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert recovery_accounts.state.group_store.get("ops-admins").roles == ["viewer"]
+
 
 class TestLinkedMembers:
     @pytest.fixture

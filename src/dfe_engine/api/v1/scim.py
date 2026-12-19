@@ -315,6 +315,28 @@ def _scim_may_move_link(group: Group, stamp: str, request: Request) -> bool:
     return group.source_provider in linked_providers([stamp], provider_bindings(request))
 
 
+def _scim_last_admin_group_change(
+    request: Request, *, group_name: str, after: Group | None
+) -> JSONResponse | None:
+    """Refuse replacing *group_name* with *after* (None deletes it) when that leaves no usable system admin."""
+    from dfe_engine.auth import admin_retirement
+
+    if not admin_retirement.locks_out_last_admin_by_group_change(
+        request.app.state.account_store,
+        request.app.state.group_store,
+        bindings=provider_bindings(request),
+        group_name=group_name,
+        after=after,
+    ):
+        return None
+    return scim_error(
+        409,
+        f"Cannot change '{group_name}': it would leave no usable system admin "
+        "other than break-glass",
+        "mutability",
+    )
+
+
 def _scim_last_admin_member_removals(
     request: Request, *, group_name: str, removed: set[str] | list[str]
 ) -> JSONResponse | None:
@@ -334,7 +356,7 @@ def _scim_last_admin_member_removals(
         return None
     return scim_error(
         409,
-        f"Cannot remove the last usable system admin from '{group_name}'",
+        f"Cannot remove the last usable system admin other than break-glass from '{group_name}'",
         "mutability",
     )
 
@@ -521,7 +543,7 @@ async def replace_user(user_id: str, user: CurrentUser, request: Request) -> Res
             409,
             (
                 f"Cannot deactivate '{user_id}': it is the last usable account "
-                "with the system admin role"
+                "other than break-glass with the system admin role"
             ),
         )
     store.update(
@@ -591,7 +613,7 @@ async def patch_user(user_id: str, user: CurrentUser, request: Request) -> Respo
                 409,
                 (
                     f"Cannot deactivate '{user_id}': it is the last usable account "
-                    "with the system admin role"
+                    "other than break-glass with the system admin role"
                 ),
             )
         store.update(user_id, enabled=enabled)
@@ -629,17 +651,17 @@ async def delete_user(user_id: str, user: CurrentUser, request: Request) -> Resp
     bindings = provider_bindings(request)
     held = groups_held(existing, groups, bindings=bindings)
     check_group_changes(after=(), before=held, groups=groups, request=request, user=user)
-    if admin_retirement.account_holds_system_admin(existing, groups, bindings=bindings):
-        if not admin_retirement.other_usable_admin_exists(
-            store, group_store, bindings=bindings, excluding=user_id
-        ):
-            return scim_error(
-                409,
-                (
-                    f"Cannot delete '{user_id}': it is the last usable account "
-                    "with the system admin role"
-                ),
-            )
+    store.protected.check_account_delete(user_id)
+    if admin_retirement.locks_out_last_admin(
+        existing, store, group_store, bindings=bindings, enabled=False
+    ):
+        return scim_error(
+            409,
+            (
+                f"Cannot delete '{user_id}': it is the last usable account "
+                "other than break-glass with the system admin role"
+            ),
+        )
     store.delete(user_id)
     delete_link_records(store, existing)
     forget_member(group_store, user_id)
@@ -790,9 +812,6 @@ async def replace_group(group_id: str, user: CurrentUser, request: Request) -> R
         check_role_assignment(request, user, existing.roles, scope_of(existing))
     # Recovery credentials before last-admin: a drop of admin/breakglass is 403, not 409.
     store.protected.check_members_replaced(group_id, existing.members, new_members)
-    last_admin = _scim_last_admin_member_removals(request, group_name=group_id, removed=old - new)
-    if last_admin is not None:
-        return last_admin
     if moves_link:
         if not _scim_may_move_link(existing, str(fields["source_provider"]), request):
             return scim_error(
@@ -816,6 +835,11 @@ async def replace_group(group_id: str, user: CurrentUser, request: Request) -> R
     stored = existing.model_copy(
         update={"source_id": fields["source_id"], "source_provider": provider}
     )
+    last_admin = _scim_last_admin_group_change(
+        request, group_name=group_id, after=stored.model_copy(update={"members": new_members})
+    )
+    if last_admin is not None:
+        return last_admin
     linked = org_link_holders(group=stored, request=request) if moves_link else []
     refusal = org_role_refusal(group=stored, members=[*(new - old), *linked], request=request)
     if refusal is not None:
@@ -919,7 +943,7 @@ async def delete_group(group_id: str, user: CurrentUser, request: Request) -> Re
     # Checked before the first detach, so deleting the admin group with a recovery
     # credential in it refuses whole rather than part-way through.
     store.protected.check_member_removal(group_id, members)
-    last_admin = _scim_last_admin_member_removals(request, group_name=group_id, removed=members)
+    last_admin = _scim_last_admin_group_change(request, group_name=group_id, after=None)
     if last_admin is not None:
         return last_admin
     for username in members:

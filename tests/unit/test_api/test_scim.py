@@ -32,6 +32,7 @@ from dfe_engine.auth.scim_mapping import (
     scim_group_to_group_fields,
     scim_user_to_account_fields,
 )
+from tests.support.accounts import session_token
 from tests.support.failing_stores import StampFailingAccountStore
 from tests.support.present import present
 from tests.support.racing_stores import RacingAccountStore
@@ -767,6 +768,52 @@ class TestScimProtectedNames:
         assert resp.status_code == 403, resp.text
         assert recovery_accounts.state.group_store.get(RECOVERY_GROUP) is not None
         assert username in recovery_accounts.state.group_store.get(RECOVERY_GROUP).members
+
+
+class TestScimBreakglassDoesNotHoldTheAdminFloor:
+    """A usable break-glass account does not let SCIM cut off the last real admin (#347)."""
+
+    @pytest.mark.parametrize(
+        ("method", "path", "body"),
+        [
+            pytest.param("DELETE", "Users/ops", None, id="delete-user"),
+            pytest.param(
+                "PATCH",
+                "Users/ops",
+                {
+                    "schemas": [PATCH_SCHEMA],
+                    "Operations": [{"op": "replace", "path": "active", "value": False}],
+                },
+                id="deactivate-user",
+            ),
+            pytest.param(
+                "PUT",
+                "Groups/ops-admins",
+                {"schemas": [GROUP_SCHEMA], "displayName": "ops-admins", "members": []},
+                id="empty-group",
+            ),
+            pytest.param("DELETE", "Groups/ops-admins", None, id="delete-group"),
+        ],
+    )
+    def test_the_last_non_breakglass_admin_is_refused(
+        self, recovery_accounts, client, app, method, path, body
+    ):
+        groups = recovery_accounts.state.group_store
+        store = recovery_accounts.state.account_store
+        groups.create("ops-admins", ["admin"], members=["ops"])
+        store.create("ops", secrets.token_urlsafe(16), groups=["ops-admins"])
+        store.update("admin", enabled=False, allow_protected=True)
+        assert store.get(BREAKGLASS).enabled is True
+        token = session_token(app, app.state.settings, {"sub": BREAKGLASS, "org_id": "test-org"})
+
+        resp = client.request(
+            method, f"{BASE}/{path}", json=body, headers={"Authorization": f"Bearer {token}"}
+        )
+
+        assert resp.status_code == 409, resp.text
+        assert "break-glass" in resp.json()["detail"]
+        assert store.get("ops").enabled is True
+        assert groups.get("ops-admins").members == ["ops"]
 
 
 class TestScimProtectedNamesStillWork:

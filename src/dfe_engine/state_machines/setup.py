@@ -16,7 +16,7 @@ Wizard order (declared in :data:`SETUP_STEPS`)::
 
     oidc_provider    optional   configure an external IdP
     organisations    required   name your organisation, the deployment's own
-    first_user       required   create a real user (NOT a seeded credential)
+    first_user       required   create a real system admin (NOT a seeded credential)
 
 A step applies when the thing it configures actually exists -- not when a
 settings toggle says so. ``app.py`` bootstraps the account store and seeds the
@@ -424,22 +424,31 @@ def _home_org(ctx: SetupContext) -> Org | None:
 
 
 def _has_real_user(ctx: SetupContext) -> bool:
-    """True once an enabled account exists that is neither seeded credential.
+    """True once an enabled account other than the seeded pair holds a system-scope admin group.
 
     Local or external (OIDC/JIT/SCIM-provisioned) both count -- the step is
-    about having a real identity, not about how it authenticates.
+    about having a real identity, not about how it authenticates. It holds the
+    group the way a session does, under the deployment's provider bindings.
 
     Neither the local admin nor ``breakglass`` clears it. Both are seeded by
     ``bootstrap_auth`` rather than created by an operator, and break-glass is a
     shared recovery credential, so a deployment holding only those two has
-    nobody to attribute day-to-day work to.
+    nobody to attribute day-to-day work to. A first user without the admin role
+    would leave nobody but the seeded pair able to run the deployment, so the
+    bootstrap admin could never be retired.
     """
-    if ctx.account_store is None:
+    if ctx.account_store is None or ctx.group_store is None:
         return False
     seeded = {ctx.bootstrap_admin_name, BREAKGLASS_USERNAME}
-    return any(
-        account.enabled and account.username not in seeded for account in ctx.account_store.scan()
-    )
+    groups = ctx.group_store.list()
+    for account in ctx.account_store.scan():
+        if (not account.enabled) or (account.username in seeded):
+            continue
+        if admin_retirement.account_holds_system_admin(
+            account, groups, bindings=ctx.provider_bindings
+        ):
+            return True
+    return False
 
 
 def default_credentials(ctx: SetupContext) -> bool:
@@ -479,8 +488,9 @@ SETUP_STEPS: tuple[StepDefinition, ...] = (
         id=STEP_FIRST_USER,
         title="Create your first user",
         description=(
-            "Add a real user -- local or from your IdP -- separate from the "
-            "shared admin account, so day-to-day work is attributable."
+            "Add a real user -- local or from your IdP -- in a system admin group, "
+            "separate from the shared admin account, so day-to-day work is "
+            "attributable and the shared admin can be retired."
         ),
         applies=lambda ctx: ctx.account_store is not None,
         required=lambda _ctx: True,

@@ -1828,6 +1828,52 @@ class TestDeleteAccount:
         assert store.get("ops") is not None
 
 
+class TestBreakglassDoesNotHoldTheAdminFloor:
+    """A usable break-glass account does not let the last real admin be cut off (#347)."""
+
+    @pytest.mark.parametrize(
+        ("method", "body"),
+        [
+            pytest.param("PUT", {"enabled": False}, id="disable"),
+            pytest.param("PUT", {"blocked": True}, id="block"),
+            pytest.param("PUT", {"groups": ["dfe-viewers"]}, id="demote"),
+            pytest.param("DELETE", None, id="delete"),
+        ],
+    )
+    def test_the_last_non_breakglass_admin_is_refused(
+        self, recovery_accounts, client, admin_headers, app, method, body
+    ):
+        store = recovery_accounts.state.account_store
+        created = client.post(
+            "/api/v1/auth/accounts",
+            json={
+                "name": "Test User",
+                "username": "ops",
+                "password": _PASSWORD,
+                "groups": ["dfe-admins"],
+            },
+            headers=admin_headers,
+        )
+        assert created.status_code == 201, created.text
+        store.update("admin", enabled=False, allow_protected=True)
+        assert store.get("breakglass").enabled is True
+        token = session_token(app, app.state.settings, {"sub": "breakglass", "org_id": "test-org"})
+
+        resp = client.request(
+            method,
+            "/api/v1/auth/accounts/ops",
+            json=body,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["code"] == "last_admin"
+        assert "break-glass" in resp.json()["detail"]
+        ops = store.get("ops")
+        assert (ops.enabled, ops.blocked) == (True, False)
+        assert "ops" in recovery_accounts.state.group_store.get("dfe-admins").members
+
+
 # -- The protected-name floor (issue #505) --------------------
 
 

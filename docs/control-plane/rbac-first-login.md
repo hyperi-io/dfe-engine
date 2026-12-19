@@ -55,4 +55,10 @@ A deployment that commits straight to main (dev, solo, auto-merge) is done at on
 
 The next boot issues the rotated value with a forced change. The engine never writes the password into its YAML store. The rotated password faces the two rules that gate startup, 12 characters minimum and never the default, so a rotation cannot lock the deployment out of its next boot. Either is a 422 naming the field. Any other account answers 400 `not_store_backed` and is reset instead.
 
-The console never retires `admin`: its first login replaces the minted password, and from then on it is reset like any other account. `POST /api/v1/auth/setup/retire-admin` remains for an operator with a policy to disable it once the deployment has another admin.
+The console never retires `admin`: its first login replaces the minted password, and from then on it is reset like any other account. `POST /api/v1/auth/setup/retire-admin` remains for an operator with a policy to disable it once the deployment has another admin. Retiring disables `admin`, which moves its session marker, so every token already issued to it is refused from the next request.
+
+## The last admin
+
+Setup's `first_user` step completes only once an enabled account other than `admin` and `breakglass` holds a system-scope group carrying the `admin` role.
+
+A write that leaves no usable system admin is refused with `409 last_admin` (SCIM answers `409`). That covers disabling, blocking, deleting or demoting an account, unlinking its sign-in, and a group write that drops members, removes `admin` from its roles, moves its link or deletes it. Usable means enabled, unblocked and past any issued password. `breakglass` never counts, so a working recovery credential can't stand in for the last normal admin. `admin` counts while it can sign in.
