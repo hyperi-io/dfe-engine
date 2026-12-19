@@ -24,9 +24,11 @@ What each kind of artefact is pinned by:
 | PyPI package | `uv.lock` hashes, `>=` floors in `pyproject.toml` |
 | Container image | `repo/name:tag@sha256:<digest>` |
 | GitHub Action | The full 40-character commit SHA, never `@vN` |
-| Helm chart or operator | A digest, else the version the same rules chose |
+| Helm chart or operator | A digest if the registry has one, else a version |
 
-The committed `uv.lock` is the PyPI pin, and the floors sit at the pinned version. hyperi-ci's reusable-workflow caller stays on `@main`.
+A chart or operator without a digest is pinned to the version the same rules chose.
+
+The committed `uv.lock` is the PyPI pin, with the floors at the pinned version. The one GitHub Action exception is the hyperi-ci reusable workflow, which stays on `@main`.
 
 ## Where each repo stands
 

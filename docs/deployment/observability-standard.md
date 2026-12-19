@@ -101,7 +101,7 @@ The daemonset reads container stdout and forwards it to the gateway, which takes
 | Kubernetes (dfe-infra) | `otel-collector` gateway and daemonset | `dfe` | `clickhouse.database` |
 | Docker (dfe-docker) | the bundled `otel-collector` | `dfe` | `DFE_OTEL_DATABASE` |
 
-- Kubernetes: the collector runs in the `otel` namespace, and `clickhouse.database` is in dfe-infra `argocd/values/common.yaml`.
+- Kubernetes: the collector runs in the `otel` namespace. `clickhouse.database` is in dfe-infra `argocd/values/common.yaml`.
 - Docker: the collector runs on a profile that declares `otel`, or with `DFE_OTEL_ENABLED=true`.
 
 Both write `dfe.otel_*` by default, not dfe-hyperdx's `default` database. dfe-schemas declares the tables and dfe-engine applies them at its startup. The collector runs with `create_schema: false`, so it inserts and creates nothing.
@@ -169,21 +169,17 @@ The runner has no HTTP listener, so nothing scrapes it. It pushes on the OTLP en
 | Metric | Labels | Counts or records |
 |---|---|---|
 | `dfe_hunt_runs_total` | `hunt_id`, `outcome` | runs |
-| `dfe_hunt_run_duration_seconds` | - | run time |
-| `dfe_hunt_rows_written_total` | - | rows written |
-| `dfe_hunt_overruns_total` | - | runs that overran their interval |
+| `dfe_hunt_run_duration_seconds` | `hunt_id` | run time |
+| `dfe_hunt_rows_written_total` | `hunt_id` | rows written |
+| `dfe_hunt_overruns_total` | `hunt_id` | runs that overran their interval |
 | `dfe_hunt_claims_total` | `hunt_id`, `outcome` | fire claims |
 | `dfe_hunt_backlog` | - | due fires |
 | `dfe_hunt_tick_duration_seconds` | - | poll time |
 | `dfe_hunt_clickhouse_unavailable_total` | `stage`, `reason` | ClickHouse outages |
-| `dfe_hunt_fire_failures_total` | `hunt_id`, `reason` | failed fires |
-| `dfe_hunt_fires_held_total` | `hunt_id` | fires held after a failure |
-| `dfe_hunt_detections_capped_total` | `hunt_id`, `rule_id` | runs that hit the detection cap |
-| `dfe_hunt_detections_dropped_total` | `hunt_id`, `rule_id` | matches the cap left unwritten |
 
 A ClickHouse the runner cannot use never ends the process. At startup an outage (`reason=connection`), a refused login (`reason=authentication`, the runner's user not made yet) or a full server (`reason=capacity`) is retried on the `clickhouse.resilience` back-off, jittered and with no budget, and a tick that hits one is skipped until the next poll. Each adds 1 to `dfe_hunt_clickhouse_unavailable_total` with `stage` `connect` or `tick`, and the outage logs one WARN line when it starts.
 
-The runner's failed-fire back-off, the detection cap and the late-row metrics are in [Hunt runner reliability](hunt-runner-reliability.md).
+The failed-fire, detection-cap and late-row metrics are in [Hunt runner reliability](hunt-runner-reliability.md), with the behaviour behind each.
 
 ## Acceptance tests
 

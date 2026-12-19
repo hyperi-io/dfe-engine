@@ -4,7 +4,7 @@ Every KEDA-scaled app scales on CPU. The ingest apps scale on scalo ScalingPress
 
 ## What DFE scales
 
-How each component scales out and in:
+KEDA scales the apps and the Strimzi brokers. Everything else is sized, scaled by hand or left to the platform:
 
 | Component | Scales out | Scales in |
 |---|---|---|
@@ -138,7 +138,7 @@ flowchart LR
 
 scalo registers the composite as a bare `scaling_pressure` gauge. An app emits it under that name, or as `<namespace>_scaling_pressure` when its deployment sets a metrics namespace. The shim reads every series of the gauge for one service and returns the hottest:
 
-- Name: the bare `scaling_pressure`, and any name ending in `_scaling_pressure` whatever its prefix. A name ending in `scaling_pressure` with no underscore separator doesn't match.
+- Name: the bare `scaling_pressure` and any name ending in `_scaling_pressure`, whatever its prefix. A name ending in `scaling_pressure` with no underscore separator doesn't match.
 - Service: `ServiceName` is the app instance, matched exactly.
 - Series: one metric name, one attribute set and one pod. A push over OTLP names the pod in the resource (`service.instance.id`). A Prometheus scrape names it in the data-point attributes. Rows that name no pod share one series.
 - Reduction: each series is averaged over a 120s window, then the MAX across series is returned, so the hottest pod sets the value. The window is two of scalo's 60s export intervals, so every live pod has a reading in it. Averaging the pods together would report a busy pod and an idle one as one lukewarm number.
@@ -168,10 +168,12 @@ The docs site fills the table below from the dfe-infra chart renders at the stac
 <!-- dfe-keda-table -->
 | App | KEDA | Triggers by default |
 | --- | --- | --- |
-| dfe-receiver / dfe-loader | on | CPU ~70% and scalo ScalingPressure (shim, target 70) |
+| dfe-receiver / dfe-loader | on | CPU ~70%, ScalingPressure on single and scale |
 | dfe-archiver, dfe-transform-elastic / vrl / vector | on | CPU ~70%, ScalingPressure on single and scale |
 | dfe-ui | on | CPU ~70% |
 <!-- /dfe-keda-table -->
+
+ScalingPressure is read through the shim, with a target of 70.
 
 Apps that never autoscale:
 

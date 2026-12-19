@@ -12,6 +12,7 @@ The pages in this area:
 | Doc | Covers |
 | --- | --- |
 | [backing-services.md](backing-services.md) | per-backend swap matrix |
+| [dfe-docker-composition.md](dfe-docker-composition.md) | what dfe-docker runs and why it stays small |
 | [transports.md](transports.md) | profile x transport, Kafka provider swap, receiver buffers |
 | [keda-scaling.md](keda-scaling.md) | CPU and ScalingPressure scaling via dfe-keda-shim |
 | [observability-standard.md](observability-standard.md) | one OTel destination, modes, log schema |
@@ -19,7 +20,7 @@ The pages in this area:
 | [supply-chain-pinning.md](supply-chain-pinning.md) | pick-latest-per-rules then SHA-pin |
 | [e2e-acceptance.md](e2e-acceptance.md) | the two sign-off scenarios (k8s + docker) |
 
-KEDA scaling is on by default for the ingest apps.
+[KEDA scaling](keda-scaling.md) is on by default for the ingest apps.
 
 ## Layered deployment model
 
@@ -112,7 +113,7 @@ flowchart LR
   style l2 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
-*Figure 1. L4 Detail -- Deployment layers. Layers run left to right. Layer 0 runs top to bottom.* Up: [L2 Services -- dfe-engine](../architecture.md).
+*Figure 1. L4 Detail -- Deployment layers. Layers run left to right. Layers 0 and 2 run top to bottom.* Up: [L2 Services -- dfe-engine](../architecture.md).
 
 Layer 0 is the platform baseline. The deployment assumes a bare cluster and nothing more. dfe-infra `bootstrap/bootstrap.sh` lays down the baseline with a **detect-or-install** probe for every
 dependency: if a healthy controller and its CRDs are present, ADOPT it and create
@@ -169,7 +170,7 @@ per tier: [transports.md](transports.md).
 | single | k8s | Kafka | yes (single broker) | reliability |
 | scale | k8s | Kafka | yes (multi-broker cluster) | reliability |
 
-- dfe-docker: four profiles, `slim-grpc`, `slim-kafka`, `single-grpc` and `single-kafka` (the default). It fits an SME, a single host, or anything smaller than `slim`.
+- dfe-docker: two profiles, `slim` (gRPC, no broker) and `single` (Kafka, the default). It fits an SME, a single host, or anything smaller than k8s `slim`.
 - slim: gRPC runs receiver to loader direct. It fits bare-minimum k8s and is the smallest k8s tier.
 - single: one node of everything, with Kafka.
 - scale: everything clustered, with ReplicatedMergeTree and a dedicated Keeper.
@@ -191,23 +192,22 @@ A tier sets defaults, and a deployer overrides any single dial.
 | dfe-receiver (ingest) | on | on | on | on |
 | dfe-loader (ingest) | on | on | on | on |
 | dfe-hunt-runner (detection hunts) | on | on [1] | on [1] | on [1] |
-| dfe-archiver | single-kafka | on [2] | on [2] | on [2] |
-| dfe-fetcher | single-kafka [3] | - [4] | src | src |
-| dfe-transform-elastic / vrl | single-kafka [3] | - [4] | src | src |
-| dfe-transform-vector | single-kafka [3] | - [4] | opt | opt |
+| dfe-archiver | single | on [2] | on [2] | on [2] |
+| dfe-fetcher | single [3] | - [4] | src | src |
+| dfe-transform-elastic / vrl | single [3] | - [4] | src | src |
+| dfe-transform-vector | single [3] | - [4] | opt | opt |
 | ClickHouse | single | single | single | cluster |
 | DocumentDB store (Observe) | documentdb-local | on | on | on |
-| Kafka | Kafka profiles | off | single | cluster |
-| Kafbat | Kafka profiles | off | on | on |
+| Kafka | single | off | single | cluster |
+| Kafbat | single | off | on | on |
 | Layer 0 (Argo CD + operators + StorageClass/LB) | n/a [5] | on | on | on |
 
 - [1] One steady pod on every k8s tier, slim included. Its autoscaling is
   beta and off by default. Keep it off: see
   [../data-plane/hunt-runner-scaling.md](../data-plane/hunt-runner-scaling.md).
 - [2] Deployed and idle until an operator names a destination and topics.
-- [3] `single-kafka` runs them, one idle instance each, and no other profile does. `single-grpc`
-  runs the same services as `slim-grpc`, the core data path alone
-  (dfe-docker `README.md`).
+- [3] `single` runs them, one idle instance each, and `slim` does not. `slim`
+  runs the core data path alone (dfe-docker `README.md`).
 - [4] The direct transport runs the receiver to loader path alone, so saving
   a source that needs a fetcher or a transform is refused.
 - [5] dfe-docker is Compose, not k8s - no Argo/operators layer. The
@@ -297,7 +297,7 @@ cluster-secret annotations). Full swap matrix:
   - `loadbalancer` (the default) is a LoadBalancer Service for the receiver, rendered when `allow` lists CIDRs and not otherwise.
   - `gateway` is `receiver.{domain}` on the gateway.
   - `tunnel` is no public door, for a fleet that dials in over the edge VPN.
-- On a Kafka tier the receiver then talks to internal Kafka (ClusterIP, private), and isolation is by NetworkPolicy.
+- On a Kafka tier the receiver talks to internal Kafka (ClusterIP, private). On every tier isolation is by NetworkPolicy.
 - Engine ports: the API listens on 8000. Health (`/livez`, `/readyz`) and
   `/metrics` are on 9090, apart from the API traffic.
 
