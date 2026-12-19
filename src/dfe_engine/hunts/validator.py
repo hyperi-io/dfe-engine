@@ -65,8 +65,16 @@ class HuntValidator:
             :class:`UnknownRuleError`, except a rule it holds: the rules a stored hunt
             already names, so a hunt whose rule was deleted stays editable.
         """
-        logger.info("--- HUNT VALIDATOR STARTED ---")
-        logger.info(f"Hunt Config:\n {hunt_data} ")
+        # The config body holds alert channel URLs, and an Apprise URL can carry a token.
+        hunt = hunt_data.get("name") or hunt_data.get("display_name") or ""
+        rules = hunt_data.get("rules")
+        customers = hunt_data.get("customers")
+        logger.info(
+            "validating hunt",
+            hunt=hunt,
+            rules=len(rules) if isinstance(rules, list) else 0,
+            customers=len(customers) if isinstance(customers, list) else 0,
+        )
 
         HuntValidator._validate_yaml_structure(hunt_data)
         HuntValidator._validate_required_fields(hunt_data, checkpoint_timestamp_field)
@@ -74,7 +82,7 @@ class HuntValidator:
         HuntValidator._validate_rules(hunt_data, rules_dir, source_registry, held_rules)
         HuntValidator._validate_scheduling_fields(hunt_data)
 
-        logger.info("--- HUNT VALIDATOR COMPLETED ---")
+        logger.info("hunt validated", hunt=hunt)
 
     @staticmethod
     def _validate_yaml_structure(hunt_data: dict) -> None:
