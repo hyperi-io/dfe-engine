@@ -4,6 +4,7 @@ import json
 from unittest.mock import MagicMock, patch
 
 import pytest
+from scalo.logger import logger
 
 from dfe_engine.hunts.alert import (
     AlertConfig,
@@ -361,14 +362,23 @@ class TestSend:
         assert d._send("title", "body") is False
 
     @patch("dfe_engine.hunts.alert.apprise.Apprise")
-    def test_send_exception(self, mock_apprise):
+    def test_send_exception_logs_no_channel_url(self, mock_apprise):
         mock_ap = MagicMock()
-        mock_ap.notify.side_effect = RuntimeError("network error")
+        mock_ap.notify.side_effect = RuntimeError("POST slack://TokenA/TokenB/SecretC/ refused")
         mock_apprise.return_value = mock_ap
+        lines: list[str] = []
+        sink = logger.add(lines.append, format="{message}")
 
-        config = AlertConfig(channels=["slack://t"])
-        d = AlertDispatcher(config)
-        assert d._send("title", "body") is False
+        try:
+            config = AlertConfig(channels=["slack://t"])
+            d = AlertDispatcher(config)
+            assert d._send("title", "body") is False
+        finally:
+            logger.remove(sink)
+
+        logged = "".join(lines)
+        assert "RuntimeError" in logged
+        assert "SecretC" not in logged
 
     @pytest.mark.parametrize(
         ("channels", "kept"),
