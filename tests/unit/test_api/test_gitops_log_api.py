@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from dfe_engine.api.deps import _registries
 from dfe_engine.gitcrud import GitCrud, default_registry
+from dfe_engine.gitcrud.routing import WritePosture
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.governance import PolicyStore
+from dfe_engine.source.registry import SourceRegistry
 
 
 def _wire_gitcrud(app, tmp_path):
@@ -86,3 +89,29 @@ class TestGitopsLogApi:
         )
         assert resp.status_code == 400
         assert resp.json()["code"] == "unknown_cursor"
+
+    def test_a_source_save_and_delete_name_the_user(self, client, app, admin_headers, tmp_path):
+        gc = _wire_gitcrud(app, tmp_path)
+        previous = _registries["source"]
+        _registries["source"] = SourceRegistry(
+            crud=gc, posture=WritePosture(environment="dev", mode="team")
+        )
+        try:
+            created = client.post(
+                "/api/v1/sources",
+                json={"source": "fw-logs", "match": {"field": "tags.type", "value": "fw-logs"}},
+                headers=admin_headers,
+            )
+            assert created.status_code == 201, created.text
+            deleted = client.delete("/api/v1/sources/fw-logs", headers=admin_headers)
+            assert deleted.status_code == 200, deleted.text
+
+            resp = client.get("/api/v1/gitops/log", headers=admin_headers)
+        finally:
+            _registries["source"] = previous
+
+        assert resp.status_code == 200, resp.text
+        entries = resp.json()["entries"]
+        actors = [e["actor"] for e in entries if "sources/fw-logs" in e["resources"]]
+        assert len(actors) == 2
+        assert all(actor.startswith("admin <") for actor in actors), actors

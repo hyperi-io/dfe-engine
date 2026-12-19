@@ -179,6 +179,24 @@ def build_message(ctx: CommitContext) -> str:
     return f"{subject}\n\n{body}\n\n[skip ci]"
 
 
+def with_actor(message: str, actor: str) -> str:
+    """``message`` with a ``DFE-Actor`` trailer, unless a line of it already names one.
+
+    The audit log attributes a commit with no trailer to the engine's git author. The
+    actor is joined onto one line, so a newline in it cannot add a trailer of its own.
+
+    Args:
+        message: The commit message as its caller wrote it.
+        actor: Who made the change.
+
+    Returns:
+        The message, with ``DFE-Actor: <actor>`` after a blank line where it had none.
+    """
+    if any(line.startswith("DFE-Actor:") for line in message.splitlines()[1:]):
+        return message
+    return f"{message.rstrip()}\n\nDFE-Actor: {' '.join(actor.split())}"
+
+
 def validate_subject(subject: str) -> None:
     """ASCII-only, single-line, <=50 chars, an allowed type prefix."""
     if not _is_ascii(subject):
