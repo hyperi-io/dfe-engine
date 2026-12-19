@@ -20,6 +20,19 @@ def warnings():
 
 
 @pytest.fixture
+def logged():
+    """Every record the validator logs while the test runs, at any level, fields included."""
+    seen: list[str] = []
+    handler = logger.add(
+        lambda message: seen.append(f"{message.record['message']} {message.record['extra']}"),
+        level="TRACE",
+        format="{message}",
+    )
+    yield seen
+    logger.remove(handler)
+
+
+@pytest.fixture
 def rule_dir(tmp_path):
     """A rules directory holding ``test_rule.yaml``, as the rule registry writes it."""
     rule_file = tmp_path / "test_rule.yaml"
@@ -163,6 +176,44 @@ class TestValidatorSchedulingFields:
         else:
             with pytest.raises(ValueError, match="'enabled'"):
                 HuntValidator.validate_hunt_configuration(data, rule_dir, "timestamp_load")
+
+
+class TestValidatorLogging:
+    """The validator names the hunt in its log, never the config body."""
+
+    @pytest.mark.parametrize(
+        "channel",
+        [
+            pytest.param("slack://T0001/B0002/s3cr3tT0ken", id="token_in_path"),
+            pytest.param("mailtos://alerts:s3cr3tT0ken@mail.example.com", id="password_in_url"),
+        ],
+    )
+    def test_an_alert_channel_never_reaches_the_log(self, rule_dir, logged, channel):
+        data = _base_hunt_data()
+        data["alerts"] = {"channels": [channel]}
+
+        HuntValidator.validate_hunt_configuration(data, rule_dir, "timestamp_load")
+
+        assert logged
+        assert not [line for line in logged if "s3cr3tT0ken" in line]
+
+    def test_a_refused_hunt_logs_no_channel_either(self, rule_dir, logged):
+        data = _base_hunt_data()
+        data["alerts"] = {"channels": ["slack://T0001/B0002/s3cr3tT0ken"]}
+        data["log_buffer"] = 0
+
+        with pytest.raises(ValueError, match="log_buffer"):
+            HuntValidator.validate_hunt_configuration(data, rule_dir, "timestamp_load")
+
+        assert not [line for line in logged if "s3cr3tT0ken" in line]
+
+    def test_the_log_names_the_hunt_and_counts_its_parts(self, rule_dir, logged):
+        HuntValidator.validate_hunt_configuration(_base_hunt_data(), rule_dir, "timestamp_load")
+
+        [started] = [line for line in logged if line.startswith("validating hunt")]
+        assert "'hunt': 'test_hunt'" in started
+        assert "'rules': 1" in started
+        assert "'customers': 1" in started
 
 
 class TestValidatorRuleFile:

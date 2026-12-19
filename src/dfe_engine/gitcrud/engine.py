@@ -29,7 +29,7 @@ from typing import Any
 from dfe_engine.gitops.repo import GitopsHeadMovedError, GitopsRepo, PublishResult
 from dfe_engine.yaml_utils import yaml_dump_string, yaml_load, yaml_load_string
 
-from .commit_policy import validate_name, validate_resource_path
+from .commit_policy import validate_name, validate_resource_path, with_actor
 from .registry import ResourceClass, ResourceClassRegistry, default_registry
 
 _MISSING = object()
@@ -427,7 +427,7 @@ class GitCrud:
         tracked branch -- the PR path the routing layer uses for production+team.
         """
         cls = self._cls(cls_name)
-        msg = message or f"{cls.name}({name}): update by {actor}"
+        msg = with_actor(message or f"{cls.name}({name}): update by {actor}", actor)
         rel = self._rel(cls, name)
         return self._publish(
             cls_name,
@@ -456,7 +456,7 @@ class GitCrud:
             cls = self._cls(cls_name)
             rel = self._rel(cls, name)
             artifacts[rel] = self._yaml(cls, name, rel, doc)
-        return self._repo.publish(artifacts, message, branch=branch or None)
+        return self._repo.publish(artifacts, with_actor(message, actor), branch=branch or None)
 
     def payloads(self, cls_name: str, name: str) -> builtins.list[str]:
         """Every payload file in a bundle, as bundle-relative posix paths."""
@@ -513,7 +513,7 @@ class GitCrud:
         for relpath, content in (writes or {}).items():
             artifacts[self._rel_payload(cls, name, relpath)] = content
         deletions = [self._rel_payload(cls, name, r) for r in (removals or [])]
-        msg = message or f"{cls.name}({name}): update by {actor}"
+        msg = with_actor(message or f"{cls.name}({name}): update by {actor}", actor)
         return self._publish(
             cls_name,
             name,
@@ -548,7 +548,7 @@ class GitCrud:
         with self.reading():
             doc = self._read_doc(cls, name) if self._readable(self._file(cls, name)) else {}
         _set_path(doc, dotpath, value)
-        msg = message or f"{cls.name}({name}): set {dotpath} by {actor}"
+        msg = with_actor(message or f"{cls.name}({name}): set {dotpath} by {actor}", actor)
         rel = self._rel(cls, name)
         return self._publish(
             cls_name,
@@ -607,7 +607,7 @@ class GitCrud:
                 deletions += [
                     self._rel_payload(cls, name, p) for p in self._payload_names(cls, name)
                 ]
-        msg = message or f"{cls.name}({name}): delete by {actor}"
+        msg = with_actor(message or f"{cls.name}({name}): delete by {actor}", actor)
         return self._publish(
             cls_name,
             name,
