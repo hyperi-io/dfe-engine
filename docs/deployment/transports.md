@@ -39,6 +39,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -62,6 +64,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -77,23 +80,15 @@ flowchart LR
   accTitle: L4 Detail -- Broker choice
   accDescr: kafka.mode single runs one standalone broker. cluster deploys brokers through an operator, Strimzi by default or Redpanda behind its licence gate. external connects to a supplied broker, MSK provisioned, Confluent Cloud or Redpanda Cloud.
 
-  mode{"<b>kafka.mode?</b>"}
+  mode{"<b>Which kafka.mode?</b>"}
   single[("<b>One broker</b><br/><span>StatefulSet</span>")]
-
-  subgraph deployed["Operator-deployed"]
-    direction LR
-    strimzi[("<b>Strimzi</b><br/><span>default</span>")] ~~~ redpanda[("<b>Redpanda</b><br/><span>licence gate</span>")]
-  end
-
-  subgraph supplied["Supplied broker"]
-    direction LR
-    msk[("<b>MSK</b><br/><span>provisioned</span>")] ~~~ confluent[("<b>Confluent Cloud</b>")] ~~~ rpcloud[("<b>Redpanda Cloud</b>")]
-  end
+  deployed[("<b>Operator-deployed</b><br/><span>Strimzi, or licensed Redpanda</span>")]
+  supplied[("<b>Supplied broker</b><br/><span>MSK, Confluent or Redpanda Cloud</span>")]
 
   mode -->|single| single
   mode -->|cluster| deployed
   mode -->|external| supplied
-  class single,strimzi,redpanda,msk,confluent,rpcloud bus
+  class single,deployed,supplied bus
   class mode decision
   classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
   classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
@@ -106,8 +101,6 @@ flowchart LR
   classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
   classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
   classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
-  style deployed fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style supplied fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
 *Figure 1. L4 Detail -- Broker choice. The Supplied broker group is brokers the deployer supplies.* Up: [Deployment](README.md).
