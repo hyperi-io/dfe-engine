@@ -58,6 +58,7 @@ STATUS_LABELS = {"merged": "merged into"}
 # A row in these states names where it goes, so its target is parsed and checked.
 PLACED = frozenset({"moved", "merged", "unchanged"})
 METHODS = frozenset({"GET", "PUT", "PATCH", "POST", "DELETE"})
+METHOD_ORDER = ("GET", "POST", "PUT", "PATCH", "DELETE")
 
 # Each consumer: its label in the page, the paths searched, and paths skipped as generated from the spec.
 CONSUMERS: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] = {
@@ -328,14 +329,165 @@ def _renamed_only(row: Row) -> bool:
     )
 
 
-def _table(rows: list[Row], cells: dict[str, list[str]]) -> list[str]:
-    lines = [
-        "| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |",
-        "|---|---|---|---|---|---|---|---|",
-    ]
-    for row in sorted(rows, key=lambda row: (row.path, row.method)):
-        lines.append("| " + " | ".join(cells[row.key]) + " |")
+API_PREFIX = "/api/v1"
+
+
+@dataclass(frozen=True, slots=True)
+class Cells:
+    """The text of each cell in one row."""
+
+    method: str
+    old: str
+    new: str
+    operation_id: str
+    cli: str
+    tool: str
+    status: str
+    consumers: str
+    note: str
+
+
+def _short(path: str) -> str:
+    """``path`` below ``/api/v1``, the prefix every path on the page shares."""
+    return path.removeprefix(API_PREFIX) or "/"
+
+
+def _method(row: Row) -> str:
+    """The method the operation has today, then the one it moves to when that differs."""
+    return row.method if row.method == row.new_method else f"{row.method} -> {row.new_method}"
+
+
+def _row_cells(row: Row, operations: dict[str, Any], notes: dict[str, str], used: str) -> Cells:
+    method = _method(row)
+    old = _code(_short(row.path))
+    if row.status in PLACED:
+        name = _target_name(row)
+        note = notes.get(row.note or "", "")
+        if not note and _renamed_only(row):
+            note = "Same URL: the path parameter is renamed."
+        return Cells(
+            method,
+            old,
+            _code(_short(row.new_path)),
+            _code(name.operation_id),
+            _code(f"dfe {' '.join(name.hierarchy)} {name.verb}"),
+            _code(HIERARCHY.tool_name(name)),
+            STATUS_LABELS.get(row.status, row.status),
+            used,
+            note,
+        )
+    if row.status == "frozen":
+        current = operations.get(row.key, {}).get("operationId", "-")
+        name = HIERARCHY.parse(row.path, row.method)
+        cli = "-" if row.hidden else _code(f"dfe {' '.join(name.hierarchy)} {name.verb}")
+        return Cells(method, old, old, _code(current), cli, "-", "frozen", used, "")
+    return Cells(method, old, "-", "-", "-", "-", row.status, used, "")
+
+
+def _ordered(rows: list[Row]) -> list[Row]:
+    """Rows by method, then path, moving a row off a neighbour on its own path where a slot exists."""
+    ordered = sorted(rows, key=lambda row: (METHOD_ORDER.index(row.method), row.path))
+    for i in range(1, len(ordered)):
+        if ordered[i].path != ordered[i - 1].path:
+            continue
+        row = ordered.pop(i)
+        for slot in range(i - 1, -1, -1):
+            before = ordered[slot - 1].path if slot else None
+            if before != row.path and ordered[slot].path != row.path:
+                ordered.insert(slot, row)
+                break
+        else:
+            ordered.insert(i, row)
+    return ordered
+
+
+FOLD_ROWS = 16
+
+
+def _align(values: list[str]) -> str:
+    """The delimiter cell for a column: right for numbers, left for anything else."""
+    return "---:" if values and all(value.isdigit() for value in values) else "---"
+
+
+def _grid(header: list[str], body: list[list[str]], numeric_last: bool = False) -> list[str]:
+    """A table with one space inside each cell, the last column aligned by what it holds."""
+    delimiters = ["---"] * len(header)
+    if numeric_last:
+        delimiters[-1] = _align([row[-1] for row in body])
+    lines = ["| " + " | ".join(header) + " |", "| " + " | ".join(delimiters) + " |"]
+    lines += ["| " + " | ".join(row) + " |" for row in body]
     return lines
+
+
+def _fold(summary: str, lines: list[str], rows: int) -> list[str]:
+    """``lines`` inside a ``<details>`` block when the table is long, else as they are."""
+    if rows < FOLD_ROWS:
+        return lines
+    return ["<details>", f"<summary>{summary}</summary>", "", *lines, "", "</details>"]
+
+
+def _routing_table(rows: list[Row], cells: dict[str, Cells], lead: str, summary: str) -> list[str]:
+    """Where each row goes, its consumer count and a numbered note where the plan gives one."""
+    numbers: dict[str, int] = {}
+    body = []
+    for row in _ordered(rows):
+        cell = cells[row.key]
+        status = cell.status
+        if cell.note:
+            status += f" [{numbers.setdefault(cell.note, len(numbers) + 1)}]"
+        body.append([cell.old, cell.method, cell.new, status, cell.consumers])
+    lines = [
+        lead,
+        "",
+        *_grid(["Old path", "Method", "New path", "Status", "Consumers"], body, True),
+    ]
+    if numbers:
+        lines += ["", "Notes:", ""]
+        lines += [f"{number}. {note}" for note, number in numbers.items()]
+    return _fold(summary, lines, len(rows))
+
+
+def _identity_table(rows: list[Row], cells: dict[str, Cells], lead: str, summary: str) -> list[str]:
+    """The operation id, CLI command and MCP tool of each new path, once for a path many rows reach."""
+    seen: dict[tuple[str, str, str, str], None] = {}
+    for row in rows:
+        cell = cells[row.key]
+        key = (f"`{row.new_method} {_short(row.new_path)}`", cell.operation_id, cell.cli, cell.tool)
+        seen[key] = None
+    body = [list(key) for key in sorted(seen)]
+    lines = [lead, "", *_grid(["New", "Operation id", "CLI", "MCP tool"], body)]
+    return _fold(summary, lines, len(body))
+
+
+def _frozen_table(rows: list[Row], cells: dict[str, Cells], lead: str, summary: str) -> list[str]:
+    body = []
+    for row in _ordered(rows):
+        cell = cells[row.key]
+        body.append([cell.old, cell.method, cell.operation_id, cell.cli, cell.consumers])
+    lines = [
+        lead,
+        "",
+        *_grid(["Path", "Method", "Operation id", "CLI", "Consumers"], body, True),
+    ]
+    return _fold(summary, lines, len(rows))
+
+
+def _open_table(rows: list[Row], cells: dict[str, Cells], lead: str, summary: str) -> list[str]:
+    """One row per path, its methods listed, for operations with no new path to name."""
+    by_path: dict[str, list[Row]] = defaultdict(list)
+    for row in _ordered(rows):
+        by_path[row.path].append(row)
+    body = []
+    for members in by_path.values():
+        cell = cells[members[0].key]
+        methods = ", ".join(sorted((row.method for row in members), key=METHOD_ORDER.index))
+        body.append([cell.old, methods, cell.status, cell.consumers])
+    lines = [lead, "", *_grid(["Path", "Methods", "Status", "Consumers"], body, True)]
+    return _fold(summary, lines, len(body))
+
+
+def _count(n: int, what: str) -> str:
+    return f"{n} {what}" if n == 1 else f"{n} {what}s"
 
 
 def render(
@@ -346,32 +498,9 @@ def render(
         f"{m.upper()} {p}": op for p, item in spec["paths"].items() for m, op in item.items()
     }
     counts = consumers.get("counts", {})
-    cells: dict[str, list[str]] = {}
-    for row in rows:
-        old = _code(row.key)
-        used = _consumers(row.path, counts)
-        if row.status in PLACED:
-            name = _target_name(row)
-            note = notes.get(row.note or "", "")
-            if not note and _renamed_only(row):
-                note = "Same URL: the path parameter is renamed."
-            cells[row.key] = [
-                old,
-                _code(row.target),
-                _code(name.operation_id),
-                _code(f"dfe {' '.join(name.hierarchy)} {name.verb}"),
-                _code(HIERARCHY.tool_name(name)),
-                STATUS_LABELS.get(row.status, row.status),
-                used,
-                note,
-            ]
-        elif row.status == "frozen":
-            current = operations.get(row.key, {}).get("operationId", "-")
-            name = HIERARCHY.parse(row.path, row.method)
-            cli = "-" if row.hidden else _code(f"dfe {' '.join(name.hierarchy)} {name.verb}")
-            cells[row.key] = [old, old, _code(current), cli, "-", "frozen", used, ""]
-        else:
-            cells[row.key] = [old, "-", "-", "-", "-", row.status, used, ""]
+    cells = {
+        row.key: _row_cells(row, operations, notes, _consumers(row.path, counts)) for row in rows
+    }
 
     by_status = Counter(row.status for row in rows)
     placed_roots: dict[str, list[Row]] = defaultdict(list)
@@ -400,20 +529,23 @@ def render(
         "`scripts/route-plan.toml` and `scripts/route-consumers.json`: "
         "change those and run `uv run python scripts/generate_openapi.py`, never this page.",
         "",
-        "One row per operation the engine serves today. **New** is where it goes, and its operation id, "
+        "One row per operation the engine serves today. **New path** is where it goes, and its operation id, "
         "`dfe` CLI command and MCP tool all come from that path. "
         "An MCP tool exists only for an operation that opts in. "
         "**Consumers** counts the files in each repo that name the old path, whatever the method "
-        f"({sources or 'not searched yet'}).",
+        f"({sources or 'not searched yet'}). "
+        f"Every path is below `{API_PREFIX}`. A method written `POST -> PUT` changes on the move.",
         "",
         "## Summary",
         "",
+        f"The {len(rows)} operations, by what happens to each:",
+        "",
         "| Status | Operations | Meaning |",
-        "|---|---|---|",
+        "| --- | ---: | --- |",
     ]
     meanings = {
         "moved": "A new path, method or both",
-        "merged": "Folded into the operation **New** names",
+        "merged": "Folded into the operation **New path** names",
         "unchanged": "Same method and path",
         "frozen": "Kept as it is",
         "decide": "Not placed yet: see its question",
@@ -423,24 +555,84 @@ def render(
         lines.append(
             f"| {STATUS_LABELS.get(status, status)} | {by_status[status]} | {meanings[status]} |"
         )
-    lines += ["| total | " + str(len(rows)) + " | |", ""]
+    lines += ["| total | " + str(len(rows)) + " | - |", ""]
 
     questions = sorted(grouped["decide"].items(), key=lambda item: (-len(item[1]), item[0]))
     if questions:
-        lines += ["## Questions", "", "| Question | Operations |", "|---|---|"]
+        lines += [
+            "## Questions",
+            "",
+            f"The {len(questions)} open questions, with the operations each holds:",
+            "",
+            "| Question | Operations |",
+            "| --- | ---: |",
+        ]
         lines += [f"| [{key}](#{key}) | {len(members)} |" for key, members in questions]
         lines.append("")
 
     for root in sorted(placed_roots):
-        lines += [f"## {root}", "", *_table(placed_roots[root], cells), ""]
+        members = placed_roots[root]
+        lines += [
+            f"## {root}",
+            "",
+            *_routing_table(
+                members,
+                cells,
+                f"{_count(len(members), 'operation')} under {root}, where each goes and how many "
+                "consumer files name its old path:",
+                f"The routing of the {_count(len(members), 'operation')} under {root}",
+            ),
+            "",
+            *_identity_table(
+                members,
+                cells,
+                f"The operation id, CLI command and MCP tool of each new path under {root}:",
+                f"The identity of each new path under {root}",
+            ),
+            "",
+        ]
     for note, members in sorted(grouped["frozen"].items()):
-        lines += [f"## Frozen: {note}", "", notes[note], "", *_table(members, cells), ""]
+        lines += [
+            f"## Frozen: {note}",
+            "",
+            notes[note],
+            "",
+            *_frozen_table(
+                members,
+                cells,
+                f"The {_count(len(members), 'frozen operation')}. A frozen operation keeps its path and has no MCP tool:",
+                f"The {_count(len(members), 'frozen operation')} under {note}",
+            ),
+            "",
+        ]
     if removed:
-        lines += ["## Removed", "", *_table(removed, cells), ""]
+        lines += [
+            "## Removed",
+            "",
+            *_open_table(
+                removed,
+                cells,
+                f"The {_count(len(removed), 'removed operation')}, with nothing in place, by path:",
+                "The removed operations",
+            ),
+            "",
+        ]
     if questions:
         lines += ["## To decide", ""]
         for key, members in questions:
-            lines += [f"### {key}", "", notes[key], "", *_table(members, cells), ""]
+            lines += [
+                f"### {key}",
+                "",
+                notes[key],
+                "",
+                *_open_table(
+                    members,
+                    cells,
+                    f"The {_count(len(members), 'operation')} this question holds, by path:",
+                    f"The {_count(len(members), 'operation')} under {key}",
+                ),
+                "",
+            ]
     return "\n".join(lines).rstrip("\n") + "\n"
 
 

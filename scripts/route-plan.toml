@@ -351,7 +351,7 @@ routes = [
 ]
 
 [notes]
-protocol = "Protocol surface: token issue, OIDC or SCIM (RFC 7644) fixes its shape."
+protocol = "Protocol surface: token issue, OIDC or SCIM (RFC 7644) fixes its format."
 sigma = "Inert for 2.2.1 and hidden from the CLI and MCP. Placed when sigma returns."
 apply-creates = "One PUT creates (`If-None-Match: *`) and replaces (`If-Match`)."
 patch-apply = "PATCH folds into the apply, which takes the whole desired state."
