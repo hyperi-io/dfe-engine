@@ -63,7 +63,7 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L4 Detail -- Token check at the edge
   accDescr: The browser calls the edge proxy, which routes API paths to dfe-engine, the rest to dfe-ui, and the embed to dfe-hyperdx. The engine publishes its JWKS, and dfe-hyperdx verifies the dfe_token cookie against it.
 
@@ -71,7 +71,7 @@ flowchart TB
   proxy["<b>Edge proxy</b>"]
 
   subgraph apps["Apps"]
-    direction LR
+    direction TB
     engine["<b>dfe-engine</b>"]
     ui["<b>dfe-ui</b>"]
     hyperdx["<b>dfe-hyperdx</b>"]
@@ -79,7 +79,7 @@ flowchart TB
 
   jwks[("<b>JWKS</b>")]
 
-  browser -->|requests| proxy
+  browser --> proxy
   proxy -->|api paths| engine
   proxy -->|other paths| ui
   proxy -->|embed| hyperdx
@@ -119,26 +119,24 @@ The engine mints the key on first boot and stores it create-only, as a PKCS#8 PE
 
 Every token has `sub`. A login token adds `email` and `groups`, and the local login adds `roles`, `org_id` and `org_ids`. The engine re-resolves roles from the group files on every request, so what a token asserts about them never decides an engine answer.
 
-One claim exists for a peer rather than for the engine:
+One claim exists for a peer rather than for the engine. `role` is read by dfe-hyperdx:
 
-| Claim | Value | Read by |
-|---|---|---|
-| `role` | `admin` for `admin` or `infra_admin` at system scope and for the engine's `svc:dfe-engine` token, `member` for an account with roles that allow `query:write`, `viewer` for any other | dfe-hyperdx |
+- `admin` for `admin` or `infra_admin` at system scope, and for the engine's `svc:dfe-engine` token.
+- `member` for an account with roles that allow `query:write`.
+- `viewer` for any other.
 
 The fork reads the same value from `GET /api/v1/auth/me` (`hyperdx_role`), resolved from the account's groups at that request, and falls back to the token's claim when that answer has none. `admin` (or `owner`, which the engine never mints) may change what the whole team sees, `member` may save searches and dashboards, and `viewer` is refused every write (`src/dfe_engine/auth/hyperdx_role.py`).
 
 ## Kubernetes: Envoy Gateway
 
-dfe-infra's `helm/edge/gateway` chart configures Envoy Gateway.
+dfe-infra's `helm/edge/gateway` chart configures Envoy Gateway. Its settings, by concern:
 
-| Concern | What the chart does |
-|---|---|
-| Routing | dfe-ui and the engine share one hostname, the engine on its `/api/v1` path families. dfe-hyperdx has a separate hostname. |
-| Infra routes | Argo CD and the other infra-class routes take an OIDC `SecurityPolicy` that needs one of the admin groups. Kafbat is the exception (`edgePolicy: false`, `ownLogin: true`): it runs an OIDC login itself. |
-| Product routes | With `oidc.enabled: false`, the default, dfe-ui, the engine and dfe-hyperdx take no edge OIDC policy and the apps check the engine token. Turned on, the engine route takes a `SecurityPolicy`, because the default `oidc.targetRoutes` names `dfe-engine`. dfe-hyperdx is left out on purpose: it is framed inside dfe-ui, where an interactive redirect cannot complete. |
-| Edge JWT (opt-in) | `jwtAuthn.enabled` (default `false`) adds Envoy's `jwt_authn` for an external OIDC issuer's Bearer token. It strips client `X-Oidc-*` headers first, then maps the token's claims into them. |
-| TLS | One `ClientTrafficPolicy`: TLS 1.2 minimum by default (1.3 for a high-security overlay), AES-256-GCM, P-384 ECDHE, and the hybrid ML-KEM group offered. |
-| Reachability | dfe-infra's `network-policies` chart (`templates/dfe-namespace.yaml`) admits ingress to the DFE namespaces only from the gateway namespace, the other DFE namespaces, KEDA on the shim port and the OTel collector. |
+- Routing: dfe-ui and the engine share one hostname, the engine on its `/api/v1` path families. dfe-hyperdx has a separate hostname.
+- Infra routes: Argo CD and the other infra-class routes take an OIDC `SecurityPolicy` that needs one of the admin groups. Kafbat is the exception (`edgePolicy: false`, `ownLogin: true`): it runs an OIDC login itself.
+- Product routes: with `oidc.enabled: false`, the default, dfe-ui, the engine and dfe-hyperdx take no edge OIDC policy and the apps check the engine token. Turned on, the engine route takes a `SecurityPolicy`, because the default `oidc.targetRoutes` names `dfe-engine`. dfe-hyperdx is left out on purpose: it is framed inside dfe-ui, where an interactive redirect cannot complete.
+- Edge JWT (opt-in): `jwtAuthn.enabled` (default `false`) adds Envoy's `jwt_authn` for an external OIDC issuer's Bearer token. It strips client `X-Oidc-*` headers first, then maps the token's claims into them.
+- TLS: one `ClientTrafficPolicy`, TLS 1.2 minimum by default (1.3 for a high-security overlay), AES-256-GCM, P-384 ECDHE, and the hybrid ML-KEM group offered.
+- Reachability: dfe-infra's `network-policies` chart (`helm/charts/network-policies/templates/dfe-namespace.yaml`) admits ingress to the DFE namespaces only from the gateway namespace, the other DFE namespaces, KEDA on the shim port and the OTel collector.
 
 ## Docker: one static Envoy config
 
@@ -146,7 +144,7 @@ dfe-docker's `config/proxy/envoy.yaml` runs the router filter and no token check
 
 - One listener sends `/api/v1/` to `dfe-engine:8000` and everything else to `dfe-ui:3000`.
 - A second listener serves the dfe-hyperdx embed from `dfe-hyperdx:8090`.
-- The auth profile adds three oauth2-proxy gates (`compose/oauth2-proxy.yml`).
+- The auth profile adds three oauth2-proxy gates (dfe-docker `compose/oauth2-proxy.yml`).
 
 For local tools, the engine API is published on the host's loopback, port `DFE_ENGINE_PORT` (default 8003).
 
