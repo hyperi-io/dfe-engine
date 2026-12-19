@@ -27,6 +27,7 @@ through.
 import math
 import os
 import re
+import ssl
 import stat
 import sys
 import threading
@@ -58,6 +59,7 @@ from scalo.resilience import (
 )
 
 from ..backoff import jittered_sleep
+from ..outbound_tls import OutboundTls
 from ..settings import GitopsPackSettings, GitopsReadSettings, GitopsWriteSettings
 from .dulwich_auth import (
     RedactingErrStream,
@@ -410,7 +412,9 @@ class GitopsRepo:
     the fetch and push a write makes, and sets when its breaker opens. None takes
     the ``gitops.write`` defaults. ``pack`` sets when a commit packs the loose
     objects and when :meth:`consolidate_if_due` consolidates the packs, and None
-    takes the ``gitops.pack`` defaults.
+    takes the ``gitops.pack`` defaults. ``tls`` is the ``forge`` connection's TLS profile
+    and exception, which every HTTPS call to ``repo_url`` handshakes on, with
+    ``public-rest`` for a public forge's host.
     """
 
     def __init__(
@@ -428,9 +432,16 @@ class GitopsRepo:
         read: GitopsReadSettings | None = None,
         write: GitopsWriteSettings | None = None,
         pack: GitopsPackSettings | None = None,
+        tls: OutboundTls = OutboundTls(),
     ) -> None:
         self._path = Path(local_path)
         self._repo_url = repo_url
+        # Minted once here because each context loads the trust store.
+        self._ssl_context: ssl.SSLContext | None = (
+            tls.for_url(repo_url).context(connection="forge")
+            if repo_url.startswith("https://")
+            else None
+        )
         self._branch = branch
         self._push = push
         self._username = username
@@ -988,6 +999,8 @@ class GitopsRepo:
     def _bounded_pool(self, config: Config, timeout: float) -> urllib3.PoolManager:
         """A urllib3 manager whose connect and read both give up at ``timeout``.
 
+        An HTTPS remote's connections handshake on the ``forge`` TLS profile.
+
         The read timeout is between reads rather than across the whole transfer, so
         a large pack that keeps moving is not at risk -- only one that stops.
         """
@@ -999,6 +1012,9 @@ class GitopsRepo:
         # urllib3 retries a failed connect three times by default, which would make
         # the real bound four times the timeout.
         manager.connection_pool_kw["retries"] = False
+        if self._ssl_context is not None:
+            # dulwich takes no context, and urllib3 hands this one to every HTTPS pool it builds.
+            manager.connection_pool_kw["ssl_context"] = self._ssl_context
         # dulwich returns its auth wrapper only for auth callbacks, and none are passed here.
         return manager  # ty: ignore[invalid-explicit-return]
 
