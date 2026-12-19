@@ -10,9 +10,10 @@
 
 The deploy sends its record to a review branch and changes no table, topic or app.
 Merging the branch puts the version on main, and the next merged-deploy pass runs
-the deploy an unheld one runs. A branch closed unmerged never reaches main, so its
-table stays as it was. Merging and closing are done on the local deploy repo, as a
-forge does on the remote.
+the deploy an unheld one runs, committing the app overlays it compiles to main with
+no second review. A branch closed unmerged never reaches main, so its table stays
+as it was. Merging and closing are done on the local deploy repo, as a forge does on
+the remote.
 """
 
 import uuid
@@ -38,10 +39,14 @@ GIT_IDENTITY = b"reviewer <reviewer@example.com>"
 
 
 class _RecordingForge:
-    """Opens each review PR as a forge would, so the apps reconcile can route its writes."""
+    """Opens each review PR as a forge would, recording its branch."""
+
+    def __init__(self) -> None:
+        self.heads: list[str] = []
 
     def open_pull_request(self, *, head, base, title, body) -> PullRequest:
-        return PullRequest(number=1, url=f"http://forge/pr/{head}", branch=head)
+        self.heads.append(head)
+        return PullRequest(number=len(self.heads), url=f"http://forge/pr/{head}", branch=head)
 
 
 def _body(name: str, header: dict) -> dict:
@@ -76,6 +81,14 @@ def _close_reviews(stack: SimpleNamespace) -> None:
     with repo._write_lock, repo._lock:
         for ref in _review_branches(stack):
             porcelain.branch_delete(str(repo.path), ref.removeprefix(b"refs/heads/"))
+
+
+def _following(stack: SimpleNamespace, review: str) -> list[str]:
+    """The subject of every commit on main that names *review* in its ``DFE-Follows-Review`` trailer."""
+    trailer = f"DFE-Follows-Review: {review}"
+    with Repo(str(stack.crud.repo.path)) as repo:
+        messages = [entry.commit.message.decode() for entry in repo.get_walker()]
+    return [m.splitlines()[0] for m in messages if trailer in m.splitlines()]
 
 
 def _merged_pass(stack: SimpleNamespace) -> None:
@@ -164,7 +177,8 @@ def test_a_held_deploy_changes_nothing_until_its_review_merges(
     ch_client, held_kafka_stack, kafka_bootstrap
 ):
     stack = held_kafka_stack
-    stack.app.state.forge = _RecordingForge()
+    forge = _RecordingForge()
+    stack.app.state.forge = forge
     name = f"held-{uuid.uuid4().hex[:8]}"
     _create(stack, name, {"type": "timeseries", "version": "1.0.0"})
     loader = _run_loader(stack)
@@ -190,10 +204,12 @@ def test_a_held_deploy_changes_nothing_until_its_review_merges(
     assert _columns(ch_client, stack.database, name)
     assert f"{name}_land" in _topics(kafka_bootstrap)
     assert f"{name}_land" in record.topics_ensured
-    # The apps reconcile's writes go to review here too, and merged they leave nothing to do.
-    _merge_reviews(stack)
+    # The apps follow the merged review to main: nothing left to do, and no second review.
     assert _apps_plan(stack) == []
     assert name in str(instances.read_overlay(stack.crud, loader))
+    assert _review_branches(stack) == []
+    assert forge.heads == []
+    assert _following(stack, f"sources/{name}@{body['version']}")
     # Applied once: the next pass finds nothing to deploy.
     statements = record.statements_applied
     _merged_pass(stack)
@@ -210,7 +226,6 @@ def test_a_review_closed_unmerged_leaves_the_table_untouched(ch_client, held_kaf
     first = _deploy(stack, name)
     _merge_reviews(stack)
     _merged_pass(stack)
-    _merge_reviews(stack)
     before = _columns(ch_client, stack.database, name)
     assert before
 

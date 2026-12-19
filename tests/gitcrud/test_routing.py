@@ -7,6 +7,8 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """route_write: dev/solo commit to main. Production+team goes to a review PR.
 
+The exception is a write following a merged review, which production+team commits to main.
+
 Real dulwich repos throughout: a bare remote stands in for the deploy repo, so the
 side-branch push is a real git operation. The forge (an EXTERNAL service) is a
 small recording double at the ForgeProvider interface. Its real REST behaviour is
@@ -19,8 +21,9 @@ from dulwich.refs import Ref
 from dulwich.repo import Repo
 
 from dfe_engine.gitcrud import GitCrud, ResourceNotFoundError, default_registry
+from dfe_engine.gitcrud.commit_policy import ResourceNameError
 from dfe_engine.gitcrud.forge import PullRequest
-from dfe_engine.gitcrud.routing import ReviewRequiredError, route_write
+from dfe_engine.gitcrud.routing import MergedReview, ReviewRequiredError, route_write
 from dfe_engine.gitops.repo import GitopsRepo
 from tests.support.present import present
 
@@ -204,3 +207,67 @@ def test_prod_team_noop_write_opens_no_pr(wired):
     assert outcome.review_required is False
     assert forge.calls == []
     assert _remote_refs(bare) == refs_before
+
+
+# (environment, mode, forge, protected, rbac_class, reviewed) for a write that follows a merged review.
+_FOLLOWS_REVIEW = {
+    "production+team": ("production", "team", True, False, "helmvars", False),
+    "production+team, no forge": ("production", "team", False, False, "helmvars", False),
+    "protected var": ("production", "team", True, True, "helmvars", True),
+    "governance class": ("production", "team", True, False, "governance", True),
+    "solo": ("production", "solo", True, False, "helmvars", False),
+    "dev": ("dev", "team", True, False, "helmvars", False),
+}
+
+
+@pytest.mark.parametrize("case", _FOLLOWS_REVIEW)
+def test_a_write_following_a_merged_review_lifts_only_the_production_posture_pr(wired, case):
+    environment, mode, with_forge, protected, rbac_class, reviewed = _FOLLOWS_REVIEW[case]
+    gc, bare = wired
+    main_before = _remote_main(bare)
+    forge = _RecordingForge()
+
+    outcome = route_write(
+        gc=gc,
+        forge=forge if with_forge else None,
+        environment=environment,
+        mode=mode,
+        rbac_class=rbac_class,
+        resource="helmvars/receiver-default",
+        actor="engine",
+        title="cfg(receiver-default): sync routing",
+        body="why",
+        write=_set_helm(gc, 10),
+        protected=protected,
+        follows_review=True,
+    )
+
+    assert outcome.changed is True
+    assert outcome.review_required is reviewed
+    assert outcome.auto_merged is False
+    assert len(forge.calls) == int(reviewed)
+    assert (_remote_main(bare) == main_before) is reviewed
+    if not reviewed:
+        assert gc.get("helmvars", "receiver-default")["keda"]["maxReplicas"] == 10
+        assert _remote_refs(bare) == ["HEAD", "refs/heads/main"]
+
+
+@pytest.mark.parametrize(
+    ("resource", "version"),
+    [
+        ("sources/fw-logs", "1.0.0\nDFE-Actor: someone-else"),
+        ("sources/fw-logs\nDFE-Role: admin", "1.0.0"),
+        ("sources/../governance", "1.0.0"),
+        ("", "1.0.0"),
+        ("sources/fw-logs", ""),
+    ],
+)
+def test_a_merged_review_refuses_a_name_that_could_forge_a_trailer(resource, version):
+    with pytest.raises(ResourceNameError):
+        MergedReview(resource, version)
+
+
+def test_a_merged_review_names_itself_in_one_trailer():
+    review = MergedReview("sources/fw-logs", "2.0.0")
+
+    assert review.trailer == {"DFE-Follows-Review": "sources/fw-logs@2.0.0"}

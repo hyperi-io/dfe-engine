@@ -53,6 +53,7 @@ Argo CD's best practice is PRs for production-controlling branches, enforced at 
 - PR mode (a production environment, a protected var, or the `governance` class): the engine commits to a short-lived branch `dfe/<class>/<resource>/<request-id>` and opens a PR through the git provider's REST API, Forgejo, GitHub or GitLab, over scalo's `HttpClient` (`src/dfe_engine/gitcrud/forge.py`). A required approval merges it, and branch protection lives at the git level.
 - `resolve_mode` in `commit_policy.py` decides per change. The auto-merge setting (`governance/settings/gitops.yaml`), allowed only on a dev environment or in solo mode, sends everything direct.
 - Sources, derived schemas, hunts, rules and app overlays take this path. With no forge configured, a production team-mode write still goes to the branch, never to `main`, and takes effect once the branch is merged.
+- Once a source deploy's review merges, the engine applies the deploy and commits the app overlays it compiles from the sources on `main` straight to `main`, each carrying a `DFE-Follows-Review: sources/<name>@<version>` trailer. An operator's overlay write and every other reconcile still go to review.
 - Short-lived branches are deleted on merge, and `main` is the one permanent branch.
 
 ## Concurrency, rollback and self-heal

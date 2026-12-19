@@ -15,8 +15,13 @@ overlay Argo applies.
 from __future__ import annotations
 
 import pytest
+from dulwich.objects import ObjectID
+from dulwich.repo import Repo
+from fastapi import Request
 
 from dfe_engine.gitcrud import GitCrud, default_registry
+from dfe_engine.gitcrud.forge import PullRequest
+from dfe_engine.gitcrud.routing import MergedReview, ReviewRouting
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.governance import PolicyStore
 
@@ -244,6 +249,153 @@ class TestFetcherInstancesFollowTheSources:
         _wire(app, tmp_path)
         resp = client.post("/api/v1/sources/reconcile-apps", headers=viewer_headers)
         assert resp.status_code == 403
+
+
+class _RecordingForge:
+    """Opens each review PR as a forge would, recording its branch."""
+
+    def __init__(self) -> None:
+        self.heads: list[str] = []
+
+    def open_pull_request(self, *, head, base, title, body) -> PullRequest:
+        self.heads.append(head)
+        return PullRequest(
+            number=len(self.heads), url=f"http://forge/pr/{len(self.heads)}", branch=head
+        )
+
+
+class _Store:
+    def save_deploy(self, result, source) -> None:
+        return None
+
+
+GHOST = "dfe-fetcher-ghost-values"
+MERGED = MergedReview("sources/crates", "1.0.0")
+
+
+class TestAMergedReviewsOverlaysCommitToMain:
+    """Production+team: the converge of a merged deploy review commits the overlays it compiles.
+
+    The regression this guards: every overlay a merged deploy compiled went to a
+    second review that nothing merged, so the deploy never went live. Any other
+    overlay write still opens a review.
+    """
+
+    def _held_deploy_merged(self, client, app, admin_headers, tmp_path) -> tuple:
+        """Main as a merged deploy review leaves it, before the converge reconciles the apps.
+
+        The fetcher source is deployed with no instance and the receiver has no rule
+        for it. A stale fetcher instance names no source, so the reconcile removes it.
+        """
+        from dfe_engine.api.deps import _registries
+
+        gc = _wire(app, tmp_path)
+        assert (
+            client.post(
+                "/api/v1/sources", json=_fetcher_body("crates"), headers=admin_headers
+            ).status_code
+            == 201
+        )
+        doc = gc.get("helmvars", RECEIVER_OVERLAY)
+        doc["config"]["rules"]["rules"] = []
+        gc.put("helmvars", RECEIVER_OVERLAY, doc, "test", message="test: before the deploy")
+        gc.put(
+            "helmvars",
+            GHOST,
+            {"deploy": {"service": FETCHER, "instance": "ghost"}},
+            "test",
+            message="test: stale instance",
+        )
+        _registries["source"].set_deployed_version("crates", "1.0.0")
+        app.state.settings.env = "production"
+        app.state.settings.gitops.mode = "team"
+        forge = _RecordingForge()
+        app.state.forge = forge
+        return gc, forge, _registries["source"]
+
+    def _reconcile(self, app, registry, follows_review: MergedReview | None):
+        """The apps reconcile a source deploy ends in, run as the converge runs it."""
+        from dfe_engine.api.v1 import sources as sources_module
+        from dfe_engine.auth.models import AuthContext
+        from dfe_engine.source.deployment import SchemaDeployResult
+
+        return sources_module._record_source_deploy(
+            _Store(),  # ty: ignore[invalid-argument-type]  # a stand-in carrying only the call this path makes
+            SchemaDeployResult(
+                source_name="crates", version="1.0.0", dry_run=False, applied=True, create_table=""
+            ),
+            registry.get_source("crates"),
+            "crates",
+            "1.0.0",
+            AuthContext(user_id="engine"),
+            registry,
+            Request({"type": "http", "app": app, "headers": []}),
+            ReviewRouting(),
+            follows_review=follows_review,
+        )
+
+    def test_the_converge_commits_every_overlay_to_main_and_opens_no_review(
+        self, client, app, admin_headers, tmp_path
+    ):
+        gc, forge, registry = self._held_deploy_merged(client, app, admin_headers, tmp_path)
+        before = gc.head_revision()
+
+        apps = self._reconcile(app, registry, MERGED)
+
+        assert apps.error is None
+        assert sorted(apps.changes) == [
+            "dfe-fetcher/crates: deploy instance",
+            "dfe-fetcher/ghost: undeploy instance",
+            "dfe-receiver/main: sync routing",
+        ]
+        assert forge.heads == []
+        assert _rules(gc) == ["crates"]
+        instance = gc.get("helmvars", "dfe-fetcher-crates-values")
+        assert instance["config"]["sources"]["crates_io"]["topic"] == "crates"
+        assert GHOST not in gc.list("helmvars")
+        # One commit per overlay, each the engine's and naming the review it follows.
+        commits = _commits_since(gc, before)
+        assert len(commits) == 3
+        for message in commits:
+            assert message.startswith("cfg(dfe-")
+            assert "DFE-Actor: engine" in message.splitlines()
+            assert "DFE-Follows-Review: sources/crates@1.0.0" in message.splitlines()
+
+    @pytest.mark.parametrize("write", ["deploy reconcile", "reconcile-apps", "scaling"])
+    def test_any_other_overlay_write_still_opens_a_review(
+        self, client, app, admin_headers, tmp_path, write
+    ):
+        gc, forge, registry = self._held_deploy_merged(client, app, admin_headers, tmp_path)
+        before = gc.head_revision()
+
+        if write == "deploy reconcile":
+            # An operator's deploy of the version main records: no merged review to follow.
+            self._reconcile(app, registry, None)
+        elif write == "reconcile-apps":
+            resp = client.post("/api/v1/sources/reconcile-apps", headers=admin_headers)
+            assert resp.status_code == 200, resp.text
+        else:
+            resp = client.put(
+                "/api/v1/apps/dfe-receiver/main/scaling",
+                json={"max_replicas": 4},
+                headers=admin_headers,
+            )
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["review_required"] is True
+            assert resp.json()["pr_url"] == "http://forge/pr/1"
+
+        assert forge.heads
+        assert all(head.startswith("dfe/helmvars/") for head in forge.heads)
+        assert gc.head_revision() == before
+        assert _rules(gc) == []
+        assert GHOST in gc.list("helmvars")
+
+
+def _commits_since(gc, revision: str | None) -> list[str]:
+    """The message of every commit main gained after *revision*."""
+    exclude = [ObjectID(revision.encode())] if revision else []
+    with Repo(str(gc.repo_path)) as repo:
+        return [entry.commit.message.decode() for entry in repo.get_walker(exclude=exclude)]
 
 
 class TestOneFetcherRunsEveryFetchedSourceOnCompose:

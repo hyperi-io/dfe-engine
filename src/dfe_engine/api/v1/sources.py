@@ -112,7 +112,7 @@ from dfe_engine.exchange.models import SourceBundle, SourceImportResult
 from dfe_engine.exchange.schemas import ExchangeError
 from dfe_engine.exchange.sources import apply_source_bundle, build_source_bundle
 from dfe_engine.git_identity import git_author
-from dfe_engine.gitcrud.routing import ReviewRouting
+from dfe_engine.gitcrud.routing import MergedReview, ReviewRouting
 from dfe_engine.manifest import ManifestError
 from dfe_engine.orgs.ingest_tokens import resync_bearer_tokens
 from dfe_engine.schema.applier import SchemaApplyError, live_tables
@@ -462,7 +462,9 @@ def _refuse_unknown_fetched_org(request: Request, body: SourceWriteRequest) -> N
     refuse_unknown_orgs(request, [org for org in named if org])
 
 
-def reconcile_derived_apps(request: Request, user: Any, registry: Any) -> AppsSync:
+def reconcile_derived_apps(
+    request: Request, user: Any, registry: Any, *, follows_review: MergedReview | None = None
+) -> AppsSync:
     """Apply what the sources and the orgs imply about the deployed apps. Never raises.
 
     Returns the writes made, why the reconcile could not complete when it did
@@ -479,6 +481,10 @@ def reconcile_derived_apps(request: Request, user: Any, registry: Any) -> AppsSy
 
     The receiver's bearer secrets are rewritten first, so the auth this pass compiles
     reads tokens that are there: a mirror Secret recreated empty is refilled here.
+
+    ``follows_review`` names the merged review that put the sources' change on main.
+    Only :func:`converge_merged_deploys` passes one, and its overlay writes then
+    commit to main in production+team rather than each opening a second review.
     """
     state = request.app.state
     if getattr(state, "org_registry", None) is not None and hasattr(state, "dfe_secrets"):
@@ -502,9 +508,12 @@ def reconcile_derived_apps(request: Request, user: Any, registry: Any) -> AppsSy
                 continue
             if change.action == "remove":
                 derived.keep_parked(gc, change, user.user_id)
-                written = remove_overlay(request, user, change.app, render=False)
+                written = remove_overlay(
+                    request, user, change.app, render=False, follows_review=follows_review
+                )
             else:
-                # No _enforce: compiled from the sources, and resolve_mode PRs it in production.
+                # No _enforce: compiled from the sources. In production+team it follows the
+                # sources' merged review to main in a converge, and goes to review otherwise.
                 written = commit_overlay(
                     request,
                     user,
@@ -512,6 +521,7 @@ def reconcile_derived_apps(request: Request, user: Any, registry: Any) -> AppsSy
                     change.doc or {},
                     summary=change.summary,
                     render=False,
+                    follows_review=follows_review,
                 )
                 # A restore held for review keeps its parked copy until the overlay lands.
                 if change.unpark and not written.review_required:
@@ -2487,11 +2497,13 @@ async def _execute_source_deploy(
     request: Request,
     version: str | None,
     dry_run: bool,
+    follows_review: MergedReview | None = None,
 ) -> SchemaDeployResult:
     """Plan or deploy one source version. Shared by the single and bulk deploy paths.
 
     Where production+team sends the deployed-version record to review, the deploy is
-    held: see :func:`_hold_source_deploy`.
+    held: see :func:`_hold_source_deploy`. ``follows_review`` is the converge's, as
+    :func:`reconcile_derived_apps` takes it.
     """
     ddl_settings = await run_blocking(functools.partial(ttl_settings, request, settings))
     if not dry_run:
@@ -2567,6 +2579,7 @@ async def _execute_source_deploy(
             registry,
             request,
             record,
+            follows_review=follows_review,
         )
     )
 
@@ -2724,8 +2737,10 @@ async def converge_merged_deploys(app: Any) -> MergedDeploysPass:
 
     A held deploy reaches main when its review merges. This runs the same deploy an
     unheld one runs: the DDL, the topics, the apps reconcile and the HyperDX source,
-    then records it applied. A review closed unmerged never reaches main, so its
-    version is never deployed.
+    then records it applied. The reconcile's overlays are compiled from the merged
+    sources, so they commit to main naming the review in a ``DFE-Follows-Review``
+    trailer, and no second review opens. A review closed unmerged never reaches main,
+    so its version is never deployed.
     """
     outcome = MergedDeploysPass()
     registry = get_source_registry_optional()
@@ -2747,6 +2762,7 @@ async def converge_merged_deploys(app: Any) -> MergedDeploysPass:
                 request=request,
                 version=version,
                 dry_run=False,
+                follows_review=MergedReview(f"sources/{name}", version),
             )
         except Exception as exc:
             logger.warning(
@@ -2884,12 +2900,15 @@ def _record_source_deploy(
     registry: Any,
     request: Request,
     routing: ReviewRouting,
+    *,
+    follows_review: MergedReview | None = None,
 ) -> AppsSync:
     """Record the deploy, mark the version deployed and reconcile the apps it makes live.
 
     A record production+team sends to review leaves main on the old version, so the
     apps are left as main has them until it merges. A version main already records
-    is not written again, since that write would go to review too.
+    is not written again, since that write would go to review too. ``follows_review``
+    is the converge's, as :func:`reconcile_derived_apps` takes it.
     """
     store.save_deploy(deploy_result, source)
     if source.deployed_version != version_id:
@@ -2908,7 +2927,7 @@ def _record_source_deploy(
 
     # The receiver's rule for this source, the loader's table map and (for a
     # fetcher-based source) the fetcher instance are what make the deploy live.
-    return reconcile_derived_apps(request, user, registry)
+    return reconcile_derived_apps(request, user, registry, follows_review=follows_review)
 
 
 def _dry_run_table_moves(
