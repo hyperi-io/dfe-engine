@@ -17,14 +17,9 @@ from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import urlsplit
 
-from scalo.crypto import CryptoProfile, ExceptionAxis, TlsException, ssl_context
+from scalo.crypto import CryptoProfile, TlsException, ssl_context
 
-PUBLIC_REST = TlsException(
-    "public-rest",
-    "public REST APIs serve RSA or P-256 CA chains, and some accept only X25519 key exchange",
-    signatures="public_pki",
-    groups="x25519",
-)
+PUBLIC_REST = TlsException.built_in("public-rest")
 
 # GHCR answers a blob request with a redirect to this host.
 GHCR_BLOB_ORIGIN = "https://pkg-containers.githubusercontent.com"
@@ -124,20 +119,6 @@ PUBLIC_SAAS = OutboundTls(exception=PUBLIC_REST)
 """A client of a fixed public SaaS API: an IdP's directory, Valhalla, ClickHouse Cloud."""
 
 
-def exception_config(exception: TlsException) -> dict[str, Any]:
-    """Return ``exception`` as the mapping a scalo ``tls.exception`` config key holds.
-
-    Args:
-        exception: The exception.
-    """
-    config: dict[str, Any] = {"name": exception.name, "reason": exception.reason}
-    for axis in ExceptionAxis:
-        names = exception.names(axis)
-        if names:
-            config[axis.value] = list(names)
-    return config
-
-
 def kafka_tls_section(exception: TlsException | None) -> dict[str, Any]:
     """Return the ``tls`` section of a scalo Kafka config, empty without an exception.
 
@@ -146,4 +127,4 @@ def kafka_tls_section(exception: TlsException | None) -> dict[str, Any]:
     Args:
         exception: The exception set for the ``kafka`` connection, or None.
     """
-    return {} if exception is None else {"exception": exception_config(exception)}
+    return {} if exception is None else {"exception": exception.to_config()}

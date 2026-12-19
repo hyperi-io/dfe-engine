@@ -16,7 +16,7 @@ from dfe_engine.outbound_tls import (
     GHCR_BLOB_ORIGIN,
     PUBLIC_REST,
     OutboundTls,
-    exception_config,
+    kafka_tls_section,
     registry_origins,
 )
 
@@ -64,8 +64,14 @@ def test_public_rest_goes_to_public_services_unless_the_operator_chose_otherwise
     assert posture.for_url(url).exception == expected
 
 
-def test_an_exception_survives_the_config_mapping_scalo_reads():
-    assert exception_from_config(exception_config(PUBLIC_REST)) == PUBLIC_REST
+@pytest.mark.parametrize("exception", [PUBLIC_REST, CORP], ids=["built-in", "operator"])
+def test_an_exception_survives_the_kafka_section_scalo_reads(exception):
+    assert exception_from_config(kafka_tls_section(exception)["exception"]) == exception
+
+
+def test_the_kafka_section_names_a_built_in_alone_and_is_empty_without_one():
+    assert kafka_tls_section(PUBLIC_REST) == {"exception": "public-rest"}
+    assert kafka_tls_section(None) == {}
 
 
 def test_a_profile_that_already_takes_the_exception_refuses_it():
