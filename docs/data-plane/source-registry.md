@@ -16,29 +16,84 @@ deployed apps, and the surface that changes it. The file itself is
 
 A source has a tri-state lifecycle, not a boolean toggle:
 
-| State | Schema (table) | Receiver routing + transform | Receiver match |
-|-------|----------------|------------------------------|----------------|
-| `active` | materialised (idempotent CREATE) | on | held (conflict-checked) |
-| `dormant` | retained -- pre-positioned, never dropped | off | held (conflict-checked -- it may activate later) |
-| `disabled` | retained -- nothing drops it, drop it by hand if the data is not wanted | off | released -- another source may claim it |
+The table gives what each state does to the table, the routing and the receiver match.
+
+| State | Schema (table) | Routing and transform | Receiver match |
+| --- | --- | --- | --- |
+| `active` | materialised | on | held |
+| `dormant` | retained | off | held |
+| `disabled` | retained | off | released |
+
+- `active`: the table is materialised by an idempotent CREATE. The match is held and conflict-checked.
+- `dormant`: the table is retained, pre-positioned and never dropped. The match is held and conflict-checked, because the source may activate later.
+- `disabled`: the table is retained and nothing drops it. Drop it by hand if the data is not wanted. The match is released so another source may claim it.
 
 A source moves freely between active, dormant and disabled, and its table stays in every state.
 
 ```mermaid
+---
+config:
+  theme: base
+  fontFamily: Inter, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif
+  themeVariables:
+    fontSize: 15px
+    lineColor: "#64748B"
+    primaryTextColor: "#0F172A"
+    actorBkg: "#FFFFFF"
+    actorBorder: "#94A3B8"
+    actorTextColor: "#0F172A"
+    actorLineColor: "#64748B"
+    signalColor: "#64748B"
+    signalTextColor: "#0F172A"
+    noteBkgColor: "#FFFFFF"
+    noteBorderColor: "#94A3B8"
+    noteTextColor: "#0F172A"
+  themeCSS: >-
+    .messageText{paint-order:stroke;stroke:#FFFFFF;stroke-width:3px;stroke-linejoin:round}
+---
 stateDiagram-v2
     direction LR
-    accTitle: L4 Detail -- Source lifecycle
-    accDescr: A source is created active. It can move between active, dormant and disabled in any direction, and its table stays in every state.
+    accTitle: L4 Detail -- Source lifecycle through active
+    accDescr: A source is created active. It moves between active and dormant, and between active and disabled, and its table stays in every state.
     [*] --> Active: create
     Active --> Dormant: pause
     Dormant --> Active: resume
     Active --> Disabled: turn off
     Disabled --> Active: re-enable
+```
+
+*Figure 1. L4 Detail -- Source lifecycle through active. Each move is a `PATCH /api/v1/sources/{name}` naming the target `state`.* Up: [Data plane](README.md).
+
+```mermaid
+---
+config:
+  theme: base
+  fontFamily: Inter, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif
+  themeVariables:
+    fontSize: 15px
+    lineColor: "#64748B"
+    primaryTextColor: "#0F172A"
+    actorBkg: "#FFFFFF"
+    actorBorder: "#94A3B8"
+    actorTextColor: "#0F172A"
+    actorLineColor: "#64748B"
+    signalColor: "#64748B"
+    signalTextColor: "#0F172A"
+    noteBkgColor: "#FFFFFF"
+    noteBorderColor: "#94A3B8"
+    noteTextColor: "#0F172A"
+  themeCSS: >-
+    .messageText{paint-order:stroke;stroke:#FFFFFF;stroke-width:3px;stroke-linejoin:round}
+---
+stateDiagram-v2
+    direction LR
+    accTitle: L4 Detail -- Source lifecycle between dormant and disabled
+    accDescr: A source moves directly between dormant and disabled in either direction, and its table stays in both states.
     Dormant --> Disabled: turn off
     Disabled --> Dormant: pause
 ```
 
-*Figure 1. L4 Detail -- Source lifecycle. Each move is a `PATCH /api/v1/sources/{name}` naming the target `state`.* Up: [Data plane](README.md).
+*Figure 2. L4 Detail -- Source lifecycle between dormant and disabled. Each move is a `PATCH /api/v1/sources/{name}` naming the target `state`.* Up: [Data plane](README.md).
 
 Materialisation derives from the declared state alone: CREATE on active, and
 no DDL on dormant or disabled. Creates are idempotent, and nothing drops a
@@ -80,19 +135,37 @@ One YAML file per source, managed by `SourceRegistry` over two backends:
       syslog.yaml                       ...
 ```
 
-What each operation does:
+## Operations
+
+The table gives what each operation does.
 
 | Operation | Effect |
-|-----------|--------|
-| Create | Validates the definition and updates receiver match rules. No topics, no DDL -- those land on deploy |
-| Create from catalogue | Reads one file of the dfe-schemas `catalogue/` tree the engine installs, which is the write body for the entry, swaps in the match rule the chosen intake derives (beats before receiver when no intake is named) and the variant the caller picks, then takes the ordinary create path. A variant the deployed transform's contract does not list is refused with 409 `missing_variant` ([source-flow.md](source-flow.md)) |
-| Deploy | Runs the schema DDL, then creates that source's Kafka topics for the version being deployed |
-| Read | Definition plus status overlay (topic exists, table exists, transform running) |
-| Update | Validates, migrates the schema if fields changed, recompiles receiver and transform config |
-| Delete | Removes the definition (one attributed git commit on the gitcrud backend) and the topics its deploys created. Table and data preserved. To pause instead, set `state: dormant` or `disabled` |
-| List | All sources with status overlay (healthy, degraded, disabled) |
+| --- | --- |
+| Create | Validates, updates match rules |
+| Create from catalogue | The ordinary create, from a catalogue entry |
+| Deploy | Runs the schema DDL, then creates topics |
+| Read | Definition plus status overlay |
+| Update | Validates, migrates the schema, recompiles |
+| Delete | Removes the definition and its topics |
+| List | All sources with status overlay |
 
-**Topics are created on deploy.** DFE creates `<source>_land` (unless the source lands on the shared topic, which the landing source owns) and `<source>_load` when that version has a transform, rather than leaving them to the broker's `auto.create.topics.enable`, which yields mis-partitioned unmanaged topics and on Confluent Cloud non-Dedicated is not available at all. A source on the bus transport fails its deploy when a topic is not created: the call answers 502 `topics_not_created`, naming each topic and the broker's error code, and the source is not marked deployed, because its receiver would answer 503 for every record. The table is already in place, so the next deploy re-runs both steps. Off the bus a topic that could not be created comes back in `topics_failed` and the deploy goes ahead. Width comes from `DFE_ENGINE_KAFKA_TOPIC_PARTITIONS` and `DFE_ENGINE_KAFKA_TOPIC_REPLICATION_FACTOR`, and the message size from `DFE_ENGINE_KAFKA_TOPIC_MAX_MESSAGE_BYTES`, the same size the bootstrap topics carry. A brokerless profile (`DFE_ENGINE_TRANSPORT_BUS_PRESENT=false`) skips it, since reaching for a broker that is not there costs every deploy the admin timeout, and `DFE_ENGINE_KAFKA_ENSURE_TOPICS=false` turns it off where a broker does exist.
+- Create: validates the definition and updates receiver match rules. No topics, no DDL, because those land on deploy.
+- Create from catalogue: reads one file of the dfe-schemas `catalogue/` tree the engine installs, which is the write body for the entry. It swaps in the match rule the chosen intake derives (beats before receiver when no intake is named) and the variant the caller picks, then takes the ordinary create path. An entry whose transform variant the deployed contract does not list is refused as `missing_variant` in `failed`. The request answers 409 only when every entry is refused as a conflict or a missing variant ([source catalogue](source-catalogue.md)).
+- Deploy: runs the schema DDL, then creates that source's Kafka topics for the version being deployed.
+- Read: the definition plus a status overlay (topic exists, table exists, transform running).
+- Update: validates, migrates the schema if fields changed and recompiles receiver and transform config.
+- Delete: removes the definition (one attributed git commit on the gitcrud backend) and the topics its deploys created. The table and data are preserved. To pause instead, set `state: dormant` or `disabled`.
+- List: all sources with the status overlay (healthy, degraded, disabled).
+
+## Topics on deploy and delete
+
+**Topics are created on deploy.** DFE creates `<source>_land` (unless the source lands on the shared topic, which the landing source owns) and `<source>_load` when that version has a transform. It does not leave them to the broker's `auto.create.topics.enable`, which yields mis-partitioned unmanaged topics and on Confluent Cloud non-Dedicated is not available at all.
+
+- A source on the bus transport fails its deploy when a topic is not created. The call answers 502 `topics_not_created`, naming each topic and the broker's error code and the source is not marked deployed, because its receiver would answer 503 for every record. The table is already in place, so the next deploy re-runs both steps.
+- Off the bus a topic that could not be created comes back in `topics_failed` and the deploy goes ahead.
+- Width comes from `DFE_ENGINE_KAFKA_TOPIC_PARTITIONS` and `DFE_ENGINE_KAFKA_TOPIC_REPLICATION_FACTOR` and the message size from `DFE_ENGINE_KAFKA_TOPIC_MAX_MESSAGE_BYTES`, the same size the bootstrap topics carry.
+- A brokerless profile (`DFE_ENGINE_TRANSPORT_BUS_PRESENT=false`) skips it, since reaching for a broker that is not there costs every deploy the admin timeout.
+- `DFE_ENGINE_KAFKA_ENSURE_TOPICS=false` turns it off where a broker does exist.
 
 **And removed on delete.** The same dial governs both ends: a deployment whose
 engine creates a source's topics also deletes that pair when the source is
