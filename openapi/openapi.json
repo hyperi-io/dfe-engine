@@ -6352,6 +6352,277 @@
         }
       }
     },
+    "/api/v1/auth/recovery/login": {
+      "post": {
+        "tags": [
+          "Recovery"
+        ],
+        "summary": "Recovery Login",
+        "description": "Burn a recovery token and open a recovery session with it.\n\nThe session is the one break-glass opens: no roles, and only\n``POST /api/v1/auth/recovery/admin`` and sign-out answer it. The token is burnt by\na conditional commit to the deploy repo, so it works once across every replica,\nand every attempt is audited (``auth.recovery_token.login``). A malformed,\nunknown, wrong, used or revoked token is refused alike and counted against the\naddress.",
+        "operationId": "auth.recovery.login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecoveryLoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoveryLoginResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not an unused token of the current set (invalid_recovery_token)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many refused tokens from this address; Retry-After gives the seconds to wait",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The deploy repo kept changing; try the token again",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-scalo": {
+          "group": "auth",
+          "resource": "recovery",
+          "hierarchy": [
+            "auth",
+            "recovery"
+          ],
+          "verb": "login",
+          "read_only": false,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          }
+        }
+      }
+    },
+    "/api/v1/auth/recovery/tokens": {
+      "get": {
+        "tags": [
+          "Recovery"
+        ],
+        "summary": "Get Recovery Tokens",
+        "description": "Report the current recovery token set: when it was issued, by whom, and how many are left.",
+        "operationId": "auth.recovery.token-status",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoveryTokenSet"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-scalo": {
+          "group": "auth",
+          "resource": "recovery",
+          "hierarchy": [
+            "auth",
+            "recovery"
+          ],
+          "verb": "token-status",
+          "read_only": true,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "account:read"
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "Recovery"
+        ],
+        "summary": "Issue Recovery Tokens",
+        "description": "Issue a new recovery token set, revoking the old set and every session it opened.\n\nThe setup wizard's last step calls this, and an admin calls it again to rotate.\nThe tokens are in this response only: the deploy repo keeps their SHA-384 hashes\nat ``governance/settings/auth.yaml``, beside the break-glass hash. A recovery\nsession cannot call it, so a leaked token cannot replace the set.",
+        "operationId": "auth.recovery.issue-tokens",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueRecoveryTokensRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedRecoveryTokens"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Gitops is off, so there is nowhere to keep the hashes",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-scalo": {
+          "group": "auth",
+          "resource": "recovery",
+          "hierarchy": [
+            "auth",
+            "recovery"
+          ],
+          "verb": "issue-tokens",
+          "read_only": false,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "account:write"
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/orgs": {
       "post": {
         "tags": [
@@ -46490,6 +46761,51 @@
         "title": "InvokeResponse",
         "description": "Outcome of invoking a defined action: the diff, and the commit or review PR it made."
       },
+      "IssueRecoveryTokensRequest": {
+        "properties": {
+          "count": {
+            "type": "integer",
+            "maximum": 20.0,
+            "minimum": 1.0,
+            "title": "Count",
+            "description": "Tokens in the new set",
+            "default": 10
+          }
+        },
+        "type": "object",
+        "title": "IssueRecoveryTokensRequest",
+        "description": "How many tokens the new set holds."
+      },
+      "IssuedRecoveryTokens": {
+        "properties": {
+          "tokens": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Tokens",
+            "description": "Each opens one recovery session. Only their hashes are kept, so this is the only time they can be read."
+          },
+          "issued_at": {
+            "type": "string",
+            "title": "Issued At",
+            "description": "When the set was issued, ISO-8601 UTC"
+          },
+          "remaining": {
+            "type": "integer",
+            "title": "Remaining",
+            "description": "Unused tokens in the set"
+          }
+        },
+        "type": "object",
+        "required": [
+          "tokens",
+          "issued_at",
+          "remaining"
+        ],
+        "title": "IssuedRecoveryTokens",
+        "description": "A new set, shown once."
+      },
       "JsonPathInfo": {
         "properties": {
           "path": {
@@ -52056,6 +52372,120 @@
         ],
         "title": "RecoverAdminResponse",
         "description": "The admin the recovery session made."
+      },
+      "RecoveryLoginRequest": {
+        "properties": {
+          "token": {
+            "type": "string",
+            "maxLength": 128,
+            "title": "Token",
+            "description": "The recovery token, dfe_rt_..."
+          }
+        },
+        "type": "object",
+        "required": [
+          "token"
+        ],
+        "title": "RecoveryLoginRequest",
+        "description": "A recovery token, as printed when the set was issued."
+      },
+      "RecoveryLoginResponse": {
+        "properties": {
+          "access_token": {
+            "type": "string",
+            "title": "Access Token",
+            "description": "JWT Bearer token"
+          },
+          "token_type": {
+            "type": "string",
+            "title": "Token Type",
+            "default": "bearer"
+          },
+          "expires_in": {
+            "type": "integer",
+            "title": "Expires In",
+            "description": "Token lifetime in seconds"
+          },
+          "user_id": {
+            "type": "string",
+            "title": "User Id",
+            "description": "Authenticated user ID"
+          },
+          "roles": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Roles",
+            "description": "User roles"
+          },
+          "default_credentials": {
+            "type": "boolean",
+            "title": "Default Credentials",
+            "description": "True while the local admin still logs in on the shipped default password, read at this request, so the admin's own change clears it at once. Only reachable in a dev posture; the UI banners and forces a change.",
+            "default": false
+          },
+          "password_change_required": {
+            "type": "boolean",
+            "title": "Password Change Required",
+            "description": "True when the account is on an issued password -- the bootstrap admin the deployment minted. The token works, but every route answers 403 password_change_required until POST /api/v1/auth/accounts/reset-password.",
+            "default": false
+          },
+          "recovery_session": {
+            "type": "boolean",
+            "title": "Recovery Session",
+            "description": "True for a break-glass or recovery-token session. It holds no roles, and every route but POST /api/v1/auth/recovery/admin and POST /api/v1/auth/logout answers 403 recovery_session.",
+            "default": false
+          },
+          "remaining": {
+            "type": "integer",
+            "title": "Remaining",
+            "description": "Unused tokens left in the set after this one"
+          }
+        },
+        "type": "object",
+        "required": [
+          "access_token",
+          "expires_in",
+          "user_id",
+          "roles",
+          "remaining"
+        ],
+        "title": "RecoveryLoginResponse",
+        "description": "A recovery session, and how many tokens of the set are left unused."
+      },
+      "RecoveryTokenSet": {
+        "properties": {
+          "issued_at": {
+            "type": "string",
+            "title": "Issued At",
+            "description": "When the set was issued. Empty when none has been."
+          },
+          "issued_by": {
+            "type": "string",
+            "title": "Issued By",
+            "description": "The admin who issued it"
+          },
+          "issued": {
+            "type": "integer",
+            "title": "Issued",
+            "description": "Tokens in the set"
+          },
+          "remaining": {
+            "type": "integer",
+            "title": "Remaining",
+            "description": "Unused tokens in the set"
+          }
+        },
+        "type": "object",
+        "required": [
+          "issued_at",
+          "issued_by",
+          "issued",
+          "remaining"
+        ],
+        "title": "RecoveryTokenSet",
+        "description": "The current set, without the tokens."
       },
       "RelinkResult": {
         "properties": {

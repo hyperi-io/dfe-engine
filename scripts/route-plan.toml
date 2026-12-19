@@ -88,6 +88,9 @@ routes = [
   { old = "GET /api/v1/auth/permissions", status = "frozen", note = "protocol" },
   { old = "POST /api/v1/auth/reauth", status = "frozen", note = "protocol" },
   { old = "POST /api/v1/auth/recovery/admin", status = "frozen", note = "recovery" },
+  { old = "POST /api/v1/auth/recovery/login", status = "frozen", note = "recovery" },
+  { old = "GET /api/v1/auth/recovery/tokens", status = "frozen", note = "recovery" },
+  { old = "POST /api/v1/auth/recovery/tokens", status = "frozen", note = "recovery" },
   { old = "POST /api/v1/auth/refresh", status = "frozen", note = "protocol" },
   { old = "GET /api/v1/auth/roles", new = "GET /api/v1/identity/roles", status = "moved" },
   { old = "POST /api/v1/auth/roles", new = "PUT /api/v1/identity/roles/{role}", status = "merged", note = "apply-creates" },
@@ -353,7 +356,7 @@ routes = [
 
 [notes]
 protocol = "Protocol surface: token issue, OIDC or SCIM (RFC 7644) fixes its shape."
-recovery = "Recovery sign-in: the break-glass and recovery-token session gate names these paths."
+recovery = "Recovery: the token sign-in, the one admin a recovery session may make, and the token set."
 sigma = "Inert for 2.2.1 and hidden from the CLI and MCP. Placed when sigma returns."
 apply-creates = "One PUT creates (`If-None-Match: *`) and replaces (`If-Match`)."
 patch-apply = "PATCH folds into the apply, which takes the whole desired state."

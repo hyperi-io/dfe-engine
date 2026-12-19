@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 from dulwich import porcelain
 
-from dfe_engine.auth import account_durability, admin_retirement, breakglass
+from dfe_engine.auth import account_durability, admin_retirement, breakglass, recovery_tokens
 from dfe_engine.auth.accounts import AccountStore
 from dfe_engine.auth.bootstrap import (
     DefaultCredentialsError,
@@ -579,6 +579,93 @@ class TestTwoReplicas:
         porcelain.clone(remote, str(check))
         doc = yaml_load(check / "governance" / "settings" / "auth.yaml")
         assert doc["breakglass"]["password_hash"] == minted
+
+
+# -- Recovery tokens ------------------------------------------
+
+
+class TestRecoveryTokens:
+    """Single-use tokens whose hashes sit beside the break-glass hash (#347)."""
+
+    def test_a_token_burns_once_and_the_count_goes_down(self, crud):
+        issued = recovery_tokens.issue(crud, 2, "alice")
+
+        first = recovery_tokens.redeem(crud, issued.tokens[0])
+        again = recovery_tokens.redeem(crud, issued.tokens[0])
+
+        assert first is not None
+        assert first.remaining == 1
+        assert again is None
+        assert recovery_tokens.status(crud).remaining == 1
+        assert recovery_tokens.session_live(crud, first.token_id, first.marker)
+
+    def test_the_set_shares_the_file_with_the_break_glass_hash(self, crud):
+        breakglass.mint_hash(crud, MINTED_BREAKGLASS)
+        recovery_tokens.issue(crud, 1, "alice")
+
+        doc = crud.get(breakglass.CLASS, breakglass.NAME)
+
+        assert doc["breakglass"]["password_hash"]
+        assert len(doc["recovery_tokens"]["tokens"]) == 1
+
+    def test_a_new_set_revokes_the_old_tokens_and_their_sessions(self, crud):
+        old = recovery_tokens.issue(crud, 2, "alice")
+        opened = recovery_tokens.redeem(crud, old.tokens[0])
+        assert opened is not None
+
+        recovery_tokens.issue(crud, 2, "alice")
+
+        assert recovery_tokens.redeem(crud, old.tokens[1]) is None
+        assert not recovery_tokens.session_live(crud, opened.token_id, opened.marker)
+
+    def test_ending_the_session_leaves_the_token_burnt(self, crud):
+        issued = recovery_tokens.issue(crud, 1, "alice")
+        opened = recovery_tokens.redeem(crud, issued.tokens[0])
+        assert opened is not None
+
+        recovery_tokens.end_session(crud, opened.token_id, "tester")
+
+        assert not recovery_tokens.session_live(crud, opened.token_id, opened.marker)
+        assert recovery_tokens.redeem(crud, issued.tokens[0]) is None
+
+    @pytest.mark.parametrize("count", [0, -1, recovery_tokens.MAX_SET + 1])
+    def test_a_set_size_out_of_range_is_refused(self, crud, count):
+        with pytest.raises(ValueError, match="1 to"):
+            recovery_tokens.issue(crud, count, "alice")
+
+    def test_no_set_means_no_token_works(self, crud):
+        assert recovery_tokens.redeem(crud, "dfe_rt_00000000_" + "0" * 64) is None
+        assert recovery_tokens.status(crud).issued == 0
+
+    def test_two_replicas_cannot_both_burn_one_token(self, tmp_path: Path):
+        remote, branch = _shared_deploy_repo(tmp_path)
+        first = _replica(tmp_path, "a", remote, branch)
+        token = recovery_tokens.issue(first, 1, "alice").tokens[0]
+        second = _StaleOnce(_replica(tmp_path, "b", remote, branch))
+
+        won = recovery_tokens.redeem(first, token)
+        # The second replica's first read predates the burn, so only its commit can tell.
+        lost = recovery_tokens.redeem(second, token)
+
+        assert won is not None
+        assert lost is None
+        assert second.stale_reads == 1
+        assert recovery_tokens.status(first).remaining == 0
+
+
+class _StaleOnce(GitCrud):
+    """A replica whose first read of the auth settings is the one it took before a peer's write."""
+
+    def __init__(self, crud: GitCrud) -> None:
+        super().__init__(crud.repo, default_registry())
+        self._snapshot = crud.get_with_revision(breakglass.CLASS, breakglass.NAME)
+        self.stale_reads = 0
+
+    def get_with_revision(self, cls_name: str, name: str) -> tuple[dict, str | None]:
+        if self.stale_reads == 0:
+            self.stale_reads += 1
+            return self._snapshot
+        return super().get_with_revision(cls_name, name)
 
 
 # -- Retiring the bootstrap admin -----------------------------

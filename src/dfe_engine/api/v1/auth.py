@@ -41,7 +41,13 @@ from dfe_engine.api.recovery_session import RECOVERY_CLAIM
 from dfe_engine.api.v1.hyperdx import hyperdx_identity
 from dfe_engine.api.v1.oidc_login import TOKEN_COOKIE, token_cookie_secure
 from dfe_engine.api.write_turn import WRITE_TURN
-from dfe_engine.auth import account_durability, admin_retirement, breakglass, hyperdx_role
+from dfe_engine.auth import (
+    account_durability,
+    admin_retirement,
+    breakglass,
+    hyperdx_role,
+    recovery_tokens,
+)
 from dfe_engine.auth.accounts import Account
 from dfe_engine.auth.audit import (
     audit_account_change,
@@ -275,7 +281,16 @@ def recovery_token_data(sub: str, role_config: RoleConfig) -> dict:
 
 
 async def end_caller_sessions(request: Request, user: AuthContext) -> None:
-    """End every session of the caller's account, and say so in the audit trail and the deploy repo."""
+    """End every session of the caller's account, and say so in the audit trail and the deploy repo.
+
+    A recovery-token session has no account, so its token's session is cleared in the deploy repo instead.
+    """
+    if user.user_id.startswith(recovery_tokens.SUBJECT_PREFIX):
+        gc = getattr(request.app.state, "gitcrud", None)
+        if gc is not None:
+            token_id = user.user_id.removeprefix(recovery_tokens.SUBJECT_PREFIX)
+            await run_blocking(recovery_tokens.end_session, gc, token_id, user.user_id)
+        return
     account = bound_account(request, user.user_id)
     if account is None:
         return

@@ -1,32 +1,47 @@
 #  Project:      dfe-engine
 #  File:         api/v1/recovery.py
-#  Purpose:      The one change a recovery session makes: create or reset a local admin
+#  Purpose:      Recovery sessions: the admin they make, and the recovery tokens that open them
 #  Language:     Python
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
-"""Recovery router: what a break-glass session is for.
+"""Recovery router: what a break-glass or recovery-token session is for, and the tokens.
 
-POST /api/v1/auth/recovery/admin -> Create or reset a local admin, then end the session
+POST /api/v1/auth/recovery/admin  -> Create or reset a local admin, then end the session
+POST /api/v1/auth/recovery/login  -> Burn a recovery token for a recovery session
+GET  /api/v1/auth/recovery/tokens -> The current token set: when, by whom, how many left
+POST /api/v1/auth/recovery/tokens -> Issue a new set, revoking the old one (admin)
 
-Signing in as ``breakglass`` opens a recovery session, which holds no roles and
-reaches this route and sign-out alone (:mod:`dfe_engine.api.recovery_session`).
-The route makes one local admin and ends the session that made it, so a leaked
-credential buys one audited event and has to be used again for a second.
+Signing in as ``breakglass`` or with a recovery token opens a recovery session,
+which holds no roles and reaches the admin route and sign-out alone
+(:mod:`dfe_engine.api.recovery_session`). The admin route makes one local admin and
+ends the session that made it, so a leaked credential buys one audited event and
+has to be used again for a second.
 """
 
 import functools
-from typing import Literal
+import time
+from datetime import timedelta
+from typing import Any, Literal
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field, field_validator
-from scalo.api import ProblemError
+from scalo.api import ProblemError, scalo_extra
 from scalo.concurrency import run_blocking
 
-from dfe_engine.api.deps import CurrentUser, _get_client_ip, provider_bindings
-from dfe_engine.api.v1.auth import end_caller_sessions
+from dfe_engine.api.deps import (
+    CurrentUser,
+    Settings,
+    _get_client_ip,
+    create_access_token,
+    get_role_config,
+    provider_bindings,
+    require_platform_action,
+    throttled,
+)
+from dfe_engine.api.v1.auth import TokenResponse, end_caller_sessions, recovery_token_data
 from dfe_engine.api.write_turn import WRITE_TURN
-from dfe_engine.auth import breakglass
+from dfe_engine.auth import breakglass, recovery_tokens
 from dfe_engine.auth.accounts import (
     BCRYPT_MAX_PASSWORD_BYTES,
     Account,
@@ -34,8 +49,14 @@ from dfe_engine.auth.accounts import (
     refuse_unhashable_password,
 )
 from dfe_engine.auth.admin_retirement import account_holds_system_admin
-from dfe_engine.auth.audit import audit_recovery_admin
+from dfe_engine.auth.audit import (
+    audit_recovery_admin,
+    audit_recovery_token_login,
+    audit_recovery_tokens_issued,
+)
 from dfe_engine.auth.bootstrap import MIN_ADMIN_PASSWORD_LENGTH
+from dfe_engine.auth.rbac_scopes import scopes_dict
+from dfe_engine.auth.sessions import AUTH_TIME_CLAIM, SESSION_CLAIM, token_lifetime
 from dfe_engine.names import InvalidNameError, StoreName
 
 router = APIRouter(prefix="/recovery", tags=["Recovery"])
@@ -160,3 +181,188 @@ async def recover_admin(
     audit_recovery_admin(user.user_id, body.username, action, _get_client_ip(request))
     await end_caller_sessions(request, user)
     return RecoverAdminResponse(username=body.username, action=action)
+
+
+# Tokens carry 256 random bits, so the address is what the throttle holds back. Keying the
+# name by token id keeps one caller's bad guesses from locking every operator out.
+_THROTTLE_PREFIX = "recovery-token:"
+# Longer than any token this engine issues, so an oversized body is refused before it is parsed.
+_TOKEN_MAX_LENGTH = 128
+
+
+class RecoveryLoginRequest(BaseModel):
+    """A recovery token, as printed when the set was issued."""
+
+    token: str = Field(description="The recovery token, dfe_rt_...", max_length=_TOKEN_MAX_LENGTH)
+
+
+class RecoveryLoginResponse(TokenResponse):
+    """A recovery session, and how many tokens of the set are left unused."""
+
+    remaining: int = Field(description="Unused tokens left in the set after this one")
+
+
+class IssueRecoveryTokensRequest(BaseModel):
+    """How many tokens the new set holds."""
+
+    count: int = Field(
+        default=10, ge=1, le=recovery_tokens.MAX_SET, description="Tokens in the new set"
+    )
+
+
+class IssuedRecoveryTokens(BaseModel):
+    """A new set, shown once."""
+
+    tokens: list[str] = Field(
+        description="Each opens one recovery session. Only their hashes are kept, so this "
+        "is the only time they can be read."
+    )
+    issued_at: str = Field(description="When the set was issued, ISO-8601 UTC")
+    remaining: int = Field(description="Unused tokens in the set")
+
+
+class RecoveryTokenSet(BaseModel):
+    """The current set, without the tokens."""
+
+    issued_at: str = Field(description="When the set was issued. Empty when none has been.")
+    issued_by: str = Field(description="The admin who issued it")
+    issued: int = Field(description="Tokens in the set")
+    remaining: int = Field(description="Unused tokens in the set")
+
+
+def _require_deploy_repo(request: Request) -> Any:
+    """The deploy repo the tokens live in, or 409 with gitops off."""
+    crud = getattr(request.app.state, "gitcrud", None)
+    if crud is None:
+        raise ProblemError(
+            409,
+            "Recovery tokens are kept in the deploy repo, and this deployment has none: "
+            "enable gitops to issue them",
+            code="recovery_tokens_unavailable",
+        )
+    return crud
+
+
+async def _redeem(request: Request, token: str) -> recovery_tokens.Redeemed | None:
+    """Burn *token* in the deploy repo, or None when there is none or the token is refused."""
+    crud = getattr(request.app.state, "gitcrud", None)
+    if crud is None:
+        return None
+    try:
+        return await run_blocking(recovery_tokens.redeem, crud, token)
+    except recovery_tokens.RecoveryTokensBusyError as exc:
+        raise ProblemError(503, str(exc), code="deploy_repo_busy") from exc
+
+
+@router.post(
+    "/login",
+    response_model=RecoveryLoginResponse,
+    # Public, so the session-derived declaration skips it. The refusals are its own.
+    responses={
+        401: {"description": "Not an unused token of the current set (invalid_recovery_token)"},
+        429: {
+            "description": "Too many refused tokens from this address; Retry-After gives "
+            "the seconds to wait",
+        },
+        503: {"description": "The deploy repo kept changing; try the token again"},
+    },
+)
+async def recovery_login(
+    body: RecoveryLoginRequest, request: Request, settings: Settings
+) -> RecoveryLoginResponse:
+    """Burn a recovery token and open a recovery session with it.
+
+    The session is the one break-glass opens: no roles, and only
+    ``POST /api/v1/auth/recovery/admin`` and sign-out answer it. The token is burnt by
+    a conditional commit to the deploy repo, so it works once across every replica,
+    and every attempt is audited (``auth.recovery_token.login``). A malformed,
+    unknown, wrong, used or revoked token is refused alike and counted against the
+    address.
+    """
+    throttle = request.app.state.login_throttle
+    client_ip = _get_client_ip(request)
+    token_id = recovery_tokens.token_id_of(body.token)
+    throttle_name = f"{_THROTTLE_PREFIX}{token_id or 'malformed'}"
+    wait = throttle.retry_after(throttle_name, client_ip)
+    if wait:
+        raise throttled(request, wait)
+    redeemed = await _redeem(request, body.token)
+    if redeemed is None:
+        throttle.failed(throttle_name, client_ip)
+        audit_recovery_token_login(token_id, client_ip, False)
+        raise ProblemError(
+            401,
+            "That is not an unused recovery token",
+            code="invalid_recovery_token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    audit_recovery_token_login(redeemed.token_id, client_ip, True, redeemed.remaining)
+    user_id = recovery_tokens.subject(redeemed.token_id)
+    now = int(time.time())
+    lifetime = token_lifetime(
+        now,
+        now=now,
+        expire_minutes=settings.api.jwt_expire_minutes,
+        max_session_minutes=settings.api.max_session_minutes,
+    )
+    # No account backs the session: the token's entry in the deploy repo holds its marker.
+    claims = {
+        **recovery_token_data(user_id, get_role_config(request)),
+        SESSION_CLAIM: redeemed.marker,
+        AUTH_TIME_CLAIM: now,
+    }
+    token = create_access_token(
+        data=claims, settings=settings, expires_delta=timedelta(seconds=lifetime), now=now
+    )
+    return RecoveryLoginResponse(
+        access_token=token,
+        expires_in=lifetime,
+        user_id=user_id,
+        roles=[],
+        recovery_session=True,
+        remaining=redeemed.remaining,
+    )
+
+
+@router.get(
+    "/tokens",
+    response_model=RecoveryTokenSet,
+    openapi_extra=scalo_extra(verb="token-status"),
+    dependencies=[Depends(require_platform_action(scopes_dict["account_read"]))],
+)
+async def get_recovery_tokens(request: Request) -> RecoveryTokenSet:
+    """Report the current recovery token set: when it was issued, by whom, and how many are left."""
+    crud = _require_deploy_repo(request)
+    current = await run_blocking(recovery_tokens.status, crud)
+    return RecoveryTokenSet(
+        issued_at=current.issued_at,
+        issued_by=current.issued_by,
+        issued=current.issued,
+        remaining=current.remaining,
+    )
+
+
+@router.post(
+    "/tokens",
+    status_code=201,
+    response_model=IssuedRecoveryTokens,
+    openapi_extra=scalo_extra(verb="issue-tokens"),
+    dependencies=[WRITE_TURN, Depends(require_platform_action(scopes_dict["account_write"]))],
+    responses={409: {"description": "Gitops is off, so there is nowhere to keep the hashes"}},
+)
+async def issue_recovery_tokens(
+    body: IssueRecoveryTokensRequest, user: CurrentUser, request: Request
+) -> IssuedRecoveryTokens:
+    """Issue a new recovery token set, revoking the old set and every session it opened.
+
+    The setup wizard's last step calls this, and an admin calls it again to rotate.
+    The tokens are in this response only: the deploy repo keeps their SHA-384 hashes
+    at ``governance/settings/auth.yaml``, beside the break-glass hash. A recovery
+    session cannot call it, so a leaked token cannot replace the set.
+    """
+    crud = _require_deploy_repo(request)
+    issued = await run_blocking(recovery_tokens.issue, crud, body.count, user.user_id)
+    audit_recovery_tokens_issued(user.user_id, body.count)
+    return IssuedRecoveryTokens(
+        tokens=issued.tokens, issued_at=issued.issued_at, remaining=len(issued.tokens)
+    )

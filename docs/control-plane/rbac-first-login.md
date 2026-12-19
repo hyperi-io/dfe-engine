@@ -24,7 +24,7 @@ breakglass:
 
 `DFE_ENGINE_AUTH_BREAKGLASS_PASSWORD` mints that hash on the first boot with none committed and is ignored afterwards. Gitops off means no hash and no break-glass account. Every attempt is audit-logged (`auth.breakglass.login`). With `enabled: false` the login answers `403 breakglass_disabled`, giving the setting and the file that turn the account back on.
 
-### The recovery session
+## The recovery session
 
 Signing in as `breakglass` opens a recovery session, never an admin one. The login answers `recovery_session: true` and no roles, and the token carries a `recovery_session` claim and no roles, groups or orgs. The session reaches two routes:
 
@@ -34,6 +34,25 @@ Signing in as `breakglass` opens a recovery session, never an admin one. The log
 Every other authenticated route answers `403 recovery_session`, and an ordinary session on the recovery route answers `403 recovery_session_required`. The gate is in `get_current_user` (`api/recovery_session.py`), which every authenticated route depends on, and it keys on the account rather than the token, so a break-glass token minted before it holds no more. A recovery session therefore can't change its own password or the recovery tokens.
 
 Making the admin ends every break-glass session, so each admin is one sign-in and one `auth.recovery.admin` audit event (warning). A leaked password buys that event, not standing access.
+
+## Recovery tokens
+
+Recovery tokens are the alternative to handing an operator the break-glass password. `POST /api/v1/auth/recovery/tokens` with `count` (1 to 20, default 10) issues a set, and the setup wizard's last step calls it. The response is the only time the tokens can be read. The deploy repo keeps their SHA-384 hashes beside the break-glass hash, so a set survives losing the engine and its account store:
+
+```yaml
+recovery_tokens:
+  issued_at: "2026-12-19T02:00:00+00:00"
+  issued_by: alice
+  tokens:
+    3f9a1c2e:            # the token's id, the dfe_rt_<id>_ part of it
+      hash: sha384:...   # never the token
+      used_at: ""        # set when it is burnt
+      session: ""        # the session it opened, cleared when that ends
+```
+
+`POST /api/v1/auth/recovery/login` with `token` burns it and opens the same recovery session break-glass opens, answering `remaining`, the unused tokens left. The burn is a commit conditional on the revision the token was read at, so a token works once across every replica. A malformed, unknown, wrong, used or revoked token answers `401 invalid_recovery_token`, counted against the caller's address by the sign-in throttle. Every attempt logs `auth.recovery_token.login` (warning) with the token's id. With gitops off there are no tokens: issuing answers `409 recovery_tokens_unavailable`.
+
+Issuing a new set revokes the old one in the same commit, unused tokens and open sessions alike. The admin who issues it is signed in and can issue again if the printout is lost. Issuing needs `account:write` through a platform role, and `GET /api/v1/auth/recovery/tokens` (`account:read`) reports `issued_at`, `issued_by`, `issued` and `remaining`. A recovery session can do neither, so a leaked token can't replace the set.
 
 ## Startup checks and setup-status
 
