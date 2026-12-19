@@ -63,7 +63,7 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L4 Detail -- Token check at the edge
   accDescr: The browser calls the edge proxy, which routes API paths to dfe-engine, the rest to dfe-ui, and the embed to dfe-hyperdx. The engine publishes its JWKS, and dfe-hyperdx verifies the dfe_token cookie against it.
 
@@ -71,7 +71,6 @@ flowchart TB
   proxy["<b>Edge proxy</b>"]
 
   subgraph apps["Apps"]
-    direction LR
     engine["<b>dfe-engine</b>"]
     ui["<b>dfe-ui</b>"]
     hyperdx["<b>dfe-hyperdx</b>"]
@@ -79,9 +78,9 @@ flowchart TB
 
   jwks[("<b>JWKS</b>")]
 
-  browser -->|requests| proxy
-  proxy -->|api paths| engine
-  proxy -->|other paths| ui
+  browser -->|request| proxy
+  proxy -->|api| engine
+  proxy -->|rest| ui
   proxy -->|embed| hyperdx
   engine -->|publishes| jwks
   hyperdx -.->|verifies| jwks

@@ -55,12 +55,11 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L4 Detail -- Control-plane repos
   accDescr: dfe-ui calls the engine API and dfe-schemas ships the schema trees the engine reads. The engine commits config to the deploy repo, which Argo CD syncs from dfe-infra's ApplicationSets.
 
   subgraph inputs["Inputs"]
-    direction LR
     ui["<b>dfe-ui</b>"]
     schemas["<b>dfe-schemas</b>"]
   end
@@ -175,12 +174,11 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L4 Detail -- Control-plane sources of truth
   accDescr: The engine reads the dfe-schemas trees and the RBAC roles, and commits overlays and config to the deploy repo. Argo CD syncs the deploy repo together with the charts and dfe-infra values.
 
   subgraph engreads["Read by the engine"]
-    direction LR
     schemas[("<b>dfe-schemas</b>")]
     rbac[("<b>RBAC roles</b>")]
   end
@@ -188,9 +186,8 @@ flowchart TB
   engine["<b>dfe-engine</b>"]
 
   subgraph argoreads["Read by Argo CD"]
-    direction LR
     deploy[("<b>Deploy repo</b>")]
-    charts[("<b>Charts and dfe-infra values</b>")]
+    charts[("<b>Charts</b><br/><span>and dfe-infra values</span>")]
   end
 
   argo["<b>Argo CD</b>"]
@@ -277,21 +274,19 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L4 Detail -- openapi.json and its consumers
   accDescr: The FastAPI routes generate openapi.json and feed the dfe CLI and Swagger UI directly. dfe-ui types and the Prism mock read the committed file.
 
   routes["<b>FastAPI routes</b>"]
 
   subgraph fromroutes["From the routes"]
-    direction LR
     spec[("<b>openapi.json</b>")]
     cli["<b>dfe CLI</b>"]
     swagger["<b>Swagger UI</b>"]
   end
 
   subgraph fromspec["From openapi.json"]
-    direction LR
     ui["<b>dfe-ui types</b>"]
     mock["<b>Prism mock</b>"]
   end

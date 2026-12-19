@@ -7,6 +7,7 @@ This page is sections 1.4 to 1.7 and 3 of [rbac.md](rbac.md), kept under those n
 The auth files hold accounts, groups, keys and roles, and the secrets backend holds the signing key and ClickHouse passwords.
 
 ```mermaid
+---
 config:
   theme: base
   look: neo
@@ -53,6 +54,7 @@ config:
     .store .label-icon{color:#00785A}
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
+---
 flowchart LR
   accTitle: L4 Detail -- Credential storage
   accDescr: The auth files hold accounts, groups, API keys and the role definitions, and the engine reads them to verify passwords and keys and to resolve roles. The secrets backend holds the JWT signing key and the ClickHouse passwords.
@@ -87,7 +89,7 @@ flowchart LR
   style files fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
-*Figure 2. L4 Detail -- Credential storage.* Up: [Control plane](README.md).
+*Figure 1. L4 Detail -- Credential storage.* Up: [Control plane](README.md).
 
 The auth files are YAML and hold one-way hashes, so they are safe to commit. The secrets backend (a `.env`, a Kubernetes Secret, OpenBao or a cloud secrets manager) is never committed.
 
@@ -168,6 +170,7 @@ The prefix is fixed so GitHub and GitGuardian secret scanning can match it. The 
 Three YAML-backed stores hold accounts, groups and API keys, and the local login provider reads the first two.
 
 ```mermaid
+---
 config:
   theme: base
   fontFamily: Inter, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif
@@ -186,6 +189,7 @@ config:
     noteTextColor: "#0F172A"
   themeCSS: >-
     .messageText{paint-order:stroke;stroke:#FFFFFF;stroke-width:3px;stroke-linejoin:round}
+---
 classDiagram
     accTitle: L4 Detail -- Auth stores
     accDescr: AccountStore, GroupStore and APIKeyStore are YAML-backed stores with one file per entity. LocalAuthProvider verifies a password through AccountStore and resolves roles through GroupStore.
@@ -211,7 +215,7 @@ classDiagram
     LocalAuthProvider --> GroupStore : resolve roles
 ```
 
-*Figure 4. L4 Detail -- Auth stores. Arrows are calls.* Up: [Control plane](README.md).
+*Figure 2. L4 Detail -- Auth stores. Arrows are calls.* Up: [Control plane](README.md).
 
 An account's `groups` field names groups in `GroupStore`. `AccountStore` and `GroupStore` have `get`, `list`, `update` and `delete` as well, `GroupStore` has `remove_member`, and `APIKeyStore` has `get` and `list`. All stores are YAML-backed (one file per entity, filename = identity).
 

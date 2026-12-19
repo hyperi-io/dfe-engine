@@ -20,6 +20,7 @@ The API turns down edits to a built-in role, and every boot rewrites each built-
 The 8 built-in roles form a flat set with no inheritance, split across the two planes of [rbac-vocabulary.md](rbac-vocabulary.md).
 
 ```mermaid
+---
 config:
   theme: base
   look: neo
@@ -66,29 +67,40 @@ config:
     .store .label-icon{color:#00785A}
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
+---
 flowchart LR
   accTitle: L4 Detail -- Built-in roles
-  accDescr: Seven built-in roles grant control-plane actions: admin, infra_admin, infra_viewer, data_analyst, data_analyst_viewer, dfe_operator and ingest_admin. Two grant data-plane reads: data_viewer and the scoped org_viewer.
+  accDescr: Seven built-in roles grant control-plane actions. Five can change things, admin, infra_admin, data_analyst, dfe_operator and ingest_admin, and two are read-only, infra_viewer and data_analyst_viewer. Three grant data-plane reads, data_viewer and the two org-bound roles, org_viewer and org_admin.
 
   subgraph ctrl["Control plane"]
-    direction TB
-    admin["<b>admin</b>"]
-    infra_admin["<b>infra_admin</b>"]
-    infra_viewer["<b>infra_viewer</b>"]
-    data_analyst["<b>data_analyst</b>"]
-    data_analyst_viewer["<b>data_analyst_viewer</b>"]
-    dfe_operator["<b>dfe_operator</b>"]
-    ingest_admin["<b>ingest_admin</b>"]
+    direction LR
+    subgraph chg["Can change"]
+      direction TB
+      admin["<b>admin</b>"]
+      infra_admin["<b>infra_admin</b>"]
+      data_analyst["<b>data_analyst</b>"]
+      dfe_operator["<b>dfe_operator</b>"]
+      ingest_admin["<b>ingest_admin</b>"]
+      admin ~~~ infra_admin ~~~ data_analyst ~~~ dfe_operator ~~~ ingest_admin
+    end
+    subgraph ro["Read-only"]
+      direction TB
+      infra_viewer["<b>infra_viewer</b>"]
+      data_analyst_viewer["<b>data_analyst_viewer</b>"]
+      infra_viewer ~~~ data_analyst_viewer
+    end
   end
 
   subgraph dataplane["Data plane"]
     direction TB
     data_viewer["<b>data_viewer</b>"]
     org_viewer["<b>org_viewer</b>"]
+    org_admin["<b>org_admin</b>"]
+    data_viewer ~~~ org_viewer ~~~ org_admin
   end
 
   ctrl ~~~ dataplane
-  class admin,infra_admin,infra_viewer,data_analyst,data_analyst_viewer,dfe_operator,ingest_admin,data_viewer,org_viewer part
+  class admin,infra_admin,infra_viewer,data_analyst,data_analyst_viewer,dfe_operator,ingest_admin,data_viewer,org_viewer,org_admin part
   classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
   classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
   classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
@@ -101,10 +113,12 @@ flowchart LR
   classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
   classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
   style ctrl fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+  style chg fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+  style ro fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
   style dataplane fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
-*Figure 3. L4 Detail -- Built-in roles. `org_viewer` is the one scoped role.* Up: [Control plane](README.md).
+*Figure 1. L4 Detail -- Built-in roles. `org_viewer` is the one scoped role.* Up: [Control plane](README.md).
 
 [rbac-vocabulary.md](rbac-vocabulary.md) says what each role is for, and `src/dfe_engine/auth/resources/roles.yaml` lists the permissions each grants.
 

@@ -34,22 +34,22 @@ sequenceDiagram
     accDescr: The governance router loads the action and checks the caller holds that action's required_action. ActionStore checks every change against the protected-var policy and writes them all in one commit through GitCrud.
     autonumber
     participant op as Operator
-    participant gov as Governance router
+    participant gov as Governance API
     participant store as ActionStore
     participant pol as PolicyStore
     participant crud as GitCrud
-    op->>gov: POST actions/receiver-surge/invoke
+    op->>gov: POST invoke
     gov->>store: Load the action
-    gov->>gov: Require its required_action
-    gov->>store: invoke, actor and dry_run
+    Note over gov: Require its required_action
+    gov->>store: invoke, actor, dry_run
     loop each change
-        store->>pol: Enforce the protected policy
+        store->>pol: Enforce protected policy
     end
     store->>crud: put_many, one commit
     crud-->>op: Diff and commit SHA
 ```
 
-*Figure 3. L4 Detail -- Invoking an action. The reply to the Operator carries the diff and commit SHA.* Up: [L3 Components -- API server](../api-server.md).
+*Figure 1. L4 Detail -- Invoking an action. The reply to the Operator carries the diff and commit SHA.* Up: [L3 Components -- API server](../api-server.md).
 
 A `ProtectedPolicy` is a list of locked `cls:name:path` globs that Tier 1 respects too, unless the caller holds the override grant. A set or revert at a parent, or a set below a locked scalar, is rejected like a write to the var itself, and a whole-document write is gated on the leaves it adds, changes or removes. Three policies ship: `baseline` locks image references, `storage-layout` locks the data-layer modes, the storage model, the `objectStore`, `tieredBlock` and `tieredObject` dial blocks and the disk size and class, and `sizing-locks` locks the Kafka sizing inputs, the KRaft controller layout and the cloud.
 

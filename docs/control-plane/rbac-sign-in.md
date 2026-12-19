@@ -55,7 +55,7 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L4 Detail -- Identity resolution chain
   accDescr: OIDC headers, a password login and a bearer JWT each bind an account, and the account's groups resolve. An API key resolves the groups the key lists. The groups give the roles, grants and orgs, and the authorisation check allows or denies the action.
 
@@ -73,7 +73,7 @@ flowchart TB
     key --> keyg
   end
   subgraph DECIDE["What they may do"]
-    direction LR
+    direction TB
     res["<b>Roles, grants and orgs</b>"]
     authz{"<b>Action allowed?</b>"}
     allow(["<b>Allowed</b>"])

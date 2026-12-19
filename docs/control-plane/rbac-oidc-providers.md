@@ -9,6 +9,7 @@ This page is section 4 of [rbac.md](rbac.md), kept under that number so section 
 A group sync reads the provider from the registry, lists its groups through the adapter and writes them to the group store.
 
 ```mermaid
+---
 config:
   theme: base
   look: neo
@@ -55,7 +56,8 @@ config:
     .store .label-icon{color:#00785A}
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
-flowchart TB
+---
+flowchart LR
   accTitle: L4 Detail -- OIDC provider sync
   accDescr: The group sync reads a provider from the provider registry, calls the provider's adapter, which lists groups from Google, Entra ID or Okta, and writes groups to the GroupStore. It records the sync's time and status back on the provider.
 
@@ -68,7 +70,7 @@ flowchart TB
   regstat[("<b>Provider status</b><br/><span>in the provider registry</span>")]
 
   subgraph idps["Directory APIs"]
-    direction LR
+    direction TB
     google["<b>Google</b>"]
     entra["<b>Entra ID</b>"]
     okta["<b>Okta</b>"]
@@ -76,8 +78,8 @@ flowchart TB
   end
 
   reg --> sync
-  sync --> adapt
-  sync --> gstore
+  sync -->|calls| adapt
+  sync -->|writes| gstore
   adapt -->|list groups| idps
   sync -.->|status| regstat
   class google,entra,okta ext
@@ -97,7 +99,7 @@ flowchart TB
   style idps fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
-*Figure 5. L4 Detail -- OIDC provider sync. Google, Entra ID and Okta are external, and the status arrow writes the sync's status back.* Up: [Control plane](README.md).
+*Figure 1. L4 Detail -- OIDC provider sync. Google, Entra ID and Okta are external, and the status arrow writes the sync's status back.* Up: [Control plane](README.md).
 
 `get_adapter()` picks the adapter by provider type. A `generic` provider has no directory API, so it never syncs. Each provider resolves groups in one of three modes:
 

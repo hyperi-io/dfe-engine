@@ -55,18 +55,16 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L4 Detail -- Synthetic data paths
   accDescr: dfe-schemas meta packs feed the schema event factory, and sampler rows or lines feed the sample event factory, which scrubs identities. Both feed a Poisson-paced stream that posts events to dfe-receiver's ingest endpoint.
 
   subgraph inputs["Inputs"]
-    direction LR
     packs[("<b>dfe-schemas</b><br/><span>meta packs</span>")]
     sample[("<b>Sampler rows or lines</b>")]
   end
 
   subgraph factories["Factories"]
-    direction LR
     schemaf["<b>SchemaEventFactory</b>"]
     samplef["<b>SampleEventFactory</b><br/><span>identity scrub</span>"]
   end

@@ -13,6 +13,7 @@ YAML-backed CRUD via `OrgRegistry`, one file per org in `orgs/` under `DFE_CONFI
 `POST /api/v1/orgs` stores the org's tenant ids in its hunts, creates the org, then reconciles ClickHouse RBAC and asks dfe-hyperdx for a team (`src/dfe_engine/api/v1/orgs.py`, `src/dfe_engine/orgs/lifecycle.py`).
 
 ```mermaid
+---
 config:
   theme: base
   fontFamily: Inter, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif
@@ -31,24 +32,27 @@ config:
     noteTextColor: "#0F172A"
   themeCSS: >-
     .messageText{paint-order:stroke;stroke:#FFFFFF;stroke-width:3px;stroke-linejoin:round}
+---
 sequenceDiagram
     accTitle: L4 Detail -- Org creation
-    accDescr: The orgs API stores the org's tenant ids in every hunt naming it, then creates the org in the registry. The registry's change requests a ClickHouse RBAC reconcile, and the API asks dfe-hyperdx for its team, where a failure is logged and the org stands.
-    participant API as Orgs API
-    participant Hunts as Hunt configs
-    participant OR as OrgRegistry
-    participant CH as CH RBAC reconcile
-    participant HDX as HyperDXClient
-    API->>Hunts: Store the tenant ids in each hunt naming the org
-    Hunts-->>API: Committed, or opened for review
-    API->>OR: create name, org_ids, display_name
+    accDescr: The orgs API stores the org's tenant ids in every hunt naming it, then creates the org in the registry and its two org groups. The registry's change requests a ClickHouse RBAC reconcile, and the API asks dfe-hyperdx for its team, where a failure is logged and the org stands.
+    participant API as API
+    participant Hunts as Hunts
+    participant Groups as Groups
+    participant OR as Registry
+    participant CH as CH RBAC
+    participant HDX as HyperDX
+    API->>Hunts: Store tenant ids
+    Hunts-->>API: Committed or PR
+    API->>OR: create org
     OR-->>API: Org
-    OR->>CH: Request a reconcile
+    API->>Groups: Create two groups
+    OR->>CH: Reconcile request
     API->>HDX: get_team
-    HDX-->>API: Team id, or none on failure
+    HDX-->>API: Team or none
 ```
 
-*Figure 7. L4 Detail -- Org creation. Each reply is drawn back to the system that asked.* Up: [Control plane](README.md).
+*Figure 1. L4 Detail -- Org creation. Each reply is drawn back to the system that asked.* Up: [Control plane](README.md).
 
 The team's ClickHouse connection is the fork's to create, from `GET /api/v1/hyperdx/connection`, and a dfe-hyperdx failure is logged and does not fail the request.
 

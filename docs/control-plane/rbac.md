@@ -9,6 +9,7 @@
 `get_current_user()` (`src/dfe_engine/api/deps.py`) tries the credentials in a fixed order and stops at the first one present.
 
 ```mermaid
+---
 config:
   theme: base
   look: neo
@@ -55,6 +56,7 @@ config:
     .store .label-icon{color:#00785A}
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
+---
 flowchart LR
   accTitle: L4 Detail -- Four authentication paths
   accDescr: A request is checked for trusted OIDC headers, then an API key, then a bearer token. Each resolves its groups to roles in the AuthContext. A request with none gets the root context when auth is off in a dev environment, and a 401 otherwise.

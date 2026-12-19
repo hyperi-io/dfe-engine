@@ -99,6 +99,7 @@ A login with a directory lookup still running at the deadline is handled as a di
 The auth package holds authorisation, roles and the stores, and its oidc package the provider registry, sync and adapters.
 
 ```mermaid
+---
 config:
   theme: base
   look: neo
@@ -145,27 +146,34 @@ config:
     .store .label-icon{color:#00785A}
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
+---
 flowchart LR
   accTitle: L4 Detail -- Auth modules
   accDescr: The auth package holds the authorisation engine, roles, and the account and group stores. Its oidc package holds the provider registry, the group sync and the adapters. The API dependencies, the ClickHouse RBAC reconciler and the org registry sit outside it.
 
   subgraph auth["auth/"]
+    direction TB
     engine["<b>engine.py</b>"]
     roles_mod["<b>roles.py</b>"]
     accounts["<b>accounts.py</b>"]
     groups["<b>groups.py</b>"]
+    engine ~~~ roles_mod ~~~ accounts ~~~ groups
   end
 
   subgraph oidc["auth/oidc/"]
+    direction TB
     oidc_reg["<b>registry.py</b>"]
     oidc_sync["<b>sync.py</b>"]
     adapters["<b>adapters/</b>"]
+    oidc_reg ~~~ oidc_sync ~~~ adapters
   end
 
   subgraph outside["Outside auth/"]
+    direction TB
     deps["<b>api/deps.py</b>"]
     chrbac["<b>governance/ch/</b>"]
     orgreg["<b>orgs/registry.py</b>"]
+    deps ~~~ chrbac ~~~ orgreg
   end
 
   auth ~~~ oidc ~~~ outside
@@ -186,7 +194,7 @@ flowchart LR
   style outside fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
-*Figure 8. L4 Detail -- Auth modules.* Up: [Control plane](README.md).
+*Figure 1. L4 Detail -- Auth modules.* Up: [Control plane](README.md).
 
 The auth modules and what each holds. Paths are under `src/dfe_engine/`:
 

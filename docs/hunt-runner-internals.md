@@ -57,14 +57,14 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L4 Detail -- Hunt claim and run
   accDescr: When a fire is due, runner workers race to claim it in hunt_lease. The winner runs the window query, writes matched rows to the results table and advances hunt_watermark, which sets the next window.
 
   due(["<b>Fire due</b>"])
 
   subgraph workers["Runner workers"]
-    direction LR
+    direction TB
     w1["<b>Worker</b>"]
     w2["<b>Worker</b>"]
   end
@@ -73,11 +73,8 @@ flowchart TB
 
   run["<b>Run the window query</b>"]
 
-  subgraph written["Written by the run"]
-    direction LR
-    results[("<b>Results table</b>")]
-    watermark[("<b>hunt_watermark</b>")]
-  end
+  results[("<b>Results table</b>")]
+  watermark[("<b>hunt_watermark</b>")]
 
   due --> workers
   workers -->|claim| lease
@@ -99,10 +96,9 @@ flowchart TB
   classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
   classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
   style workers fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style written fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
-*Figure 5. L4 Detail -- Hunt claim and run. The arrow labelled next window is the next run reading the watermark.* Up: [L3 Components -- Hunt runner](hunt-runner.md).
+*Figure 1. L4 Detail -- Hunt claim and run. The arrow labelled next window is the next run reading the watermark.* Up: [L3 Components -- Hunt runner](hunt-runner.md).
 
 `phase_offset` in `src/dfe_engine/hunts/schedule.py` gives each hunt a stable offset inside its interval from a hash of its id, so hunts on one schedule spread out. `latest_fire` names the most recent fire at or before now, and it stays owed until its watermark is written. A global cap limits concurrent runs.
 
@@ -124,7 +120,7 @@ stateDiagram-v2
     Done --> [*]
 ```
 
-*Figure 6. L4 Detail -- Hunt fire lifecycle.* Up: [L3 Components -- Hunt runner](hunt-runner.md).
+*Figure 2. L4 Detail -- Hunt fire lifecycle.* Up: [L3 Components -- Hunt runner](hunt-runner.md).
 
 Each run is incremental and crash-safe. Every statement holds a `{window}` placeholder, which the worker fills with the window predicate on the hunt's timestamp field (`src/dfe_engine/hunts/worker.py`), and the watermark advances only after the query commits, so a pod killed mid-run re-runs the same window. The field is `_timestamp_load` unless a hunt's `timestamp_field` overrides it (`src/dfe_engine/hunts/spec_loader.py`). `HuntRunner.tick(now)` is one cycle: find due hunts that are not already active, then claim up to the cap and run each at its window.
 
@@ -174,4 +170,4 @@ erDiagram
     }
 ```
 
-*Figure 7. L4 Detail -- Hunt coordination tables.* Up: [L3 Components -- Hunt runner](hunt-runner.md).
+*Figure 3. L4 Detail -- Hunt coordination tables.* Up: [L3 Components -- Hunt runner](hunt-runner.md).

@@ -56,17 +56,18 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L4 Detail -- Governed write path
   accDescr: dfe local, the Helm vars router, the backing services router and governance actions all write through GitCrud. GitCrud builds the message under the commit policy and commits through GitopsRepo, and Argo CD reconciles the commit.
 
   subgraph callers["Callers"]
-    direction LR
+    direction TB
     local["<b>dfe local</b>"]
     helm["<b>Helm vars router</b>"]
     backing["<b>Backing services router</b>"]
     actions["<b>Governance actions</b>"]
     local ~~~ helm
+    helm ~~~ backing
     backing ~~~ actions
   end
 
@@ -151,7 +152,7 @@ sequenceDiagram
     participant repo as GitopsRepo
     participant argo as Argo CD
     user->>helm: PUT var, If-Match
-    helm->>helm: Grant, validate_write
+    Note over helm: Grant, validate_write
     helm->>policy: Protected?
     helm->>crud: set_key
     alt stale base
@@ -258,6 +259,6 @@ flowchart LR
   classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
 ```
 
-*Figure 8. L4 Detail -- What governed ops rests on.* Up: [The DFE control-plane layer](README.md).
+*Figure 3. L4 Detail -- What governed ops rests on.* Up: [The DFE control-plane layer](README.md).
 
 If a change cannot be made by committing YAML to the repo, it does not belong in the engine.

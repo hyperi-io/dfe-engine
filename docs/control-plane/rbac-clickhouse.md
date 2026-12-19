@@ -88,7 +88,7 @@ flowchart LR
   classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
 ```
 
-*Figure 4. L4 Detail -- ClickHouse identity.* Up: [L3 Components -- API server](../api-server.md).
+*Figure 1. L4 Detail -- ClickHouse identity.* Up: [L3 Components -- API server](../api-server.md).
 
 A group binding ties an RBAC group's ClickHouse user to one tier and at most one org. A tier is grants, a settings profile and a quota (`dfe_<tier>_role`, `_profile`, `_quota`). The tenant axis is one shared role plus a restrictive row policy on each `_org_id` table, reading the caller's `SQL_current_tenant_id`, which an org-tied user holds read-only, so a `SETTINGS` override in a query is rejected.
 
@@ -119,6 +119,7 @@ It replaces each tier, service and tenant role's privileges with the ones config
 `GET /api/v1/hyperdx/connection` (`src/dfe_engine/api/v1/hyperdx.py`) picks the ClickHouse user a caller reads as.
 
 ```mermaid
+---
 config:
   theme: base
   look: neo
@@ -165,22 +166,23 @@ config:
     .store .label-icon{color:#00785A}
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
-flowchart TB
+---
+flowchart LR
   accTitle: L4 Detail -- Who reads as whom
   accDescr: A caller without query execute is refused. A caller with a platform grant reads as the platform reader, which sees every org. Any other caller that resolves to exactly one registered org reads as that org's pinned user, and the rest are refused with no_single_org.
 
   subgraph q1["Execute"]
-    direction LR
+    direction TB
     exec{"<b>query:execute?</b>"}
     forbid(["<b>403 forbidden</b>"])
   end
   subgraph q2["Platform"]
-    direction LR
+    direction TB
     plat{"<b>Platform grant?</b>"}
     reader(["<b>Platform reader</b>"])
   end
   subgraph q3["One org"]
-    direction LR
+    direction TB
     one{"<b>Exactly one org?</b>"}
     pinned(["<b>Org's pinned user</b>"])
     nosingle(["<b>403 no_single_org</b>"])
@@ -211,7 +213,7 @@ flowchart TB
   style q3 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
-*Figure 6. L4 Detail -- Who reads as whom. Platform reader and Org's pinned user are ClickHouse users, and the two 403 ends are refusals.* Up: [Control plane](README.md).
+*Figure 2. L4 Detail -- Who reads as whom. Platform reader and Org's pinned user are ClickHouse users, and the two 403 ends are refusals.* Up: [Control plane](README.md).
 
 The platform reader holds no tenant role and reads every org. A pinned user holds the tenant role and its org's pinned setting. Both refusals fail closed.
 
