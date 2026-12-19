@@ -181,12 +181,13 @@ flowchart LR
   src("<b>Source definition</b>")
   compilers("<b>Compilers</b><br/><span>in the API server</span>")
   subgraph OUT["Compiled from it"]
-    direction TB
+    direction LR
     rules("<b>Receiver rules</b>")
     tablemap("<b>Loader table map</b>")
     table[("<b>Source table</b>")]
     view[("<b>Sigma view</b>")]
-    rules ~~~ tablemap ~~~ table ~~~ view
+    rules ~~~ tablemap
+    table ~~~ view
   end
   src -->|definition| compilers
   compilers --> OUT
