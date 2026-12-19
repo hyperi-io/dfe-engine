@@ -31,13 +31,16 @@ compare are the API keys' (:func:`~dfe_engine.auth.api_keys.mint_token`).
 """
 
 import hmac
+import re
 import secrets
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from dfe_engine.auth.api_keys import mint_token, parse_token, token_matches
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
 from dfe_engine.gitcrud.engine import ConcurrencyConflictError, GitCrud, ResourceNotFoundError
+from dfe_engine.gitops.repo import PublishResult
 
 # The governed settings doc the break-glass hash is committed to.
 CLASS = "gov_settings"
@@ -48,20 +51,25 @@ KIND = "rt"
 SUBJECT_PREFIX = "recovery-token:"
 MAX_SET = 20
 
-# A burn that loses the race to another write reads the doc again, this many times in all.
-_BURN_ATTEMPTS = 3
+# A conditional write that loses the race to another reads the doc again, this many times in all.
+_WRITE_ATTEMPTS = 3
+
+# What this engine mints: an 8-hex-digit id and a 64-hex-digit secret.
+_TOKEN_SHAPE = re.compile(r"[0-9a-f]{8}")
+_SECRET_SHAPE = re.compile(r"[0-9a-f]{64}")
 
 
 class RecoveryTokensBusyError(Exception):
-    """The deploy repo kept moving under a burn, so the token was left unburnt."""
+    """The deploy repo kept moving under a write, so it was not made."""
 
 
 @dataclass(frozen=True, slots=True)
 class IssuedSet:
-    """A new set: the tokens, shown once, and when it was issued."""
+    """A new set: the tokens, shown once, when it was issued, and the section that holds it."""
 
     tokens: list[str]
     issued_at: str
+    section: dict
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,16 +117,41 @@ def _read(crud: GitCrud) -> dict:
         return {}
 
 
-def issue(crud: GitCrud, count: int, actor: str) -> IssuedSet:
-    """Commit a new set of *count* tokens, replacing and so revoking the old one.
+def _message(summary: str, actor: str) -> str:
+    return build_message(CommitContext(ctype="rbac", scope=NAME, summary=summary, actor=actor))
 
-    Args:
-        crud: The deploy repo.
-        count: How many tokens, 1 to :data:`MAX_SET`.
-        actor: Who issued them, recorded with the set and on the commit.
+
+def _update(
+    crud: GitCrud, change: Callable[[dict], bool], actor: str, message: str
+) -> PublishResult | None:
+    """Apply *change* to auth.yaml and commit it onto the revision it was read at.
+
+    A commit another writer lands between the read and the push is never written
+    over: the write is retried on the new head instead. *change* edits the doc in
+    place and returns False to leave the file as it is.
 
     Returns:
-        The tokens, which exist nowhere else once this returns.
+        The commit, or None when *change* left the file alone.
+
+    Raises:
+        RecoveryTokensBusyError: Other writes moved the deploy repo on every attempt.
+    """
+    for _attempt in range(_WRITE_ATTEMPTS):
+        try:
+            doc, revision = crud.get_with_revision(CLASS, NAME)
+        except ResourceNotFoundError:
+            doc, revision = {}, crud.head_revision()
+        if not change(doc):
+            return None
+        try:
+            return crud.put(CLASS, NAME, doc, actor, message, base_revision=revision)
+        except ConcurrencyConflictError:
+            continue
+    raise RecoveryTokensBusyError("The deploy repo kept changing; try again")
+
+
+def new_set(count: int, actor: str) -> IssuedSet:
+    """Mint *count* tokens and the section that holds their hashes, committing nothing.
 
     Raises:
         ValueError: *count* is out of range.
@@ -135,13 +168,45 @@ def issue(crud: GitCrud, count: int, actor: str) -> IssuedSet:
         tokens.append(token)
     issued_at = datetime.now(UTC).isoformat()
     section = {"issued_at": issued_at, "issued_by": actor, "tokens": entries}
-    message = build_message(
-        CommitContext(
-            ctype="rbac", scope=NAME, summary=f"issue {count} recovery tokens", actor=actor
-        )
-    )
-    crud.set_key(CLASS, NAME, KEY, section, actor, message=message)
-    return IssuedSet(tokens=tokens, issued_at=issued_at)
+    return IssuedSet(tokens=tokens, issued_at=issued_at, section=section)
+
+
+def write_set(crud: GitCrud, issued: IssuedSet, actor: str, *, branch: str = "") -> PublishResult:
+    """Commit *issued* in place of the current set, revoking it, to main or to a review *branch*.
+
+    On main the commit is conditional, so a peer's change to auth.yaml is never
+    written over. A review branch leaves that to the merge.
+
+    Raises:
+        RecoveryTokensBusyError: Other writes moved main on every attempt.
+    """
+    message = _message(f"issue {len(issued.tokens)} recovery tokens", actor)
+    if branch:
+        doc = _read(crud)
+        doc[KEY] = issued.section
+        return crud.put(CLASS, NAME, doc, actor, message, branch=branch)
+
+    def _replace(doc: dict) -> bool:
+        doc[KEY] = issued.section
+        return True
+
+    result = _update(crud, _replace, actor, message)
+    return result if result is not None else PublishResult(changed=False)
+
+
+def issue(crud: GitCrud, count: int, actor: str) -> IssuedSet:
+    """Commit a new set of *count* tokens straight to main, revoking the old one.
+
+    Returns:
+        The set. Its tokens exist nowhere else once this returns.
+
+    Raises:
+        ValueError: *count* is out of range.
+        RecoveryTokensBusyError: Other writes moved main on every attempt.
+    """
+    issued = new_set(count, actor)
+    write_set(crud, issued, actor)
+    return issued
 
 
 def status(crud: GitCrud) -> SetStatus:
@@ -159,53 +224,56 @@ def status(crud: GitCrud) -> SetStatus:
     )
 
 
+def _parse(token: str) -> tuple[str, str] | None:
+    """The id and secret of a token this engine could have minted, else None."""
+    parsed = parse_token(token, KIND)
+    if parsed is None:
+        return None
+    token_id, secret = parsed
+    if not _TOKEN_SHAPE.fullmatch(token_id) or not _SECRET_SHAPE.fullmatch(secret):
+        return None
+    return parsed
+
+
 def token_id_of(token: str) -> str:
     """The id a submitted token names, for the audit trail, or empty when it is not a token."""
-    parsed = parse_token(token, KIND)
+    parsed = _parse(token)
     return parsed[0] if parsed is not None else ""
 
 
 def redeem(crud: GitCrud, token: str) -> Redeemed | None:
     """Burn *token* and open its session, or None when it is not an unused token of the set.
 
-    The burn is a commit conditional on the revision the token was read at, so two
-    replicas redeeming one token at once cannot both win: the loser reads the doc
-    again and finds it used.
+    The burn is a conditional commit (:func:`_update`), so two replicas redeeming one
+    token at once cannot both win: the loser reads the doc again and finds it used.
 
     Raises:
         RecoveryTokensBusyError: Other writes moved the deploy repo on every attempt.
     """
-    parsed = parse_token(token, KIND)
+    parsed = _parse(token)
     if parsed is None:
         return None
     token_id, secret = parsed
-    for _attempt in range(_BURN_ATTEMPTS):
-        try:
-            doc, revision = crud.get_with_revision(CLASS, NAME)
-        except ResourceNotFoundError:
-            return None
+    marker = secrets.token_hex(16)
+    burnt: list[Redeemed] = []
+
+    def _burn(doc: dict) -> bool:
+        burnt.clear()
         entries = _entries(doc)
         entry = entries.get(token_id)
         if entry is None or not token_matches(str(entry.get("hash", "")), secret):
-            return None
+            return False
         if entry.get("used_at"):
-            return None
-        marker = secrets.token_hex(16)
+            return False
         entry.update({"used_at": datetime.now(UTC).isoformat(), "session": marker})
-        message = build_message(
-            CommitContext(
-                ctype="rbac",
-                scope=NAME,
-                summary=f"burn recovery token {token_id}",
-                actor=subject(token_id),
-            )
-        )
-        try:
-            crud.put(CLASS, NAME, doc, subject(token_id), message, base_revision=revision)
-        except ConcurrencyConflictError:
-            continue
-        return Redeemed(token_id=token_id, marker=marker, remaining=_remaining(entries))
-    raise RecoveryTokensBusyError("The deploy repo kept changing; try the token again")
+        doc[KEY]["tokens"][token_id] = entry
+        burnt.append(Redeemed(token_id=token_id, marker=marker, remaining=_remaining(entries)))
+        return True
+
+    message = _message(f"burn recovery token {token_id}", subject(token_id))
+    if _update(crud, _burn, subject(token_id), message) is None:
+        return None
+    return burnt[0]
 
 
 def session_live(crud: GitCrud, token_id: str, marker: str) -> bool:
@@ -217,16 +285,17 @@ def session_live(crud: GitCrud, token_id: str, marker: str) -> bool:
 
 
 def end_session(crud: GitCrud, token_id: str, actor: str) -> None:
-    """End the session *token_id* opened. A token with none open, or no longer in the set, is left alone."""
-    entry = _entries(_read(crud)).get(token_id)
-    if entry is None or not entry.get("session"):
-        return
-    message = build_message(
-        CommitContext(
-            ctype="rbac",
-            scope=NAME,
-            summary=f"end recovery token {token_id}'s session",
-            actor=actor,
-        )
-    )
-    crud.set_key(CLASS, NAME, f"{KEY}.tokens.{token_id}.session", "", actor, message=message)
+    """End the session *token_id* opened. A token with none open, or no longer in the set, is left alone.
+
+    Raises:
+        RecoveryTokensBusyError: Other writes moved the deploy repo on every attempt.
+    """
+
+    def _end(doc: dict) -> bool:
+        entry = _entries(doc).get(token_id)
+        if entry is None or not entry.get("session"):
+            return False
+        doc[KEY]["tokens"][token_id] = {**entry, "session": ""}
+        return True
+
+    _update(crud, _end, actor, _message(f"end recovery token {token_id}'s session", actor))

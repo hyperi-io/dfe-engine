@@ -40,7 +40,7 @@ from dfe_engine.auth.deployment_hints import (
 )
 from dfe_engine.gitcrud import GitCrud
 from dfe_engine.gitcrud.registry import default_registry
-from dfe_engine.gitops.repo import GitopsRepo
+from dfe_engine.gitops.repo import GitopsRepo, read_scope
 from dfe_engine.settings import LocalAuthSettings, SeedAccount, _get_env_overrides
 from dfe_engine.yaml_utils import yaml_load
 from tests.support.present import present
@@ -651,6 +651,38 @@ class TestRecoveryTokens:
         assert lost is None
         assert second.stale_reads == 1
         assert recovery_tokens.status(first).remaining == 0
+
+
+class TestRecoveryTokenWritesOnAStaleView:
+    """A replica reading auth.yaml before a peer's commit must not write its old view back."""
+
+    def _replicas(self, tmp_path: Path) -> tuple[GitCrud, GitCrud]:
+        remote, branch = _shared_deploy_repo(tmp_path)
+        return _replica(tmp_path, "a", remote, branch), _replica(tmp_path, "b", remote, branch)
+
+    def test_ending_a_session_cannot_put_a_rotated_set_back(self, tmp_path: Path):
+        first, second = self._replicas(tmp_path)
+        old = recovery_tokens.issue(first, 2, "alice")
+        opened = recovery_tokens.redeem(first, old.tokens[0])
+        assert opened is not None
+        with read_scope():
+            # The second replica's view of the deploy repo is taken here, before the rotation.
+            assert recovery_tokens.status(second).issued == 2
+            new = recovery_tokens.issue(first, 2, "alice")
+            recovery_tokens.end_session(second, opened.token_id, "tester")
+
+        assert recovery_tokens.redeem(first, old.tokens[1]) is None
+        assert recovery_tokens.redeem(first, new.tokens[0]) is not None
+
+    def test_issuing_cannot_drop_a_peers_change_to_the_file(self, tmp_path: Path):
+        first, second = self._replicas(tmp_path)
+        recovery_tokens.issue(first, 1, "alice")
+        with read_scope():
+            assert recovery_tokens.status(second).issued == 1
+            minted = breakglass.mint_hash(first, MINTED_BREAKGLASS)
+            recovery_tokens.issue(second, 1, "alice")
+
+        assert breakglass.published_hash(first) == minted
 
 
 class _StaleOnce(GitCrud):
