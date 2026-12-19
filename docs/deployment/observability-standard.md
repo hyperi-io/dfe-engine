@@ -158,7 +158,7 @@ Apps push metrics and traces over OTLP to the endpoint `telemetry.mode` resolves
 
 Every DFE app serves Prometheus `/metrics` as well, whatever its OTLP push is set to. scalo-service annotates each pod with `prometheus.io/scrape`, port and path unless `telemetry.prometheus.scrape` is false (scalo-rs `charts/scalo-service/templates/_telemetry.tpl`). On Kubernetes the gateway scrapes annotated pods labelled `app.kubernetes.io/part-of: dfe` when `clusterTelemetry.dfeServices.enabled` is on, the default.
 
-KEDA scales on ScalingPressure, which the engine's KEDA shim reads from `otel_metrics_gauge` (`src/dfe_engine/keda_shim/queries.yaml`). The engine's metric names take the `dfe_` prefix from `metric_prefix` in `src/dfe_engine/deployment_contract.py`.
+KEDA scales on ScalingPressure, which the engine's KEDA shim reads from `otel_metrics_gauge` (`src/dfe_engine/keda_shim/queries.yaml`). The schema and hunt runner metrics take the `dfe_` prefix from `metric_prefix` in `src/dfe_engine/deployment_contract.py`. The API server's counters carry no prefix: they are exported as `api_*`, such as `api_bearer_tokens_refused_total`.
 
 scalo-service sets `OTEL_SERVICE_NAME` on every app from `otel.serviceName`, else the release's full name. It becomes `ServiceName` in the tables. scalo-rs tags `deployment.environment.name` from the app's environment setting as well.
 
