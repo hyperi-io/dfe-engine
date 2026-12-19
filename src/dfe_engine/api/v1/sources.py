@@ -158,6 +158,8 @@ from dfe_engine.source.models import (
     SourceWriteRequest,
     engine_registry,
     external_consumer_group,
+    landing_topic,
+    transformed_topic,
 )
 from dfe_engine.source.registry import (
     SourceAliasConflictError,
@@ -484,9 +486,9 @@ def reconcile_derived_apps(
     The receiver's bearer secrets are rewritten first, so the auth this pass compiles
     reads tokens that are there: a mirror Secret recreated empty is refilled here.
 
-    ``follows_review`` names the merged review that put the sources' change on main.
-    Only :func:`converge_merged_deploys` passes one, and its overlay writes then
-    commit to main in production+team rather than each opening a second review.
+    The overlays are compiled from main, so they commit to main in production+team
+    and never open a review. ``follows_review`` names the merged review that put the
+    sources' change on main, and without one the commit cites main's head.
     """
     state = request.app.state
     if getattr(state, "org_registry", None) is not None and hasattr(state, "dfe_secrets"):
@@ -502,6 +504,9 @@ def reconcile_derived_apps(
     pushed: list[str] = []
     try:
         changes = derived.plan(gc, registry, settings, tenancy=request_tenancy(request))
+        if follows_review is None and changes:
+            head = gc.head_revision()
+            follows_review = MergedReview("main", head[:12] if head else "unborn")
         transforms = transform_instances(gc)
         for change in changes:
             if change.action == "forget":
@@ -514,8 +519,7 @@ def reconcile_derived_apps(
                     request, user, change.app, render=False, follows_review=follows_review
                 )
             else:
-                # No _enforce: compiled from the sources. In production+team it follows the
-                # sources' merged review to main in a converge, and goes to review otherwise.
+                # No _enforce: compiled from the sources on main, so it commits to main.
                 written = commit_overlay(
                     request,
                     user,
@@ -2494,18 +2498,27 @@ def _remove_source_topics(source: Any, settings: Any) -> tuple[list[str], list[s
     Non-fatal like the ensure, and blocking, so a caller on the event loop hands
     it to a thread. Returns the topics removed and the ones that could not be.
     """
-    from dfe_engine.kafka.topics import remove_topics, source_topic_names, topics_managed
+    from dfe_engine.kafka.topics import source_topic_names
 
-    if not topics_managed(settings):
+    return _remove_topics_named(source.source, source_topic_names(source), settings)
+
+
+def _remove_topics_named(
+    name: str, topics: list[str], settings: Any
+) -> tuple[list[str], list[str]]:
+    """Delete *topics* of source *name* where the engine manages topics. Blocking, never raises."""
+    from dfe_engine.kafka.topics import remove_topics, topics_managed
+
+    if not topics or not topics_managed(settings):
         return [], []
 
-    outcome = remove_topics(source_topic_names(source), settings=settings)
+    outcome = remove_topics(topics, settings=settings)
     if outcome.failed:
         logger.warning(
-            f"Kafka topics not removed for source '{source.source}': "
+            f"Kafka topics not removed for source '{name}': "
             f"{', '.join(f'{n} ({e})' for n, e in outcome.failed)}"
         )
-    return outcome.removed, [name for name, _ in outcome.failed]
+    return outcome.removed, [topic for topic, _ in outcome.failed]
 
 
 _SOURCE_DEPLOY_TASK_KIND = "source:deploy"
@@ -2736,11 +2749,13 @@ class MergedDeploysPass:
         deployed: ``source@version`` for each deploy the pass ran.
         errors: ``source@version: reason`` for each deploy that failed, which the trigger runs again.
         drift: The derived overlay writes the pass made to bring the apps in step with main.
+        deleted: Each source whose delete review merged and whose deploy this pass took down.
     """
 
     deployed: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     drift: list[str] = field(default_factory=list)
+    deleted: list[str] = field(default_factory=list)
 
 
 def merged_deploys(registry: Any, store: SourceDeploymentStore) -> list[tuple[str, str]]:
@@ -2755,6 +2770,58 @@ def merged_deploys(registry: Any, store: SourceDeploymentStore) -> list[tuple[st
             continue
         pending.append((source.source, version))
     return pending
+
+
+def merged_deletes(registry: Any, store: SourceDeploymentStore) -> list[tuple[str, list[str]]]:
+    """``(source, topics)`` for each source with deploy records that main no longer carries.
+
+    A held delete leaves the records until its review merges. The topics are the
+    ones its deploys created that are the source's own, never a shared landing topic.
+    """
+    # A definition that fails to parse is still on main, so its topics stay.
+    on_main = set(registry.stored_names())
+    # Main always stores the core sources, so an empty listing is a main not read.
+    if not on_main:
+        return []
+    gone: list[tuple[str, list[str]]] = []
+    for path in sorted(store.deploys_dir.glob("*.yaml")):
+        name = path.stem
+        if name in on_main:
+            continue
+        doc = store.load_deploy_document(name)
+        if doc is None:
+            continue
+        own = {landing_topic(name), transformed_topic(name)}
+        ensured = {topic for result in doc.versions.values() for topic in result.topics_ensured}
+        gone.append((name, sorted(ensured & own)))
+    return gone
+
+
+async def _finish_merged_delete(
+    request: Request,
+    registry: Any,
+    settings: Any,
+    store: SourceDeploymentStore,
+    name: str,
+    topics: list[str],
+) -> None:
+    """Take down what a held delete left once its review merged, as an unheld delete does."""
+    removed, failed = await asyncio.to_thread(_remove_topics_named, name, topics, settings)
+    audit_resource_change(
+        _CONVERGE_ACTOR.user_id,
+        "source",
+        name,
+        "deleted",
+        details={
+            "topics_removed": removed,
+            "topics_failed": failed,
+            "follows_review": "merged delete",
+        },
+    )
+    await _remove_hyperdx_source(request, name)
+    await _rebuild_all_sources(registry=registry, settings=settings, sources=[name])
+    # Last, so a pass that fails above finds the source again on the next tick.
+    await run_blocking(functools.partial(store.delete_source_records, name))
 
 
 async def converge_merged_deploys(app: Any) -> MergedDeploysPass:
@@ -2797,6 +2864,16 @@ async def converge_merged_deploys(app: Any) -> MergedDeploysPass:
             continue
         logger.info("merged source deploy applied", source=name, version=version)
         outcome.deployed.append(label)
+    deletes = await run_blocking(functools.partial(merged_deletes, registry, store))
+    for name, topics in deletes:
+        try:
+            await _finish_merged_delete(request, registry, settings, store, name, topics)
+        except Exception as exc:
+            logger.warning("merged source delete not finished", source=name, error=str(exc))
+            outcome.errors.append(f"{name} delete: {exc}")
+            continue
+        logger.info("merged source delete finished", source=name, topics=topics)
+        outcome.deleted.append(name)
     outcome.drift = await _converge_derived_drift(app, request, registry)
     return outcome
 
@@ -2804,22 +2881,13 @@ async def converge_merged_deploys(app: Any) -> MergedDeploysPass:
 async def _converge_derived_drift(app: Any, request: Request, registry: Any) -> list[str]:
     """Bring the derived overlays in step with main, committing any change directly.
 
-    A direct write such as the home org's recompiles the tenancy, and in production+team
-    that recompile would wait on a review nothing merges. Derived config takes no review,
-    so this pass commits it citing main's head. An unchanged overlay is no commit.
+    An overlay out of step with main, from a write the reconcile missed, is caught on
+    the next tick. An unchanged overlay is no commit.
     """
-    gc = getattr(app.state, "gitcrud", None)
-    if gc is None:
+    if getattr(app.state, "gitcrud", None) is None:
         return []
-    head = await run_blocking(gc.head_revision)
     apps = await run_blocking(
-        functools.partial(
-            reconcile_derived_apps,
-            request,
-            _CONVERGE_ACTOR,
-            registry,
-            follows_review=MergedReview("main", head[:12] if head else "unborn"),
-        )
+        functools.partial(reconcile_derived_apps, request, _CONVERGE_ACTOR, registry)
     )
     if apps.error is not None:
         logger.warning("derived drift not converged", error=apps.error)
