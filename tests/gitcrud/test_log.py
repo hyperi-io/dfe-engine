@@ -118,7 +118,7 @@ class TestReadLog:
     def test_a_message_naming_its_actor_keeps_its_one_trailer(self, crud):
         result = _commit_var(crud, "receiver-default", "keda.maxReplicas", 5, "derek")
         with Repo(str(crud.repo_path)) as repo:
-            message = repo[result.commit_sha.encode()].message.decode()  # ty: ignore[unresolved-attribute]  # a commit object
+            message = repo[result.commit_sha.encode()].message.decode()  # ty: ignore[missing-attribute]  # a commit object
         assert message.count("DFE-Actor:") == 1
 
     def test_an_actor_holding_a_newline_cannot_add_a_trailer(self, crud):
