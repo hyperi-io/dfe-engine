@@ -185,7 +185,7 @@ config:
 ---
 flowchart LR
   accTitle: L4 Detail -- CEL implementations
-  accDescr: The DFE expression profile is enforced by two wrappers. scalo-py's scalo.expression serves dfe-engine. scalo-rs's scalo::expression serves dfe-loader and dfe-receiver.
+  accDescr: The DFE expression profile is enforced by two wrappers. scalo-py's expression module serves dfe-engine. scalo-rs's expression module serves dfe-loader and dfe-receiver.
 
   profile["<b>DFE expression profile</b>"]
 

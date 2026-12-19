@@ -72,12 +72,8 @@ flowchart LR
   accTitle: L4 Detail -- Source flow on the bus
   accDescr: The receiver pool and the source's fetcher write the source's landing topic. The source's transform reads it and writes the transformed topic, which the loader pool reads. The archiver reads the landing topic.
 
-  subgraph input["Input"]
-    direction TB
-    receiver["<b>Receiver pool</b>"]
-    fetcher["<b>Fetcher</b><br/><span>one per source</span>"]
-    receiver ~~~ fetcher
-  end
+  receiver["<b>Receiver pool</b>"]
+  fetcher["<b>Fetcher</b><br/><span>one per source</span>"]
 
   land[("<b>source_land</b>")]
 
@@ -91,7 +87,8 @@ flowchart LR
 
   loader["<b>Loader pool</b>"]
 
-  input --> land
+  receiver --> land
+  fetcher --> land
   land --> transform
   land -.-> archiver
   transform --> load
@@ -111,7 +108,6 @@ flowchart LR
   classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
   classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
   classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
-  style input fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
   style landreaders fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
