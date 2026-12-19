@@ -404,12 +404,6 @@ async def put_object(
     stored_id = _require_write(request, user, scope, scope_id)
 
     body = await request.body()
-    if len(body) > settings.repository.max_object_bytes:
-        raise ProblemError(
-            413,
-            f"Object exceeds {settings.repository.max_object_bytes} bytes",
-            code="payload_too_large",
-        )
     content_type = request.headers.get("Content-Type") or "application/octet-stream"
 
     store = _store(ch_client, settings)

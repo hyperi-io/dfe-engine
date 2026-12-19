@@ -9319,11 +9319,11 @@
             "required": false,
             "schema": {
               "type": "boolean",
-              "description": "Plan only: generate + validate the DDL without applying it",
+              "description": "Validate and report the change without committing it",
               "default": false,
               "title": "Dry Run"
             },
-            "description": "Plan only: generate + validate the DDL without applying it"
+            "description": "Validate and report the change without committing it"
           }
         ],
         "responses": {
@@ -11464,11 +11464,11 @@
             "required": false,
             "schema": {
               "type": "boolean",
-              "description": "Report what would change without changing it",
+              "description": "Validate and report the change without committing it",
               "default": false,
               "title": "Dry Run"
             },
-            "description": "Report what would change without changing it"
+            "description": "Validate and report the change without committing it"
           }
         ],
         "responses": {
@@ -11579,11 +11579,11 @@
             "required": false,
             "schema": {
               "type": "boolean",
-              "description": "Report what would change without changing it",
+              "description": "Validate and report the change without committing it",
               "default": false,
               "title": "Dry Run"
             },
-            "description": "Report what would change without changing it"
+            "description": "Validate and report the change without committing it"
           }
         ],
         "responses": {
@@ -11699,11 +11699,11 @@
             "required": false,
             "schema": {
               "type": "boolean",
-              "description": "Report what would change without changing it",
+              "description": "Validate and report the change without committing it",
               "default": false,
               "title": "Dry Run"
             },
-            "description": "Report what would change without changing it"
+            "description": "Validate and report the change without committing it"
           }
         ],
         "responses": {
@@ -23818,11 +23818,11 @@
             "required": false,
             "schema": {
               "type": "boolean",
-              "description": "Return the proposed diff without committing",
+              "description": "Validate and report the change without committing it",
               "default": false,
               "title": "Dry Run"
             },
-            "description": "Return the proposed diff without committing"
+            "description": "Validate and report the change without committing it"
           }
         ],
         "requestBody": {
@@ -35522,9 +35522,11 @@
             "required": false,
             "schema": {
               "type": "boolean",
+              "description": "Validate and report the change without committing it",
               "default": false,
               "title": "Dry Run"
-            }
+            },
+            "description": "Validate and report the change without committing it"
           }
         ],
         "requestBody": {

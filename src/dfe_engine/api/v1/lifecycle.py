@@ -20,10 +20,9 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 from scalo.api import ListParams, Page, ProblemError, paginate
 
-from dfe_engine.api.deps import CurrentUser, require_action
+from dfe_engine.api.deps import CurrentUser, check_action, require_action
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
-from dfe_engine.auth.engine import authorize
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud import GitCrud, ResourceNotFoundError
 from dfe_engine.gitcrud.auto_merge import apply_auto_merge, resolve_state
@@ -104,9 +103,7 @@ def set_lifecycle(
         raise ProblemError(404, f"'{name}' has no lifecycle API (pinned)", code="not_found")
 
     action = required_action(name, body.state)
-    decision = authorize(user, action, role_config=request.app.state.role_config)
-    if not decision.allowed:
-        raise ProblemError(403, decision.reason, code="forbidden")
+    check_action(request, user, action)
 
     gc = _gitcrud(request)
     try:

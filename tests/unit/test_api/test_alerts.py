@@ -229,6 +229,49 @@ class TestAlertDestinationsCRUD:
             == 204
         )
 
+    def test_editing_a_linked_hunt_keeps_its_alert_destinations(
+        self, app_with_alerts, alert_client, alert_admin_headers, sample_destination
+    ):
+        from dfe_engine.api.deps import _registries
+
+        app_with_alerts.state.org_registry.create("org_a", org_ids=["org_a"])
+        hunt_registry = _registries["hunt_configs"]
+        hunt_registry.save(
+            "owned_hunt",
+            {
+                "display_name": "Owned",
+                "cron": "* * * * *",
+                "global_target_table_name": "logs_alerts",
+                "customers": ["org_a"],
+                "rules": [{"rule_name": "r1"}],
+            },
+        )
+        linked = alert_client.post(
+            "/api/v1/alerts/destinations",
+            json={**sample_destination, "hunt_name": "owned_hunt"},
+            headers=alert_admin_headers,
+        )
+        assert linked.status_code == 201
+
+        edited = alert_client.put(
+            "/api/v1/hunts/owned_hunt",
+            json={
+                "display_name": "Owned",
+                "cron": "*/5 * * * *",
+                "global_source_table_name": "dfe.main",
+                "global_target_table_name": "logs_alerts",
+                "customers": ["org_a"],
+                "rules": ["r1"],
+                "enabled": False,
+            },
+            headers=alert_admin_headers,
+        )
+
+        assert edited.status_code == 200, edited.text
+        stored = hunt_registry.get("owned_hunt")
+        assert stored["cron"] == "*/5 * * * *"
+        assert stored["alerts"]["destinations"] == ["slack-alerts"]
+
     def test_create_with_unknown_hunt_returns_404(
         self, alert_client, alert_admin_headers, sample_destination
     ):

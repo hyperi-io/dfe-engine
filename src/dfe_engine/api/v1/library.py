@@ -37,11 +37,10 @@ from pydantic import BaseModel, Field
 from scalo.api import FieldError, ListParams, Page, ProblemError, paginate
 
 from dfe_engine.api.deps import CurrentUser, require_action
-from dfe_engine.api.v1.helm import conflict_error
+from dfe_engine.api.v1.helm import conflict_error, has_override
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.appmgmt import library, links, validate_language
 from dfe_engine.auth.audit import audit_resource_change
-from dfe_engine.auth.engine import authorize
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud import ConcurrencyConflictError, GitCrud
 from dfe_engine.gitcrud.commit_policy import (
@@ -346,9 +345,7 @@ def _enforce(request: Request, user: Any, name: str, doc: dict) -> bool:
     policy = _policy(request)
     if policy is None:
         return False
-    override = authorize(
-        user, f"{_CLASS}:override", role_config=request.app.state.role_config
-    ).allowed
+    override = has_override(request, user, _CLASS)
     try:
         stored = _gitcrud(request).get(_CLASS, name)
     except ResourceNotFoundError:

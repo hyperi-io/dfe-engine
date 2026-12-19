@@ -50,7 +50,7 @@ from dfe_engine.names import StoreName
 from dfe_engine.orgs.role_groups import org_role_breach
 
 if TYPE_CHECKING:
-    from dfe_engine.auth.api_keys import APIKey
+    from dfe_engine.auth.api_keys import APIKey, APIKeyStore
 
 
 router = APIRouter(prefix="/api-keys", tags=["API Keys"])
@@ -174,8 +174,6 @@ async def create_api_key(
 
     422 ``unknown_org`` when ``org`` names no registered org, ``org_role_only`` when a key bound to an org other than yours names a group outside that org's admin and viewer roles.
     """
-    from dfe_engine.auth.api_keys import APIKeyStore
-
     store: APIKeyStore = request.app.state.api_key_store
     expires_at = body.expires_at
     ttl_days = request.app.state.settings.auth.api_key_default_ttl_days
@@ -228,8 +226,6 @@ async def list_api_keys(
     query: ApiKeysList,
 ):
     """List API keys, paginated. No key hashes or full keys returned."""
-    from dfe_engine.auth.api_keys import APIKeyStore
-
     store: APIKeyStore = request.app.state.api_key_store
     rows = [APIKeyResponse(**_response_fields(k)).model_dump() for k in store.list()]
     rows = apply_search(rows, query.search, _SEARCH_FIELDS)
@@ -252,8 +248,6 @@ async def revoke_api_key(
     request: Request,
 ):
     """Revoke (delete) an API key by short token."""
-    from dfe_engine.auth.api_keys import APIKeyStore
-
     store: APIKeyStore = request.app.state.api_key_store
     # Read the name first: the revoke deletes the only record that carries it.
     key_name = next((k.name for k in store.list() if k.short_token == short_token), "")

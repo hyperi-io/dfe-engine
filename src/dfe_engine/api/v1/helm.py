@@ -23,11 +23,10 @@ from fastapi import APIRouter, Depends, Header, Request
 from pydantic import BaseModel
 from scalo.api import ListParams, Page, ProblemError, paginate
 
-from dfe_engine.api.deps import CurrentUser, require_action
+from dfe_engine.api.deps import CurrentUser, is_action_allowed, require_action
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.appmgmt import contract, scaling
 from dfe_engine.auth.audit import audit_resource_change
-from dfe_engine.auth.engine import authorize
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud import ConcurrencyConflictError, GitCrud
 from dfe_engine.gitcrud.commit_policy import (
@@ -77,9 +76,9 @@ def policy_of(request: Request) -> PolicyStore | None:
     return getattr(request.app.state, "policy_store", None)
 
 
-def has_override(request: Request, user: Any) -> bool:
-    """Whether *user* holds the helmvars override grant."""
-    return authorize(user, "helmvars:override", role_config=request.app.state.role_config).allowed
+def has_override(request: Request, user: Any, cls: str = "helmvars") -> bool:
+    """Whether *user* holds the override grant of resource class *cls*."""
+    return is_action_allowed(request, user, f"{cls}:override")
 
 
 def forge_of(request: Request):

@@ -52,10 +52,12 @@ from dfe_engine.api.deps import (
     require_platform_action,
 )
 from dfe_engine.auth import AuthorizationError, RoleConfig, Scope
+from dfe_engine.auth.accounts import AccountStore
 from dfe_engine.auth.audit import audit_group_change, audit_permission_denied
 from dfe_engine.auth.groups import (
     Group,
     GroupExistsError,
+    GroupStore,
     identifier_holder,
     source_id_holder,
 )
@@ -560,8 +562,6 @@ def _refuse_last_admin_member_removals(
 
 def _refuse_new_group(*, body: CreateGroupRequest, request: Request, user) -> bool:
     """Raise every refusal a group create answers before it writes, and return whether the caller sees every group."""
-    from dfe_engine.auth.groups import GroupStore
-
     target = Group(name=body.name)
     check_action(request, user, scopes_dict["group_write"], scope=scope_of(target))
     _refuse_org_admin_at_system_scope(name=body.name, roles=body.roles, scope=target.scope)
@@ -637,8 +637,6 @@ async def create_group(
     request: Request,
 ):
     """Create a new system-wide RBAC group."""
-    from dfe_engine.auth.accounts import AccountStore
-    from dfe_engine.auth.groups import GroupStore
     from dfe_engine.auth.membership import sync_account_groups_for_membership_change
 
     sees_every_group = _refuse_new_group(body=body, request=request, user=user)
@@ -696,8 +694,6 @@ async def list_groups(
     query: GroupsList,
 ):
     """List groups visible to the caller (own memberships + scope grants), paginated."""
-    from dfe_engine.auth.groups import GroupStore
-
     store: GroupStore = request.app.state.group_store
     member = _member_name(request, user)
     held = _held(request, user)
@@ -736,8 +732,6 @@ def _refuse_group_update(
     *, body: UpdateGroupRequest, name: str, request: Request, user
 ) -> _GroupChange:
     """Raise every refusal a group update answers before it writes."""
-    from dfe_engine.auth.groups import GroupStore
-
     store: GroupStore = request.app.state.group_store
     existing = _visible_group(request, user, name)
     check_action(request, user, scopes_dict["group_write"], scope=scope_of(existing))
@@ -844,8 +838,6 @@ async def update_group(
     request: Request,
 ):
     """Update group roles, description, members or IdP link (group:write at the group's scope)."""
-    from dfe_engine.auth.accounts import AccountStore
-    from dfe_engine.auth.groups import GroupStore
     from dfe_engine.auth.membership import sync_account_groups_for_membership_change
 
     store: GroupStore = request.app.state.group_store
@@ -915,8 +907,6 @@ async def add_member(
     request: Request,
 ):
     """Add a member to a group (idempotent, checked at the group's scope)."""
-    from dfe_engine.auth.accounts import AccountStore
-    from dfe_engine.auth.groups import GroupStore
     from dfe_engine.auth.membership import sync_account_groups_for_membership_change
 
     store: GroupStore = request.app.state.group_store
@@ -954,8 +944,6 @@ async def remove_member(
     request: Request,
 ):
     """Remove a member from a group (checked at the group's scope)."""
-    from dfe_engine.auth.accounts import AccountStore
-    from dfe_engine.auth.groups import GroupStore
     from dfe_engine.auth.membership import sync_account_groups_for_membership_change
 
     store: GroupStore = request.app.state.group_store
@@ -1001,7 +989,6 @@ async def delete_group(
     request: Request,
 ):
     """Delete a group and drop its members from it (checked at the group's scope)."""
-    from dfe_engine.auth.groups import GroupStore
     from dfe_engine.auth.membership import sync_account_groups_for_membership_change
 
     store: GroupStore = request.app.state.group_store
@@ -1056,8 +1043,6 @@ async def get_group_attributes(
     request: Request,
 ):
     """Read a group's non-sensitive attribute blob (404 if the group is missing)."""
-    from dfe_engine.auth.groups import GroupStore
-
     store: GroupStore = request.app.state.group_store
     group = store.get(name)
     if group is None:
@@ -1079,8 +1064,6 @@ async def put_group_attributes(
     request: Request,
 ):
     """Full-replace a group's non-sensitive attribute blob (404 if missing)."""
-    from dfe_engine.auth.groups import GroupStore
-
     store: GroupStore = request.app.state.group_store
     try:
         group = store.set_attributes(name, body.attributes)
@@ -1104,8 +1087,6 @@ async def get_group_sensitive_attributes(
     The group must exist first (404 otherwise), so a sensitive read cannot probe
     for groups that are not there.
     """
-    from dfe_engine.auth.groups import GroupStore
-
     store: GroupStore = request.app.state.group_store
     if store.get(name) is None:
         raise ProblemError(404, f"Group '{name}' not found", code="not_found")
@@ -1126,8 +1107,6 @@ async def put_group_sensitive_attributes(
     request: Request,
 ):
     """Full-replace a group's SENSITIVE attribute blob (404 if the group is missing)."""
-    from dfe_engine.auth.groups import GroupStore
-
     store: GroupStore = request.app.state.group_store
     if store.get(name) is None:
         raise ProblemError(404, f"Group '{name}' not found", code="not_found")

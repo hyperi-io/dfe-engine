@@ -66,6 +66,10 @@ dependencies = [
     "logreducer[enhanced]>=3.5.7",
     "faker>=40.43.0",
     "sqlglot>=30.22.0",
+    # Imported directly: the CA bundle fallback, the write turn lock, the .env loader.
+    "certifi>=2026.11.20",
+    "anyio>=4.16.0",
+    "python-dotenv>=1.2.4",
 ]
 
 [project.urls]
@@ -94,9 +98,7 @@ dev = [
     "moto[s3,secretsmanager]>=5.2.4",
     "werkzeug>=3.1.9",
     "ruff>=0.17.0",
-    "Faker>=40.43.0",
     "types-requests>=2.33.0.20261006",
-    "python-dotenv>=1.2.2",
     "pytest-timeout>=2.4.0",
     "hypothesis>=6.170.29",
 ]

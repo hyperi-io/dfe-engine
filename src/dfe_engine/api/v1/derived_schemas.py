@@ -28,6 +28,7 @@ from scalo.api import ListQuery, Page, ProblemError, list_query, paginate, sort_
 from dfe_engine.api.conventions import apply_search
 from dfe_engine.api.deps import CurrentUser, DerivedSchemaReg, SchemaReg, require_action
 from dfe_engine.api.review import routing_audit_detail, set_review_headers
+from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.git_identity import git_author
@@ -50,7 +51,9 @@ from dfe_engine.schema.derived_registry import (
 )
 from dfe_engine.source.type_registry import TypeRegistry
 
-router = APIRouter(prefix="/schemas/definitions/derived", tags=["schemas"])
+router = APIRouter(
+    prefix="/schemas/definitions/derived", tags=["schemas"], dependencies=[WRITE_TURN]
+)
 
 
 # -- Request / response models --------------------------------
