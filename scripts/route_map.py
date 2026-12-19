@@ -529,7 +529,7 @@ def render(
         "`scripts/route-plan.toml` and `scripts/route-consumers.json`: "
         "change those and run `uv run python scripts/generate_openapi.py`, never this page.",
         "",
-        "One row per operation the engine serves today. **New path** is where it goes, and its operation id, "
+        "One row per operation the engine serves today, except an undecided one: those share a row per path, with their methods listed. **New path** is where it goes, and its operation id, "
         "`dfe` CLI command and MCP tool all come from that path. "
         "An MCP tool exists only for an operation that opts in. "
         "**Consumers** counts the files in each repo that name the old path, whatever the method "
