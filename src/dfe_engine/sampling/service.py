@@ -30,6 +30,8 @@ from scalo.logger import logger
 
 from dfe_engine.ai.sampling import discover_json_keys
 from dfe_engine.clickhouse.quoting import quote_identifier, table_reference
+from dfe_engine.kafka.client_config import kafka_client_config
+from dfe_engine.kafka.contract import KafkaContractError
 from dfe_engine.orgs.available_ids import ORG_ID_COLUMN
 from dfe_engine.source.registry import SourceNotFoundError
 
@@ -174,6 +176,17 @@ class Sampler:
                 "limited to your orgs"
             )
 
+    def _kafka_conf(self) -> dict[str, Any]:
+        """The librdkafka config for the configured broker.
+
+        Raises:
+            SamplerError: The Kafka settings break the credential contract.
+        """
+        try:
+            return kafka_client_config(self._kafka, self._kafka_tls_exception)
+        except KafkaContractError as exc:
+            raise SamplerError(str(exc)) from exc
+
     # -- target resolution --------------------------------------
 
     def _resolve_target(self, req: SampleRequest, source_registry: Any) -> tuple[str, str | None]:
@@ -259,7 +272,7 @@ class Sampler:
     def _kafka_fast(
         self, req: SampleRequest, topic: str, limit: int
     ) -> tuple[list[str], dict[str, Any], str | None]:
-        conf = kr.librdkafka_config(self._kafka, self._kafka_tls_exception)
+        conf = self._kafka_conf()
         suffix = uuid.uuid4().hex[:8]
         if req.mode == SampleMode.RECENT:
             lines, dropped = kr.read_recent(
@@ -335,7 +348,7 @@ class Sampler:
     ) -> Any:
         suffix = uuid.uuid4().hex[:8]
         if req.backend == SampleBackend.KAFKA:
-            conf = kr.librdkafka_config(self._kafka, self._kafka_tls_exception)
+            conf = self._kafka_conf()
             return kr.build_source(
                 conf, target, max_messages=self._cfg.max_scan_rows, group_suffix=suffix
             )

@@ -156,6 +156,36 @@ class TestTheGate:
         )
 
 
+class _ComesUp(_Broker):
+    """A broker that refuses every create until its first topic list has been answered."""
+
+    def __init__(self, refuse: Iterable[str]) -> None:
+        super().__init__(refuse=refuse)
+        self.lists = 0
+
+    def list_topic_names(self, *, timeout: float = 10.0) -> set[str]:
+        self.lists += 1
+        if self.lists > 1:
+            self.refuse.clear()
+        return super().list_topic_names(timeout=timeout)
+
+
+class TestTheWaitWindow:
+    def test_a_broker_that_comes_up_inside_the_window_passes(self, plan, declared):
+        broker = _ComesUp(refuse=declared)
+
+        confirmed = require_dead_letter_topics(plan, _settings(), wait_seconds=5, admin=broker)
+
+        assert confirmed == sorted(declared)
+        assert broker.lists == 2
+
+    def test_a_broker_that_stays_down_is_asked_again_until_the_window_closes(self, plan, declared):
+        broker = _Broker(refuse=declared)
+
+        with pytest.raises(DeadLetterPathError, match="the broker refused it"):
+            require_dead_letter_topics(plan, _settings(), wait_seconds=1.2, admin=broker)
+
+
 class TestTheMessageSize:
     """Every bootstrap topic carries the deployment's message size, not the manifest's."""
 

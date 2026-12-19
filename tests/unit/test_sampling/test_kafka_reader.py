@@ -10,8 +10,16 @@
 import pytest
 from scalo.kafka.config import merge_config
 
-from dfe_engine.sampling.kafka_reader import _NewestWithin, librdkafka_config
-from dfe_engine.settings import KafkaSettings, TlsExceptionSettings
+from dfe_engine.kafka.client_config import kafka_client_config
+from dfe_engine.kafka.contract import KafkaContractError
+from dfe_engine.sampling import Sampler, SamplerError
+from dfe_engine.sampling.kafka_reader import _NewestWithin
+from dfe_engine.settings import (
+    ClickHouseSettings,
+    KafkaSettings,
+    SamplerSettings,
+    TlsExceptionSettings,
+)
 
 EXCEPTION = TlsExceptionSettings(
     name="managed-kafka", reason="RSA chain", signatures="public_pki"
@@ -20,7 +28,7 @@ EXCEPTION = TlsExceptionSettings(
 
 def _merged(exception=None):
     settings = KafkaSettings(provider="strimzi", bootstrap_servers="b:9093")
-    return merge_config(librdkafka_config(settings, exception), {})
+    return merge_config(kafka_client_config(settings, exception), {})
 
 
 def test_an_exception_widens_the_signature_list_the_consumer_is_built_with():
@@ -32,7 +40,20 @@ def test_an_exception_widens_the_signature_list_the_consumer_is_built_with():
 
 
 def test_no_exception_adds_no_tls_section():
-    assert "tls" not in librdkafka_config(KafkaSettings(provider="strimzi"))
+    assert "tls" not in kafka_client_config(KafkaSettings(provider="strimzi"))
+
+
+def test_a_mechanism_on_a_plaintext_transport_is_refused_not_upgraded():
+    """The sampler once raised the protocol to SASL_PLAINTEXT. The topic admin refuses the same settings."""
+    settings = KafkaSettings(
+        security_protocol="PLAINTEXT", sasl_mechanism="SCRAM-SHA-512", sasl_username="u"
+    )
+
+    with pytest.raises(KafkaContractError, match="needs a SASL transport"):
+        kafka_client_config(settings)
+    sampler = Sampler(SamplerSettings(), settings, ClickHouseSettings())
+    with pytest.raises(SamplerError, match="needs a SASL transport"):
+        sampler._kafka_conf()
 
 
 @pytest.mark.parametrize(
