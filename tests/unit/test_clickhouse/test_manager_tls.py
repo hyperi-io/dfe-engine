@@ -16,6 +16,7 @@ import ssl
 from unittest.mock import patch
 
 import pytest
+from clickhouse_connect.driver import httputil
 
 from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
 from dfe_engine.clickhouse.tls import ClickHouseCaCertUnreadable
@@ -72,6 +73,31 @@ def test_the_clickhouse_exception_reaches_the_pool(tmp_path):
     server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server.load_cert_chain(pki.server_cert, pki.server_key)
     assert handshake(pool_kw["ssl_context"], server) == "TLSv1.3"
+
+
+def test_a_reconnect_releases_the_pool_it_drops():
+    """clickhouse-connect keeps every pool it is handed until the client lets go of it."""
+    manager = ClickHouseManager({"ch_secure": True}, settings=DFESettings(env="test"))
+    _, _ = _pool_kw(manager)
+    first = manager._pool_manager
+    manager._reconnect()
+    _, _ = _pool_kw(manager)
+
+    assert first not in httputil.all_managers
+    assert manager._pool_manager in httputil.all_managers
+
+
+def test_a_failed_connect_releases_its_pool_before_the_next_attempt():
+    manager = ClickHouseManager({"ch_secure": True}, settings=DFESettings(env="test"))
+    with (
+        patch("clickhouse_connect.get_client", side_effect=ConnectionRefusedError),
+        pytest.raises(ConnectionRefusedError),
+    ):
+        manager._live_client()
+    failed = manager._pool_manager
+    _, _ = _pool_kw(manager)
+
+    assert failed not in httputil.all_managers
 
 
 def test_unreadable_ca_cert_refuses_at_connect(tmp_path):

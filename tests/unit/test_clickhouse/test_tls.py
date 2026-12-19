@@ -140,3 +140,29 @@ class TestProfile:
         strict = OutboundTls(CryptoProfile.CNSA2_STRICT)
         with pytest.raises(ValueError):
             _resolve(secure=True, host="abc.us-west-2.aws.clickhouse.cloud", outbound=strict)
+
+
+class TestContextReuse:
+    """A reconnect loop resolves again and again, so it must not mint a context each time."""
+
+    def test_the_same_inputs_share_one_context(self, tmp_path):
+        ca = str(mint_pki(tmp_path).ca_file)
+        assert _context(ca_cert=ca) is _context(ca_cert=ca)
+
+    def test_a_rewritten_ca_file_gets_a_new_context(self, tmp_path):
+        for name in ("first", "second"):
+            (tmp_path / name).mkdir()
+        first = mint_pki(tmp_path / "first")
+        second = mint_pki(tmp_path / "second")
+        ca = tmp_path / "ca.crt"
+        ca.write_bytes(first.ca_file.read_bytes())
+        before = _context(ca_cert=str(ca))
+        ca.write_bytes(second.ca_file.read_bytes() + b"\n")
+        server = server_ssl_context(
+            CryptoProfile.CNSA2,
+            cert_file=str(second.server_cert),
+            key_file=str(second.server_key),
+        )
+        after = _context(ca_cert=str(ca))
+        assert after is not before
+        assert handshake(after, server) == "TLSv1.3"

@@ -16,6 +16,8 @@ exception, a CA path applies identically everywhere, and an unreadable CA file i
 refused up front rather than silently connecting without a trust anchor.
 """
 
+import functools
+import os
 import ssl
 from dataclasses import dataclass
 from pathlib import Path
@@ -104,14 +106,38 @@ def resolve_clickhouse_tls(
     """
     if not secure:
         return ClickHouseTls(secure=False, ca_cert=None)
-    if ca_cert is not None:
-        _check_ca_cert_readable(ca_cert)
-    context = outbound.for_host(host).context(cafile=ca_cert, connection="clickhouse")
+    stamp = _ca_cert_stamp(ca_cert) if ca_cert is not None else None
+    context = _context(outbound.for_host(host), ca_cert, stamp)
     return ClickHouseTls(secure=True, ca_cert=ca_cert, context=context)
 
 
-def _check_ca_cert_readable(ca_cert: str) -> None:
-    """Raise naming DFE_ENGINE_CLICKHOUSE_CA_CERT if ``ca_cert`` cannot be opened.
+def release_pool(pool: PoolManager) -> None:
+    """Close ``pool`` and drop it from clickhouse-connect's registry of pools.
+
+    clickhouse-connect holds every pool it registers until process exit, and a client
+    closes only a pool it built itself.
+
+    Args:
+        pool: A pool from :meth:`ClickHouseTls.pool_manager`.
+    """
+    pool.clear()
+    httputil.all_managers.pop(pool, None)
+
+
+@functools.lru_cache(maxsize=16)
+def _context(
+    outbound: OutboundTls, ca_cert: str | None, stamp: tuple[int, int] | None
+) -> ssl.SSLContext:
+    """Return one shared context per posture and CA file version.
+
+    A reconnect loop resolves on every attempt, and each context holds its own trust
+    store. ``stamp`` is part of the key so a rotated CA file gets a new context.
+    """
+    return outbound.context(cafile=ca_cert, connection="clickhouse")
+
+
+def _ca_cert_stamp(ca_cert: str) -> tuple[int, int]:
+    """Return the CA file's modification time and size, raising if it cannot be opened.
 
     Args:
         ca_cert: PEM CA file path to check.
@@ -120,8 +146,9 @@ def _check_ca_cert_readable(ca_cert: str) -> None:
         ClickHouseCaCertUnreadable: The file does not exist or cannot be read.
     """
     try:
-        with Path(ca_cert).open("rb"):
-            pass
+        with Path(ca_cert).open("rb") as handle:
+            status = os.fstat(handle.fileno())
+            return status.st_mtime_ns, status.st_size
     except OSError as exc:
         raise ClickHouseCaCertUnreadable(
             f"DFE_ENGINE_CLICKHOUSE_CA_CERT ({ca_cert}) could not be read: {exc}"

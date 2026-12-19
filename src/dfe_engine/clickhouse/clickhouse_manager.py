@@ -38,7 +38,7 @@ from ..settings import get_settings
 from .attribution import merge_log_comment
 from .errors import is_connection_error, is_retryable_error
 from .statements import split_statements
-from .tls import resolve_clickhouse_tls
+from .tls import release_pool, resolve_clickhouse_tls
 
 if TYPE_CHECKING:
     from ..settings import DFESettings
@@ -476,6 +476,9 @@ class ClickHouseManager:
             # Custom pool manager for connection pooling (clickhouse-connect uses
             # urllib3). The TLS context, and the CA in it, are set HERE so pooled
             # connections carry the posture. They only bite on the HTTPS path.
+            # A pool left by a failed attempt goes first.
+            if self._pool_manager is not None:
+                release_pool(self._pool_manager)
             self._pool_manager = tls.pool_manager(maxsize=self.connections_max, num_pools=10)
 
             # Build connection parameters. Typed dict[str, Any] because the values
@@ -536,7 +539,7 @@ class ClickHouseManager:
                 self._client = None
                 logger.info("ClickHouse client closed successfully.")
             if self._pool_manager is not None:
-                self._pool_manager.clear()
+                release_pool(self._pool_manager)
                 self._pool_manager = None
                 logger.info("ClickHouse connection pool cleared successfully.")
         except Exception as e:
