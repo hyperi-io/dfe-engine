@@ -1,6 +1,6 @@
 #  Project:      dfe-engine
 #  File:         src/dfe_engine/auth/api_keys.py
-#  Purpose:      YAML-backed API key store with SHA-256 hashed tokens
+#  Purpose:      YAML-backed API key store, and the hashed bearer tokens it shares
 #  Language:     Python
 #
 #  License:      BUSL-1.1
@@ -42,9 +42,55 @@ from dfe_engine.auth.store_names import store_key
 from dfe_engine.names import VALID_NAME
 from dfe_engine.yaml_utils import yaml_dump, yaml_load
 
-_KEY_PREFIX = "dfe_ak"
+_KEY_KIND = "ak"
 _SHORT_BYTES = 4  # 4 bytes -> 8 hex chars
 _LONG_BYTES = 32  # 32 bytes -> 64 hex chars, 256-bit secret
+
+
+def mint_token(kind: str) -> tuple[str, str, str]:
+    """Mint a ``dfe_{kind}_{short}_{long}`` bearer token.
+
+    Args:
+        kind: The two-letter kind the token names, ``ak`` for an API key.
+
+    Returns:
+        The short token (its plaintext id), the full token to show once, and the
+        ``sha384:`` hash of its long token, the only part of the secret kept.
+    """
+    short_token = secrets.token_hex(_SHORT_BYTES)
+    long_token = secrets.token_hex(_LONG_BYTES)
+    token_hash = "sha384:" + hashlib.sha384(long_token.encode()).hexdigest()
+    return short_token, f"dfe_{kind}_{short_token}_{long_token}", token_hash
+
+
+def parse_token(token: str, kind: str) -> tuple[str, str] | None:
+    """Split a ``dfe_{kind}_{short}_{long}`` token into its short and long tokens.
+
+    Returns:
+        ``(short_token, long_token)``, or None when *token* is not of that shape.
+    """
+    if not token:
+        return None
+    parts = token.split("_", maxsplit=3)
+    if len(parts) != 4:
+        return None
+    prefix, named_kind, short_token, long_token = parts
+    if prefix != "dfe" or named_kind != kind:
+        return None
+    return short_token, long_token
+
+
+def token_matches(token_hash: str, long_token: str) -> bool:
+    """Whether *long_token* hashes to *token_hash*, compared in constant time.
+
+    New tokens are SHA-384 (CNSA). A ``sha256:`` hash from before still verifies,
+    and any other algorithm never does.
+    """
+    algo, _, stored = token_hash.partition(":")
+    if algo not in ("sha256", "sha384"):
+        return False
+    submitted = hashlib.new(algo, long_token.encode()).hexdigest()
+    return hmac.compare_digest(submitted, stored)
 
 
 def parse_expiry(value: str) -> datetime:
@@ -155,10 +201,7 @@ class APIKeyStore:
         if key_file.exists():
             raise ValueError(f"API key '{name}' already exists")
 
-        short_token = secrets.token_hex(_SHORT_BYTES)
-        long_token = secrets.token_hex(_LONG_BYTES)
-        key_hash = "sha384:" + hashlib.sha384(long_token.encode()).hexdigest()
-        full_key = f"{_KEY_PREFIX}_{short_token}_{long_token}"
+        short_token, full_key, key_hash = mint_token(_KEY_KIND)
 
         key_meta = APIKey(
             name=name,
@@ -226,7 +269,7 @@ class APIKeyStore:
             reason is one of ``malformed_key``, ``unknown_key``,
             ``invalid_key``, ``disabled_key``, ``expired_key``.
         """
-        parsed = self._parse_key(submitted_key)
+        parsed = parse_token(submitted_key, _KEY_KIND)
         if parsed is None:
             return None, "malformed_key"
 
@@ -237,13 +280,7 @@ class APIKeyStore:
         if key_meta is None:
             return None, "unknown_key"
 
-        # Timing-safe comparison. New keys are SHA-384 (CNSA). pre-existing
-        # sha256: keys still verify under their stored algorithm.
-        algo, _, stored_hash = key_meta.key_hash.partition(":")
-        if algo not in ("sha256", "sha384"):
-            return None, "invalid_key"
-        submitted_hash = hashlib.new(algo, long_token.encode()).hexdigest()
-        if not hmac.compare_digest(submitted_hash, stored_hash):
+        if not token_matches(key_meta.key_hash, long_token):
             return None, "invalid_key"
 
         if not key_meta.enabled:
@@ -282,21 +319,6 @@ class APIKeyStore:
         data: dict = yaml_load(path)
         data["name"] = path.stem
         return APIKey(**data)
-
-    def _parse_key(self, key: str) -> tuple[str, str] | None:
-        """Parse ``dfe_ak_{short}_{long}`` into (short_token, long_token).
-
-        Returns None if the format is invalid.
-        """
-        if not key:
-            return None
-        parts = key.split("_", maxsplit=3)
-        if len(parts) != 4:
-            return None
-        prefix, kind, short_token, long_token = parts
-        if prefix != "dfe" or kind != "ak":
-            return None
-        return short_token, long_token
 
     def _find_by_short_token(self, short_token: str) -> APIKey | None:
         """Scan all key files to find one matching the given short_token."""

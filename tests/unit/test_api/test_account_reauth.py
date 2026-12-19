@@ -26,6 +26,7 @@ API_KEYS = "/api/v1/auth/api-keys"
 GROUPS = "/api/v1/auth/groups"
 PROVIDERS = "/api/v1/auth/oidc-providers"
 REAUTH = "/api/v1/auth/reauth"
+RECOVERY_TOKENS = "/api/v1/auth/recovery/tokens"
 RETIRE = "/api/v1/auth/setup/retire-admin"
 ROLES = "/api/v1/auth/roles"
 SCIM = "/api/v1/scim/v2"
@@ -133,6 +134,7 @@ WRITES = [
     pytest.param("POST", f"{PROVIDERS}/bob-idp/sync", None, id="provider-sync"),
     pytest.param("POST", API_KEYS, {"name": "new-key"}, id="api-key-create"),
     pytest.param("DELETE", f"{API_KEYS}/{{short_token}}", None, id="api-key-revoke"),
+    pytest.param("POST", RECOVERY_TOKENS, {"count": 1}, id="recovery-tokens-issue"),
     pytest.param(
         "POST", f"{SCIM}/Users", {"schemas": [SCIM_USER], "userName": "erin"}, id="scim-user-create"
     ),

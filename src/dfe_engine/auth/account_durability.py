@@ -240,14 +240,18 @@ def publish_breakglass_hash(
     message = _commit_message(breakglass.USERNAME, summary, actor, request_id)
 
     def _write(branch: str) -> PublishResult:
-        return gc.set_key(
-            breakglass.CLASS,
-            breakglass.NAME,
-            breakglass.KEY_HASH,
-            digest,
-            actor,
-            message=message,
-            branch=branch,
+        # A review branch leaves conflicts to the merge. Main never takes an older auth.yaml.
+        return gc.retry_on_conflict(
+            lambda: gc.set_key(
+                breakglass.CLASS,
+                breakglass.NAME,
+                breakglass.KEY_HASH,
+                digest,
+                actor,
+                message=message,
+                base_revision=None if branch else gc.head_revision(),
+                branch=branch,
+            )
         )
 
     return _route(
@@ -261,6 +265,37 @@ def publish_breakglass_hash(
         actor=actor,
         request_id=request_id,
         write=_write,
+    )
+
+
+def publish_recovery_tokens(
+    gc: GitCrud,
+    forge: ForgeProvider | None,
+    *,
+    environment: str,
+    mode: str,
+    write: Callable[[str], PublishResult],
+    summary: str,
+    actor: str,
+    request_id: str = "",
+) -> WriteOutcome:
+    """Route a new recovery token set as a break-glass hash change is routed.
+
+    Direct to main in dev/solo, a review PR in production+team, a review branch and
+    the merge command when that posture has no forge. So a stolen admin session on a
+    reviewed deployment mints no live token until someone merges the review.
+    """
+    return _route(
+        gc,
+        forge,
+        environment=environment,
+        mode=mode,
+        username="recovery-tokens",
+        summary=summary,
+        what="a new recovery token set",
+        actor=actor,
+        request_id=request_id,
+        write=write,
     )
 
 

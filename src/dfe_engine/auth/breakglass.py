@@ -121,7 +121,11 @@ def is_enabled(crud: GitCrud | None) -> bool:
 
 
 def set_enabled(crud: GitCrud, enabled: bool, actor: str) -> None:
-    """Commit the enabled flag through the governed path (audited)."""
+    """Commit the enabled flag through the governed path (audited).
+
+    Conditional on the head it read (:meth:`~dfe_engine.gitcrud.engine.GitCrud.retry_on_conflict`),
+    so it never writes an older auth.yaml over a peer's commit to it.
+    """
     message = build_message(
         CommitContext(
             ctype="rbac",
@@ -130,7 +134,17 @@ def set_enabled(crud: GitCrud, enabled: bool, actor: str) -> None:
             actor=actor,
         )
     )
-    crud.set_key(CLASS, NAME, KEY_ENABLED, enabled, actor, message=message)
+    crud.retry_on_conflict(
+        lambda: crud.set_key(
+            CLASS,
+            NAME,
+            KEY_ENABLED,
+            enabled,
+            actor,
+            message=message,
+            base_revision=crud.head_revision(),
+        )
+    )
 
 
 def mint_hash(crud: GitCrud, password: str, actor: str = "dfe-engine") -> str:
@@ -143,15 +157,21 @@ def mint_hash(crud: GitCrud, password: str, actor: str = "dfe-engine") -> str:
     Returns:
         The hash the deploy repo holds for the account.
     """
-    committed = _remote_hash(crud)
-    if committed:
-        return committed
     digest = hash_password(password)
     message = build_message(
         CommitContext(ctype="rbac", scope=NAME, summary="mint break-glass hash", actor=actor)
     )
-    crud.set_key(CLASS, NAME, KEY_HASH, digest, actor, message=message)
-    return _remote_hash(crud) or digest
+
+    def _mint() -> str:
+        # Read again on each attempt: the write that moved the head may be a peer's mint.
+        committed = _remote_hash(crud)
+        if committed:
+            return committed
+        revision = crud.head_revision()
+        crud.set_key(CLASS, NAME, KEY_HASH, digest, actor, message=message, base_revision=revision)
+        return _remote_hash(crud) or digest
+
+    return crud.retry_on_conflict(_mint)
 
 
 def seed(

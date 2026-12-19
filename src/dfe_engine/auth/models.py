@@ -173,6 +173,12 @@ class AuthContext(BaseModel):
         description="Session marker of the account record a local login checked the "
         "password against, which the token it mints carries. None outside that path.",
     )
+    recovery_session: bool = Field(
+        default=False,
+        exclude=True,
+        description="True for a break-glass or recovery-token session, which holds no "
+        "roles and may only create or reset a local admin, or sign out",
+    )
 
 
 def platform_caller(

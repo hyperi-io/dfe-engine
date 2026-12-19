@@ -11,10 +11,10 @@ One row per operation the engine serves today. **New** is where it goes, and its
 | moved | 88 | A new path, method or both |
 | merged into | 10 | Folded into the operation **New** names |
 | unchanged | 45 | Same method and path |
-| frozen | 57 | Kept as it is |
+| frozen | 61 | Kept as it is |
 | decide | 142 | Not placed yet: see its question |
 | removed | 0 | Gone, with nothing in its place |
-| total | 342 | |
+| total | 346 | |
 
 ## Questions
 
@@ -250,6 +250,10 @@ Protocol surface: token issue, OIDC or SCIM (RFC 7644) fixes its shape.
 | `GET /api/v1/auth/oidc/{provider}/login` | `GET /api/v1/auth/oidc/{provider}/login` | `auth.oidc.login.list` | `dfe auth oidc login list` | - | frozen | ui 3, infra 1 |  |
 | `GET /api/v1/auth/permissions` | `GET /api/v1/auth/permissions` | `auth.permissions.list` | `dfe auth permissions list` | - | frozen | ui 2 |  |
 | `POST /api/v1/auth/reauth` | `POST /api/v1/auth/reauth` | `auth.reauth` | `dfe auth reauth` | - | frozen | 0 |  |
+| `POST /api/v1/auth/recovery/admin` | `POST /api/v1/auth/recovery/admin` | `auth.recovery.admin` | `dfe auth recovery admin` | - | frozen | 0 |  |
+| `POST /api/v1/auth/recovery/login` | `POST /api/v1/auth/recovery/login` | `auth.recovery.login` | `dfe auth recovery login` | - | frozen | 0 |  |
+| `GET /api/v1/auth/recovery/tokens` | `GET /api/v1/auth/recovery/tokens` | `auth.recovery.token-status` | `dfe auth recovery tokens` | - | frozen | 0 |  |
+| `POST /api/v1/auth/recovery/tokens` | `POST /api/v1/auth/recovery/tokens` | `auth.recovery.issue-tokens` | `dfe auth recovery tokens` | - | frozen | 0 |  |
 | `POST /api/v1/auth/refresh` | `POST /api/v1/auth/refresh` | `auth.refresh` | `dfe auth refresh` | - | frozen | ui 5 |  |
 | `GET /api/v1/auth/setup-status` | `GET /api/v1/auth/setup-status` | `auth.setup-status.list` | `dfe auth setup-status list` | - | frozen | ui 4, infra 5, docker 3 |  |
 | `POST /api/v1/auth/setup/retire-admin` | `POST /api/v1/auth/setup/retire-admin` | `auth.setup.retire-admin` | `dfe auth setup retire-admin` | - | frozen | docker 1 |  |

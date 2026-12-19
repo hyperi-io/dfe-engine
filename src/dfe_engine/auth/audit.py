@@ -105,6 +105,68 @@ def audit_breakglass_login(
     )
 
 
+def audit_recovery_admin(
+    actor: str,
+    username: str,
+    action: str,
+    client_ip: str | None,
+) -> None:
+    """Emit an audit event for the local admin a recovery session made or reset.
+
+    The one change break-glass or a recovery token may make, so it is logged at
+    warning to stand out, as the break-glass login is.
+
+    Args:
+        actor: The recovery session's subject.
+        username: The local admin it created or reset.
+        action: ``created`` or ``reset``.
+        client_ip: Client IP address, or None if unavailable.
+    """
+    logger.warning(
+        "auth.recovery.admin",
+        user_id=actor,
+        username=username,
+        action=action,
+        client_ip=client_ip,
+    )
+
+
+def audit_recovery_token_login(
+    token_id: str,
+    client_ip: str | None,
+    allowed: bool,
+    remaining: int | None = None,
+) -> None:
+    """Emit an audit event for every recovery-token sign-in, burnt or refused.
+
+    Logged at warning like the break-glass login, because a token is the same
+    recovery credential.
+
+    Args:
+        token_id: The id the token names, empty when it was not a token at all.
+        client_ip: Client IP address, or None if unavailable.
+        allowed: Whether the token was burnt and a recovery session opened.
+        remaining: The unused tokens left after a burn.
+    """
+    logger.warning(
+        "auth.recovery_token.login",
+        short_id=token_id,
+        client_ip=client_ip,
+        allowed=allowed,
+        remaining=remaining,
+    )
+
+
+def audit_recovery_tokens_issued(actor: str, count: int) -> None:
+    """Emit an audit event for a new recovery token set, which revokes the old one.
+
+    Args:
+        actor: The admin who issued it.
+        count: How many tokens the set holds.
+    """
+    logger.warning("auth.recovery_token.issued", admin_id=actor, count=count)
+
+
 def audit_permission_denied(
     user_id: str,
     action: str,

@@ -13,6 +13,7 @@ import pytest
 
 from dfe_engine.gitcrud import (
     ConcurrencyConflictError,
+    DeployRepoBusyError,
     GitCrud,
     Layout,
     ResourceClass,
@@ -126,3 +127,34 @@ def test_a_write_with_a_stale_base_revision_conflicts(crud, cls, name, theirs, w
     assert ei.value.current == (theirs or {})
     assert ei.value.head == head
     assert crud.head_revision() == head
+
+
+def test_a_write_on_head_retries_once_another_write_moves_it(crud):
+    crud.put("helmvars", "a", {"x": 1}, actor="x")
+    stale = crud.head_revision()
+    crud.put("helmvars", "b", {"y": 1}, actor="y")
+    bases: list[str | None] = []
+
+    def attempt():
+        base = stale if not bases else crud.head_revision()
+        bases.append(base)
+        return crud.set_key("helmvars", "a", "x", 2, "z", base_revision=base)
+
+    crud.retry_on_conflict(attempt)
+
+    assert len(bases) == 2
+    assert crud.get("helmvars", "a") == {"x": 2}
+    assert crud.get("helmvars", "b") == {"y": 1}
+
+
+def test_a_write_that_keeps_losing_gives_up_as_busy(crud):
+    calls = []
+
+    def attempt():
+        calls.append(1)
+        raise ConcurrencyConflictError("helmvars", "a", {}, None)
+
+    with pytest.raises(DeployRepoBusyError):
+        crud.retry_on_conflict(attempt)
+
+    assert len(calls) == 3

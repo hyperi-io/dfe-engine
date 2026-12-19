@@ -1857,13 +1857,11 @@ class TestBreakglassDoesNotHoldTheAdminFloor:
         assert created.status_code == 201, created.text
         store.update("admin", enabled=False, allow_protected=True)
         assert store.get("breakglass").enabled is True
-        token = session_token(app, app.state.settings, {"sub": "breakglass", "org_id": "test-org"})
+        # A break-glass session reaches no account route, so an admin API key makes the write.
+        _meta, key = recovery_accounts.state.api_key_store.create("floor", groups=["dfe-admins"])
 
         resp = client.request(
-            method,
-            "/api/v1/auth/accounts/ops",
-            json=body,
-            headers={"Authorization": f"Bearer {token}"},
+            method, "/api/v1/auth/accounts/ops", json=body, headers={"X-API-Key": key}
         )
 
         assert resp.status_code == 409, resp.text
