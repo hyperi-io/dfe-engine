@@ -49,7 +49,7 @@ class ResourceClass:
                 e.g. ``helmvars:write`` covers every file in the class.
     suffix      file extension for a FILE-layout resource (".yaml").
     versioned   opt-in: the class's docs carry a per-artifact version envelope
-                ({current, versions, draft, ...}) managed by VersionedDoc. A dial
+                ({current, versions, draft, ...}), read by ``gitcrud.versioned``. A dial
                 class (helmvars, actions) is unversioned - the git log is enough.
     layout      FILE (one doc, one file) or BUNDLE (a directory per resource).
     manifest    BUNDLE only: the manifest filename inside a resource's directory.

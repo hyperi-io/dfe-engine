@@ -54,8 +54,6 @@ class FieldMapRegistry:
     Provides CRUD operations and standard-scoped queries.
     """
 
-    _instance: FieldMapRegistry | None = None
-
     def __init__(
         self,
         field_maps_directory: str | Path,
@@ -71,33 +69,6 @@ class FieldMapRegistry:
             writable=writable,
         )
         self._store.start()
-
-    @classmethod
-    def get_instance(
-        cls,
-        field_maps_directory: str | Path | None = None,
-        writable: bool | None = None,
-        refresh_interval: int = 30,
-    ) -> FieldMapRegistry:
-        """Get singleton registry instance."""
-        if cls._instance is None:
-            if field_maps_directory is None:
-                raise FieldMapError(
-                    "field_maps_directory is required on first call to get_instance()"
-                )
-            cls._instance = FieldMapRegistry(
-                field_maps_directory=field_maps_directory,
-                writable=writable,
-                refresh_interval=refresh_interval,
-            )
-        return cls._instance
-
-    @classmethod
-    def reset_instance(cls) -> None:
-        """Reset singleton (for testing)."""
-        if cls._instance:
-            cls._instance.close()
-        cls._instance = None
 
     # -----------------------------------------------------------------
     # Key Convention
@@ -307,15 +278,6 @@ class FieldMapRegistry:
             self._store._refresh_all()
 
         return count
-
-    # -----------------------------------------------------------------
-    # Change Callbacks
-    # -----------------------------------------------------------------
-
-    def on_change(self, standard: str, source: str | None, callback: Any) -> None:
-        """Register a callback for when a field map changes."""
-        table = self._table_name(standard, source)
-        self._store.on_change(table, callback)
 
     # -----------------------------------------------------------------
     # Lifecycle

@@ -30,7 +30,6 @@ Usage:
 """
 
 import copy
-import subprocess
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -92,25 +91,6 @@ def resolve_meta_reference(
     return resolve_schema_yaml_path(schemas_root, reference)
 
 
-def _git_would_record(path: Path) -> bool:
-    """Whether *path* sits in a git checkout that does not ignore it.
-
-    An ignored scratch directory (``tmp/``) is not the worktree. A path with no
-    checkout above it is not one either. Anything else would be a file git can
-    add on the current branch.
-    """
-    for parent in (path, *path.parents):
-        if not (parent / ".git").exists():
-            continue
-        result = subprocess.run(
-            ["git", "-C", str(parent), "check-ignore", "-q", "--", str(path)],
-            capture_output=True,
-            check=False,
-        )
-        return result.returncode != 0
-    return False
-
-
 class SchemaNotFoundError(SchemaError):
     """Schema not found in the registry."""
 
@@ -170,8 +150,6 @@ class SchemaRegistry:
     Backed by DirectoryConfigStore (YAML directory as SSoT).
     Provides CRUD operations and schema queries by path.
     """
-
-    _instance: SchemaRegistry | None = None
 
     def __init__(
         self,
@@ -265,12 +243,10 @@ class SchemaRegistry:
         return candidate
 
     def _assert_fixtures_isolated(self) -> None:
-        """Refuse a fixture write that would land in the schema tree or a git worktree.
+        """Refuse a fixture write that would land in the schema tree.
 
-        The schema directory is the environment's copy of the packaged schemas.
-        A fixture directory inside it, or inside a checkout git would record,
-        dirties that tree. An ignored scratch directory (the e2e workspace) is
-        the only place a fixture write is allowed.
+        The schema directory is the environment's copy of the packaged schemas, so a
+        fixture directory inside it, or holding it, dirties that tree.
         """
         fixtures = self._fixtures
         if fixtures is None:
@@ -279,8 +255,6 @@ class SchemaRegistry:
             )
         if self._fixtures_overlap_tree():
             raise SchemaError("schema fixtures must sit outside the schema tree")
-        if _git_would_record(fixtures.resolve(strict=False)):
-            raise SchemaError("schema fixtures must not be written into a git worktree")
 
     def _fixtures_overlap_tree(self) -> bool:
         """Whether the fixtures directory is the schema tree, inside it, or holds it."""
@@ -376,31 +350,6 @@ class SchemaRegistry:
             return False
         yaml_path.unlink()
         return True
-
-    @classmethod
-    def get_instance(
-        cls,
-        schemas_directory: str | Path | None = None,
-        writable: bool | None = None,
-        refresh_interval: int = 30,
-    ) -> SchemaRegistry:
-        """Get singleton registry instance."""
-        if cls._instance is None:
-            if schemas_directory is None:
-                raise SchemaError("'schemas_directory' is required on first call to get_instance()")
-            cls._instance = SchemaRegistry(
-                schemas_directory=schemas_directory,
-                writable=writable,
-                refresh_interval=refresh_interval,
-            )
-        return cls._instance
-
-    @classmethod
-    def reset_instance(cls) -> None:
-        """Reset singleton (for testing)."""
-        if cls._instance:
-            cls._instance.close()
-        cls._instance = None
 
     def _parse_meta_schema(self, table: str, config_data: dict[str, Any]) -> MetaSchema:
         return MetaSchema.model_validate(coerce_common_header_legacy_versions(table, config_data))
@@ -790,15 +739,6 @@ class SchemaRegistry:
             )
 
         return results
-
-    # -----------------------------------------------------------------
-    # Change Callbacks
-    # -----------------------------------------------------------------
-
-    def on_change(self, path: str, callback: Any) -> None:
-        """Register a callback for when a schema changes."""
-        table = self._table_name(path)
-        self._store.on_change(table, callback)
 
     # -----------------------------------------------------------------
     # Lifecycle

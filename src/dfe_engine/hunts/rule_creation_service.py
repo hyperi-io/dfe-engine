@@ -227,18 +227,6 @@ class ChQueryClient(Protocol):
         ...
 
 
-class AIAnalysisStub(BaseModel):
-    """Context for async AI analysis -- consumed by TS runner, not processed here."""
-
-    rule_id: str
-    original_sql: str = ""
-    clean_sql: str = ""
-    where_clause: str = ""
-    source_table: str | None = None
-    source_db: str | None = None
-    cost_estimate: CostEstimate | None = None
-
-
 class RuleCreateResult(BaseModel):
     """Complete result of the rule creation pipeline."""
 
@@ -271,7 +259,6 @@ class RuleCreateResult(BaseModel):
             "A warning, never a refusal, since the data may simply not have arrived yet"
         ),
     )
-    ai_context: AIAnalysisStub | None = None
 
 
 # -- DDL/DML keywords that should never appear in detection SQL --
@@ -641,17 +628,6 @@ class RuleCreationService:
             else []
         )
 
-        # Phase 6: AI analysis stub
-        ai_context = AIAnalysisStub(
-            rule_id=rule_id,
-            original_sql=request.user_sql or "",
-            clean_sql=clean_sql or "",
-            where_clause=rule.where_clause,
-            source_table=rule.source_table,
-            source_db=rule.source_db,
-            cost_estimate=cost_estimate,
-        )
-
         return RuleCreateResult(
             rule=rule,
             sanitize_summary=sanitize_summary,
@@ -662,7 +638,6 @@ class RuleCreationService:
             cost_estimate=cost_estimate,
             volume_warnings=volume_warnings,
             json_path_warnings=json_path_warnings,
-            ai_context=ai_context,
         )
 
     def validate_sql(self, sql: str, *, plan: bool = True) -> list[SqlValidationError]:

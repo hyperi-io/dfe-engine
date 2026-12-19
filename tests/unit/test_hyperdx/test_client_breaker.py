@@ -48,12 +48,12 @@ async def test_a_refused_request_leaves_the_breaker_closed(status: int):
     with refusing_api(status, {"error": "refused"}) as server:
         client = HyperDXClient(base_url=server.base_url, api_key="k")
 
-        assert await client.list_sources() is None
+        assert await client.list_dfe_sources() is None
         server.status, server.body = 200, TEAM
         team = await client.get_team()
 
         assert team == TEAM
-        assert server.paths == ["/sources", "/team"]
+        assert server.paths == ["/dfe/sources", "/team"]
 
 
 @pytest.mark.parametrize("status", [500, 502, 503])
@@ -105,14 +105,12 @@ async def test_every_call_is_skipped_while_the_breaker_is_open(audit_events: lis
         seen = len(server.paths)
 
         assert await client.invite_member("user@corp.com") is False
-        assert await client.list_sources() is None
-        assert await client.delete_source("s1") is False
         assert await client.put_dfe_source("filebeat", {"kind": "log"}) is None
         assert await client.delete_dfe_source("filebeat") is None
         assert await client.list_dfe_sources() is None
 
         assert len(server.paths) == seen
-        assert _skips(audit_events) == 6
+        assert _skips(audit_events) == 4
 
 
 @pytest.mark.usefixtures("reprobe_at_once")

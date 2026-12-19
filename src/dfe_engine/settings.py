@@ -1048,16 +1048,13 @@ class KafkaSettings(BaseModel):
 class StorageSettings(BaseModel):
     """Storage backend settings for artifacts and templates.
 
-    Supports local filesystem, S3, and HTTP backends.
-    The 'type' field is auto-detected from 'path' if not explicitly set:
+    Supports local filesystem, S3, and HTTP backends, picked from the path:
     - Paths starting with 's3://' -> S3 backend
     - Paths starting with 'http://' or 'https://' -> HTTP backend
     - All other paths -> Local filesystem backend
     """
 
-    type: str = Field(default="auto", description="Storage type: auto, local, s3, http")
     path: str = Field(default="./artifacts", description="Storage path/URL")
-    s3_region: str = Field(default="", description="AWS region (for s3 type)")
 
 
 class QueryViewSettings(BaseModel):
@@ -1587,8 +1584,8 @@ class SchemasSettings(BaseModel):
         default="",
         description=(
             "Where the e2e schema seeds write. Outside the schema tree, so a seed "
-            "cannot add files to the packaged schemas or a git worktree. Unset "
-            "means those seeds refuse. DFE_ENGINE_E2E_SCHEMA_FIXTURES_DIR."
+            "cannot add files to the packaged schemas. Unset means those seeds "
+            "refuse. DFE_ENGINE_E2E_SCHEMA_FIXTURES_DIR."
         ),
     )
 
@@ -2269,12 +2266,11 @@ class APISettings(BaseModel):
     @field_validator("jwt_secret")
     @classmethod
     def _jwt_secret_min_length(cls, v: str) -> str:
-        # HS256 best practice: signing key >= 32 bytes (RFC 7518 3.2). Fail fast at
-        # config load rather than let PyJWT warn on every encode/decode - so a
-        # too-short secret can never reach production silently.
+        # It keys the session cookie, so a short one fails at config load rather than
+        # signing cookies a guess can forge.
         if len(v.encode("utf-8")) < 32:
             raise ValueError(
-                "api.jwt_secret must be at least 32 bytes (HS256 minimum); "
+                "api.jwt_secret must be at least 32 bytes (it keys the session cookie); "
                 "set a strong DFE_ENGINE_API_JWT_SECRET"
             )
         return v
@@ -2836,9 +2832,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_TRANSPORT_DEFAULT": "transport.default",
             "DFE_ENGINE_MESH_NAMESPACE": "transport.mesh_namespace",
             "DFE_ENGINE_DIRECT_TLS_CA": "transport.direct_tls_ca",
-            "DFE_ENGINE_STORAGE_TYPE": "storage.type",
             "DFE_ENGINE_STORAGE_PATH": "storage.path",
-            "DFE_ENGINE_S3_REGION": "storage.s3_region",
             "DFE_ENGINE_QUERY_VIEWS_RESTRICTED_USER": "query_views.restricted_user",
             "DFE_ENGINE_QUERY_VIEWS_RESTRICTED_PASSWORD": "query_views.restricted_password",
             "DFE_ENGINE_SAMPLER_DEFAULT_MODE": "sampler.default_mode",
@@ -3206,37 +3200,6 @@ def load_settings(config_file: str | None = None) -> DFESettings:
     _export_app_env(config)
 
     return DFESettings(**config)
-
-
-def load_clickhouse_settings(config_file: str | None = None) -> ClickHouseSettings:
-    """Just the ClickHouse section, off the same cascade as ``load_settings``.
-
-    ``DFESettings`` carries cross-field validators for the API posture -- auth
-    must be on outside dev, and the dev jwt_secret placeholder is rejected. They
-    are correct for the service and fatal for a tool that never serves a
-    request: ``dfe-schema`` connects to ClickHouse and applies DDL, so loading
-    the whole model made an unset ``DFE_ENGINE_API_JWT_SECRET`` fail a schema job that
-    has no API surface to secure.
-
-    Narrowing the load is the fix rather than relaxing the validators, which
-    exist to refuse the insecure pairing outside dev. Anything that
-    only touches ClickHouse should come through here.
-    """
-    from dfe_engine.env_files import load_env_files
-    from dfe_engine.ssl_ca import ensure_platform_ssl_ca_bundle
-
-    load_env_files()
-    ensure_platform_ssl_ca_bundle()
-
-    config = _load_defaults()
-    if config_file:
-        config_path = Path(config_file)
-        if config_path.exists():
-            config = _deep_merge(config, yaml_load(config_path) or {})
-    config = _deep_merge(config, _get_env_overrides())
-    _export_app_env(config)
-
-    return ClickHouseSettings(**(config.get("clickhouse") or {}))
 
 
 # The variables scalo reads the app environment from, in its order.

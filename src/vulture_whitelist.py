@@ -54,11 +54,11 @@ _.argo_namespace_prefix, _.notes, _.wildcard, _.your_org
 
 # Stored documents, results and dataclass fields: pydantic or asdict reads them.
 _.actual_rows, _.actual_time_ms, _.admin_username, _.apps_sync_error, _.apps_synced, _.average
-_.break_glass, _.bucket_epoch, _.ch_password_env, _.completed_steps, _.confidence, _.connection_id
+_.break_glass, _.bucket_epoch, _.completed_steps, _.confidence, _.connection_id
 _.create_table, _.current_step, _.current_table_topic_type, _.desired_partitions
 _.desired_replication_factor, _.estimated_cost, _.estimated_improvement, _.estimated_rows
 _.existing_schema, _.explain_duration_ms, _.field_mappings, _.has_transform, _.hinted_columns
-_.hyperdx_source_error, _.hyperdx_source_teams, _.hyperdx_team_api_key_env
+_.hyperdx_source_error, _.hyperdx_source_teams
 _.inherits, _.initial_setup, _.last_completed_at, _.last_login_at, _.linked_at, _.match_ratio
 _.matched_searchable, _.module_name, _.next_cursor, _.number, _.oidc_providers, _.parser_config
 _.pending_steps, _.placeholder, _.poll_interval_seconds, _.previous_deployed_versions, _.principal
@@ -95,15 +95,14 @@ _.check_cooldown, _.cooldown_td, _.dispatch, _.ensure_table_exists, _.get_ddl, _
 _.max_alerts_per_run, _.record_fire
 
 # Documented library API (docs/data-plane/schema-classes.md, query-api-python.md).
-_.get_order_by_columns, _.reference_root, _.to_csv, _.to_pandas
+_.reference_root, _.to_csv, _.to_pandas
 _.to_pydict, _.to_pylist
 
 # Helpers and constants currently used only by tests.
 _._resolve_roles_from_groups, _.add_verify_key_pem, _.candidate_fields
-_.execute_ddl_statements, _.extract_metadata, _.FORK_ACCEPTS
-_.get_draft, _.get_published, _.get_version, _.list_adapters, _.load_clickhouse_settings
-_.load_plan, _.protocol_paths, _.query_names, _.read_payload, _.save_draft, _.save_plan
-_.set_deployed
+_.FORK_ACCEPTS
+_.get_version, _.list_adapters
+_.load_plan, _.protocol_paths, _.query_names, _.read_payload, _.save_plan
 
 # Registry entries the schema vocabulary route reads through pydantic from_attributes.
 _.retired_names, _.retired_attributes, _.ch_overrides

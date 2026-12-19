@@ -7,7 +7,6 @@ import pytest
 
 from dfe_engine.schema.models import MetaSchema, SchemaColumn, SchemaVersion
 from dfe_engine.schema.registry import (
-    SchemaError,
     SchemaNotFoundError,
     SchemaRegistry,
     SchemaValidationError,
@@ -23,11 +22,9 @@ def schemas_dir(tmp_path):
 
 @pytest.fixture
 def registry(schemas_dir):
-    SchemaRegistry.reset_instance()
     reg = SchemaRegistry(schemas_directory=schemas_dir, writable=True, refresh_interval=0)
     yield reg
     reg.close()
-    SchemaRegistry.reset_instance()
 
 
 def _minimal_meta(path: str) -> MetaSchema:
@@ -164,7 +161,6 @@ class TestSchemaRegistryCRUD:
         monkeypatch.chdir(tmp_path)
         schemas = tmp_path / "schemas"
         schemas.mkdir()
-        SchemaRegistry.reset_instance()
         reg = SchemaRegistry(schemas_directory="schemas", writable=True, refresh_interval=0)
         try:
             assert reg._directory == schemas.resolve()
@@ -172,7 +168,6 @@ class TestSchemaRegistryCRUD:
             assert p.is_absolute()
         finally:
             reg.close()
-            SchemaRegistry.reset_instance()
 
 
 class TestSchemaRegistryPathSafety:
@@ -209,22 +204,6 @@ class TestSchemaRegistryPathSafety:
             registry._yaml_path(path)
 
 
-class TestSchemaRegistrySingleton:
-    def test_get_instance_requires_directory_first_call(self):
-        SchemaRegistry.reset_instance()
-        with pytest.raises(SchemaError, match="schemas_directory"):
-            SchemaRegistry.get_instance()
-        SchemaRegistry.reset_instance()
-
-    def test_get_instance_returns_same_object(self, schemas_dir):
-        SchemaRegistry.reset_instance()
-        a = SchemaRegistry.get_instance(schemas_directory=schemas_dir, refresh_interval=0)
-        b = SchemaRegistry.get_instance()
-        assert a is b
-        a.close()
-        SchemaRegistry.reset_instance()
-
-
 class TestSchemaRegistryCoverage:
     """Extra branches for meta-schema registry behaviour."""
 
@@ -239,14 +218,12 @@ class TestSchemaRegistryCoverage:
         outside = tmp_path / "outside"
         outside.mkdir()
         (schemas / "evil").symlink_to(outside, target_is_directory=True)
-        SchemaRegistry.reset_instance()
         reg = SchemaRegistry(schemas_directory=schemas, writable=True, refresh_interval=0)
         try:
             with pytest.raises(SchemaValidationError, match="escapes"):
                 reg._yaml_path("evil/nested")
         finally:
             reg.close()
-            SchemaRegistry.reset_instance()
 
     def test_save_schema_rejects_invalid_dict(self, registry):
         with pytest.raises(SchemaValidationError, match="Invalid schema"):
@@ -363,18 +340,6 @@ class TestSchemaRegistryCoverage:
         row = next(r for r in rows if r["path"] == "stat/break")
         assert row["updated_at"] == ""
 
-    def test_on_change_registers_callback(self, registry):
-        def cb(table: str, data: dict) -> None:
-            del table, data
-
-        registry.on_change("some/table", cb)
-        assert registry._store._watchers["some/table"] == [cb]
-
     def test_close_stops_background_refresh(self, registry):
         registry.close()
         assert registry._store._refresh_thread is None
-
-    def test_reset_instance_when_none_is_safe(self):
-        SchemaRegistry.reset_instance()
-        SchemaRegistry.reset_instance()
-        assert SchemaRegistry._instance is None

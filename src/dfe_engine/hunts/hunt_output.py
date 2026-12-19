@@ -38,7 +38,6 @@ from dfe_engine.schema_cache import reseed_clears
 from ..clickhouse.quoting import quote_identifier, quote_literal
 from ..orgs.available_ids import ORG_ID_COLUMN
 from ..schema.schema_loader import SchemaLoader, hunt_schema_path
-from ..source.type_registry import TypeRegistry
 
 # Common header columns to copy from source -> hunt results.
 # These are the columns we SELECT from the source table.
@@ -68,9 +67,6 @@ class HuntDetectionColumn:
 
     name: str
     select_expr: str | None = None  # source column copied, None = literal injected at query time
-    ch_type: str = "LowCardinality(String)"
-    codec: str | None = None
-    comment: str = ""
 
 
 # The detection column the hunt engine fills from a column of the matched source row.
@@ -85,21 +81,11 @@ def hunt_detection_columns() -> tuple[HuntDetectionColumn, ...]:
     Read from ``hunts/results.yaml``, the file the ``detection`` table is built from, so the
     INSERT can never name a column the table lacks.
     """
-    registry = TypeRegistry.default()
     declared = SchemaLoader.load_columns(hunt_schema_path("results.yaml"))
-    columns = []
-    for column in declared:
-        resolved = registry.resolve(column.type, attributes=list(column.attribute or []))
-        columns.append(
-            HuntDetectionColumn(
-                name=column.name,
-                select_expr=_COPIED_FROM_SOURCE.get(column.name),
-                ch_type=resolved.ch_type,
-                codec=resolved.codec,
-                comment=column.comment or "",
-            )
-        )
-    return tuple(columns)
+    return tuple(
+        HuntDetectionColumn(name=column.name, select_expr=_COPIED_FROM_SOURCE.get(column.name))
+        for column in declared
+    )
 
 
 def results_table_columns() -> frozenset[str]:

@@ -33,13 +33,11 @@ WRITE = {"source": NAME, "match": {"field": "_source", "value": NAME}}
 
 @pytest.fixture
 def registry(tmp_path: Path) -> Iterator[SourceRegistry]:
-    SourceRegistry.reset_instance()
     directory = tmp_path / "sources"
     directory.mkdir()
     reg = SourceRegistry(sources_directory=directory, writable=True, refresh_interval=0)
     yield reg
     reg.close()
-    SourceRegistry.reset_instance()
 
 
 @pytest.fixture

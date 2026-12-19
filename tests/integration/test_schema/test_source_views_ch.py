@@ -25,11 +25,7 @@ from dfe_engine.schema.schema_builder_v2 import SchemaBuilderV2
 from dfe_engine.schema.schema_ddl import DDLConfig, DDLGenerator
 from dfe_engine.schema.schema_loader import resolve_registry_path
 from dfe_engine.settings import DFESettings
-from dfe_engine.source.deployment import (
-    execute_ddl_statements,
-    plan_deploy_statements,
-    run_source_build,
-)
+from dfe_engine.source.deployment import execute_ddl, plan_deploy_statements, run_source_build
 from dfe_engine.source.models import Source
 from dfe_engine.source.type_registry import TypeRegistry
 from dfe_engine.yaml_utils import yaml_dump, yaml_load
@@ -94,9 +90,8 @@ def _deploy(manager_client, db: str, source: Source, schemas_dir: Path, maps) ->
         db=db,
         ch_client=manager_client,
     )[:2]
-    executed, failed = execute_ddl_statements(manager_client, statements)
-    assert failed == [], failed
-    assert len(executed) == len(statements)
+    for statement in statements:
+        execute_ddl(manager_client, statement)
     return result.view_ddls
 
 

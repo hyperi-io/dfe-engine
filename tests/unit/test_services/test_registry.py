@@ -332,27 +332,7 @@ class TestSingleton:
 
 
 # ---------------------------------------------------------------------------
-# on_change callback
-# ---------------------------------------------------------------------------
-
-
-class TestOnChange:
-    def test_register_callback_does_not_raise(self, tmp_path, receiver_yaml):
-        svc_dir = tmp_path / "svc_cb"
-        svc_dir.mkdir()
-        (svc_dir / "receiver-default.yaml").write_text(receiver_yaml)
-
-        reg = ServiceConfigRegistry(config_directory=svc_dir, refresh_interval=0)
-        try:
-            called = []
-            reg.on_change("receiver", "default", lambda table, data: called.append(table))
-            # Just verify no exception is raised during registration
-        finally:
-            reg.close()
-
-
-# ---------------------------------------------------------------------------
-# seed_defaults
+# Seed defaults
 # ---------------------------------------------------------------------------
 
 

@@ -193,8 +193,7 @@ class OrgRegistry:
     def update(self, name: str, **fields: object) -> Org:
         """Update mutable fields on an existing org.
 
-        Permitted fields: ``display_name``, ``org_ids``, ``enabled``,
-        ``hyperdx_team_api_key_env``, ``ch_password_env``.
+        Permitted fields: ``display_name``, ``org_ids``, ``enabled``.
 
         Args:
             name: Org to update.
@@ -231,10 +230,6 @@ class OrgRegistry:
             update_dict["org_ids"] = fields["org_ids"] or [name]
         if "enabled" in fields:
             update_dict["enabled"] = fields["enabled"]
-        if "hyperdx_team_api_key_env" in fields:
-            update_dict["hyperdx_team_api_key_env"] = fields["hyperdx_team_api_key_env"]
-        if "ch_password_env" in fields:
-            update_dict["ch_password_env"] = fields["ch_password_env"]
 
         update_dict["updated_at"] = _now()
         org = Org.model_validate({**org.model_dump(), **update_dict})

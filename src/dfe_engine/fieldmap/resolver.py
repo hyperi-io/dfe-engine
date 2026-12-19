@@ -9,10 +9,10 @@ Resolution priority (highest wins):
     3. Passthrough (field name used as-is if not mapped)
 
 Usage:
-    from dfe_engine.fieldmap.resolver import resolve_field_map, resolve_field
+    from dfe_engine.fieldmap.resolver import resolve_field_map
 
     merged = resolve_field_map(default_map=sigma_default, source_map=sigma_win)
-    column = resolve_field("CommandLine", merged)
+    column = merged.get("CommandLine", "CommandLine")
 """
 
 from collections.abc import Collection
@@ -130,22 +130,3 @@ def split_by_columns(
         target = usable if column_name in available else dropped
         target[standard_field] = column_name
     return usable, dropped
-
-
-def resolve_field(
-    field_name: str,
-    resolved_map: dict[str, str],
-) -> str:
-    """Resolve a single field name through a resolved map.
-
-    Returns the mapped column name, or the original field name
-    if no mapping exists (passthrough).
-
-    Args:
-        field_name: The standard field name to resolve.
-        resolved_map: Pre-resolved mapping from resolve_field_map().
-
-    Returns:
-        DFE column name.
-    """
-    return resolved_map.get(field_name, field_name)

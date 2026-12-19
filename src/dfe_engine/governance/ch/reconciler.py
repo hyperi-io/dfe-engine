@@ -23,6 +23,7 @@ from scalo.logger import logger
 from scalo.secrets.exceptions import SecretAlreadyExistsError
 
 from dfe_engine.clickhouse.errors import is_connection_error
+from dfe_engine.clickhouse.quoting import quote_identifier
 from dfe_engine.orgs.tenant_scope import org_tenant_ids
 from dfe_engine.schema.require import missing_objects
 from dfe_engine.secrets import mint_value
@@ -44,7 +45,6 @@ from .models import (
 )
 from .render import (
     ReplacingGrant,
-    _bq,
     render_materialise,
     render_pinned_user,
     render_service_role,
@@ -120,7 +120,7 @@ def _tenant_granted_dbs(tiers: list[Any]) -> list[str]:
 
 def _drop_user(user: str) -> str:
     """The DDL that drops ``user``. Dropping a user takes its grants with it."""
-    return f"DROP USER IF EXISTS {_bq(user)}"
+    return f"DROP USER IF EXISTS {quote_identifier(user)}"
 
 
 def _stale_group_users(existing_group_users: set[str], bindings: list[Any]) -> list[str]:
@@ -167,10 +167,12 @@ def compute_drops(
     drops: list[str] = []
     for short_name, db, table in existing_policies:
         if short_name.startswith("dfe_rowpol_") and short_name not in desired_policies:
-            drops.append(f"DROP ROW POLICY IF EXISTS {_bq(short_name)} ON {_bq(db)}.{_bq(table)}")
+            drops.append(
+                f"DROP ROW POLICY IF EXISTS {quote_identifier(short_name)} ON {quote_identifier(db)}.{quote_identifier(table)}"
+            )
     for role in sorted(existing_org_roles):
         if role.startswith("dfe_org_") and role.endswith("_role"):
-            drops.append(f"DROP ROLE IF EXISTS {_bq(role)}")
+            drops.append(f"DROP ROLE IF EXISTS {quote_identifier(role)}")
     for user in sorted(existing_org_users):
         if user.startswith("dfe_org_") and user not in desired_users:
             drops.append(_drop_user(user))

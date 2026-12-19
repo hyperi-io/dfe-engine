@@ -10,8 +10,8 @@
 
 The schema list searches the path and filters on its top-level directory, so
 each script writes paths under ``meta``, ``common-header`` or ``hunts``. The
-files themselves go to the fixtures directory, never into the schema tree, a
-git worktree, or another environment's data. A reset removes only those paths.
+files themselves go to the fixtures directory, never into the schema tree or
+another environment's data. A reset removes only those paths.
 """
 
 from __future__ import annotations

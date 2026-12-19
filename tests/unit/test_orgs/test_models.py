@@ -62,20 +62,12 @@ class TestOrgModel:
         assert org.name == "acme"
         assert org.display_name == "Acme Corp"
 
-    def test_org_metadata_defaults(self):
-        org = Org(name="test")
-        assert org.enabled is True
-        assert org.ch_password_env == ""
+    def test_org_defaults(self):
+        assert Org(name="test").enabled is True
 
-    def test_org_internal_metadata_roundtrip(self):
-        org = Org(
-            name="acme",
-            hyperdx_team_api_key_env="DFE_ACME_HDX_KEY",
-            ch_password_env="DFE_ACME_CH_PASSWORD",
+    def test_a_stored_org_naming_the_dropped_env_fields_still_loads(self):
+        org = Org.model_validate(
+            {"name": "acme", "hyperdx_team_api_key_env": "K", "ch_password_env": "P"}
         )
-        data = org.model_dump()
-        assert data["hyperdx_team_api_key_env"] == "DFE_ACME_HDX_KEY"
-        assert data["ch_password_env"] == "DFE_ACME_CH_PASSWORD"
-        restored = Org.model_validate(data)
-        assert restored.hyperdx_team_api_key_env == "DFE_ACME_HDX_KEY"
-        assert restored.ch_password_env == "DFE_ACME_CH_PASSWORD"
+
+        assert org.model_dump().keys().isdisjoint({"hyperdx_team_api_key_env", "ch_password_env"})

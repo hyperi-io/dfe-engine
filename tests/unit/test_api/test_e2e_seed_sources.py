@@ -14,11 +14,9 @@ from dfe_engine.source.registry import SourceNotFoundError, SourceRegistry
 def registry(tmp_path) -> Iterator[SourceRegistry]:
     sources_dir = tmp_path / "sources"
     sources_dir.mkdir()
-    SourceRegistry.reset_instance()
     reg = SourceRegistry(sources_directory=sources_dir, writable=True, refresh_interval=0)
     yield reg
     reg.close()
-    SourceRegistry.reset_instance()
 
 
 @pytest.fixture

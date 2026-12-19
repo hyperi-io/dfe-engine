@@ -49,20 +49,6 @@ class ResourceMetadata(BaseModel):
     tags: list[str] = Field(default_factory=list)
     docs: str | None = None
 
-    def matches(self, *, label: tuple[str, str] | None = None, tag: str | None = None) -> bool:
-        """Whether this resource matches a UI/CLI filter (label k=v and/or a tag)."""
-        if label is not None and self.labels.get(label[0]) != label[1]:
-            return False
-        return tag is None or tag in self.tags
-
-
-def extract_metadata(doc: dict[str, Any]) -> ResourceMetadata:
-    """Read the ``metadata`` block from a gitcrud doc (empty metadata if absent)."""
-    raw = doc.get(METADATA_KEY) if isinstance(doc, dict) else None
-    if isinstance(raw, dict):
-        return ResourceMetadata.model_validate(raw)
-    return ResourceMetadata()
-
 
 def with_metadata(doc: dict[str, Any], metadata: ResourceMetadata) -> dict[str, Any]:
     """Return ``doc`` with its ``metadata`` block set from the non-empty fields only.
