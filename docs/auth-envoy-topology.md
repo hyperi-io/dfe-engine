@@ -134,8 +134,8 @@ dfe-infra's `helm/edge/gateway` chart configures Envoy Gateway. Its settings, by
 - Routing: dfe-ui and the engine share one hostname, the engine on its `/api/v1` path families. dfe-hyperdx has a separate hostname.
 - Infra routes: Argo CD and the other infra-class routes take an OIDC `SecurityPolicy` that needs one of the admin groups. Kafbat is the exception (`edgePolicy: false`, `ownLogin: true`): it runs an OIDC login itself.
 - Product routes: with `oidc.enabled: false`, the default, dfe-ui, the engine and dfe-hyperdx take no edge OIDC policy and the apps check the engine token. Turned on, the engine route takes a `SecurityPolicy`, because the default `oidc.targetRoutes` names `dfe-engine`. dfe-hyperdx is left out on purpose: it is framed inside dfe-ui, where an interactive redirect cannot complete.
-- Edge JWT (opt-in): `jwtAuthn.enabled` (default `false`) adds Envoy's `jwt_authn` for an external OIDC issuer's Bearer token. It strips client `X-Oidc-*` headers first, then maps the token's claims into them.
-- TLS: one `ClientTrafficPolicy`, TLS 1.2 minimum by default (1.3 for a high-security overlay), AES-256-GCM, P-384 ECDHE, and the hybrid ML-KEM group offered.
+- Edge JWT (opt-in): `jwtAuthn.enabled` (default `false`) adds Envoy's `jwt_authn` for an external OIDC issuer's Bearer token. It first removes the configured subject, groups and user headers and `X-Oidc-Email` from the client request, then maps token claims into headers. The groups claim is an array, which `claimToHeaders` can't map.
+- TLS: one `ClientTrafficPolicy`, TLS 1.2 minimum by default (1.3 for a high-security overlay). The TLS 1.2 suites are AES-256-GCM with ECDHE, and the groups are the hybrid ML-KEM `X25519MLKEM768`, P-384 and X25519.
 - Reachability: dfe-infra's `network-policies` chart (`helm/charts/network-policies/templates/dfe-namespace.yaml`) admits ingress to the DFE namespaces only from the gateway namespace, the other DFE namespaces, KEDA on the shim port and the OTel collector.
 
 ## Docker: one static Envoy config

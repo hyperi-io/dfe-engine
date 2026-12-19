@@ -26,7 +26,7 @@ Each step, the stage it belongs to, what it proves and whether a test covers it:
 | 2.1 | 2 | A source declares a `key=value` routing condition | live |
 | 2.2 | 2 | Routing renders, reloads in place, and records follow it | live, part |
 | 2.3 | 2 | Records land in the source's OWN table, columns filled | live |
-| 2.4 | 2 | A derived schema selects a subset, one index per field | live |
+| 2.4 | 2 | A derived schema selects a subset with per-field indexes | live |
 | 2.5 | 2 | Deploying it routes the feed to the narrower table | live |
 | 2.6 | 2 | An index is added and dropped on the live table | live, part |
 | 2.7 | 2 | A transform turns a `message` line into typed columns | covered by 2.8 |
@@ -40,8 +40,8 @@ Each step, the stage it belongs to, what it proves and whether a test covers it:
 What the table shortens, by stage:
 
 - Stage 0: the 0.2 query is `fred.nerk.frog`.
-- Stage 1: the 1.1 meta schema is pre-supplied, and 1.2 re-imports into a clean deployment.
-- Stage 2: in 2.2 the receiver reloads the routing in place and records route by it. In 2.3 dfe-loader fills the typed columns rather than leaving them in `_json`. 2.4 has an index type per field, and 2.6 adds and drops the index with no rebuild. 2.7 has no step of its own, and 2.8 covers it.
+- Stage 1: the 1.1 meta schema is pre-supplied, and 1.2 re-imports under a second path in the same deployment.
+- Stage 2: in 2.2 the receiver reloads the routing in place and records route by it. In 2.3 dfe-loader fills the typed columns rather than leaving them in `_json`. 2.4 sets an index type per selected field, or none, or keeps the base column's, and 2.6 adds and drops the index with no rebuild. 2.7 has no step of its own, and 2.8 covers it.
 - Stage 3: in 3.1 the columns still EXIST on the table, and in 3.3 the decision is reversible.
 
 ## Reading a step
@@ -64,8 +64,6 @@ that has never seen the schema -- that needs a second stack.
 A derived schema stops population with `capture_json: false` and `capture_raw: false`, which the engine compiles to dfe-loader's `extracted_only`.
 
 ## The steps that matter most
-
-Three steps matter most.
 
 **0.2 proves the pitch.** Without it we have tested insertion, not usefulness.
 

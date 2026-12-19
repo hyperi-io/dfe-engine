@@ -4,8 +4,9 @@ How a derived schema tells dfe-loader what to write, and the column directives t
 
 dfe-loader's `metadata.capture_mode`
 (`full`, `json_only`, `raw_only`, `extracted_only`) decides what it writes, with
-`metadata.table_capture_modes` for per-table control, and the column directive
-framework reaches the same end with `@skip` on `_json`. The control plane says it
+`metadata.table_capture_modes` for per-table control, and a
+`@capture_mode: <mode>` tag in the table's DDL comment overrides both. The column directive
+framework's `@skip` on `_json` omits that one column from the insert. The control plane says it
 through a derived schema's `capture_json` and `capture_raw`, which the engine
 compiles into the loader's per-table `table_capture_modes`.
 
