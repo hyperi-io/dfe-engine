@@ -1556,13 +1556,20 @@ def _derive_deployed_version(
     return version_id
 
 
+def semver_tuple(version_id: str) -> tuple[int, int, int] | None:
+    """The ``(major, minor, patch)`` of an ``x.y.z`` version id, or None for any other text."""
+    parts = str(version_id).strip().split(".")
+    if len(parts) != 3 or not all(part.isdigit() for part in parts):
+        return None
+    return int(parts[0]), int(parts[1]), int(parts[2])
+
+
 def _next_major_semver(current: str) -> str:
     """Bump semver major (``1.2.3`` -> ``2.0.0``)."""
-    parts = current.strip().split(".")
-    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+    parsed = semver_tuple(current)
+    if parsed is None:
         raise ValueError(f"Version {current!r} is not semver (expected x.x.x)")
-    major = int(parts[0])
-    return f"{major + 1}.0.0"
+    return f"{parsed[0] + 1}.0.0"
 
 
 def next_major_source_version(
@@ -1575,10 +1582,9 @@ def next_major_source_version(
     best = _DEFAULT_SOURCE_VERSION
     best_tuple = (1, 0, 0)
     for vid in existing_version_ids:
-        parts = str(vid).split(".")
-        if len(parts) != 3 or not all(p.isdigit() for p in parts):
+        tup = semver_tuple(vid)
+        if tup is None:
             raise ValueError(f"Existing source version id {vid!r} is not semver (expected x.x.x)")
-        tup = (int(parts[0]), int(parts[1]), int(parts[2]))
         if tup > best_tuple:
             best_tuple = tup
             best = str(vid)

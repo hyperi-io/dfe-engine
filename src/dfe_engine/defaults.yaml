@@ -20,11 +20,9 @@ kafka:
   bootstrap_servers: "localhost:9092"
   security_protocol: "PLAINTEXT"
 
-# auto picks S3, HTTP or the local filesystem from the path's scheme.
+# The path's scheme picks S3, HTTP or the local filesystem.
 storage:
-  type: "auto"
   path: "./artifacts"
-  s3_region: ""
 
 auth:
   # Off hands an anonymous request the admin role, so it stays on outside dev.

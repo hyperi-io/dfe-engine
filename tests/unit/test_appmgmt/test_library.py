@@ -14,7 +14,7 @@ import pytest
 
 from dfe_engine.appmgmt import catalogue, library
 from dfe_engine.appmgmt.links import LIBRARY_CLASS
-from dfe_engine.gitcrud.versioned import VersionConflictError, VersionedDoc
+from dfe_engine.gitcrud.versioned import VersionConflictError, list_versions
 from dfe_engine.settings import LIBRARY_MAX_ARTIFACT_BYTES
 from dfe_engine.yaml_utils import yaml_dump_string
 
@@ -387,7 +387,7 @@ class TestGitRoundTrip:
         assert crud.list(LIBRARY_CLASS) == []
         assert not (crud.repo_path / "config" / "library" / "parse-syslog" / "current.vrl").exists()
 
-    def test_the_envelope_is_the_one_versioneddoc_reads(self, crud, vrl_kind):
+    def test_the_envelope_is_the_one_gitcrud_versioning_reads(self, crud, vrl_kind):
         # No second versioning mechanism: the shared reader must understand what
         # the library writes.
         env = library.new_artifact(vrl_kind)
@@ -396,12 +396,8 @@ class TestGitRoundTrip:
         _v, _c, second = library.publish(env, content=".b = 2\n", actor="alice")
         _commit(crud, "parse-syslog", env, second)
 
-        versioned = VersionedDoc(crud)
-        assert versioned.list_versions(LIBRARY_CLASS, "parse-syslog") == [1, 2]
-        assert versioned.status(LIBRARY_CLASS, "parse-syslog") == "published"
-        published = versioned.get_published(LIBRARY_CLASS, "parse-syslog")
-        assert published is not None
-        assert published["file"] == "versions/0002.vrl"
-        first_version = versioned.get_version(LIBRARY_CLASS, "parse-syslog", 1)
-        assert first_version is not None
-        assert first_version["file"] == "versions/0001.vrl"
+        assert list_versions(crud, LIBRARY_CLASS, "parse-syslog") == [1, 2]
+        stored = crud.get(LIBRARY_CLASS, "parse-syslog")
+        assert stored["status"] == "published"
+        assert stored["versions"][2]["spec"]["file"] == "versions/0002.vrl"
+        assert stored["versions"][1]["spec"]["file"] == "versions/0001.vrl"

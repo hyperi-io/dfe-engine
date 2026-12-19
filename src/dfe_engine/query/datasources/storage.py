@@ -67,7 +67,6 @@ class S3Adapter(DatasourceAdapter):
                 endpoint_url = getattr(settings, "s3_endpoint_url", None)
                 access_key = access_key or getattr(settings, "s3_access_key_id", None)
                 secret_key = secret_key or getattr(settings, "s3_secret_access_key", None)
-                region = getattr(settings, "s3_region", region)
 
             client_config = Config(
                 retries={"max_attempts": 3, "mode": "adaptive"},

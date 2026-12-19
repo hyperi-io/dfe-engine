@@ -12,7 +12,6 @@ from dfe_engine.settings import (
     AuthSettings,
     DFESettings,
     HuntsSettings,
-    load_clickhouse_settings,
     load_settings,
     parse_hosted_instances,
     reset_settings,
@@ -698,7 +697,6 @@ class TestEnvOverrides:
         monkeypatch.setenv("DFE_ENGINE_SIGMA_ENABLED", value)
         assert load_settings().sigma.enabled is expected
 
-    @pytest.mark.parametrize("loader", [load_settings, load_clickhouse_settings])
     @pytest.mark.parametrize(
         ("name", "value", "replacement"),
         [
@@ -709,11 +707,11 @@ class TestEnvOverrides:
         ],
     )
     def test_a_removed_tls_variable_fails_the_load_naming_its_replacement(
-        self, monkeypatch, loader, name, value, replacement
+        self, monkeypatch, name, value, replacement
     ):
         monkeypatch.setenv(name, value)
         with pytest.raises(ValueError, match=name) as raised:
-            loader()
+            load_settings()
         assert replacement in str(raised.value)
 
     @pytest.mark.parametrize("value", [False, True, None])
@@ -726,7 +724,6 @@ class TestEnvOverrides:
         monkeypatch.setenv("DFE_ENGINE_CLICKHOUSE_VERIFY", "")
         assert load_settings().clickhouse.secure is True
 
-    @pytest.mark.parametrize("loader", [load_settings, load_clickhouse_settings])
     @pytest.mark.parametrize(
         ("posture", "operator", "app_env", "production"),
         [
@@ -743,7 +740,7 @@ class TestEnvOverrides:
         ],
     )
     def test_the_posture_reaches_scalo_as_app_env_unless_the_operator_named_one(
-        self, monkeypatch, loader, posture, operator, app_env, production
+        self, monkeypatch, posture, operator, app_env, production
     ):
         from scalo.config.config import is_production
 
@@ -760,7 +757,7 @@ class TestEnvOverrides:
             "DFE_ENGINE_API_JWT_SECRET", "a-production-secret-at-least-32-bytes-long"
         )
 
-        loader()
+        load_settings()
 
         assert os.environ.get("APP_ENV") == app_env
         assert is_production() is production

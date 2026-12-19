@@ -1,23 +1,17 @@
 #  Project:      dfe-engine
 #  File:         tests/unit/test_schema/test_schema_cli_settings.py
-#  Purpose:      Pin the narrow settings load and the deployment's retention default
+#  Purpose:      Pin the deployment's retention default and the production posture refusal
 #  Language:     Python
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
-"""The schema tooling's settings load, and where the deployment default TTL lands.
+"""Where the deployment default TTL lands, and the posture the full settings load refuses.
 
-``DFESettings`` refuses a production posture that leaves auth off or keeps the
-dev jwt_secret. Those validators are right for the service and fatal for a
-one-shot process that connects to ClickHouse and applies DDL with no API surface
-to secure: loading the full model made an unset ``DFE_ENGINE_API_JWT_SECRET`` fail a
-deploy's schema step on a real cluster, with a pydantic ValidationError before it
-ever reached ClickHouse. The narrow loader is the answer, and the first two tests
-pin both halves of it.
-
-The rest pin where ``DFE_ENGINE_CLICKHOUSE_DEFAULT_TTL_DAYS`` reaches: the time-series
-tables that declare no retention of their own, and nothing else. A table that
-declares its own ``ttl_days`` keeps it whatever the deployment default says.
+``DFESettings`` refuses a production posture that leaves auth off or keeps the dev
+jwt_secret, so the first test pins that. The rest pin where
+``DFE_ENGINE_CLICKHOUSE_DEFAULT_TTL_DAYS`` reaches: the time-series tables that declare
+no retention of their own, and nothing else. A table that declares its own ``ttl_days``
+keeps it whatever the deployment default says.
 """
 
 from __future__ import annotations
@@ -33,7 +27,6 @@ from dfe_engine.schema.core_schema import CoreSchemaTargets
 from dfe_engine.schema.plan import build_plan
 from dfe_engine.settings import (
     ClickHouseSettings,
-    load_clickhouse_settings,
     load_settings,
 )
 
@@ -71,30 +64,10 @@ def _ttls(monkeypatch) -> dict[str, int | None]:
     return found
 
 
-def test_schema_loader_survives_a_production_posture_with_no_jwt_secret(
-    production_without_secret,
-):
-    """The regression: this is exactly what failed the deploy's schema step."""
-    ch = load_clickhouse_settings()
-    assert isinstance(ch, ClickHouseSettings)
-    assert ch.effective_data_database
-
-
 def test_the_full_model_still_rejects_that_posture(production_without_secret):
-    """Narrowing the load must not have weakened the validator it dodges."""
+    """The full model refuses a production posture with the dev jwt_secret."""
     with pytest.raises(ValidationError, match="jwt_secret"):
         load_settings()
-
-
-def test_the_narrow_loader_honours_env_overrides(production_without_secret, monkeypatch):
-    """It reads the same cascade, or the tooling would connect to the wrong cluster."""
-    monkeypatch.setenv("DFE_ENGINE_CLICKHOUSE_HOST", "ch.example.test")
-    monkeypatch.setenv("DFE_ENGINE_CLICKHOUSE_DATA_DATABASE", "not_the_default")
-
-    ch = load_clickhouse_settings()
-
-    assert ch.host == "ch.example.test"
-    assert ch.effective_data_database == "not_the_default"
 
 
 def test_targets_read_the_same_values_from_either_shape():
@@ -109,11 +82,11 @@ def test_targets_read_the_same_values_from_either_shape():
 
 def test_the_default_ttl_env_reaches_the_targets(monkeypatch):
     monkeypatch.setenv("DFE_ENGINE_CLICKHOUSE_DEFAULT_TTL_DAYS", "30")
-    assert CoreSchemaTargets.from_clickhouse(load_clickhouse_settings()).default_ttl_days == 30
+    assert CoreSchemaTargets.from_clickhouse(load_settings().clickhouse).default_ttl_days == 30
 
     # 0 is carried through, so the tables that follow it have their TTL removed.
     monkeypatch.setenv("DFE_ENGINE_CLICKHOUSE_DEFAULT_TTL_DAYS", "0")
-    assert CoreSchemaTargets.from_clickhouse(load_clickhouse_settings()).default_ttl_days == 0
+    assert CoreSchemaTargets.from_clickhouse(load_settings().clickhouse).default_ttl_days == 0
 
 
 def test_a_zero_default_declares_no_ttl_on_the_time_series_tables_only(monkeypatch):

@@ -179,23 +179,25 @@ def test_a_raised_ceiling_admits_what_the_default_refuses():
     }
 
 
-@pytest.mark.parametrize("good", ["500m", "2", "0.5", "1000m"])
+@pytest.mark.parametrize("good", ["500m", "2", "0.5", "1000m", "1e3", "1E3"])
 def test_valid_cpu_quantities(good):
     assert scaling.changes({}, cpu_request=good) == {"resources.requests.cpu": good}
 
 
-@pytest.mark.parametrize("bad", ["2 cores", "500M", "", "-1", "m500"])
+@pytest.mark.parametrize("bad", ["2 cores", "500M", "", "-1", "m500", "1e", "1e+"])
 def test_invalid_cpu_quantities_are_refused(bad):
     with pytest.raises(InvalidDialError, match="cpu quantity"):
         scaling.changes({}, cpu_request=bad)
 
 
-@pytest.mark.parametrize("good", ["512Mi", "2Gi", "1000000", "1.5Gi"])
+@pytest.mark.parametrize(
+    "good", ["512Mi", "2Gi", "1000000", "1.5Gi", "100k", "1Pi", "1Ei", "2G", "1e3", "129e6"]
+)
 def test_valid_memory_quantities(good):
     assert scaling.changes({}, memory_request=good) == {"resources.requests.memory": good}
 
 
-@pytest.mark.parametrize("bad", ["512 MiB", "lots", "", "-2Gi"])
+@pytest.mark.parametrize("bad", ["512 MiB", "lots", "", "-2Gi", "512K", "1ki", "Mi", "1e"])
 def test_invalid_memory_quantities_are_refused(bad):
     with pytest.raises(InvalidDialError, match="memory quantity"):
         scaling.changes({}, memory_request=bad)

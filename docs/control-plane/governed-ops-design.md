@@ -178,7 +178,7 @@ The full path is `PUT /api/v1/helm/files/{name}/vars/{path}`, for example `recei
 ## The smaller pieces
 
 - `GET /api/v1/config/client` (any authenticated caller) hands the UI its API base, the Observe URL, the auth mode and feature flags at runtime, so one UI image runs in every environment.
-- `src/dfe_engine/alerting/` is a scaffold: a rule model and a dispatcher with one sender, which logs. A hunt's alert destinations are delivered by `src/dfe_engine/hunts/delivery.py`.
+- A hunt's alert destinations are delivered by `src/dfe_engine/hunts/delivery.py`.
 - `dfe local` wraps GitCrud on a clone of the deploy repo for break-glass when the engine is down, with no action invoke ([dfe-cli-design.md](dfe-cli-design.md)).
 
 The repo as source of truth underpins RBAC, the ClickHouse safety boundary and no double-run.

@@ -486,6 +486,16 @@ def require_dead_letter_topics(
             time.sleep(min(5.0, max(wait_seconds / 10.0, 1.0)))
 
 
+# The failures a pass names a stage for, so the log carries their text and not a traceback.
+_EXPECTED_FAILURES = (
+    SchemaApplyError,
+    SchemaPlanError,
+    SchemaLockError,
+    LedgerError,
+    ReplicationNotConfiguredError,
+)
+
+
 def run_bootstrap(
     *,
     settings: DFESettings,
@@ -550,24 +560,16 @@ def run_bootstrap(
         report = _apply_under_lock(
             client, plan, lock, wait=wait, allow_drift=allow_drift, state=state
         )
-    except (
-        SchemaApplyError,
-        SchemaPlanError,
-        SchemaLockError,
-        LedgerError,
-        ReplicationNotConfiguredError,
-    ) as exc:
-        state.state = STATE_FAILED
-        state.error = _failed_stage(exc)
-        state.transient = is_transient_failure(exc)
-        logger.error("schema bootstrap failed; the engine stays up and NotReady", error=str(exc))
-        _finish(state, started, metrics)
-        return state
     except Exception as exc:
         state.state = STATE_FAILED
         state.error = _failed_stage(exc)
         state.transient = is_transient_failure(exc)
-        logger.exception("schema bootstrap failed; the engine stays up and NotReady")
+        if isinstance(exc, _EXPECTED_FAILURES):
+            logger.error(
+                "schema bootstrap failed; the engine stays up and NotReady", error=str(exc)
+            )
+        else:
+            logger.exception("schema bootstrap failed; the engine stays up and NotReady")
         _finish(state, started, metrics)
         return state
 

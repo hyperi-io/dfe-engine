@@ -376,16 +376,12 @@ class HuntRunner:
         completed row with a failure. A failed run-now stays queued. Recording itself
         must not escape the tick.
         """
-        recorded = getattr(self._worker, "fire_recorded", None)
-        if recorded is not None and recorded(hunt_id, fire):
-            return
-        record = getattr(self._coord, "record_run", None)
-        if record is None:
+        if self._worker.fire_recorded(hunt_id, fire):
             return
         # The driver's text ends with the server's internal URL, which the executions list must not show.
         text = server_message(exc) or type(exc).__name__
         try:
-            record(
+            self._coord.record_run(
                 hunt_id,
                 fire,
                 0,
