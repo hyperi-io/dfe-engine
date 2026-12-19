@@ -415,6 +415,10 @@ class SourceRegistry:
             return self._crud.list(_SOURCES_CLASS)
         return list(self._require_store().list_tables())
 
+    def stored_names(self) -> list[str]:
+        """Every source name main stores, including one whose definition does not parse."""
+        return self._names()
+
     def _get_raw(self, source_name: str) -> dict[str, Any] | None:
         """Raw stored doc for a source, or None when absent."""
         if self._crud is not None:

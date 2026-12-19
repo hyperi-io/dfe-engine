@@ -125,42 +125,56 @@ class TestReceiverRoutingFollowsTheSources:
         assert resp.json()["apps_sync_error"] is None
 
 
-def _refuse_overlay_writes(app) -> None:
-    """Production with team review and no forge: every overlay write is refused, source writes are not."""
-    app.state.settings.env = "production"
-    app.state.settings.gitops.mode = "team"
-    app.state.forge = None
+REFUSED = "the deploy repo refused the overlay write"
+
+
+def _refuse_overlay_writes(monkeypatch) -> None:
+    """Every overlay write fails as a refused push does, and source writes do not."""
+    from scalo.api import ProblemError
+
+    from dfe_engine.api.v1 import sources as sources_module
+
+    def _refused(*_args, **_kwargs):
+        raise ProblemError(502, REFUSED, code="gitops_write_failed")
+
+    monkeypatch.setattr(sources_module, "commit_overlay", _refused)
 
 
 class TestACreateTheAppsDidNotFollowIsAccepted:
     """A stored source whose reconcile failed answers 202, so the status alone tells the two apart."""
 
-    def test_the_create_answers_202_and_says_why(self, client, app, admin_headers, tmp_path):
+    def test_the_create_answers_202_and_says_why(
+        self, client, app, admin_headers, tmp_path, monkeypatch
+    ):
         gc = _wire(app, tmp_path)
-        _refuse_overlay_writes(app)
+        _refuse_overlay_writes(monkeypatch)
 
         resp = client.post("/api/v1/sources", json=_receiver_body("kvproof"), headers=admin_headers)
 
         assert resp.status_code == 202, resp.text
-        assert "review PR is required" in resp.json()["apps_sync_error"]
+        assert REFUSED in resp.json()["apps_sync_error"]
         assert resp.json()["source"] == "kvproof"
         assert client.get("/api/v1/sources/kvproof", headers=admin_headers).status_code == 200
         assert _rules(gc) == []
 
-    def test_the_retry_then_brings_the_apps_into_step(self, client, app, admin_headers, tmp_path):
+    def test_the_retry_then_brings_the_apps_into_step(
+        self, client, app, admin_headers, tmp_path, monkeypatch
+    ):
         gc = _wire(app, tmp_path)
-        _refuse_overlay_writes(app)
+        _refuse_overlay_writes(monkeypatch)
         client.post("/api/v1/sources", json=_receiver_body("kvproof"), headers=admin_headers)
-        app.state.settings.env = "dev"
+        monkeypatch.undo()
 
         resp = client.post("/api/v1/sources/reconcile-apps", headers=admin_headers)
 
         assert resp.status_code == 200, resp.text
         assert _rules(gc) == ["kvproof"]
 
-    def test_a_catalogue_create_answers_the_same(self, client, app, admin_headers, tmp_path):
+    def test_a_catalogue_create_answers_the_same(
+        self, client, app, admin_headers, tmp_path, monkeypatch
+    ):
         _wire(app, tmp_path)
-        _refuse_overlay_writes(app)
+        _refuse_overlay_writes(monkeypatch)
 
         resp = client.post(
             "/api/v1/sources/from-catalogue",
@@ -403,34 +417,146 @@ class TestAMergedReviewsOverlaysCommitToMain:
             assert "DFE-Actor: engine" in message.splitlines()
             assert "DFE-Follows-Review: sources/crates@1.0.0" in message.splitlines()
 
-    @pytest.mark.parametrize("write", ["deploy reconcile", "reconcile-apps", "scaling"])
-    def test_any_other_overlay_write_still_opens_a_review(
+    @pytest.mark.parametrize("write", ["deploy reconcile", "reconcile-apps"])
+    def test_a_derived_write_with_no_merged_review_commits_to_main_citing_its_head(
         self, client, app, admin_headers, tmp_path, write
     ):
+        # Compiled from main, so it never waits on a review: one would never be merged.
         gc, forge, registry = self._held_deploy_merged(client, app, admin_headers, tmp_path)
         before = gc.head_revision()
 
         if write == "deploy reconcile":
-            # An operator's deploy of the version main records: no merged review to follow.
             self._reconcile(app, registry, None)
-        elif write == "reconcile-apps":
+        else:
             resp = client.post("/api/v1/sources/reconcile-apps", headers=admin_headers)
             assert resp.status_code == 200, resp.text
-        else:
-            resp = client.put(
-                "/api/v1/apps/dfe-receiver/main/scaling",
-                json={"max_replicas": 4},
-                headers=admin_headers,
-            )
-            assert resp.status_code == 200, resp.text
-            assert resp.json()["review_required"] is True
-            assert resp.json()["pr_url"] == "http://forge/pr/1"
 
+        assert forge.heads == []
+        assert _rules(gc) == ["crates"]
+        assert GHOST not in gc.list("helmvars")
+        commits = _commits_since(gc, before)
+        assert commits
+        for message in commits:
+            assert f"DFE-Follows-Review: main@{before[:12]}" in message.splitlines()
+
+    def test_an_operator_overlay_write_still_opens_a_review(
+        self, client, app, admin_headers, tmp_path
+    ):
+        gc, forge, _registry = self._held_deploy_merged(client, app, admin_headers, tmp_path)
+        before = gc.head_revision()
+
+        resp = client.put(
+            "/api/v1/apps/dfe-receiver/main/scaling",
+            json={"max_replicas": 4},
+            headers=admin_headers,
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["review_required"] is True
+        assert resp.json()["pr_url"] == "http://forge/pr/1"
         assert forge.heads
         assert all(head.startswith("dfe/helmvars/") for head in forge.heads)
         assert gc.head_revision() == before
-        assert _rules(gc) == []
-        assert GHOST in gc.list("helmvars")
+
+
+class TestAMergedDeleteFinishesTheDelete:
+    """A held delete leaves the deploy records until its review merges, and the converge takes the rest down."""
+
+    def _deployed_then_merged_away(self, client, app, admin_headers, tmp_path):
+        """crates deployed with its own topics and the shared one, then gone from main by a merge."""
+        from dfe_engine.api.deps import _registries
+        from dfe_engine.source.deployment import SchemaDeployResult, SourceDeploymentStore
+        from dfe_engine.source.models import landing_topic, transformed_topic
+
+        _wire(app, tmp_path)
+        assert (
+            client.post(
+                "/api/v1/sources", json=_fetcher_body("crates"), headers=admin_headers
+            ).status_code
+            == 201
+        )
+        registry = _registries["source"]
+        store = SourceDeploymentStore(
+            builds_dir=tmp_path / "builds",
+            plans_dir=tmp_path / "plans",
+            deploys_dir=tmp_path / "deploys",
+        )
+        own = sorted({landing_topic("crates"), transformed_topic("crates")})
+        store.save_deploy(
+            SchemaDeployResult(
+                source_name="crates",
+                version="1.0.0",
+                dry_run=False,
+                applied=True,
+                create_table="",
+                topics_ensured=[*own, landing_topic("main")],
+            ),
+            registry.get_source("crates"),
+        )
+        # The merge takes the definition off main and leaves this store's records.
+        registry.delete_source(
+            "crates",
+            created_by="test",
+            deployment_store=SourceDeploymentStore(
+                builds_dir=tmp_path / "x", plans_dir=tmp_path / "y", deploys_dir=tmp_path / "z"
+            ),
+        )
+        return registry, store, own
+
+    def test_only_a_source_gone_from_main_is_found_with_its_own_topics(
+        self, client, app, admin_headers, tmp_path
+    ):
+        from dfe_engine.api.v1.sources import merged_deletes
+        from dfe_engine.source.models import landing_topic
+
+        registry, store, own = self._deployed_then_merged_away(client, app, admin_headers, tmp_path)
+
+        assert merged_deletes(registry, store) == [("crates", own)]
+        # The shared landing topic its deploy also ensured is never one it deletes.
+        assert landing_topic("main") not in own
+
+    def test_the_converge_takes_down_topics_search_view_and_records(
+        self, client, app, admin_headers, tmp_path, monkeypatch
+    ):
+        import asyncio
+
+        from dfe_engine.api.v1 import sources as sources_module
+
+        registry, store, own = self._deployed_then_merged_away(client, app, admin_headers, tmp_path)
+        calls: list[tuple[str, object]] = []
+        monkeypatch.setattr(
+            sources_module.SourceDeploymentStore,
+            "from_settings",
+            classmethod(lambda _cls, _s: store),
+        )
+        monkeypatch.setattr(
+            sources_module,
+            "_remove_topics_named",
+            lambda name, topics, _settings: (
+                calls.append(("topics", (name, topics))),
+                (topics, []),
+            )[1],
+        )
+
+        async def _search(_request, name):
+            calls.append(("search", name))
+
+        async def _rebuild(*, registry, settings, sources):
+            calls.append(("all_sources", tuple(sources)))
+
+        monkeypatch.setattr(sources_module, "_remove_hyperdx_source", _search)
+        monkeypatch.setattr(sources_module, "_rebuild_all_sources", _rebuild)
+
+        outcome = asyncio.run(sources_module.converge_merged_deploys(app))
+
+        assert outcome.deleted == ["crates"]
+        assert calls == [
+            ("topics", ("crates", own)),
+            ("search", "crates"),
+            ("all_sources", ("crates",)),
+        ]
+        assert store.load_deploy_document("crates") is None
+        assert sources_module.merged_deletes(registry, store) == []
 
 
 def _commits_since(gc, revision: str | None) -> list[str]:
