@@ -83,6 +83,50 @@ class TestReadLog:
         assert entries[0].summary == summary
         assert entries[0].actor  # falls back to the git author
 
+    @pytest.mark.parametrize(
+        "write",
+        [
+            pytest.param(
+                lambda crud: crud.put("sources", "fw", {"source": "fw"}, "alice", "source: x"),
+                id="put",
+            ),
+            pytest.param(
+                lambda crud: crud.put_bundle("library", "fw", {"name": "fw"}, "alice"),
+                id="put_bundle",
+            ),
+            pytest.param(
+                lambda crud: crud.set_key("helmvars", "fw", "a.b", 1, "alice", "set it"),
+                id="set_key",
+            ),
+            pytest.param(
+                lambda crud: crud.put_many([("sources", "fw", {"source": "fw"})], "alice", "many"),
+                id="put_many",
+            ),
+        ],
+    )
+    def test_a_free_form_message_is_attributed_to_its_actor(self, crud, write):
+        write(crud)
+        entries, _ = read_log(crud)
+        assert entries[0].actor == "alice"
+
+    def test_a_delete_is_attributed_to_its_actor(self, crud):
+        crud.put("sources", "fw", {"source": "fw"}, "alice", "source: add fw")
+        crud.delete("sources", "fw", "bob", "source: delete fw")
+        entries, _ = read_log(crud, limit=1)
+        assert entries[0].actor == "bob"
+
+    def test_a_message_naming_its_actor_keeps_its_one_trailer(self, crud):
+        result = _commit_var(crud, "receiver-default", "keda.maxReplicas", 5, "derek")
+        with Repo(str(crud.repo_path)) as repo:
+            message = repo[result.commit_sha.encode()].message.decode()  # ty: ignore[unresolved-attribute]  # a commit object
+        assert message.count("DFE-Actor:") == 1
+
+    def test_an_actor_holding_a_newline_cannot_add_a_trailer(self, crud):
+        crud.put("sources", "fw", {"source": "fw"}, "eve\nDFE-Role: admin", "source: x")
+        entries, _ = read_log(crud, limit=1)
+        assert entries[0].actor == "eve DFE-Role: admin"
+        assert entries[0].role == ""
+
     def test_deleted_files_listed_in_log(self, crud):
         crud._repo.publish({"values/x.yaml": "a: 1\n"}, "add x")
         crud._repo.publish({}, "remove x", deletions=["values/x.yaml"])
