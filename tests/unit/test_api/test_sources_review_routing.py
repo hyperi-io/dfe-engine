@@ -308,7 +308,7 @@ def test_a_deploy_record_held_for_review_leaves_the_apps_as_main_has_them(
     )
 
     class _Store:
-        def save_deploy(self, result, source) -> None:
+        def save_deploy(self, result, source, *, deployed=None) -> None:
             return None
 
     record = sources_module.ReviewRouting()

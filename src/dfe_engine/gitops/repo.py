@@ -25,7 +25,6 @@ through.
 """
 
 import math
-import os
 import re
 import stat
 import sys
@@ -58,6 +57,7 @@ from scalo.resilience import (
 )
 
 from ..backoff import jittered_sleep
+from ..outbound_tls import OutboundTls
 from ..settings import GitopsPackSettings, GitopsReadSettings, GitopsWriteSettings
 from .dulwich_auth import (
     RedactingErrStream,
@@ -65,17 +65,23 @@ from .dulwich_auth import (
     redact_credentials,
     scrub_remote_credentials,
 )
+from .dulwich_transport import (
+    HTTP_SCHEMES,
+    as_path_bytes,
+    default_git_config,
+    fetch_url,
+    pool_manager,
+    tls_context,
+)
 from .metrics import GitopsMetrics, WriteOp
 
 if TYPE_CHECKING:
     import urllib3
     from dulwich.client import FetchPackResult, LsRemoteResult, SendPackResult
-    from dulwich.config import Config, StackedConfig
+    from dulwich.config import Config
 
 T = TypeVar("T")
 
-# Only the HTTP(S) client takes a pool manager, so only these schemes can be bounded.
-_BOUNDABLE_SCHEMES = ("http://", "https://")
 
 # urllib3 refuses a timeout of zero, which is what a retry started at the budget's end
 # would otherwise get.
@@ -142,22 +148,6 @@ def _corruption_fields(exc: BaseException) -> dict[str, str]:
     if isinstance(exc, ChecksumMismatch):
         fields["sha"] = exc.expected
     return fields
-
-
-def _as_path_bytes(host_path: str | bytes) -> bytes:
-    """Dulwich's clients take the remote path as bytes, and the transport hands back either."""
-    return host_path.encode() if isinstance(host_path, str) else host_path
-
-
-def _default_git_config() -> StackedConfig:
-    """The config porcelain builds for a remote op that has no repo to read one from."""
-    from dulwich.config import StackedConfig, env_config
-
-    config = StackedConfig.default()
-    env_override = env_config(os.environ)
-    if env_override is not None:
-        config.backends.insert(0, env_override)
-    return config
 
 
 def _is_transient(exc: BaseException, *, outer: BaseException | None = None) -> bool:
@@ -410,7 +400,9 @@ class GitopsRepo:
     the fetch and push a write makes, and sets when its breaker opens. None takes
     the ``gitops.write`` defaults. ``pack`` sets when a commit packs the loose
     objects and when :meth:`consolidate_if_due` consolidates the packs, and None
-    takes the ``gitops.pack`` defaults.
+    takes the ``gitops.pack`` defaults. ``tls`` is the ``forge`` connection's TLS profile
+    and exception, which every HTTPS call to ``repo_url`` handshakes on, with
+    ``public-rest`` for a public forge's host.
     """
 
     def __init__(
@@ -428,9 +420,12 @@ class GitopsRepo:
         read: GitopsReadSettings | None = None,
         write: GitopsWriteSettings | None = None,
         pack: GitopsPackSettings | None = None,
+        tls: OutboundTls = OutboundTls(),
     ) -> None:
         self._path = Path(local_path)
         self._repo_url = repo_url
+        # Minted once here because each context loads the trust store.
+        self._ssl_context = tls_context(repo_url, tls, connection="forge")
         self._branch = branch
         self._push = push
         self._username = username
@@ -919,14 +914,14 @@ class GitopsRepo:
         from dulwich.client import get_transport_and_path
 
         url = self._authed_url()
-        if not url.startswith(_BOUNDABLE_SCHEMES):
+        if not url.startswith(HTTP_SCHEMES):
             return porcelain.ls_remote(url)
 
-        config = _default_git_config()
+        config = default_git_config()
         client, host_path = get_transport_and_path(
             url, config=config, pool_manager=self._bounded_pool(config, self._read.timeout_seconds)
         )
-        return client.get_refs(_as_path_bytes(host_path))
+        return client.get_refs(as_path_bytes(host_path))
 
     def _clone(self, errstream: RedactingErrStream) -> None:
         """Clone the tracked branch, with the HTTP(S) transport held to the write timeout.
@@ -938,8 +933,8 @@ class GitopsRepo:
         """
         url = self._authed_url()
         pool_manager = None
-        if url.startswith(_BOUNDABLE_SCHEMES):
-            pool_manager = self._bounded_pool(_default_git_config(), self._write.timeout_seconds)
+        if url.startswith(HTTP_SCHEMES):
+            pool_manager = self._bounded_pool(default_git_config(), self._write.timeout_seconds)
         porcelain.clone(
             url,
             str(self._path),
@@ -958,19 +953,15 @@ class GitopsRepo:
         -- a URL remote, which imports no remote-tracking refs and needs no reflog
         entry.
         """
-        from dulwich.client import get_transport_and_path
         from dulwich.repo import Repo
 
         url = self._authed_url()
-        if not url.startswith(_BOUNDABLE_SCHEMES):
+        if not url.startswith(HTTP_SCHEMES):
             return porcelain.fetch(str(self._path), url, errstream=errstream)
 
         with Repo(str(self._path)) as repo:
-            config = repo.get_config_stack()
-            client, host_path = get_transport_and_path(
-                url, config=config, pool_manager=self._bounded_pool(config, timeout)
-            )
-            return client.fetch(_as_path_bytes(host_path), repo, progress=errstream.progress)
+            pool = self._bounded_pool(repo.get_config_stack(), timeout)
+            return fetch_url(repo, url, pool, errstream.progress)
 
     def _send_pack(
         self, refspec: bytes, errstream: RedactingErrStream, *, timeout: float
@@ -979,7 +970,7 @@ class GitopsRepo:
         from dulwich.repo import Repo
 
         url = self._authed_url()
-        if not url.startswith(_BOUNDABLE_SCHEMES):
+        if not url.startswith(HTTP_SCHEMES):
             return porcelain.push(str(self._path), url, refspec, errstream=errstream)
         with Repo(str(self._path)) as repo:
             pool = self._bounded_pool(repo.get_config_stack(), timeout)
@@ -988,19 +979,18 @@ class GitopsRepo:
     def _bounded_pool(self, config: Config, timeout: float) -> urllib3.PoolManager:
         """A urllib3 manager whose connect and read both give up at ``timeout``.
 
+        An HTTPS remote's connections handshake on the ``forge`` TLS profile.
+
         The read timeout is between reads rather than across the whole transfer, so
         a large pack that keeps moving is not at risk -- only one that stops.
         """
-        from dulwich.client import default_urllib3_manager
-
-        # base_url is the credential-free URL: it only selects the http.* config
-        # sections and the proxy-bypass decision, neither of which wants the token.
-        manager = default_urllib3_manager(config, base_url=self._repo_url, timeout=timeout)
+        manager = pool_manager(
+            config, base_url=self._repo_url, context=self._ssl_context, timeout=timeout
+        )
         # urllib3 retries a failed connect three times by default, which would make
         # the real bound four times the timeout.
         manager.connection_pool_kw["retries"] = False
-        # dulwich returns its auth wrapper only for auth callbacks, and none are passed here.
-        return manager  # ty: ignore[invalid-explicit-return]
+        return manager
 
     def refresh(self) -> bool:
         """Take the remote's head when it has moved. Returns whether this clone moved.

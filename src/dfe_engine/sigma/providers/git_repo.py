@@ -22,6 +22,7 @@ noted future optimisation, not a correctness requirement.
 from __future__ import annotations
 
 import asyncio
+import ssl
 from datetime import datetime
 from pathlib import Path
 
@@ -33,15 +34,33 @@ from dfe_engine.gitops.dulwich_auth import (
     redact_credentials,
     scrub_remote_credentials,
 )
+from dfe_engine.gitops.dulwich_transport import (
+    default_git_config,
+    fetch_url,
+    pool_manager,
+    tls_context,
+)
+from dfe_engine.outbound_tls import OutboundTls
 
 from .base import ProviderConfig, SigmaProvider, SigmaRuleDoc, modified_since, parse_sigma_file
 
 
 class GitRepoProvider(SigmaProvider):
-    """Fetch sigma rules from a git repository (clone once, refresh thereafter)."""
+    """Fetch sigma rules from a git repository (clone once, refresh thereafter).
 
-    def __init__(self, config: ProviderConfig, *, secrets=None, work_dir: str | Path | None = None):
+    An HTTPS repo handshakes on ``tls``, with ``public-rest`` for a public forge's host.
+    """
+
+    def __init__(
+        self,
+        config: ProviderConfig,
+        *,
+        secrets=None,
+        work_dir: str | Path | None = None,
+        tls: OutboundTls = OutboundTls(),
+    ):
         super().__init__(config, secrets=secrets)
+        self._tls = tls
         # A persistent cache root so a re-sync refreshes the same clone instead of
         # re-cloning every time. Falls back to a temp dir when none is supplied.
         if work_dir is None:
@@ -79,11 +98,12 @@ class GitRepoProvider(SigmaProvider):
         branch = str(self.config.options.get("branch", "main")).strip() or "main"
         authed = self._authed_url(url)
         local = self._clone_path
+        context = tls_context(url, self._tls, connection="sigma git")
 
         if (local / ".git").exists():
             # Redacting errstream + message: dulwich echoes the credentialed URL in both.
             try:
-                result = porcelain.fetch(str(local), authed, errstream=RedactingErrStream())
+                result = self._fetch(local, url, authed, context)
             except Exception as exc:
                 raise RuntimeError(redact_credentials(str(exc))) from None
             sha = (result.refs or {}).get(f"refs/heads/{branch}".encode())
@@ -101,9 +121,17 @@ class GitRepoProvider(SigmaProvider):
             return
         local.parent.mkdir(parents=True, exist_ok=True)
         logger.info("sigma git provider: cloning", provider=self.name, url=url, branch=branch)
+        pool = None
+        if context is not None:
+            pool = pool_manager(default_git_config(), base_url=url, context=context)
         try:
             porcelain.clone(
-                authed, str(local), branch=branch.encode(), errstream=RedactingErrStream()
+                authed,
+                str(local),
+                branch=branch.encode(),
+                errstream=RedactingErrStream(),
+                # dulwich types clone's **kwargs as refspecs, but forwards pool_manager to the transport.
+                pool_manager=pool,  # ty: ignore[invalid-argument-type]
             )
         except Exception as exc:
             raise RuntimeError(redact_credentials(str(exc))) from None
@@ -113,6 +141,19 @@ class GitRepoProvider(SigmaProvider):
         # snapshot. Scrub it back to the bare URL (fetch re-supplies auth each
         # call), mirroring GitopsRepo._scrub_remote_credentials.
         self._scrub_credentials(url)
+
+    @staticmethod
+    def _fetch(local: Path, url: str, authed: str, context: ssl.SSLContext | None):
+        """Fetch ``authed`` into the cache clone, an HTTPS remote on ``context``."""
+        from dulwich import porcelain
+        from dulwich.repo import Repo
+
+        errstream = RedactingErrStream()
+        if context is None:
+            return porcelain.fetch(str(local), authed, errstream=errstream)
+        with Repo(str(local)) as repo:
+            pool = pool_manager(repo.get_config_stack(), base_url=url, context=context)
+            return fetch_url(repo, authed, pool, errstream.progress)
 
     def _scrub_credentials(self, bare_url: str) -> None:
         """Rewrite remote.origin.url back to the credential-free URL after a clone.

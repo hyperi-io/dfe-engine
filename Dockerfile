@@ -48,7 +48,7 @@ RUN /app/.venv/bin/python -c \
 FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e AS runtime
 
 LABEL org.opencontainers.image.title="dfe-engine"
-LABEL org.opencontainers.image.description="DFE Engine -- REST API and config control plane"
+LABEL org.opencontainers.image.description="The DFE control plane: an API and CLI that turn operator changes into git commits a deployment runs from."
 LABEL org.opencontainers.image.vendor="HYPERI PTY LIMITED"
 LABEL org.opencontainers.image.licenses="BUSL-1.1"
 LABEL io.hyperi.profile="production"

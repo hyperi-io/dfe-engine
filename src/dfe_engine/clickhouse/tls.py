@@ -69,13 +69,16 @@ class ClickHouseTls:
     def connect_kwargs(self) -> dict[str, Any]:
         """The TLS kwargs for ``clickhouse_connect.get_client``.
 
+        Every client of one context gets the same pool. clickhouse-connect never frees a
+        pool it is handed, so a client rebuilt on reconnect must not mint a new one.
+
         Returns:
             An empty dict when ``secure`` is off. Otherwise ``secure``, ``verify``
-            (always True) and ``pool_mgr``, a pool from :meth:`pool_manager`.
+            (always True) and ``pool_mgr``, the context's shared pool.
         """
         if not self.secure:
             return {}
-        return {"secure": True, "verify": True, "pool_mgr": self.pool_manager()}
+        return {"secure": True, "verify": True, "pool_mgr": _shared_pool(self)}
 
 
 def resolve_clickhouse_tls(
@@ -122,6 +125,12 @@ def release_pool(pool: PoolManager) -> None:
     """
     pool.clear()
     httputil.all_managers.pop(pool, None)
+
+
+@functools.lru_cache(maxsize=16)
+def _shared_pool(tls: ClickHouseTls) -> PoolManager:
+    """Return the one pool the clients of ``tls`` share, bounded as :func:`_context` is."""
+    return tls.pool_manager()
 
 
 @functools.lru_cache(maxsize=16)

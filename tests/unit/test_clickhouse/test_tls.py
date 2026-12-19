@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from clickhouse_connect.driver import httputil
 from scalo.crypto import CryptoProfile, TlsException, server_ssl_context
 
 from dfe_engine.clickhouse.tls import (
@@ -148,6 +149,16 @@ class TestContextReuse:
     def test_the_same_inputs_share_one_context(self, tmp_path):
         ca = str(mint_pki(tmp_path).ca_file)
         assert _context(ca_cert=ca) is _context(ca_cert=ca)
+
+    def test_a_reconnect_loop_registers_one_pool(self, tmp_path):
+        # clickhouse-connect never frees a pool it is handed, so a pool per build leaks.
+        ca = str(mint_pki(tmp_path).ca_file)
+        first = _resolve(secure=True, ca_cert=ca).connect_kwargs()["pool_mgr"]
+        registered = len(httputil.all_managers)
+        for _ in range(5):
+            again = _resolve(secure=True, ca_cert=ca).connect_kwargs()["pool_mgr"]
+            assert again is first
+        assert len(httputil.all_managers) == registered
 
     def test_a_rewritten_ca_file_gets_a_new_context(self, tmp_path):
         for name in ("first", "second"):

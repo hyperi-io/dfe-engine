@@ -445,8 +445,15 @@ class TestFlows:
                 f"{shapes.EXPECTED_SKIP} the engine's installed catalogue holds no entry "
                 f"arriving by {intake!r}, so there is none to compile"
             )
-        # A variant the deployed transform's contract does not list is refused, so it is never picked.
-        usable = [row for row in items if row.get("availability") != "missing_variant"]
+        # This shape runs a transform, so an entry with none is never picked. Nor is a variant
+        # the deployed transform's contract does not list, which is refused.
+        usable = [
+            row
+            for row in items
+            if row.get("engine")
+            and row.get("runnable") is not False
+            and row.get("availability") != "missing_variant"
+        ]
         assert usable, (
             f"the deployed transform ships none of the {len(items)} catalogue entries "
             f"arriving by {intake!r}"

@@ -27,6 +27,8 @@ CORP = TlsException("corp-proxy", "the proxy re-signs with P-256", signatures="p
     ("posture", "url", "expected"),
     [
         (OutboundTls(), "https://api.github.com/repos/acme/deploy/pulls", PUBLIC_REST),
+        (OutboundTls(), "https://github.com/acme/deploy.git", PUBLIC_REST),
+        (OutboundTls(), "https://gitlab.com/acme/deploy.git", PUBLIC_REST),
         (OutboundTls(), "https://ghcr.io", PUBLIC_REST),
         (OutboundTls(), "https://GHCR.io:443/v2/", PUBLIC_REST),
         (OutboundTls(), "https://git.example.com", None),
@@ -41,6 +43,8 @@ CORP = TlsException("corp-proxy", "the proxy re-signs with P-256", signatures="p
     ],
     ids=[
         "github-api",
+        "github-git",
+        "gitlab-git",
         "ghcr",
         "host-case-and-port",
         "self-hosted",

@@ -41,6 +41,7 @@ from dfe_engine.clickhouse.quoting import plain_table_name
 from dfe_engine.fieldmap.registry import FieldMapError
 from dfe_engine.gitcrud import GitCrud, ResourceNotFoundError
 from dfe_engine.gitcrud.routing import WritePosture
+from dfe_engine.outbound_tls import OutboundTls
 from dfe_engine.outbound_url import confine_outbound_url
 from dfe_engine.schema.schema_builder_v2 import SchemaBuildError
 from dfe_engine.schema.schema_loader import SchemaLoadError
@@ -516,7 +517,9 @@ def _sigma_work_dir(request: Request) -> Path:
 
 def _make_provider(request: Request, config: ProviderConfig):
     secrets = getattr(request.app.state, "dfe_secrets", None)
-    return build_provider(config, secrets=secrets, work_dir=_sigma_work_dir(request))
+    # A rules repo is not the operator's forge, so it takes the profile and no connection's exception.
+    tls = OutboundTls(request.app.state.settings.crypto_profile)
+    return build_provider(config, secrets=secrets, work_dir=_sigma_work_dir(request), tls=tls)
 
 
 def _confine_provider_url(url: str, field: str) -> None:
