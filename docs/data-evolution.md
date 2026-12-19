@@ -85,7 +85,7 @@ flowchart LR
     meta["<b>Meta schema</b>"]
   end
   subgraph s2["2 DFE source"]
-    direction LR
+    direction TB
     route["<b>Routing condition</b>"]
     own[("<b>Own topic and table</b>")]
     route --> own
