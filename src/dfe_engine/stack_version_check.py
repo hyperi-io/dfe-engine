@@ -27,7 +27,7 @@ from scalo.version_check.checker import VersionCheckConfig
 from dfe_engine.appmgmt import instances
 from dfe_engine.appmgmt.scaling import DeployTarget
 from dfe_engine.gitops.pins import component_overrides, load_pins
-from dfe_engine.outbound_tls import PUBLIC_REST, exception_config
+from dfe_engine.outbound_tls import PUBLIC_REST
 
 ENGINE_PRODUCT = "dfe-engine"
 RELEASES_CHECK_URL = "https://releases.hyperi.io/api/v1/check"
@@ -44,7 +44,7 @@ def engine_check_config() -> VersionCheckConfig:
     ``version_check.tls.exception`` defaults to ``public-rest`` unless a config layer sets one.
     """
     if scalo_settings.get(TLS_EXCEPTION_KEY, None) is None:
-        scalo_settings.set(TLS_EXCEPTION_KEY, exception_config(PUBLIC_REST))
+        scalo_settings.set(TLS_EXCEPTION_KEY, PUBLIC_REST.to_config())
     return VersionCheckConfig.from_cascade_or(api_url=RELEASES_CHECK_URL)
 
 

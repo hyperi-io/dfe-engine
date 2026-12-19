@@ -56,7 +56,6 @@ from scalo.resilience import (
     ServiceUnavailable,
 )
 
-from ..backoff import jittered_sleep
 from ..outbound_tls import OutboundTls
 from ..settings import GitopsPackSettings, GitopsReadSettings, GitopsWriteSettings
 from .dulwich_auth import (
@@ -450,7 +449,6 @@ class GitopsRepo:
             is_reconnectable=lambda _exc: False,
             reconnect=lambda: None,
             unavailable_exc=GitopsUnavailableError,
-            sleep=jittered_sleep,
         )
         # The window below decides when to open it, so it opens on the first failure told.
         self._write_breaker = CircuitBreaker(

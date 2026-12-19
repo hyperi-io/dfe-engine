@@ -354,7 +354,8 @@ class GoogleAdapter(OIDCGroupAdapter):
         No service account is a refusal, unless one is configured and the secret store
         holding it did not answer.
         """
-        service = await run_blocking(self._get_service)
+        # The login deadline cancels this lookup, so the thread is left behind.
+        service = await run_blocking(self._get_service, abandon_on_cancel=True)
         if service is None:
             if not self._names_a_service_account:
                 return LookupFailure.REFUSED
@@ -363,7 +364,8 @@ class GoogleAdapter(OIDCGroupAdapter):
 
         try:
             raw = await run_blocking(
-                functools.partial(self._fetch_user_groups_sync, service, user_key)
+                functools.partial(self._fetch_user_groups_sync, service, user_key),
+                abandon_on_cancel=True,
             )
         except Exception as exc:
             failure = lookup_failure(exc)
