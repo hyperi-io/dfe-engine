@@ -148,5 +148,6 @@ What each metric reads when the runner is healthy:
 
 - [Hunt-runner scaling](data-plane/hunt-runner-scaling.md): the leases, the schedule table and KEDA.
 - [Hunt schedule smoothing](data-plane/hunt-schedule-smoothing.md).
+- [Hunt runner reliability](deployment/hunt-runner-reliability.md): failed fires, the detection cap and late rows.
 - [How a hunt match reaches a person](data-plane/hunt-match-delivery.md).
 - [Source detections](data-plane/source-detections.md) and [Sigma](data-plane/sigma.md).
