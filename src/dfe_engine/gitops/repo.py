@@ -59,7 +59,12 @@ from scalo.resilience import (
 
 from ..backoff import jittered_sleep
 from ..settings import GitopsPackSettings, GitopsReadSettings, GitopsWriteSettings
-from .dulwich_auth import RedactingErrStream, redact_credentials, scrub_remote_credentials
+from .dulwich_auth import (
+    RedactingErrStream,
+    authed_https_url,
+    redact_credentials,
+    scrub_remote_credentials,
+)
 from .metrics import GitopsMetrics, WriteOp
 
 if TYPE_CHECKING:
@@ -612,23 +617,16 @@ class GitopsRepo:
                     found += _branch_changes(repo, ref, head, tracked, directory)
         return found
 
-    def _splices_credentials(self) -> bool:
-        """True when :meth:`_authed_url` embeds userinfo, so a clone can persist it."""
-        return bool(self._username) and self._repo_url.startswith(("http://", "https://"))
-
     def _authed_url(self) -> str:
-        """Embed HTTPS credentials in the remote URL.
+        """Embed HTTPS credentials in the remote URL whenever a token is set.
 
         dulwich.porcelain clone/push take no username/password kwargs. HTTPS auth
         is carried in the URL. SSH URLs auth via the agent/keys (no creds here).
+        A token with no username goes as the forge token user ``x-access-token``.
         The credentialed URL is supplied per op and never left in ``.git/config``
         -- :meth:`_scrub_remote` rewrites the stored remote back to the bare URL.
         """
-        url = self._repo_url
-        if self._splices_credentials():
-            scheme, rest = url.split("://", 1)
-            return f"{scheme}://{self._username}:{self._token}@{rest}"
-        return url
+        return authed_https_url(self._repo_url, self._username, self._token)
 
     def _remote_op(self, op: Callable[[RedactingErrStream], T]) -> T:
         """Run a dulwich remote op with the URL's credentials kept out of every output.
@@ -818,10 +816,10 @@ class GitopsRepo:
         never needs them. Best-effort: a clone that keeps its credential is a
         hardening miss, not a reason to fail the op.
 
-        The guard is _authed_url's own condition: an empty token still splices
-        ``user:@host``, so gating the scrub on the token left that on disk.
+        Every HTTP(S) remote is scrubbed, so userinfo a clone holds from any
+        earlier credentials goes too.
         """
-        if not self._splices_credentials():
+        if not self._repo_url.startswith(("http://", "https://")):
             return
         try:
             scrub_remote_credentials(self._path, self._repo_url)

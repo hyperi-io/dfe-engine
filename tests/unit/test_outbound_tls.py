@@ -35,6 +35,9 @@ CORP = TlsException("corp-proxy", "the proxy re-signs with P-256", signatures="p
         (OutboundTls(exception=CORP), "https://api.github.com", CORP),
         (OutboundTls(profile=CryptoProfile.PUBLIC_WEB), "https://ghcr.io", None),
         (OutboundTls(profile=CryptoProfile.CNSA2_STRICT), "https://ghcr.io", PUBLIC_REST),
+        (OutboundTls(), "https://abc.us-west-2.aws.clickhouse.cloud:8443", PUBLIC_REST),
+        (OutboundTls(), "https://clickhouse.cloud.example.com", None),
+        (OutboundTls(exception=CORP), "https://abc.aws.clickhouse.cloud", CORP),
     ],
     ids=[
         "github-api",
@@ -46,9 +49,12 @@ CORP = TlsException("corp-proxy", "the proxy re-signs with P-256", signatures="p
         "operator-wins",
         "public-web-takes-it-already",
         "strict-is-left-to-refuse",
+        "clickhouse-cloud",
+        "clickhouse-cloud-lookalike",
+        "clickhouse-operator-wins",
     ],
 )
-def test_public_rest_goes_to_github_and_ghcr_unless_the_operator_chose_otherwise(
+def test_public_rest_goes_to_public_services_unless_the_operator_chose_otherwise(
     posture, url, expected
 ):
     assert posture.for_url(url).exception == expected
