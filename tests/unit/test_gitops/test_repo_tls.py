@@ -97,6 +97,7 @@ def forge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[
             # Both scalo's context and urllib3's default load the system store, which this names.
             monkeypatch.setenv("SSL_CERT_FILE", str(pki.ca_file))
             server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server_context.minimum_version = ssl.TLSVersion.TLSv1_2
             server_context.load_cert_chain(pki.server_cert, pki.server_key)
             bare, branch = _seed(tmp_path)
             server = make_server(
