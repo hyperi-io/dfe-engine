@@ -66,11 +66,7 @@ flowchart LR
 
   due(["<b>Fire due</b>"])
 
-  subgraph workers["Runner workers"]
-    direction TB
-    w1["<b>Worker</b>"]
-    w2["<b>Worker</b>"]
-  end
+  workers["<b>Runner workers</b>"]
 
   lease[("<b>hunt_lease</b>")]
 
@@ -80,13 +76,13 @@ flowchart LR
   watermark[("<b>hunt_watermark</b>")]
 
   due --> workers
-  workers -->|claim| lease
+  workers --> lease
   lease --> run
   run --> results
   run --> watermark
-  watermark -.->|next window| workers
+  watermark -.-> workers
   class lease,results,watermark store
-  class due,w1,w2,run part
+  class due,workers,run part
   classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
   classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
   classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
@@ -98,10 +94,9 @@ flowchart LR
   classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
   classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
   classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
-  style workers fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
-*Figure 1. L4 Detail -- Hunt claim and run. The arrow labelled next window is the next run reading the watermark.* Up: [L3 Components -- Hunt runner](hunt-runner.md).
+*Figure 1. L4 Detail -- Hunt claim and run. The arrow from the watermark back to the workers is the next run reading it, which sets its window.* Up: [L3 Components -- Hunt runner](hunt-runner.md).
 
 `phase_offset` in `src/dfe_engine/hunts/schedule.py` gives each hunt a stable offset inside its interval from a hash of its id, so hunts on one schedule spread out. `latest_fire` names the most recent fire at or before now, and it stays owed until its watermark is written. A global cap limits concurrent runs.
 

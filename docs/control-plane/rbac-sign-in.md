@@ -62,30 +62,25 @@ flowchart LR
   accTitle: L4 Detail -- Identity resolution chain
   accDescr: OIDC headers, a password login and a bearer JWT each bind an account, and the account's groups resolve. An API key resolves the groups the key lists. The groups give the roles, grants and orgs, and the authorisation check allows or denies the action.
 
-  subgraph CREDS["Who is asking"]
-    direction LR
-    hdr["<b>OIDC headers</b>"]
-    login["<b>Password login</b>"]
-    jwt["<b>Bearer JWT</b>"]
-    key["<b>API key</b>"]
-    acct["<b>Account groups</b>"]
-    keyg["<b>Key groups</b>"]
-    hdr --> acct
-    login --> acct
-    jwt --> acct
-    key --> keyg
-  end
-  subgraph DECIDE["What they may do"]
-    direction TB
-    res["<b>Roles, grants and orgs</b>"]
-    authz{"<b>Action allowed?</b>"}
-    allow(["<b>Allowed</b>"])
-    deny(["<b>Denied</b>"])
-    res --> authz
-    authz -->|yes| allow
-    authz -.->|no| deny
-  end
-  CREDS --> DECIDE
+  hdr["<b>OIDC headers</b>"]
+  login["<b>Password login</b>"]
+  jwt["<b>Bearer JWT</b>"]
+  key["<b>API key</b>"]
+  acct["<b>Account groups</b>"]
+  keyg["<b>Key groups</b>"]
+  res["<b>Roles, grants and orgs</b>"]
+  authz{"<b>Action allowed?</b>"}
+  allow(["<b>Allowed</b>"])
+  deny(["<b>Denied</b>"])
+  hdr --> acct
+  login --> acct
+  jwt --> acct
+  key --> keyg
+  acct --> res
+  keyg --> res
+  res --> authz
+  authz -->|yes| allow
+  authz -.->|no| deny
   class authz decision
   class deny error
   class hdr,login,jwt,key,acct,keyg,res,allow part
@@ -100,8 +95,6 @@ flowchart LR
   classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
   classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
   classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
-  style CREDS fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style DECIDE fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
 *Figure 1. L4 Detail -- Identity resolution chain. The arrow to Denied is the refusal.* Up: [rbac.md](rbac.md).

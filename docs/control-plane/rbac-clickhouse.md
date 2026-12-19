@@ -177,26 +177,17 @@ flowchart LR
   accTitle: L4 Detail -- Who reads as whom
   accDescr: A caller without query execute is refused. A caller with a platform grant reads as the platform reader, which sees every org. Any other caller that resolves to exactly one registered org reads as that org's pinned user, and the rest are refused with no_single_org.
 
-  subgraph q1["Execute"]
-    direction TB
-    exec{"<b>query:execute?</b>"}
-    forbid(["<b>403 forbidden</b>"])
-  end
-  subgraph q2["Platform"]
-    direction TB
-    plat{"<b>Platform grant?</b>"}
-    reader(["<b>Platform reader</b>"])
-  end
-  subgraph q3["One org"]
-    direction TB
-    one{"<b>Exactly one org?</b>"}
-    pinned(["<b>Org's pinned user</b>"])
-    nosingle(["<b>403 no_single_org</b>"])
-  end
+  exec{"<b>query:execute?</b>"}
+  forbid(["<b>403 forbidden</b>"])
+  plat{"<b>Platform grant?</b>"}
+  reader(["<b>Platform reader</b>"])
+  one{"<b>Exactly one org?</b>"}
+  pinned(["<b>Org's pinned user</b>"])
+  nosingle(["<b>403 no_single_org</b>"])
 
-  q1 -->|yes| q2
+  exec -->|yes| plat
   exec -.->|no| forbid
-  q2 -->|no| q3
+  plat -->|no| one
   plat -->|yes| reader
   one -->|yes| pinned
   one -.->|no| nosingle
@@ -214,9 +205,6 @@ flowchart LR
   classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
   classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
   classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
-  style q1 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style q2 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style q3 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
 *Figure 2. L4 Detail -- Who reads as whom. Platform reader and Org's pinned user are ClickHouse users, and the two 403 ends are refusals.* Up: [Control plane](README.md).

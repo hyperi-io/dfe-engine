@@ -63,11 +63,13 @@ flowchart LR
   accDescr: The auth files hold accounts, groups, API keys and the role definitions, and the engine reads them to verify passwords and keys and to resolve roles. The secrets backend holds the JWT signing key and the ClickHouse passwords.
 
   subgraph files["Auth files"]
-    direction TB
+    direction LR
     acc[("<b>accounts/</b>")]
     grp[("<b>groups/</b>")]
     keys[("<b>api-keys/</b>")]
     roles[("<b>rbac/roles.yaml</b>")]
+    acc ~~~ grp
+    keys ~~~ roles
   end
 
   sec[("<b>Secrets backend</b>")]

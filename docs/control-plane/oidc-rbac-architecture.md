@@ -105,7 +105,7 @@ flowchart LR
     rp -->|groups| adapt
   end
   subgraph RESOLVE["Roles and orgs"]
-    direction TB
+    direction LR
     files[("<b>Group files</b>")]
     ctrl["<b>Control plane</b><br/><span>roles to actions</span>"]
     data["<b>Data plane</b><br/><span>orgs to rows</span>"]

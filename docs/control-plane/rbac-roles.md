@@ -74,16 +74,18 @@ flowchart LR
   subgraph ctrl["Control plane"]
     direction LR
     subgraph chg["Can change"]
-      direction TB
+      direction LR
       admin["<b>admin</b>"]
       infra_admin["<b>infra_admin</b>"]
       data_analyst["<b>data_analyst</b>"]
       dfe_operator["<b>dfe_operator</b>"]
       ingest_admin["<b>ingest_admin</b>"]
-      admin ~~~ infra_admin ~~~ data_analyst ~~~ dfe_operator ~~~ ingest_admin
+      admin ~~~ infra_admin
+      data_analyst ~~~ dfe_operator
+      ingest_admin
     end
     subgraph ro["Read-only"]
-      direction TB
+      direction LR
       infra_viewer["<b>infra_viewer</b>"]
       data_analyst_viewer["<b>data_analyst_viewer</b>"]
       infra_viewer ~~~ data_analyst_viewer
