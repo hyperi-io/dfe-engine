@@ -514,12 +514,14 @@ def test_push_lands_break_glass_commits_on_the_remote(repo: Path, remote: tuple[
     _break_glass_set(repo, "0")
     with Repo(str(repo)) as r:
         break_glass = r.head()
+    assert "unpushed commits: 1" in _run(repo, ["status"]).output
 
     result = _run(repo, ["push"])
 
     assert result.exit_code == 0, result.output
     assert "pushed to" in result.output
     assert _remote_head(bare, branch) == break_glass
+    assert "unpushed commits: 0" in _run(repo, ["status"]).output
     got = _run(repo, ["get", "helmvars", "receiver-default", "--path", "keda.maxReplicas"])
     assert got.output.strip() == "0"
 

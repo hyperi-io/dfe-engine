@@ -64,7 +64,6 @@ from dfe_engine.gitcrud.commit_policy import (
 )
 from dfe_engine.gitcrud.engine import del_path
 from dfe_engine.gitcrud.log import read_log
-from dfe_engine.gitops.dulwich_auth import authed_https_url
 from dfe_engine.gitops.repo import GitopsDivergedError, GitopsRemoteError, GitopsRepo
 from dfe_engine.manifest import ManifestError
 from dfe_engine.settings import get_settings
@@ -111,6 +110,7 @@ def _build_crud(repo: str | None) -> GitCrud:
         author_email=gs.author_email,
         read=gs.read,
         pack=gs.pack,
+        tls=get_settings().outbound_tls("forge"),
     )
     from dfe_engine.appmgmt import appconfig
 
@@ -272,6 +272,7 @@ def _do_push(repo_path: str) -> None:
         read=gs.read,
         write=gs.write,
         pack=gs.pack,
+        tls=get_settings().outbound_tls("forge"),
     )
     repo.ensure()
     try:
@@ -526,13 +527,22 @@ def _count_unpushed(repo_path: str, gs) -> int | None:
     if not gs.repo_url:
         return None
     try:
-        from dulwich import porcelain
+        from dulwich.objects import ObjectID
         from dulwich.repo import Repo
 
-        result = porcelain.ls_remote(authed_https_url(gs.repo_url, gs.username, gs.token))
-        remote_sha = result.refs.get(f"refs/heads/{gs.branch}".encode())
-        if remote_sha is None:
+        remote = GitopsRepo(
+            local_path=repo_path,
+            repo_url=gs.repo_url,
+            branch=gs.branch,
+            username=gs.username,
+            token=gs.token,
+            read=gs.read,
+            tls=get_settings().outbound_tls("forge"),
+        )
+        remote_head = remote.remote_head()
+        if remote_head is None:
             return None
+        remote_sha = ObjectID(remote_head.encode())
         with Repo(str(repo_path)) as r:
             local = r.head()
             if remote_sha == local:

@@ -19,16 +19,20 @@ from scalo.logger import logger
 from dfe_engine.gitops.metrics import GitopsMetrics
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.governance.seed import SEED_COMMIT_MESSAGE, pending_seed
+from dfe_engine.outbound_tls import OutboundTls
 from dfe_engine.settings import GitopsSettings
 
 from .engine import GitCrud
 
 
-def build_gitcrud(gs: GitopsSettings, metrics_manager: Any | None = None) -> GitCrud | None:
+def build_gitcrud(
+    gs: GitopsSettings, metrics_manager: Any | None = None, *, tls: OutboundTls
+) -> GitCrud | None:
     """Build a GitCrud over the deploy repo, or None if gitops is off/unconfigured.
 
     ``metrics_manager`` is the process's scalo manager, so the clone's counters are
-    served where every other engine metric is. None records nothing.
+    served where every other engine metric is. None records nothing. ``tls`` is the
+    ``forge`` connection's TLS profile and exception, which the deploy repo's HTTPS git handshakes on.
     """
     if not gs.enabled or not gs.local_path:
         return None
@@ -45,6 +49,7 @@ def build_gitcrud(gs: GitopsSettings, metrics_manager: Any | None = None) -> Git
         read=gs.read,
         write=gs.write,
         pack=gs.pack,
+        tls=tls,
     )
     _seed_governance(repo)
     return GitCrud(repo)

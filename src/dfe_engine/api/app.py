@@ -200,7 +200,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     from dfe_engine.gitcrud.factory import build_gitcrud
 
     try:
-        gitcrud = build_gitcrud(settings.gitops, app.state.metrics_manager)
+        gitcrud = build_gitcrud(
+            settings.gitops, app.state.metrics_manager, tls=settings.outbound_tls("forge")
+        )
     except Exception as exc:  # never let gitops setup break app startup
         logger.warning("Governed Ops gitcrud unavailable", error=str(exc))
         gitcrud = None
