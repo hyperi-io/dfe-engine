@@ -27,6 +27,7 @@ from fastapi import (
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 from pydantic.json_schema import SkipJsonSchema
 from scalo.api import (
+    DryRun,
     ListParams,
     ListQuery,
     Page,
@@ -57,6 +58,7 @@ from dfe_engine.api.errors import (
 )
 from dfe_engine.api.review import routing_audit_detail, set_review_headers
 from dfe_engine.api.v1.sources import require_source_readable
+from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.core_resources.yaml_resource_type import (
@@ -105,7 +107,7 @@ from dfe_engine.source.models import (
 from dfe_engine.source.registry import SourceNotFoundError, SourceValidationError
 from dfe_engine.source.type_registry import TypeRegistry
 
-router = APIRouter(prefix="/schemas", tags=["schemas"])
+router = APIRouter(prefix="/schemas", tags=["schemas"], dependencies=[WRITE_TURN])
 
 
 async def _read_upload_capped(upload: UploadFile, *, max_bytes: int, read_chunk_size: int) -> bytes:
@@ -1399,6 +1401,7 @@ def build_schema(
     from dfe_engine.schema.schema_loader import SchemaLoadError
     from dfe_engine.source.type_registry import TypeRegistry
 
+    require_source_readable(request, user, registry, source_name)
     try:
         source = registry.get_source(source_name)
     except SourceNotFoundError:
@@ -2015,7 +2018,7 @@ async def promote_field(
     source_registry: SourceReg,
     schema_registry: SchemaReg,
     ch: ClickHouseClient,
-    dry_run: bool = Query(False, description="Return the proposed diff without committing"),
+    dry_run: DryRun,
 ) -> PromoteFieldResponse:
     """Promote JSON path(s) into dedicated typed columns.
 

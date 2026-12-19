@@ -1404,11 +1404,12 @@ def clickhouse_cloud_start(user: CurrentUser, settings: Settings):
     cloud = settings.clickhouse.cloud
     if not cloud.configured:
         raise ProblemError(503, "ClickHouse Cloud is not configured", code="not_configured")
-    logger.info("CH Cloud start requested via API", actor=getattr(user, "username", "?"))
+    logger.info("CH Cloud start requested via API", actor=user.user_id)
     try:
         st = CloudService(cloud).start()
     except CloudServiceError as exc:
         raise _cloud_error(exc) from exc
+    audit_resource_change(user.user_id, "clickhouse_cloud", st.name, "started", {"state": st.state})
     return CloudServiceStateResponse(
         configured=True, id=st.id, name=st.name, state=st.state, is_running=st.is_running
     )
@@ -1426,11 +1427,12 @@ def clickhouse_cloud_stop(user: CurrentUser, settings: Settings):
     cloud = settings.clickhouse.cloud
     if not cloud.configured:
         raise ProblemError(503, "ClickHouse Cloud is not configured", code="not_configured")
-    logger.info("CH Cloud stop requested via API", actor=getattr(user, "username", "?"))
+    logger.info("CH Cloud stop requested via API", actor=user.user_id)
     try:
         st = CloudService(cloud).stop()
     except CloudServiceError as exc:
         raise _cloud_error(exc) from exc
+    audit_resource_change(user.user_id, "clickhouse_cloud", st.name, "stopped", {"state": st.state})
     return CloudServiceStateResponse(
         configured=True, id=st.id, name=st.name, state=st.state, is_running=st.is_running
     )

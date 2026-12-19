@@ -105,6 +105,16 @@ class TestListingTheBlocks:
         ]
         assert etag == order_etag(RuleOrder())
 
+    @pytest.mark.parametrize("query", ["filter=name=x", "order_by=name"])
+    @pytest.mark.parametrize("path", ["/rules", "/compat-profiles"])
+    def test_a_list_in_its_own_order_takes_no_filter_or_order_by(
+        self, client, admin_headers, wired, path, query
+    ):
+        resp = client.get(f"/api/v1/ingest{path}?{query}", headers=admin_headers)
+
+        assert resp.status_code == 400
+        assert resp.json()["code"] == "unsupported_parameter"
+
     def test_a_viewer_reads_and_cannot_reorder(self, client, viewer_headers, wired):
         assert client.get("/api/v1/ingest/rules", headers=viewer_headers).status_code == 200
         resp = client.post(

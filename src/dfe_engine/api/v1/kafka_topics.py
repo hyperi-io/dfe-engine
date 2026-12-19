@@ -31,7 +31,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
-from scalo.api import ProblemError
+from scalo.api import DryRun, ProblemError
 from scalo.concurrency import run_blocking
 
 from dfe_engine.api.deps import (
@@ -46,6 +46,7 @@ from dfe_engine.api.v1.sources import (
     require_source_readable,
     source_model_is_readable,
 )
+from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.kafka.topics import (
@@ -61,7 +62,7 @@ from dfe_engine.kafka.topics import (
 from dfe_engine.settings import DFESettings
 from dfe_engine.source.registry import SourceNotFoundError
 
-router = APIRouter(prefix="/kafka/topics", tags=["Kafka Topics"])
+router = APIRouter(prefix="/kafka/topics", tags=["Kafka Topics"], dependencies=[WRITE_TURN])
 
 
 class TopicFailure(BaseModel):
@@ -170,7 +171,6 @@ def _specs_in_scope(
 
 
 _SOURCE_QUERY = Query(None, description="Limit to one source's topics; omitted means every source")
-_DRY_RUN_QUERY = Query(False, description="Report what would change without changing it")
 
 
 @router.get(
@@ -216,8 +216,8 @@ async def ensure_source_topics(
     user: CurrentUser,
     registry: SourceReg,
     settings: Settings,
+    dry_run: DryRun,
     source: str | None = _SOURCE_QUERY,
-    dry_run: bool = _DRY_RUN_QUERY,
 ) -> TopicEnsureResponse:
     """Create every topic the sources in scope need and do not have.
 
@@ -249,8 +249,8 @@ async def update_source_topics(
     user: CurrentUser,
     registry: SourceReg,
     settings: Settings,
+    dry_run: DryRun,
     source: str | None = _SOURCE_QUERY,
-    dry_run: bool = _DRY_RUN_QUERY,
 ) -> TopicUpdateResponse:
     """Converge existing topics onto their spec: alter configs, widen partitions.
 
@@ -288,11 +288,11 @@ async def remove_source_topics(
     user: CurrentUser,
     registry: SourceReg,
     settings: Settings,
+    dry_run: DryRun,
     source: str = Query(description="The source whose topics go; never every source at once"),
     confirm: bool = Query(
         False, description="Must be true: the topic's records go with it and do not come back"
     ),
-    dry_run: bool = _DRY_RUN_QUERY,
 ) -> TopicRemoveResponse:
     """Delete one source's topics. DESTRUCTIVE - the records on them are gone.
 

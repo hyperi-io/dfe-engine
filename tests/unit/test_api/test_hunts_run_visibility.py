@@ -16,6 +16,7 @@ import time
 import pytest
 
 from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
+from dfe_engine.settings import DFESettings
 
 pytestmark = pytest.mark.usefixtures("customer_orgs", "certutil_rule")
 
@@ -164,7 +165,7 @@ def coordination(monkeypatch, created_hunt):
 
     def _install(disabled_at: int | None, reason: str = "") -> _CoordinationClient:
         client = _CoordinationClient(created_hunt, disabled_at, reason)
-        monkeypatch.setattr(hunts, "_data_database_client", lambda: (client, "dfe"))
+        monkeypatch.setattr(hunts, "_data_database_client", lambda _settings: (client, "dfe"))
         return client
 
     return _install
@@ -245,7 +246,7 @@ def test_a_save_that_does_not_re_enable_an_auto_disabled_hunt_writes_no_state(
 
 
 def test_a_clear_clickhouse_did_not_take_is_a_503_not_a_quiet_200(
-    client, admin_headers, created_hunt, coordination
+    client, admin_headers, created_hunt, coordination, audit_events
 ):
     ch = coordination(1700000000, "resource_limit:241")
 
@@ -258,6 +259,8 @@ def test_a_clear_clickhouse_did_not_take_is_a_503_not_a_quiet_200(
     )
     assert resp.status_code == 503
     assert resp.json()["code"] == "auto_disable_not_cleared"
+    assert "Connection refused" not in resp.text
+    assert any("Connection refused" in str(event.get("error")) for event in audit_events)
 
 
 def test_a_save_routed_to_a_review_branch_lifts_no_stop(created_hunt, coordination):
@@ -266,9 +269,10 @@ def test_a_save_routed_to_a_review_branch_lifts_no_stop(created_hunt, coordinati
 
     ch = coordination(1700000000, "resource_limit:241")
     routed = WriteOutcome(changed=True, review_required=True, branch="dfe/hunt/x/1")
-    _clear_auto_disable(created_hunt, enabled=True, outcome=routed)
+    settings = DFESettings(env="dev")
+    _clear_auto_disable(settings, created_hunt, enabled=True, outcome=routed)
     assert ch.inserts == []
-    _clear_auto_disable(created_hunt, enabled=True, outcome=WriteOutcome(changed=True))
+    _clear_auto_disable(settings, created_hunt, enabled=True, outcome=WriteOutcome(changed=True))
     assert len(ch.inserts) == 1
 
 

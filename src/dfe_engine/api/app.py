@@ -105,7 +105,6 @@ def _log_rules_without_sources(source_registry: Any) -> None:
 
 def _bootstrap_orgs(app: FastAPI, settings: DFESettings) -> None:
     """Build the org registry and where your org is named, then seed the orgs the settings name."""
-    import os
     from pathlib import Path
 
     from dfe_engine.api.deps import get_hunt_config_registry_optional
@@ -113,7 +112,7 @@ def _bootstrap_orgs(app: FastAPI, settings: DFESettings) -> None:
     from dfe_engine.orgs.registry import OrgRegistry
     from dfe_engine.orgs.seed import seed_orgs
 
-    config_dir = settings.config_dir or os.environ.get("DFE_CONFIG_DIR", "")
+    config_dir = settings.config_dir
     config_root = Path(config_dir) if config_dir else Path("config")
     app.state.org_registry = OrgRegistry(config_root / "orgs")
     app.state.org_registry.home = HomeOrgStore(
@@ -164,7 +163,6 @@ def _keep_bearer_tokens_in_step(app: FastAPI) -> None:
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     """Application lifespan: bootstrap registries on startup, cleanup on shutdown."""
     import asyncio
-    import os
     from pathlib import Path
 
     settings: DFESettings = app.state.settings
@@ -431,7 +429,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
     auth_dir_str = settings.auth.auth_dir
     if not auth_dir_str:
-        config_dir = settings.config_dir or os.environ.get("DFE_CONFIG_DIR", "")
+        config_dir = settings.config_dir
         if config_dir:
             auth_dir_str = str(Path(config_dir) / "auth")
         else:
@@ -800,7 +798,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
     health.set_started()
     health.set_ready()
-    logger.info(f"DFE Engine API started (port={settings.api.port})")
+    logger.info("DFE Engine API started", port=settings.api.port)
     yield
     health.set_ready(False)
     stack_resolution = getattr(app.state, "stack_resolution", None)

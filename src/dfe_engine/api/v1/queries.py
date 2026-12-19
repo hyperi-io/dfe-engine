@@ -28,6 +28,7 @@ from dfe_engine.api.deps import (
     CurrentUser,
     Settings,
     check_action,
+    get_clickhouse_client,
     granted_bound_org,
     live_role_config,
     require_action,
@@ -319,6 +320,7 @@ class CostLeaderboardRow(BaseModel):
 def query_cost_leaderboard(
     query: ListParams,
     user: CurrentUser,
+    settings: Settings,
     feature: str = Query("hunts", description="Attribution feature to rank (e.g. 'hunts')"),
     days: int = Query(7, ge=1, le=365, description="Lookback window in days"),
     limit: int = Query(50, ge=1, le=500, description="Max rows"),
@@ -330,16 +332,10 @@ def query_cost_leaderboard(
     CH wrapper's log_comment attribution feeds - returns [] until it has data.
     """
     from dfe_engine.clickhouse import query_log_archive
-    from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
-    from dfe_engine.settings import get_clickhouse_config, get_settings
 
     try:
-        settings = get_settings()
-        wrapper = ClickHouseManager.get_instance(
-            get_clickhouse_config(settings=settings)
-        ).get_clickhouse_client()
         rows = query_log_archive.cost_leaderboard(
-            wrapper,
+            get_clickhouse_client(settings),
             feature=feature,
             days=days,
             limit=limit,

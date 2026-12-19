@@ -45,8 +45,8 @@ from typing import Annotated, Any, Literal, NamedTuple, NoReturn
 from dfe_schemas.clickhouse import PlatformProbe, ReplicationNotConfiguredError
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from scalo.api import FieldError as ProblemFieldError
 from scalo.api import (
+    DryRun,
     ListParams,
     ListQuery,
     Page,
@@ -56,6 +56,7 @@ from scalo.api import (
     scalo_extra,
     sort_by_order,
 )
+from scalo.api import FieldError as ProblemFieldError
 from scalo.concurrency import run_blocking
 from scalo.logger import logger
 
@@ -120,7 +121,6 @@ from dfe_engine.schema.applier import SchemaApplyError, live_tables
 from dfe_engine.schema.derived_registry import derived_reference_root
 from dfe_engine.schema.lock import SchemaLockBusyError, SchemaLockError, ddl_lease
 from dfe_engine.schema.plan import data_table_names
-from dfe_engine.settings import get_settings
 from dfe_engine.source import catalogue as source_catalogue_module
 from dfe_engine.source.deployment import (
     DeployStatements,
@@ -532,7 +532,7 @@ def reconcile_derived_apps(
                     pushed.append(change.app.application_name)
             done.append(change.describe())
     except (ProblemError, SharedInstanceConflictError) as exc:
-        logger.warning(f"apps not reconciled with the sources: {exc}")
+        logger.warning("apps not reconciled with the sources", error=str(exc))
         # The writes that did land still need their config rendered.
         hints += appconfig.render_and_report(gc, settings)
         return AppsSync(changes=done, error=str(exc), restart_required=_one_per_app(hints))
@@ -571,7 +571,7 @@ def _hard_refresh_pushed(settings: Any, applications: list[str]) -> None:
         applications, tls=settings.outbound_tls("kubernetes")
     )
     if failed:
-        logger.warning(f"Argo CD not asked to refresh: {', '.join(failed)}")
+        logger.warning("Argo CD not asked to refresh", applications=failed)
 
 
 async def _sync_hyperdx_source(
@@ -649,7 +649,7 @@ async def _remove_hyperdx_source(request: Request, name: str) -> None:
     try:
         await remove_source(client, name=name)
     except Exception as exc:
-        logger.warning(f"HyperDX source not removed for '{name}': {exc}")
+        logger.warning("HyperDX source not removed", source=name, error=str(exc))
 
 
 def _resolve_source(name: str, registry: Any) -> Source:
@@ -1933,6 +1933,7 @@ def get_source_version(
     version: str,
     user: CurrentUser,
     registry: SourceReg,
+    settings: Settings,
 ):
     """Get one immutable source version snapshot by id, with build/deploy status."""
     try:
@@ -1945,7 +1946,6 @@ def get_source_version(
             404, f"Version '{version}' not found for source '{name}'", code="not_found"
         )
 
-    settings = get_settings()
     store = SourceDeploymentStore.from_settings(settings)
     deploy_doc = store.load_deploy_document(source.source)
     version_ids = sorted(source.versions.keys())
@@ -1982,6 +1982,7 @@ def get_source_schema_columns(
     user: CurrentUser,
     registry: SourceReg,
     request: Request,
+    settings: Settings,
     query: ListParams,
     version: str | None = Query(
         None,
@@ -2012,7 +2013,7 @@ def get_source_schema_columns(
     if not SchemaBuilderV2.version_snapshot_has_schema_files(snap):
         raise no_schema_error(name, version_id)
 
-    settings = ttl_settings(request, get_settings())
+    settings = ttl_settings(request, settings)
     builder = SchemaBuilderV2(
         TypeRegistry.default(),
         schemas_base_dir=settings.schemas.schemas_dir or None,
@@ -2042,6 +2043,7 @@ def build_source_schema(
     user: CurrentUser,
     registry: SourceReg,
     request: Request,
+    settings: Settings,
     version: str | None = Query(
         None,
         description="Source version id (defaults to deployed_version)",
@@ -2071,7 +2073,7 @@ def build_source_schema(
     if not SchemaBuilderV2.version_snapshot_has_schema_files(snap):
         raise no_schema_error(name, version_id)
 
-    settings = ttl_settings(request, get_settings())
+    settings = ttl_settings(request, settings)
     store = SourceDeploymentStore.from_settings(settings)
     try:
         result, _build_artifact = ensure_build_artifact(
@@ -2117,6 +2119,7 @@ def plan_source_deploy(
     registry: SourceReg,
     ch_client: ClickHouseClient,
     request: Request,
+    settings: Settings,
     version: str | None = Query(
         None,
         description="Source version id (defaults to current working version)",
@@ -2137,7 +2140,7 @@ def plan_source_deploy(
     if not SchemaBuilderV2.version_snapshot_has_schema_files(snap):
         raise no_schema_error(name, version_id)
 
-    settings = ttl_settings(request, get_settings())
+    settings = ttl_settings(request, settings)
     store = SourceDeploymentStore.from_settings(settings)
     # The plan shows the DDL the deploy would apply, so it probes the same server.
     platform = platform_probe(settings, ch_client).platform
@@ -2892,11 +2895,9 @@ async def deploy_source_schema(
     registry: SourceReg,
     settings: Settings,
     request: Request,
+    dry_run: DryRun,
     version: str | None = Query(
         None, description="Source version id (defaults to the source's current version)"
-    ),
-    dry_run: bool = Query(
-        False, description="Plan only: generate + validate the DDL without applying it"
     ),
 ) -> SchemaDeployResult:
     """Plan (``dry_run=true``) or deploy a source version's schema to ClickHouse.
@@ -3212,7 +3213,7 @@ def _apply_source_schema(
         if ch is not None:
             fence_tables(ch._client, database=db)
     except Exception as exc:
-        logger.warning(f"Tenant fence not applied after deploying '{name}': {exc}")
+        logger.warning("Tenant fence not applied after deploying", source=name, error=str(exc))
 
     return _AppliedSchema(
         source, version_id, result, views, applied, db, planned.ttl_change, planned.columns_added
@@ -3227,13 +3228,12 @@ def _apply_source_schema(
         Depends(require_source_in_held_orgs),
     ],
 )
-def get_source(name: str, user: CurrentUser, registry: SourceReg):
+def get_source(name: str, user: CurrentUser, registry: SourceReg, settings: Settings):
     """Get a full source definition by name, including build/deploy per version."""
     try:
         source = registry.get_source(name)
     except SourceNotFoundError:
         raise ProblemError(404, f"Source {name!r} not found", code="not_found") from None
-    settings = get_settings()
     store = SourceDeploymentStore.from_settings(settings)
     return _to_source_detail_response(source, store, settings)
 

@@ -36,13 +36,17 @@ from dfe_engine.api.v1 import (
     apps,
     auth,
     backing_services,
+    derived_schemas,
     gitops,
     governance,
     helm,
     hunts,
+    kafka_topics,
     library,
     lifecycle,
     rules,
+    schemas,
+    sigma,
     sources,
 )
 from dfe_engine.api.write_turn import WRITE_TURN
@@ -470,7 +474,17 @@ def test_no_handler_on_a_deploy_repo_router_runs_its_body_on_the_loop(router):
     assert on_the_loop == []
 
 
-@pytest.mark.parametrize("router", _THREADED_ROUTERS, ids=lambda r: r.prefix)
+# Routers whose writes span several documents or reach the bus, though their handlers stay on the loop.
+_WRITING_ROUTERS = [
+    *_THREADED_ROUTERS,
+    schemas.router,
+    derived_schemas.router,
+    sigma.router,
+    kafka_topics.router,
+]
+
+
+@pytest.mark.parametrize("router", _WRITING_ROUTERS, ids=lambda r: r.prefix)
 def test_a_deploy_repo_router_puts_its_writes_in_turn(router):
     assert WRITE_TURN in router.dependencies
 

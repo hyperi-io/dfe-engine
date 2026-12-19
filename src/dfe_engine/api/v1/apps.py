@@ -74,13 +74,14 @@ from dfe_engine.api.deps import (
     CurrentUser,
     Settings,
     SourceReg,
+    check_action,
     get_source_registry,
     request_tenancy,
     require_action,
 )
 from dfe_engine.api.errors import backend_failure
 from dfe_engine.api.v1.app_contracts import read_contract
-from dfe_engine.api.v1.helm import conflict_error
+from dfe_engine.api.v1.helm import conflict_error, has_override
 from dfe_engine.api.v1.sampler import check_sample_scope, sample_org_scope
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.appmgmt import (
@@ -109,7 +110,6 @@ from dfe_engine.appmgmt import (
     validate,
 )
 from dfe_engine.auth.audit import audit_resource_change
-from dfe_engine.auth.engine import authorize
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.deployment_contract import engine_deployment_contract
 from dfe_engine.gitcrud import ConcurrencyConflictError, GitCrud
@@ -823,9 +823,7 @@ def _require_metrics_read(request: Request, user: Any, service: str) -> None:
     binds to ``service:{service}:metrics:read`` - the per-service action the shipped
     roles already grant to infra_viewer and infra_admin.
     """
-    action = f"service:{service}:metrics:read"
-    if not authorize(user, action, role_config=request.app.state.role_config).allowed:
-        raise ProblemError(403, f"requires {action}", code="forbidden")
+    check_action(request, user, f"service:{service}:metrics:read")
 
 
 def _require_source(request: Request, app: AppInstance) -> None:
@@ -924,9 +922,7 @@ def _enforce(request: Request, user: Any, name: str, doc: dict) -> bool:
     policy = _policy(request)
     if policy is None:
         return False
-    override = authorize(
-        user, "helmvars:override", role_config=request.app.state.role_config
-    ).allowed
+    override = has_override(request, user, _CLASS)
     try:
         return policy.enforce_document(_CLASS, name, stored, doc, override=override)
     except ProtectedVarError as exc:
@@ -1785,9 +1781,7 @@ def _require_library_read(request: Request, user: Any) -> None:
     Linking resolves content out of the library, which is a different resource
     from the overlay the resolved content lands in.
     """
-    action = f"{links.LIBRARY_CLASS}:read"
-    if not authorize(user, action, role_config=request.app.state.role_config).allowed:
-        raise ProblemError(403, f"requires {action}", code="forbidden")
+    check_action(request, user, f"{links.LIBRARY_CLASS}:read")
 
 
 def _link_model(link: links.Link) -> LinkModel:
@@ -2323,9 +2317,7 @@ def _require_dry_run(request: Request, user: Any) -> None:
     It executes caller-supplied code, which is a strictly higher privilege than
     anything else on this router.
     """
-    action = scopes_dict["dryrun_execute"]
-    if not authorize(user, action, role_config=request.app.state.role_config).allowed:
-        raise ProblemError(403, f"requires {action}", code="forbidden")
+    check_action(request, user, scopes_dict["dryrun_execute"])
 
 
 def _require_sampler_read(request: Request, user: Any) -> None:
@@ -2334,9 +2326,7 @@ def _require_sampler_read(request: Request, user: Any) -> None:
     A dry run returns real events, so it must not become a way to read rows the
     caller could not have sampled directly.
     """
-    action = scopes_dict["sampler_read"]
-    if not authorize(user, action, role_config=request.app.state.role_config).allowed:
-        raise ProblemError(403, f"requires {action}", code="forbidden")
+    check_action(request, user, scopes_dict["sampler_read"])
 
 
 async def _sample_events(
