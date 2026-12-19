@@ -250,6 +250,10 @@ Protocol surface: token issue, OIDC or SCIM (RFC 7644) fixes its shape.
 | `GET /api/v1/auth/oidc/{provider}/login` | `GET /api/v1/auth/oidc/{provider}/login` | `auth.oidc.login.list` | `dfe auth oidc login list` | - | frozen | ui 3, infra 1 |  |
 | `GET /api/v1/auth/permissions` | `GET /api/v1/auth/permissions` | `auth.permissions.list` | `dfe auth permissions list` | - | frozen | ui 2 |  |
 | `POST /api/v1/auth/reauth` | `POST /api/v1/auth/reauth` | `auth.reauth` | `dfe auth reauth` | - | frozen | 0 |  |
+| `POST /api/v1/auth/recovery/admin` | `POST /api/v1/auth/recovery/admin` | `auth.recovery.admin` | `dfe auth recovery admin` | - | frozen | 0 |  |
+| `POST /api/v1/auth/recovery/login` | `POST /api/v1/auth/recovery/login` | `auth.recovery.login` | `dfe auth recovery login` | - | frozen | 0 |  |
+| `GET /api/v1/auth/recovery/tokens` | `GET /api/v1/auth/recovery/tokens` | `auth.recovery.token-status` | `dfe auth recovery tokens` | - | frozen | 0 |  |
+| `POST /api/v1/auth/recovery/tokens` | `POST /api/v1/auth/recovery/tokens` | `auth.recovery.issue-tokens` | `dfe auth recovery tokens` | - | frozen | 0 |  |
 | `POST /api/v1/auth/refresh` | `POST /api/v1/auth/refresh` | `auth.refresh` | `dfe auth refresh` | - | frozen | ui 5 |  |
 | `GET /api/v1/auth/setup-status` | `GET /api/v1/auth/setup-status` | `auth.setup-status.list` | `dfe auth setup-status list` | - | frozen | ui 4, infra 5, docker 3 |  |
 | `POST /api/v1/auth/setup/retire-admin` | `POST /api/v1/auth/setup/retire-admin` | `auth.setup.retire-admin` | `dfe auth setup retire-admin` | - | frozen | docker 1 |  |
@@ -268,17 +272,6 @@ Protocol surface: token issue, OIDC or SCIM (RFC 7644) fixes its shape.
 | `GET /api/v1/scim/v2/Users/{user_id}` | `GET /api/v1/scim/v2/Users/{user_id}` | `scim.v2.users.get` | `dfe scim v2 users get` | - | frozen | 0 |  |
 | `PATCH /api/v1/scim/v2/Users/{user_id}` | `PATCH /api/v1/scim/v2/Users/{user_id}` | `scim.v2.users.update` | `dfe scim v2 users update` | - | frozen | 0 |  |
 | `PUT /api/v1/scim/v2/Users/{user_id}` | `PUT /api/v1/scim/v2/Users/{user_id}` | `scim.v2.users.apply` | `dfe scim v2 users apply` | - | frozen | 0 |  |
-
-## Frozen: recovery
-
-Recovery: the token sign-in, the one admin a recovery session may make, and the token set.
-
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `POST /api/v1/auth/recovery/admin` | `POST /api/v1/auth/recovery/admin` | `auth.recovery.admin` | `dfe auth recovery admin` | - | frozen | 0 |  |
-| `POST /api/v1/auth/recovery/login` | `POST /api/v1/auth/recovery/login` | `auth.recovery.login` | `dfe auth recovery login` | - | frozen | 0 |  |
-| `GET /api/v1/auth/recovery/tokens` | `GET /api/v1/auth/recovery/tokens` | `auth.recovery.token-status` | `dfe auth recovery tokens` | - | frozen | 0 |  |
-| `POST /api/v1/auth/recovery/tokens` | `POST /api/v1/auth/recovery/tokens` | `auth.recovery.issue-tokens` | `dfe auth recovery tokens` | - | frozen | 0 |  |
 
 ## Frozen: sigma
 
