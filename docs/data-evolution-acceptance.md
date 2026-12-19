@@ -12,7 +12,7 @@ A step marked `live` is one test in
 its number in the test name.
 
 <details>
-<summary>The 16 acceptance steps, by stage</summary>
+<summary>The acceptance steps, by stage</summary>
 
 Each step, the stage it belongs to, what it proves and whether a test covers it:
 
@@ -24,7 +24,7 @@ Each step, the stage it belongs to, what it proves and whether a test covers it:
 | 1.2 | 1 | A meta schema exports and re-imports | live, part |
 | 1.3 | 1 | A field seen in `_json` promotes to a column | live |
 | 2.1 | 2 | A source declares a `key=value` routing condition | live |
-| 2.2 | 2 | Routing renders, reloads in place, and records follow it | live, part |
+| 2.2 | 2 | Deploy renders routing, receiver reloads, records follow | live, part |
 | 2.3 | 2 | Records land in the source's OWN table, columns filled | live |
 | 2.4 | 2 | A derived schema selects a subset with per-field indexes | live |
 | 2.5 | 2 | Deploying it routes the feed to the narrower table | live |
@@ -40,9 +40,9 @@ Each step, the stage it belongs to, what it proves and whether a test covers it:
 What the table shortens, by stage:
 
 - Stage 0: the 0.2 query is `fred.nerk.frog`.
-- Stage 1: the 1.1 meta schema is pre-supplied, and 1.2 re-imports under a second path in the same deployment.
-- Stage 2: in 2.2 the receiver reloads the routing in place and records route by it. In 2.3 dfe-loader fills the typed columns rather than leaving them in `_json`. 2.4 sets an index type per selected field, or none, or keeps the base column's, and 2.6 adds and drops the index with no rebuild. 2.7 has no step of its own, and 2.8 covers it.
-- Stage 3: in 3.1 the columns still EXIST on the table, and in 3.3 the decision is reversible.
+- Stage 1: the 1.1 meta schema is pre-supplied.
+- Stage 2: in 2.2 the receiver reloads the routing in place and records route by it. In 2.3 dfe-loader fills the typed columns rather than leaving them in `_json`. 2.4 sets an index type per selected field, or none, or keeps the base column's. 2.6 adds and drops the index with no rebuild.
+- Stage 3: in 3.1 the columns still EXIST on the table. In 3.3 the decision is reversible.
 
 ## Reading a step
 
