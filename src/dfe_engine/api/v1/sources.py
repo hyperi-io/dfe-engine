@@ -2780,6 +2780,9 @@ def merged_deletes(registry: Any, store: SourceDeploymentStore) -> list[tuple[st
     """
     # A definition that fails to parse is still on main, so its topics stay.
     on_main = set(registry.stored_names())
+    # Main always stores the core sources, so an empty listing is a main not read.
+    if not on_main:
+        return []
     gone: list[tuple[str, list[str]]] = []
     for path in sorted(store.deploys_dir.glob("*.yaml")):
         name = path.stem

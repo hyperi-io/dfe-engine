@@ -515,6 +515,19 @@ class TestAMergedDeleteFinishesTheDelete:
         # The shared landing topic its deploy also ensured is never one it deletes.
         assert landing_topic("main") not in own
 
+    def test_a_main_that_lists_no_source_deletes_nothing(
+        self, client, app, admin_headers, tmp_path, monkeypatch
+    ):
+        # An unread main lists no source at all, core ones included.
+        from dfe_engine.api.v1.sources import merged_deletes
+
+        registry, store, _own = self._deployed_then_merged_away(
+            client, app, admin_headers, tmp_path
+        )
+        monkeypatch.setattr(registry, "stored_names", list)
+
+        assert merged_deletes(registry, store) == []
+
     def test_the_converge_takes_down_topics_search_view_and_records(
         self, client, app, admin_headers, tmp_path, monkeypatch
     ):
