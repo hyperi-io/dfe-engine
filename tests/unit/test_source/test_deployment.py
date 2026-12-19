@@ -95,6 +95,32 @@ class TestSourceDeploymentStore:
         assert store.load_build("syslog", "2.0.0") is None
         assert not (tmp_path / "builds" / "syslog.yaml").is_file()
 
+    def test_deleting_the_current_build_falls_back_to_the_highest_version(self, tmp_path: Path):
+        # 1.10.0 sorts below 1.9.0 as a string, so a string sort picked the older build.
+        store = SourceDeploymentStore(
+            builds_dir=tmp_path / "builds",
+            plans_dir=tmp_path / "plans",
+            deploys_dir=tmp_path / "deploys",
+        )
+        ids = ["1.2.0", "1.9.0", "1.10.0", "2.0.0"]
+        source = Source.model_validate(
+            {
+                "source": "syslog",
+                "match": {"field": "f", "value": "v"},
+                "current": "2.0.0",
+                "versions": {vid: {"date_time": "2026-01-01"} for vid in ids},
+            }
+        )
+        for vid in ids:
+            result = SchemaBuildResult(
+                source_name="syslog", columns=[], create_table_ddl="CREATE TABLE t"
+            )
+            store.save_build(artifact_from_build(result, version=vid), source)
+
+        assert store.delete_build("syslog", "2.0.0", source=source) is True
+        doc = yaml_load(tmp_path / "builds" / "syslog.yaml")
+        assert doc["current"] == "1.10.0"
+
     def test_previous_deployed_version_ids_excludes_live(self):
         source = Source.model_validate(
             {
@@ -185,6 +211,21 @@ class TestSourceDeploymentStore:
         assert loaded is not None
         assert loaded.statements == ["SELECT 1"]
         assert (tmp_path / "plans" / "evt.yaml").is_file()
+
+    def test_legacy_files_pick_the_highest_version_not_the_last_string(self, tmp_path: Path):
+        store = SourceDeploymentStore(
+            builds_dir=tmp_path / "builds",
+            plans_dir=tmp_path / "plans",
+            deploys_dir=tmp_path / "deploys",
+        )
+        legacy = tmp_path / "plans" / "evt"
+        legacy.mkdir(parents=True)
+        for vid in ("1.9.0", "1.10.0"):
+            plan = {"version": vid, "planned_at": "2026-01-01T00:00:00+00:00", "ready": True}
+            yaml_dump(plan, legacy / f"{vid}.yaml")
+
+        assert store.load_plan("evt", "1.9.0") is not None
+        assert yaml_load(tmp_path / "plans" / "evt.yaml")["current"] == "1.10.0"
 
     @pytest.mark.parametrize("name", ["../outside", "nested/outside", "/outside", ""])
     def test_a_name_that_is_not_a_source_label_reads_and_removes_nothing(

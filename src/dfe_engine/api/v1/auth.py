@@ -561,7 +561,7 @@ def get_setup_status(request: Request) -> SetupStatus:
     The exception is the name and display name of each enabled OIDC provider,
     which stay (no configuration) because the login screen needs to know which
     IdPs to offer and what to call them. Accounts are never returned. The
-    ``first_user`` step reports whether a real (non break-glass) user exists.
+    ``first_user`` step reports whether a real system admin of the deployment's own exists.
     """
     return evaluate_initial_setup(request)
 

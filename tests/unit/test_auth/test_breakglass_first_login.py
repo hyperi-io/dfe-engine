@@ -672,11 +672,27 @@ class TestAnotherAdminExists:
 
         assert admin_retirement.another_admin_exists(store, groups, "admin", bindings={}) is True
 
-    def test_other_usable_admin_counts_the_seeded_pair(self, tmp_path: Path, crud):
-        """Delete's floor: bootstrap admin and breakglass count when they can sign in."""
+    def test_other_usable_admin_never_counts_breakglass(self, tmp_path: Path, crud):
+        """The floor is a normal sign-in path: break-glass alone does not hold it."""
         store, groups = self._stores(tmp_path, crud)
         store.create("alice", MINTED_SEED, groups=["dfe-admins"])
         groups.add_member("dfe-admins", "alice")
+
+        assert store.get("breakglass").enabled is True
+        assert (
+            admin_retirement.other_usable_admin_exists(
+                store, groups, bindings={}, excluding="alice"
+            )
+            is False
+        )
+
+    def test_other_usable_admin_counts_the_bootstrap_admin_once_it_can_sign_in(
+        self, tmp_path: Path, crud
+    ):
+        store, groups = self._stores(tmp_path, crud)
+        store.create("alice", MINTED_SEED, groups=["dfe-admins"])
+        groups.add_member("dfe-admins", "alice")
+        store.reset_password("admin", MINTED_SEED)
 
         assert (
             admin_retirement.other_usable_admin_exists(
@@ -748,6 +764,58 @@ class TestAnotherAdminExists:
         )
         assert admin_retirement.locks_out_last_admin_by_member_removals(
             store, groups, bindings={}, group_name="dfe-admins", removed=["alice", "bob"]
+        )
+
+    def test_breakglass_never_holds_the_floor_for_a_disable(self, tmp_path: Path, crud):
+        store, groups = self._stores(tmp_path, crud)
+        store.create("alice", MINTED_SEED, groups=["dfe-admins"])
+        groups.add_member("dfe-admins", "alice")
+        alice = store.get("alice")
+
+        assert admin_retirement.locks_out_last_admin(
+            alice, store, groups, bindings={}, enabled=False
+        )
+        assert not admin_retirement.locks_out_last_admin(
+            store.get("breakglass"), store, groups, bindings={}, enabled=False
+        )
+
+    @pytest.mark.parametrize(
+        ("roles", "refused"),
+        [
+            pytest.param(["viewer"], True, id="admin-role-removed"),
+            pytest.param(["admin", "viewer"], False, id="admin-role-kept"),
+        ],
+    )
+    def test_locks_out_last_admin_by_group_change(
+        self, tmp_path: Path, crud, roles: list[str], refused: bool
+    ):
+        store, groups = self._stores(tmp_path, crud)
+        groups.create("ops-admins", ["admin"], members=["alice"])
+        store.create("alice", MINTED_SEED, groups=["ops-admins"])
+        after = groups.get("ops-admins").model_copy(update={"roles": roles})
+
+        assert (
+            admin_retirement.locks_out_last_admin_by_group_change(
+                store, groups, bindings={}, group_name="ops-admins", after=after
+            )
+            is refused
+        )
+        assert admin_retirement.locks_out_last_admin_by_group_change(
+            store, groups, bindings={}, group_name="ops-admins", after=None
+        )
+
+    def test_a_group_change_with_no_admin_to_strand_is_not_refused(self, tmp_path: Path, crud):
+        """Fresh deployment: only the seeded pair, the admin still on its issued password."""
+        store, groups = self._stores(tmp_path, crud)
+        groups.create("ops-admins", ["admin"], members=["alice"])
+        store.create("alice", MINTED_SEED, groups=["ops-admins"])
+        store.update("alice", enabled=False)
+
+        assert not admin_retirement.locks_out_last_admin_by_group_change(
+            store, groups, bindings={}, group_name="ops-admins", after=None
+        )
+        assert not admin_retirement.locks_out_last_admin_by_member_removals(
+            store, groups, bindings={}, group_name="dfe-admins", removed=["admin"]
         )
 
     def test_an_admin_group_named_only_in_the_account_record_does_not_count(

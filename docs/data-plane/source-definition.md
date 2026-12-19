@@ -15,6 +15,9 @@ the standard views they expose. What a Source IS lives in
 
 ## A full source
 
+<details>
+<summary>The full source YAML, <code>sources/filebeat.yaml</code></summary>
+
 ```yaml
 # Example: sources/filebeat.yaml
 source: filebeat                        # The _source label -- immutable identifier
@@ -146,6 +149,8 @@ schema:
                                         # The Replicated prefix is added at DDL time
 ```
 
+</details>
+
 `match.field` is a dotted path into the record as it arrives, which is what the
 receiver's router splits on. It is not a ClickHouse column reference: a
 `_json.` prefix would be read as a first path segment that no payload has.
@@ -209,6 +214,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -232,6 +239,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -303,12 +311,17 @@ full type system, the primitive-to-ClickHouse mapping and the use cases are in
 [schema.md](schema.md).
 
 | Source event | Schema action |
-|-------------|---------------|
+| --- | --- |
 | created / active | `CREATE TABLE IF NOT EXISTS` (idempotent) |
-| schema YAML updated | the schema applier (`src/dfe_engine/schema/applier.py`) adds the columns the table lacks with their indexes, and moves its TTL |
-| dormant | none -- the table is retained, pre-positioned for reactivation |
-| disabled | none -- routing and transforms turn off, the table and its data stay |
-| deleted | none -- the table is retained. Drop it by hand if the data is not wanted |
+| schema YAML updated | the schema applier adds columns and moves the TTL |
+| dormant | none, the table is retained |
+| disabled | none, routing and transforms turn off |
+| deleted | none, the table is retained |
+
+- schema YAML updated: the schema applier (`src/dfe_engine/schema/applier.py`) adds the columns the table lacks with their indexes and moves its TTL.
+- dormant: the table is retained, pre-positioned for reactivation.
+- disabled: routing and transforms turn off. The table and its data stay.
+- deleted: the table is retained. Drop it by hand if the data is not wanted.
 
 Migrating off Elastic starts from the index template rather than from nothing:
 the converter maps Elastic types to primitives and analyzers to use cases and
@@ -317,20 +330,32 @@ emits the schema YAML, which the source then names. The mapping table is in
 
 ## What a write is validated against
 
+The table names each thing a write is validated against and the rule in brief. The fetcher rules and the flow, transform, catalogue and schema rules have their own sections below. The label rule is `_SOURCE_PATTERN` in `src/dfe_engine/source/models.py`.
+
 | What | Rule |
-|---|---|
-| `_source` label | unique, and `[a-z]([a-z0-9-]*[a-z0-9])?` up to 40 chars |
-| match rule | no conflict across non-disabled sources (an identical match or `when`). A dormant source HOLDS its match, only disabling releases it |
-| match and `when` | compile to rows scalo.rules accepts under the receiver's [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) Fast profile, at most 32 of them, else 422 `invalid_rule` with each problem's field and span. `always` only on the reserved `main` source |
-| compatibility profiles | each binding names a stored profile, a version it publishes and only opt-in rows it offers, one version of a profile per deployment, and every alias is unique per profile across non-disabled sources (409 `alias_conflict`) |
-| fetcher route | must not name its own source, and compares one field with `equals` |
-| fetcher connector type | one type per source, however many connections it polls. The refusal names the source and the types |
-| flow | runnable here: the deployment offers the transport, and every app in the flow carries it |
-| transform | engine must be one the app manifest catalogues (`vrl`, `vector`, `elastic`) |
-| transform mode and detect | `mode` and `detect` only for an app whose manifest declares `mode_path` and `detect_path` (`elastic`). `detect` only with `mode: agentless`, which takes no `variant`. `detect.fallback` is required when `unmatched` is `fallback` and refused otherwise, and `candidates` holds distinct non-blank names |
-| transform conf | `conf` only for an app whose manifest declares `conf_path` (`elastic`), at most 16 KiB serialised and 16 levels deep, with no key named `secret`, `password`, `token`, `api_key` or `client_secret` at any depth. The app refuses, at start, a key its variant never reads |
-| catalogue entry | the intake must be one the entry arrives by, the variant one it compiles to and not one a mounted contract of the deployed transform leaves out (409 `missing_variant`), and the source name a legal label |
-| schema | files exist and pass `SchemaBuilderV2` validation, and carry `_source` as a column (injected if missing) |
+| --- | --- |
+| `_source` label | Unique, a valid label, up to 40 chars |
+| match rule | No conflict across non-disabled sources |
+| match and `when` | Compile under the receiver's CEL Fast profile |
+| compatibility profiles | Each binding names a stored profile |
+| fetcher route | Must not name its own source |
+| fetcher connector type | One type per source |
+| flow | Runnable here |
+| transform | Engine is one the app manifest catalogues |
+| transform mode and detect | Only for an app that declares them |
+| transform conf | Only for an app that declares `conf_path` |
+| catalogue entry | Intake, variant and source name are legal |
+| schema | Files exist and pass `SchemaBuilderV2` validation |
+
+- `_source` label: unique and up to 40 chars. It starts with a lowercase letter, ends with a lowercase letter or digit and holds only lowercase letters, digits and hyphens.
+- match rule: no conflict across non-disabled sources (an identical match or `when`). A dormant source HOLDS its match, only disabling releases it.
+- match and `when`: compile to rows scalo.rules accepts under the receiver's [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) Fast profile, at most 32 of them, else 422 `invalid_rule` with each problem's field and span. `always` only on the reserved `main` source.
+- compatibility profiles: each binding names a stored profile, a version it publishes and only opt-in rows it offers. There is one version of a profile per deployment and every alias is unique per profile across non-disabled sources (409 `alias_conflict`).
+
+## Fetcher write rules
+
+- fetcher route: must not name its own source and compares one field with `equals`.
+- fetcher connector type: one type per source, however many connections it polls. The refusal names the source and the types.
 
 The connector-type rule is the source-schema alignment, enforced: one source is
 one schema, so it is one type, and the many connections of that type - accounts,
@@ -339,3 +364,12 @@ tenants, regions, each with its own credential - all land in the one table.
 turns the enforcement off for a deployment that knowingly wants a mixed fetcher,
 and past that dial there is no suite support, no schema alignment,
 and dfe-fetcher's own many-to-many semantics apply to what lands in the table.
+
+## Flow, transform, catalogue and schema write rules
+
+- flow: runnable here, meaning the deployment offers the transport and every app in the flow carries it.
+- transform: the engine must be one the app manifest catalogues (`vrl`, `vector`, `elastic`).
+- transform mode and detect: `mode` and `detect` only for an app whose manifest declares `mode_path` and `detect_path` (`elastic`). `detect` only with `mode: agentless`, which takes no `variant`. `detect.fallback` is required when `unmatched` is `fallback` and refused otherwise. `candidates` holds distinct non-blank names.
+- transform conf: `conf` only for an app whose manifest declares `conf_path` (`elastic`), at most 16 KiB serialised and 16 levels deep, with no key named `secret`, `password`, `token`, `api_key` or `client_secret` at any depth. The app refuses, at start, a key its variant never reads.
+- catalogue entry: the intake must be one the entry arrives by. The variant must be one it compiles to and not one a mounted contract of the deployed transform leaves out (refused as `missing_variant`). The source name must be a legal label.
+- schema: files exist and pass `SchemaBuilderV2` validation and carry `_source` as a column (injected if missing).

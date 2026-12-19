@@ -22,6 +22,7 @@ The same token must not survive on disk either: ``porcelain.clone`` persists the
 it cloned from into ``.git/config``, so the clone is scrubbed back to the bare URL.
 """
 
+import base64
 import threading
 from pathlib import Path
 from wsgiref.simple_server import WSGIRequestHandler, make_server
@@ -57,12 +58,12 @@ def logged_debug(monkeypatch):
     return lines
 
 
-@pytest.fixture
-def git_http_remote(tmp_path: Path):
-    """A real git-over-HTTP remote on loopback, seeded with one commit.
+def _serve_remote(tmp_path: Path, wrap=None):
+    """Serve a bare repo seeded with one commit over git-over-HTTP on loopback.
 
     Yields ``(url, branch)``. The seed goes in over the local path so the fixture
-    itself never pushes over HTTP - only the code under test does.
+    itself never pushes over HTTP - only the code under test does. ``wrap`` takes the
+    WSGI app and returns the one served.
     """
     bare = tmp_path / "remote.git"
     porcelain.init(str(bare), bare=True)
@@ -76,13 +77,42 @@ def git_http_remote(tmp_path: Path):
     porcelain.push(str(seed), str(bare), f"refs/heads/{branch}".encode())
 
     app = make_wsgi_chain(DictBackend({"/": Repo(str(bare))}))
-    server = make_server("127.0.0.1", 0, app, handler_class=_QuietHandler)
+    server = make_server("127.0.0.1", 0, wrap(app) if wrap else app, handler_class=_QuietHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
         yield f"http://127.0.0.1:{server.server_port}/", branch
     finally:
         stop_server(server, thread)
+
+
+@pytest.fixture
+def git_http_remote(tmp_path: Path):
+    """A real git-over-HTTP remote on loopback, seeded with one commit."""
+    yield from _serve_remote(tmp_path)
+
+
+@pytest.fixture
+def git_http_remote_with_token_auth(tmp_path: Path):
+    """The same remote behind basic auth that takes only the forge token user and ``_TOKEN``.
+
+    Yields ``(url, branch)``. A request with any other Authorization, or none, gets a 401.
+    """
+    expected = "Basic " + base64.b64encode(f"x-access-token:{_TOKEN}".encode()).decode()
+
+    def requiring_token(app):
+        def guarded(environ, start_response):
+            if environ.get("HTTP_AUTHORIZATION") != expected:
+                start_response(
+                    "401 Unauthorized",
+                    [("WWW-Authenticate", 'Basic realm="deploy"'), ("Content-Length", "0")],
+                )
+                return [b""]
+            return app(environ, start_response)
+
+        return guarded
+
+    yield from _serve_remote(tmp_path, requiring_token)
 
 
 def test_the_dulwich_success_line_loses_its_credentials():
@@ -190,6 +220,22 @@ def test_a_real_credentialed_push_keeps_the_token_out_of_every_stream(
     assert _TOKEN not in captured.out + captured.err
 
 
+def test_a_token_with_no_username_pushes_as_the_forge_token_user(
+    tmp_path: Path, git_http_remote_with_token_auth
+):
+    """gitops.username defaults to empty, so a token-only config is the common one."""
+    url, branch = git_http_remote_with_token_auth
+    work = tmp_path / "work"
+    repo = GitopsRepo(
+        local_path=str(work), repo_url=url, branch=branch, push=True, username="", token=_TOKEN
+    )
+    repo.ensure()
+    result = repo.publish({"deploy/values.yaml": "replicas: 1\n"}, message="publish me")
+
+    assert result.pushed is True
+    assert _TOKEN not in (work / ".git" / "config").read_text(encoding="utf-8")
+
+
 def test_the_clone_does_not_keep_the_token_in_git_config(tmp_path: Path, git_http_remote):
     """porcelain.clone persists the URL it cloned from. The scrub takes the creds back out.
 
@@ -237,11 +283,7 @@ def test_reusing_an_existing_clone_rescrubs_the_stored_credentials(tmp_path: Pat
 
 
 def test_an_empty_token_still_scrubs_the_userinfo_off_disk(tmp_path: Path, git_http_remote):
-    """The scrub guard has to match _authed_url's, which splices on the USERNAME.
-
-    A username with no token still produced ``http://dfe-admin:@host``, and gating
-    the scrub on the token instead left that userinfo in ``.git/config``.
-    """
+    """A clone holding userinfo from earlier credentials is scrubbed with no token set."""
     url, branch = git_http_remote
     work = tmp_path / "work"
     porcelain.clone(f"http://{_USER}:@{url.removeprefix('http://')}", str(work))

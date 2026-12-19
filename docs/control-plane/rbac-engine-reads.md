@@ -12,7 +12,7 @@ The sampler, `/operations`, `sample-rows` and `json-paths` accept that action at
 
 ## Source reads
 
-`GET /api/v1/sources` and every other source read (`/sources/{name}`, `/columns`, `/flow`, `/signals`, `/export`, `/versions/{version}`, `/catalogue`, `/catalogue-tags`, `/engines`) accept `source:read` at system scope or at one of the caller's orgs. A source definition is shared by every org, so every such caller lists those. A fetcher source belongs to the org it names (none when it names none, so only a caller reading every org lists it), so a caller without a platform grant lists the fetcher sources of its held orgs and no others. A read by name of a fetcher source bound to an org the caller does not hold gets a 403 `org_not_granted`, and a caller with no `source:read` at system scope or in any org gets the 403.
+`GET /api/v1/sources` and every other source read (`/sources/{name}`, `/columns`, `/flow`, `/signals`, `/export`, `/versions/{version}`, `/catalogue`, `/catalogue-tags`, `/engines`, `/reserved-names`) accept `source:read` at system scope or at one of the caller's orgs. A source definition is shared by every org, so every such caller lists those. A fetcher source belongs to the org it names (none when it names none, so only a caller reading every org lists it), so a caller without a platform grant lists the fetcher sources of its held orgs and no others. A read by name of a fetcher source bound to an org the caller does not hold gets a 403 `org_not_granted`, and a caller with no `source:read` at system scope or in any org gets the 403.
 
 The same rule covers `GET /schemas/{source}/columns`, `GET /kafka/topics` (a held caller sees the topics of the sources it may read) and `GET /ingest/rules` (a held caller sees the blocks of those sources). `GET /ingest/compat` and `/ingest/compat-profiles` are the deployment's bindings and profiles, shared by every source, so any `source:read` holder reads them. `GET /hyperdx/sources` lists every org's dfe-hyperdx team, so it needs `source:read` at system scope and turns away a caller held to its orgs.
 
@@ -24,7 +24,7 @@ A listed database holds shared reference data and no org's rows. The runner will
 
 ## Usage reads
 
-`GET /api/v1/usage` and `GET /api/v1/usage/overview` read the usage rollup (`usage_daily` and `usage_minute`) and need `usage:read` at system scope or at the scope of one of the caller's orgs ([rbac.md](rbac.md#23-permission-taxonomy)). The deciding step is the one the other reads use: whether the caller's grant reads every org for `usage:read` (`api/deps.py::reads_every_org`).
+`GET /api/v1/usage` and `GET /api/v1/usage/overview` read the usage rollup (`usage_daily` and `usage_minute`) and need `usage:read` at system scope or at the scope of one of the caller's orgs ([section 2.3](rbac-roles.md#23-permission-taxonomy)). The deciding step is the one the other reads use: whether the caller's grant reads every org for `usage:read` (`api/deps.py::reads_every_org`).
 
 A caller with a grant that reads every org sees the deployment-wide rows, and may name any registered org with `org`. It can read all four metrics. An unregistered org answers `422 unknown_org`, and an org given for `cores_deployed` or `node_cores` answers `422 not_per_org`, because those two are counted for the deployment.
 

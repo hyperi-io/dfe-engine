@@ -7,15 +7,14 @@ The DFE control plane: an API and CLI that turn operator changes into git commit
 
 ## What it does
 
-- Sources are defined once. The receiver's and loader's routing is compiled from them, so no app has hand-written routing.
-- Every config change is a commit in the deployment's git repo, and Argo CD applies it, so the audit log is the git history. The engine applies ClickHouse DDL and keeps its auth state and secrets itself.
-- The dfe-schemas manifest is applied at boot: the core ClickHouse objects, the Kafka bootstrap topics, and each source's table when that source is deployed.
-- Sampling of a source's ClickHouse table or Kafka topic, where the default `smart` mode and the `anomaly` mode run logreducer for a representative view.
-- A hunt runner spreads scheduled hunts across their interval and coordinates through ClickHouse alone.
-- OIDC login, SCIM 2.0 provisioning for accounts and groups, and scoped RBAC.
-- The `dfe` CLI, generated from the API's OpenAPI spec.
+- Sources are defined once and the receiver's and loader's [routing compiles from them](docs/data-plane/source-routing.md).
+- With GitOps on, each change is a commit: git history is the [audit log](docs/control-plane/gitops-commit-standard.md).
+- Sampling a table or topic: `smart` (default) gives a [LogReducer](https://github.com/hyperi-io/logreducer) view, `anomaly` finds outliers.
+- A [hunt runner](docs/hunt-runner.md) spreads scheduled hunts across their interval and coordinates through ClickHouse alone.
+- [RBAC](docs/control-plane/rbac.md) with OIDC login and SCIM 2.0 provisioning of accounts and groups.
+- The [`dfe` CLI](docs/control-plane/dfe-cli-design.md), generated from the API's OpenAPI spec.
 
-Records never flow through the engine. They go receiver, then Kafka or gRPC, then loader, then ClickHouse, and the engine decides what those apps are configured to do. DFE lands data first and lets you add columns later, one field at a time, with no reindex. [docs/data-evolution.md](docs/data-evolution.md) explains the stages and the `promote` workflow.
+Records never flow through the engine. They go receiver, then Kafka or gRPC, then loader, then ClickHouse, and the engine decides what those apps are configured to do. DFE lands data first and lets you add columns later, one field at a time, with no reindex. More on the stages and the `promote` workflow is in [data evolution](docs/data-evolution.md).
 
 DFE is a product that other organisations deploy. Nothing in this repo is specific to any one deployment, and configuration is injected at deploy time.
 
@@ -48,11 +47,13 @@ The entry points are `dfe-engine` (the API server), `dfe` (the CLI), `dfe-hunt-r
 Every setting is an environment variable with the `DFE_ENGINE_` prefix, apart from `DFE_CONFIG_DIR`, which the other suite apps share. `src/dfe_engine/settings.py` is the reference. The two directory roots:
 
 | Variable | Image default | Local-dev default | What it holds |
-|----------|---------------|-------------------|---------------|
-| `DFE_CONFIG_DIR` | `/app/config` | `./config` with `make dev`, else `/app/config` | The deployment's config: a mounted volume or ConfigMap on Kubernetes, a checkout of the deployment's config repo for local dev. The engine finds `sources/`, `source-builds/`, `source-plans/`, `source-deploys/`, `fieldmaps/`, `services/`, `hunts/`, `rules/` and `alert-destinations/` under it. |
-| `DFE_ENGINE_SCHEMAS_DIR` | `/app/schemas` | unset | The schema tree root. Unset, the engine reads the trees from the installed `dfe-schemas` package. |
+| --- | --- | --- | --- |
+| `DFE_CONFIG_DIR` | `/app/config` | `./config` with `make dev`, else `/app/config` | The deployment's config tree |
+| `DFE_ENGINE_SCHEMAS_DIR` | `/app/schemas` | unset | The schema tree root |
 
-The image ships the dfe-schemas trees at `/app/schemas-seed`, copies them into `/app/schemas` on the first run of each engine version, and has an empty `/app/config`, so neither directory variable needs setting in a container. The deployment supplies the config by mount and the secrets and connection settings by env, and a container with none of those won't start on the placeholder JWT secret. A per-registry variable such as `DFE_ENGINE_SOURCES_DIR` wins over the subdirectory derived from `DFE_CONFIG_DIR`. The names are exact: a bare `CONFIG_DIR` is not read. ClickHouse and Kafka connection settings follow the same prefix.
+`DFE_CONFIG_DIR` is a mounted volume or ConfigMap on Kubernetes and a checkout of the deployment's config repo for local dev. The engine finds `sources/`, `source-builds/`, `source-plans/`, `source-deploys/`, `fieldmaps/`, `services/`, `hunts/`, `rules/` and `alert-destinations/` under it. With `DFE_ENGINE_SCHEMAS_DIR` unset, the engine reads the trees from the installed `dfe-schemas` package.
+
+The image ships the dfe-schemas trees at `/app/schemas-seed` and copies them into `/app/schemas` on the first run of each engine version. Its `/app/config` is empty. Neither directory variable needs setting in a container. The deployment supplies the config by mount and the secrets and connection settings by env, and a container with none of those won't start on the placeholder JWT secret. A per-registry variable such as `DFE_ENGINE_SOURCES_DIR` wins over the subdirectory derived from `DFE_CONFIG_DIR`. The names are exact: a bare `CONFIG_DIR` is not read. ClickHouse and Kafka connection settings follow the same prefix.
 
 ## Documentation
 

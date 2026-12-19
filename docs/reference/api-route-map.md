@@ -6,17 +6,17 @@ One row per operation in the app's spec, which holds every operation a deploymen
 
 ## Summary
 
-The 341 operations, by what happens to each:
+The 342 operations, by what happens to each:
 
 | Status | Operations | Meaning |
 | --- | ---: | --- |
 | moved | 88 | A new path, method or both |
 | merged into | 10 | Folded into the operation **New** names |
-| unchanged | 44 | Same method and path |
+| unchanged | 45 | Same method and path |
 | frozen | 57 | Kept as it is |
 | decide | 142 | Not placed yet: see its question |
 | removed | 0 | Gone, with nothing in its place |
-| total | 341 | - |
+| total | 342 | - |
 
 ## Questions
 
@@ -389,7 +389,7 @@ The operation id and CLI command of each new path under schemas:
 <details>
 <summary>Routing under sources</summary>
 
-29 operations under sources, where each goes and how many consumer files name its old path:
+30 operations under sources, where each goes and how many consumer files name its old path:
 
 | Old | New | Status | Consumers |
 | --- | --- | --- | --- |
@@ -407,6 +407,7 @@ The operation id and CLI command of each new path under schemas:
 | `POST /sources/from-catalogue` | `POST /sources/from-catalogue` | unchanged | ui 2 |
 | `POST /sources/import` | `POST /sources/import` | unchanged | 0 |
 | `POST /sources/reconcile-apps` | `POST /sources/reconcile-apps` | unchanged | 0 |
+| `GET /sources/reserved-names` | `GET /sources/reserved-names` | unchanged | 0 |
 | `POST /sources/seed` | `POST /sources/seed` | unchanged | ui 2 |
 | `GET /sources/{name}` | `GET /sources/{source}` | moved [2] | ui 20, infra 2, docker 1 |
 | `PUT /sources/{name}` | `PUT /sources/{source}` | moved [2] | ui 20, infra 2, docker 1 |
@@ -446,6 +447,7 @@ The operation id and CLI command of each new path under sources:
 | `POST /sources/from-catalogue` | `sources.from-catalogue` | `dfe sources from-catalogue` |
 | `POST /sources/import` | `sources.import` | `dfe sources import` |
 | `POST /sources/reconcile-apps` | `sources.reconcile-apps` | `dfe sources reconcile-apps` |
+| `GET /sources/reserved-names` | `sources.reserved-names` | `dfe sources reserved-names` |
 | `POST /sources/seed` | `sources.seed` | `dfe sources seed` |
 | `GET /sources/{source}` | `sources.get` | `dfe sources get` |
 | `PUT /sources/{source}` | `sources.apply` | `dfe sources apply` |

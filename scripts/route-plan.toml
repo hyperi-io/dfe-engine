@@ -307,6 +307,7 @@ routes = [
   { old = "POST /api/v1/sources/from-catalogue", status = "unchanged" },
   { old = "POST /api/v1/sources/import", status = "unchanged" },
   { old = "POST /api/v1/sources/reconcile-apps", status = "unchanged" },
+  { old = "GET /api/v1/sources/reserved-names", status = "unchanged" },
   { old = "POST /api/v1/sources/seed", status = "unchanged" },
   { old = "DELETE /api/v1/sources/{name}", new = "DELETE /api/v1/sources/{source}", status = "moved" },
   { old = "GET /api/v1/sources/{name}", new = "GET /api/v1/sources/{source}", status = "moved" },

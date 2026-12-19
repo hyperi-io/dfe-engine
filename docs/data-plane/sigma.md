@@ -15,9 +15,9 @@ What works today is the source mapping. A `sigma` entry in a source's `views` is
 
 The design turns community and commercial Sigma rules into DFE detections. External
 feeds are pulled into an operator-curated catalogue. The operator SELECTS the
-rules they want. Propagation then generates a DFE detection rule and a per-source
-hunt for each selection, running against a per-source Sigma VIEW that exposes the
-Sigma-aligned columns. Everything is stored in the deploy repo via gitcrud, so
+rules they want. Propagation then generates a DFE detection rule for each selected rule and each
+source it matches and binds each rule into that source's one hunt, running
+against a per-source Sigma VIEW that exposes the Sigma-aligned columns. Everything is stored in the deploy repo via gitcrud, so
 every change is one attributed commit (survivable + audited).
 
 ```mermaid
@@ -35,6 +35,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -58,6 +60,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -69,54 +72,130 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
-  accTitle: L4 Detail -- Sigma detection pipeline
-  accDescr: Providers pull rules from SigmaHQ git, a local directory and the Valhalla API, and normalise them into the catalogue. The operator selects rules, and propagation generates DFE rules and hunts, which the hunt runner runs against each source's Sigma view.
+flowchart LR
+  accTitle: L4 Detail -- Sigma collection and selection
+  accDescr: Providers pull rules from SigmaHQ git, a local directory and the Valhalla API, normalise them and upsert them into the catalogue. The operator selects rules from the catalogue.
 
   subgraph COLLECT["Collect"]
-    direction LR
-    GIT[("<b>SigmaHQ git</b>")] --> P["<b>providers</b>"]
-    LOCAL[("<b>local dir</b>")] --> P
-    VAL[("<b>Valhalla API</b>")] --> P
+    GIT[("<b>SigmaHQ git</b>")]
+    LOCAL[("<b>local dir</b>")]
+    VAL[("<b>Valhalla API</b>")]
+    P["<b>providers</b>"]
   end
-  subgraph CATALOGUE["Catalogue"]
-    CAT[("<b>catalogue</b><br/><span>id-keyed gitcrud</span>")]
-  end
-  subgraph SELECT["Select"]
-    direction LR
-    SEL["<b>selection</b>"]
-    RULES["<b>DFE rules + hunts</b>"]
-    SEL -->|propagate| RULES
-  end
-  subgraph RUN["Run"]
-    direction LR
-    HR["<b>hunt runner</b>"] --> VIEW["<b>{source}_sigma view</b>"]
-    SRC["<b>source _json</b>"] --> VIEW
-  end
-  COLLECT -->|normalise + upsert| CATALOGUE
-  CATALOGUE -->|operator selects| SELECT
-  SELECT --> RUN
+  CAT[("<b>catalogue</b><br/><span>id-keyed gitcrud</span>")]
+  SEL["<b>selection</b>"]
+  GIT --> P
+  LOCAL --> P
+  VAL --> P
+  P -->|normalise + upsert| CAT
+  CAT -->|operator selects| SEL
   class GIT,VAL ext
-  class LOCAL,CAT,SRC,VIEW store
-  class P,SEL,RULES,HR part
-  classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
+  class LOCAL,CAT store
+  class P,SEL part
+  %% merrow:begin
   classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
   classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
   classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
   classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
   classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
   classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
+  classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
   classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
   classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
   classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
   classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
   style COLLECT fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style CATALOGUE fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style SELECT fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style RUN fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+  %% merrow:end
 ```
 
-*Figure 1. L4 Detail -- Sigma detection pipeline. The SigmaHQ git and Valhalla API boxes are outside DFE.* Up: [Data plane](README.md).
+*Figure 1. L4 Detail -- Sigma collection and selection. The SigmaHQ git and Valhalla API boxes are outside DFE.* Up: [Data plane](README.md).
+
+```mermaid
+---
+config:
+  theme: base
+  look: neo
+  fontFamily: Inter, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif
+  flowchart:
+    curve: linear
+    nodeSpacing: 40
+    rankSpacing: 64
+    padding: 18
+    wrappingWidth: 280
+    htmlLabels: true
+  elk:
+    preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
+  themeVariables:
+    fontSize: 15px
+    lineColor: "#64748B"
+    primaryTextColor: "#0F172A"
+    nodeBorder: "#334155"
+    clusterBorder: "#0072B2"
+    edgeLabelBackground: "#FFFFFF"
+  themeCSS: >-
+    p{margin:0}
+    .node[data-look] rect,.node[data-look] path,.node[data-look] polygon,.node[data-look] .outer-path{filter:drop-shadow(0 1px 2px rgba(15,23,42,.10)) drop-shadow(0 6px 14px rgba(15,23,42,.10))}
+    .node rect{rx:10px;ry:10px}
+    .cluster rect{rx:16px;ry:16px}
+    .node .label div{min-width:150px}
+    .node.decision .label div{min-width:0}
+    .cluster[data-look] rect{filter:none}
+    .nodeLabel{line-height:1.35}
+    .nodeLabel b{font-weight:600;font-size:15px;letter-spacing:-0.01em}
+    .nodeLabel span{font-size:12.5px;font-weight:400;color:#334155}
+    .cluster-label span.nodeLabel{display:inline-block;background:#FFFFFF;color:#0B2A3F;border:1.5px solid #0072B2;border-radius:999px;padding:2px 12px;font-size:11.5px;font-weight:700;letter-spacing:.09em;text-transform:uppercase}
+    .flowchart-link{stroke-width:1.75px}
+    .labelBkg{background:transparent!important}
+    span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
+    span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
+    .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
+    .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
+    .icon-shape p{background:transparent!important;color:#0F172A}
+    .ingest .label-icon{color:#0E8A7D}
+    .xform .label-icon{color:#7B4FB0}
+    .load .label-icon{color:#0072B2}
+    .bus .label-icon{color:#A8517F}
+    .store .label-icon{color:#00785A}
+    .ui .label-icon{color:#D9480F}
+    .ext .label-icon{color:#64748B}
+---
+flowchart LR
+  accTitle: L4 Detail -- Sigma propagation and run
+  accDescr: Propagation generates a DFE rule for each selected rule and each source it matches, and binds the rule into that source's one Sigma hunt. The hunt runner runs it against the source's Sigma view over the source's _json.
+
+  SEL["<b>selection</b>"]
+  RULES["<b>DFE rules + hunts</b>"]
+  subgraph RUN["Run"]
+    HR["<b>hunt runner</b>"]
+    VIEW[("<b>{source}_sigma view</b>")]
+    SRC[("<b>source _json</b>")]
+  end
+  SEL -->|propagate| RULES
+  RULES --> HR
+  HR --> VIEW
+  SRC --> VIEW
+  class SRC,VIEW store
+  class SEL,RULES,HR part
+  %% merrow:begin
+  classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
+  classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
+  classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
+  classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
+  classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
+  classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
+  classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
+  classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
+  classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
+  classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
+  classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
+  style RUN fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+  %% merrow:end
+```
+
+*Figure 2. L4 Detail -- Sigma propagation and run.* Up: [Data plane](README.md).
 
 ## Providers - pull external feeds
 
@@ -125,10 +204,12 @@ pySigma into a `SigmaRuleDoc` (a mandatory UUID `id` plus `modified`/`date` chan
 signals, tagged with a provenance `origin`). Three kinds are built, and each works through the API with `sigma.enabled` on. The console has no page for providers or their sync status yet.
 
 | Kind | Source | Auth |
-|---|---|---|
-| `git_repo` | any git repo of `*.yml` (default: `github.com/SigmaHQ/sigma`), cloned via dulwich | git token via the scalo.secrets |
-| `local_files` | a directory of `*.yml/*.yaml` under the config dir | none |
+| --- | --- | --- |
+| `git_repo` | any git repo of `*.yml`, cloned via dulwich | git token via the scalo.secrets |
+| `local_files` | a directory of `*.yml/*.yaml` under the config dir | - |
 | `valhalla` | the Nextron Valhalla JSON feed | api key via the secrets store |
+
+The default `git_repo` is `github.com/SigmaHQ/sigma`.
 
 A provider config holds only a secret PATH, never a value. Reach is confined at
 register time (`_validate_provider_reach`): a `local_files` directory must resolve
@@ -185,7 +266,7 @@ The `/api/v1/sigma` router exposes provider CRUD + sync, catalogue browse/edit/
 adopt, selection, view-definition CRUD + generate, and propagate + bindings.
 Reads need `sigma:read`, mutations `sigma:write`, and the URL/path-accepting
 provider register/update/delete need `sigma:admin` (admin-only via the `*`
-wildcard - the SSRF/path-reach surface). See [rbac.md](../control-plane/rbac.md).
+wildcard - the SSRF/path-reach surface). See [the permission taxonomy](../control-plane/rbac-roles.md#23-permission-taxonomy).
 
 ## Query cost attribution + the cost leaderboard
 

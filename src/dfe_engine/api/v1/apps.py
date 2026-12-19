@@ -120,7 +120,7 @@ from dfe_engine.gitcrud.commit_policy import (
     validate_result,
 )
 from dfe_engine.gitcrud.engine import ResourceNotFoundError, del_path, get_path, set_path
-from dfe_engine.gitcrud.routing import ReviewRequiredError, route_write
+from dfe_engine.gitcrud.routing import MergedReview, ReviewRequiredError, route_write
 from dfe_engine.governance import PolicyStore, ProtectedVarError
 from dfe_engine.hunts import runner_metrics
 from dfe_engine.sampling import SampleMode, SampleRequest, SamplerError
@@ -933,6 +933,11 @@ def _enforce(request: Request, user: Any, name: str, doc: dict) -> bool:
         raise ProblemError(403, str(exc), code="protected_var") from exc
 
 
+def _followed(review: MergedReview | None) -> dict[str, str]:
+    """The audit detail naming the merged review a write follows, empty for any other write."""
+    return {"follows_review": str(review)} if review else {}
+
+
 def commit_overlay(
     request: Request,
     user: Any,
@@ -943,11 +948,14 @@ def commit_overlay(
     protected: bool = False,
     if_match: str | None = None,
     render: bool = True,
+    follows_review: MergedReview | None = None,
 ) -> WriteResult:
     """Write the whole overlay through the governed routing path.
 
     ``render=False`` leaves the app config render to a caller that writes several
-    overlays and renders once after them.
+    overlays and renders once after them. ``follows_review`` names the merged review
+    an overlay the engine compiled follows, which commits it to main in
+    production+team. No route takes it from a request.
     """
     gc = _gitcrud(request)
     settings = request.app.state.settings
@@ -961,6 +969,7 @@ def commit_overlay(
             actor=user.user_id,
             role="helmvars:write",
             base_revision=if_match or "",
+            trailers_extra=follows_review.trailer if follows_review else {},
         )
     )
 
@@ -985,13 +994,16 @@ def commit_overlay(
                 "Opened for review because production+team may not commit straight to main."
             ),
             write=_write,
+            follows_review=follows_review is not None,
         )
     except ConcurrencyConflictError as exc:
         raise conflict_error(exc) from exc
     except ReviewRequiredError as exc:
         raise ProblemError(409, str(exc), code="review_required") from exc
 
-    audit_resource_change(user.user_id, "helmvars", name, "updated", {"summary": summary})
+    audit_resource_change(
+        user.user_id, "helmvars", name, "updated", {"summary": summary, **_followed(follows_review)}
+    )
     return WriteResult(
         changed=outcome.changed,
         commit_sha=outcome.commit_sha,
@@ -1174,8 +1186,9 @@ def remove_overlay(
     *,
     if_match: str | None = None,
     render: bool = True,
+    follows_review: MergedReview | None = None,
 ) -> WriteResult:
-    """Delete the whole overlay through the governed routing path (``render`` as in commit_overlay)."""
+    """Delete the whole overlay through the governed routing path (``render`` and ``follows_review`` as in commit_overlay)."""
     gc = _gitcrud(request)
     settings = request.app.state.settings
     service, instance = app.service, app.instance
@@ -1188,6 +1201,7 @@ def remove_overlay(
             summary=subject_summary,
             actor=user.user_id,
             role="helmvars:write",
+            trailers_extra=follows_review.trailer if follows_review else {},
         )
     )
 
@@ -1208,12 +1222,13 @@ def remove_overlay(
             title=f"cfg({scope}): undeploy instance",
             body=f"Undeploy {service}/{instance} by {user.user_id}.",
             write=_write,
+            follows_review=follows_review is not None,
         )
     except ConcurrencyConflictError as exc:
         raise conflict_error(exc) from exc
     except ReviewRequiredError as exc:
         raise ProblemError(409, str(exc), code="review_required") from exc
-    audit_resource_change(user.user_id, "helmvars", name, "deleted", {})
+    audit_resource_change(user.user_id, "helmvars", name, "deleted", _followed(follows_review))
     return WriteResult(
         changed=outcome.changed,
         commit_sha=outcome.commit_sha,

@@ -37,7 +37,7 @@ from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
 from dfe_engine.gitcrud.engine import ResourceNotFoundError
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping
+    from collections.abc import Collection, Iterable, Mapping
 
     from dfe_engine.auth.accounts import Account, AccountStore
     from dfe_engine.auth.groups import Group, GroupStore
@@ -115,6 +115,35 @@ def _usable_admin_session(account: Account) -> bool:
     return account.session_denied() is None and not account.password_change_required
 
 
+def _keeps_deployment_running(account: Account) -> bool:
+    """Whether *account* counts toward the last-admin floor: usable, and not ``breakglass``.
+
+    The recovery credential never counts, or its existence alone would let an
+    operator cut off every normal sign-in path.
+    """
+    from dfe_engine.auth.breakglass import USERNAME as BREAKGLASS_USERNAME
+
+    return account.username != BREAKGLASS_USERNAME and _usable_admin_session(account)
+
+
+def _admin_remains(
+    accounts: Iterable[Account],
+    groups: list[Group],
+    *,
+    bindings: Mapping[str, str],
+    excluding: str = "",
+) -> bool:
+    """True when an account other than *excluding* counts toward the floor under *groups*."""
+    if not _system_admin_group_names(groups):
+        return False
+    for account in accounts:
+        if account.username == excluding or not _keeps_deployment_running(account):
+            continue
+        if account_holds_system_admin(account, groups, bindings=bindings):
+            return True
+    return False
+
+
 def other_usable_admin_exists(
     account_store: AccountStore | None,
     group_store: GroupStore | None,
@@ -122,27 +151,18 @@ def other_usable_admin_exists(
     bindings: Mapping[str, str],
     excluding: str,
 ) -> bool:
-    """True when a usable system-admin account other than *excluding* remains.
+    """True when a usable system-admin account other than *excluding* and ``breakglass`` remains.
 
-    The precondition for deleting or deactivating an admin-role account: at
-    least one other enabled, unblocked account that holds the admin role through
-    a system-scope group must stay. Bootstrap admin and ``breakglass`` count when
-    they can sign in -- the floor is "someone can still run the deployment", not
-    "someone other than the recovery pair".
+    The floor for deleting, deactivating or demoting an admin: someone other
+    than the recovery credential can still run the deployment. The bootstrap
+    admin counts while it can sign in, since until it is retired it is a normal
+    sign-in path.
     """
     if account_store is None or group_store is None:
         return False
-    groups = group_store.list()
-    if not _system_admin_group_names(groups):
-        return False
-    for account in account_store.scan():
-        if account.username == excluding:
-            continue
-        if not _usable_admin_session(account):
-            continue
-        if account_holds_system_admin(account, groups, bindings=bindings):
-            return True
-    return False
+    return _admin_remains(
+        account_store.scan(), group_store.list(), bindings=bindings, excluding=excluding
+    )
 
 
 def locks_out_last_admin(
@@ -154,16 +174,17 @@ def locks_out_last_admin(
     enabled: bool | None = None,
     blocked: bool | None = None,
 ) -> bool:
-    """True when disabling or blocking *account* would leave no usable system admin.
+    """True when disabling, blocking or deleting *account* would leave no usable system admin.
 
-    No-op when the write does not lock the account out, when it already cannot
-    hold a session, or when it does not hold the system admin role.
+    A delete is asked as ``enabled=False``. No-op when the write does not lock
+    the account out, when it already cannot hold a session, when it is
+    ``breakglass``, or when it does not hold the system admin role.
     """
     if enabled is not False and blocked is not True:
         return False
     if account_store is None or group_store is None:
         return False
-    if not _usable_admin_session(account):
+    if not _keeps_deployment_running(account):
         return False
     groups = group_store.list()
     if not account_holds_system_admin(account, groups, bindings=bindings):
@@ -185,12 +206,13 @@ def locks_out_last_admin_by_group_loss(
 
     *held_after* is the group names the account would hold once the write lands
     (:func:`~dfe_engine.auth.membership.groups_held_after`). No-op when the
-    account already cannot hold a session, does not hold system admin now, or
-    would still hold a system-scope admin group after the write.
+    account already cannot hold a session, is ``breakglass``, does not hold
+    system admin now, or would still hold a system-scope admin group after the
+    write.
     """
     if account_store is None or group_store is None:
         return False
-    if not _usable_admin_session(account):
+    if not _keeps_deployment_running(account):
         return False
     groups = group_store.list()
     if not account_holds_system_admin(account, groups, bindings=bindings):
@@ -200,6 +222,33 @@ def locks_out_last_admin_by_group_loss(
         return False
     return not other_usable_admin_exists(
         account_store, group_store, bindings=bindings, excluding=account.username
+    )
+
+
+def locks_out_last_admin_by_group_change(
+    account_store: AccountStore | None,
+    group_store: GroupStore | None,
+    *,
+    bindings: Mapping[str, str],
+    group_name: str,
+    after: Group | None,
+) -> bool:
+    """True when replacing *group_name* with *after* (None deletes it) leaves no usable system admin.
+
+    Covers every way a group write demotes: members dropped, the admin role
+    removed from its roles, or its IdP link moved off the logins that held it.
+    Refuses only a write that takes the deployment from having such an admin to
+    having none, so a deployment with none yet is not frozen.
+    """
+    if account_store is None or group_store is None:
+        return False
+    before = group_store.list()
+    changed = [group for group in before if group.name != group_name]
+    if after is not None:
+        changed.append(after)
+    accounts = list(account_store.scan())
+    return _admin_remains(accounts, before, bindings=bindings) and not _admin_remains(
+        accounts, changed, bindings=bindings
     )
 
 
@@ -219,23 +268,14 @@ def locks_out_last_admin_by_member_removals(
     """
     if not removed or account_store is None or group_store is None:
         return False
-    dropped = set(removed)
-    groups = [
-        (
-            group.model_copy(update={"members": [m for m in group.members if m not in dropped]})
-            if group.name == group_name
-            else group
-        )
-        for group in group_store.list()
-    ]
-    if not _system_admin_group_names(groups):
+    group = group_store.get(group_name)
+    if group is None:
         return False
-    for account in account_store.scan():
-        if not _usable_admin_session(account):
-            continue
-        if account_holds_system_admin(account, groups, bindings=bindings):
-            return False
-    return True
+    dropped = set(removed)
+    after = group.model_copy(update={"members": [m for m in group.members if m not in dropped]})
+    return locks_out_last_admin_by_group_change(
+        account_store, group_store, bindings=bindings, group_name=group_name, after=after
+    )
 
 
 def another_admin_exists(
@@ -258,17 +298,6 @@ def another_admin_exists(
     unblocked and past any issued password, since until then its session holds
     no roles.
     """
-    from dfe_engine.auth.breakglass import USERNAME as BREAKGLASS_USERNAME
-
-    if account_store is None or group_store is None:
-        return False
-    groups = group_store.list()
-    if not _system_admin_group_names(groups):
-        return False
-    seeded = {admin_name, BREAKGLASS_USERNAME}
-    for account in account_store.scan():
-        if account.username in seeded or not _usable_admin_session(account):
-            continue
-        if account_holds_system_admin(account, groups, bindings=bindings):
-            return True
-    return False
+    return other_usable_admin_exists(
+        account_store, group_store, bindings=bindings, excluding=admin_name
+    )

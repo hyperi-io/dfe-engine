@@ -16,7 +16,17 @@ declared. The source itself is [source.md](source.md).
 
 A rule is one detection condition on a source's table. `POST /api/v1/rules` takes it as a full `SELECT ... FROM <db>.<table> WHERE ...` in `user_sql` (the FROM names the source table), as a `where_clause` (the part after WHERE) on a `source`, or as a structured `condition` on a `source`, one of the three. A [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) filter may be ANDed in beside any of them. The engine stores the WHERE it extracts, the source table and the original SQL, which is the file the hunt runner reads.
 
-A save answers 422 `invalid_sql`, with each reason as `{message, position, suggestion}` in `sql_errors`, for a `source` no registered source carries, an empty `where_clause`, a `{...}` placeholder in it (the time window comes from the hunt schedule), a time bound the hunt window replaces, anything past a row filter, a call outside the row, or a condition ClickHouse cannot plan against the source's table. A bare name that is not a column of the table is answered by name, as in ``test` is not a column of this source's table. A field that isn't promoted to a column is read as `_json.test`.``, with ClickHouse's `clickhouse_code` and `clickhouse_error` beside it. A `_json` path that recent rows of the source never carried comes back as a warning, never a refusal.
+A save answers 422 `invalid_sql`, with each reason as `{message, position, suggestion}` in `sql_errors`, for any of these:
+
+- a `source` no registered source carries
+- an empty `where_clause`
+- a `{...}` placeholder in it (the time window comes from the hunt schedule)
+- a time bound the hunt window replaces
+- anything past a row filter
+- a call outside the row
+- a condition ClickHouse cannot plan against the source's table
+
+A bare name that is not a column of the table is answered by name, as in ``test` is not a column of this source's table. A field that isn't promoted to a column is read as `_json.test`.``, with ClickHouse's `clickhouse_code` and `clickhouse_error` beside it. A `_json` path that recent rows of the source never carried comes back as a warning, never a refusal.
 
 ```yaml
 # rules/brute_force_login.yaml -- the filename stem is the rule's id
@@ -28,6 +38,8 @@ where_clause: "event_id = 4625"
 original_sql: SELECT * FROM dfe.winaudit WHERE event_id = 4625
 ```
 
+## Rule conditions
+
 A `condition` is one test on a field, or `all` or `any` of several, nested to `x-dfe-max-nesting` groups. `negate` inverts a test or a group. The engine compiles it to `original_sql` and `where_clause` and stores it beside them, so `GET /api/v1/rules/{name}` returns the `condition` and the console reopens its builder on it. A rule saved as SQL or a `where_clause` has no condition, and a `PUT` with either drops one.
 
 ```json
@@ -36,18 +48,28 @@ A `condition` is one test on a field, or `all` or `any` of several, nested to `x
 ```
 
 | Operator | Value |
-|---|---|
+| --- | --- |
 | `equals` (the default), `not_equals` | text or a number |
 | `includes`, `starts_with`, `ends_with` | text, not empty |
-| `lt`, `lte`, `gt`, `gte` | a number, or an ISO 8601 date or date-time (UTC unless it names a zone) |
+| `lt`, `lte`, `gt`, `gte` | a number, or an ISO 8601 date or date-time |
 | `in` | a list of texts or of numbers, at most 500 |
-| `exists` | none |
+| `exists` | - |
+
+An ISO 8601 operand is UTC unless it names a zone.
 
 The `RuleCondition` schema in `openapi.json` publishes the operators, the kind of value each takes (`x-dfe-operand-kinds`) and the nesting limit.
 
-A field is a column of the source table when the table has one by that name, otherwise a path inside `_json` (`_json.` in front is accepted). A path is read as the type of its operand. A row without the field fails every test but `exists`, and `negate` does not change that, so `exists` negated finds the rows that lack it. Every value is quoted and every field name is split into identifier parts, so no operand reaches the SQL as text. The hunt window bounds time for every rule, so a condition cannot compare `_timestamp` or the other time columns with `lt`, `lte`, `gt` or `gte`, and a save or preview says so. A text operand cannot hold `{window}` or `{unseen}`, which the runner fills in wherever they sit. A condition is always `source_type` `raw`.
+A field is a column of the source table when the table has one by that name, otherwise a path inside `_json` (`_json.` in front is accepted). A path is read as the type of its operand.
+
+- A row without the field fails every test but `exists` and `negate` does not change that so `exists` negated finds the rows that lack it.
+- Every value is quoted and every field name is split into identifier parts so no operand reaches the SQL as text.
+- The hunt window bounds time for every rule, so a condition cannot compare `_timestamp` or the other time columns with `lt`, `lte`, `gt` or `gte`. A save or preview says so.
+- A text operand cannot hold `{window}` or `{unseen}`, which the runner fills in wherever they sit.
+- A condition is always `source_type` `raw`.
 
 A `cel_filter` name with no column reads from `_json` too, against the table the hunt binds the rule to.
+
+## Previewing a rule
 
 `POST /api/v1/rules/preview` takes `{source, condition, cel_filter?, cost_window_minutes?}` and runs what a save runs under the same org fence, then stops. Send `name` when editing a rule so the count follows the hunts that run it. A condition the save would refuse still answers 200, with the reasons in `sql_errors` or `matches_everything`.
 
@@ -57,7 +79,7 @@ A `cel_filter` name with no column reads from `_json` too, against the table the
  "matches_everything": null, "cost_estimate": {"estimated_rows": 2, "band": "ok"}}
 ```
 
-### Importing a SELECT
+## Importing a SELECT
 
 `POST /api/v1/rules/import` takes `{sql}` and returns the fields a rule is saved with, saving nothing: `source`, `needs_source`, `from_table`, `where_clause`, `dropped` and `warnings`. The FROM becomes `source` when its table is a registered source in the data database, and otherwise `source` is null and the author picks one. A legacy `{{org_id}}.{{source_table_name}}` FROM always needs a pick. The column list, ORDER BY, LIMIT, OFFSET, SETTINGS, DISTINCT, a `{timestamp_condition}` placeholder and time bounds on timestamp columns are dropped, and each one is listed in `dropped` as written. GROUP BY, HAVING, a JOIN, a UNION, a WITH clause and a subquery in FROM answer 422 `import_refused` with the reason in `detail`.
 
@@ -102,6 +124,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -125,6 +149,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -190,7 +215,12 @@ Accepted residual: the runner keeps the hunts it loaded until its next reload (`
 
 A rule condition reads its row and one more kind of table: a table of a database `hunts.lookup_databases` lists (`DFE_ENGINE_HUNTS_LOOKUP_DATABASES`, comma-separated, empty by default). The forms are `x IN (SELECT <columns> FROM <db>.<table> [WHERE <condition>])`, `x IN <db>.<table>` and `x IN (<db>.<table>)`, with `NOT` and `GLOBAL` as usual. Any other subquery, join, union or table after `IN` is refused when the rule is saved, in a governance action and when the runner compiles it.
 
-The runner's ClickHouse user reads every org, so a listed database must hold shared reference data, such as threat-intel indicators, and no org's rows. Each of its tables must hold its rows itself, on a `MergeTree`-family, `Log`, `TinyLog`, `StripeLog`, `Memory` or `EmbeddedRocksDB` engine, with no `_org_id` column. So a view, `Merge`, `Distributed`, `Set` or `Join` table is refused. The runner refuses to start while one is there, and stops at the reload that first finds one. The engine refuses to start too when ClickHouse answers at its start. When it does not, the engine starts with the check unrun and logs a warning, and the runner's check still applies. `system`, `information_schema` and the data database cannot be listed. The runner's `hunt_runner` service role needs `SELECT` on each listed database, added to its grants as a governed-ops edit.
+The runner's ClickHouse user reads every org, so a listed database must hold shared reference data, such as threat-intel indicators, and no org's rows.
+
+- Each of its tables must hold its rows itself, on a `MergeTree`-family, `Log`, `TinyLog`, `StripeLog`, `Memory` or `EmbeddedRocksDB` engine, with no `_org_id` column. A view, `Merge`, `Distributed`, `Set` or `Join` table is refused. The runner refuses to start while one is there, and stops at the reload that first finds one.
+- The engine refuses to start too when ClickHouse answers at its start. When it does not, the engine starts with the check unrun and logs a warning, and the runner's check still applies.
+- `system`, `information_schema` and the data database cannot be listed.
+- The runner's `hunt_runner` service role needs `SELECT` on each listed database, added to its grants as a governed-ops edit.
 
 ## Sigma views
 

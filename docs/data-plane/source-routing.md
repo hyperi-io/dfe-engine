@@ -49,25 +49,29 @@ server:                           # Likewise grpc, otlp, splunk_hec and promethe
 ```
 
 | Source `match.operator` | Receiver row `op` |
-|-------------------------|-------------------|
+| --- | --- |
 | `equals` | `equals` |
 | `not_equals` | `equals` with `negate: true` |
 | `exists` | `exists` |
 | `includes` | `contains` |
 | `starts_with` | `starts_with` |
 | `ends_with` | `ends_with` |
-| `always` | no row, because `default_source` already sends an unmatched record there |
+| `always` | no row (see below) |
+
+`always` compiles to no row because `default_source` already sends an unmatched record there.
 
 A match is one test, or `all` or `any` of several, nested up to four groups deep, and `negate` inverts the test or group it sits on. The receiver has `all` but no `any`, so the engine compiles a match to rows, any one of which matching labels the record:
 
 | Source match | Receiver rows |
-|---|---|
+| --- | --- |
 | a test | one row, `source.<name>` |
 | `all: [a, b]` | one row, `match: {all: [a, b]}` |
-| `any: [a, b]` | one row per branch, `source.<name>.1` and `.2`, in declared order |
+| `any: [a, b]` | one row per branch, in declared order |
 | `negate` on `all` | one row, `match: {all: [...], negate: true}` |
 | `negate` on `any` | one row of the negated parts, by de Morgan's laws |
 | `all: [a, any: [b, c]]` | `all: [a, b]` and `all: [a, c]` |
+
+The `any` branch rows are named `source.<name>.1` and `.2`.
 
 A match that compiles to more than 32 rows is refused at save. Move the `any` outward. A source may carry `when`, a [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) Fast condition, in place of `match`. It compiles to one row with that `when`, and the save checks it under the profile the receiver compiles with, so regex, iteration and time functions are refused with the span of the call.
 
@@ -77,13 +81,18 @@ Every save compiles the source's rows and checks them with scalo.rules as the re
 
 Blocks run in the order `governance/settings/ingest-order.yaml` stores, one list per field. A block the order does not name runs after every one it does, sources by name, then profiles by id. The receiver's `default` runs last for each field and does not move. `GET /api/v1/ingest/rules` lists every block in the order it runs, with each one's warnings, among them the rows an earlier row always shadows. `POST /api/v1/ingest/rules/order` takes one field's full list with that list's `If-Match`.
 
+The table gives each answer of the order route and when it comes.
+
 | Answer | When |
-|---|---|
-| 200 | stored, and the receiver rules recompiled. `reload: hot` is the receiver taking it where it stands |
-| 409 `order_conflict` | the list names other blocks than the field has now, the current list in `blocks` |
-| 412 `etag_mismatch` | the order changed since it was read |
-| 422 `invalid_order` | a block listed twice, or the pinned `default` |
-| 428 | no `If-Match` |
+| --- | --- |
+| 200 | Stored, and the receiver rules recompiled |
+| 409 `order_conflict` | The list names other blocks than the field has |
+| 412 `etag_mismatch` | The order changed since it was read |
+| 422 `invalid_order` | A block listed twice, or the pinned `default` |
+| 428 | No `If-Match` |
+
+- 200: `reload: hot` is the receiver taking the order where it stands.
+- 409 `order_conflict`: the current list is in `blocks`.
 
 A compatibility profile is versioned data in the dfe-schemas wheel, copied into the deploy repo's `config/compat-profiles/` at startup, never code. Its rows read another platform's header and set `_source`, `_org_id` or both. A source binds profiles with `compat_profiles`, else takes the deployment's list (`PUT /api/v1/ingest/compat`), and `[]` binds none.
 
@@ -98,7 +107,12 @@ A compatibility profile is versioned data in the dfe-schemas wheel, copied into 
 
 `ingest_bindings` holds each ingest credential's orgs as the tenant ids they own, and its default as its default org's first tenant id. Every record's `_org_id` is held to the binding of the credential that sent it, and a credential with no entry may land records under `default_org_id` alone. A credential naming an org that is no longer registered is left out for that reason.
 
-Each bearer listener runs `mode: bearer` while a credential whose owning org is registered and enabled lists it, other than the engine's own `dfe-engine-synthetic-data` (see `docs/control-plane/synthetic-data.md`), reading the `<id>:<token>` lines the engine writes to `ingest/bearer-tokens/<listener>`. With none it runs `mode: none`, and every record it takes lands under `default_org_id`. `secret_source` follows `DFE_ENGINE_SECRETS_PROVIDER`: `vault:<mount>/...:value` for openbao, `aws:<DFE_ENGINE_SECRETS_NAME_PREFIX>/...` for aws, and `file:/var/run/secrets/dfe/ingest-bearer-tokens/<listener>` for file, where the deployment mounts that one directory read-only into the receiver. On Kubernetes that directory is the Secret `DFE_ENGINE_INGEST_BEARER_SECRET` names, which the engine writes one key per listener into. A credential on any other backend fails the compile, naming the setting to change. The receiver re-reads each listener's secret every 60 seconds (`refresh_interval_secs`), so a deleted, disabled or rotated credential's token stops within about a minute, plus the kubelet's sync of a mounted Secret.
+Each bearer listener runs `mode: bearer` while a credential whose owning org is registered and enabled lists it, other than the engine's own `dfe-engine-synthetic-data` (see `docs/control-plane/synthetic-data.md`). It reads the `<id>:<token>` lines the engine writes to `ingest/bearer-tokens/<listener>`. With none it runs `mode: none`, and every record it takes lands under `default_org_id`.
+
+- `secret_source` follows `DFE_ENGINE_SECRETS_PROVIDER`: `vault:<mount>/...:value` for openbao, `aws:<DFE_ENGINE_SECRETS_NAME_PREFIX>/...` for aws and `file:/var/run/secrets/dfe/ingest-bearer-tokens/<listener>` for file.
+- For file, the deployment mounts that one directory read-only into the receiver. On Kubernetes that directory is the Secret `DFE_ENGINE_INGEST_BEARER_SECRET` names, which the engine writes one key per listener into.
+- A credential on any other backend fails the compile, naming the setting to change.
+- The receiver re-reads each listener's secret every 60 seconds (`refresh_interval_secs`). A deleted, disabled or rotated credential's token stops within about a minute, plus the kubelet's sync of a mounted Secret.
 
 On the direct transport there is no topic between stages, so `destinations.sources` keys each source's landing label to a named endpoint -- the loader, because a source with a transform is refused on direct -- and every name it uses is listed beside it as `<name>: {grpc: {endpoint: <uri>}}`. The key is the `_source` the row set, so the one rule evaluation that labels a record also picks where it goes.
 

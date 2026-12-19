@@ -20,7 +20,7 @@ there's an escape hatch (`ch_override`). Most columns never need it.
 
 ### A meta schema instead of a schema registry
 
-A schema registry asks one question of every record at the door: does it match a registered shape, and which version. DFE does not ask it. Every record is accepted as it arrives and lands whole in `_json` under the common header, so nothing is rejected or versioned on the way in. The shape question moves up one level. The common header carries what every table needs (timestamps, source, org, tags, partitioning, TTL), a meta schema per source names the fields worth a real column, and the engine turns the two into DDL. A field the meta schema does not name is still in `_json`, queryable, and can be promoted to a column later with no reindex ([data-evolution](../data-evolution.md)).
+A schema registry asks one question of every record at the door: does it match a registered schema and which version. DFE does not ask it. Every record is accepted as it arrives and lands whole in `_json` under the common header, so nothing is rejected or versioned on the way in. The schema question moves up one level. The common header carries what every table needs (timestamps, source, org, tags, partitioning, TTL), a meta schema per source names the fields worth a real column, and the engine turns the two into DDL. A field the meta schema does not name is still in `_json`, queryable, and can be promoted to a column later with no reindex ([data-evolution](../data-evolution.md)).
 
 So there is **no schema registry** -- no CRUD service, no sync state, no
 intermediate store. Two sources of truth exist, and that's it:
@@ -50,13 +50,17 @@ These are data files, not schema definitions.
 
 ### Schema Lifecycle
 
+The table lists each schema event and the DDL the engine runs for it.
+
 | Event | Action |
-|-------|--------|
-| Source created | Engine generates `CREATE TABLE` from common header + source schema |
+| --- | --- |
+| Source created | `CREATE TABLE` from the header and source schema |
 | Schema field added | Engine generates `ALTER TABLE ADD COLUMN` |
-| Index or TTL changed | The schema apply drops and re-adds the index, or moves the TTL. A changed column type is drift, applied only with `dfe schema apply --allow-drift` ([schema-bootstrap.md](schema-bootstrap.md)) |
+| Index or TTL changed | Drop and re-add the index, or move the TTL |
 | Source disabled | No DDL change -- table stays, no new data |
 | Source deleted | Table preserved -- manual `DROP TABLE` if needed |
+
+A changed column type is drift. It is applied only with `dfe schema apply --allow-drift` ([schema bootstrap](schema-bootstrap.md)).
 
 The deployed ClickHouse table is authoritative. A change made to it directly is
 reported as drift by the next schema plan or apply.
@@ -113,8 +117,10 @@ columns:
 
 ### Column Fields
 
+The table lists each field of a column definition and whether it is required.
+
 | Field | Required | Description |
-|-------|----------|-------------|
+| --- | --- | --- |
 | `name` | Yes | Column name |
 | `type` | Yes | Primitive type (see below) |
 | `cardinality` | No | `low`, `high` or `unknown` (the default) -- see below |
@@ -135,20 +141,20 @@ with sensible defaults. You don't need to know what `Int64` or `ZSTD(1)`
 means -- pick the primitive that describes your data.
 
 | Primitive | What It Is | Default ClickHouse Type |
-|-----------|-----------|------------------------|
+| --- | --- | --- |
 | `string` | Short-to-medium text (names, IDs, codes) | `String` |
 | `text` | Large text (log messages, bodies, descriptions) | `String` |
 | `integer` | Whole number (counts, IDs, event codes) | `Int64` |
 | `float` | Decimal number (scores, latency, percentages) | `Float64` |
 | `boolean` | True/false | `Bool` |
 | `datetime` | Date and time with timezone | `DateTime64(3,'UTC')` |
-| `timestamp` | Date and time -- never null (for ORDER BY / time columns) | `DateTime64(3,'UTC')` |
+| `timestamp` | Date and time, never null (ORDER BY and time columns) | `DateTime64(3,'UTC')` |
 | `date` | Date only (no time component) | `Date` |
 | `ip` | IP address (v4 or v6) | `IPv6` |
 | `uuid` | Unique identifier (GUID, trace ID) | `UUID` |
 | `json` | Structured/semi-structured data | `JSON` |
 | `geo_point` | Latitude/longitude pair | `Point` |
-| `enum` | Fixed set of allowed values (values defined in `default` field) | `Enum8(...)` |
+| `enum` | Fixed set of allowed values, from `default` | `Enum8(...)` |
 | `map` | String keys to string values, never null | `Map(LowCardinality(String), String)` |
 | `vector` | Embedding of floats, never null | `Array(Float32)` |
 
@@ -200,6 +206,9 @@ The engine maintains a **canonical type registry** -- a YAML file that maps
 each primitive to its ClickHouse implementation details. This is internal
 to the engine (data SMEs don't edit it), but it's documented here for
 completeness.
+
+<details>
+<summary>The primitives registry, <code>registries/types.yaml</code></summary>
 
 ```yaml
 # dfe-schemas registries/types.yaml -- NOT edited by schema authors
@@ -280,28 +289,28 @@ primitives:
     nullable: false
 ```
 
+</details>
+
 ### ClickHouse Type Overrides Catalogue
 
 For users who need `ch_override`, these are the supported ClickHouse
 types. The engine validates that `ch_override` values are in this
 catalogue:
 
-| Category | Types |
-|----------|-------|
-| **Integers** | `Int8`, `Int16`, `Int32`, `Int64`, `Int128`, `Int256` |
-| **Unsigned** | `UInt8`, `UInt16`, `UInt32`, `UInt64`, `UInt128`, `UInt256` |
-| **Floats** | `Float32`, `Float64` |
-| **Decimal** | `Decimal(P,S)`, `Decimal32(S)`, `Decimal64(S)`, `Decimal128(S)` |
-| **Strings** | `String`, `FixedString(N)` |
-| **Dates** | `Date`, `Date32`, `DateTime`, `DateTime64(P)`, `DateTime64(P,'TZ')` |
-| **Boolean** | `Bool` |
-| **IP** | `IPv4`, `IPv6` |
-| **UUID** | `UUID` |
-| **JSON** | `JSON` |
-| **Geo** | `Point`, `Ring`, `Polygon`, `MultiPolygon` |
-| **Complex** | `Array(T)`, `Map(K,V)`, `Tuple(...)`, `Nested(...)` |
-| **Enum** | `Enum8(...)`, `Enum16(...)` |
-| **Special** | `Dynamic`, `Variant(...)`, `AggregateFunction(...)`, `SimpleAggregateFunction(...)` |
+- Integers: `Int8`, `Int16`, `Int32`, `Int64`, `Int128`, `Int256`
+- Unsigned: `UInt8`, `UInt16`, `UInt32`, `UInt64`, `UInt128`, `UInt256`
+- Floats: `Float32`, `Float64`
+- Decimal: `Decimal(P,S)`, `Decimal32(S)`, `Decimal64(S)`, `Decimal128(S)`
+- Strings: `String`, `FixedString(N)`
+- Dates: `Date`, `Date32`, `DateTime`, `DateTime64(P)`, `DateTime64(P,'TZ')`
+- Boolean: `Bool`
+- IP: `IPv4`, `IPv6`
+- UUID: `UUID`
+- JSON: `JSON`
+- Geo: `Point`, `Ring`, `Polygon`, `MultiPolygon`
+- Complex: `Array(T)`, `Map(K,V)`, `Tuple(...)`, `Nested(...)`
+- Enum: `Enum8(...)`, `Enum16(...)`
+- Special: `Dynamic`, `Variant(...)`, `AggregateFunction(...)`, `SimpleAggregateFunction(...)`
 
 `GET /api/v1/schemas/vocabulary` serves what a schema form offers, read from this registry: the primitives, the index use cases with their labels and the names they replaced, the attributes, the cardinalities with their default, and the override types with the primitive each refines. A type that takes parameters carries a `template` such as `Decimal({precision},{scale})`, so a form builds the override text without knowing the type. A label the registry does not declare reads off the entry's name. The retired `lowcardinality` attribute is not offered: a column declares `cardinality`, and the vocabulary says a stored `lowcardinality` reads as `low`.
 
@@ -314,10 +323,12 @@ two things that must agree: the storage wrapper, and whether `exact_match`
 chooses `set(0)` or `bloom_filter`.
 
 | Value | Storage | `exact_match` index |
-|-------|---------|---------------------|
-| `low` | `LowCardinality(...)` -- dictionary encoding, which pays below about 10K distinct values | `set(0)`, holding every distinct value exactly |
+| --- | --- | --- |
+| `low` | `LowCardinality(...)` | `set(0)`, holding every distinct value exactly |
 | `high` | plain | `bloom_filter`, bounded and probabilistic |
 | `unknown` *(default)* | plain | `bloom_filter` |
+
+`low` is dictionary encoding, which pays below about 10K distinct values.
 
 `unknown` is the honest default. Nobody re-reviews a field that already looks
 decided, so a column with nothing measured says so and gets the safe way to be
@@ -337,12 +348,14 @@ Attributes modify how the type is stored. Specified as a **list** in
 YAML -- multiple attributes can be combined:
 
 | Attribute | What It Does |
-|-----------|-------------|
+| --- | --- |
 | `lowcardinality` | Retired -- the old spelling of `cardinality: low` |
-| `nullable` | Allows NULL values, at a storage and query cost -- use it when NULL means something other than empty |
-| `not_null` | Explicitly prevents NULL (overrides the primitive's default) |
+| `nullable` | Allows NULL, at a storage and query cost |
+| `not_null` | Prevents NULL, overriding the primitive's default |
 | `materialized` | Column computed on insert, not stored in source data |
 | `alias` | Virtual column computed at query time |
+
+Use `nullable` when NULL means something other than empty.
 
 ### Attributes Are Tied to Primitives
 
@@ -350,14 +363,14 @@ Like use cases, not every attribute applies to every type. The engine
 enforces valid combinations:
 
 | Attribute | Valid Primitives | Why |
-|-----------|-----------------|-----|
-| `lowcardinality` | `string`, `text` | The two the registry allows it on (dfe-schemas `registries/types.yaml`, `attributes`) |
+| --- | --- | --- |
+| `lowcardinality` | `string`, `text` | The two the registry allows it on |
 | `nullable` | all | Any type can be nullable |
 | `not_null` | all | Any type can be forced non-null |
 | `materialized` | all | Computed on insert -- any type |
 | `alias` | all | Computed at query time -- any type |
 
-If you specify `lowcardinality` on a `json` column, the engine rejects it
+The registry is dfe-schemas `registries/types.yaml` (`attributes`). If you specify `lowcardinality` on a `json` column, the engine rejects it
 at validation time.
 
 ### Nullability Defaults
@@ -429,15 +442,17 @@ that answers it. You declare the question. The engine picks the index, and can
 pick a different one on a later ClickHouse without your schema changing.
 
 | Use Case | The question | Example Columns |
-|----------|------------|-----------------|
+| --- | --- | --- |
 | `dimension` | I filter and group by this: `WHERE status = 'error'` | status, severity, region, org_id, category |
 | `exact_match` | I look up specific values | trace_id, request_id, span_id |
 | `range` | I query ranges, between, time windows: `WHERE latency > 100` | latency_ms, timestamp, bytes, risk_score |
 | `word_search` | I search for whole words: `WHERE hasToken(message, 'error')` | message, log_body, description |
-| `substring_search` | I search for fragments inside words: `WHERE message LIKE '%connection refused%'` | syslog_message, windows_event_data |
+| `substring_search` | I search for fragments inside words | syslog_message, windows_event_data |
 | `key_search` | I search the keys and values of a map column | attributes, labels |
 | `similarity_search(<dims>)` | I find records similar to this one | embedding |
 | *(empty)* | No index | raw payload, metadata |
+
+A `substring_search` query reads `WHERE message LIKE '%connection refused%'`.
 
 `similarity_search` is the one use case that takes an argument: ClickHouse needs
 the vector's dimension count up front and cannot read it off the column. You
@@ -455,14 +470,16 @@ Not every use case makes sense on every type. The engine enforces valid
 combinations:
 
 | Use Case | Valid Primitives | Why |
-|----------|-----------------|-----|
+| --- | --- | --- |
 | `dimension` | `string`, `integer`, `boolean`, `enum`, `ip`, `uuid` | Exact match -- needs discrete values |
-| `exact_match` | `string`, `uuid`, `integer`, `ip` | Point lookups on high-cardinality identifiers, numeric ids and addresses |
+| `exact_match` | `string`, `uuid`, `integer`, `ip` | Point lookups on identifiers and addresses |
 | `range` | `integer`, `float`, `datetime`, `timestamp`, `date`, `ip` | Range queries -- needs orderable values |
 | `word_search` | `string`, `text` | Token search -- only applies to text |
 | `substring_search` | `string`, `text` | Substring matching -- only applies to text |
 | `key_search` | `map` | The keys and values of a map column |
 | `similarity_search` | `vector` | Nearest neighbours in an embedding space |
+
+`exact_match` is for point lookups on high-cardinality identifiers, numeric ids and addresses.
 
 If you specify `word_search` on an `integer` column, the engine rejects it
 at validation time with a clear error.
@@ -474,16 +491,26 @@ engine developers and anyone curious about what happens behind the scenes. It
 is what the engine emits today, on the ClickHouse the stack pins -- not part of the
 vocabulary.
 
-| Use Case | ClickHouse Index Generated | Granularity | Notes |
-|----------|---------------------------|-------------|-------|
-| `dimension` | `set(0)`, or `bloom_filter` on a Nullable column | 4 | Exact distinct values per granule |
-| `exact_match` | `set(0)` on `cardinality: low`, else `bloom_filter` | 4 | The bloom filter is probabilistic -- false positives, no false negatives |
-| `range` | `minmax` | 4 | Stores min/max per granule |
-| `word_search` | `text(tokenizer=splitByNonAlpha)` | 1 | Native text index. Deterministic, no false positives, row-level filtering |
-| `substring_search` | `text(tokenizer=ngrams(3))` | 1 | Character n-gram text index for substring matching |
-| `key_search` | two indexes, `text(tokenizer=array)` over `mapKeys(col)` and `mapValues(col)` | 1 | A text index refuses a `Map` column itself, so the keys and the values are indexed apart |
-| `similarity_search(<dims>)` | `vector_similarity('hnsw', 'cosineDistance', <dims>)` | 100000000 | One index per part. `hnsw` is the only method the pinned ClickHouse implements |
-| *(empty)* | No index | -- | |
+The table gives the index each use case generates and its granularity.
+
+| Use Case | ClickHouse Index Generated | Granularity |
+| --- | --- | ---: |
+| `dimension` | `set(0)`, or `bloom_filter` on a Nullable column | 4 |
+| `exact_match` | `set(0)` on `cardinality: low`, else `bloom_filter` | 4 |
+| `range` | `minmax` | 4 |
+| `word_search` | `text(tokenizer=splitByNonAlpha)` | 1 |
+| `substring_search` | `text(tokenizer=ngrams(3))` | 1 |
+| `key_search` | Two text indexes, over the keys and the values | 1 |
+| `similarity_search(<dims>)` | `vector_similarity('hnsw', 'cosineDistance', <dims>)` | 100000000 |
+| *(empty)* | No index | - |
+
+- `dimension`: exact distinct values per granule.
+- `exact_match`: the bloom filter is probabilistic, with false positives and no false negatives.
+- `range`: stores min/max per granule.
+- `word_search`: a native text index. Deterministic, no false positives, row-level filtering.
+- `substring_search`: a character n-gram text index for substring matching.
+- `key_search`: `text(tokenizer=array)` over `mapKeys(col)` and over `mapValues(col)`. A text index refuses a `Map` column itself so the keys and the values are indexed apart.
+- `similarity_search`: one index per part. `hnsw` is the only method the pinned ClickHouse implements.
 
 `word_search` and `substring_search` generate the GA
 text index instead of the older bloom-filter based `tokenbf_v1` and
@@ -511,7 +538,14 @@ detection checkpoint, the engine's internal and hunt-coordination tables) keep
 whatever their definition declares and never take the default. The schema apply refuses a changed TTL on one of the engine's own tables as drift rather than expiring rows at boot. An undeclared TTL never removes a live one. Shortening a TTL expires the rows
 older than the new value.
 
-Changing the default: an admin sets it with `PUT /api/v1/system/retention` (`system:write`, which only the `admin` role holds by default). `GET` reports the effective value, the console value and the deployment value. The console value is committed to the deploy repo at `governance/settings/retention.yaml` (`default_ttl_days`), so it survives the loss of the engine and every change is an audited commit. `null` clears it. The PUT stores the value and returns. A background pass then brings every table that follows the default to it, the engine's own time-series tables and each deployed source's table, with `ALTER TABLE ... MODIFY TTL` (`REMOVE TTL` for 0). The pass holds the schema lease and renews it between tables. It runs after every change and at every start, and again until every table has the value, so a ClickHouse that is down when the value is stored takes it once it is back. It reads the console value once it holds the lease, so the newest committed value wins, and it applies nothing while that value or the deploy repo's remote cannot be read. Every later build, plan, deploy and boot reads the same value.
+Changing the default:
+
+- An admin sets it with `PUT /api/v1/system/retention` (`system:write`, which only the `admin` role holds by default). `GET` reports the effective value, the console value and the deployment value. `null` clears it.
+- The console value is committed to the deploy repo at `governance/settings/retention.yaml` (`default_ttl_days`) so it survives the loss of the engine and every change is an audited commit.
+- The PUT stores the value and returns. A background pass then brings every table that follows the default to it, with `ALTER TABLE ... MODIFY TTL` (`REMOVE TTL` for 0). That covers the engine's own time-series tables and each deployed source's table.
+- The pass holds the schema lease and renews it between tables. It runs after every change and at every start, and again until every table has the value, so a ClickHouse that is down when the value is stored takes it once it is back.
+- It reads the console value once it holds the lease so the newest committed value wins. It applies nothing while that value or the deploy repo's remote cannot be read.
+- Every later build, plan, deploy and boot reads the same value.
 
 At every start the same pass brings the engine's own tables and every deployed source's table to the effective default. The schema apply still refuses a changed default on the engine's own tables as drift, and the pass then applies it, so a changed `DFE_ENGINE_CLICKHOUSE_DEFAULT_TTL_DAYS` reaches every table on the next start. `dfe schema plan` and `dfe schema apply` read the deployment settings, never the deploy repo, so while a console value is set they report the engine's time-series tables as TTL drift, and `dfe schema apply --allow-drift` rewrites those TTLs to the deployment default.
 
@@ -529,14 +563,16 @@ dfe-loader's parser (`src/column_meta/mod.rs`) knows six directives and skips an
 other word:
 
 | Directive | Purpose | Example |
-|-----------|---------|---------|
+| --- | --- | --- |
 | `@source: field` | Copy from source data, with an optional `\| fallback` | `@source: timestamp \| now()` |
 | `@source: first(a/b/c)` | First present field from a list | `@source: first(user_id/uid/id)` |
 | `@renamed: field` | Source field path(s), the hand-written form of `@source` | `@renamed: logoriginal` |
-| `@computed: expr` | A [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) expression producing the value | `@computed: risk_score > 80` |
+| `@computed: expr` | A CEL expression producing the value | `@computed: risk_score > 80` |
 | `@default: value` | Substitute when the field is null or absent | `@default: unknown` |
 | `@skip` | Leave the column out of the insert | `@skip` |
 | `@coerce: category` | Override the type category for coercion | `@coerce: <category>` |
+
+The CEL language is defined in the [CEL language definition](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md).
 
 dfe-schemas also writes `@generated: <expr>` on a column ClickHouse fills from
 its DEFAULT, such as `_uuid`. The loader does not parse it.
@@ -570,11 +606,17 @@ The common header is not one-size-fits-all. Different data types need
 different system fields. Profiles define which common header fields to
 inject:
 
-| Profile | Fields | Use Case |
-|---------|--------|----------|
-| **timeseries** (default) | `_timestamp_load`, `_timestamp`, `_timestamp_received`, `_uuid`, `_org_id`, `_source`, `_raw`, `_json`, `_tags` | Full event ingestion (logs, alerts, audit) |
-| **minimal** | `_timestamp_load`, `_timestamp`, `_uuid`, `_org_id`, `_json` | High-volume structured data (metrics, flow records) |
-| **passthrough** | `_timestamp_load`, `_uuid`, `_org_id`, `_json` | Transparent bridge -- no timestamp injection |
+The table gives the three profiles and what each is for. The fields each injects are listed under it.
+
+| Profile | Use Case |
+| --- | --- |
+| timeseries (default) | Full event ingestion (logs, alerts, audit) |
+| minimal | High-volume structured data (metrics, flow records) |
+| passthrough | Transparent bridge, no timestamp injection |
+
+- timeseries: `_timestamp_load`, `_timestamp`, `_timestamp_received`, `_uuid`, `_org_id`, `_source`, `_raw`, `_json`, `_tags`.
+- minimal: `_timestamp_load`, `_timestamp`, `_uuid`, `_org_id`, `_json`.
+- passthrough: `_timestamp_load`, `_uuid`, `_org_id`, `_json`.
 
 ### Common Header Names Are Reserved
 
@@ -633,7 +675,7 @@ It declares `_timestamp_load`, `_timestamp`, `_timestamp_received`, `_org_id`, `
 
 The engine rebuilds it after every source deploy or delete. At startup it rebuilds once the [schema bootstrap](schema-bootstrap.md) converges or is switched off, never after a failed pass. Each rebuild reads the registry as it stands then. Concurrent rebuilds in one engine fold into one. A deleted source leaves the members while its table stays.
 
-Each rebuild applies the tenant row policy ([rbac.md](../control-plane/rbac.md)) to `all_sources` itself. Member tables keep their own policies, which also fence a read through it.
+Each rebuild applies the tenant row policy ([rbac-clickhouse.md](../control-plane/rbac-clickhouse.md)) to `all_sources` itself. Member tables keep their own policies, which also fence a read through it.
 
 The engine registers it on every team as the Observe source `all_sources`, timed on `_timestamp_load` because `_timestamp` reads as epoch 0 for a passthrough member. Registration retries with a growing backoff until dfe-hyperdx accepts it (`src/dfe_engine/hyperdx/engine_sources.py`).
 
@@ -678,6 +720,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -701,6 +745,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -712,7 +757,7 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L4 Detail -- Elastic template conversion
   accDescr: An Elastic index template goes to the template converter, which maps Elastic types to primitives and analyzers to use cases. It writes a source meta schema in YAML, which a source definition then names.
 
@@ -753,18 +798,20 @@ The converter flattens the field hierarchy into columns and writes `name`,
 
 ### Elastic -> Primitive Type Mapping
 
+The table gives the primitive and use case the converter picks for each Elastic type.
+
 | Elastic Type | Primitive | Use Case | Notes |
-|-------------|-----------|----------|-------|
-| `keyword`, `wildcard`, `version` | `string` | | No use case: cardinality is unknown |
+| --- | --- | --- | --- |
+| `keyword`, `wildcard`, `version` | `string` | - | No use case: cardinality is unknown |
 | `constant_keyword` | `string` | `dimension` | Bounded by definition |
 | `text`, `match_only_text` | `text` | `word_search` | Searching for whole words |
 | `long`, `integer`, `short`, `byte`, `unsigned_long` | `integer` | `range` | ch_override narrows if needed |
-| `double`, `float`, `half_float`, `scaled_float` | `float` | `range` | |
-| `boolean` | `boolean` | `dimension` | |
-| `date`, `date_nanos` | `datetime` | `range` | |
-| `ip` | `ip` | `range` | |
-| `geo_point` | `geo_point` | | |
-| `object`, `nested`, `flattened`, anything else | `json` (nullable) | | |
+| `double`, `float`, `half_float`, `scaled_float` | `float` | `range` | - |
+| `boolean` | `boolean` | `dimension` | - |
+| `date`, `date_nanos` | `datetime` | `range` | - |
+| `ip` | `ip` | `range` | - |
+| `geo_point` | `geo_point` | - | - |
+| `object`, `nested`, `flattened`, anything else | `json` (nullable) | - | - |
 
 The converter is invoked when creating a Source from an existing Elastic
 data source -- it bootstraps the schema so the user doesn't start from

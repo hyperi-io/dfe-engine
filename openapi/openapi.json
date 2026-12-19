@@ -387,7 +387,7 @@
           "Auth"
         ],
         "summary": "Get Setup Status",
-        "description": "Report first-run setup state and what is configured (no auth -- pre-login UI).\n\nDriven by the setup state machine (``state_machines/setup.py``). The\nregistries the wizard renders -- OIDC providers and organisations -- are\nreturned while setup is outstanding and dropped once it completes, so a\nconfigured deployment does not serve its inventory to anonymous callers.\nThe exception is the name and display name of each enabled OIDC provider,\nwhich stay (no configuration) because the login screen needs to know which\nIdPs to offer and what to call them. Accounts are never returned. The\n``first_user`` step reports whether a real (non break-glass) user exists.",
+        "description": "Report first-run setup state and what is configured (no auth -- pre-login UI).\n\nDriven by the setup state machine (``state_machines/setup.py``). The\nregistries the wizard renders -- OIDC providers and organisations -- are\nreturned while setup is outstanding and dropped once it completes, so a\nconfigured deployment does not serve its inventory to anonymous callers.\nThe exception is the name and display name of each enabled OIDC provider,\nwhich stay (no configuration) because the login screen needs to know which\nIdPs to offer and what to call them. Accounts are never returned. The\n``first_user`` step reports whether a real system admin of the deployment's own exists.",
         "operationId": "auth.setup-status.list",
         "responses": {
           "200": {
@@ -1860,7 +1860,7 @@
           "Accounts"
         ],
         "summary": "Delete Account",
-        "description": "Delete an account (admin only).\n\nRefused when the caller targets their own account, when the account holds the\nsystem admin role and no other usable admin-role account would remain\n(bootstrap admin and break-glass count when they can sign in), or when the\nstore refuses a recovery credential.",
+        "description": "Delete an account (admin only).\n\nRefused when the caller targets their own account, when the account holds the\nsystem admin role and no other usable admin-role account would remain\n(the bootstrap admin counts while it can sign in, break-glass never), or when the\nstore refuses a recovery credential.",
         "operationId": "auth.accounts.delete",
         "parameters": [
           {
@@ -3393,6 +3393,16 @@
               }
             }
           },
+          "409": {
+            "description": "last_admin: the change would leave no usable system admin other than break-glass",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -3481,6 +3491,16 @@
           },
           "403": {
             "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "last_admin: deleting the group would leave no usable system admin other than break-glass",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -8489,6 +8509,143 @@
             "sources"
           ],
           "verb": "engines",
+          "read_only": true,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "source:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
+        }
+      }
+    },
+    "/api/v1/sources/reserved-names": {
+      "get": {
+        "tags": [
+          "Sources"
+        ],
+        "summary": "List Reserved Names",
+        "description": "List the names a source may not take, because the core schema owns a table of that name.\n\nThe tables are those the core manifest declares in this deployment's data\ndatabase, the landing table (``main``) among them, in name order. A write of a\nsource named for one is refused with a 409 ``conflict``, so a console can\nrefuse the name before it saves. A source name is a lowercase DNS label, which\nhas no ``_``, so a name here that has one can never be a source's.",
+        "operationId": "sources.reserved-names",
+        "parameters": [
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Items per page: 0 means 50, above 1000 is cut to it",
+              "default": 0,
+              "title": "Page Size"
+            },
+            "description": "Items per page: 0 means 50, above 1000 is cut to it"
+          },
+          {
+            "name": "page_token",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The next_page_token of the previous page",
+              "title": "Page Token"
+            },
+            "description": "The next_page_token of the previous page"
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Items to skip, after page_token",
+              "default": 0,
+              "title": "Skip"
+            },
+            "description": "Items to skip, after page_token"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_str_"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "sources",
+          "resource": "sources",
+          "hierarchy": [
+            "sources"
+          ],
+          "verb": "reserved-names",
           "read_only": true,
           "cli": {
             "hidden": false,
@@ -51407,7 +51564,7 @@
               }
             ],
             "title": "Offset",
-            "description": "Not combinable with after_key"
+            "description": "A positive offset cannot be combined with after_key"
           },
           "after_key": {
             "anyOf": [
@@ -51509,7 +51666,7 @@
         },
         "type": "object",
         "title": "QueryOptions",
-        "description": "Query execution options.\n\nThese are standard parameters available for all queries.\nServer enforces maximums from query definition and global config.\n\nPagination modes:\n- Offset-based: Use `limit` and `offset` for simple pagination\n- Keyset: Use `order_by` with `after_key` (and `tiebreak_by` with\n  `after_tiebreak` when the key is not unique) for stable pagination\n\nA view that declares its own `limit` parameter caps its rows before any outer\npaging applies, so `order_by`, `after_key` and `offset` are refused on it."
+        "description": "Query execution options.\n\nThese are standard parameters available for all queries.\nServer enforces maximums from query definition and global config.\n\nPagination modes:\n- Offset-based: Use `limit` and `offset` for simple pagination\n- Keyset: Use `order_by` with `after_key` (and `tiebreak_by` with\n  `after_tiebreak` when the key is not unique) for stable pagination\n\nA view that declares its own `limit` parameter caps its rows before any outer\npaging applies, so `order_by`, `after_key` and a positive `offset` are refused on it."
       },
       "QueryResponse": {
         "properties": {
@@ -57268,7 +57425,7 @@
               "disabled"
             ],
             "title": "State",
-            "description": "Lifecycle state: active (all on), dormant (schema pre-positioned, routing/transform off), disabled (all off, table reclaimed)",
+            "description": "Lifecycle state: active (all on), dormant (schema pre-positioned, routing/transform off), disabled (all off, table retained)",
             "default": "active"
           },
           "deployed_version": {

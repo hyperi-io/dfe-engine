@@ -17,6 +17,7 @@ from dfe_engine.auth.account_durability import AccountGitState
 from dfe_engine.auth.accounts import Account, AccountStore
 from dfe_engine.auth.bootstrap import admin_account_password
 from dfe_engine.auth.breakglass import USERNAME as BREAKGLASS_USERNAME
+from dfe_engine.auth.groups import GroupStore
 from dfe_engine.auth.oidc.models import OIDCProvider
 from dfe_engine.auth.oidc.registry import OIDCProviderRegistry
 from dfe_engine.gitcrud import GitCrud, default_registry
@@ -44,10 +45,14 @@ def ctx(tmp_path: Path, monkeypatch) -> SetupContext:
     """A freshly bootstrapped deployment: seeded admin, nothing else configured."""
     accounts = AccountStore(tmp_path / "accounts")
     accounts.create("admin", "changeme", groups=["dfe-admins"])
+    groups = GroupStore(tmp_path / "groups")
+    groups.create("dfe-admins", ["admin"], members=["admin"])
+    groups.create("dfe-viewers", ["viewer"])
     orgs = OrgRegistry(tmp_path / "orgs")
     orgs.home = HomeOrgStore(config_dir=tmp_path, crud=None)
     return SetupContext(
         account_store=accounts,
+        group_store=groups,
         org_registry=orgs,
         oidc_registry=OIDCProviderRegistry(tmp_path / "oidc"),
     )
@@ -60,10 +65,17 @@ def _name_your_org(ctx: SetupContext) -> None:
     present(orgs.home).set(actor="test", name="acme")
 
 
+def _add_user(ctx: SetupContext, name: str = "alice", group: str = "dfe-admins") -> None:
+    """Create *name* as a member of *group*, which the group file makes it hold."""
+    present(ctx.account_store).create(name, "a-strong-user-password", groups=[group])
+    present(ctx.group_store).add_member(group, name)
+
+
 def _minted(ctx: SetupContext, **overrides) -> SetupContext:
     """The same deployment, with the admin password minted rather than defaulted."""
     return SetupContext(
         account_store=ctx.account_store,
+        group_store=ctx.group_store,
         org_registry=ctx.org_registry,
         oidc_registry=ctx.oidc_registry,
         bootstrap_admin_password=MINTED_ADMIN_PASSWORD,
@@ -82,7 +94,7 @@ def test_fresh_deployment_lands_on_the_first_required_step(ctx):
 
 def test_optional_oidc_never_blocks_completion(ctx):
     _name_your_org(ctx)
-    ctx.account_store.create("alice", "a-strong-user-password")
+    _add_user(ctx)
 
     state = SETUP_MACHINE.evaluate(_minted(ctx))
 
@@ -133,7 +145,7 @@ def test_disabled_oidc_provider_does_not_satisfy_the_step(ctx):
 def test_the_local_admin_does_not_count_as_the_first_user(ctx):
     assert STEP_FIRST_USER not in SETUP_MACHINE.evaluate(ctx).completed_steps
 
-    ctx.account_store.create("alice", "a-strong-user-password")
+    _add_user(ctx)
     assert STEP_FIRST_USER in SETUP_MACHINE.evaluate(ctx).completed_steps
 
 
@@ -145,37 +157,60 @@ def test_the_break_glass_account_does_not_count_as_the_first_user(ctx):
     has nobody to attribute work to.
     """
     ctx.account_store.create(BREAKGLASS_USERNAME, "a-recovery-password", groups=["dfe-admins"])
+    present(ctx.group_store).add_member("dfe-admins", BREAKGLASS_USERNAME)
 
     assert STEP_FIRST_USER not in SETUP_MACHINE.evaluate(ctx).completed_steps
 
-    ctx.account_store.create("alice", "a-strong-user-password")
+    _add_user(ctx)
     assert STEP_FIRST_USER in SETUP_MACHINE.evaluate(ctx).completed_steps
 
 
 def test_disabled_account_does_not_count_as_the_first_user(ctx):
-    ctx.account_store.create("alice", "a-strong-user-password")
+    _add_user(ctx)
     ctx.account_store.update("alice", enabled=False)
 
     assert STEP_FIRST_USER not in SETUP_MACHINE.evaluate(ctx).completed_steps
+
+
+@pytest.mark.parametrize(
+    "group",
+    [
+        pytest.param("dfe-viewers", id="no-admin-role"),
+        pytest.param("acme-admins", id="org-scoped-admin-group"),
+    ],
+)
+def test_a_first_user_without_system_admin_does_not_count(ctx, group):
+    """Setup completing on a non-admin leaves the seeded pair the only way to run the deployment."""
+    present(ctx.group_store).create("acme-admins", ["admin"], scope="org:acme")
+    _add_user(ctx, group=group)
+
+    assert STEP_FIRST_USER not in SETUP_MACHINE.evaluate(ctx).completed_steps
+
+    _add_user(ctx, name="bob")
+    assert STEP_FIRST_USER in SETUP_MACHINE.evaluate(replace(ctx)).completed_steps
 
 
 def test_external_account_counts_as_the_first_user(ctx):
     """A JIT-provisioned OIDC identity is a real user -- it has no local password."""
     ctx.account_store.create("bob", "", groups=[])
     ctx.account_store.update("bob", external=True, source_provider="entra")
+    present(ctx.group_store).add_member("dfe-admins", "bob")
 
     assert STEP_FIRST_USER in SETUP_MACHINE.evaluate(ctx).completed_steps
 
 
-def _seed_users(store: AccountStore, count: int) -> None:
-    """*count* enabled, password-less accounts named user-00 upward (no bcrypt, no cost)."""
+def _seed_users(ctx: SetupContext, count: int) -> None:
+    """*count* enabled, password-less admins named user-00 upward (no bcrypt, no cost)."""
     for i in range(count):
-        store.put(Account(username=f"user-{i:02}", password_hash="!", external=True))
+        present(ctx.account_store).put(
+            Account(username=f"user-{i:02}", password_hash="!", external=True)
+        )
+        present(ctx.group_store).add_member("dfe-admins", f"user-{i:02}")
 
 
 def test_the_first_user_check_stops_at_the_first_real_account(ctx, monkeypatch):
     """setup-status is unauthenticated and probed on every page load, so it reads no more than it must."""
-    _seed_users(ctx.account_store, 50)
+    _seed_users(ctx, 50)
     reads: list[str] = []
     real_read = AccountStore._read
     monkeypatch.setattr(
@@ -190,7 +225,7 @@ def test_the_first_user_check_stops_at_the_first_real_account(ctx, monkeypatch):
 
 def test_an_account_deleted_while_setup_is_read_is_not_an_error(ctx, monkeypatch):
     """A soft-delete renames a file while setup-status scans the directory."""
-    _seed_users(ctx.account_store, 3)
+    _seed_users(ctx, 3)
     real_read = AccountStore._read
 
     def delete_user_00_as_it_is_read(self, path):
@@ -367,7 +402,7 @@ def test_status_carries_the_default_ttl_from_the_context(ctx):
 
     # It survives completion: the console needs it long after the wizard is done.
     _name_your_org(ctx)
-    ctx.account_store.create("alice", "a-strong-user-password")
+    _add_user(ctx)
     done = SETUP_MACHINE.status(_minted(ctx, default_ttl_days=0))
     assert done.initial_setup.complete is True
     assert done.default_ttl_days == 0
@@ -386,7 +421,7 @@ def _with_git(ctx: SetupContext, *, merged: bool) -> SetupContext:
 def test_an_unmerged_deploy_repo_no_longer_blocks_setup(ctx):
     """The admin password comes from the store the deployment injects, not from git."""
     _name_your_org(ctx)
-    ctx.account_store.create("alice", "a-strong-user-password")
+    _add_user(ctx)
 
     state = SETUP_MACHINE.evaluate(_with_git(ctx, merged=False))
 
@@ -435,7 +470,7 @@ def test_first_run_finished_needs_every_required_step(
     if has_org:
         _name_your_org(ctx)
     if has_user:
-        ctx.account_store.create("alice", "a-strong-user-password")
+        _add_user(ctx)
     live = ctx if accounts_loaded else replace(ctx, account_store=None)
 
     assert first_run_finished(ctx=live, state=SETUP_MACHINE.evaluate(live)) is expected
@@ -459,7 +494,7 @@ def test_status_carries_your_org_until_setup_is_complete(ctx):
     _name_your_org(ctx)
     assert present(SETUP_MACHINE.status(ctx).your_org).name == "acme"
 
-    ctx.account_store.create("alice", "a-strong-user-password")
+    _add_user(ctx)
     assert SETUP_MACHINE.status(_minted(ctx)).your_org is None
 
 
@@ -480,7 +515,7 @@ def test_an_unreadable_your_org_doc_reads_as_unset(ctx, tmp_path):
 
 def test_status_never_carries_accounts(ctx):
     """Whether a user exists is a step verdict. The account list is not exposed."""
-    ctx.account_store.create("alice", "a-strong-user-password", groups=["dfe-admins"])
+    _add_user(ctx)
 
     status = SETUP_MACHINE.status(ctx)
 
@@ -508,7 +543,7 @@ def test_completed_setup_still_carries_the_password_hint(ctx):
         "kubectl -n dfe get secret dfe-engine -o jsonpath='{.data.admin-password}' | base64 -d"
     )
     _name_your_org(ctx)
-    ctx.account_store.create("alice", "a-strong-user-password")
+    _add_user(ctx)
 
     status = SETUP_MACHINE.status(
         _minted(ctx, deploy_kind="kubernetes", credential_fetch_command=command)
@@ -521,7 +556,7 @@ def test_completed_setup_still_carries_the_password_hint(ctx):
 
 def _complete(ctx: SetupContext) -> SetupContext:
     _name_your_org(ctx)
-    present(ctx.account_store).create("alice", "a-strong-user-password")
+    _add_user(ctx)
     return _minted(ctx)
 
 

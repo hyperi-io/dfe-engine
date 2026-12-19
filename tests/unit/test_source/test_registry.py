@@ -252,11 +252,11 @@ class TestList:
         with pytest.raises(SourceValidationError, match="reserved for the 'main' source"):
             registry.save_source(greedy)
 
-    @pytest.mark.parametrize("name", ["dlq", "detection", "repository"])
+    @pytest.mark.parametrize("name", ["dlq", "detection", "repository", "main"])
     def test_a_source_named_after_a_core_table_is_refused(
         self, registry: SourceRegistry, name: str
     ):
-        """Its table would be the core table, so its rows would land in dead letters or detections."""
+        """Its table would be the core table, so its rows would land in dead letters, detections or the landing table."""
         with pytest.raises(SourceReservedTableError, match="which the core schema owns"):
             registry.save_source(
                 Source.model_validate(
@@ -269,10 +269,12 @@ class TestList:
         assert not registry.source_exists(name)
 
     def test_the_main_source_may_match_everything(self, registry: SourceRegistry):
+        """The landing table is refused to an operator, so ``main`` is written by the core reconcile."""
         registry.save_source(
             Source.model_validate(
                 {"source": "main", "match": {"field": "_source", "operator": "always"}}
-            )
+            ),
+            core_reconcile=True,
         )
         assert present(registry.get_source("main").match).operator == "always"
 

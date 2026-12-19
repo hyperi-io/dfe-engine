@@ -6,14 +6,20 @@ written in a standard's vocabulary run transparently against DFE tables
 through generated views - the Sigma converter is a CONSUMER of this layer,
 not the owner of mapping logic.
 
-The mapping for a column is the first layer that names it.
+The mapping for a column is the first layer that names it. The table lists the four layers, highest priority first.
 
 | Priority | Layer | Description |
-|----------|-------|-------------|
-| 1 (highest) | inline `custom_mappings` | per-source overrides on the source's view entry - win per key |
-| 2 | registry override map | the view's `field_map` pin (`"{standard}/{name}"` or bare name), else the source-name convention |
-| 3 | default map | the standard's `_default` map (standard-wide defaults) |
-| 4 (lowest) | passthrough | field name used as-is |
+| --- | --- | --- |
+| 1 (highest) | inline `custom_mappings` | Per-source overrides, win per key |
+| 2 | registry override map | The view's `field_map` pin, else the source name |
+| 3 | default map | The standard's `_default` map |
+| 4 (lowest) | passthrough | Field name used as-is |
+
+Layer detail:
+
+- `custom_mappings` sit on the source's view entry.
+- The registry override map is chosen by the view's `field_map` pin (`"{standard}/{name}"` or a bare name), else by the source-name convention.
+- The default map holds the standard-wide defaults.
 
 A `field_map` pin replaces the source-name convention for the override
 layer, so several sources can share one map. A view with inline mappings and
