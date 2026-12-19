@@ -246,7 +246,8 @@ class EntraAdapter(OIDCGroupAdapter):
     GRAPH_BASE = "https://graph.microsoft.com/v1.0"
     _GRAPH_SCOPE = "https://graph.microsoft.com/.default"
     _PAGE_SIZE = 999  # Maximum $top value accepted by Graph API
-    _GROUP_QUERY = f"transitiveMemberOf/microsoft.graph.group?$select=id,displayName,mail,description&$top={_PAGE_SIZE}"
+    # The OData cast is an advanced query: Graph requires $count here and ConsistencyLevel on every page.
+    _GROUP_QUERY = f"transitiveMemberOf/microsoft.graph.group?$count=true&$select=id,displayName,mail,description&$top={_PAGE_SIZE}"
 
     def __init__(
         self,
@@ -334,7 +335,7 @@ class EntraAdapter(OIDCGroupAdapter):
         from scalo.http import AsyncHttpClient
 
         groups: list[GroupInfo] = []
-        headers = {"Authorization": f"Bearer {token}"}
+        headers = {"Authorization": f"Bearer {token}", "ConsistencyLevel": "eventual"}
         async with AsyncHttpClient(**PUBLIC_SAAS.http_kwargs(self.GRAPH_BASE)) as client:
             for _page in range(self.MAX_LOGIN_PAGES):
                 try:

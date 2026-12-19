@@ -20,6 +20,11 @@ _LISTING = "/transitiveMemberOf/microsoft.graph.group"
 # The tenant-wide listing is keyed in ``pages`` and ``fail_page`` as this principal.
 TENANT = "groups"
 
+# Graph serves an OData cast only as an advanced query: ConsistencyLevel eventual and $count.
+_ADVANCED_QUERY_REFUSED = {
+    "error": {"code": "Request_UnsupportedQuery", "message": "Unsupported Query."}
+}
+
 
 def _handler_for(*, graph: LocalGraph) -> type[BaseHTTPRequestHandler]:
     """Build a request handler class that answers from the settings of ``graph``."""
@@ -44,16 +49,24 @@ def _handler_for(*, graph: LocalGraph) -> type[BaseHTTPRequestHandler]:
             elif not split.path.endswith(_LISTING) or rest:
                 self._reply(body={}, status=404)
                 return
+            params = dict(p.split("=", 1) for p in split.query.split("&") if "=" in p)
+            consistency = self.headers.get("ConsistencyLevel", "")
             graph.requests.append(
-                {"authorization": self.headers.get("Authorization", ""), "principal": principal}
+                {
+                    "authorization": self.headers.get("Authorization", ""),
+                    "consistency_level": consistency,
+                    "params": params,
+                    "principal": principal,
+                }
             )
             if principal in graph.refuse:
                 status, body = graph.refuse[principal]
                 self._reply(body=body, status=status)
                 return
-            index = int(
-                dict(p.split("=", 1) for p in split.query.split("&") if "=" in p).get("page", 0)
-            )
+            if suffix and (consistency != "eventual" or params.get("$count") != "true"):
+                self._reply(body=_ADVANCED_QUERY_REFUSED, status=400)
+                return
+            index = int(params.get("page", 0))
             if graph.fail_page.get(principal) == index:
                 self._reply(body={"error": {"code": "BadRequest"}}, status=400)
                 return
@@ -73,7 +86,8 @@ def _handler_for(*, graph: LocalGraph) -> type[BaseHTTPRequestHandler]:
             page: dict[str, Any] = {"value": value}
             if index + 1 < len(pages):
                 base = graph.next_base or graph.base_url
-                page["@odata.nextLink"] = f"{base}/{principal}{suffix}?page={index + 1}"
+                count = "$count=true&" if suffix else ""
+                page["@odata.nextLink"] = f"{base}/{principal}{suffix}?{count}page={index + 1}"
             self._reply(body=page, status=200)
 
         def log_message(self, format: str, *args: object) -> None:
@@ -92,7 +106,9 @@ class LocalGraph:
     that may not read the groups: each object with only its id, the rest null.
     ``fail_page`` maps a principal to the page index that answers 400.
     ``next_base``, when set, is the origin each ``@odata.nextLink`` names instead of
-    this server's own. ``requests`` records the principal and Authorization of each call.
+    this server's own. ``requests`` records the principal, Authorization,
+    ConsistencyLevel and query parameters of each call. A cast listing without
+    ``ConsistencyLevel: eventual`` and ``$count=true`` answers 400, as Graph documents.
     """
 
     def __init__(self) -> None:
