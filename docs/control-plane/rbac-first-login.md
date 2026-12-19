@@ -52,7 +52,11 @@ recovery_tokens:
 
 `POST /api/v1/auth/recovery/login` with `token` burns it and opens the same recovery session break-glass opens, answering `remaining`, the unused tokens left. The burn is a commit conditional on the revision the token was read at, so a token works once across every replica. A malformed, unknown, wrong, used or revoked token answers `401 invalid_recovery_token`, counted against the caller's address by the sign-in throttle. Every attempt logs `auth.recovery_token.login` (warning) with the token's id. With gitops off there are no tokens: issuing answers `409 recovery_tokens_unavailable`.
 
-Issuing a new set revokes the old one in the same commit, unused tokens and open sessions alike. The admin who issues it is signed in and can issue again if the printout is lost. Issuing needs `account:write` through a platform role, and `GET /api/v1/auth/recovery/tokens` (`account:read`) reports `issued_at`, `issued_by`, `issued` and `remaining`. A recovery session can do neither, so a leaked token can't replace the set.
+Issuing a new set revokes the old one, unused tokens and open sessions alike. The admin who issues it is signed in and can issue again if the printout is lost. A token makes an admin, so issuing needs the `admin` role itself (`account:write` alone answers 403) and a re-auth grant for the setting `recovery-tokens` (`POST /api/v1/auth/reauth`, else `403 reauth_required`). `GET /api/v1/auth/recovery/tokens` (`account:read`) reports `issued_at`, `issued_by`, `issued` and `remaining`. A recovery session can do neither, so a leaked token can't replace the set.
+
+The set is routed as a break-glass hash change is: on main at once in dev, solo and auto-merge, a review in production with `DFE_ENGINE_GITOPS_MODE=team`. The response says which: `live: true` when the tokens work now, `live: false` with `git.pending` naming the review, and the old set working until it merges. Every write to the set (issue, burn, sign-out) is a commit conditional on the revision it read, retried on a moved head, so a concurrent writer of auth.yaml is never written over.
+
+`breakglass.enabled: false` turns off the break-glass password, not the tokens. To revoke every token, issue a new set and discard it.
 
 ## Startup checks and setup-status
 

@@ -37,11 +37,14 @@ from dfe_engine.api.deps import (
     get_role_config,
     provider_bindings,
     require_platform_action,
+    require_recovery_tokens_reauth,
     throttled,
 )
+from dfe_engine.api.v1.account_groups import check_role_assignment
 from dfe_engine.api.v1.auth import TokenResponse, end_caller_sessions, recovery_token_data
 from dfe_engine.api.write_turn import WRITE_TURN
-from dfe_engine.auth import breakglass, recovery_tokens
+from dfe_engine.auth import account_durability, breakglass, recovery_tokens
+from dfe_engine.auth.account_durability import AccountGitState
 from dfe_engine.auth.accounts import (
     BCRYPT_MAX_PASSWORD_BYTES,
     Account,
@@ -50,13 +53,16 @@ from dfe_engine.auth.accounts import (
 )
 from dfe_engine.auth.admin_retirement import account_holds_system_admin
 from dfe_engine.auth.audit import (
+    audit_account_change,
     audit_recovery_admin,
     audit_recovery_token_login,
     audit_recovery_tokens_issued,
 )
 from dfe_engine.auth.bootstrap import MIN_ADMIN_PASSWORD_LENGTH
+from dfe_engine.auth.models import Scope
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.auth.sessions import AUTH_TIME_CLAIM, SESSION_CLAIM, token_lifetime
+from dfe_engine.gitops.repo import PublishResult
 from dfe_engine.names import InvalidNameError, StoreName
 
 router = APIRouter(prefix="/recovery", tags=["Recovery"])
@@ -179,6 +185,9 @@ async def recover_admin(
         await run_blocking(functools.partial(_reset_admin, request, existing, body.password))
         action = "reset"
     audit_recovery_admin(user.user_id, body.username, action, _get_client_ip(request))
+    audit_account_change(
+        user.user_id, body.username, "created" if existing is None else "password_reset"
+    )
     await end_caller_sessions(request, user)
     return RecoverAdminResponse(username=body.username, action=action)
 
@@ -219,6 +228,11 @@ class IssuedRecoveryTokens(BaseModel):
     )
     issued_at: str = Field(description="When the set was issued, ISO-8601 UTC")
     remaining: int = Field(description="Unused tokens in the set")
+    live: bool = Field(
+        description="True when the set is on the deploy repo's main and its tokens work now. "
+        "False while it waits on the review git.pending names, and the old set stays live."
+    )
+    git: AccountGitState = Field(description="Where the set's commit stands in the deploy repo")
 
 
 class RecoveryTokenSet(BaseModel):
@@ -228,6 +242,16 @@ class RecoveryTokenSet(BaseModel):
     issued_by: str = Field(description="The admin who issued it")
     issued: int = Field(description="Tokens in the set")
     remaining: int = Field(description="Unused tokens in the set")
+
+
+async def require_admin_issuer(request: Request, user: CurrentUser) -> None:
+    """FastAPI dependency: the caller must be able to grant the admin role a token can make.
+
+    ``account:write`` alone is not enough: a custom role holding it would otherwise
+    issue a set and make itself admin with one of the tokens.
+    """
+    floor = request.app.state.account_store.protected
+    check_role_assignment(request, user, [floor.role], Scope())
 
 
 def _require_deploy_repo(request: Request) -> Any:
@@ -347,22 +371,62 @@ async def get_recovery_tokens(request: Request) -> RecoveryTokenSet:
     status_code=201,
     response_model=IssuedRecoveryTokens,
     openapi_extra=scalo_extra(verb="issue-tokens"),
-    dependencies=[WRITE_TURN, Depends(require_platform_action(scopes_dict["account_write"]))],
-    responses={409: {"description": "Gitops is off, so there is nowhere to keep the hashes"}},
+    dependencies=[
+        WRITE_TURN,
+        Depends(require_platform_action(scopes_dict["account_write"])),
+        Depends(require_admin_issuer),
+        Depends(require_recovery_tokens_reauth),
+    ],
+    responses={
+        403: {
+            "description": "The caller could not grant the admin role itself, or sent no "
+            "re-auth grant for recovery-tokens (reauth_required)",
+        },
+        409: {"description": "Gitops is off, so there is nowhere to keep the hashes"},
+    },
 )
 async def issue_recovery_tokens(
-    body: IssueRecoveryTokensRequest, user: CurrentUser, request: Request
+    body: IssueRecoveryTokensRequest, user: CurrentUser, request: Request, settings: Settings
 ) -> IssuedRecoveryTokens:
     """Issue a new recovery token set, revoking the old set and every session it opened.
 
     The setup wizard's last step calls this, and an admin calls it again to rotate.
-    The tokens are in this response only: the deploy repo keeps their SHA-384 hashes
-    at ``governance/settings/auth.yaml``, beside the break-glass hash. A recovery
+    A token makes an admin, so the caller must hold the admin role and a re-auth grant
+    for the setting ``recovery-tokens``. The tokens are in this response only: the
+    deploy repo keeps their SHA-384 hashes at ``governance/settings/auth.yaml``,
+    beside the break-glass hash. The set is routed as a break-glass hash change is:
+    live at once on a direct-commit deployment, live once the review merges in
+    production+team (``live`` false, ``git.pending`` naming the review). A recovery
     session cannot call it, so a leaked token cannot replace the set.
     """
     crud = _require_deploy_repo(request)
-    issued = await run_blocking(recovery_tokens.issue, crud, body.count, user.user_id)
+    issued = recovery_tokens.new_set(body.count, user.user_id)
+
+    def _write(branch: str) -> PublishResult:
+        return recovery_tokens.write_set(crud, issued, user.user_id, branch=branch)
+
+    try:
+        outcome = await run_blocking(
+            functools.partial(
+                account_durability.publish_recovery_tokens,
+                crud,
+                getattr(request.app.state, "forge", None),
+                environment=settings.env,
+                mode=settings.gitops.mode,
+                write=_write,
+                summary=f"issue {body.count} recovery tokens",
+                actor=user.user_id,
+                request_id=request.headers.get("X-Request-ID", ""),
+            )
+        )
+    except recovery_tokens.RecoveryTokensBusyError as exc:
+        raise ProblemError(503, str(exc), code="deploy_repo_busy") from exc
+    git = account_durability.state_from_outcome(crud, outcome)
     audit_recovery_tokens_issued(user.user_id, body.count)
     return IssuedRecoveryTokens(
-        tokens=issued.tokens, issued_at=issued.issued_at, remaining=len(issued.tokens)
+        tokens=issued.tokens,
+        issued_at=issued.issued_at,
+        remaining=len(issued.tokens),
+        live=git.merged,
+        git=git,
     )

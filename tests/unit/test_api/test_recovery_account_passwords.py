@@ -36,8 +36,9 @@ from scalo.logger import logger
 
 from dfe_engine.api.app import create_app
 from dfe_engine.api.deps import _registries, requires_session
-from dfe_engine.auth import breakglass
+from dfe_engine.auth import breakglass, recovery_tokens
 from dfe_engine.auth.accounts import matches_digest
+from dfe_engine.auth.reauth import REAUTH_HEADER
 from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.secrets import build_secrets
 from dfe_engine.settings import (
@@ -118,9 +119,14 @@ def _settings(
 
 
 @contextlib.contextmanager
-def _booted(settings: DFESettings) -> Generator[tuple[FastAPI, TestClient]]:
-    """A started engine. Leaving the block stops it, as a pod being replaced does."""
-    app = waive_reauth(create_app(settings=settings))
+def _booted(settings: DFESettings, *, waived: bool = True) -> Generator[tuple[FastAPI, TestClient]]:
+    """A started engine, with re-auth grants waived unless *waived* is False.
+
+    Leaving the block stops it, as a pod being replaced does.
+    """
+    app = create_app(settings=settings)
+    if waived:
+        waive_reauth(app)
     try:
         with TestClient(app, raise_server_exceptions=False) as client:
             yield app, client
@@ -830,3 +836,83 @@ class TestRecoveryTokens:
 
         assert (issue.status_code, issue.json()["code"]) == (409, "recovery_tokens_unavailable")
         assert (redeem.status_code, redeem.json()["code"]) == (401, "invalid_recovery_token")
+
+
+class TestIssuingATokenSet:
+    """Issuing a set mints a way to make an admin, so it is held as an admin change is (#347)."""
+
+    def test_issuing_needs_a_reauth_grant(self, tmp_path):
+        settings = _settings(tmp_path, gitops=True)
+        with _booted(settings, waived=False) as (app, client):
+            headers = _alice(app, settings)
+            refused = client.post(f"{_RECOVERY}/tokens", json={"count": 1}, headers=headers)
+            grant = client.post(
+                "/api/v1/auth/reauth",
+                json={"kind": "setting", "password": MINTED_USER, "target": "recovery-tokens"},
+                headers=headers,
+            )
+            opened = client.post(
+                f"{_RECOVERY}/tokens",
+                json={"count": 1},
+                headers={**headers, REAUTH_HEADER: grant.json()["grant"]},
+            )
+
+        assert (refused.status_code, refused.json()["code"]) == (403, "reauth_required")
+        assert grant.status_code == 200, grant.text
+        assert opened.status_code == 201, opened.text
+
+    def test_a_role_with_account_write_but_not_admin_cannot_issue(self, tmp_path):
+        settings = _settings(tmp_path, gitops=True)
+        with _booted(settings) as (app, client):
+            role = client.post(
+                "/api/v1/auth/roles",
+                json={"name": "helpdesk", "permissions": ["account:read", "account:write"]},
+                headers=_alice(app, settings),
+            )
+            assert role.status_code in (200, 201), role.text
+            app.state.group_store.create("helpdesk-team", ["helpdesk"], members=["hd"])
+            app.state.account_store.create("hd", MINTED_USER, groups=["helpdesk-team"])
+            headers = _headers(app, settings, "hd")
+            # The role holds what the route's own permission check asks for.
+            listed = client.get(_ACCOUNTS, headers=headers)
+            resp = client.post(f"{_RECOVERY}/tokens", json={"count": 1}, headers=headers)
+            issued = recovery_tokens.status(app.state.gitcrud).issued
+
+        assert listed.status_code == 200, listed.text
+        assert resp.status_code == 403, resp.text
+        assert issued == 0
+
+    def test_on_a_direct_commit_deployment_the_set_is_live_at_once(self, tmp_path):
+        settings = _settings(tmp_path, gitops=True)
+        with _booted(settings) as (app, client):
+            resp = client.post(
+                f"{_RECOVERY}/tokens", json={"count": 1}, headers=_alice(app, settings)
+            )
+            redeemed = _redeem(client, resp.json()["tokens"][0])
+
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["live"] is True
+        assert resp.json()["git"]["merged"] is True
+        assert redeemed.status_code == 200, redeemed.text
+
+    def test_on_a_review_deployment_the_set_waits_on_the_pull_request(self, tmp_path):
+        settings = _settings(tmp_path, gitops=True, env=PROD)
+        with _booted(settings) as (app, client):
+            forge = _RecordingForge()
+            app.state.forge = forge
+            resp = client.post(
+                f"{_RECOVERY}/tokens", json={"count": 2}, headers=_alice(app, settings)
+            )
+            redeemed = _redeem(client, resp.json()["tokens"][0])
+            on_main = recovery_tokens.status(app.state.gitcrud).issued
+
+        assert resp.status_code == 201, resp.text
+        body = resp.json()
+        assert len(body["tokens"]) == 2
+        assert body["live"] is False
+        assert (body["git"]["committed"], body["git"]["merged"]) == (True, False)
+        assert body["git"]["pending"]["pr_url"] == _PR_URL
+        assert len(forge.opened) == 1
+        # Main holds no set until the review merges, so no token from it works yet.
+        assert on_main == 0
+        assert (redeemed.status_code, redeemed.json()["code"]) == (401, "invalid_recovery_token")

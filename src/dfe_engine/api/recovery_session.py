@@ -25,7 +25,7 @@ from scalo.api import ProblemError
 from dfe_engine.api.password_change import request_path
 from dfe_engine.auth.audit import audit_permission_denied
 
-# Token claim marking a recovery session, for a peer that verifies engine tokens by signature.
+# Token claim marking a recovery session. dfe-hyperdx refuses one through /auth/me, not by this.
 RECOVERY_CLAIM = "recovery_session"
 
 # The one change a recovery session exists to make.

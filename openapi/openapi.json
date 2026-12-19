@@ -6526,17 +6526,31 @@
           "Recovery"
         ],
         "summary": "Issue Recovery Tokens",
-        "description": "Issue a new recovery token set, revoking the old set and every session it opened.\n\nThe setup wizard's last step calls this, and an admin calls it again to rotate.\nThe tokens are in this response only: the deploy repo keeps their SHA-384 hashes\nat ``governance/settings/auth.yaml``, beside the break-glass hash. A recovery\nsession cannot call it, so a leaked token cannot replace the set.",
+        "description": "Issue a new recovery token set, revoking the old set and every session it opened.\n\nThe setup wizard's last step calls this, and an admin calls it again to rotate.\nA token makes an admin, so the caller must hold the admin role and a re-auth grant\nfor the setting ``recovery-tokens``. The tokens are in this response only: the\ndeploy repo keeps their SHA-384 hashes at ``governance/settings/auth.yaml``,\nbeside the break-glass hash. The set is routed as a break-glass hash change is:\nlive at once on a direct-commit deployment, live once the review merges in\nproduction+team (``live`` false, ``git.pending`` naming the review). A recovery\nsession cannot call it, so a leaked token cannot replace the set.",
         "operationId": "auth.recovery.issue-tokens",
+        "parameters": [
+          {
+            "name": "X-DFE-Reauth",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "The grant POST /auth/reauth returned for this change",
+              "default": "",
+              "title": "X-Dfe-Reauth"
+            },
+            "description": "The grant POST /auth/reauth returned for this change"
+          }
+        ],
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/IssueRecoveryTokensRequest"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "201": {
@@ -6560,7 +6574,7 @@
             }
           },
           "403": {
-            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "description": "The caller could not grant the admin role itself, or sent no re-auth grant for recovery-tokens (reauth_required)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -46932,13 +46946,24 @@
             "type": "integer",
             "title": "Remaining",
             "description": "Unused tokens in the set"
+          },
+          "live": {
+            "type": "boolean",
+            "title": "Live",
+            "description": "True when the set is on the deploy repo's main and its tokens work now. False while it waits on the review git.pending names, and the old set stays live."
+          },
+          "git": {
+            "$ref": "#/components/schemas/AccountGitState",
+            "description": "Where the set's commit stands in the deploy repo"
           }
         },
         "type": "object",
         "required": [
           "tokens",
           "issued_at",
-          "remaining"
+          "remaining",
+          "live",
+          "git"
         ],
         "title": "IssuedRecoveryTokens",
         "description": "A new set, shown once."

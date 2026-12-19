@@ -264,6 +264,37 @@ def publish_breakglass_hash(
     )
 
 
+def publish_recovery_tokens(
+    gc: GitCrud,
+    forge: ForgeProvider | None,
+    *,
+    environment: str,
+    mode: str,
+    write: Callable[[str], PublishResult],
+    summary: str,
+    actor: str,
+    request_id: str = "",
+) -> WriteOutcome:
+    """Route a new recovery token set as a break-glass hash change is routed.
+
+    Direct to main in dev/solo, a review PR in production+team, a review branch and
+    the merge command when that posture has no forge. So a stolen admin session on a
+    reviewed deployment mints no live token until someone merges the review.
+    """
+    return _route(
+        gc,
+        forge,
+        environment=environment,
+        mode=mode,
+        username="recovery-tokens",
+        summary=summary,
+        what="a new recovery token set",
+        actor=actor,
+        request_id=request_id,
+        write=write,
+    )
+
+
 def _route(
     gc: GitCrud,
     forge: ForgeProvider | None,
