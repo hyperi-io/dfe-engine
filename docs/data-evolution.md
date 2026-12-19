@@ -37,6 +37,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -60,6 +62,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -71,9 +74,9 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L4 Detail -- Data evolution stages
-  accDescr: In stage 0 dfe-receiver or dfe-fetcher lands data in the main table as _json. Promoting fields gives the source a meta schema in stage 1. In stage 2 the source gets a routing condition and its own topic and table, with an optional transform.
+  accDescr: In stage 0 data lands in the main table as _json. Promoting fields gives the source a meta schema in stage 1. In stage 2 the source gets a routing condition and its own topic and table.
 
   subgraph s0["0 It lands"]
     main[("<b>main table</b><br/><span>_json</span>")]
@@ -82,7 +85,7 @@ flowchart TB
     meta["<b>Meta schema</b>"]
   end
   subgraph s2["2 DFE source"]
-    direction LR
+    direction TB
     route["<b>Routing condition</b>"]
     own[("<b>Own topic and table</b>")]
     route --> own
@@ -108,7 +111,7 @@ flowchart TB
   style s2 fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
-*Figure 1. L4 Detail -- Data evolution stages. The promote and own source arrows are optional steps, and dfe-receiver or dfe-fetcher fills the main table.* Up: [L2 Services -- dfe-engine](architecture.md). Down: [L4 Detail -- How a table gets built](#how-a-table-gets-built), [L4 Detail -- What a transform does](#what-a-transform-is-actually-for).
+*Figure 1. L4 Detail -- Data evolution stages. The promote and own source arrows are optional steps.* Up: [L2 Services -- dfe-engine](architecture.md). Down: [L4 Detail -- How a table gets built](#how-a-table-gets-built), [L4 Detail -- What a transform does](#what-a-transform-is-actually-for).
 
 Nothing forces you down the stages. A source can sit in stage 0 forever, and stage 3 below drops `_json` from a source you know fully.
 
@@ -168,6 +171,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -191,6 +196,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -308,6 +314,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -331,6 +339,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -394,32 +403,7 @@ net was down, is gone rather than slow.
 It is a maturity statement. Never a default. Nothing pushes you here and most
 tables should never arrive.
 
-dfe-loader's `metadata.capture_mode`
-(`full`, `json_only`, `raw_only`, `extracted_only`) decides what it writes, with
-`metadata.table_capture_modes` for per-table control, and the column directive
-framework reaches the same end with `@skip` on `_json`. The control plane says it
-through a derived schema's `capture_json` and `capture_raw`, which the engine
-compiles into the loader's per-table `table_capture_modes`.
-
-A column's `expr` is a loader instruction. dfe-loader reads directives out of ClickHouse column
-COMMENTs, and every one has an exact config-cascade equivalent. Config wins over
-the DDL comment.
-
-| Annotation | Meaning |
-|---|---|
-| `@skip` | Omit the column from the insert entirely |
-| `@default:value` | Substitute when the column is null or absent |
-| `@source:path` | Source field path, with an optional `\| fallback` |
-| `@computed:expr` | A CEL expression producing this column's value |
-| `@coerce:category` | Override the type category for coercion |
-
-`@source` is the vocabulary dfe-schemas emits -- so a meta schema's
-`expr: "@source: host.name"` becomes a column comment, which is what tells the
-loader where to read that field from. So a derived schema keeps its
-base's `expr` unchanged and only overrides the index.
-
-CEL also appears at `@computed` on a column. Routing CEL is held to the Fast
-profile because it runs against every record.
+The loader's capture modes, the column directives and the derived schema's `capture_json` and `capture_raw` are in [Capture modes and column directives](data-evolution-loader-directives.md).
 
 ## Promote: see it, then give it a column
 
@@ -435,10 +419,10 @@ row, so `port` can be `8080` in one record and `"http"` in the next. Inserts
 never fail on it. Queries do.
 
 While every `port` is a number, `WHERE _json.port = 8080` works. The first
-string to land at that path breaks it, with no change to the query:
+string to land at that path breaks it, with no change to the query. On ClickHouse 26.3, with a path holding numbers and strings, each query gives:
 
-| Query on a path holding numbers and strings | Result on ClickHouse 26.3 |
-|---------------------------------------------|---------------------------|
+| Query | Result |
+| --- | --- |
 | `_json.port = 8080`, `>`, `<` | `NO_COMMON_TYPE`: no supertype for String and UInt16 |
 | `_json.port IN (8080, 443)` | `ILLEGAL_TYPE_OF_ARGUMENT`: Dynamic is not allowed in `IN` |
 | `startsWith(_json.port, 'ht')`, `LIKE`, `position` | `ILLEGAL_TYPE_OF_ARGUMENT` on every number row |
