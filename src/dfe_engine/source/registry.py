@@ -981,17 +981,15 @@ class SourceRegistry:
 
     @staticmethod
     def _refuse_reserved_table(source: Source) -> None:
-        """Refuse an operator source whose table is one the core manifest owns, such as ``dlq`` or ``detection``.
+        """Refuse an operator source whose table is one the core manifest owns, such as ``dlq``, ``detection`` or the landing table.
 
-        The landing table is the exception, because the ``main`` source writes to it.
+        The ``main`` core source writes to the landing table through ``core_reconcile``, which skips this gate.
         """
-        from dfe_engine.schema.core_schema import landing_table_name
         from dfe_engine.schema.plan import data_table_names
         from dfe_engine.settings import get_settings
 
         database = get_settings().clickhouse.effective_data_database
-        reserved = data_table_names(data_database=database) - {landing_table_name()}
-        if source.table_name in reserved:
+        if source.table_name in data_table_names(data_database=database):
             raise SourceReservedTableError(source=source.source)
 
     def _validate_save(self, source: Source, *, core_reconcile: bool = False) -> None:
