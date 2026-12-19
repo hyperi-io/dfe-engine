@@ -144,9 +144,8 @@ class QueryShim:
     def _close(client: Any) -> None:
         """Close a client the shim no longer holds.
 
-        clickhouse-connect registers a TLS client's connection pool in a process-wide
-        table that only ``close()`` removes it from, so a client dropped unclosed
-        holds its pool and socket for the life of the process.
+        A TLS client's pool is the one its context shares (``ClickHouseTls.connect_kwargs``),
+        so it outlives the client. ``close()`` frees what the client built for itself.
         """
         # A failed close must not turn the held value into an error KEDA sees.
         with contextlib.suppress(Exception):
