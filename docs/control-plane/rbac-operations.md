@@ -10,8 +10,6 @@ Roles hold `argo:{resource}:{action}` permissions in `roles.yaml`, and the scope
 
 Logins, denied authorisation decisions and admin changes are logged for compliance (SOC 2, GDPR) via structured OTel log events (`scalo.logger`). An allowed decision is not logged.
 
-The audit events, their log keys and their level:
-
 | Event | Log key | Level |
 |---|---|---|
 | Login success | `auth.login.success` | info |
@@ -25,8 +23,6 @@ The audit events, their log keys and their level:
 | JIT provisioning | `auth.jit.{event}` | info / warning |
 | Org change | `org.{change}` | info |
 | Resource change | `resource.{type}.{change}` | info |
-
-The values behind the placeholders:
 
 - Account `{change}`: `created`, `updated`, `deleted`, `password_reset`, `password_changed` (by the account's owner), `attributes_updated`, `sensitive_attributes_updated`, a password rotation, ending sessions, retiring the bootstrap admin.
 - Group `{change}`: `created`, `updated`, `deleted`, `member_added`, `member_removed`, `attributes_updated`, `sensitive_attributes_updated`.
@@ -196,7 +192,7 @@ flowchart LR
 
 *Figure 1. L4 Detail -- Auth modules.* Up: [Control plane](README.md).
 
-The auth modules and what each holds. Paths are under `src/dfe_engine/`:
+Paths are under `src/dfe_engine/`:
 
 | Module | Holds |
 |---|---|
@@ -207,7 +203,7 @@ The auth modules and what each holds. Paths are under `src/dfe_engine/`:
 | `auth/local_provider.py` | `LocalAuthProvider` |
 | `auth/bootstrap.py` | `bootstrap_auth()`, default groups, seeded accounts |
 | `auth/audit.py` | The `audit_*()` event functions |
-| `auth/resources/roles.yaml` | The 8 built-in roles |
+| `auth/resources/roles.yaml` | The 10 built-in roles |
 | `auth/oidc/` | `OIDCProviderRegistry`, `sync_provider()` |
 | `api/deps.py` | `get_current_user()`, `require_action()` |
 | `api/v1/auth.py`, `api/app.py` | Login, refresh and `me`, and the lifespan bootstrap |
@@ -219,13 +215,11 @@ The auth modules and what each holds. Paths are under `src/dfe_engine/`:
 
 ## 13. Edge Cases
 
-The edge cases and what the engine does in each:
-
 - Multi-role user: a platform grant with `query:execute` reads as the platform user. Otherwise the caller must resolve to exactly one org, or gets `403 no_single_org` ([section 5.2](rbac-clickhouse.md#52-who-reads-as-whom)).
 - dfe-hyperdx unavailable: non-fatal. Org CRUD succeeds. Sync retried in background.
 - ClickHouse unavailable: `/readyz` reports NotReady as long as its ping fails. Liveness is untouched, so the pod is not restarted. The CH RBAC reconcile retries in the background ([section 6.2](rbac-orgs.md#62-org-creation-flow)).
-- Unknown OIDC group: no linked group with a role, so the sign-in is turned down with `401 no_role_granted` and no account is created ([section 2.1](rbac-sign-in.md#21-identity-resolution-chain)).
-- OIDC adapter failure: failsafe, returns empty results and auth continues with available info.
+- Unknown OIDC group: no linked group with a role so the sign-in is turned down with `401 no_role_granted` and no account is created ([section 2.1](rbac-sign-in.md#21-identity-resolution-chain)).
+- OIDC adapter failure: a login keeps the token's groups, else the account's stored ones and a refusal reads as no directory groups. A failed sync listing raises and changes no group ([section 4.3](rbac-oidc-providers.md#43-adapter-implementations)).
 - Default password in use: a dev `DFE_ENGINE_ENV` gets a warning at startup and `default_credentials: true` on setup-status. Any other `DFE_ENGINE_ENV`: the engine will not start ([section 3.5](rbac-first-login.md#35-first-login-the-two-seeded-accounts)).
 
 ## 14. Non-Goals
@@ -236,7 +230,7 @@ The edge cases and what the engine does in each:
 - Dynamic K8s service discovery (future enhancement)
 - Envoy Gateway SecurityPolicy CRD generation (managed by dfe-infra)
 - ClickHouse cluster provisioning (managed by dfe-infra)
-- Role hierarchy / inheritance (flat roles sufficient for 8-role set)
+- Role hierarchy / inheritance (flat roles sufficient for the 10-role set)
 
 ## 15. References
 

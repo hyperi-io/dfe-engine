@@ -10,7 +10,7 @@ YAML-backed CRUD via `OrgRegistry`, one file per org in `orgs/` under `DFE_CONFI
 
 ### 6.2 Org Creation Flow
 
-`POST /api/v1/orgs` stores the org's tenant ids in its hunts, creates the org, then reconciles ClickHouse RBAC and asks dfe-hyperdx for a team (`src/dfe_engine/api/v1/orgs.py`, `src/dfe_engine/orgs/lifecycle.py`).
+`POST /api/v1/orgs` stores the org's tenant ids in its hunts, creates the org and its `<org>-admins` and `<org>-viewers` groups, then reconciles ClickHouse RBAC and asks dfe-hyperdx for a team (`src/dfe_engine/api/v1/orgs.py`, `src/dfe_engine/orgs/lifecycle.py`).
 
 ```mermaid
 ---
@@ -67,6 +67,7 @@ A reconcile that raises, ClickHouse unreachable being the usual cause, is logged
 A hunt stores the tenant ids each of its customer orgs resolved to, because the hunt runner reads the deploy repo and the org registry is not in it. `POST /api/v1/orgs`, and `PUT` and `DELETE` on `/api/v1/orgs/{name}`, store the org's tenant ids afresh in every hunt naming it, as one deploy-repo commit, before the org itself is written. A hunt write that fails leaves the org as it was, so the same request can be sent again, and a `PUT` with nothing changed repairs a hunt holding stale ids.
 
 - Delete: the hunt keeps the org's name and loses its ids, so it fails as `unknown_customers` and holds its watermark until someone edits it.
+- Groups: the delete removes the org's providers and accounts and revokes its API keys, then drops its `<org>-admins` and `<org>-viewers` groups before the registry entry.
 - Rename: an org's name is its identity, so `PUT` cannot change it.
 - Review: production with `DFE_ENGINE_GITOPS_MODE=team` puts the hunt change on one review branch, the org answer has the `X-DFE-Review-Required` header, and the runner keeps the old ids until it is merged.
 

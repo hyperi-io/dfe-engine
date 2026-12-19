@@ -24,7 +24,7 @@ A listed database holds shared reference data and no org's rows. The runner will
 
 ## Usage reads
 
-`GET /api/v1/usage` and `GET /api/v1/usage/overview` read the usage rollup (`usage_daily` and `usage_minute`) and need `usage:read` at system scope or at the scope of one of the caller's orgs ([rbac.md](rbac-roles.md#23-permission-taxonomy)). The deciding step is the one the other reads use: whether the caller's grant reads every org for `usage:read` (`api/deps.py::reads_every_org`).
+`GET /api/v1/usage` and `GET /api/v1/usage/overview` read the usage rollup (`usage_daily` and `usage_minute`) and need `usage:read` at system scope or at the scope of one of the caller's orgs ([section 2.3](rbac-roles.md#23-permission-taxonomy)). The deciding step is the one the other reads use: whether the caller's grant reads every org for `usage:read` (`api/deps.py::reads_every_org`).
 
 A caller with a grant that reads every org sees the deployment-wide rows, and may name any registered org with `org`. It can read all four metrics. An unregistered org answers `422 unknown_org`, and an org given for `cores_deployed` or `node_cores` answers `422 not_per_org`, because those two are counted for the deployment.
 

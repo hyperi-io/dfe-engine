@@ -93,8 +93,6 @@ flowchart LR
 
 *Figure 1. L4 Detail -- Control-plane repos.* Up: [L2 Services -- dfe-engine](../architecture.md).
 
-The five repos and what each does:
-
 - dfe-engine is the config control plane and the sole authorisation decision point. It hosts the FastAPI API and the generated `dfe` CLI. Everything else in the layer keys off its API.
 - dfe-schemas is the schema source of truth: the common event header, the hunt-results DDL and the profiles. The engine reads the version-pinned `dfe-schemas` wheel and creates the ClickHouse objects from it.
 - dfe-ui is the operator console, a window over the engine API that decides nothing. It holds the engine-minted JWT and reads its expiry, and the engine verifies it.
@@ -105,8 +103,6 @@ The five repos and what each does:
 
 Each holds one kind of authoritative state, every other component reads it or an artefact generated from it, and each has exactly one write path, so a change is auditable and consumers cannot diverge.
 
-The five sources of truth, where each lives and who writes it:
-
 | Source of truth | Lives in | Written by |
 |---|---|---|
 | API surface, `openapi.json` | dfe-engine `openapi/` | `scripts/generate_openapi.py` |
@@ -115,13 +111,11 @@ The five sources of truth, where each lives and who writes it:
 | Deployed state, gitops YAML | dfe-deploy, one per deployment | The engine API, `dfe local` |
 | AuthZ: RBAC roles and scopes | `rbac/roles.yaml`, scope constants | The role API, a code change |
 
-The detail behind each row:
-
 - API surface: `openapi.json` is consumed by dfe-ui types, the Prism contract mock and the route map. It is generated from the FastAPI routes, never written by hand.
-- Schema: the event header, the hunt-results DDL and the profiles live in dfe-schemas, in the `dfe-schemas` wheel pinned in `uv.lock`. The engine creates the ClickHouse objects from it at startup, and `dfe schema` reads it.
-- Deployment definition: it lives in each app's thin chart, built from its deployment contract, plus dfe-infra values and the deploy-repo overlays. Argo CD consumes it. Each app's release writes its chart, dfe-infra writes its values, and the engine writes the overlays (one `values/<service>-<instance>-values.yaml` per app instance, each write a gitops commit). Where no chart runs (Compose), `src/dfe_engine/appmgmt/appconfig.py` merges an overlay's `config:` over the base config into the app's config file.
-- Deployed state: dfe-deploy holds one per deployment. Argo CD consumes it, and the engine reads it for current state. Every mutation is a git commit through the engine API, and `dfe local` is the break-glass path when the daemon is down.
-- AuthZ: roles live in `rbac/roles.yaml` under `DFE_CONFIG_DIR`, seeded from `src/dfe_engine/auth/resources/roles.yaml`. Scopes live in `src/dfe_engine/auth/rbac_scopes/scope_constants.py`. The API (`require_action`) and the CLI consume them. The engine's role API writes roles, and a code change writes scopes.
+- Schema: the event header, the hunt-results DDL and the profiles live in dfe-schemas, in the `dfe-schemas` wheel pinned in `uv.lock`. The engine creates the ClickHouse objects from it at startup and `dfe schema` reads it.
+- Deployment definition: it lives in each app's thin chart, built from its deployment contract, plus dfe-infra values and the deploy-repo overlays. Argo CD consumes it. Each app's release writes its chart, dfe-infra writes its values and the engine writes the overlays (one `values/<service>-<instance>-values.yaml` per app instance, each write a gitops commit). Where no chart runs (Compose), `src/dfe_engine/appmgmt/appconfig.py` merges an overlay's `config:` over the base config into the app's config file.
+- Deployed state: dfe-deploy holds one per deployment. Argo CD consumes it and the engine reads it for current state. Every mutation is a git commit through the engine API and `dfe local` is the break-glass path when the daemon is down.
+- AuthZ: roles live in `rbac/roles.yaml` under `DFE_CONFIG_DIR`, seeded from `src/dfe_engine/auth/resources/roles.yaml`. Scopes live in `src/dfe_engine/auth/rbac_scopes/scope_constants.py`. The API (`require_action`) and the CLI consume them. The engine's role API writes roles and a code change writes scopes.
 
 The engine reads dfe-schemas and the RBAC roles, and Argo CD syncs the deploy repo with the charts and dfe-infra values.
 
@@ -221,7 +215,7 @@ To change one, go through its writer: edit the routes and regenerate the spec, c
 
 ## The API source of truth
 
-`openapi/openapi.json`, the API source of truth, is generated from the FastAPI app (`uv run python scripts/generate_openapi.py`) and committed. The routes feed it, and every consumer keys off the routes or the file, never off a hand-kept copy.
+`openapi/openapi.json` is generated from the FastAPI app (`uv run python scripts/generate_openapi.py`) and committed. The routes feed it, and every consumer keys off the routes or the file, never off a hand-kept copy.
 
 The dfe CLI and Swagger UI read the live routes, and dfe-ui and the Prism mock read the committed `openapi.json`.
 
@@ -325,7 +319,7 @@ When the API changes, change the routes, regenerate `openapi.json`, and every co
 
 ## Pages in this area
 
-The auth and RBAC pages, and what each covers:
+The RBAC pages share one section numbering. The [RBAC overview](rbac.md) maps each number to its page.
 
 | Doc | Covers |
 |---|---|
@@ -344,7 +338,7 @@ The auth and RBAC pages, and what each covers:
 | [rbac-operations.md](rbac-operations.md) | audit, settings, module map and edge cases |
 | [rbac-vocabulary.md](rbac-vocabulary.md) | role and group names and terms across the suite |
 
-The write path, the client and the data pages, and what each covers:
+Frontend work starts at the [UI API guide](ui-api-guide.md).
 
 | Doc | Covers |
 |---|---|
@@ -356,6 +350,6 @@ The write path, the client and the data pages, and what each covers:
 | [type-safety-sync.md](type-safety-sync.md) | OpenAPI and RBAC-scope type sync to dfe-ui |
 | [dfe-cli-design.md](dfe-cli-design.md) | how the `dfe` client CLI is built and resolves profiles |
 
-One-time IdP setup for a customer's IdP admin is in the [idp-setup guides](idp-setup/README.md): [Google](idp-setup/google.md), [Entra](idp-setup/entra.md) and [Okta](idp-setup/okta.md). They cover the sign-in client, groups, and the values to send the operator.
+One-time IdP setup for a customer's IdP admin is in the [idp-setup guides](idp-setup/README.md): [Google](idp-setup/google.md), [Entra](idp-setup/entra.md) and [Okta](idp-setup/okta.md). They cover the sign-in client, groups and the values to send the operator.
 
 The system map is [../architecture.md](../architecture.md).

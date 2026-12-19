@@ -1,10 +1,10 @@
 # OIDC provider management and infrastructure
 
-The admin API and CLI that manage OIDC providers, and what a deployment provides for them. The auth model, the provider registry and the group adapters are in [oidc-rbac-architecture.md](oidc-rbac-architecture.md).
+The admin API and CLI that manage OIDC providers and what a deployment provides for them. The auth model, the provider registry and the group adapters are in [oidc-rbac-architecture.md](oidc-rbac-architecture.md).
 
 ## The management API and CLI
 
-Admin CRUD is at `/api/v1/auth/oidc-providers` (`src/dfe_engine/api/v1/oidc_providers.py`): create, list, get, update, delete (which lists orphaned groups), `{name}/sync`, `{name}/test` and `{name}/verify-login`. They sit under the RBAC scopes `oidc_read`, `oidc_write` and `oidc_delete`, with an audit event on every mutation and pagination on list. The `dfe` CLI is generated from `openapi.json`, so UI and CLI share one CRUD surface.
+Admin CRUD is at `/api/v1/auth/oidc-providers` (`src/dfe_engine/api/v1/oidc_providers.py`): create, list, get, update, delete (which lists orphaned groups), `{name}/sync`, `{name}/test` and `{name}/verify-login`. They need `oidc:read`, `oidc:write` and `oidc:delete`, at system scope or at the scope of the provider's org. `{name}/sync` needs `oidc:write` at system scope. An org's own admins manage its providers ([Org administrators](rbac-roles.md#221-org-administrators)). Every mutation emits an audit event and list is paginated. The `dfe` CLI is generated from `openapi.json`, so UI and CLI share one CRUD surface.
 
 Create and update take the credential VALUES (`client_secret`, the Okta API token, the Entra client secret, the Google service account JSON), write them to the secret store and record the path, then re-register the provider with the relying party. A provider configured through the API alone completes a login with no env edit and no restart.
 

@@ -1,9 +1,10 @@
 # OIDC + RBAC architecture and design
 
-How dfe-engine handles authentication, external OIDC, group to role mapping, the
-two RBAC planes, the management API and the infrastructure they need. The RBAC and
-multi-tenant ClickHouse detail is in [rbac.md](rbac.md), and this page links it
-rather than repeating it.
+How dfe-engine handles authentication, external OIDC, group to role mapping and the
+two RBAC planes. The management API and its infrastructure are in
+[oidc-provider-operations.md](oidc-provider-operations.md). The RBAC model is in
+[rbac-roles.md](rbac-roles.md) and the multi-tenant ClickHouse detail in
+[rbac-clickhouse.md](rbac-clickhouse.md) so this page links them rather than repeating them.
 
 Request and response bodies, tofu outputs and secret keys stay with their
 sources: `openapi.json`, the code (`src/dfe_engine/auth/oidc/`) and the
@@ -190,13 +191,13 @@ keeps the token's groups, else the account's, and anything else replaces them.
 `list_all_groups` serves the sync and raises when a page fails, so the sync
 never reads a short listing as the whole directory.
 
-`src/dfe_engine/auth/oidc/sync.py` lists a provider's groups in api mode. It creates a group file for each unseen group, linked by `source_provider` and `source_id`, and updates the files linked to that IdP group, keeping their roles. The skips are in the [group sync section](rbac-groups.md#44-group-sync-process).
+`src/dfe_engine/auth/oidc/sync.py` lists a provider's groups in api mode. It creates a group file for each unseen group, linked by `source_provider` and `source_id` and updates the files linked to that IdP group, keeping their roles. The skips are in the [group sync section](rbac-groups.md#44-group-sync-process).
 
 Detaching a provider does NOT delete its groups: they orphan with `source_provider` set, and the delete answer lists them. Sign-in needs the engine, the relying party and one token issuer, so with the engine down nobody can sign in and provider CRUD and group sync stop as well. Running pipelines keep running, because the data path does not call the engine.
 
 ## 4.1 Adapter quirks
 
-The adapter is where the provider quirks live. Six quirks, their cause and whether the adapter handles each:
+The adapter is where the provider quirks live.
 
 | Quirk | Cause | Status |
 |---|---|---|
@@ -207,14 +208,12 @@ The adapter is where the provider quirks live. Six quirks, their cause and wheth
 | Name collisions across tenants | Bare names are not unique | Partial |
 | Non-role groups (mailing lists) | Not all groups grant access | Not built |
 
-What the adapter does for each:
-
 - Refs are names (dex, Okta), ids (Entra) or absent (Google). The adapter resolves ids by `source_id` and calls the directory API when the token lacks the name. Built: id resolution by `source_id` match.
 - The id is stable and the name mutable. The adapter maps roles on `id` and displays `name`. Built: `source_id` is the stable key.
-- Entra gives a Graph pointer over 200 groups. The adapter detects the marker and falls back to the directory API. Built: `rp.py` detects `_claim_names` and fetches `transitiveMemberOf` with the user's login token. On `/me`, User.Read returns each group's id, which is all role resolution needs, and `GroupMember.Read.All` adds names. It falls back to app credentials (tenant id + client secret) when Graph turns that token down.
-- AD, Entra and Google nest groups. The adapter takes the closure the provider emits, or walks it when it does not. Built: Entra emits the full closure in the token, and it is honoured per provider, not by a global toggle.
-- Bare names are not unique across tenants, so the key should be namespaced (source + domain). Partial: a name held by a group not linked to that IdP group is skipped (`name_taken`). Namespacing is not built.
-- Not all groups grant access, so the adapter should filter by group type. Not built.
+- Entra gives a Graph pointer over 200 groups. The adapter detects the marker and falls back to the directory API. Built: `rp.py` detects `_claim_names` and fetches `transitiveMemberOf` with the user's login token. On `/me`, User.Read returns each group's id, which is all role resolution needs and `GroupMember.Read.All` adds names. It falls back to app credentials (tenant id + client secret) when Graph turns that token down.
+- AD, Entra and Google nest groups. The adapter takes the closure the provider emits, or walks it when it does not. Built: Entra emits the full closure in the token and it is honoured per provider, not by a global toggle.
+- Bare names are not unique across tenants so the key should be namespaced (source + domain). Partial: a name held by a group not linked to that IdP group is skipped (`name_taken`). Namespacing is not built.
+- Not all groups grant access so the adapter should filter by group type. Not built.
 
 ## 5. The two RBAC planes
 
@@ -233,7 +232,7 @@ engine-side from the group files, not the token. Full detail: [section 2](rbac-r
 
 ## 6. The management API and infrastructure
 
-Provider CRUD, the sync and the login checks are at `/api/v1/auth/oidc-providers`, and the `dfe` CLI is generated from the same `openapi.json`. A deployment supplies the client credentials, the cloud IAM, the callback DNS and TLS, and the egress to the IdP directories. The operations detail is in the [provider management and infrastructure guide](oidc-provider-operations.md).
+Provider CRUD, the sync and the login checks are at `/api/v1/auth/oidc-providers` and the `dfe` CLI is generated from the same `openapi.json`. A deployment supplies the client credentials, the cloud IAM, the callback DNS and TLS and the egress to the IdP directories. The operations detail is in the [provider management and infrastructure guide](oidc-provider-operations.md).
 
 ## 7. Provider-agnostic onboarding recipe
 

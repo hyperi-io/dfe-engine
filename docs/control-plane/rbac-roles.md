@@ -4,10 +4,6 @@ This page is section 2 of [rbac.md](rbac.md), kept under that number so section 
 
 ## 2. RBAC Data Model
 
-### 2.1 Identity Resolution Chain
-
-Moved to [rbac-sign-in.md](rbac-sign-in.md#21-identity-resolution-chain).
-
 ### 2.2 Role Definitions
 
 The built-in roles ship in `src/dfe_engine/auth/resources/roles.yaml`. On first
@@ -17,7 +13,7 @@ and loads roles from the copy. Custom roles are added to it through
 
 The API turns down edits to a built-in role, and every boot rewrites each built-in role in the copy to the package's definition. A built-in grant changed in a later engine release therefore reaches an existing deployment with its next restart. Custom roles are left as they are, and a hand edit to a built-in role does not survive a boot.
 
-The 8 built-in roles form a flat set with no inheritance, split across the two planes of [rbac-vocabulary.md](rbac-vocabulary.md).
+The 10 built-in roles form a flat set with no inheritance, split across the two planes of [rbac-vocabulary.md](rbac-vocabulary.md).
 
 ```mermaid
 ---
@@ -118,7 +114,7 @@ flowchart LR
   style dataplane fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
 ```
 
-*Figure 1. L4 Detail -- Built-in roles. `org_viewer` is the one scoped role.* Up: [Control plane](README.md).
+*Figure 1. L4 Detail -- Built-in roles. `org_viewer` is the one role marked scoped, and `org_admin` binds at an org's scope only.* Up: [Control plane](README.md).
 
 [rbac-vocabulary.md](rbac-vocabulary.md) says what each role is for, and `src/dfe_engine/auth/resources/roles.yaml` lists the permissions each grants.
 
@@ -128,9 +124,19 @@ A role write grants what its caller holds and nothing more. Creating a role, or 
 
 A `scoped` role grants `...:read` patterns and `query:execute` and nothing else, as at system scope it passes every org-scope check. Anything else fails the roles file's load, and the roles API answers 422.
 
+## 2.2.1 Org administrators
+
+`org_admin` administers one org's accounts and identity providers and holds an org viewer's reads. Each org carries two groups, `<org>-admins` for `org_admin` and `<org>-viewers` for `org_viewer`, created with the org.
+
+The role binds only at an org's scope. Bound at system scope it grants nothing and a system group that lists it is refused with `422 org_admin_org_only`. Like `org_viewer`, it never unfences anyone.
+
+An org's identity providers carry its name in `org`. The create, list, get, update, delete, `{name}/test` and `{name}/verify-login` routes take `oidc:read`, `oidc:write` or `oidc:delete` at system scope or at one of the caller's orgs. `{name}/sync` takes `oidc:write` at system scope only.
+
+A write that leaves an org with no usable admin answers `409 last_org_admin` and so does deleting a provider that every one of the org's admins signs in through. A caller acting across every org is exempt.
+
 ## 2.3 Permission Taxonomy
 
-The permission domains and the actions each takes:
+The routes enforce more domains than this table lists (accounts, groups, API keys, roles, OIDC providers, governance, and others). The full catalogue is `src/dfe_engine/auth/rbac_scopes/scope_constants.py`.
 
 | Domain | Actions |
 |---|---|
@@ -152,11 +158,9 @@ The permission domains and the actions each takes:
 
 `query:write` saves searches and dashboards in Observe ([section 7.2](rbac-orgs.md#72-teams-and-connections)). The per-service actions of `service` are `config:read`, `config:write`, `metrics:read` and `*`. Only `service` is scoped by service: its `config` and `metrics` actions take the form `service:{name}:{action}`.
 
-The routes enforce more domains than this table lists (accounts, groups, API keys, roles, OIDC providers, governance, and others). The full catalogue is `src/dfe_engine/auth/rbac_scopes/scope_constants.py`.
-
 The usage scope:
 
-`usage:read` opens `GET /api/v1/usage` and `GET /api/v1/usage/overview` ([ui-api-guide.md](ui-api-guide.md#usage-apiv1usage)). Four built-in roles hold it: `infra_admin`, `infra_viewer`, `dfe_operator` and `org_viewer`. `admin` holds it through `*`. A changed built-in grant reaches an existing deployment at its next restart, see [2.2](#22-role-definitions).
+`usage:read` opens `GET /api/v1/usage` and `GET /api/v1/usage/overview` ([ui-api-guide.md](ui-api-guide.md#usage-apiv1usage)). Five built-in roles hold it: `infra_admin`, `infra_viewer`, `dfe_operator`, `org_admin` and `org_viewer`. `admin` holds it through `*`. A changed built-in grant reaches an existing deployment at its next restart, see [2.2](#22-role-definitions).
 
 A grant at system scope or at an org's scope opens both routes. A holder with a grant that reads every org sees the whole deployment and may name any org. Any other holder is held to the orgs it holds that grant `usage:read`. `org_viewer` is scoped, so it is always held. The reads are described in [rbac-engine-reads.md](rbac-engine-reads.md#usage-reads).
 

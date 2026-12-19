@@ -93,8 +93,6 @@ flowchart LR
 
 The auth files are YAML and hold one-way hashes, so they are safe to commit. The secrets backend (a `.env`, a Kubernetes Secret, OpenBao or a cloud secrets manager) is never committed.
 
-What goes where:
-
 | Data | Where stored | Format | Safe to commit |
 |---|---|---|---|
 | Account names | `accounts/{name}.yaml` | Filename stem | Yes |
@@ -108,11 +106,9 @@ What goes where:
 | Role definitions | `rbac/roles.yaml` | Permission patterns | Yes |
 | Group->role mapping | `groups/{name}.yaml` | Role list | Yes |
 
-Four rows have detail a cell cannot hold:
-
 - A legacy `sha256:` API key still verifies.
 - The JWT signing key is in the secrets backend at `api.jwt_key_path` (default `jwt/signing-key`) and is minted on first boot when absent. P-384 is the curve for the default ES384.
-- The OIDC login session cookie key is `DFE_ENGINE_API_SESSION_SECRET`, else `DFE_ENGINE_API_JWT_SECRET`. The key is random, and `DFE_ENGINE_API_JWT_SECRET` must be at least 32 bytes.
+- The OIDC login session cookie key is `DFE_ENGINE_API_SESSION_SECRET`, else `DFE_ENGINE_API_JWT_SECRET`. The key is random and `DFE_ENGINE_API_JWT_SECRET` must be at least 32 bytes.
 - Role definitions are in `rbac/roles.yaml` beside the auth directory, seeded from `src/dfe_engine/auth/resources/roles.yaml` on first boot.
 
 Config directory layout:
@@ -282,7 +278,3 @@ An account holds its roles only through its groups, so `POST /api/v1/auth/accoun
 - `dfe-ingest` -> roles: `[ingest_admin]`
 
 The two seeded accounts, `admin` and `breakglass`, are both in `dfe-admins` ([section 3.5](rbac-first-login.md#35-first-login-the-two-seeded-accounts)).
-
-### 3.5 First Login: the two seeded accounts
-
-Moved to [rbac-first-login.md](rbac-first-login.md#35-first-login-the-two-seeded-accounts).

@@ -4,11 +4,11 @@ This page is section 3.5 of [rbac.md](rbac.md), kept under that number so sectio
 
 ## 3.5 First Login: the two seeded accounts
 
-The deploy mints the credentials, the engine turns down defaults, and the UI never holds a password. The seeded accounts are `admin` and `breakglass`, and the second has its own section below.
+The deploy mints the credentials, the engine turns down defaults, and the UI never holds a password. The seeded accounts are `admin` and `breakglass` and the second has its own section below.
 
 `admin` takes its password from `DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD`, filled by the deployment's secret store and issued with a forced change at first login. Every boot reasserts it until the admin replaces it, and after that on a rotation alone.
 
-Set `DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD_MANAGED=true` when the operator chose that password and every rebuild must sign in with it. The admin then has no forced change. Every boot puts the configured password back whenever the stored one differs, as for a seed account, so a change made in the console lasts until the next restart.
+Set `DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD_MANAGED=true` when the operator chose that password and every rebuild must sign in with it. The admin then has no forced change. Every boot puts the configured password back whenever the stored one differs, as for a seed account so a change made in the console lasts until the next restart.
 
 Leave it off for a password a tool minted into a shared file or Secret (dfe-docker `make init`, the chart). The trade-off: anyone who can write the variable can issue themselves the admin at the next boot, as they can with an unmanaged one before its first login or by rotating it. Turning it off again issues the configured password with a forced change. The default-password refusal and admin retirement apply either way.
 
@@ -36,13 +36,13 @@ setup-status reports `deploy_kind` (`docker`, `kubernetes` or `local`, from `DFE
 - `kubectl -n <ns> get secret <name> -o jsonpath='{.data.<key>}' | base64 -d` for kubernetes.
 - The environment file for local.
 
-A docker install published as one compose file has no checkout and so no `make`. Its deployer names the command in `DFE_ENGINE_DEPLOYMENT_CREDENTIAL_COMMAND`, and that wins. Both survive setup completion, because that is when an operator has lost the password.
+A docker install published as one compose file has no checkout and so no `make`. Its deployer names the command in `DFE_ENGINE_DEPLOYMENT_CREDENTIAL_COMMAND` and that wins. Both survive setup completion, because that is when an operator has lost the password.
 
 ## Changing and rotating passwords
 
 `POST /auth/accounts/{username}/reset-password` changes either password on every deployment, and is the console's one password action for each. The changed password works at the next sign-in, and the engine keeps it where that account's password lives so a restart does not undo it:
 
-- `admin`: the live account store, and its whole account doc at `governance/rbac/accounts/<admin>.yaml`. With gitops off, the live account store alone.
+- `admin`: the live account store and its whole account doc at `governance/rbac/accounts/<admin>.yaml`. With gitops off, the live account store alone.
 - `breakglass`: its bcrypt hash at `governance/settings/auth.yaml`, which every boot seeds the account from. With gitops off there is no `breakglass` account.
 
 A deployment that commits straight to main (dev, solo, auto-merge) is done at once. Production with `DFE_ENGINE_GITOPS_MODE=team` opens a review instead, and the response's `git.pending` holds the PR URL, or the merge command when no forge is configured. A restart before the review merges brings the old password back. `GET /auth/accounts/{username}/git-status` reports when it has merged.

@@ -1,6 +1,6 @@
 # RBAC, Multi-Tenant ClickHouse, and Auth Architecture
 
-**Scope:** Auth, granular RBAC, multi-tenant CH with row-level security, OIDC group sync, dfe-hyperdx integration, Argo CD RBAC export
+**Scope:** Auth paths, deployment modes and header trust. The index below names the page for every other section.
 
 ## 1. Auth Flow
 
@@ -99,16 +99,12 @@ flowchart LR
 
 A bearer token is verified for its signature (ES384 by default), issuer and expiry, and its `sub` binds an account. A disabled or blocked account answers 401, and the token's claims are ignored. A key or a header identity resolves its groups through the `GroupStore` the same way.
 
-The four paths, what each is for and how long its credential lasts:
-
 | Path | Use case | Lifetime |
 |---|---|---|
 | OIDC headers | Fallback, off by default | Session cookie (proxy managed) |
 | API key | CI/CD, Terraform, scripts | `expires_at` or the default TTL |
 | JWT Bearer | Console sessions, standalone, dev | `api.jwt_expire_minutes` |
 | Disabled | Dev/test | - |
-
-What sits behind each row:
 
 - OIDC headers suit an engine an OIDC proxy fronts, with no other way in. The credential is held at the IdP (Entra, Google, etc.).
 - An API key is stored in `config/auth/api-keys/*.yaml` (SHA-384 hash). It lasts until `expires_at` if set, else `auth.api_key_default_ttl_days` from creation (default 90, `0` for no expiry). Revoke it by deleting the file.
@@ -134,16 +130,12 @@ first when present and `auth.trust_proxy_auth_headers` is true, but JWT and
 API key paths remain active. With the flag off (the default) the engine ignores
 the headers and falls through to API key and JWT.
 
-The four modes, the setting that selects each and where it is used:
-
 | Mode | Setting | Use case |
 |---|---|---|
 | Dev/test | `auth.enabled=false` with a dev `DFE_ENGINE_ENV` | Local development |
 | Standalone | `auth.enabled=true` (the default) | Docker, no external IdP |
 | Production | `auth.enabled=true` + an OIDC provider | Kubernetes |
 | Proxy headers (fallback) | `auth.enabled=true` + `auth.trust_proxy_auth_headers=true` | An engine an OIDC proxy fronts, with no other way in |
-
-What each mode activates:
 
 - Dev/test: requests with no credential get root admin context. Any other `DFE_ENGINE_ENV` will not start.
 - Standalone: JWT Bearer + API keys + local accounts.
@@ -159,7 +151,7 @@ forge OIDC headers and impersonate any user.
 
 ## Where the rest lives
 
-The numbered sections keep their numbers on the page that now holds them. The sections and their pages:
+Each numbered section keeps its number on whichever page holds it:
 
 | Sections | Page |
 |---|---|

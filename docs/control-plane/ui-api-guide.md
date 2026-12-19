@@ -28,7 +28,7 @@ Every `/api/v1/*` endpoint but login and the OIDC sign-in routes needs a credent
 | OIDC | The engine's sign-in route | Production SSO |
 | Proxy headers | `X-Oidc-Subject` | An engine reachable only through an OIDC proxy |
 
-The OIDC sign-in is `/api/v1/auth/oidc/{provider}/login`, and the engine mints the JWT above. Proxy headers are read only with `auth.trust_proxy_auth_headers`.
+The OIDC sign-in is `/api/v1/auth/oidc/{provider}/login` and the engine mints the JWT above. Proxy headers are read only with `auth.trust_proxy_auth_headers`.
 
 ### Login Flow
 
@@ -144,7 +144,7 @@ A group sync answers 200 with `created`, `updated`, `total`, `groups_skipped`, `
 
 ### Sources (`/api/v1/sources`)
 
-The source routes:
+A PUT that omits `header`, `schema`, `views`, `transform`, `transport` or `archive` keeps the stored value. Send `null`, `[]` or `false` to clear one.
 
 | Path | Method | Purpose |
 |---|---|---|
@@ -158,16 +158,12 @@ The source routes:
 | `/sources/bulk` | POST | Bulk action on listed sources |
 | `/sources/seed` | POST | Seed defaults |
 
-The detail behind the short cells:
-
 - `columns` answers a `Page` of columns. `?version=` takes a source id and defaults to `deployed_version`.
 - `build` takes `?version=` (a source id) and defaults to `deployed_version`.
 - `plan` takes `?version=`, which defaults to `current`.
 - `deploy` applies the plan DDL to ClickHouse and sets `deployed_version`. `?version=` defaults to `current`.
 - `PATCH` sets the lifecycle state (`state: active|dormant|disabled`, or compat `enabled`) and makes no new version. It answers `409 match_conflict` if activating duplicates another non-disabled source's match.
 - `bulk` takes one action for the listed sources: `enable`, `disable`, `dormant`, `delete` or `deploy`.
-
-A PUT that omits `header`, `schema`, `views`, `transform`, `transport` or `archive` keeps the stored value. Send `null`, `[]` or `false` to clear one.
 
 The landing source is engine-owned: it reads as `resource_type: core`, and POST,
 PUT, PATCH and DELETE all answer `409 conflict`. Bulk reports it under `failed`
@@ -188,7 +184,7 @@ Schema-less service config for Rust services (receiver, loader, archiver, etc.)
 
 ### Hunts (`/api/v1/hunts`)
 
-The hunt routes:
+Hunts run on the hunt runner (see [Hunt runner](../hunt-runner.md)) so the API lists them, reports its liveness and queues ad-hoc runs.
 
 | Path | Method | Purpose |
 |---|---|---|
@@ -198,7 +194,7 @@ The hunt routes:
 
 ### Queries (`/api/v1/queries`)
 
-The query routes:
+View execution returns JSON (`QueryResponse`) with fields `rows`, `columns`, `row_count`, `query_duration_ms`, `has_more`, `next_offset` and `request_id`.
 
 | Path | Method | Purpose |
 |---|---|---|
@@ -209,10 +205,6 @@ The query routes:
 | `/queries/raw` | POST | Raw read-only query -> JSON |
 
 A raw query needs `raw_query:execute`, which only `admin` holds.
-
-View execution returns **JSON** (`QueryResponse`) with fields:
-`rows`, `columns`, `row_count`, `query_duration_ms`, `has_more`,
-`next_offset`, `request_id`.
 
 ### Sigma (`/api/v1/sigma`)
 
@@ -227,7 +219,7 @@ Sigma is a beta behind `sigma.enabled`, default `false`, and with it off every p
 
 ### Schemas (`/api/v1/schemas`)
 
-The schema route:
+Meta schemas are YAML under `config/schemas/definitions/`.
 
 | Path | Method | Purpose |
 |---|---|---|
@@ -235,7 +227,7 @@ The schema route:
 
 ### Pipeline (`/api/v1/pipeline`)
 
-The pipeline routes:
+A pipeline build is a long-running operation (see [Long-running operations](#long-running-operations)).
 
 | Path | Method | Purpose |
 |---|---|---|
@@ -256,7 +248,7 @@ There is no progress stream: poll the operation, and read `metadata` for progres
 
 ### Other
 
-The routes that fit no group above:
+`CRUD` means create, read, update and delete.
 
 | Path | Method | Purpose |
 |---|---|---|
@@ -276,8 +268,6 @@ The routes that fit no group above:
 | `/sources/{name}/signals` | GET | Records a minute and last arrival for one source |
 | `/system/settings` | GET | Current settings |
 
-The org routes carry the detail the short cells leave out:
-
 - Your org cannot be deleted or disabled (`409 home_org`). No org may be named `unassigned` or list it among its org IDs (`422`), as it is the tenant of records that name no org while no org is named as yours.
 - `/system/organisation` is your org, the organisation running the deployment, named by the setup wizard. Records that name no org land under its first tenant id, and a `PUT` recompiles the apps to match.
 - A `PUT` to `/system/organisation` names a registered, enabled org (`422 unknown_org` otherwise) with `If-None-Match: *` the first time and `If-Match` after. `GET` answers `409 home_org_unreadable` for a doc it cannot read, which a `PUT` with `If-None-Match: *` replaces, as it does a doc naming an org no longer registered.
@@ -285,12 +275,7 @@ The org routes carry the detail the short cells leave out:
 - An ingest credential update or delete that loses a race changes nothing and answers `412` when its own `If-Match` no longer matches, else `409 conflict` because another write won.
 - A rotate returns the new token once. A rotate that loses a race answers the same: `412` on an `If-Match` it sent, else `409 conflict`.
 
-The other routes carry this detail:
-
-- `/rules/import` writes nothing, and `/rules/preview` checks the condition as a save would and writes nothing.
-- `/system/version` feeds the console footer.
-- `/system/deployment` also says whether compiled routing reaches the running apps. It is what a pane must not guess.
-- `/deployment/admin-links` returns each admin UI's name, purpose, URL and `up`, `down` or `unknown`. It is for `admin` and `infra_admin` only (`deployment:admin_links:read`).
+`/rules/import` writes nothing and `/rules/preview` checks the condition as a save would and writes nothing. `/system/version` feeds the console footer. `/system/deployment` also says whether compiled routing reaches the running apps. It is what a pane must not guess. `/deployment/admin-links` returns each admin UI's name, purpose, URL and `up`, `down` or `unknown`. It is for `admin` and `infra_admin` only (`deployment:admin_links:read`).
 
 ## Governed Ops (curated actions - the operator dials)
 
@@ -300,7 +285,7 @@ through the guided flow below - never through free-text fields.
 
 ### Operator surface (list + invoke)
 
-The routes an operator uses to list and invoke actions:
+An operator lists and invokes actions here and defines none.
 
 | Path | Method | Purpose |
 |---|---|---|
@@ -323,7 +308,7 @@ forge is configured to open the PR.
 
 ### Admin surface (define - the guided wizard)
 
-The routes the define wizard uses:
+Defining an action needs `governance:write`.
 
 | Path | Method | Purpose |
 |---|---|---|
@@ -375,7 +360,7 @@ The numbers a deployment is sized and licensed on: cores deployed, worker-node c
 | `/usage/overview` | GET | Each metric per UTC day (30 days) and its 7-day high |
 | `/usage` | GET | One metric per UTC day over a range |
 
-`/usage` answers for the deployment or for one org. `/usage/overview` covers the last 30 days and gives each metric's highest in the last 7.
+`/usage` answers for the deployment or for one org.
 
 `/usage` takes these query parameters:
 
@@ -389,7 +374,7 @@ The numbers a deployment is sized and licensed on: cores deployed, worker-node c
 
 `/usage/overview` takes none.
 
-What each metric counts:
+Each metric is one number per UTC day.
 
 | Metric | Unit |
 |---|---|
@@ -397,8 +382,6 @@ What each metric counts:
 | `node_cores` | cores |
 | `ingested_bytes` | bytes |
 | `events_per_second` | events/s |
-
-What a day is for each:
 
 - `cores_deployed`: the highest minute of the CPU requested by every running container on the cluster.
 - `node_cores`: the highest minute of the logical CPUs on the nodes running a container.
@@ -447,7 +430,7 @@ A caller whose grant reads every org sees the whole deployment and may name any 
 
 ### Errors
 
-The usage error codes, their status and when each applies:
+Usage errors are RFC 9457 problems, as in [Error Handling](#error-handling).
 
 | Code | Status | When |
 |---|---:|---|
@@ -474,13 +457,11 @@ by the UI.
 
 ### Preferences (the fast path)
 
-The preference routes:
+Preferences live in four layers: system, org, group and user.
 
 | Path | Method | Purpose |
 |---|---|---|
 | `/repository/preferences` | GET, PATCH | Read the merged preferences, patch the user layer |
-
-GET returns the effective merged preferences for the caller. PATCH applies a JSON merge-patch to the caller's USER layer.
 
 GET returns the deep merge of the caller's layers - system, then each of
 their orgs, then each of their groups, then the user layer (user wins per
@@ -522,18 +503,16 @@ the object endpoints below (namespace `preferences`, key `default`).
 
 ### Objects (generic)
 
-The object routes:
+An object value is capped at 1 MiB (see [Size caps](#size-caps)).
 
 | Path | Method | Purpose |
 |---|---|---|
 | `/repository/objects/{scope}/{scope_id}/{namespace}` | GET | List object metadata |
 | `/repository/objects/{scope}/{scope_id}/{namespace}/{key}` | GET, PUT, DELETE | Read, store or delete one object |
 
-The detail behind the short cells:
-
 - The list gives each object's key, content_type, size, updated_by, updated_at and etag.
 - GET on one object returns the raw bytes with the stored `Content-Type` and `ETag` headers.
-- PUT stores the raw body. The `Content-Type` header is kept, and the default is `application/octet-stream`.
+- PUT stores the raw body. The `Content-Type` header is kept and the default is `application/octet-stream`.
 - DELETE answers 204, or 404 if the object is absent.
 
 Path rules: `scope` is one of `system|org|group|user` (422 otherwise).
@@ -556,7 +535,7 @@ optimistic concurrency - a mismatch returns
 
 ### Size caps
 
-The size limits and what the engine answers past each:
+An environment variable sets each limit.
 
 | What | Limit | Over-limit response |
 |---|---|---|

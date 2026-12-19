@@ -109,7 +109,7 @@ flowchart LR
 | `token_claim` | The OIDC token's groups claim at login |
 | `api` | The provider's API (sync and login) |
 
-In `api` mode the groups come from a scheduled sync, and at login with `enrich_on_login`.
+In `api` mode the groups come from a scheduled sync and, with `enrich_on_login`, at login.
 
 ## 4.2 Provider Configuration
 
@@ -140,14 +140,12 @@ secret value. Resolution reads the store first, so a credential sent to
 `POST /api/v1/auth/oidc-providers` takes effect without a restart, then the
 environment, so an ESO-mounted variable keeps working.
 
-Surrounding whitespace, such as the newline a mounted secret file ends with, is stripped from a resolved credential. An Okta API token still holding a space, a control character or a non-ASCII one is never sent: the sync reads `error` and the connection test names the setting, never the value. Each secret's `*_env` field (`client_secret_env` plus `groups.api_token_env`, `groups.client_secret_env` and `groups.service_account_json_env`) moves that secret between the store and an env var on `PUT /api/v1/auth/oidc-providers/{name}`:
-
-What an update does for each request:
+Surrounding whitespace, such as the newline a mounted secret file ends with, is stripped from a resolved credential. An Okta API token still holding a space, a control character or a non-ASCII one is never sent: the sync reads `error` and the connection test names the setting, never the value. Each secret's `*_env` field (`client_secret_env` plus `groups.api_token_env`, `groups.client_secret_env` and `groups.service_account_json_env`) moves that secret between the store and an env var on `PUT /api/v1/auth/oidc-providers/{name}`.
 
 - No `*_env` field: the env var name and any stored copy are kept.
 - `*_env` set to `""`: the name is cleared and the stored copy is kept.
 - A name with no value for the secret, that differs from the one held or sits beside a stored copy: the env var must resolve non-empty in the engine. The name is saved and the stored copy is deleted once the update is saved.
-- The same, but the engine does not set that env var: `422`, with the field error `env_var_not_set` on that `*_env` field. Nothing is saved or deleted.
+- The same but the engine does not set that env var: `422`, with the field error `env_var_not_set` on that `*_env` field. Nothing is saved or deleted.
 - The name the provider holds, with nothing stored: no change.
 - A value for the secret: the value is stored and the name saved as sent.
 
@@ -155,7 +153,7 @@ A create naming an env var the engine does not set, with no value for that secre
 
 ## 4.3 Adapter Implementations
 
-The four adapters, their status and whether they sync groups:
+Each adapter implements `list_all_groups`, `resolve_user_groups` and `test_connection`.
 
 | Adapter | Status | Group sync |
 |---|---|---|
@@ -164,15 +162,9 @@ The four adapters, their status and whether they sync groups:
 | Entra ID | Done | Yes (api mode) |
 | Okta | Done | Yes (api mode) |
 
-The admin API behind each:
-
 - Generic has none. Use `token_claim` mode.
-- Google uses Cloud Identity as the user at login, and the Admin SDK `groups().list()` as an optional service account. Without a service account there is no sync.
+- Google uses Cloud Identity as the user at login and the Admin SDK `groups().list()` as an optional service account. Without a service account there is no sync.
 - Entra ID uses Graph `/me/transitiveMemberOf` with the user's token on a >200 group overage, falling back to app-only `/users/{oid}/transitiveMemberOf` when Graph turns that token down. Sync uses Graph `/groups` with app credentials and `$top=999` pagination.
 - Okta uses the Groups API `/api/v1/groups` with an API token, in api mode, with `Link` header pagination. `token_claim` calls nothing.
 
-A directory outage, a lookup past its deadline included, keeps the groups the ID token carries, or the account's stored groups when it carries none, so an outage never locks a user out. A refusal (a 401 or 403, a missing scope or credential) is judged as no directory groups, and the login then needs a membership that grants a role (`auth/oidc/rp.py`, `_enrich_groups_from_directory`). The group sync's listing does the opposite and raises, so a failed listing never reads as a directory with no groups ([section 4.4](rbac-groups.md#44-group-sync-process)).
-
-## 4.4 Group Sync Process
-
-Moved to [rbac-groups.md](rbac-groups.md#44-group-sync-process).
+A directory outage, a lookup past its deadline included, keeps the groups the ID token carries, or the account's stored groups when it carries none, so an outage never locks a user out. A refusal (a 401 or 403, a missing scope or credential) is judged as no directory groups, and the login then needs a membership that grants a role (`auth/oidc/rp.py`, `_enrich_groups_from_directory`). The group sync's listing does the opposite and raises so a failed listing never reads as a directory with no groups ([section 4.4](rbac-groups.md#44-group-sync-process)).

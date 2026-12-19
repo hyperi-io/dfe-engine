@@ -4,9 +4,9 @@ How the engine fences each ClickHouse identity: a tier for limits and a tenant f
 
 ## ClickHouse data RBAC: a tier and a tenant per identity
 
-`src/dfe_engine/governance/ch/`. dfe-hyperdx's app layer cannot contain a bad query, but ClickHouse quotas and limits can, so every ClickHouse identity composes two axes.
+`src/dfe_engine/governance/ch/`. dfe-hyperdx's app layer cannot contain a bad query but ClickHouse quotas and limits can so every ClickHouse identity holds a tier and, for an org, a tenant.
 
-Each RBAC group binds to one ClickHouse user holding a tier role, the tenant role and, for an org, a pinned tenant setting.
+Each RBAC group that gets a ClickHouse user binds to one, holding a tier role. An org-tied user also holds the tenant role and a pinned tenant setting. A platform group's user holds the tier alone and reads every org. A group that claims no org and holds no platform role gets no user.
 
 ```mermaid
 ---
@@ -59,7 +59,7 @@ config:
 ---
 flowchart LR
   accTitle: L4 Detail -- ClickHouse identity
-  accDescr: An RBAC group binds to one ClickHouse user. The user holds a tier role, the tenant role and, for an org-tied user, a read-only SQL_current_tenant_id setting that the tenant row policies read.
+  accDescr: An RBAC group binds to one ClickHouse user. The user holds a tier role. An org-tied user also holds the tenant role and a read-only SQL_current_tenant_id setting that the tenant row policies read, and a platform user holds the tier alone.
 
   group["<b>RBAC group</b>"]
 
@@ -71,8 +71,8 @@ flowchart LR
 
   group -->|binds| user
   user -->|tier| tier
-  user -->|tenant| tenant
-  user -->|pinned| setting
+  user -.->|org only| tenant
+  user -.->|org only| setting
   class user,tier,tenant,setting store
   class group part
   classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
@@ -217,7 +217,7 @@ flowchart LR
 
 The platform reader holds no tenant role and reads every org. A pinned user holds the tenant role and its org's pinned setting. Both refusals fail closed.
 
-`platform_grants` (`src/dfe_engine/auth/models.py`) is the one filter for "every org". The ClickHouse group bindings, the sampler, the dfe-hyperdx connection read, the fork's role claim and JIT team assignment all go through it. A role bound at an org's scope covers that org alone, a role marked `scoped` in `roles.yaml` is held to its holder's orgs wherever it is bound, a role `roles.yaml` does not declare unfences nothing, and `org_viewer` never unfences anyone.
+`platform_grants` (`src/dfe_engine/auth/models.py`) is the one filter for "every org". The ClickHouse group bindings, the sampler, the dfe-hyperdx connection read, the fork's role claim and JIT team assignment all go through it. A role bound at an org's scope covers that org alone. A role marked `scoped` in `roles.yaml` is held to its holder's orgs wherever it is bound. A role `roles.yaml` does not declare unfences nothing, and `org_viewer` and `org_admin` never unfence anyone.
 
 `authorize()` holds the same roles to those orgs. A system grant of a scoped role or `org_viewer` answers yes at an org's scope, or at a group that org owns, only when its group names the org by name or tenant id. It answers no at any other org, at a system-wide group and at another user's scope. Its system-scope check still passes, because the handler holds what it reads there to those orgs.
 
@@ -226,7 +226,3 @@ These routes take a platform role instead, since no handler holds their rows to 
 Group bindings (`src/dfe_engine/governance/ch/bindings.py`) follow the same rule. An org-scoped group binds to its org's pinned user whatever roles it holds. A system group holding a platform role reads unrestricted, and an `admin` or `infra_admin` group reads the otel database as well.
 
 A group's claimed org markers resolve to a registered org by name or, failing that, by the one org that declares the marker as a tenant id (`orgs/tenant_scope.py::resolve_orgs`). A marker no org declares, or a tenant id two orgs both declare, resolves to none, so the group gets no ClickHouse user at all -- the alternative is an unrestricted one.
-
-### 5.3 Row reads for a caller
-
-Moved to [rbac-engine-reads.md](rbac-engine-reads.md#53-row-reads-for-a-caller).
