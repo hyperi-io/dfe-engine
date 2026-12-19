@@ -61,12 +61,12 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart TB
+flowchart LR
   accTitle: L4 Detail -- Engine and loader schema contract
   accDescr: The dfe-schemas wheel and the source definition feed the engine. The engine renders the DDL and applies it to the ClickHouse table. dfe-loader reads the table's columns and comments back from system.columns.
 
   subgraph defs["Definitions"]
-    direction LR
+    direction TB
     schemas["<b>dfe-schemas</b><br/><span>wheel</span>"]
     source["<b>Source definition</b>"]
     schemas ~~~ source
