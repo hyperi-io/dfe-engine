@@ -194,21 +194,6 @@ def write_set(crud: GitCrud, issued: IssuedSet, actor: str, *, branch: str = "")
     return result if result is not None else PublishResult(changed=False)
 
 
-def issue(crud: GitCrud, count: int, actor: str) -> IssuedSet:
-    """Commit a new set of *count* tokens straight to main, revoking the old one.
-
-    Returns:
-        The set. Its tokens exist nowhere else once this returns.
-
-    Raises:
-        ValueError: *count* is out of range.
-        RecoveryTokensBusyError: Other writes moved main on every attempt.
-    """
-    issued = new_set(count, actor)
-    write_set(crud, issued, actor)
-    return issued
-
-
 def status(crud: GitCrud) -> SetStatus:
     """The current set's issue record and how many of its tokens are unused."""
     doc = _read(crud)

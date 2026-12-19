@@ -584,11 +584,18 @@ class TestTwoReplicas:
 # -- Recovery tokens ------------------------------------------
 
 
+def _issue(crud: GitCrud, count: int, actor: str) -> recovery_tokens.IssuedSet:
+    """A set of *count* tokens, committed straight to main."""
+    issued = recovery_tokens.new_set(count, actor)
+    recovery_tokens.write_set(crud, issued, actor)
+    return issued
+
+
 class TestRecoveryTokens:
     """Single-use tokens whose hashes sit beside the break-glass hash (#347)."""
 
     def test_a_token_burns_once_and_the_count_goes_down(self, crud):
-        issued = recovery_tokens.issue(crud, 2, "alice")
+        issued = _issue(crud, 2, "alice")
 
         first = recovery_tokens.redeem(crud, issued.tokens[0])
         again = recovery_tokens.redeem(crud, issued.tokens[0])
@@ -601,7 +608,7 @@ class TestRecoveryTokens:
 
     def test_the_set_shares_the_file_with_the_break_glass_hash(self, crud):
         breakglass.mint_hash(crud, MINTED_BREAKGLASS)
-        recovery_tokens.issue(crud, 1, "alice")
+        _issue(crud, 1, "alice")
 
         doc = crud.get(breakglass.CLASS, breakglass.NAME)
 
@@ -609,17 +616,17 @@ class TestRecoveryTokens:
         assert len(doc["recovery_tokens"]["tokens"]) == 1
 
     def test_a_new_set_revokes_the_old_tokens_and_their_sessions(self, crud):
-        old = recovery_tokens.issue(crud, 2, "alice")
+        old = _issue(crud, 2, "alice")
         opened = recovery_tokens.redeem(crud, old.tokens[0])
         assert opened is not None
 
-        recovery_tokens.issue(crud, 2, "alice")
+        _issue(crud, 2, "alice")
 
         assert recovery_tokens.redeem(crud, old.tokens[1]) is None
         assert not recovery_tokens.session_live(crud, opened.token_id, opened.marker)
 
     def test_ending_the_session_leaves_the_token_burnt(self, crud):
-        issued = recovery_tokens.issue(crud, 1, "alice")
+        issued = _issue(crud, 1, "alice")
         opened = recovery_tokens.redeem(crud, issued.tokens[0])
         assert opened is not None
 
@@ -631,7 +638,7 @@ class TestRecoveryTokens:
     @pytest.mark.parametrize("count", [0, -1, recovery_tokens.MAX_SET + 1])
     def test_a_set_size_out_of_range_is_refused(self, crud, count):
         with pytest.raises(ValueError, match="1 to"):
-            recovery_tokens.issue(crud, count, "alice")
+            _issue(crud, count, "alice")
 
     def test_no_set_means_no_token_works(self, crud):
         assert recovery_tokens.redeem(crud, "dfe_rt_00000000_" + "0" * 64) is None
@@ -640,7 +647,7 @@ class TestRecoveryTokens:
     def test_two_replicas_cannot_both_burn_one_token(self, tmp_path: Path):
         remote, branch = _shared_deploy_repo(tmp_path)
         first = _replica(tmp_path, "a", remote, branch)
-        token = recovery_tokens.issue(first, 1, "alice").tokens[0]
+        token = _issue(first, 1, "alice").tokens[0]
         second = _StaleOnce(_replica(tmp_path, "b", remote, branch))
 
         won = recovery_tokens.redeem(first, token)
@@ -662,13 +669,13 @@ class TestRecoveryTokenWritesOnAStaleView:
 
     def test_ending_a_session_cannot_put_a_rotated_set_back(self, tmp_path: Path):
         first, second = self._replicas(tmp_path)
-        old = recovery_tokens.issue(first, 2, "alice")
+        old = _issue(first, 2, "alice")
         opened = recovery_tokens.redeem(first, old.tokens[0])
         assert opened is not None
         with read_scope():
             # The second replica's view of the deploy repo is taken here, before the rotation.
             assert recovery_tokens.status(second).issued == 2
-            new = recovery_tokens.issue(first, 2, "alice")
+            new = _issue(first, 2, "alice")
             recovery_tokens.end_session(second, opened.token_id, "tester")
 
         assert recovery_tokens.redeem(first, old.tokens[1]) is None
@@ -676,11 +683,11 @@ class TestRecoveryTokenWritesOnAStaleView:
 
     def test_issuing_cannot_drop_a_peers_change_to_the_file(self, tmp_path: Path):
         first, second = self._replicas(tmp_path)
-        recovery_tokens.issue(first, 1, "alice")
+        _issue(first, 1, "alice")
         with read_scope():
             assert recovery_tokens.status(second).issued == 1
             minted = breakglass.mint_hash(first, MINTED_BREAKGLASS)
-            recovery_tokens.issue(second, 1, "alice")
+            _issue(second, 1, "alice")
 
         assert breakglass.published_hash(first) == minted
 
