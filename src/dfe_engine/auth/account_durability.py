@@ -240,14 +240,18 @@ def publish_breakglass_hash(
     message = _commit_message(breakglass.USERNAME, summary, actor, request_id)
 
     def _write(branch: str) -> PublishResult:
-        return gc.set_key(
-            breakglass.CLASS,
-            breakglass.NAME,
-            breakglass.KEY_HASH,
-            digest,
-            actor,
-            message=message,
-            branch=branch,
+        # A review branch leaves conflicts to the merge. Main never takes an older auth.yaml.
+        return gc.retry_on_conflict(
+            lambda: gc.set_key(
+                breakglass.CLASS,
+                breakglass.NAME,
+                breakglass.KEY_HASH,
+                digest,
+                actor,
+                message=message,
+                base_revision=None if branch else gc.head_revision(),
+                branch=branch,
+            )
         )
 
     return _route(

@@ -21,7 +21,7 @@ import pytest
 from dulwich import porcelain
 
 from dfe_engine.auth import account_durability, admin_retirement, breakglass, recovery_tokens
-from dfe_engine.auth.accounts import AccountStore
+from dfe_engine.auth.accounts import AccountStore, hash_password
 from dfe_engine.auth.bootstrap import (
     DefaultCredentialsError,
     admin_account_password,
@@ -690,6 +690,49 @@ class TestRecoveryTokenWritesOnAStaleView:
             _issue(second, 1, "alice")
 
         assert breakglass.published_hash(first) == minted
+
+    @pytest.mark.parametrize(
+        "writer",
+        [
+            pytest.param(lambda crud: breakglass.set_enabled(crud, False, "kaz"), id="switch"),
+            pytest.param(lambda crud: breakglass.mint_hash(crud, MINTED_BREAKGLASS), id="mint"),
+            pytest.param(lambda crud: admin_retirement.set_retired(crud, "kaz"), id="retire"),
+            pytest.param(
+                lambda crud: account_durability.publish_breakglass_hash(
+                    crud,
+                    None,
+                    environment="dev",
+                    mode="solo",
+                    digest=hash_password(MINTED_BREAKGLASS),
+                    summary="reset password",
+                    actor="kaz",
+                ),
+                id="durable-hash",
+            ),
+        ],
+    )
+    def test_another_auth_writer_cannot_put_a_rotated_set_back(self, tmp_path: Path, writer):
+        first, second = self._replicas(tmp_path)
+        old = _issue(first, 1, "alice")
+        with read_scope():
+            assert recovery_tokens.status(second).issued == 1
+            new = _issue(first, 1, "alice")
+            writer(second)
+
+        assert recovery_tokens.redeem(first, old.tokens[0]) is None
+        assert recovery_tokens.redeem(first, new.tokens[0]) is not None
+
+    def test_each_auth_writer_still_lands_its_own_change(self, tmp_path: Path):
+        first, second = self._replicas(tmp_path)
+        _issue(first, 1, "alice")
+        with read_scope():
+            assert recovery_tokens.status(second).issued == 1
+            _issue(first, 1, "alice")
+            breakglass.set_enabled(second, False, "kaz")
+            admin_retirement.set_retired(second, "kaz")
+
+        assert breakglass.is_enabled(first) is False
+        assert admin_retirement.is_retired(first) is True
 
 
 class _StaleOnce(GitCrud):

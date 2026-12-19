@@ -39,7 +39,7 @@ from datetime import UTC, datetime
 
 from dfe_engine.auth.api_keys import mint_token, parse_token, token_matches
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
-from dfe_engine.gitcrud.engine import ConcurrencyConflictError, GitCrud, ResourceNotFoundError
+from dfe_engine.gitcrud.engine import GitCrud, ResourceNotFoundError
 from dfe_engine.gitops.repo import PublishResult
 
 # The governed settings doc the break-glass hash is committed to.
@@ -51,16 +51,9 @@ KIND = "rt"
 SUBJECT_PREFIX = "recovery-token:"
 MAX_SET = 20
 
-# A conditional write that loses the race to another reads the doc again, this many times in all.
-_WRITE_ATTEMPTS = 3
-
 # What this engine mints: an 8-hex-digit id and a 64-hex-digit secret.
 _TOKEN_SHAPE = re.compile(r"[0-9a-f]{8}")
 _SECRET_SHAPE = re.compile(r"[0-9a-f]{64}")
-
-
-class RecoveryTokensBusyError(Exception):
-    """The deploy repo kept moving under a write, so it was not made."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,20 +127,19 @@ def _update(
         The commit, or None when *change* left the file alone.
 
     Raises:
-        RecoveryTokensBusyError: Other writes moved the deploy repo on every attempt.
+        DeployRepoBusyError: Other writes moved the deploy repo on every attempt.
     """
-    for _attempt in range(_WRITE_ATTEMPTS):
+
+    def _attempt() -> PublishResult | None:
         try:
             doc, revision = crud.get_with_revision(CLASS, NAME)
         except ResourceNotFoundError:
             doc, revision = {}, crud.head_revision()
         if not change(doc):
             return None
-        try:
-            return crud.put(CLASS, NAME, doc, actor, message, base_revision=revision)
-        except ConcurrencyConflictError:
-            continue
-    raise RecoveryTokensBusyError("The deploy repo kept changing; try again")
+        return crud.put(CLASS, NAME, doc, actor, message, base_revision=revision)
+
+    return crud.retry_on_conflict(_attempt)
 
 
 def new_set(count: int, actor: str) -> IssuedSet:
@@ -178,7 +170,7 @@ def write_set(crud: GitCrud, issued: IssuedSet, actor: str, *, branch: str = "")
     written over. A review branch leaves that to the merge.
 
     Raises:
-        RecoveryTokensBusyError: Other writes moved main on every attempt.
+        DeployRepoBusyError: Other writes moved main on every attempt.
     """
     message = _message(f"issue {len(issued.tokens)} recovery tokens", actor)
     if branch:
@@ -233,7 +225,7 @@ def redeem(crud: GitCrud, token: str) -> Redeemed | None:
     token at once cannot both win: the loser reads the doc again and finds it used.
 
     Raises:
-        RecoveryTokensBusyError: Other writes moved the deploy repo on every attempt.
+        DeployRepoBusyError: Other writes moved the deploy repo on every attempt.
     """
     parsed = _parse(token)
     if parsed is None:
@@ -273,7 +265,7 @@ def end_session(crud: GitCrud, token_id: str, actor: str) -> None:
     """End the session *token_id* opened. A token with none open, or no longer in the set, is left alone.
 
     Raises:
-        RecoveryTokensBusyError: Other writes moved the deploy repo on every attempt.
+        DeployRepoBusyError: Other writes moved the deploy repo on every attempt.
     """
 
     def _end(doc: dict) -> bool:

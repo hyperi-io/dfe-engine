@@ -79,12 +79,18 @@ def set_retired(crud: GitCrud, actor: str) -> PublishResult:
     """Commit the retirement fact. Direct, never routed through a review PR.
 
     A fact sitting on an unmerged branch would let the next boot seed the admin
-    again, so the write that the caller reports as done has to be on main.
+    again, so the write that the caller reports as done has to be on main. It is
+    conditional on the head it read, so it never writes an older auth.yaml over a
+    peer's commit to it.
     """
     message = build_message(
         CommitContext(ctype="rbac", scope=NAME, summary="retire the bootstrap admin", actor=actor)
     )
-    return crud.set_key(CLASS, NAME, KEY, True, actor, message=message)
+    return crud.retry_on_conflict(
+        lambda: crud.set_key(
+            CLASS, NAME, KEY, True, actor, message=message, base_revision=crud.head_revision()
+        )
+    )
 
 
 def _system_admin_group_names(groups: list[Group]) -> set[str]:

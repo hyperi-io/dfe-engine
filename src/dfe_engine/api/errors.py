@@ -53,6 +53,7 @@ class ErrorCode:
     SECRETS_UNAVAILABLE = "secrets_unavailable"
     UNRESOLVED_REFERENCE = "unresolved_reference"
     TOO_MANY_TASKS = "too_many_tasks"
+    DEPLOY_REPO_BUSY = "deploy_repo_busy"
 
 
 def empty_filter_refusal(result: Any) -> ProblemError | None:
@@ -237,7 +238,7 @@ def install_exception_handlers(app: FastAPI) -> None:
     from dfe_engine.appmgmt.contract import RefusedConfigError
     from dfe_engine.auth.models import AuthenticationError, AuthorizationError
     from dfe_engine.auth.protected_accounts import ProtectedAccountError
-    from dfe_engine.gitcrud.engine import ResourceNotFoundError
+    from dfe_engine.gitcrud.engine import DeployRepoBusyError, ResourceNotFoundError
     from dfe_engine.gitops.repo import GitopsUnavailableError
     from dfe_engine.names import InvalidNameError
     from dfe_engine.secrets import SecretNameHeldError
@@ -278,6 +279,11 @@ def install_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(TaskCapacityError)
     async def task_capacity(_request: Request, exc: TaskCapacityError):
         return _answer(429, ErrorCode.TOO_MANY_TASKS, str(exc))
+
+    # A conditional write lost to other writers on every attempt, so nothing was written.
+    @app.exception_handler(DeployRepoBusyError)
+    async def deploy_repo_busy(_request: Request, exc: DeployRepoBusyError):
+        return _answer(503, ErrorCode.DEPLOY_REPO_BUSY, str(exc), {"Retry-After": "1"})
 
     # ``waking`` is true while a ClickHouse Cloud auto-wake is in flight, so the
     # console can say "warming up" and back off rather than report an outage.

@@ -272,10 +272,7 @@ async def _redeem(request: Request, token: str) -> recovery_tokens.Redeemed | No
     crud = getattr(request.app.state, "gitcrud", None)
     if crud is None:
         return None
-    try:
-        return await run_blocking(recovery_tokens.redeem, crud, token)
-    except recovery_tokens.RecoveryTokensBusyError as exc:
-        raise ProblemError(503, str(exc), code="deploy_repo_busy") from exc
+    return await run_blocking(recovery_tokens.redeem, crud, token)
 
 
 @router.post(
@@ -405,22 +402,19 @@ async def issue_recovery_tokens(
     def _write(branch: str) -> PublishResult:
         return recovery_tokens.write_set(crud, issued, user.user_id, branch=branch)
 
-    try:
-        outcome = await run_blocking(
-            functools.partial(
-                account_durability.publish_recovery_tokens,
-                crud,
-                getattr(request.app.state, "forge", None),
-                environment=settings.env,
-                mode=settings.gitops.mode,
-                write=_write,
-                summary=f"issue {body.count} recovery tokens",
-                actor=user.user_id,
-                request_id=request.headers.get("X-Request-ID", ""),
-            )
+    outcome = await run_blocking(
+        functools.partial(
+            account_durability.publish_recovery_tokens,
+            crud,
+            getattr(request.app.state, "forge", None),
+            environment=settings.env,
+            mode=settings.gitops.mode,
+            write=_write,
+            summary=f"issue {body.count} recovery tokens",
+            actor=user.user_id,
+            request_id=request.headers.get("X-Request-ID", ""),
         )
-    except recovery_tokens.RecoveryTokensBusyError as exc:
-        raise ProblemError(503, str(exc), code="deploy_repo_busy") from exc
+    )
     git = account_durability.state_from_outcome(crud, outcome)
     audit_recovery_tokens_issued(user.user_id, body.count)
     return IssuedRecoveryTokens(
