@@ -75,16 +75,14 @@ def _make_provider(
 GROUP_LABEL = "cloudidentity.googleapis.com/groups.discussion_forum"
 
 
-def _relation(
-    group_id: str, name: str, *, labels: dict[str, str] | None = None
-) -> dict[str, object]:
+def _relation(group_id: str, name: str) -> dict[str, object]:
     """One Cloud Identity membership search result, as the API returns it: a group's carries its label."""
     return {
         "description": "",
         "displayName": name,
         "group": f"groups/{group_id}",
         "groupKey": {"id": f"{name}@example.com"},
-        "labels": {GROUP_LABEL: ""} if labels is None else labels,
+        "labels": {GROUP_LABEL: ""},
         "membership": f"groups/{group_id}/memberships/112233",
         "roles": [{"name": "MEMBER"}],
     }
@@ -379,31 +377,26 @@ class TestCloudIdentityUserToken:
         assert [group.id for group in groups] == [VIEWERS_ID]
         assert cloud_identity.methods == [TRANSITIVE, DIRECT]
 
-    async def test_the_direct_fallback_asks_by_member_and_keeps_only_groups(self, cloud_identity):
-        """Google refuses a direct search that filters on labels, so the label is checked here."""
+    async def test_the_direct_fallback_sends_the_member_and_label_query(self, cloud_identity):
+        """Cloud Identity documents member AND label as required on both searches."""
         cloud_identity.refuse[TRANSITIVE] = (403, SCOPE_REFUSED)
         cloud_identity.pages[DIRECT] = [
-            [
-                _relation(ADMINS_ID, "dfe-admins"),
-                _relation(NESTED_PARENT_ID, "not-a-group", labels={}),
-                {
-                    key: value
-                    for key, value in _relation("05nolabel", "x").items()
-                    if key != "labels"
-                },
-                _relation(VIEWERS_ID, "dfe-viewers"),
-            ]
+            [_relation(ADMINS_ID, "dfe-admins")],
+            [_relation(VIEWERS_ID, "dfe-viewers")],
         ]
 
         groups = await _token_adapter(cloud_identity).resolve_user_groups("alice@example.com")
 
         assert isinstance(groups, list)
         assert [group.id for group in groups] == [ADMINS_ID, VIEWERS_ID]
-        direct = cloud_identity.requests[1]
-        assert (direct["method"], direct["params"]["query"]) == (
-            DIRECT,
-            "member_key_id == 'alice@example.com'",
+        labelled = (
+            "member_key_id == 'alice@example.com' && "
+            "'cloudidentity.googleapis.com/groups.discussion_forum' in labels"
         )
+        assert [
+            (request["method"], request["params"]["query"], request["params"].get("pageToken"))
+            for request in cloud_identity.requests
+        ] == [(TRANSITIVE, labelled, None), (DIRECT, labelled, None), (DIRECT, labelled, "1")]
 
     async def test_a_refused_direct_search_answers_nothing_and_logs_googles_code(
         self, cloud_identity

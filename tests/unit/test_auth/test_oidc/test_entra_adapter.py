@@ -581,6 +581,22 @@ class TestOverageUserToken:
         assert [g.name for g in groups] == ["dfe-admins", "dfe-viewers"]
         assert graph.principals == ["me", "me"]
 
+    async def test_every_cast_page_is_an_advanced_query(self, graph):
+        """Graph requires ConsistencyLevel eventual and $count=true with an OData cast."""
+        graph.refuse["me"] = (403, SCOPE_REFUSED)
+        graph.pages[f"users/{OID}"] = [[ADMINS], [VIEWERS]]
+        await _overage_adapter(graph, app_token="app-token").resolve_user_groups(OID)
+
+        assert [
+            (request["principal"], request["consistency_level"], request["params"].get("$count"))
+            for request in graph.requests
+        ] == [
+            ("me", "eventual", "true"),
+            (f"users/{OID}", "eventual", "true"),
+            (f"users/{OID}", "eventual", "true"),
+        ]
+        assert graph.requests[0]["params"]["$select"] == "id,displayName,mail,description"
+
     def test_the_factory_hands_entra_the_login_token(self):
         from dfe_engine.auth.oidc.adapters import get_adapter
 

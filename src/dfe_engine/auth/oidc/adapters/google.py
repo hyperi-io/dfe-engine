@@ -62,7 +62,7 @@ _DIRECTORY_SCOPE = "https://www.googleapis.com/auth/admin.directory.group.readon
 
 _GROUP_RESOURCE_PREFIX = "groups/"
 
-# Every Google group carries this label: a transitive search must filter on it and a direct search may not, so direct results are filtered here.
+# Every Google group carries this label, and both membership searches require a label in their query.
 _GOOGLE_GROUP_LABEL = "cloudidentity.googleapis.com/groups.discussion_forum"
 
 
@@ -70,12 +70,6 @@ def _cel_string(value: str) -> str:
     """*value* as a single-quoted CEL string literal. An email may legally hold a quote."""
     escaped = value.replace("\\", "\\\\").replace("'", "\\'")
     return f"'{escaped}'"
-
-
-def _is_google_group(item: object) -> bool:
-    """Whether one membership search result carries the label every Google group has."""
-    labels = item.get("labels") if isinstance(item, dict) else None
-    return isinstance(labels, dict) and _GOOGLE_GROUP_LABEL in labels
 
 
 def _group_from_relation(item: object) -> GroupInfo | None:
@@ -234,13 +228,12 @@ class GoogleAdapter(OIDCGroupAdapter):
 
         Transitive search also names the groups the user holds through nesting,
         but only Enterprise and Cloud Identity Premium editions serve it, so its
-        403 falls back to direct groups. Direct search refuses a label filter, so
-        it asks by member alone and keeps the results that carry the group label.
+        403 falls back to direct groups. Both searches take the same member and
+        label query, which Cloud Identity requires of each.
         """
         from scalo.http import AsyncHttpClient
 
-        member = f"member_key_id == {_cel_string(email)}"
-        query = f"{member} && '{_GOOGLE_GROUP_LABEL}' in labels"
+        query = f"member_key_id == {_cel_string(email)} && '{_GOOGLE_GROUP_LABEL}' in labels"
         headers = {"Authorization": f"Bearer {self._access_token}"}
         async with AsyncHttpClient(**PUBLIC_SAAS.http_kwargs(self.CLOUD_IDENTITY_BASE)) as client:
             try:
@@ -261,11 +254,7 @@ class GoogleAdapter(OIDCGroupAdapter):
 
             try:
                 return await self._search(
-                    client,
-                    headers=headers,
-                    method="searchDirectGroups",
-                    query=member,
-                    groups_only=True,
+                    client, headers=headers, method="searchDirectGroups", query=query
                 )
             except (httpx.HTTPError, ValueError) as exc:
                 return self._lookup_failed(exc=exc, method="searchDirectGroups")
@@ -277,14 +266,11 @@ class GoogleAdapter(OIDCGroupAdapter):
         headers: dict[str, str],
         method: str,
         query: str,
-        groups_only: bool = False,
     ) -> list[GroupInfo] | LookupFailure:
         """Every page of one Cloud Identity membership search, as groups keyed by directory id.
 
         A refusal when a page is not a JSON object, or the search is still paging at
-        :attr:`MAX_LOGIN_PAGES`: the pages read so far are not the user's groups. ``groups_only``
-        keeps only the results that carry the Google group label, for a query that could not
-        filter on it.
+        :attr:`MAX_LOGIN_PAGES`: the pages read so far are not the user's groups.
         """
         url = f"{self.CLOUD_IDENTITY_BASE}/groups/-/memberships:{method}"
         params = {"query": query}
@@ -301,8 +287,6 @@ class GoogleAdapter(OIDCGroupAdapter):
                 )
                 return LookupFailure.REFUSED
             relations = body.get("memberships") or []
-            if groups_only:
-                relations = [item for item in relations if _is_google_group(item)]
             groups.extend(group for item in relations if (group := _group_from_relation(item)))
             page_token = body.get("nextPageToken")
             if not page_token:

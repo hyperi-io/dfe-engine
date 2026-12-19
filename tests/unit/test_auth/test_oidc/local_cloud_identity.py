@@ -18,11 +18,9 @@ from tests.support.loopback import stop_server
 
 _SEARCH_PATH = "/groups/-/memberships:"
 
-_DIRECT = "searchDirectGroups"
-
 _LABELS_CLAUSE = " in labels"
 
-# Google's answer to a direct search whose query names a label.
+# Google's answer to a membership search whose query names no label.
 _INVALID_ARGUMENT = {
     "error": {
         "code": 400,
@@ -72,8 +70,8 @@ def _handler_for(*, directory: LocalCloudIdentity) -> type[BaseHTTPRequestHandle
                 status, body = directory.refuse[method]
                 self._reply(body=body, status=status)
                 return
-            # Google refuses a direct search whose query filters on labels.
-            if method == _DIRECT and _LABELS_CLAUSE in params.get("query", ""):
+            # Both searches require a label in the query (the Cloud Identity v1 discovery document).
+            if _LABELS_CLAUSE not in params.get("query", ""):
                 self._reply(body=_INVALID_ARGUMENT, status=400)
                 return
             pages = directory.pages.get(method) or [[]]
@@ -100,8 +98,8 @@ class LocalCloudIdentity:
     Google error body it answers instead. ``garble`` names methods that answer
     200 with a body that is not JSON, and ``non_object_page`` maps a method to the
     page index that answers 200 with a JSON array. ``requests`` records each
-    search. A direct search whose query filters on labels answers 400, as Google
-    does.
+    search. A search whose query names no label answers 400, since Google
+    documents the label as required.
     """
 
     def __init__(self) -> None:
