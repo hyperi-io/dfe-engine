@@ -30,7 +30,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import clickhouse_connect
-from clickhouse_connect.driver import Client, httputil
+from clickhouse_connect.driver import Client
 from scalo.logger import logger
 from scalo.resilience import ReconnectingResilience, ResilienceConfig, ServiceUnavailable
 
@@ -455,7 +455,12 @@ class ClickHouseManager:
             # The one TLS resolver every clickhouse-connect client in the engine
             # goes through: an unreadable ca_cert refuses here rather than
             # silently connecting without a trust anchor.
-            tls = resolve_clickhouse_tls(secure=secure, ca_cert=ca_cert)
+            tls = resolve_clickhouse_tls(
+                secure=secure,
+                ca_cert=ca_cert,
+                host=host,
+                outbound=self._settings.outbound_tls("clickhouse"),
+            )
 
             is_password_set = password is not None
 
@@ -469,15 +474,9 @@ class ClickHouseManager:
             )
 
             # Custom pool manager for connection pooling (clickhouse-connect uses
-            # urllib3). TLS verification + CA are configured HERE so pooled
-            # connections carry the posture. cert_reqs/ca_certs only bite on the
-            # HTTPS (secure) path.
-            self._pool_manager = httputil.get_pool_manager(
-                maxsize=self.connections_max,
-                num_pools=10,
-                verify=True,
-                ca_cert=tls.ca_cert,
-            )
+            # urllib3). The TLS context, and the CA in it, are set HERE so pooled
+            # connections carry the posture. They only bite on the HTTPS path.
+            self._pool_manager = tls.pool_manager(maxsize=self.connections_max, num_pools=10)
 
             # Build connection parameters. Typed dict[str, Any] because the values
             # are heterogeneous (str/int/PoolManager/bool) and get **-unpacked into
@@ -497,7 +496,7 @@ class ClickHouseManager:
             if password is not None:
                 connect_params["password"] = password
 
-            # Configure HTTPS. ca_cert is NOT repeated here -- it is already baked
+            # Configure HTTPS. The context is NOT repeated here -- it is already baked
             # into pool_mgr above, and clickhouse-connect ignores a ca_cert kwarg
             # once a pool_mgr is supplied.
             if tls.secure:

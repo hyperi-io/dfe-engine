@@ -125,6 +125,7 @@ TlsConnection = Literal[
     "admin-links",
     "storage",
     "kafka",
+    "clickhouse",
 ]
 
 
@@ -2608,8 +2609,8 @@ class DFESettings(BaseModel):
             "uses. A peer that can't do cnsa2 takes a named exception in tls_exceptions. "
             "The Google, Entra and Okta providers, Valhalla and ClickHouse Cloud run cnsa2 "
             "with the public-rest exception whatever this says, and so do GitHub's API and "
-            "registry unless tls_exceptions names one. Every profile verifies the peer "
-            "certificate. DFE_ENGINE_CRYPTO_PROFILE."
+            "registry and a ClickHouse Cloud SQL host unless tls_exceptions names one. Every "
+            "profile verifies the peer certificate. DFE_ENGINE_CRYPTO_PROFILE."
         ),
     )
     tls_exceptions: dict[TlsConnection, TlsExceptionSettings] = Field(
@@ -2617,8 +2618,9 @@ class DFESettings(BaseModel):
         description=(
             "What the peer of one outbound connection needs beyond crypto_profile, keyed by "
             "connection: oidc, kubernetes, forge, hyperdx, registry, synthetic-stream, "
-            "admin-links or storage. Each value is a name, a reason and the versions, ciphers, "
-            "groups and signatures it adds. DFE_ENGINE_TLS_EXCEPTIONS, a JSON object."
+            "admin-links, storage, kafka or clickhouse. Each value is a name, a reason and the "
+            "versions, ciphers, groups and signatures it adds. DFE_ENGINE_TLS_EXCEPTIONS, a JSON "
+            "object."
         ),
     )
     feature_flags: dict[str, bool] = Field(

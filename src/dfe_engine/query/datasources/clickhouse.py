@@ -91,7 +91,12 @@ class ClickHouseAdapter(DatasourceAdapter):
                 raise RestrictedReaderUnavailableError(
                     f"ClickHouse user {qv.restricted_user!r} has no password yet"
                 )
-            tls = resolve_clickhouse_tls(secure=ch.secure, ca_cert=ch.ca_cert)
+            tls = resolve_clickhouse_tls(
+                secure=ch.secure,
+                ca_cert=ch.ca_cert,
+                host=ch.host,
+                outbound=settings.outbound_tls("clickhouse"),
+            )
 
             connect_params: dict[str, Any] = {
                 "host": ch.host,

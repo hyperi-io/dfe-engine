@@ -32,6 +32,9 @@ GHCR_BLOB_ORIGIN = "https://pkg-containers.githubusercontent.com"
 # Hosts an operator's forge and registry settings default to, which can't do cnsa2.
 _PUBLIC_HOSTS = frozenset({"api.github.com", "ghcr.io"})
 
+# ClickHouse Cloud's certificate chain and key exchange are both outside cnsa2.
+_PUBLIC_DOMAINS = (".clickhouse.cloud",)
+
 
 @dataclass(frozen=True, slots=True)
 class OutboundTls:
@@ -83,18 +86,28 @@ class OutboundTls:
         )
 
     def for_url(self, url: str) -> OutboundTls:
-        """Return this posture with ``public-rest`` where ``url`` is GitHub's API or registry.
-
-        An exception the operator set for the connection is kept, and so is a ``public-web``
-        profile, which already takes what ``public-rest`` adds.
+        """Return this posture with ``public-rest`` where ``url`` is a public service's host.
 
         Args:
             url: The URL the connection is made to.
         """
+        return self.for_host(urlsplit(url).hostname or "")
+
+    def for_host(self, host: str) -> OutboundTls:
+        """Return this posture with ``public-rest`` where ``host`` is a public service's.
+
+        The public services are GitHub's API and registry and ClickHouse Cloud. An exception
+        the operator set for the connection is kept, and so is a ``public-web`` profile,
+        which already takes what ``public-rest`` adds.
+
+        Args:
+            host: The host the connection is made to.
+        """
         if self.exception is not None or self.profile is CryptoProfile.PUBLIC_WEB:
             return self
-        host = (urlsplit(url).hostname or "").lower()
-        return replace(self, exception=PUBLIC_REST) if host in _PUBLIC_HOSTS else self
+        host = host.lower()
+        public = host in _PUBLIC_HOSTS or host.endswith(_PUBLIC_DOMAINS)
+        return replace(self, exception=PUBLIC_REST) if public else self
 
 
 def registry_origins(base_url: str) -> tuple[str, ...]:
