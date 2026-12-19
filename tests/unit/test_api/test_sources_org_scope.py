@@ -132,6 +132,7 @@ UNNAMED_READS = [
     "/api/v1/sources/catalogue",
     "/api/v1/sources/catalogue-tags",
     "/api/v1/sources/engines",
+    "/api/v1/sources/reserved-names",
     "/api/v1/ingest/compat",
     "/api/v1/ingest/compat-profiles",
     "/api/v1/ingest/compat-profiles/dfe-legacy-2x",

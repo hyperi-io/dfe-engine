@@ -4,6 +4,7 @@ GET    /api/v1/sources                  -> Paginated source list
 POST   /api/v1/sources                  -> Create source
 GET    /api/v1/sources/catalogue        -> The sources DFE ships ready to create, omitting stored ones unless asked
 GET    /api/v1/sources/catalogue-tags   -> The directories under catalogue/ that hold those sources
+GET    /api/v1/sources/reserved-names   -> The table names a source may not take
 POST   /api/v1/sources/from-catalogue   -> Create sources from catalogue entries
 GET    /api/v1/sources/{name}           -> Get source details
 GET    /api/v1/sources/{name}/flow      -> The stages its records travel, resolved
@@ -118,6 +119,7 @@ from dfe_engine.orgs.ingest_tokens import resync_bearer_tokens
 from dfe_engine.schema.applier import SchemaApplyError, live_tables
 from dfe_engine.schema.derived_registry import derived_reference_root
 from dfe_engine.schema.lock import SchemaLockBusyError, SchemaLockError, ddl_lease
+from dfe_engine.schema.plan import data_table_names
 from dfe_engine.settings import get_settings
 from dfe_engine.source import catalogue as source_catalogue_module
 from dfe_engine.source.deployment import (
@@ -1671,6 +1673,24 @@ def list_table_engines(
         for option in engine_registry().options
     ]
     return paginate(rows, query)
+
+
+@router.get(
+    "/reserved-names",
+    response_model=Page[str],
+    dependencies=[Depends(require_own_org_action(scopes_dict["source_read"]))],
+)
+def list_reserved_names(user: CurrentUser, settings: Settings, query: ListParams) -> Page[str]:
+    """List the names a source may not take, because the core schema owns a table of that name.
+
+    The tables are those the core manifest declares in this deployment's data
+    database, the landing table (``main``) among them, in name order. A write of a
+    source named for one is refused with a 409 ``conflict``, so a console can
+    refuse the name before it saves. A source name is a lowercase DNS label, which
+    has no ``_``, so a name here that has one can never be a source's.
+    """
+    reserved = data_table_names(data_database=settings.clickhouse.effective_data_database)
+    return paginate(sorted(reserved), query)
 
 
 _CATALOGUE_CONFLICTS = frozenset(
