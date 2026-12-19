@@ -34,12 +34,14 @@ class QueryOptions(BaseModel):
       `after_tiebreak` when the key is not unique) for stable pagination
 
     A view that declares its own `limit` parameter caps its rows before any outer
-    paging applies, so `order_by`, `after_key` and `offset` are refused on it.
+    paging applies, so `order_by`, `after_key` and a positive `offset` are refused on it.
     """
 
     # Pagination - offset-based
     limit: int | None = Field(default=None, ge=1, le=100_000)
-    offset: int | None = Field(default=None, ge=0, description="Not combinable with after_key")
+    offset: int | None = Field(
+        default=None, ge=0, description="A positive offset cannot be combined with after_key"
+    )
 
     # Pagination - keyset-based
     after_key: Any | None = Field(
