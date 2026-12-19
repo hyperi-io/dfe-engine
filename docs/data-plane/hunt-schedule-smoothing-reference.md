@@ -51,7 +51,6 @@ The table gives each setting, its default and what it does.
 | `hunts.autodisable.enabled` | true | Stop a hunt that keeps tripping a resource limit |
 | `hunts.autodisable.failures` | 3 | Resource-limit failures that stop a hunt |
 | `hunts.autodisable.window_seconds` | 3600 | The window those failures are counted over |
-| `smoothing.settling_period` | - | Design only, see the top of the main page |
 
 - `cost_quantile`: the quantile over a hunt's fires in the window that stands for its cost.
 - `max_step_fraction`: the share of its interval an offset moves at most.
@@ -60,7 +59,6 @@ The table gives each setting, its default and what it does.
 - `horizon_max_seconds`: the cap on H, the least common multiple of the intervals.
 - `hunts.autodisable.enabled`: the runner stops a hunt that keeps tripping a resource limit, outside the smoothing flag.
 - `hunts.autodisable.failures`: resource-limit failures inside the window that stop it.
-- `smoothing.settling_period`: design only, not in the 2.2.3 beta.
 
 Environment form: `DFE_ENGINE_HUNTS_SMOOTHING_<SETTING>`. Fixed in code, not settings: the tie-break blurs the curve 3, 7 and 15 buckets wide, and the two observed gauges look back one hour.
 

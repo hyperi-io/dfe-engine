@@ -50,3 +50,5 @@ Memory is the one that tracks the model. The overlap count weighs a light hunt t
 The size of the benefit at PB/day, and the code 241 cliff under a real server memory limit. Those wait for a cycle at scale, and the beta flag is what lets this ship without them.
 
 One move per cycle across the fleet also means settling time grows with fleet size. 30 colliding hunts took about two hours at the 5 minute cycle, so a fleet of hundreds settles over days at the defaults.
+
+The settling period that the maths section on the main page describes is not built: no setting or code reads it.
