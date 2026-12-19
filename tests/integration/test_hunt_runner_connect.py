@@ -85,5 +85,6 @@ def test_a_refused_login_backs_off_and_connects_once_the_user_exists(ch_params, 
     finally:
         admin.command(f"DROP USER IF EXISTS `{user}`")
 
-    assert waits == [0.05, 0.1, 0.2]
+    # scalo spreads each back-off step 20% either side.
+    assert waits == pytest.approx([0.05, 0.1, 0.2], rel=0.2)
     assert _unavailable(manager) == {("connect", "authentication"): 3.0}
