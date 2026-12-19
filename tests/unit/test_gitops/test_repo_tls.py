@@ -13,13 +13,9 @@ handshake ran on Python's default rather than the TLS profile the repo was given
 """
 
 import contextlib
-import ssl
-import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from socketserver import ThreadingMixIn
 from typing import NamedTuple
-from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
 import pytest
 import urllib3.exceptions
@@ -27,29 +23,13 @@ from dulwich import porcelain
 from dulwich.config import ConfigDict
 from dulwich.refs import Ref
 from dulwich.repo import Repo
-from dulwich.server import DictBackend
-from dulwich.web import make_wsgi_chain
 
 from dfe_engine.gitops.repo import GitopsRemoteError, GitopsRepo
 from dfe_engine.outbound_tls import PUBLIC_REST, OutboundTls
-from tests.support.loopback import stop_server
-from tests.support.tls import mint_pki
+from tests.support.git_https import https_git_server
 
 _CNSA2 = OutboundTls()
 _PUBLIC_REST = OutboundTls(exception=PUBLIC_REST)
-
-
-class _QuietHandler(WSGIRequestHandler):
-    def log_message(self, format: str, *args: object) -> None:
-        return None
-
-
-class _ThreadingServer(ThreadingMixIn, WSGIServer):
-    daemon_threads = True
-
-    def handle_error(self, request: object, client_address: object) -> None:
-        # A refused handshake closes the client's end mid-request. That is the test.
-        return None
 
 
 class Forge(NamedTuple):
@@ -85,33 +65,15 @@ def _seed(tmp_path: Path) -> tuple[Path, str]:
 
 @pytest.fixture
 def forge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[bool], Forge]]:
-    """Start an HTTPS git server whose chain is P-256 or P-384, with its CA in the system store."""
-    for name in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
-        monkeypatch.delenv(name, raising=False)
+    """Start an HTTPS git server for a seeded deploy repo, on a P-256 or P-384 chain."""
     with contextlib.ExitStack() as stack:
 
         def start(p256: bool) -> Forge:
             pki_dir = tmp_path / "pki"
             pki_dir.mkdir()
-            pki = mint_pki(pki_dir, p256=p256)
-            # Both scalo's context and urllib3's default load the system store, which this names.
-            monkeypatch.setenv("SSL_CERT_FILE", str(pki.ca_file))
-            server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            server_context.minimum_version = ssl.TLSVersion.TLSv1_2
-            server_context.load_cert_chain(pki.server_cert, pki.server_key)
             bare, branch = _seed(tmp_path)
-            server = make_server(
-                "127.0.0.1",
-                0,
-                make_wsgi_chain(DictBackend({"/": Repo(str(bare))})),
-                server_class=_ThreadingServer,
-                handler_class=_QuietHandler,
-            )
-            server.socket = server_context.wrap_socket(server.socket, server_side=True)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            stack.callback(stop_server, server, thread)
-            return Forge(f"https://127.0.0.1:{server.server_port}/", bare, branch)
+            url = stack.enter_context(https_git_server(bare, pki_dir, monkeypatch, p256=p256))
+            return Forge(url, bare, branch)
 
         yield start
 
