@@ -633,7 +633,7 @@ The 22 operations this question holds:
 
 ### detection-rules
 
-Detection rules (hunt SQL and CEL): `rules` is kept for routing rules under `sources` and `ingest`, so these need a place of their own.
+Detection rules (hunt SQL and [CEL](https://cel.dev/)): `rules` is kept for routing rules under `sources` and `ingest`, so these need a place of their own.
 
 <details>
 <summary>Operations under detection-rules</summary>

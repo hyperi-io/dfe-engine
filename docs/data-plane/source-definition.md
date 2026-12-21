@@ -336,7 +336,7 @@ The table names each thing a write is validated against and the rule in brief. T
 | --- | --- |
 | `_source` label | Unique, a valid label, up to 40 chars |
 | match rule | No conflict across non-disabled sources |
-| match and `when` | Compile under the receiver's CEL Fast profile |
+| match and `when` | Compile under the receiver's [CEL](https://cel.dev/) Fast profile |
 | compatibility profiles | Each binding names a stored profile |
 | fetcher route | Must not name its own source |
 | fetcher connector type | One type per source |
