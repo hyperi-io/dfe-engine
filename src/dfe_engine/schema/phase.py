@@ -607,6 +607,8 @@ def run_bootstrap(
     except DeadLetterPathError as exc:
         state.state = STATE_FAILED
         state.error = str(exc)
+        # The broker or its CA can arrive after the engine starts, so a later pass may clear it.
+        state.transient = True
         logger.error(
             "dead letters cannot be recorded; the engine stays up and NotReady", error=str(exc)
         )
