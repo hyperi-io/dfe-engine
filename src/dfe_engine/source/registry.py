@@ -1187,8 +1187,8 @@ class SourceRegistry:
     def _validate_fetcher_types(source: Source, version: SourceVersion | None) -> None:
         """A source is one connector type, however many connections it polls.
 
-        One schema per source is what keeps its table one shape, so the write is
-        refused here. dfe-fetcher takes any mix and is never asked to.
+        One schema per source is what keeps its table to one set of columns, so
+        the write is refused here. dfe-fetcher takes any mix and is never asked to.
         """
         from dfe_engine.settings import get_settings
 
