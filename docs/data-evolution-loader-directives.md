@@ -11,7 +11,7 @@ A column's `expr` is a loader instruction. dfe-loader reads directives out of Cl
 | `@skip` | Omit the column from the insert entirely |
 | `@default:value` | Substitute when the column is null or absent |
 | `@source:path` | Source field path, with an optional `\| fallback` |
-| `@computed:expr` | A CEL expression producing this column's value |
+| `@computed:expr` | A [CEL](https://cel.dev/) expression producing this column's value |
 | `@coerce:category` | Override the type category for coercion |
 
 `@source` is the vocabulary dfe-schemas emits -- so a meta schema's `expr: "@source: host.name"` becomes a column comment, which is what tells the loader where to read that field from. So a derived schema keeps its base's `expr` unchanged and only overrides the index.
