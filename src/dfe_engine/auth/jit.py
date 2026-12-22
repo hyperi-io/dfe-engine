@@ -817,8 +817,9 @@ class JitProvisioner:
             reason = "subject_unconfirmed"
             logger.warning(
                 "JIT refused a sign-in that does not exactly match the provisioned account. "
-                "If the subject is the account owner's, set the account's SCIM externalId to "
-                "it, or delete the account so the next sign-in creates it",
+                "If the subject is the account owner's, set the account's externalId to it with a "
+                "SCIM PUT that also sends the account's current active value, or delete the account "
+                "so the next sign-in creates it without the groups it was added to by hand",
                 account=existing.username,
                 user_id=user_id,
                 source_provider=source_provider,
@@ -835,12 +836,21 @@ class JitProvisioner:
         """Whether *user_id* is exactly the identity *existing*, with no subject recorded, was provisioned for.
 
         The SCIM face stores ``userName`` unchanged as the account name and
-        ``externalId`` as ``external_id``. The name of an ``external`` account is a
-        sanitised stem, which other subjects share, so only its ``external_id`` counts.
+        ``externalId`` as ``external_id``. An ``external_id`` whose sign-in reaches this
+        account is the owner's, so it is then the one match. The name of an ``external``
+        account is a sanitised stem, which other subjects share, so it never counts.
         """
-        if existing.external_id and existing.external_id == user_id:
-            return True
+        if JitProvisioner.external_id_reaches(existing):
+            return existing.external_id == user_id
         return not existing.external and existing.username == user_id
+
+    @staticmethod
+    def external_id_reaches(account: Account) -> bool:
+        """Whether a sign-in by the subject *account* carries as ``external_id`` looks this account up."""
+        if not account.external_id:
+            return False
+        stem = JitProvisioner.sanitise_username(account.external_id)
+        return account.username in (account.external_id, stem)
 
     def _may_adopt(self, existing: Account, source_provider: str) -> bool:
         """Whether *source_provider* owns the identity behind *existing*.

@@ -121,7 +121,21 @@ A link names its provider. A group with a `source_id` and no `source_provider` w
 
 `auth.source_provider_bindings` joins each stamp straight to one OIDC provider, and settings turn down a chain such as `{"legacy": "scim", "scim": "entra"}`, where a target is itself a stamp. An IdP sign-in is admitted on the providers its account's stamp answers for, the set its roles resolve through, so a SCIM account stamped `scim` is admitted on `scim` and `entra` but not on another stamp bound to `entra`.
 
-The first sign-in to an account a bound stamp provisioned must match it exactly: the IdP `sub` equals the SCIM `userName` or `externalId`, case and punctuation included. The account then records that `sub`, and later sign-ins compare against it. Anything else gets the plain `401` and an `auth.jit.login_refused` audit event with the reason `subject_unconfirmed`. Once you've checked the `sub` belongs to the account's owner, set the account's `externalId` to it through SCIM. An account the IdP created before the engine recorded subjects matches on `externalId` alone, and deleting it lets the next sign-in create it again.
+## First sign-in to a provisioned account
+
+An IdP `sub` looks up the account with that exact name, then the one named by its folded form: lower case, with everything but letters, digits and `-` turned into `-`. A `sub` that finds neither gets an account of its own.
+
+The first sign-in to an account a bound stamp provisioned must match it exactly, case and punctuation included:
+
+- An `externalId` that equals the account name, or folds to it, is the one `sub` that matches.
+- With any other `externalId`, or none, the SCIM `userName` is the match.
+- An account the IdP created before the engine recorded subjects matches on `externalId` alone.
+
+The account then records that `sub`, and later sign-ins compare against it. Anything else that finds the account gets the plain `401` and an `auth.jit.login_refused` audit event with the reason `subject_unconfirmed`.
+
+To let the owner in, first check that the refused `sub` is theirs. Then set the account's `externalId` to it with a SCIM `PUT` that also sends the account's current `active` value, because a `PUT` without `active` enables the account. A SCIM `PATCH` doesn't set `externalId`. Deleting the account also lets the next sign-in create it, but it comes back without the groups it was added to by hand.
+
+## Sign-ins through a gateway
 
 A sign-in through `X-Oidc-Groups` resolves its roles the way a token does, from the account the sign-in binds: the groups its asserted identifiers link to, plus every group with the account in its member list. A gateway that forwards no groups claim, Envoy among them, reaches roles through that membership and no other way, so on those deployments adding an account to a group by hand is how its roles arrive.
 
