@@ -156,7 +156,7 @@ Providers are YAML files (one per provider, filename stem = name) managed by
 `groups` block (mode, claim name and the per-provider directory fields) and
 [`trusted_email_domains`](rbac-sign-in.md#linked-sign-ins).
 
-A provider file that does not load, with unreadable YAML or fields that fail validation, is left out of the provider list, the relying party and the sync scheduler. The engine logs it once and counts it on `auth_oidc_providers_skipped_total{reason}` (`unreadable`, `invalid`), and every other provider keeps working.
+A provider file that does not load, with unreadable YAML or fields that fail validation, is left out of the provider list, the relying party and the sync scheduler. The engine logs it once and counts it on `auth_oidc_providers_skipped_total{reason}` (`unreadable`, `invalid`), and every other provider keeps working. A stored provider that loads but breaks the field rules the API enforces stays in the list, and the engine logs one warning naming the provider and the fields until they change.
 
 A secret is never stored in config. The client id is not secret and is held in
 the clear. Every other credential is a PATH into the `DfeSecrets` store or the
