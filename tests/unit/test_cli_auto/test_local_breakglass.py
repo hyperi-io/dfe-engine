@@ -26,8 +26,13 @@ from dulwich.refs import Ref
 from dulwich.repo import Repo
 from typer.testing import CliRunner
 
+from dfe_engine.appmgmt import appconfig, instances, routing
 from dfe_engine.cli.auto.local import local_app
-from dfe_engine.settings import reset_settings
+from dfe_engine.gitcrud import GitCrud, default_registry
+from dfe_engine.gitops.repo import GitopsRepo
+from dfe_engine.orgs.tenancy import Tenancy
+from dfe_engine.settings import get_settings, reset_settings
+from dfe_engine.source.registry import SourceRegistry, read_tenancy_from
 
 _HELM = "keda:\n  minReplicas: 1\n  maxReplicas: 5\nother: keep\n"
 _HELM_KEDA_DISABLED = "keda:\n  enabled: false\n  minReplicaCount: 1\n  maxReplicaCount: 5\nreplicaCount: 3\nother: keep\n"
@@ -579,3 +584,71 @@ def test_a_write_consolidates_the_clones_packs_once_they_are_due(repo: Path, mon
 
 def test_ch_cloud_is_mounted():
     assert "ch-cloud" in [group.name for group in local_app.registered_groups]
+
+
+# --- the one shared fetcher ---------------------------------------------------
+
+
+def _fetchers_either_side_of_an_upgrade(path: Path) -> None:
+    """Two crates_io and pypi fetchers: one overlay compiled now, one stored with the old org."""
+    crud = GitCrud(GitopsRepo(local_path=str(path), push=False), default_registry())
+    polls = {"crates-a": ("crates_io", "crates"), "pypi-b": ("pypi", "packages")}
+    for name, (source_type, key) in polls.items():
+        fetcher = {"source_type": source_type, "config": {key: ["dfe-fetcher"]}}
+        doc = {"source": name, "state": "active", "fetcher": fetcher}
+        crud.put("sources", name, doc, "seed", message="seed: source")
+    sources = SourceRegistry(crud=crud)
+    for name in polls:
+        app = instances.instance_of("dfe-fetcher", name)
+        overlay = instances.initial_overlay(app)
+        compiled = routing.compile_for(
+            app.descriptor, sources, get_settings(), instance=name, tenancy=Tenancy()
+        )
+        routing.apply(app.descriptor, overlay, compiled)
+        if name == "pypi-b":
+            overlay["config"]["org_id"] = overlay["config"]["default_org_id"] = "default"
+        crud.put(instances.HELMVARS_CLASS, app.overlay_name, overlay, "seed", message="seed: app")
+
+
+@pytest.fixture
+def compose(monkeypatch, tmp_path_factory) -> Path:
+    """A Compose deployment that renders its apps' config, and its config directory."""
+    out = tmp_path_factory.mktemp("compose")
+    monkeypatch.setenv("DFE_ENGINE_DEPLOYMENT_TARGET", "docker")
+    monkeypatch.setenv("DFE_ENGINE_DEPLOYMENT_APP_CONFIG_DIR", str(out / "app-config"))
+    monkeypatch.setenv("DFE_CONFIG_DIR", str(out / "config"))
+    reset_settings()
+    # An earlier command in this process leaves the write check set, and seeding is not judged.
+    appconfig.judge_writes_by(None)
+    yield out / "config"
+    appconfig.judge_writes_by(None)
+    read_tenancy_from(None)
+
+
+@pytest.mark.parametrize(
+    ("orgs", "path", "value", "taken"),
+    [
+        # The other overlay is compiled as the engine would write it now.
+        ("readable", "resources.limits.memory", "1Gi", True),
+        ("readable", "config.org_id", "acme", False),
+        # With no orgs, or damaged ones, the overlays are compared as stored.
+        ("absent", "resources.limits.memory", "1Gi", False),
+        ("damaged", "resources.limits.memory", "1Gi", False),
+    ],
+)
+def test_set_judges_the_shared_fetcher_with_the_orgs_where_it_can_read_them(
+    repo: Path, compose: Path, orgs: str, path: str, value: str, taken: bool
+):
+    if orgs != "absent":
+        (compose / "orgs").mkdir(parents=True)
+    if orgs == "damaged":
+        (compose / "orgs" / "acme.yaml").write_text("name: [\n", encoding="utf-8")
+    _fetchers_either_side_of_an_upgrade(repo)
+    overlay = instances.instance_of("dfe-fetcher", "crates-a").overlay_name
+    write = ["set", "helmvars", overlay, path, value, "--reason", "r", "--yes", "--no-push"]
+
+    result = _run(repo, write)
+
+    assert (result.exit_code == 0) is taken, result.output
+    if not taken:
+        assert "cannot share the one dfe-fetcher" in f"{result.output}{result.exception}"

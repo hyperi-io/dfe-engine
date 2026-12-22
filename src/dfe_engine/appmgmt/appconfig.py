@@ -810,17 +810,33 @@ def _as_compiled_now(
     return compiled_docs
 
 
+def _keeps_routing(gc: GitCrud, app: AppDescriptor, instance: str, doc: dict) -> bool:
+    """Whether *doc* leaves every derived block as the instance's stored overlay has it."""
+    try:
+        stored = instances.read_overlay(gc, instances.instance_of(app.service, instance))
+    except ResourceNotFoundError, YAMLError:
+        return False
+    return all(
+        get_path(stored, path, default=None) == get_path(doc, path, default=None)
+        for path in app.routing_paths.values()
+    )
+
+
 def shared_refusal(gc: GitCrud, app: AppDescriptor, instance: str, doc: dict, settings: Any) -> str:
     """Why the one container this deployment runs for *app* cannot take *instance*, empty where it can.
 
     Judged against the instances already there, the running ones first and each
-    with the routing its source compiles to now, with *doc* as the overlay the
-    instance would carry.
+    with the routing its source compiles to now. *doc* is judged as written where
+    it changes a derived block, and compiled like the others where it does not.
     """
     if not shares_one_container(app, settings) or not enabled(settings):
         return ""
     others = _running_first(gc, app, settings, leave_out=instance)
-    docs = [*_as_compiled_now(gc, app, settings, others), (instance, doc)]
+    judged = [(instance, doc)]
+    if _keeps_routing(gc, app, instance, doc):
+        # A copy, because *doc* is the overlay about to be written.
+        judged = _as_compiled_now(gc, app, settings, [(instance, copy.deepcopy(doc))])
+    docs = [*_as_compiled_now(gc, app, settings, others), *judged]
     _, refused = _shared_merge(app, docs)
     return refused.get(instance, "")
 

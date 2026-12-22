@@ -686,6 +686,50 @@ class TestOneFetcherRunsEveryFetchedSourceOnCompose:
             assert doc["config"]["org_id"] == "unassigned", name
         assert set(self._polled(tmp_path)) == polled
 
+    @pytest.mark.parametrize(
+        ("path", "value", "status"),
+        [
+            ("resources.limits.memory", "1Gi", 200),
+            # The write changes what the sources derive, so it is judged as written.
+            ("config.org_id", "acme", 409),
+        ],
+    )
+    def test_an_edit_of_an_overlay_stored_before_an_upgrade_is_judged_on_what_it_changes(
+        self, client, app, admin_headers, tmp_path, monkeypatch, path, value, status
+    ):
+        gc = self._save_gate(app, tmp_path)
+        self._published(app, tmp_path, monkeypatch)
+        self._running(client, admin_headers, "crates-b")
+        self._running(
+            client, admin_headers, "pypi-a", source_type="pypi", config={"packages": ["scalo"]}
+        )
+        self._stored_before_the_upgrade(gc, monkeypatch, "crates-b", "pypi-a")
+
+        resp = client.put(
+            f"/api/v1/helm/files/{FETCHER}-crates-b-values/vars/{path}",
+            json={"value": value},
+            headers=admin_headers,
+        )
+
+        assert resp.status_code == status, resp.text
+
+    def test_an_overlay_the_repo_cannot_read_is_still_written_over(
+        self, client, app, admin_headers, tmp_path, monkeypatch
+    ):
+        from dfe_engine.appmgmt import instances
+
+        gc = self._save_gate(app, tmp_path)
+        self._published(app, tmp_path, monkeypatch)
+        self._running(client, admin_headers, "crates-b")
+        overlay = instances.instance_of(FETCHER, "crates-b").overlay_name
+        doc = gc.get(instances.HELMVARS_CLASS, overlay)
+        directory = gc.resource_class(instances.HELMVARS_CLASS).directory
+        (gc.repo_path / directory / f"{overlay}.yaml").write_text("a: [\n", encoding="utf-8")
+
+        gc.put(instances.HELMVARS_CLASS, overlay, doc, "test", message="test: repair")
+
+        assert gc.get(instances.HELMVARS_CLASS, overlay) == doc
+
     @pytest.mark.parametrize("broken", ["deleted", "unreadable"])
     def test_an_instance_whose_source_no_longer_compiles_is_judged_as_stored(
         self, client, app, admin_headers, tmp_path, monkeypatch, broken
