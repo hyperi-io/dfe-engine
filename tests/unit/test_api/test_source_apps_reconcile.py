@@ -24,6 +24,7 @@ from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.gitcrud.routing import MergedReview, ReviewRouting
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.governance import PolicyStore
+from tests.unit.test_hyperdx.fake_hyperdx import FakeHyperDX
 
 RECEIVER_OVERLAY = "dfe-receiver-main-values"
 FETCHER = "dfe-fetcher"
@@ -528,14 +529,18 @@ class TestAMergedDeleteFinishesTheDelete:
 
         assert merged_deletes(registry, store) == []
 
+    @pytest.mark.parametrize("search_down", [False, True], ids=["search up", "search down once"])
     def test_the_converge_takes_down_topics_search_view_and_records(
-        self, client, app, admin_headers, tmp_path, monkeypatch
+        self, client, app, admin_headers, tmp_path, monkeypatch, search_down
     ):
         import asyncio
 
         from dfe_engine.api.v1 import sources as sources_module
 
         registry, store, own = self._deployed_then_merged_away(client, app, admin_headers, tmp_path)
+        search = FakeHyperDX(reachable=not search_down)
+        search.sources["crates"] = {}
+        monkeypatch.setattr(app.state, "hyperdx_client", search, raising=False)
         calls: list[tuple[str, object]] = []
         monkeypatch.setattr(
             sources_module.SourceDeploymentStore,
@@ -551,25 +556,56 @@ class TestAMergedDeleteFinishesTheDelete:
             )[1],
         )
 
-        async def _search(_request, name):
-            calls.append(("search", name))
-
         async def _rebuild(*, registry, settings, sources):
             calls.append(("all_sources", tuple(sources)))
 
-        monkeypatch.setattr(sources_module, "_remove_hyperdx_source", _search)
         monkeypatch.setattr(sources_module, "_rebuild_all_sources", _rebuild)
 
         outcome = asyncio.run(sources_module.converge_merged_deploys(app))
 
+        assert calls == [("topics", ("crates", own)), ("all_sources", ("crates",))]
+        if search_down:
+            # The trigger runs a pass again for an error, and the record keeps the delete due.
+            assert outcome.deleted == []
+            assert outcome.errors == ["crates delete: Search still holds the source"]
+            assert list(search.sources) == ["crates"]
+            assert sources_module.merged_deletes(registry, store) == [("crates", [])]
+            search.reachable = True
+            outcome = asyncio.run(sources_module.converge_merged_deploys(app))
+
         assert outcome.deleted == ["crates"]
-        assert calls == [
-            ("topics", ("crates", own)),
-            ("search", "crates"),
-            ("all_sources", ("crates",)),
-        ]
+        assert outcome.errors == []
+        assert search.sources == {}
         assert store.load_deploy_document("crates") is None
         assert sources_module.merged_deletes(registry, store) == []
+
+    def test_a_source_taking_the_name_before_search_answers_is_still_deployed(
+        self, client, app, admin_headers, tmp_path, monkeypatch
+    ):
+        import asyncio
+
+        from dfe_engine.api.v1 import sources as sources_module
+
+        registry, store, _own = self._deployed_then_merged_away(
+            client, app, admin_headers, tmp_path
+        )
+        monkeypatch.setattr(
+            app.state, "hyperdx_client", FakeHyperDX(reachable=False), raising=False
+        )
+        monkeypatch.setattr(
+            sources_module.SourceDeploymentStore,
+            "from_settings",
+            classmethod(lambda _cls, _s: store),
+        )
+        asyncio.run(sources_module.converge_merged_deploys(app))
+
+        created = client.post(
+            "/api/v1/sources", json=_fetcher_body("crates"), headers=admin_headers
+        )
+        assert created.status_code == 201, created.text
+        registry.set_deployed_version("crates", "1.0.0", created_by="test")
+
+        assert ("crates", "1.0.0") in sources_module.merged_deploys(registry, store)
 
 
 def _commits_since(gc, revision: str | None) -> list[str]:

@@ -787,6 +787,17 @@ class SourceDeploymentStore:
                 removed.append(path)
         return removed
 
+    def retire_source_records(self, source_name: str) -> None:
+        """Empty a deleted source's records, leaving a deploy record that still names it.
+
+        The empty record keeps a held delete's cleanup due, and a source that later
+        takes the name reads no history from it.
+        """
+        path = self._source_file(self.deploys_dir, source_name)
+        yaml_dump(SourceDeployDocument(source=source_name).model_dump(mode="json"), path)
+        for root in (self.builds_dir, self.plans_dir):
+            self._source_file(root, source_name).unlink(missing_ok=True)
+
     def load_build(self, source_name: str, version: str) -> SourceBuildArtifact | None:
         """The stored build of a source version, or None."""
         doc = self._read_document(self.builds_dir, source_name, SourceBuildDocument)
