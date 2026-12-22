@@ -181,15 +181,17 @@ For one person, check that both sign-ins are theirs. Then:
 
 ## Replacing a provider's app registration
 
-Everyone gets a new `sub`, so add the new registration as a new provider with a new name. Each person links back to their own account by email at their next sign-in and keeps the groups they were added to by hand. Do the steps in order:
+Use these steps only when the provider will send a new `sub` for everyone, as Entra does for a new app registration. A new client secret on the same registration changes no `sub` and needs none of this.
 
-1. **Clear old addresses first.** Disable the account of anyone who has left. If their address now belongs to somebody else, delete the account instead. Whoever holds an address links to the account that has it, and a disabled account turns the address's new owner away.
+Add the new registration as a new provider with a new name. Each person links back to their own account by email at their next sign-in and keeps the groups they were added to by hand. Do the steps in order:
+
+1. **Clear old addresses first.** Disable the account of anyone who has left. If their address now belongs to somebody else, delete the account instead. **For anyone still here whose address has changed, save their current address on the account.** Whoever holds an address links to the account that has it, and a disabled account turns the address's new owner away.
 2. **Sign in as a local admin or break-glass.** An admin who signs in through the old provider loses that role part-way through and can't finish.
-3. **Fix unverified emails.** `GET /api/v1/auth/accounts` shows `oidc_id` and `email_verified`. For each account on the old provider with `email_verified` not true, check the address and save it with different capitals. A changed address counts as verified, and matching ignores case. Skip this and those people get `email_held`.
+3. **Fix unverified emails.** In `GET /api/v1/auth/accounts`, find each account with `email_verified` not true where `oidc_id` or an entry in `identities` names the old provider. Check the address and save it with different capitals: a changed address counts as verified, and matching ignores case. If the email is blank, enter the person's address, because a blank one can't be saved. Skip this and those people are turned away or get a second account.
 4. **Create the new provider** with the same `trusted_email_domains`. Register its own callback address at the IdP, because the address holds the provider name.
 5. **Repoint `auth.source_provider_bindings`.** Change every entry that names the old provider to the new one and restart the engine. Don't bind the old name to the new one: that makes them one provider, and everyone's new `sub` is turned down.
 6. **Have one admin sign in through the new provider.** Check that they land on their own account with their admin role. Stop here if they don't.
-7. **Point each linked group's `source_provider` at the new name.** From then on people hold those groups once they've signed in through the new provider.
+7. **Point each linked group's `source_provider` at the new name.** From then on people hold those groups once they've signed in through the new provider. A local account is asked for its password once more, to link the new sign-in.
 8. **Set `enabled` to false on the old provider. Don't delete it:** deleting a provider soft-deletes every account it owns.
 
 ## Link records and shared emails

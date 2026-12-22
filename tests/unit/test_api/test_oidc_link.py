@@ -309,6 +309,7 @@ class TestReplacingAnAppRegistration:
         "hal": ["g-staff"],
         "ivy": ["g-admin"],
         "leaver": ["g-admin"],
+        "mia": ["g-admin"],
         "sam": ["g-staff"],
         "vic": ["g-staff"],
     }
@@ -328,6 +329,11 @@ class TestReplacingAnAppRegistration:
         for person in self.PEOPLE:
             assert self._sign_in(client, rp, person, via="stub")["username"] == person
         groups.add_member("dfe-admins", "hal")
+        # kit is a local account that signs in through stub as well, and has lost its email since.
+        app.state.account_store.create("kit", _PASSWORD, email="kit@example.test")
+        ticket = self._sign_in(client, rp, "kit", subject="old-kit", via="stub")["link_ticket"]
+        assert _link(client=client, password=_PASSWORD, ticket=ticket).status_code == 200
+        app.state.account_store.update("kit", email="", email_verified=False)
         app.state.account_store.update("hal", email_verified=None)
         return rp
 
@@ -404,20 +410,32 @@ class TestReplacingAnAppRegistration:
         rp: _ManyOidcRp,
     ):
         accounts = "/api/v1/auth/accounts"
-        # 1. Clear old addresses. The leaver's now belongs to a new hire.
+        # 1. Clear old addresses. The leaver's belongs to a new hire, and so does the one mia had.
         assert client.delete(f"{accounts}/leaver", headers=admin_headers).status_code == 204
+        saved = client.put(
+            f"{accounts}/mia", headers=admin_headers, json={"email": "mia.lee@example.test"}
+        )
+        assert saved.status_code == 200, saved.text
         # 2. admin_headers is the local admin's session.
         # 3. Fix unverified emails.
         listed = client.get(accounts, headers=admin_headers).json()["items"]
         unverified = [
-            row for row in listed if row["oidc_id"] == "stub" and row["email_verified"] is not True
+            row
+            for row in listed
+            if row["email_verified"] is not True
+            and "stub" in {row["oidc_id"], *(entry["provider"] for entry in row["identities"])}
         ]
-        assert [row["username"] for row in unverified] == ["hal"]
+        assert [(row["username"], row["email"]) for row in unverified] == [
+            ("hal", "hal@example.test"),
+            ("kit", ""),
+        ]
+        blank = client.put(f"{accounts}/kit", headers=admin_headers, json={"email": ""})
+        assert blank.status_code == 422
         for row in unverified:
             saved = client.put(
                 f"{accounts}/{row['username']}",
                 headers=admin_headers,
-                json={"email": row["email"].title()},
+                json={"email": row["email"].title() or f"{row['username']}@example.test"},
             )
             assert saved.status_code == 200, saved.text
         # 4. Create the new provider.
@@ -444,8 +462,16 @@ class TestReplacingAnAppRegistration:
             "sam": ("sam", ["idp-staff"]),
             "vic": ("vic", ["idp-staff"]),
         }
-        hire = self._sign_in(client, rp, "hire", address="leaver", subject="new-hire", via="stub-2")
-        assert (hire["username"], hire["groups"]) == ("new-hire", ["idp-staff"])
+        mia = self._sign_in(client, rp, "mia", address="mia.lee", subject="new-mia", via="stub-2")
+        assert (mia["username"], mia["groups"]) == ("mia", ["idp-admins"])
+        ticket = self._sign_in(client, rp, "kit", subject="new-kit", via="stub-2")["link_ticket"]
+        assert _link(client=client, password=_PASSWORD, ticket=ticket).status_code == 200
+        kit = self._sign_in(client, rp, "kit", subject="new-kit", via="stub-2")
+        assert kit["username"] == "kit"
+        for number, address in enumerate(("leaver", "mia")):
+            subject = f"new-hire-{number}"
+            hire = self._sign_in(client, rp, "hire", address=address, subject=subject, via="stub-2")
+            assert (hire["username"], hire["groups"]) == (subject, ["idp-staff"])
 
     def test_a_disabled_account_still_holds_its_address(
         self, admin_headers: dict[str, str], app: FastAPI, client: TestClient, rp: _ManyOidcRp
