@@ -637,6 +637,78 @@ class TestOneFetcherRunsEveryFetchedSourceOnCompose:
         _registries["source"] = SourceRegistry(crud=gc)
         return gc
 
+    def _stored_before_the_upgrade(self, gc, monkeypatch, *names: str) -> None:
+        """Store each instance's org fields as an engine stored them before records went unassigned."""
+        from dfe_engine.appmgmt import appconfig, instances
+
+        with monkeypatch.context() as patch:
+            # An upgrade writes nothing, so the write check never judged these.
+            patch.setattr(appconfig, "_write_settings", None)
+            for name in names:
+                overlay = instances.instance_of(FETCHER, name).overlay_name
+                doc = gc.get(instances.HELMVARS_CLASS, overlay)
+                doc["config"]["org_id"] = doc["config"]["default_org_id"] = "default"
+                gc.put(instances.HELMVARS_CLASS, overlay, doc, "test", message="test: old overlay")
+
+    @pytest.mark.parametrize("newcomer", [True, False], ids=["new-source", "reconcile"])
+    def test_overlays_stored_before_an_upgrade_are_rewritten(
+        self, client, app, admin_headers, tmp_path, monkeypatch, newcomer
+    ):
+        from dfe_engine.appmgmt import instances
+
+        gc = self._save_gate(app, tmp_path)
+        self._published(app, tmp_path, monkeypatch)
+        self._running(client, admin_headers, "crates-b")
+        self._running(
+            client, admin_headers, "pypi-a", source_type="pypi", config={"packages": ["scalo"]}
+        )
+        self._stored_before_the_upgrade(gc, monkeypatch, "crates-b", "pypi-a")
+
+        names = ["crates-b", "pypi-a"]
+        polled = {"crates_io", "pypi"}
+        if newcomer:
+            self._running(
+                client,
+                admin_headers,
+                "go-c",
+                source_type="go_modules",
+                config={"modules": ["golang.org/x/net"]},
+            )
+            names.append("go-c")
+            polled.add("go_modules")
+        else:
+            resynced = client.post("/api/v1/sources/reconcile-apps", headers=admin_headers)
+            assert resynced.status_code == 200, resynced.text
+
+        for name in names:
+            overlay = instances.instance_of(FETCHER, name).overlay_name
+            doc = gc.get(instances.HELMVARS_CLASS, overlay)
+            assert doc["config"]["org_id"] == "unassigned", name
+        assert set(self._polled(tmp_path)) == polled
+
+    @pytest.mark.parametrize("broken", ["deleted", "unreadable"])
+    def test_an_instance_whose_source_no_longer_compiles_is_judged_as_stored(
+        self, client, app, admin_headers, tmp_path, monkeypatch, broken
+    ):
+        gc = self._save_gate(app, tmp_path)
+        self._published(app, tmp_path, monkeypatch)
+        self._running(client, admin_headers, "crates-b")
+        if broken == "deleted":
+            gc.delete("sources", "crates-b", "test", message="test: drop the source record")
+        else:
+            record = gc.repo_path / gc.resource_class("sources").directory / "crates-b.yaml"
+            record.write_text("source: [\n", encoding="utf-8")
+
+        refused = client.post(
+            "/api/v1/sources", json=_fetcher_body("crates-a"), headers=admin_headers
+        )
+
+        assert refused.status_code in (400, 422), refused.text
+        assert "its config.sources.crates_io.topic is already set" in refused.text
+
+    @pytest.mark.parametrize(
+        "upgraded", [False, True], ids=["as-compiled", "stored-before-upgrade"]
+    )
     @pytest.mark.parametrize(
         ("running_org", "newcomer_org", "reason"),
         [
@@ -647,12 +719,23 @@ class TestOneFetcherRunsEveryFetchedSourceOnCompose:
         ],
     )
     def test_a_source_naming_an_org_is_judged_with_that_org(
-        self, client, app, admin_headers, tmp_path, monkeypatch, running_org, newcomer_org, reason
+        self,
+        client,
+        app,
+        admin_headers,
+        tmp_path,
+        monkeypatch,
+        running_org,
+        newcomer_org,
+        reason,
+        upgraded,
     ):
-        self._save_gate(app, tmp_path)
+        gc = self._save_gate(app, tmp_path)
         app.state.org_registry.create("acme", display_name="Acme")
         self._published(app, tmp_path, monkeypatch)
         self._running(client, admin_headers, "crates-b", org=running_org)
+        if upgraded:
+            self._stored_before_the_upgrade(gc, monkeypatch, "crates-b")
 
         refused = client.post(
             "/api/v1/sources",

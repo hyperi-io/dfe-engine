@@ -774,16 +774,53 @@ def _running_first(
     return [(name, doc) for _, name, doc in sorted(docs, key=lambda d: (d[0], d[1]))]
 
 
+def _as_compiled_now(
+    gc: GitCrud, app: AppDescriptor, settings: Any, docs: list[tuple[str, dict]]
+) -> list[tuple[str, dict]]:
+    """Give each instance overlay the routing its source compiles to now.
+
+    An overlay stored before an upgrade changed a compiled field differs from every
+    new one, so it is compared as the engine would write it today. It stays as
+    stored where no orgs can be read or its source no longer compiles.
+    """
+    # At call time: routing and the source registry read this package.
+    from dfe_engine.source.reader import SourceSnapshot
+    from dfe_engine.source.registry import SourceRegistry, SourceRegistryError, current_tenancy
+
+    from . import routing
+
+    tenancy = current_tenancy()
+    if tenancy is None or not app.has_compiled_routing:
+        return docs
+    sources = SourceSnapshot(SourceRegistry(crud=gc))
+    compiled_docs: list[tuple[str, dict]] = []
+    for name, doc in docs:
+        try:
+            compiled = routing.compile_for(app, sources, settings, instance=name, tenancy=tenancy)
+        except (SourceRegistryError, ValueError, YAMLError) as exc:
+            logger.warning(
+                "An instance's source does not compile, so its stored overlay is compared",
+                app=app.service,
+                instance=name,
+                error=str(exc),
+            )
+        else:
+            routing.apply(app, doc, compiled)
+        compiled_docs.append((name, doc))
+    return compiled_docs
+
+
 def shared_refusal(gc: GitCrud, app: AppDescriptor, instance: str, doc: dict, settings: Any) -> str:
     """Why the one container this deployment runs for *app* cannot take *instance*, empty where it can.
 
-    Judged against the instances already there, the running ones first, with
-    *doc* as the overlay the instance would carry, so a save is refused where a
-    render would leave it out.
+    Judged against the instances already there, the running ones first and each
+    with the routing its source compiles to now, with *doc* as the overlay the
+    instance would carry.
     """
     if not shares_one_container(app, settings) or not enabled(settings):
         return ""
-    docs = [*_running_first(gc, app, settings, leave_out=instance), (instance, doc)]
+    others = _running_first(gc, app, settings, leave_out=instance)
+    docs = [*_as_compiled_now(gc, app, settings, others), (instance, doc)]
     _, refused = _shared_merge(app, docs)
     return refused.get(instance, "")
 
