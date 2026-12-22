@@ -105,7 +105,7 @@ def _patched(seen: list[httpx.Request]) -> list[str]:
         pytest.param(["one"], ["single"], [], id="single-source"),
         pytest.param(
             ["dfe-gone-default-values", "dfe-receiver-default-values"],
-            ["dfe-gone-default-dfe-aws", "dfe-receiver-default-dfe-aws"],
+            ["dfe-receiver-default-dfe-aws"],
             ["dfe-gone-default-values"],
             id="a-refused-one-is-reported-and-the-rest-go",
         ),
@@ -124,11 +124,54 @@ def test_every_application_reading_a_pushed_overlay_is_patched(cluster, overlays
 
     assert _patched(seen) == patched
     assert seen[0].headers["authorization"] == "Bearer tkn"
-    for request in seen[1:]:
+    for request in (r for r in seen if r.method == "PATCH"):
         assert request.headers["content-type"] == "application/merge-patch+json"
         assert json.loads(request.content) == {
             "metadata": {"annotations": {"argocd.argoproj.io/refresh": "hard"}}
         }
+
+
+@pytest.mark.parametrize(
+    ("busy_reads", "wait_seconds", "patched", "failed"),
+    [
+        pytest.param(3, 60.0, ["loader", "receiver"], [], id="asked-once-it-clears"),
+        pytest.param(99, 0.0, ["loader"], ["receiver"], id="never-clears"),
+    ],
+)
+def test_a_running_refresh_is_waited_out_and_holds_up_no_other(
+    cluster, monkeypatch, busy_reads, wait_seconds, patched, failed
+):
+    """Argo CD drops a request made during a refresh when that refresh ends."""
+    account, _seen, _transport = cluster
+    monkeypatch.setattr(argo_refresh, "_POLL_SECONDS", 0.0)
+    asked: list[str] = []
+    reads = 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal reads
+        if request.url.path == APPLICATIONS:
+            both = [_application("receiver", "receiver"), _application("loader", "loader")]
+            return httpx.Response(200, json={"items": both})
+        name = request.url.path.removeprefix(f"{APPLICATIONS}/")
+        one = _application(name, name)
+        if request.method == "PATCH":
+            asked.append(name)
+        elif name == "receiver":
+            reads += 1
+            if reads <= busy_reads:
+                one["metadata"]["annotations"] = {"argocd.argoproj.io/refresh": "normal"}
+        return httpx.Response(200, json=one)
+
+    assert (
+        argo_refresh.refresh_applications(
+            ["receiver", "loader"],
+            transport=httpx.MockTransport(respond),
+            service_account=account,
+            wait_seconds=wait_seconds,
+        )
+        == failed
+    )
+    assert asked == patched
 
 
 @pytest.mark.parametrize(

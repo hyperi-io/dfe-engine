@@ -11,6 +11,8 @@ Real local deploy repo, real API. The cluster call is recorded, so what is pinne
 which Applications are named and that nothing is sent off Kubernetes.
 """
 
+import threading
+
 import pytest
 from scalo.crypto import CryptoProfile
 
@@ -37,7 +39,7 @@ def test_a_pass_refreshes_the_applications_it_pushed_only_on_kubernetes(
     app.state.settings.deployment.target = target
     asked: list[list[str]] = []
     monkeypatch.setattr(
-        argo_refresh, "refresh_applications", lambda names, **_kw: asked.append(list(names)) or []
+        argo_refresh, "refresh_in_background", lambda names, **_kw: asked.append(list(names))
     )
 
     _set_state(client, admin_headers, "dormant")
@@ -47,15 +49,25 @@ def test_a_pass_refreshes_the_applications_it_pushed_only_on_kubernetes(
     assert asked == ([["dfe-transform-vrl-edge-values"]] if refreshed else [])
 
 
-def test_a_refresh_the_cluster_refuses_does_not_fail_the_pass(
-    client, app, admin_headers, tmp_path, monkeypatch
-):
+def test_a_deploy_does_not_wait_for_the_refresh(client, app, admin_headers, tmp_path, monkeypatch):
     _wire(app, tmp_path)
     assert _deploy_vrl(client, admin_headers, "edge").status_code == 200
-    monkeypatch.setattr(argo_refresh, "refresh_applications", lambda names, **_kw: list(names))
+    app.state.settings.deployment.target = "kubernetes"
+    answered, refreshed = threading.Event(), threading.Event()
+
+    def refused(names, **_kw):
+        answered.wait(30)
+        refreshed.set()
+        return list(names)
+
+    monkeypatch.setattr(argo_refresh, "refresh_applications", refused)
 
     _set_state(client, admin_headers, "dormant")
     _set_state(client, admin_headers, "active")
+    assert not refreshed.is_set()
+
+    answered.set()
+    assert refreshed.wait(30)
 
 
 def test_the_refresh_goes_out_on_the_settings_kubernetes_tls(
@@ -75,8 +87,8 @@ def test_the_refresh_goes_out_on_the_settings_kubernetes_tls(
     postures: list[OutboundTls] = []
     monkeypatch.setattr(
         argo_refresh,
-        "refresh_applications",
-        lambda names, *, tls: postures.append(tls) or [],
+        "refresh_in_background",
+        lambda names, *, tls: postures.append(tls),
     )
 
     _set_state(client, admin_headers, "dormant")
