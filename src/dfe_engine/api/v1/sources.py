@@ -533,7 +533,7 @@ def reconcile_derived_apps(
                 if change.unpark and not written.review_required:
                     derived.drop_parked(gc, change.app, user.user_id)
                 if written.changed and not written.review_required:
-                    pushed.append(change.app.application_name)
+                    pushed.append(change.app.overlay_name)
             done.append(change.describe())
     except (ProblemError, SharedInstanceConflictError) as exc:
         logger.warning("apps not reconciled with the sources", error=str(exc))
@@ -562,20 +562,18 @@ def reconcile_derived_apps(
     )
 
 
-def _hard_refresh_pushed(settings: Any, applications: list[str]) -> None:
-    """Have Argo CD re-read the repository for each Application the pass pushed to.
+def _hard_refresh_pushed(settings: Any, overlays: list[str]) -> None:
+    """Have Argo CD re-read the repository for each overlay the pass pushed.
 
     Only on Kubernetes, where Argo applies the overlays. A webhook refresh that lands
     while a compare is running can be folded into it, so the push is not seen until
     the next one. Never raises: the push has landed either way.
     """
-    if not applications or settings.deployment.target != DeployTarget.KUBERNETES:
+    if not overlays or settings.deployment.target != DeployTarget.KUBERNETES:
         return
-    failed = argo_refresh.refresh_applications(
-        applications, tls=settings.outbound_tls("kubernetes")
-    )
+    failed = argo_refresh.refresh_applications(overlays, tls=settings.outbound_tls("kubernetes"))
     if failed:
-        logger.warning("Argo CD not asked to refresh", applications=failed)
+        logger.warning("Argo CD not asked to refresh", overlays=failed)
 
 
 async def _sync_hyperdx_source(

@@ -276,6 +276,22 @@ def flow_sources(engine: FlowEngine, e2e, ch_client):
             print(f"could not drop {e2e.ch_db}.{name}: {exc}")
 
 
+def test_argo_cds_state_reaches_the_receivers_status(
+    engine: FlowEngine, deployment: dict[str, Any]
+) -> None:
+    """The refresh after a push finds an Application the way this status read does.
+
+    An engine that finds none leaves a push to wait for Argo CD to notice it, and a
+    routing case only shows that by running its deadline out.
+    """
+    if deployment["deploy_target"] != "kubernetes":
+        pytest.skip(f"{shapes.EXPECTED_SKIP} Argo CD runs only on Kubernetes")
+
+    status = engine.json("GET", f"/apps/dfe-receiver/{_receiver_instance(engine)}/status")
+
+    assert status["sync"] is not None, "the engine found no Argo CD Application for the receiver"
+
+
 class TestFlows:
     """One shape, one transport, end to end."""
 

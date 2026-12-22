@@ -2503,7 +2503,7 @@ def _argo_sync(request: Request, app: AppInstance) -> ArgoSync | None:
         return None
     state = request.app.state
     body = argo_refresh.read_application(
-        app.application_name,
+        app.overlay_name,
         transport=getattr(state, "argo_transport", None),
         service_account=getattr(state, "argo_service_account", argo_refresh.SERVICE_ACCOUNT),
         tls=state.settings.outbound_tls("kubernetes"),
@@ -2525,7 +2525,7 @@ def _argo_sync(request: Request, app: AppInstance) -> ArgoSync | None:
         )
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         logger.warning(
-            "argo application status unreadable", application=app.application_name, error=str(exc)
+            "argo application status unreadable", overlay=app.overlay_name, error=str(exc)
         )
         return None
 
