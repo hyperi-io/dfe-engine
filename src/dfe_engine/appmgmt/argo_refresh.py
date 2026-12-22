@@ -13,6 +13,10 @@ reports Synced against the old revision until the next push. Annotating the
 Application ``argocd.argoproj.io/refresh=hard`` after the push starts a compare that
 re-reads the revision.
 
+Argo removes the annotation when the compare it started ends, along with any request
+made during that compare. So an Application that still has the annotation is asked only
+once Argo has removed it.
+
 The engine talks to the Kubernetes API with its pod's service account, which the
 chart's Role limits to get, list and patch on Applications in Argo's namespace. It
 finds an Application by the overlay file it reads, because the ApplicationSet that
@@ -24,6 +28,8 @@ uses the same client for the GET behind an instance's status.
 
 import os
 import ssl
+import threading
+import time
 from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -40,6 +46,9 @@ MERGE_PATCH = "application/merge-patch+json"
 
 SERVICE_ACCOUNT = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 _TIMEOUT_SECONDS = 5.0
+_POLL_SECONDS = 1.0
+_WAIT_SECONDS = 300.0
+"""How long a running compare is waited for, which is Argo CD's own poll interval in dfe-infra."""
 
 _UNREADABLE = (httpx.HTTPError, AttributeError, KeyError, TypeError, ValueError)
 """What a refused, unreachable or malformed Applications read raises."""
@@ -129,9 +138,34 @@ def _api_client(
     )
 
 
+def _ask(client: httpx.Client, url: str, application: dict[str, Any]) -> bool:
+    """Ask for a hard refresh, or return False while Argo CD is still doing an earlier one."""
+    one = f"{url}/{application['metadata']['name']}"
+    current = client.get(one).raise_for_status().json()
+    if REFRESH_ANNOTATION in (current["metadata"].get("annotations") or {}):
+        return False
+    body = {"metadata": {"annotations": {REFRESH_ANNOTATION: "hard"}}}
+    client.patch(one, json=body).raise_for_status()
+    return True
+
+
+def refresh_in_background(overlays: Iterable[str], *, tls: OutboundTls) -> None:
+    """Refresh on a thread, because a compare it waits for can take longer than a request."""
+    threading.Thread(
+        target=_refresh_and_report, args=(list(overlays), tls), name="argo-refresh", daemon=True
+    ).start()
+
+
+def _refresh_and_report(overlays: list[str], tls: OutboundTls) -> None:
+    failed = refresh_applications(overlays, tls=tls)
+    if failed:
+        logger.warning("Argo CD not asked to refresh", overlays=failed)
+
+
 def refresh_applications(
     overlays: Iterable[str],
     *,
+    wait_seconds: float = _WAIT_SECONDS,
     transport: httpx.BaseTransport | None = None,
     service_account: Path = SERVICE_ACCOUNT,
     tls: OutboundTls = OutboundTls(),
@@ -144,6 +178,7 @@ def refresh_applications(
 
     Args:
         overlays: Overlay names, the deploy repository's file names without ``.yaml``.
+        wait_seconds: How long to wait for a refresh Argo CD is already doing.
         transport: An httpx transport in place of the cluster connection, for tests.
         service_account: The mounted service account directory.
         tls: TLS posture of the connection to the Kubernetes API.
@@ -164,24 +199,33 @@ def refresh_applications(
         logger.warning("argo refresh skipped: no cluster API or service account token")
         return wanted
     failed: list[str] = []
-    body = {"metadata": {"annotations": {REFRESH_ANNOTATION: "hard"}}}
     with client:
         try:
             readers = _read_applications(client, url)
         except _UNREADABLE as exc:
             logger.warning("argo applications unreadable, none refreshed", error=str(exc))
             return wanted
+        unasked: list[tuple[str, dict[str, Any]]] = []
         for overlay in wanted:
             applications = readers.get(overlay, [])
             if not applications:
                 logger.info("no Argo CD Application reads the overlay yet", overlay=overlay)
-            for application in applications:
+            unasked += [(overlay, application) for application in applications]
+        give_up = time.monotonic() + wait_seconds
+        while True:
+            busy = []
+            for overlay, application in unasked:
                 try:
-                    name = application["metadata"]["name"]
-                    client.patch(f"{url}/{name}", json=body).raise_for_status()
+                    if not _ask(client, url, application):
+                        busy.append((overlay, application))
                 except _UNREADABLE as exc:
                     logger.warning("argo hard refresh failed", overlay=overlay, error=str(exc))
                     failed.append(overlay)
+            unasked = busy
+            if not unasked or time.monotonic() >= give_up:
+                break
+            time.sleep(_POLL_SECONDS)
+    failed += [overlay for overlay, _ in unasked]
     return list(dict.fromkeys(failed))
 
 

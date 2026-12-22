@@ -567,13 +567,11 @@ def _hard_refresh_pushed(settings: Any, overlays: list[str]) -> None:
 
     Only on Kubernetes, where Argo applies the overlays. A webhook refresh that lands
     while a compare is running can be folded into it, so the push is not seen until
-    the next one. Never raises: the push has landed either way.
+    the next one. Never raises or waits: the push has landed either way.
     """
     if not overlays or settings.deployment.target != DeployTarget.KUBERNETES:
         return
-    failed = argo_refresh.refresh_applications(overlays, tls=settings.outbound_tls("kubernetes"))
-    if failed:
-        logger.warning("Argo CD not asked to refresh", overlays=failed)
+    argo_refresh.refresh_in_background(overlays, tls=settings.outbound_tls("kubernetes"))
 
 
 async def _sync_hyperdx_source(
