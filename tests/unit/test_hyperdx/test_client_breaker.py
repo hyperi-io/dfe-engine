@@ -20,6 +20,7 @@ import pytest
 
 from dfe_engine.hyperdx import client as client_module
 from dfe_engine.hyperdx.client import HyperDXClient
+from dfe_engine.hyperdx.sources import remove_source
 from tests.support.loopback import CountingListener
 from tests.support.refusing_api import refusing_api
 
@@ -54,6 +55,20 @@ async def test_a_refused_request_leaves_the_breaker_closed(status: int):
 
         assert team == TEAM
         assert server.paths == ["/sources", "/team"]
+
+
+@pytest.mark.parametrize(
+    ("status", "removed"),
+    [(400, True), (409, True), (401, False), (403, False), (404, False), (503, False)],
+)
+async def test_only_a_refusal_that_stands_for_good_ends_a_source_removal(
+    status: int, removed: bool
+):
+    with refusing_api(status, {"error": "refused"}) as server:
+        client = HyperDXClient(base_url=server.base_url, api_key="k")
+
+        assert await remove_source(client, name="filebeat") is removed
+        assert server.paths == ["/dfe/sources/filebeat"]
 
 
 @pytest.mark.parametrize("status", [500, 502, 503])
