@@ -3279,7 +3279,7 @@ def _apply_source_schema(
 
         # Only a dry run leaves ch unset, and a dry run has returned before this.
         if ch is not None:
-            fence_tables(ch._client, database=db)
+            fence_tables(ch._client, database=db, tables=[source.table_name], with_unfenced=True)
     except Exception as exc:
         logger.warning("Tenant fence not applied after deploying", source=name, error=str(exc))
 
