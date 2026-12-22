@@ -37,6 +37,7 @@ source away again. Like the reconcile, neither ever fails the source write.
 """
 
 import asyncio
+import contextlib
 import functools
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -93,7 +94,7 @@ from dfe_engine.api.review import (
     set_review_headers,
 )
 from dfe_engine.api.v1.apps import commit_overlay, metrics_unavailable, remove_overlay
-from dfe_engine.api.write_turn import WRITE_TURN
+from dfe_engine.api.write_turn import WRITE_TURN, background_write_turn
 from dfe_engine.appmgmt import (
     LOADER_COMPILER,
     TRANSFORM_COMPILER,
@@ -2840,22 +2841,23 @@ async def converge_merged_deploys(app: Any) -> MergedDeploysPass:
         return outcome
     settings = app.state.settings
     store = SourceDeploymentStore.from_settings(settings)
-    # The deploy path reads only request.app, the state the API's own requests carry.
-    request = Request({"type": "http", "app": app, "headers": []})
+    # The deploy path reads request.app, the state the API's own requests carry, and the turn counts a held write by method.
+    request = Request({"type": "http", "method": "POST", "app": app, "headers": []})
     pending = await run_blocking(functools.partial(merged_deploys, registry, store))
     for name, version in pending:
         label = f"{name}@{version}"
         try:
-            await _execute_source_deploy(
-                name=name,
-                user=_CONVERGE_ACTOR,
-                registry=registry,
-                settings=settings,
-                request=request,
-                version=version,
-                dry_run=False,
-                follows_review=MergedReview(f"sources/{name}", version),
-            )
+            async with background_write_turn(request):
+                await _execute_source_deploy(
+                    name=name,
+                    user=_CONVERGE_ACTOR,
+                    registry=registry,
+                    settings=settings,
+                    request=request,
+                    version=version,
+                    dry_run=False,
+                    follows_review=MergedReview(f"sources/{name}", version),
+                )
         except Exception as exc:
             logger.warning(
                 "merged source deploy not applied", source=name, version=version, error=str(exc)
@@ -2886,9 +2888,10 @@ async def _converge_derived_drift(app: Any, request: Request, registry: Any) -> 
     """
     if getattr(app.state, "gitcrud", None) is None:
         return []
-    apps = await run_blocking(
-        functools.partial(reconcile_derived_apps, request, _CONVERGE_ACTOR, registry)
-    )
+    async with background_write_turn(request):
+        apps = await run_blocking(
+            functools.partial(reconcile_derived_apps, request, _CONVERGE_ACTOR, registry)
+        )
     if apps.error is not None:
         logger.warning("derived drift not converged", error=apps.error)
     elif apps.changes:
@@ -2927,16 +2930,19 @@ async def _run_source_deploy_task(
     """Background worker for one source deploy (bulk ``action=deploy``)."""
     label = f"{name}" + (f"@{version}" if version else "")
     task.set_progress(5, f"{'Planning' if dry_run else 'Deploying'} {label}")
+    # One turn a source, so a long batch doesn't hold every other write off. A plan writes nothing.
+    turn = contextlib.nullcontext() if dry_run else background_write_turn(request)
     try:
-        result = await _execute_source_deploy(
-            name=name,
-            user=user,
-            registry=registry,
-            settings=settings,
-            request=request,
-            version=version,
-            dry_run=dry_run,
-        )
+        async with turn:
+            result = await _execute_source_deploy(
+                name=name,
+                user=user,
+                registry=registry,
+                settings=settings,
+                request=request,
+                version=version,
+                dry_run=dry_run,
+            )
     except ProblemError as exc:
         raise RuntimeError(str(exc)) from exc
     task.set_progress(100, f"{'Planned' if dry_run else 'Deployed'} {label}")

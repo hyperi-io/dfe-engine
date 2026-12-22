@@ -14,6 +14,10 @@ overlay Argo applies.
 
 from __future__ import annotations
 
+import threading
+import time
+from types import SimpleNamespace
+
 import pytest
 from dulwich.objects import ObjectID
 from dulwich.repo import Repo
@@ -902,3 +906,266 @@ class TestTheReconcileReportsTheRestartsItsOwnWritesNeed:
             "topics_removed": [],
             "topics_pending_removal": [],
         }
+
+
+class TestAWriteNobodyWaitsOnTakesTheWriteTurn:
+    """A bulk deploy and the merged-deploy converge render in turn with the API's writes, so neither drops the other's instance."""
+
+    ELASTIC = "dfe-transform-elastic"
+
+    @pytest.fixture
+    def threads(self):
+        """The threads a test sends requests from."""
+        return []
+
+    @pytest.fixture
+    def gate(self, client, threads):
+        """Make events that hold work back. All are set and the requests joined before the client closes, so a failing test can't hang."""
+        made: list[threading.Event] = []
+
+        def make() -> threading.Event:
+            made.append(threading.Event())
+            return made[-1]
+
+        yield make
+        for event in made:
+            event.set()
+        for thread in threads:
+            thread.join(20)
+
+    def _compose(self, app, tmp_path, monkeypatch):
+        from dfe_engine.appmgmt import appconfig
+
+        gc = _wire(app, tmp_path)
+        deployment = app.state.settings.deployment
+        monkeypatch.setattr(deployment, "target", "docker")
+        monkeypatch.setattr(deployment, "app_config_dir", str(tmp_path / "app-config"))
+        monkeypatch.setattr(deployment, "app_env_dir", str(tmp_path / "app-env"))
+        appconfig.render_and_report(gc, app.state.settings)
+
+    def _fake_backends(self, monkeypatch, before_apply=None) -> None:
+        """Stand in for ClickHouse, Kafka and HyperDX, leaving the record, the reconcile and the render real."""
+        from dfe_engine.api.v1 import sources as sources_module
+
+        def apply(name, registry, settings, version, dry_run):
+            if before_apply is not None:
+                before_apply(name)
+            source = registry.get_source(name)
+            return sources_module._AppliedSchema(
+                source,
+                version or "1.0.0",
+                SimpleNamespace(columns=[], create_table_ddl="CREATE TABLE t"),
+                {},
+                1,
+                "dfe",
+                None,
+            )
+
+        def topics(source, settings, version_id, registry, gc):
+            return SimpleNamespace(ensured=[], failed=[], removed=[], pending=[])
+
+        async def nothing(**_kwargs):
+            return None
+
+        async def search(request, source, database, columns):
+            return None, None
+
+        monkeypatch.setattr(sources_module, "_apply_source_schema", apply)
+        monkeypatch.setattr(sources_module, "_ensure_source_topics", topics)
+        monkeypatch.setattr(sources_module, "_rebuild_all_sources", nothing)
+        monkeypatch.setattr(sources_module, "_register_hyperdx_all_sources", nothing)
+        monkeypatch.setattr(sources_module, "_sync_hyperdx_source", search)
+
+    def _created(self, client, admin_headers, name: str) -> int:
+        body = {
+            "source": name,
+            "match": {"field": "_source", "value": name},
+            "transform": {"engine": "elastic"},
+        }
+        return client.post("/api/v1/sources", json=body, headers=admin_headers).status_code
+
+    def _write(self, client, admin_headers, statuses, threads) -> threading.Thread:
+        """A request that adds the `late` source's instance, on its own thread."""
+        from dfe_engine.api.deps import _registries
+
+        def write() -> None:
+            statuses.append(self._created(client, admin_headers, "late"))
+            _registries["source"].set_deployed_version("late", "1.0.0")
+            synced = client.post("/api/v1/sources/reconcile-apps", headers=admin_headers)
+            statuses.append(synced.status_code)
+
+        thread = threading.Thread(target=write, daemon=True)
+        threads.append(thread)
+        thread.start()
+        return thread
+
+    def _stop_in_render(self, monkeypatch, gate) -> tuple[threading.Event, threading.Event]:
+        """Stop the next render between listing the instances and writing the index."""
+        from dfe_engine.appmgmt import appconfig
+
+        listed, go_on = gate(), gate()
+        prune = appconfig._prune_instance_dirs
+
+        def paused_prune(app_root, keep):
+            if app_root.name == self.ELASTIC and not listed.is_set():
+                listed.set()
+                go_on.wait(30)
+            return prune(app_root, keep)
+
+        monkeypatch.setattr(appconfig, "_prune_instance_dirs", paused_prune)
+        return listed, go_on
+
+    def _queued(self, app) -> bool:
+        turn = getattr(app.state, "write_turn", None)
+        return turn is not None and turn.statistics().tasks_waiting > 0
+
+    def _wait_until(self, ready) -> bool:
+        deadline = time.monotonic() + 10
+        while not ready():
+            if time.monotonic() > deadline:
+                return False
+            time.sleep(0.01)
+        return True
+
+    def _bulk_deploy(self, client, admin_headers, *names: str) -> list[str]:
+        resp = client.post(
+            "/api/v1/sources/bulk",
+            json={"action": "deploy", "sources": list(names)},
+            headers=admin_headers,
+        )
+        assert resp.status_code == 202, resp.text
+        return [row["operation"].removeprefix("operations/") for row in resp.json()["deployments"]]
+
+    def _finished(self, app, tasks: list[str]) -> bool:
+        manager = app.state.task_manager
+        return self._wait_until(
+            lambda: all(manager.get(task).status == "completed" for task in tasks)
+        )
+
+    @pytest.mark.parametrize(
+        ("path", "instances"),
+        [
+            ("drift", ["late"]),
+            ("merged-deploy", ["early", "late"]),
+            ("bulk-deploy", ["early", "late"]),
+        ],
+    )
+    def test_a_write_during_it_keeps_every_instance(
+        self, client, app, admin_headers, tmp_path, monkeypatch, gate, threads, path, instances
+    ):
+        from dfe_engine.api.deps import _registries
+        from dfe_engine.api.v1 import sources as sources_module
+        from dfe_engine.appmgmt import appconfig
+
+        self._compose(app, tmp_path, monkeypatch)
+        self._fake_backends(monkeypatch)
+        assert self._created(client, admin_headers, "early") == 201
+        if path == "merged-deploy":
+            _registries["source"].set_deployed_version("early", "1.0.0")
+
+            # The drift pass that follows would render again and hide what the deploy lost.
+            async def no_drift(*_args):
+                return []
+
+            monkeypatch.setattr(sources_module, "_converge_derived_drift", no_drift)
+        listed, go_on = self._stop_in_render(monkeypatch, gate)
+        if path == "bulk-deploy":
+            tasks = self._bulk_deploy(client, admin_headers, "early")
+        else:
+            converge = client.portal.start_task_soon(sources_module.converge_merged_deploys, app)
+
+        assert listed.wait(10)
+        statuses = []
+        write = self._write(client, admin_headers, statuses, threads)
+        assert self._wait_until(lambda: not write.is_alive() or self._queued(app))
+        go_on.set()
+        write.join(20)
+        if path == "bulk-deploy":
+            assert self._finished(app, tasks)
+        else:
+            assert converge.result(20).errors == []
+
+        assert statuses == [201, 200]
+        index = tmp_path / "app-env" / f"{self.ELASTIC}{appconfig.INSTANCE_INDEX_SUFFIX}"
+        assert index.read_text(encoding="utf-8").split() == instances
+
+    def test_the_converge_queues_behind_a_request(
+        self, client, app, admin_headers, tmp_path, monkeypatch, gate, threads
+    ):
+        from dfe_engine.api.v1 import sources as sources_module
+
+        self._compose(app, tmp_path, monkeypatch)
+        listed, go_on = self._stop_in_render(monkeypatch, gate)
+        statuses = []
+        write = self._write(client, admin_headers, statuses, threads)
+        assert listed.wait(10)
+
+        converge = client.portal.start_task_soon(sources_module.converge_merged_deploys, app)
+        assert self._wait_until(lambda: converge.done() or self._queued(app))
+        assert not converge.done()
+        go_on.set()
+
+        assert converge.result(20).errors == []
+        write.join(20)
+        assert statuses == [201, 200]
+
+    def test_a_batch_lets_a_request_in_between_its_sources(
+        self, client, app, admin_headers, tmp_path, monkeypatch, gate, threads
+    ):
+        started = {"first": gate(), "second": gate()}
+        release = {"first": gate(), "second": gate()}
+
+        def held(name: str) -> None:
+            started[name].set()
+            release[name].wait(30)
+
+        self._compose(app, tmp_path, monkeypatch)
+        self._fake_backends(monkeypatch, before_apply=held)
+        for name in started:
+            assert self._created(client, admin_headers, name) == 201
+        tasks = self._bulk_deploy(client, admin_headers, "first", "second")
+        assert started["first"].wait(10)
+
+        statuses = []
+
+        def one_request() -> None:
+            synced = client.post("/api/v1/sources/reconcile-apps", headers=admin_headers)
+            statuses.append(synced.status_code)
+
+        write = threading.Thread(target=one_request, daemon=True)
+        threads.append(write)
+        write.start()
+        assert self._wait_until(lambda: not write.is_alive() or self._queued(app))
+        release["first"].set()
+        # The second source is still held, so a request queued behind it would not finish.
+        write.join(10)
+        finished_between = not write.is_alive()
+        release["second"].set()
+        write.join(20)
+
+        assert finished_between
+        assert statuses == [200]
+        assert self._finished(app, tasks)
+
+    def test_a_single_deploy_runs_in_its_requests_own_turn(
+        self, client, app, admin_headers, tmp_path, monkeypatch
+    ):
+        # The route already holds the turn, so the deploy itself must not take it.
+        self._compose(app, tmp_path, monkeypatch)
+        self._fake_backends(monkeypatch)
+        assert self._created(client, admin_headers, "early") == 201
+
+        resp = client.post("/api/v1/sources/early/deploy", headers=admin_headers)
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["applied"] is True
+
+    async def test_the_turn_is_not_reentrant(self, app):
+        from dfe_engine.api.write_turn import background_write_turn, write_turn
+
+        request = Request({"type": "http", "method": "POST", "app": app, "headers": []})
+
+        async with write_turn(request):
+            with pytest.raises(RuntimeError):
+                async with background_write_turn(request):
+                    pass
