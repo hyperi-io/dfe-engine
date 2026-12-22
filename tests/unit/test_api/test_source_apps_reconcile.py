@@ -565,9 +565,9 @@ class TestAMergedDeleteFinishesTheDelete:
 
         assert calls == [("topics", ("crates", own)), ("all_sources", ("crates",))]
         if search_down:
-            # The trigger runs a pass again for an error, and the record keeps the delete due.
+            # No error, so the trigger does not back off, and the record keeps the delete due.
             assert outcome.deleted == []
-            assert outcome.errors == ["crates delete: Search still holds the source"]
+            assert outcome.errors == []
             assert list(search.sources) == ["crates"]
             assert sources_module.merged_deletes(registry, store) == [("crates", [])]
             search.reachable = True

@@ -2885,7 +2885,8 @@ async def converge_merged_deploys(app: Any) -> MergedDeploysPass:
             outcome.errors.append(f"{name} delete: {exc}")
             continue
         if not finished:
-            outcome.errors.append(f"{name} delete: Search still holds the source")
+            # Not an error: that backs the trigger off, which holds up every other merged deploy.
+            logger.warning("merged source delete waits on Search", source=name)
             continue
         logger.info("merged source delete finished", source=name, topics=topics)
         outcome.deleted.append(name)
