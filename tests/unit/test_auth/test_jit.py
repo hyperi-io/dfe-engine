@@ -40,9 +40,11 @@ from tests.unit.test_auth.jit_cases import (
     ENSURE_ACCOUNT_LINK_REFUSED_CASES,
     ENTRA_SUBJECT,
     JANE,
+    SCIM_IDENTITY_CASES,
     CompleteLinkStaleCase,
     EnsureAccountLinkCase,
     EnsureAccountLinkRefusedCase,
+    ScimIdentityCase,
 )
 
 NO_LOOP_EVENT = "JIT HyperDX invite skipped - no running event loop"
@@ -77,20 +79,27 @@ def created_org_ids(events: list[dict]) -> list[list[str]]:
     return [e["org_ids"] for e in events if e["event"] == "auth.jit.account_created"]
 
 
-def external_account(store: AccountStore, username: str, provider: str, groups: list[str]):
-    """Seed a shadow account owned by *provider*, as a first JIT login leaves it."""
+def external_account(
+    store: AccountStore, username: str, provider: str, groups: list[str], *, subject: str = ""
+):
+    """Seed a shadow account owned by *provider*, as a first JIT login by *subject* leaves it.
+
+    With no *subject* it is an account made before the subject was recorded.
+    """
     store.create(username, "", groups=groups)
-    return store.update(username, external=True, source_provider=provider)
+    return store.update(username, external=True, source_provider=provider, subject=subject)
 
 
-def scim_account(store, username: str):
+def scim_account(store, username: str, *, external_id: str = ""):
     """Seed an account as the SCIM face provisions one (``api/v1/scim.py`` create_user).
 
     The stamp comes from the mapper the route uses, so the test follows a change
     of stamp rather than pinning a copy of it.
     """
     store.create(username, "provisioned-Pw-1", groups=[])
-    return store.update(username, enabled=True, source_provider=SCIM_SOURCE_PROVIDER)
+    return store.update(
+        username, enabled=True, external_id=external_id, source_provider=SCIM_SOURCE_PROVIDER
+    )
 
 
 class TestSanitiseUsername:
@@ -217,7 +226,9 @@ class TestEnsureAccount:
     def test_race_condition_handled(self, tmp_path, stores):
         _, groups = stores
         accounts = RacingAccountStore(tmp_path / "accounts", blind_to="race-user-com")
-        external_account(accounts, "race-user-com", "entra", ["acme-viewers"])
+        external_account(
+            accounts, "race-user-com", "entra", ["acme-viewers"], subject="race@user.com"
+        )
         jit = JitProvisioner(account_store=accounts, group_store=groups)
 
         # The lookup misses, the create loses the race, the ValueError branch runs.
@@ -577,7 +588,9 @@ class TestADirectoryThatGaveNoAnswer:
         self, stores, audit_events
     ):
         accounts, groups = stores
-        external_account(accounts, "jane-corp-com", "entra", ["unlinked-group"])
+        external_account(
+            accounts, "jane-corp-com", "entra", ["unlinked-group"], subject="jane@corp.com"
+        )
         before = accounts.get("jane-corp-com")
         jit = JitProvisioner(account_store=accounts, group_store=groups)
 
@@ -652,7 +665,7 @@ class TestCrossIdentityRefusal:
     def test_a_subject_that_is_the_providers_own_raw_name_reconciles_that_account(self, stores):
         """The session binds the raw-named account, so a stem-named shadow would be a second."""
         accounts, groups = stores
-        external_account(accounts, "jane.doe", "entra", ["acme-viewers"])
+        external_account(accounts, "jane.doe", "entra", ["acme-viewers"], subject="jane.doe")
         jit = JitProvisioner(account_store=accounts, group_store=groups)
 
         account = jit.ensure_account("jane.doe", ["dfe-analysts"], "entra")
@@ -703,7 +716,9 @@ class TestCrossIdentityRefusal:
     def test_the_owning_provider_still_updates(self, stores):
         """The negative control: an ordinary shadow account still reconciles."""
         accounts, groups = stores
-        external_account(accounts, "jane-corp-com", "entra", ["acme-viewers"])
+        external_account(
+            accounts, "jane-corp-com", "entra", ["acme-viewers"], subject="jane@corp.com"
+        )
         jit = JitProvisioner(account_store=accounts, group_store=groups)
 
         account = jit.ensure_account(
@@ -771,17 +786,32 @@ class TestOneStemTwoSubjects:
         assert account.groups == ["dfe-analysts"]
         assert account.subject == self.FIRST
 
-    def test_an_account_with_no_subject_binds_to_the_next_login(self, stores):
-        """An account made before the subject was recorded binds to whoever signs in next."""
+    @pytest.mark.parametrize("subject", [FIRST, SECOND, STEM])
+    def test_an_account_with_no_subject_is_not_matched_by_its_stem(
+        self, stores, audit_events, subject
+    ):
+        """An account made before the subject was recorded is named by a stem subjects share."""
         accounts, groups = stores
-        external_account(accounts, self.STEM, "entra", ["acme-viewers"])
+        before = external_account(accounts, self.STEM, "entra", ["acme-viewers"])
         jit = JitProvisioner(account_store=accounts, group_store=groups)
 
-        assert jit.ensure_account(self.FIRST, ["acme-viewers"], "entra").subject == self.FIRST
         with pytest.raises(JitIdentityCollisionError) as refused:
+            jit.ensure_account(subject, ["dfe-admins"], "entra")
+
+        assert refused.value.reason == "subject_unconfirmed"
+        assert refusals(audit_events) == [(subject, "entra", "subject_unconfirmed")]
+        assert accounts.get(self.STEM) == before
+
+    def test_an_external_id_confirms_an_account_with_no_subject(self, stores):
+        accounts, groups = stores
+        external_account(accounts, self.STEM, "entra", ["acme-viewers"])
+        accounts.update(self.STEM, external_id=self.FIRST)
+        jit = JitProvisioner(account_store=accounts, group_store=groups)
+
+        with pytest.raises(JitIdentityCollisionError):
             jit.ensure_account(self.SECOND, ["dfe-admins"], "entra")
 
-        assert refused.value.reason == "subject_mismatch"
+        assert jit.ensure_account(self.FIRST, ["acme-viewers"], "entra").subject == self.FIRST
 
     def test_the_race_branch_refuses_a_second_subject(self, tmp_path, stores):
         _, groups = stores
@@ -836,7 +866,7 @@ class TestSourceProviderBinding:
     ):
         """A SCIM account resolves through scim's bindings, not entra's, so legacy grants it nothing."""
         accounts, groups = stores
-        scim_account(accounts, "jane-corp-com")
+        scim_account(accounts, "jane-corp-com", external_id="jane@corp.com")
         groups.create("role-group", roles=["admin"], source_provider=stamp, source_id="g-role")
         bindings = {SCIM_SOURCE_PROVIDER: "entra", "legacy": "entra"}
         jit = JitProvisioner(
@@ -866,7 +896,7 @@ class TestSourceProviderBinding:
 
     def test_the_bound_provider_reconciles_the_account(self, stores):
         accounts, groups = stores
-        scim_account(accounts, "jane-corp-com")
+        scim_account(accounts, "jane-corp-com", external_id="jane@corp.com")
         jit = JitProvisioner(
             account_store=accounts,
             group_store=groups,
@@ -901,7 +931,7 @@ class TestSourceProviderBinding:
     def test_adoption_leaves_the_scim_stamp_alone(self, stores):
         """SCIM still owns the record, so removing the binding re-closes the door."""
         accounts, groups = stores
-        scim_account(accounts, "jane-corp-com")
+        scim_account(accounts, "jane-corp-com", external_id="jane@corp.com")
         jit = JitProvisioner(
             account_store=accounts,
             group_store=groups,
@@ -913,6 +943,54 @@ class TestSourceProviderBinding:
         assert account.source_provider == SCIM_SOURCE_PROVIDER
         assert account.oidc_id == "entra"
         assert account.external is False
+
+    @pytest.mark.parametrize("raced", [False, True], ids=["existing", "raced"])
+    @pytest.mark.parametrize(
+        "case", SCIM_IDENTITY_CASES, ids=[case["id"] for case in SCIM_IDENTITY_CASES]
+    )
+    def test_a_first_sign_in_matches_the_provisioned_identity_exactly(
+        self, tmp_path, stores, audit_events, raced, case: ScimIdentityCase
+    ):
+        """The first match records the subject, on the race branch as well."""
+        _, groups = stores
+        username = case["username"]
+        directory = tmp_path / "accounts"
+        before = scim_account(AccountStore(directory), username, external_id=case["external_id"])
+        accounts = (
+            RacingAccountStore(directory, blind_to=username) if raced else AccountStore(directory)
+        )
+        jit = JitProvisioner(
+            account_store=accounts,
+            group_store=groups,
+            source_provider_bindings={SCIM_SOURCE_PROVIDER: "entra"},
+        )
+
+        if case["admitted"]:
+            account = jit.ensure_account(case["subject"], ["acme-viewers"], "entra")
+            assert (account.username, account.subject) == (username, case["subject"])
+        else:
+            with pytest.raises(JitIdentityCollisionError) as refused:
+                jit.ensure_account(case["subject"], ["acme-viewers"], "entra")
+            assert str(refused.value) == "OIDC login refused"
+            assert refusals(audit_events) == [(case["subject"], "entra", "subject_unconfirmed")]
+            assert accounts.get(username) == before
+
+    def test_a_refusal_tells_the_operator_how_to_confirm_the_account(self, stores, audit_events):
+        accounts, groups = stores
+        scim_account(accounts, "jane-corp-com")
+        jit = JitProvisioner(
+            account_store=accounts,
+            group_store=groups,
+            source_provider_bindings={SCIM_SOURCE_PROVIDER: "entra"},
+        )
+
+        with pytest.raises(JitIdentityCollisionError):
+            jit.ensure_account("jane@corp.com", ["dfe-admins"], "entra")
+
+        advice = [e for e in audit_events if "externalId" in e["event"]]
+        assert [(e["account"], e["user_id"]) for e in advice] == [
+            ("jane-corp-com", "jane@corp.com")
+        ]
 
     def test_an_unbound_provider_is_still_refused(self, stores):
         """The binding names ONE provider -- account_write is all it takes to mint a
@@ -935,7 +1013,7 @@ class TestSourceProviderBinding:
         """Both write paths, not just the main one."""
         _, groups = stores
         accounts = RacingAccountStore(tmp_path / "accounts", blind_to="jane-corp-com")
-        scim_account(accounts, "jane-corp-com")
+        scim_account(accounts, "jane-corp-com", external_id="jane@corp.com")
         jit = JitProvisioner(
             account_store=accounts,
             group_store=groups,
