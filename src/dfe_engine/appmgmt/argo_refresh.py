@@ -14,7 +14,9 @@ Application ``argocd.argoproj.io/refresh=hard`` after the push starts a compare 
 re-reads the revision.
 
 The engine talks to the Kubernetes API with its pod's service account, which the
-chart's Role limits to get, list and patch on Applications in Argo's namespace.
+chart's Role limits to get, list and patch on Applications in Argo's namespace. It
+finds an Application by the overlay file it reads, because the ApplicationSet that
+names it adds the cluster, which the engine is not told.
 Everything here is best effort: the push has already landed, so a refused or
 unreachable API is logged and the sync result is unchanged. ``read_application``
 uses the same client for the GET behind an instance's status.
@@ -23,7 +25,7 @@ uses the same client for the GET behind an instance's status.
 import os
 import ssl
 from collections.abc import Iterable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import httpx
@@ -32,19 +34,56 @@ from scalo.logger import logger
 from dfe_engine.outbound_tls import OutboundTls
 
 ARGO_NAMESPACE = "argocd"
+LOCAL_CLUSTER = "https://kubernetes.default.svc"
 REFRESH_ANNOTATION = "argocd.argoproj.io/refresh"
 MERGE_PATCH = "application/merge-patch+json"
 
 SERVICE_ACCOUNT = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 _TIMEOUT_SECONDS = 5.0
 
+_UNREADABLE = (httpx.HTTPError, AttributeError, KeyError, TypeError, ValueError)
+"""What a refused, unreachable or malformed Applications read raises."""
 
-def application_url(host: str, port: str, name: str) -> str:
-    """The Kubernetes API path of the Argo Application *name* in Argo's namespace."""
+
+def applications_url(host: str, port: str) -> str:
+    """The Kubernetes API path of the Applications in Argo's namespace."""
     return (
-        f"https://{host}:{port}/apis/argoproj.io/v1alpha1"
-        f"/namespaces/{ARGO_NAMESPACE}/applications/{name}"
+        f"https://{host}:{port}/apis/argoproj.io/v1alpha1/namespaces/{ARGO_NAMESPACE}/applications"
     )
+
+
+def _overlays(application: dict[str, Any]) -> set[str]:
+    """The names of the values files an Application reads, without ``.yaml``."""
+    spec = application["spec"]
+    return {
+        PurePosixPath(path).stem
+        for source in spec.get("sources") or [spec.get("source") or {}]
+        for path in (source.get("helm") or {}).get("valueFiles") or []
+    }
+
+
+def _read_applications(client: httpx.Client, url: str) -> dict[str, list[dict[str, Any]]]:
+    """Return each overlay with the Applications that read it.
+
+    One deploy repository can feed several clusters, so one overlay can have several.
+    """
+    response = client.get(url)
+    response.raise_for_status()
+    readers: dict[str, list[dict[str, Any]]] = {}
+    for application in response.json()["items"]:
+        for overlay in _overlays(application):
+            readers.setdefault(overlay, []).append(application)
+    return readers
+
+
+def _own_cluster_first(application: dict[str, Any]) -> tuple[bool, str]:
+    """Order Applications with the engine's own cluster first, then by name.
+
+    The engine reads Argo CD through its own cluster's API, so the cluster Argo CD
+    calls local is the engine's.
+    """
+    server = (application["spec"].get("destination") or {}).get("server")
+    return server != LOCAL_CLUSTER, application["metadata"]["name"]
 
 
 def _api_port() -> str:
@@ -91,28 +130,29 @@ def _api_client(
 
 
 def refresh_applications(
-    names: Iterable[str],
+    overlays: Iterable[str],
     *,
     transport: httpx.BaseTransport | None = None,
     service_account: Path = SERVICE_ACCOUNT,
     tls: OutboundTls = OutboundTls(),
 ) -> list[str]:
-    """Annotate each named Application for a hard refresh and return the ones that failed.
+    """Annotate every Application that reads an overlay, and return the overlays that failed.
 
     Never raises. Off a cluster, with no service account mounted, nothing is sent and
-    every name is returned as not refreshed.
+    every overlay is returned as not refreshed. An overlay no Application reads yet is
+    logged and not returned: Argo CD reads the push when it creates the Application.
 
     Args:
-        names: Argo Application names, deduplicated here.
+        overlays: Overlay names, the deploy repository's file names without ``.yaml``.
         transport: An httpx transport in place of the cluster connection, for tests.
         service_account: The mounted service account directory.
         tls: TLS posture of the connection to the Kubernetes API.
     """
-    wanted = list(dict.fromkeys(names))
+    wanted = list(dict.fromkeys(overlays))
     if not wanted:
         return []
     host = os.environ.get("KUBERNETES_SERVICE_HOST", "")
-    port = _api_port()
+    url = applications_url(host, _api_port())
     client = _api_client(
         host,
         transport=transport,
@@ -124,33 +164,44 @@ def refresh_applications(
         logger.warning("argo refresh skipped: no cluster API or service account token")
         return wanted
     failed: list[str] = []
+    body = {"metadata": {"annotations": {REFRESH_ANNOTATION: "hard"}}}
     with client:
-        for name in wanted:
-            body = {"metadata": {"annotations": {REFRESH_ANNOTATION: "hard"}}}
-            try:
-                response = client.patch(application_url(host, port, name), json=body)
-                response.raise_for_status()
-            except httpx.HTTPError as exc:
-                logger.warning("argo hard refresh failed", application=name, error=str(exc))
-                failed.append(name)
-    return failed
+        try:
+            readers = _read_applications(client, url)
+        except _UNREADABLE as exc:
+            logger.warning("argo applications unreadable, none refreshed", error=str(exc))
+            return wanted
+        for overlay in wanted:
+            applications = readers.get(overlay, [])
+            if not applications:
+                logger.info("no Argo CD Application reads the overlay yet", overlay=overlay)
+            for application in applications:
+                try:
+                    name = application["metadata"]["name"]
+                    client.patch(f"{url}/{name}", json=body).raise_for_status()
+                except _UNREADABLE as exc:
+                    logger.warning("argo hard refresh failed", overlay=overlay, error=str(exc))
+                    failed.append(overlay)
+    return list(dict.fromkeys(failed))
 
 
 def read_application(
-    name: str,
+    overlay: str,
     *,
     transport: httpx.BaseTransport | None = None,
     service_account: Path = SERVICE_ACCOUNT,
     tls: OutboundTls = OutboundTls(),
 ) -> dict[str, Any] | None:
-    """Return the Argo Application *name* as the Kubernetes API serves it, or None.
+    """Return the Argo Application that reads *overlay* as the API serves it, or None.
 
     Off a cluster, or with no service account mounted, nothing is sent and None comes
     back without a log line, because a status call asks on every poll. A refused,
-    missing or slow API logs one warning and also returns None.
+    missing or slow API logs one warning and also returns None. Where several
+    clusters read the overlay, the engine's own is returned. The list is read once per
+    overlay and its Application by name after that, while that one still reads it.
 
     Args:
-        name: Argo Application name.
+        overlay: Overlay name, the deploy repository's file name without ``.yaml``.
         transport: An httpx transport in place of the cluster connection, for tests.
         service_account: The mounted service account directory.
         tls: TLS posture of the connection to the Kubernetes API.
@@ -167,17 +218,33 @@ def read_application(
     )
     if client is None:
         return None
+    url = applications_url(host, _api_port())
     with client:
         try:
-            response = client.get(application_url(host, _api_port(), name))
-            response.raise_for_status()
-            body = response.json()
-        except (httpx.HTTPError, ValueError) as exc:
-            _warn_once(name, "argo application read failed", type(exc).__name__, str(exc))
+            if name := _names.get(overlay):
+                response = client.get(f"{url}/{name}")
+                if response.status_code != httpx.codes.NOT_FOUND:
+                    response.raise_for_status()
+                    known: dict[str, Any] = response.json()
+                    if overlay in _overlays(known):
+                        _warned.pop(overlay, None)
+                        return known
+                _names.pop(overlay, None)
+            applications = _read_applications(client, url).get(overlay, [])
+            found = min(applications, key=_own_cluster_first, default=None)
+            if found is None:
+                _warn_once(overlay, "no Argo CD Application reads the overlay", "missing")
+                return None
+            _names[overlay] = found["metadata"]["name"]
+        except _UNREADABLE as exc:
+            _warn_once(overlay, "argo application read failed", type(exc).__name__, str(exc))
             return None
-    _warned.pop(name, None)
-    return body if isinstance(body, dict) else None
+    _warned.pop(overlay, None)
+    return found
 
+
+_names: dict[str, str] = {}
+"""The Application last found reading each overlay, so a status poll does not list them all."""
 
 _warned: dict[str, str] = {}
 """The last failure logged per key: a status poll repeats a failed read every few seconds."""

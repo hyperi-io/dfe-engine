@@ -44,7 +44,7 @@ def test_a_pass_refreshes_the_applications_it_pushed_only_on_kubernetes(
     assert asked == []
 
     _set_state(client, admin_headers, "active")
-    assert asked == ([["dfe-transform-vrl-edge"]] if refreshed else [])
+    assert asked == ([["dfe-transform-vrl-edge-values"]] if refreshed else [])
 
 
 def test_a_refresh_the_cluster_refuses_does_not_fail_the_pass(
