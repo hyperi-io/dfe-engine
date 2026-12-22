@@ -37,7 +37,11 @@ from scalo.rules import RuleSet as ScaloRuleSet
 
 from dfe_engine.ingest.models import ALIASES_TABLE, IngestRules
 from dfe_engine.orgs.tenancy import Tenancy, UnknownOrgError, default_tenant_id
-from dfe_engine.schema.schema_builder_v2 import SchemaBuildError, SchemaBuilderV2
+from dfe_engine.schema.schema_builder_v2 import (
+    SchemaBuildError,
+    SchemaBuilderV2,
+    forget_column_builds,
+)
 from dfe_engine.schema.schema_loader import SchemaLoadError
 from dfe_engine.services.routing_models import (
     BUS_DESTINATION,
@@ -861,6 +865,7 @@ def compile_loader_routing(
         if entry is not None:
             external.append(entry)
 
+    forget_column_builds(keep=source_to_table)
     config = LoaderRoutingConfig(
         default_db=db,
         default_org_id=default_tenant_id(tenancy),

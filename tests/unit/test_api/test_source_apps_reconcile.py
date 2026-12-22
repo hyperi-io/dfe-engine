@@ -14,6 +14,9 @@ overlay Argo applies.
 
 from __future__ import annotations
 
+import copy
+from pathlib import Path
+
 import pytest
 from dulwich.objects import ObjectID
 from dulwich.repo import Repo
@@ -68,6 +71,91 @@ def _rules(gc) -> list[str]:
     doc = gc.get("helmvars", RECEIVER_OVERLAY)
     rows = doc.get("config", {}).get("rules", {}).get("rules", [])
     return [row["set"]["_source"]["value"] for row in rows]
+
+
+class TestACreateReusesWhatItHasRead:
+    """What one create builds and parses must not follow the number of sources already deployed."""
+
+    LOADER_OVERLAY = "dfe-loader-main-values"
+
+    @pytest.mark.parametrize("deployed", [1, 3])
+    def test_a_create_builds_no_column_and_parses_the_loader_map_three_times(
+        self, client, app, admin_headers, tmp_path, monkeypatch, deployed
+    ):
+        from ruamel.yaml import YAML
+
+        from dfe_engine.api.deps import _registries
+        from dfe_engine.schema.schema_builder_v2 import SchemaBuilderV2
+
+        meta = Path(app.state.settings.schemas.schemas_dir) / "meta"
+        meta.mkdir(exist_ok=True)
+        (meta / "fw.yaml").write_text("columns:\n  - { name: a, type: string }\n", encoding="utf-8")
+        gc = _wire(app, tmp_path)
+        # A published install renders each app's config, which reads the overlay just written.
+        monkeypatch.setattr(app.state.settings.deployment, "target", "docker")
+        monkeypatch.setattr(
+            app.state.settings.deployment, "app_config_dir", str(tmp_path / "app-config")
+        )
+        gc.put(
+            "helmvars",
+            self.LOADER_OVERLAY,
+            {"deploy": {"service": "dfe-loader", "instance": "main"}},
+            "test",
+            message="test: deploy loader",
+        )
+
+        def create(name: str) -> None:
+            body = {**_receiver_body(name), "schema": {"meta_schema": "meta/fw"}}
+            resp = client.post("/api/v1/sources", json=body, headers=admin_headers)
+            assert resp.status_code == 201, resp.text
+
+        for index in range(deployed):
+            name = f"held{index}"
+            create(name)
+            _registries["source"].set_deployed_version(name, "1.0.0", created_by="test")
+            # A deploy ends in this reconcile, which is where its columns are first built.
+            client.post("/api/v1/sources/reconcile-apps", headers=admin_headers)
+
+        built: list[str] = []
+        loader_maps: list[str] = []
+        build, load = SchemaBuilderV2.load_columns_for_source_version, YAML.load
+
+        def counting_build(builder, source, **kwargs):
+            built.append(source.source)
+            return build(builder, source, **kwargs)
+
+        def counting_load(yaml, stream):
+            if "table_schemas" in stream.getvalue():
+                loader_maps.append(stream.name)
+            return load(yaml, stream)
+
+        monkeypatch.setattr(SchemaBuilderV2, "load_columns_for_source_version", counting_build)
+        monkeypatch.setattr(YAML, "load", counting_load)
+        create("measured")
+
+        assert built == []
+        overlay = str(gc.repo_path / gc.resource_class("helmvars").directory)
+        # The stored overlay, then the read-backs of the new overlay and of the rendered config.
+        assert [name.startswith(overlay) for name in loader_maps] == [True, False, False]
+
+    def test_routing_applied_to_a_read_overlay_leaves_the_next_read_alone(self, app, tmp_path):
+        from dfe_engine.appmgmt import catalogue, routing
+        from dfe_engine.yaml_utils import yaml_parse_scope
+
+        gc = _wire(app, tmp_path)
+        receiver = catalogue.descriptor("dfe-receiver")
+        changed = {name: ["changed"] for name in receiver.routing_paths}
+        with yaml_parse_scope():
+            first = gc.get("helmvars", RECEIVER_OVERLAY)
+            stored = copy.deepcopy(first)
+            routing.apply(receiver, first, changed)
+
+            # The first read parsed the file, and each one after it is a kept parse.
+            for _ in range(2):
+                again = gc.get("helmvars", RECEIVER_OVERLAY)
+                assert again == stored
+                routing.apply(receiver, again, changed)
+                assert again != stored
 
 
 class TestReceiverRoutingFollowsTheSources:

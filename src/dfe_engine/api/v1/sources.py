@@ -172,6 +172,7 @@ from dfe_engine.source.registry import (
 )
 from dfe_engine.source.type_registry import LOW_CARDINALITY, Cardinality, fold_cardinality
 from dfe_engine.transport import SourceTransport
+from dfe_engine.yaml_utils import yaml_parse_scope
 
 router = APIRouter(prefix="/sources", tags=["Sources"], dependencies=[WRITE_TURN])
 
@@ -466,6 +467,7 @@ def _refuse_unknown_fetched_org(request: Request, body: SourceWriteRequest) -> N
     refuse_unknown_orgs(request, [org for org in named if org])
 
 
+@yaml_parse_scope()
 def reconcile_derived_apps(
     request: Request, user: Any, registry: Any, *, follows_review: MergedReview | None = None
 ) -> AppsSync:
