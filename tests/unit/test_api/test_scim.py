@@ -351,11 +351,15 @@ class TestScimUsers:
             pytest.param({"value": "False"}, id="no-path-text"),
             pytest.param({"value": [{"active": False}]}, id="no-path-list"),
             pytest.param({"value": {USER_SCHEMA: {"active": False}}}, id="under-the-schema-name"),
+            pytest.param({"value": {f"{USER_SCHEMA}:": {"active": False}}}, id="trailing-colon"),
             pytest.param({"value": {"active.value": False}}, id="value-sub-attribute"),
             pytest.param({"path": "active.value", "value": False}, id="path-sub-attribute"),
             pytest.param({"path": 'active[value eq "x"]', "value": False}, id="path-filter"),
             pytest.param(
-                {"path": USER_SCHEMA, "value": {"active": False}}, id="path-is-the-schema"
+                {"path": USER_SCHEMA, "value": [{"active": False}]}, id="schema-path-list"
+            ),
+            pytest.param(
+                {"path": USER_SCHEMA, "value": {"active.value": False}}, id="schema-path-sub"
             ),
             pytest.param({"path": f"{USER_SCHEMA}:active.value", "value": False}, id="path-urn"),
             pytest.param({"op": "remove", "path": "active"}, id="remove"),
@@ -370,12 +374,45 @@ class TestScimUsers:
         assert app.state.account_store.get("leaver").enabled is True
 
     @pytest.mark.parametrize(
-        "path",
-        ["displayName", "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:manager"],
+        "operation",
+        [
+            pytest.param({"path": "displayName", "value": "x"}, id="core"),
+            pytest.param({"path": f"{USER_SCHEMA}:displayName", "value": "x"}, id="core-urn"),
+            pytest.param({"path": USER_SCHEMA, "value": {"displayName": "x"}}, id="schema-path"),
+            pytest.param({"value": {f"{USER_SCHEMA}:displayName": "x"}}, id="urn-key"),
+            pytest.param({"value": {USER_SCHEMA: {"displayName": "x"}}}, id="under-the-schema"),
+            pytest.param(
+                {
+                    "path": "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:manager",
+                    "value": "x",
+                },
+                id="enterprise",
+            ),
+        ],
     )
-    def test_patch_still_answers_other_unsupported_paths(self, client, admin_headers, path):
-        resp = _patch_leaver(client, admin_headers, {"path": path, "value": "x"})
+    def test_patch_still_ignores_other_attributes(self, app, client, admin_headers, operation):
+        """A 400 here would report errors to the IdP, which may then stop provisioning altogether."""
+        store = app.state.account_store
+        store.create("leaver", "")
+        before = store.get("leaver")
+
+        resp = _patch_leaver(client, admin_headers, operation)
+
         assert resp.status_code == 200, resp.text
+        assert store.get("leaver") == before
+
+    @pytest.mark.parametrize(
+        "operation",
+        [
+            pytest.param({"path": f"{USER_SCHEMA}:active", "value": "False"}, id="urn-path"),
+            pytest.param({"path": USER_SCHEMA, "value": {"active": "False"}}, id="schema-path"),
+        ],
+    )
+    def test_patch_reads_active_under_the_schema_name(self, app, client, admin_headers, operation):
+        resp = _patch_leaver(client, admin_headers, operation)
+
+        assert resp.status_code == 200, resp.text
+        assert app.state.account_store.get("leaver").enabled is False
 
     def test_one_bad_operation_applies_none_of_them(self, app, client, admin_headers):
         disable = {"path": "active", "value": False}

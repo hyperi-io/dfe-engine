@@ -59,24 +59,33 @@ _ACTIVE_WORDS = {"false": False, "true": True}
 
 _USER_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:user"
 
-# An attribute name ignores case, and may carry its schema's URN (RFC 7644 3.10).
-_ACTIVE_NAMES = frozenset({"active", f"{_USER_SCHEMA}:active"})
-
 
 def _folded_name(name: str) -> str:
-    """*name* as scim2_models matches it: lower case, and without punctuation unless it carries a URN."""
-    lowered = name.strip().lower()
+    """*name* as scim2_models matches it: lower case, without the User schema's URN (RFC 7644 3.10) and then without punctuation."""
+    lowered = name.strip().lower().removeprefix(f"{_USER_SCHEMA}:")
     return lowered if ":" in lowered else re.sub(r"[\W_]", "", lowered)
 
 
 def names_active(name: str) -> bool:
     """Whether a SCIM attribute name or path is the User ``active`` attribute."""
-    return _folded_name(name) in _ACTIVE_NAMES
+    return _folded_name(name) == "active"
+
+
+def names_user_schema(name: str) -> bool:
+    """Whether a SCIM name or path is the User schema's own, with no attribute after it."""
+    return name.strip().lower().rstrip(":") == _USER_SCHEMA
 
 
 def may_mean_active(name: str) -> bool:
     """Whether a name or path that is not ``active`` could be an attempt at it, which must not be ignored with a success."""
-    return not names_active(name) and _folded_name(name).startswith(("active", _USER_SCHEMA))
+    return not names_active(name) and _folded_name(name).startswith("active")
+
+
+def holds_active(value: object) -> bool:
+    """Whether an object, or a list of them, has a key that is ``active`` or could be an attempt at it."""
+    items = value if isinstance(value, list) else [value]
+    keys = [key for item in items if isinstance(item, dict) for key in item]
+    return any(names_active(key) or may_mean_active(key) for key in keys)
 
 
 def active_flag(value: object) -> bool:

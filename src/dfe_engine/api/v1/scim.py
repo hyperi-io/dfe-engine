@@ -102,8 +102,10 @@ from dfe_engine.auth.scim_mapping import (
     active_flag,
     generate_provisioning_password,
     group_to_scim_group,
+    holds_active,
     may_mean_active,
     names_active,
+    names_user_schema,
     scim_group_to_group_fields,
     scim_user_to_account_fields,
 )
@@ -219,7 +221,12 @@ def _named_active(values: object) -> list[bool]:
     """
     if not isinstance(values, dict):
         return []
-    if unclear := [name for name in values if may_mean_active(name)]:
+    unclear = [
+        name
+        for name, value in values.items()
+        if may_mean_active(name) or (names_user_schema(name) and holds_active(value))
+    ]
+    if unclear:
         raise ValueError(f"{unclear[0]} is not supported: send active as a top-level attribute")
     return [active_flag(value) for name, value in values.items() if names_active(name)]
 
@@ -630,13 +637,14 @@ async def patch_user(user_id: str, user: CurrentUser, request: Request) -> Respo
         try:
             if names_active(path):
                 enabled = active_flag(op.value)
-            elif path == "" and (named := _named_active(op.value)):
+            elif (path == "" or names_user_schema(path)) and (named := _named_active(op.value)):
                 enabled = named[-1]
         except ValueError as exc:
             return scim_error(400, str(exc), "invalidValue")
         if path == "" and not isinstance(op.value, dict):
             return scim_error(400, "An operation with no path needs an object value", "noTarget")
-        if may_mean_active(path):
+        unread = names_user_schema(path) and not isinstance(op.value, dict)
+        if may_mean_active(path) or (unread and holds_active(op.value)):
             return scim_error(400, f"The path {path!r} is not supported", "invalidPath")
         # Other paths (userName is the immutable key, group membership is managed
         # on /Groups) are ignored - the record stays consistent either way.
