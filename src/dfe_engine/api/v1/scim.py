@@ -97,8 +97,10 @@ from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.auth.reauth import grant_target
 from dfe_engine.auth.scim_mapping import (
     account_to_scim_user,
+    active_flag,
     generate_provisioning_password,
     group_to_scim_group,
+    names_active,
     scim_group_to_group_fields,
     scim_user_to_account_fields,
 )
@@ -192,6 +194,17 @@ async def _parse_body(request: Request):
         return await request.json()
     except Exception:
         return None
+
+
+def _named_active(values: object) -> list[bool]:
+    """Each ``active`` a SCIM User body or a pathless PATCH value names, read by :func:`active_flag`.
+
+    Raises:
+        ValueError: One is neither true nor false.
+    """
+    if not isinstance(values, dict):
+        return []
+    return [active_flag(value) for name, value in values.items() if names_active(str(name))]
 
 
 async def _named_in_body(*, field: str, request: Request) -> str:
@@ -456,6 +469,10 @@ async def create_user(user: CurrentUser, request: Request) -> Response:
     if body is None:
         return scim_error(400, "Malformed JSON body", "invalidSyntax")
     try:
+        _named_active(body)
+    except ValueError as exc:
+        return scim_error(400, str(exc), "invalidValue")
+    try:
         inbound = ScimUser.model_validate(body, scim_ctx=Context.RESOURCE_CREATION_REQUEST)
     except Exception as exc:
         return _invalid_body("User", exc)
@@ -521,6 +538,10 @@ async def replace_user(user_id: str, user: CurrentUser, request: Request) -> Res
     existing = _stored_user(store=store, user_id=user_id)
     if existing is None:
         return scim_error(404, f"User '{user_id}' not found")
+    try:
+        _named_active(body)
+    except ValueError as exc:
+        return scim_error(400, str(exc), "invalidValue")
     try:
         inbound = ScimUser.model_validate(body, scim_ctx=Context.RESOURCE_REPLACEMENT_REQUEST)
     except Exception as exc:
@@ -588,12 +609,14 @@ async def patch_user(user_id: str, user: CurrentUser, request: Request) -> Respo
     enabled: bool | None = None
     for op in patch.operations or []:
         # op.path may be a typed ``Path`` object. Coerce to a plain string.
-        path = str(op.path or "").lower()
-        value = op.value
-        if path == "active":
-            enabled = bool(value)
-        elif path == "" and isinstance(value, dict) and "active" in value:
-            enabled = bool(value["active"])
+        path = str(op.path or "")
+        try:
+            if names_active(path):
+                enabled = active_flag(op.value)
+            elif path == "" and (named := _named_active(op.value)):
+                enabled = named[-1]
+        except ValueError as exc:
+            return scim_error(400, str(exc), "invalidValue")
         # Other paths (userName is the immutable key, group membership is managed
         # on /Groups) are ignored - the record stays consistent either way.
     if enabled is not None:

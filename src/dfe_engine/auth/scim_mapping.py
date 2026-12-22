@@ -54,6 +54,30 @@ def _parse_dt(value: str) -> datetime | None:
         return None
 
 
+_ACTIVE_WORDS = {"false": False, "true": True}
+
+# An attribute name ignores case, and may carry its schema's URN (RFC 7644 3.10).
+_ACTIVE_NAMES = frozenset({"active", "urn:ietf:params:scim:schemas:core:2.0:user:active"})
+
+
+def names_active(name: str) -> bool:
+    """Whether a SCIM attribute name or path is the User ``active`` attribute."""
+    return name.lower() in _ACTIVE_NAMES
+
+
+def active_flag(value: object) -> bool:
+    """The state a SCIM ``active`` value asks for: a boolean, or ``"True"``/``"False"`` in any case, as Entra sends.
+
+    Raises:
+        ValueError: *value* is anything else. Guessing would leave a person who was meant to be disabled signed in.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.lower() in _ACTIVE_WORDS:
+        return _ACTIVE_WORDS[value.lower()]
+    raise ValueError("active must be true or false")
+
+
 # -- Account <-> SCIM User ------------------------------------
 
 

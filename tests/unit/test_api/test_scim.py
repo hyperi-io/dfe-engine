@@ -41,6 +41,7 @@ BASE = "/api/v1/scim/v2"
 
 USER_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:User"
 GROUP_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:Group"
+PATCH_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
 LIST_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:ListResponse"
 
 
@@ -93,6 +94,21 @@ class TestMapperRoundTrips:
         assert fields["members"] == ["alice", "bob"]
         assert fields["source_id"] == "g-7"
         assert fields["source_provider"] == "scim"
+
+
+def _send_active(client, headers, *, form: str, value: object, name: str = "active"):
+    """Send ``active`` for the user leaver as one SCIM form does. All but a create start from it enabled."""
+    user = {"schemas": [USER_SCHEMA], "userName": "leaver"}
+    if form == "create":
+        return client.post(f"{BASE}/Users", json={**user, name: value}, headers=headers)
+    client.post(f"{BASE}/Users", json=user, headers=headers)
+    if form == "put":
+        return client.put(f"{BASE}/Users/leaver", json={**user, name: value}, headers=headers)
+    operation = {"op": "Replace", "path": name, "value": value}
+    if form == "patch-value":
+        operation = {"op": "Replace", "value": {name: value}}
+    body = {"schemas": [PATCH_SCHEMA], "Operations": [operation]}
+    return client.patch(f"{BASE}/Users/leaver", json=body, headers=headers)
 
 
 # -- User CRUD via the API ------------------------------------
@@ -273,6 +289,66 @@ class TestScimUsers:
         assert resp.status_code == 200, resp.text
         assert resp.json()["active"] is False
         assert app.state.account_store.get("deprov").enabled is False
+
+    @pytest.mark.parametrize("form", ["create", "put", "patch-path", "patch-value"])
+    @pytest.mark.parametrize(
+        ("value", "enabled"),
+        [
+            pytest.param(False, False, id="false"),
+            pytest.param("False", False, id="entra-false"),
+            pytest.param("fALSE", False, id="mixed-case-false"),
+            pytest.param(True, True, id="true"),
+            pytest.param("True", True, id="entra-true"),
+        ],
+    )
+    def test_active_takes_a_boolean_or_its_name(
+        self, app, client, admin_headers, form, value, enabled
+    ):
+        resp = _send_active(client, admin_headers, form=form, value=value)
+
+        assert resp.status_code == (201 if form == "create" else 200), resp.text
+        assert resp.json()["active"] is enabled
+        assert app.state.account_store.get("leaver").enabled is enabled
+
+    @pytest.mark.parametrize("form", ["create", "put", "patch-path", "patch-value"])
+    @pytest.mark.parametrize("value", ["", "no", "off", "0", "1", "disabled", 0, 1, None, [], {}])
+    def test_any_other_active_is_refused_and_changes_nothing(
+        self, app, client, admin_headers, form, value
+    ):
+        resp = _send_active(client, admin_headers, form=form, value=value)
+
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["scimType"] == "invalidValue"
+        assert resp.json()["detail"] == "active must be true or false"
+        account = app.state.account_store.get("leaver")
+        assert (account is None) if form == "create" else account.enabled
+
+    @pytest.mark.parametrize("name", ["Active", f"{USER_SCHEMA}:active"])
+    def test_patch_finds_active_under_any_name_scim_gives_it(
+        self, app, client, admin_headers, name
+    ):
+        """Attribute names ignore case and may carry their schema (RFC 7644 3.10)."""
+        for form in ("patch-path", "patch-value"):
+            resp = _send_active(client, admin_headers, form=form, name=name, value="False")
+            assert resp.status_code == 200, resp.text
+            assert app.state.account_store.get("leaver").enabled is False
+            app.state.account_store.delete("leaver")
+
+    @pytest.mark.parametrize("form", ["put", "patch-path", "patch-value"])
+    @pytest.mark.parametrize("value", [False, "False"])
+    def test_a_disable_ends_live_sessions(self, app, client, admin_headers, form, value):
+        store = app.state.account_store
+        store.create("leaver", "")
+        store.update("leaver", source_provider="scim")
+        token = session_token(app, app.state.settings, {"sub": "leaver"})
+        live = {"Authorization": f"Bearer {token}"}
+        assert client.get("/api/v1/auth/me", headers=live).status_code == 200
+
+        _send_active(client, admin_headers, form=form, value=value)
+
+        assert client.get("/api/v1/auth/me", headers=live).status_code == 401
+        store.update("leaver", enabled=True)
+        assert client.get("/api/v1/auth/me", headers=live).status_code == 401
 
     def test_put_replaces_attributes(self, app, client, admin_headers):
         client.post(
@@ -678,9 +754,6 @@ def test_a_request_with_no_token_is_401(client, kind):
 
 
 # -- The protected-name floor (issue #505) --------------------
-
-
-PATCH_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
 
 
 @pytest.mark.parametrize("username", ["admin", BREAKGLASS])
