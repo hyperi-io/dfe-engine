@@ -798,6 +798,24 @@ class SourceDeploymentStore:
         for root in (self.builds_dir, self.plans_dir):
             self._source_file(root, source_name).unlink(missing_ok=True)
 
+    @property
+    def _search_removals_dir(self) -> Path:
+        # No source name holds a dot, so this is never a source's own record folder.
+        return self.deploys_dir / ".search-removals"
+
+    def mark_search_removal(self, source_name: str) -> None:
+        """Record that a deleted source's Search source still has to go."""
+        self._search_removals_dir.mkdir(exist_ok=True)
+        self._source_file(self._search_removals_dir, source_name).touch()
+
+    def clear_search_removal(self, source_name: str) -> None:
+        """Drop the mark for a source name, where there is one."""
+        self._source_file(self._search_removals_dir, source_name).unlink(missing_ok=True)
+
+    def pending_search_removals(self) -> list[str]:
+        """Every source name whose Search source is marked to go."""
+        return sorted(path.stem for path in self._search_removals_dir.glob("*.yaml"))
+
     def load_build(self, source_name: str, version: str) -> SourceBuildArtifact | None:
         """The stored build of a source version, or None."""
         doc = self._read_document(self.builds_dir, source_name, SourceBuildDocument)

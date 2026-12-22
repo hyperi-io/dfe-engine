@@ -93,7 +93,7 @@ from dfe_engine.api.review import (
     set_review_headers,
 )
 from dfe_engine.api.v1.apps import commit_overlay, metrics_unavailable, remove_overlay
-from dfe_engine.api.write_turn import WRITE_TURN
+from dfe_engine.api.write_turn import WRITE_TURN, write_turn
 from dfe_engine.appmgmt import (
     LOADER_COMPILER,
     TRANSFORM_COMPILER,
@@ -659,6 +659,22 @@ async def _remove_hyperdx_source(request: Request, name: str) -> bool:
     except Exception as exc:
         logger.warning("HyperDX source not removed", source=name, error=str(exc))
         return False
+
+
+async def _remove_deleted_hyperdx_source(request: Request, settings: Any, name: str) -> None:
+    """Drop the Search source of a source just deleted, marking it for a retry where that fails. Never raises.
+
+    :func:`retry_search_removals` reads the mark, and nothing runs it without a deploy repo.
+    """
+    if await _remove_hyperdx_source(request, name):
+        return
+    if getattr(request.app.state, "gitcrud", None) is None:
+        return
+    try:
+        store = SourceDeploymentStore.from_settings(settings)
+        await run_blocking(functools.partial(store.mark_search_removal, name))
+    except Exception as exc:
+        logger.warning("HyperDX source removal not marked for a retry", source=name, error=str(exc))
 
 
 def _resolve_source(name: str, registry: Any) -> Source:
@@ -2894,6 +2910,39 @@ async def converge_merged_deploys(app: Any) -> MergedDeploysPass:
     return outcome
 
 
+@dataclass
+class SearchRemovalsPass:
+    """What one :func:`retry_search_removals` pass did.
+
+    ``errors`` stays empty: an error backs the trigger off, and a removal still pending waits for the next tick.
+    """
+
+    removed: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+
+async def retry_search_removals(app: Any) -> SearchRemovalsPass:
+    """Drop each Search source a delete marked as left behind, and do nothing else.
+
+    A source that has since taken the name keeps its Search source. Each removal
+    holds the write turn, so no request takes the name half way through.
+    """
+    done = SearchRemovalsPass()
+    registry = get_source_registry_optional()
+    if registry is None:
+        return done
+    store = SourceDeploymentStore.from_settings(app.state.settings)
+    request = Request({"type": "http", "method": "DELETE", "app": app, "headers": []})
+    for name in await run_blocking(store.pending_search_removals):
+        async with write_turn(request):
+            if not await run_blocking(functools.partial(registry.source_exists, name)):
+                if not await _remove_hyperdx_source(request, name):
+                    continue
+                done.removed.append(name)
+            await run_blocking(functools.partial(store.clear_search_removal, name))
+    return done
+
+
 async def _converge_derived_drift(app: Any, request: Request, registry: Any) -> list[str]:
     """Bring the derived overlays in step with main, committing any change directly.
 
@@ -3690,7 +3739,7 @@ async def delete_source(
         details={"topics_removed": topics_removed, "topics_failed": topics_failed},
     )
     apps = await run_blocking(functools.partial(reconcile_derived_apps, request, user, registry))
-    await _remove_hyperdx_source(request, name)
+    await _remove_deleted_hyperdx_source(request, settings, name)
     # The table stays in ClickHouse. Leaving the registry is what takes it out of all_sources.
     await _rebuild_all_sources(registry=registry, settings=settings, sources=[name])
     return SourceDeleteResponse(
@@ -3779,7 +3828,7 @@ async def bulk_action(
             await asyncio.to_thread(_remove_source_topics, source, settings)
         if body.action == "delete":
             for name in succeeded:
-                await _remove_hyperdx_source(request, name)
+                await _remove_deleted_hyperdx_source(request, settings, name)
             # Once for the batch: each rebuild reads the whole registry.
             await _rebuild_all_sources(registry=registry, settings=settings, sources=succeeded)
     return BulkActionResponse(

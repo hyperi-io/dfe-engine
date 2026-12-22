@@ -615,6 +615,168 @@ def _commits_since(gc, revision: str | None) -> list[str]:
         return [entry.commit.message.decode() for entry in repo.get_walker(exclude=exclude)]
 
 
+class TestAnUnheldDeleteSearchMissedIsRetried:
+    """Where no write is held, the retry pass finishes a delete's Search removal and nothing else."""
+
+    def _deleted_with_search_down(self, client, app, admin_headers, monkeypatch, how: str):
+        """Create crates, give it a Search source, and delete it while HyperDX is down."""
+        from dfe_engine.kafka import topics
+        from dfe_engine.source.deployment import SourceDeploymentStore
+
+        search = FakeHyperDX(reachable=False)
+        search.sources["crates"] = {}
+        monkeypatch.setattr(app.state, "hyperdx_client", search, raising=False)
+        dropped: list[list[str]] = []
+        monkeypatch.setattr(
+            topics,
+            "remove_topics",
+            lambda names, **_: dropped.append(names) or topics.TopicRemoveResult(),
+        )
+        resp = client.post("/api/v1/sources", json=_receiver_body("crates"), headers=admin_headers)
+        assert resp.status_code == 201, resp.text
+
+        # This delete keeps its topics, as a deployment that does not manage them does.
+        with monkeypatch.context() as kept:
+            kept.setattr(topics, "topics_managed", lambda _settings: False)
+            if how == "delete":
+                resp = client.delete("/api/v1/sources/crates", headers=admin_headers)
+                assert resp.json()["message"] == "deleted", resp.text
+            else:
+                resp = client.post(
+                    "/api/v1/sources/bulk",
+                    json={"action": "delete", "sources": ["crates"]},
+                    headers=admin_headers,
+                )
+                assert resp.json()["succeeded"] == ["crates"], resp.text
+        # From here the deployment does manage them, so a pass that dropped topics would show.
+        monkeypatch.setattr(topics, "topics_managed", lambda _settings: True)
+        return search, dropped, SourceDeploymentStore.from_settings(app.state.settings)
+
+    @pytest.mark.parametrize("how", ["delete", "bulk"])
+    def test_the_search_source_goes_once_hyperdx_is_back_and_the_topics_stay(
+        self, client, app, admin_headers, tmp_path, monkeypatch, how
+    ):
+        import asyncio
+
+        from dfe_engine.api.v1.sources import retry_search_removals
+
+        _wire(app, tmp_path)
+        search, dropped, store = self._deleted_with_search_down(
+            client, app, admin_headers, monkeypatch, how
+        )
+
+        still_down = asyncio.run(retry_search_removals(app))
+
+        assert (still_down.removed, still_down.errors) == ([], [])
+        assert store.pending_search_removals() == ["crates"]
+
+        search.reachable = True
+        done = asyncio.run(retry_search_removals(app))
+
+        assert done.removed == ["crates"]
+        assert search.sources == {}
+        assert store.pending_search_removals() == []
+        assert dropped == []
+
+    @pytest.mark.parametrize("when", ["before the pass", "while a write is in flight"])
+    def test_a_source_that_took_the_name_keeps_its_search_source(
+        self, client, app, admin_headers, tmp_path, monkeypatch, when
+    ):
+        import asyncio
+
+        from dfe_engine.api.deps import _registries
+        from dfe_engine.api.v1.sources import retry_search_removals
+        from dfe_engine.api.write_turn import write_turn
+
+        _wire(app, tmp_path)
+        search, _dropped, store = self._deleted_with_search_down(
+            client, app, admin_headers, monkeypatch, "delete"
+        )
+        search.reachable = True
+        # What the new source's deploy writes under the same name.
+        search.sources["crates"] = {"from": "the new source"}
+
+        def take_the_name() -> None:
+            _registries["source"].create_source_from_write(_receiver_body("crates"))
+
+        async def scenario():
+            if when == "before the pass":
+                take_the_name()
+                return await retry_search_removals(app)
+            request = Request({"type": "http", "method": "PUT", "app": app, "headers": []})
+            async with write_turn(request):
+                waiting = asyncio.create_task(retry_search_removals(app))
+                # Long enough for a pass that did not wait its turn to have removed it.
+                await asyncio.wait([waiting], timeout=0.5)
+                take_the_name()
+            return await waiting
+
+        done = asyncio.run(scenario())
+
+        assert done.removed == []
+        assert search.sources == {"crates": {"from": "the new source"}}
+        assert store.pending_search_removals() == []
+
+    @pytest.mark.parametrize("case", ["search up", "no deploy repo"])
+    def test_nothing_is_marked(self, client, app, admin_headers, tmp_path, monkeypatch, case):
+        from dfe_engine.source.deployment import SourceDeploymentStore
+
+        if case == "search up":
+            _wire(app, tmp_path)
+        search = FakeHyperDX(reachable=case == "search up")
+        monkeypatch.setattr(app.state, "hyperdx_client", search, raising=False)
+        resp = client.post("/api/v1/sources", json=_receiver_body("crates"), headers=admin_headers)
+        assert resp.status_code == 201, resp.text
+
+        resp = client.delete("/api/v1/sources/crates", headers=admin_headers)
+
+        assert resp.status_code == 200, resp.text
+        store = SourceDeploymentStore.from_settings(app.state.settings)
+        assert store.pending_search_removals() == []
+
+
+@pytest.mark.parametrize(
+    ("env", "mode", "repo", "started"),
+    [
+        ("dev", "team", True, "search_removal_retry"),
+        ("production", "solo", True, "search_removal_retry"),
+        ("production", "team", True, "merged_deploy_converge"),
+        ("production", "solo", False, None),
+    ],
+)
+def test_the_timed_pass_a_deployment_starts(api_settings, tmp_path, env, mode, repo, started):
+    from fastapi.testclient import TestClient
+
+    from dfe_engine.api.app import create_app
+    from dfe_engine.settings import GitopsSettings
+    from dfe_engine.source.deployment import SourceDeploymentStore
+
+    api_settings.env = env
+    api_settings.gitops = GitopsSettings(
+        enabled=repo, mode=mode, local_path=str(tmp_path / "deploy"), push=False
+    )
+    application = create_app(settings=api_settings)
+
+    with TestClient(application):
+        state = application.state
+        both = ("merged_deploy_converge", "search_removal_retry")
+        assert [name for name in both if getattr(state, name, None)] == (
+            [started] if started else []
+        )
+        if started != "search_removal_retry":
+            return
+        search = FakeHyperDX()
+        search.sources["crates"] = {}
+        state.hyperdx_client = search
+        store = SourceDeploymentStore.from_settings(state.settings)
+        store.mark_search_removal("crates")
+
+        state.search_removal_retry.request()
+
+        assert state.search_removal_retry.wait_idle(30)
+        assert (search.sources, store.pending_search_removals()) == ({}, [])
+
+
 class TestOneFetcherRunsEveryFetchedSourceOnCompose:
     """A published Compose install runs one fetcher, so a source it cannot take is refused at save."""
 
