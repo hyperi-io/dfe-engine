@@ -96,7 +96,8 @@ class JitIdentityCollisionError(AuthenticationError):
         user_id: The IdP-asserted subject.
         source_provider: The provider that asserted it.
         reason: ``protected_account``, ``local_account``, ``provider_mismatch``,
-            ``subject_mismatch``, ``other_org``, ``api_key_subject`` or ``link_stale``.
+            ``subject_mismatch``, ``subject_unconfirmed``, ``other_org``,
+            ``api_key_subject`` or ``link_stale``.
     """
 
     def __init__(self, user_id: str, source_provider: str, reason: str) -> None:
@@ -800,22 +801,56 @@ class JitProvisioner:
         The account key is a sanitised subject with no provider in it, so without
         this a provider asserting somebody else's subject would rewrite their
         groups, email and display name. Two subjects from one provider can share a
-        stem, so the account's recorded subject must be this one too.
+        stem, so the account's recorded subject must be this one too. An account
+        with none recorded must match exactly (:meth:`_provisioned_for`).
 
         Raises:
             JitIdentityCollisionError: The account is local, another provider's,
-                another subject's, or outside the provider's reach (:meth:`_reaches`).
+                another subject's, provisioned under no identity this subject
+                matches, or outside the provider's reach (:meth:`_reaches`).
         """
         if not self._may_adopt(existing, source_provider):
             reason = "provider_mismatch" if existing.source_provider else "local_account"
         elif existing.subject and existing.subject != user_id:
             reason = "subject_mismatch"
+        elif not existing.subject and not self._provisioned_for(existing, user_id):
+            reason = "subject_unconfirmed"
+            logger.warning(
+                "JIT refused a sign-in that does not exactly match the provisioned account. "
+                "If the subject is the account owner's, set externalId to it with a SCIM PUT that "
+                "also sends userName and the account's current active value, or delete the account "
+                "so the next sign-in creates it without the groups it was added to by hand",
+                account=existing.username,
+                user_id=user_id,
+                source_provider=source_provider,
+            )
         elif not (self._reaches(account=existing, provider=source_provider)):
             reason = "other_org"
         else:
             return
         audit_jit_login_refused(user_id, source_provider, reason)
         raise JitIdentityCollisionError(user_id, source_provider, reason)
+
+    @staticmethod
+    def _provisioned_for(existing: Account, user_id: str) -> bool:
+        """Whether *user_id* is exactly the identity *existing*, with no subject recorded, was provisioned for.
+
+        The SCIM face stores ``userName`` unchanged as the account name and
+        ``externalId`` as ``external_id``. An ``external_id`` whose sign-in reaches this
+        account is the owner's, so it is then the one match. The name of an ``external``
+        account is a sanitised stem, which other subjects share, so it never counts.
+        """
+        if JitProvisioner.external_id_reaches(existing):
+            return existing.external_id == user_id
+        return not existing.external and existing.username == user_id
+
+    @staticmethod
+    def external_id_reaches(account: Account) -> bool:
+        """Whether a sign-in by the subject *account* carries as ``external_id`` looks this account up."""
+        if not account.external_id:
+            return False
+        stem = JitProvisioner.sanitise_username(account.external_id)
+        return account.username in (account.external_id, stem)
 
     def _may_adopt(self, existing: Account, source_provider: str) -> bool:
         """Whether *source_provider* owns the identity behind *existing*.
