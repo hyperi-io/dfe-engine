@@ -232,6 +232,39 @@ class TestRetireAdmin:
         finally:
             _registries.clear()
 
+    @pytest.mark.parametrize(
+        ("fields", "available"),
+        [
+            pytest.param({}, False, id="no-identity"),
+            pytest.param({"external_id": "0001"}, False, id="external-id-naming-no-account"),
+            pytest.param({"external_id": "Kim@corp.com"}, True, id="external-id"),
+            pytest.param({"subject": "Kim@corp.com"}, True, id="recorded-subject"),
+            pytest.param(
+                {"identities": [{"key": "00u1", "provider": "okta", "subject": "00u1"}]},
+                True,
+                id="linked-sign-in",
+            ),
+        ],
+    )
+    def test_an_idp_admin_counts_only_when_a_sign_in_can_match_it(
+        self, tmp_path, fields, available
+    ):
+        app = create_app_without_reauth(settings=_settings(tmp_path))
+        try:
+            with TestClient(app, raise_server_exceptions=False) as client:
+                _complete_setup(app, admin_of_our_own=False)
+                store = app.state.account_store
+                store.create("kim-corp-com", "")
+                kim = store.update("kim-corp-com", external=True, source_provider="okta")
+                store.put(kim.model_validate({**kim.model_dump(), **fields}))
+                app.state.group_store.add_member("dfe-admins", "kim-corp-com")
+
+                status = client.get("/api/v1/auth/setup-status").json()
+
+                assert status["retire_admin_available"] is available
+        finally:
+            _registries.clear()
+
     def test_refused_without_a_deploy_repo_to_record_it_in(self, tmp_path):
         """No gitops means nowhere durable for the fact, so the next boot would reseed."""
         settings = _settings(tmp_path, gitops=False)

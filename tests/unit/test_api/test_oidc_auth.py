@@ -460,6 +460,7 @@ class TestOidcAuthentication:
             "blocked-sso-example-com",
             external=True,
             source_provider="oidc",
+            subject="blocked-sso@example.com",
             enabled=False,
         )
 
@@ -480,6 +481,7 @@ class TestOidcAuthentication:
             blocked=True,
             external=True,
             source_provider="oidc",
+            subject="locked-sso@example.com",
         )
 
         resp = client.get(
