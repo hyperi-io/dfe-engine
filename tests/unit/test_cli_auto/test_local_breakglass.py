@@ -17,6 +17,7 @@ guard confirm, the audit-log flag, and revert/rm/restore/grep.
 
 import io
 import os
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -611,7 +612,7 @@ def _fetchers_either_side_of_an_upgrade(path: Path) -> None:
 
 
 @pytest.fixture
-def compose(monkeypatch, tmp_path_factory) -> Path:
+def compose(monkeypatch, tmp_path_factory) -> Iterator[Path]:
     """A Compose deployment that renders its apps' config, and its config directory."""
     out = tmp_path_factory.mktemp("compose")
     monkeypatch.setenv("DFE_ENGINE_DEPLOYMENT_TARGET", "docker")
