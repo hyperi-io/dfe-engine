@@ -157,3 +157,181 @@ class TestLink:
     def test_the_ticket_is_no_bearer_token(self, client: TestClient, linkable: FastAPI):
         bearer = {"Authorization": f"Bearer {_ticket(client=client)}"}
         assert client.get("/api/v1/auth/me", headers=bearer).status_code == 401
+
+
+class _ManyOidcRp(_VerifiedOidcRp):
+    """An RP stub that answers each provider's callback with the subject the test gives it."""
+
+    def __init__(self) -> None:
+        """Start with no provider signing anyone in."""
+        self.identities: dict[str, NormalizedIdentity] = {}
+
+    def has_provider(self, name: str) -> bool:
+        """Serve the providers the test has given an identity."""
+        return name in self.identities
+
+    async def handle_callback(self, provider: str, request: object) -> NormalizedIdentity:
+        """Answer with *provider*'s current identity."""
+        return self.identities[provider]
+
+
+class TestASecondSubjectFromOneProvider:
+    @pytest.fixture
+    def rp(self, app: FastAPI, client: TestClient) -> _ManyOidcRp:
+        """Serve ``stub`` and ``stub-2``, with ``stub``'s g1 linked to a group with a role."""
+        for name in ("stub", "stub-2"):
+            serve_provider(app, name)
+        app.state.group_store.create(
+            "stub-viewers", ["data_viewer"], source_provider="stub", source_id="g1"
+        )
+        app.state.oidc_rp = _ManyOidcRp()
+        return app.state.oidc_rp
+
+    @staticmethod
+    def _sign_in(
+        *, client: TestClient, rp: _ManyOidcRp, subject: str, email: str = _EMAIL, via: str = "stub"
+    ):
+        """Run *via*'s real callback route as *subject* and return the answer."""
+        rp.identities[via] = NormalizedIdentity(
+            email=email, email_verified=True, groups=["g1"], subject=subject
+        )
+        client.cookies.clear()
+        return client.get(
+            f"https://testserver/api/v1/auth/oidc/{via}/callback", follow_redirects=False
+        )
+
+    @staticmethod
+    def _me(*, client: TestClient, signed_in) -> str:
+        """The account the answer's token is a session of."""
+        bearer = {"Authorization": f"Bearer {signed_in.json()['access_token']}"}
+        return client.get("/api/v1/auth/accounts/me", headers=bearer).json()["username"]
+
+    def test_it_gets_a_plain_401_and_no_account(
+        self, app: FastAPI, client: TestClient, rp: _ManyOidcRp
+    ):
+        assert self._sign_in(client=client, rp=rp, subject="sub-1").status_code == 200
+        before = app.state.account_store.list()
+
+        refused = self._sign_in(client=client, rp=rp, subject="sub-2")
+
+        body = refused.json()
+        assert (refused.status_code, body["code"], body["detail"]) == (
+            401,
+            "unauthorized",
+            "OIDC login refused",
+        )
+        assert "dfe_token" not in refused.cookies
+        assert app.state.account_store.list() == before
+        returning = self._sign_in(client=client, rp=rp, subject="sub-1")
+        assert self._me(client=client, signed_in=returning) == "sub-1"
+
+    def test_another_provider_still_links(self, client: TestClient, rp: _ManyOidcRp):
+        self._sign_in(client=client, rp=rp, subject="sub-1")
+
+        linked = self._sign_in(client=client, rp=rp, subject="sub-2", via="stub-2")
+
+        assert self._me(client=client, signed_in=linked) == "sub-1"
+
+    def test_a_password_does_not_link_it(self, app: FastAPI, client: TestClient, rp: _ManyOidcRp):
+        app.state.account_store.create("kaz", _PASSWORD, email=_EMAIL)
+        tickets = [
+            self._sign_in(client=client, rp=rp, subject=subject).json()["link_ticket"]
+            for subject in ("sub-1", "sub-2")
+        ]
+        assert _link(client=client, password=_PASSWORD, ticket=tickets[0]).status_code == 200
+
+        refused = _link(client=client, password=_PASSWORD, ticket=tickets[1])
+
+        assert (refused.status_code, refused.json()["code"]) == (401, "unauthorized")
+        assert [i.subject for i in app.state.account_store.get("kaz").identities] == ["sub-1"]
+
+    def test_unlinking_the_old_sign_in_lets_the_new_one_link(
+        self,
+        admin_headers: dict[str, str],
+        app: FastAPI,
+        client: TestClient,
+        rp: _ManyOidcRp,
+    ):
+        app.state.group_store.create(
+            "stub-2-viewers", ["data_viewer"], source_provider="stub-2", source_id="g1"
+        )
+        self._sign_in(client=client, rp=rp, subject="sub-1", via="stub-2")
+        self._sign_in(client=client, rp=rp, subject="old")
+        assert self._sign_in(client=client, rp=rp, subject="new").status_code == 401
+
+        unlinked = client.delete(
+            "/api/v1/auth/accounts/sub-1/identities/old", headers=admin_headers
+        )
+
+        assert unlinked.status_code == 204, unlinked.text
+        linked = self._sign_in(client=client, rp=rp, subject="new")
+        assert self._me(client=client, signed_in=linked) == "sub-1"
+
+    def test_deleting_the_account_lets_the_new_subject_start_again(
+        self, admin_headers: dict[str, str], client: TestClient, rp: _ManyOidcRp
+    ):
+        self._sign_in(client=client, rp=rp, subject="old")
+
+        deleted = client.delete("/api/v1/auth/accounts/old", headers=admin_headers)
+
+        assert deleted.status_code == 204, deleted.text
+        created = self._sign_in(client=client, rp=rp, subject="new")
+        assert self._me(client=client, signed_in=created) == "new"
+
+    def test_an_email_an_admin_sets_again_lets_a_new_provider_link(
+        self,
+        admin_headers: dict[str, str],
+        app: FastAPI,
+        client: TestClient,
+        rp: _ManyOidcRp,
+    ):
+        self._sign_in(client=client, rp=rp, subject="old")
+        app.state.account_store.update("old", email_verified=None)
+        held = self._sign_in(client=client, rp=rp, subject="new", via="stub-2")
+        assert (held.status_code, held.json()["code"]) == (401, "email_held")
+
+        # Only a changed address is vouched for, and matching ignores case.
+        saved = client.put(
+            "/api/v1/auth/accounts/old", headers=admin_headers, json={"email": _EMAIL.title()}
+        )
+        assert saved.status_code == 200, saved.text
+
+        linked = self._sign_in(client=client, rp=rp, subject="new", via="stub-2")
+        assert self._me(client=client, signed_in=linked) == "old"
+
+    def test_a_new_provider_name_moves_everyone_whose_subject_changed(
+        self,
+        admin_headers: dict[str, str],
+        app: FastAPI,
+        client: TestClient,
+        rp: _ManyOidcRp,
+    ):
+        """An IdP that replaces its app registration sends every person a new subject."""
+        people = [f"person{number}@example.test" for number in range(5)]
+        groups = app.state.group_store
+        groups.create("by-hand", ["data_analyst"])
+        for number, email in enumerate(people):
+            self._sign_in(client=client, email=email, rp=rp, subject=f"old-{number}")
+            groups.add_member("by-hand", f"old-{number}")
+        moved = [f"new-{number}" for number in range(len(people))]
+        in_place = [
+            self._sign_in(client=client, email=email, rp=rp, subject=subject).status_code
+            for email, subject in zip(people, moved, strict=True)
+        ]
+        assert in_place == [401] * len(people)
+
+        off = client.put(
+            "/api/v1/auth/oidc-providers/stub", headers=admin_headers, json={"enabled": False}
+        )
+        assert off.status_code == 200, off.text
+        app.state.oidc_rp = rp
+        groups.update("stub-viewers", source_provider="stub-2")
+
+        for number, (email, subject) in enumerate(zip(people, moved, strict=True)):
+            signed_in = self._sign_in(
+                client=client, email=email, rp=rp, subject=subject, via="stub-2"
+            )
+            assert signed_in.status_code == 200, signed_in.text
+            bearer = {"Authorization": f"Bearer {signed_in.json()['access_token']}"}
+            me = client.get("/api/v1/auth/accounts/me", headers=bearer).json()
+            assert (me["username"], me["groups"]) == (f"old-{number}", ["by-hand", "stub-viewers"])

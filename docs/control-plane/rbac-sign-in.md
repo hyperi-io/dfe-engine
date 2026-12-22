@@ -164,10 +164,28 @@ A sign-in links on its first login through the OIDC callback when all of these h
 - The IdP vouches for the email: `email_verified` is true, or `xms_edov` from Entra, which sends no `email_verified` (see [idp-setup/entra.md](idp-setup/entra.md)). An address read from `preferred_username` or `upn` never counts.
 - The provider's `trusted_email_domains` lists the email's domain.
 - Exactly one account holds the email, ignoring case, among accounts whose email is vouched for: an admin set it, a trusted IdP verified it, or it is a local account's email from before linking existed. An email a user set on their own account through `PUT /api/v1/auth/accounts/me` never counts, so nobody can claim another person's address. The local admin, break-glass and soft-deleted accounts never count. With two holders the sign-in is refused, after an `auth.identity.link_skipped` audit event.
+- The account has no sign-in from the same provider under another `sub`, its own or a linked one. A second `sub` gets a plain `401` and an `auth.jit.login_refused` audit event with the reason `second_subject`. It isn't given an account of its own.
 
 An account an IdP owns links at once. A local account links only after its password: the callback answers `409 link_required` with `account` and a `link_ticket` (the console's hand-back carries them in the URL fragment), and `POST /api/v1/auth/oidc/link` with the ticket and the password links and signs in. The ticket lasts 10 minutes and authenticates nothing else. Wrong passwords count against the account's sign-in throttle. Either way the sign-in must leave the account holding a role, and a disabled or blocked account refuses it.
 
 A sign-in through `X-Oidc-*` headers never links, because the headers carry no proof, but it follows a link made through the callback.
+
+## When a person's `sub` changes
+
+A provider sends a new `sub` for the same person when the directory recreates them, and Entra does it for everyone when the app registration is replaced.
+
+For one person, check that both sign-ins are theirs. Then:
+
+- If the old sign-in is in the account's `identities`, unlink it with `DELETE /api/v1/auth/accounts/{username}/identities/{key}`. The next sign-in links.
+- If the old `sub` is the account's own, delete the account. The next sign-in creates it, without the groups it was added to by hand.
+
+For everyone, add the new registration as a new provider with a new name. Each person links back to their own account by email at the next sign-in and keeps the groups they were added to by hand:
+
+1. Create the provider with the same `trusted_email_domains`, and register its own callback address at the IdP, because the address holds the provider name.
+2. Point each linked group's `source_provider` at the new name.
+3. Set `enabled` to false on the old provider. **Don't delete it:** deleting a provider soft-deletes every account it owns.
+
+An account whose email no sign-in has verified gets `email_held` instead. As an admin, save its email with different capitals: a changed address counts as verified, and matching ignores case. The next sign-in then links.
 
 ## Link records and shared emails
 

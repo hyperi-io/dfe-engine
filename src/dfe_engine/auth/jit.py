@@ -96,8 +96,8 @@ class JitIdentityCollisionError(AuthenticationError):
         user_id: The IdP-asserted subject.
         source_provider: The provider that asserted it.
         reason: ``protected_account``, ``local_account``, ``provider_mismatch``,
-            ``subject_mismatch``, ``subject_unconfirmed``, ``other_org``,
-            ``api_key_subject`` or ``link_stale``.
+            ``subject_mismatch``, ``subject_unconfirmed``, ``second_subject``,
+            ``other_org``, ``api_key_subject`` or ``link_stale``.
     """
 
     def __init__(self, user_id: str, source_provider: str, reason: str) -> None:
@@ -272,8 +272,9 @@ class JitProvisioner:
         Raises:
             JitIdentityCollisionError: The asserted subject is in the API-key
                 namespace, or resolved onto a recovery credential or onto an
-                account this provider or this subject does not own. Nothing is
-                written.
+                account this provider or this subject does not own, or its
+                email matches an account this provider already signs another
+                subject in to. Nothing is written.
             JitSubjectUnusableError: The subject sanitises to no account name.
                 Nothing is written.
             JitNoRoleError: No group the account would hold carries a role. A
@@ -573,6 +574,8 @@ class JitProvisioner:
                 subject=entry.subject,
             )
             current = self._accounts.get(person.username) or person
+            # Another subject may have linked since the check above read the account.
+            self._refuse_second_subject(entry=entry, person=current)
             # oidc_id stays the person's own: deleting a provider soft-deletes the accounts it names.
             linked = self._accounts.update(
                 person.username,
@@ -732,7 +735,8 @@ class JitProvisioner:
     def _require_linkable(
         self, *, entry: LinkedIdentity, listed: Sequence[Group], person: Account
     ) -> None:
-        """Refuse linking *entry* to *person* while *person* is disabled or blocked, or would hold no role with it."""
+        """Refuse linking *entry* to *person* while *person* has another subject from its provider, is disabled or blocked, or would hold no role with it."""
+        self._refuse_second_subject(entry=entry, person=person)
         self._require_available(person, entry.subject, entry.provider)
         identities = with_identity(entry=entry, identities=person.identities)
         holds_a_role = self._holds_a_role(
@@ -745,6 +749,37 @@ class JitProvisioner:
         )
         if not (holds_a_role):
             self._refuse_without_role(entry.subject, entry.provider)
+
+    def _refuse_second_subject(self, *, entry: LinkedIdentity, person: Account) -> None:
+        """Refuse linking *entry* when *person* already signs in through its provider as another subject.
+
+        A provider keeps one subject for one person and can give an address to somebody
+        else, so a second subject on the address is not known to be the same person.
+        """
+        listed = {(identity.provider, identity.subject) for identity in person.identities}
+        if person.subject:
+            # An account last signed in to before ``oidc_id`` existed names its provider by its stamp.
+            own = (
+                [person.oidc_id]
+                if person.oidc_id
+                else linked_providers([person.source_provider], self._bindings)
+            )
+            listed |= {(provider, person.subject) for provider in own}
+        if (entry.provider, entry.subject) in listed:
+            return
+        if entry.provider not in {provider for provider, _subject in listed}:
+            return
+        logger.warning(
+            "JIT refused a sign-in whose email matches an account that already has another "
+            "subject from the same provider. If both are one person, unlink the old sign-in "
+            "from the account, or delete the account so the next sign-in creates it. If the "
+            "provider now sends a new subject for everyone, add it again under a new name",
+            account=person.username,
+            source_provider=entry.provider,
+            user_id=entry.subject,
+        )
+        audit_jit_login_refused(entry.subject, entry.provider, "second_subject")
+        raise JitIdentityCollisionError(entry.subject, entry.provider, "second_subject")
 
     def _refuse_held_email(self, *, email: str, source_provider: str, user_id: str) -> None:
         """Refuse a first sign-in whose email another account holds, unless that account's owner set the email themselves.

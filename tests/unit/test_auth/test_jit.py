@@ -32,8 +32,12 @@ from dfe_engine.hyperdx.client import HyperDXClient
 from tests.support.failing_stores import StampFailingAccountStore
 from tests.support.loopback import CountingListener
 from tests.support.present import present
-from tests.support.racing_stores import RacingAccountStore
-from tests.unit.test_auth.factories import make_jit_provisioner, make_link_ticket
+from tests.support.racing_stores import LinkingAccountStore, RacingAccountStore
+from tests.unit.test_auth.factories import (
+    make_jit_provisioner,
+    make_link_ticket,
+    make_linked_identity,
+)
 from tests.unit.test_auth.jit_cases import (
     COMPLETE_LINK_STALE_CASES,
     ENSURE_ACCOUNT_LINK_CASES,
@@ -41,10 +45,12 @@ from tests.unit.test_auth.jit_cases import (
     ENTRA_SUBJECT,
     JANE,
     SCIM_IDENTITY_CASES,
+    SECOND_SUBJECT_CASES,
     CompleteLinkStaleCase,
     EnsureAccountLinkCase,
     EnsureAccountLinkRefusedCase,
     ScimIdentityCase,
+    SecondSubjectCase,
 )
 
 NO_LOOP_EVENT = "JIT HyperDX invite skipped - no running event loop"
@@ -330,6 +336,71 @@ class TestEnsureAccountLinks:
             )
         assert accounts.list() == case["stored"]
 
+    @pytest.mark.parametrize(
+        "case", SECOND_SUBJECT_CASES, ids=[case["id"] for case in SECOND_SUBJECT_CASES]
+    )
+    def test_a_second_subject_from_one_provider_never_links(
+        self, stores, audit_events, case: SecondSubjectCase
+    ):
+        """Refused with nothing written, rather than given an account of its own on the address."""
+        accounts, groups = stores
+        accounts.put(account=case["stored"])
+        jit = make_jit_provisioner(account_store=accounts, group_store=groups)
+
+        with pytest.raises(JitIdentityCollisionError) as refused:
+            jit.ensure_account(
+                ENTRA_SUBJECT, ["dfe-analysts"], "entra", email=JANE, email_verified=True
+            )
+
+        assert refused.value.reason == "second_subject"
+        assert str(refused.value) == "OIDC login refused"
+        assert refusals(audit_events) == [(ENTRA_SUBJECT, "entra", "second_subject")]
+        advice = [e["account"] for e in audit_events if "unlink the old sign-in" in e["event"]]
+        assert advice == ["jane"]
+        assert accounts.list() == [case["stored"]]
+
+    def test_a_bound_scim_account_names_its_provider_by_the_binding(self, stores):
+        """A subject recorded before ``oidc_id`` existed came through the provider SCIM is bound to."""
+        accounts, groups = stores
+        scim_account(accounts, "jane")
+        accounts.update("jane", email=JANE, email_verified=True, subject="oid-0002")
+        jit = JitProvisioner(
+            account_store=accounts,
+            group_store=groups,
+            source_provider_bindings={SCIM_SOURCE_PROVIDER: "entra"},
+        )
+
+        with pytest.raises(JitIdentityCollisionError) as refused:
+            jit.ensure_account(
+                ENTRA_SUBJECT, ["dfe-analysts"], "entra", email=JANE, email_verified=True
+            )
+
+        assert refused.value.reason == "second_subject"
+
+    def test_a_subject_linked_during_this_login_refuses_the_second(self, tmp_path, stores):
+        """Another replica links oid-0002 after this login read the account."""
+        _, groups = stores
+        accounts = LinkingAccountStore(
+            tmp_path / "accounts",
+            identity=make_linked_identity(key="oid-0002", provider="entra", subject="oid-0002"),
+            username="jane-okta",
+        )
+        accounts.create("jane-okta", "", email=JANE)
+        accounts.update(
+            "jane-okta", email_verified=True, external=True, source_provider="okta", subject="00u1"
+        )
+        accounts.armed = True
+        jit = make_jit_provisioner(account_store=accounts, group_store=groups)
+
+        with pytest.raises(JitIdentityCollisionError) as refused:
+            jit.ensure_account(
+                ENTRA_SUBJECT, ["dfe-analysts"], "entra", email=JANE, email_verified=True
+            )
+
+        assert refused.value.reason == "second_subject"
+        assert [i.key for i in present(accounts.get("jane-okta")).identities] == ["oid-0002"]
+        assert accounts.get(ENTRA_SUBJECT) is None
+
     def test_a_linked_session_binds_the_account(self, stores):
         accounts, groups = stores
         _linked_jane(accounts=accounts, groups=groups)
@@ -410,6 +481,28 @@ class TestCompleteLink:
             [ENTRA_SUBJECT],
             "kaz",
         )
+
+    def test_a_password_does_not_link_a_second_subject(self, stores):
+        accounts, groups = stores
+        accounts.create("kaz", "", email=JANE)
+        jit = make_jit_provisioner(account_store=accounts, group_store=groups)
+        for subject in ("oid-0002", ENTRA_SUBJECT):
+            ticket = make_link_ticket(
+                account="kaz",
+                email=JANE,
+                groups=["dfe-analysts"],
+                provider="entra",
+                subject=subject,
+            )
+            if subject == "oid-0002":
+                jit.complete_link(ticket=ticket)
+        before = accounts.list()
+
+        with pytest.raises(JitIdentityCollisionError) as refused:
+            jit.complete_link(ticket=ticket)
+
+        assert refused.value.reason == "second_subject"
+        assert accounts.list() == before
 
     def test_a_repeated_redemption_keeps_one_link(self, stores):
         accounts, groups = stores
