@@ -363,6 +363,7 @@ class TestScimUsers:
             ),
             pytest.param({"path": f"{USER_SCHEMA}:active.value", "value": False}, id="path-urn"),
             pytest.param({"op": "remove", "path": "active"}, id="remove"),
+            pytest.param({"op": "Remove", "value": {"active": False}}, id="remove-no-path"),
         ],
     )
     def test_patch_never_ignores_an_attempt_at_active(self, app, client, admin_headers, operation):
@@ -413,6 +414,24 @@ class TestScimUsers:
 
         assert resp.status_code == 200, resp.text
         assert app.state.account_store.get("leaver").enabled is False
+
+    @pytest.mark.parametrize(
+        "operation",
+        [
+            pytest.param({"path": "active", "value": True}, id="path"),
+            pytest.param({"path": f"{USER_SCHEMA}:active", "value": "True"}, id="urn-path"),
+            pytest.param({"path": USER_SCHEMA, "value": {"active": True}}, id="schema-path"),
+        ],
+    )
+    def test_a_remove_never_enables(self, app, client, admin_headers, operation):
+        store = app.state.account_store
+        store.create("leaver", "")
+        store.update("leaver", enabled=False)
+
+        resp = _patch_leaver(client, admin_headers, {"op": "remove", **operation})
+
+        assert resp.status_code == 400, resp.text
+        assert store.get("leaver").enabled is False
 
     def test_one_bad_operation_applies_none_of_them(self, app, client, admin_headers):
         disable = {"path": "active", "value": False}

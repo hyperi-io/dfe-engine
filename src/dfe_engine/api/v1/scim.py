@@ -634,10 +634,14 @@ async def patch_user(user_id: str, user: CurrentUser, request: Request) -> Respo
     for op in patch.operations or []:
         # op.path may be a typed ``Path`` object. Coerce to a plain string.
         path = str(op.path or "")
+        whole_user = path == "" or names_user_schema(path)
+        removes = str(getattr(op.op, "value", op.op)).lower() == "remove"
+        if removes and (names_active(path) or (whole_user and holds_active(op.value))):
+            return scim_error(400, "active can't be removed: replace it with false", "mutability")
         try:
             if names_active(path):
                 enabled = active_flag(op.value)
-            elif (path == "" or names_user_schema(path)) and (named := _named_active(op.value)):
+            elif whole_user and (named := _named_active(op.value)):
                 enabled = named[-1]
         except ValueError as exc:
             return scim_error(400, str(exc), "invalidValue")
