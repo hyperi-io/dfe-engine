@@ -28,10 +28,12 @@ import jwt as pyjwt
 import pytest
 
 from dfe_engine.api.v1 import oidc_login
+from dfe_engine.auth.jit import JitProvisioner
 from dfe_engine.auth.jwt_authority import JwtAuthority
 from dfe_engine.auth.oidc.models import OIDCProvider
 from dfe_engine.auth.oidc.registry import OIDCProviderRegistry
 from dfe_engine.auth.oidc.rp import NormalizedIdentity, build_relying_party
+from dfe_engine.auth.scim_mapping import SCIM_SOURCE_PROVIDER
 from dfe_engine.auth.sessions import AUTH_TIME_CLAIM
 from dfe_engine.secrets import build_secrets
 from dfe_engine.settings import SecretsSettings
@@ -806,7 +808,9 @@ def test_a_refused_browser_login_returns_to_the_console_with_the_code(
         app.state.oidc_rp = _SubjectOidcRp("stub-user")
         store.create("stub-user", "", groups=["dfe-viewers"])
         flag = {"enabled": False} if refusal == "disabled" else {"blocked": True}
-        store.update("stub-user", external=True, source_provider="stub", **flag)
+        store.update(
+            "stub-user", external=True, source_provider="stub", subject="stub-user", **flag
+        )
     elif refusal == "email-held":
         app.state.oidc_rp = _SubjectOidcRp("new-user")
         store.create("kim", "kim-password-12", email="evil@example.test")
@@ -937,6 +941,40 @@ def test_callback_refuses_an_idp_asserting_a_local_account(client, app):
     assert store.get("bob").email == "bob@dfe.local"
 
 
+def test_callback_matches_a_scim_user_on_its_exact_identity(client, app, admin_headers):
+    """A refused sign-in gets the plain 401, and setting externalId to the subject admits it."""
+    store = app.state.account_store
+    app.state.jit_provisioner = JitProvisioner(
+        store, app.state.group_store, source_provider_bindings={SCIM_SOURCE_PROVIDER: "stub"}
+    )
+    app.state.oidc_rp = _SubjectOidcRp("jane@corp.com")
+    user = {
+        "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+        "userName": "jane-corp-com",
+    }
+    created = client.post("/api/v1/scim/v2/Users", json=user, headers=admin_headers)
+    assert created.status_code == 201, created.text
+
+    refused = client.get("/api/v1/auth/oidc/stub/callback", follow_redirects=False)
+
+    assert refused.status_code == 401, refused.text
+    assert refused.json()["code"] == "unauthorized"
+    assert refused.json()["detail"] == "OIDC login refused"
+    assert oidc_login.TOKEN_COOKIE not in refused.cookies
+    assert store.get("jane-corp-com").subject == ""
+
+    confirmed = client.put(
+        "/api/v1/scim/v2/Users/jane-corp-com",
+        json={**user, "externalId": "jane@corp.com"},
+        headers=admin_headers,
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    admitted = client.get("/api/v1/auth/oidc/stub/callback", follow_redirects=False)
+
+    assert admitted.status_code == 200, admitted.text
+    assert store.get("jane-corp-com").subject == "jane@corp.com"
+
+
 def test_callback_refuses_a_subject_in_the_api_key_namespace(client, app):
     """A token with sub apikey:<name> takes that key's groups, so the IdP never mints one."""
     app.state.api_key_store.create("ci", groups=["dfe-admins"])
@@ -953,7 +991,9 @@ def test_callback_refuses_a_disabled_external_account(client, app):
     app.state.oidc_rp = _SubjectOidcRp("stub-user")
     store = app.state.account_store
     store.create("stub-user", "", groups=["dfe-viewers"])
-    store.update("stub-user", external=True, source_provider="stub", enabled=False)
+    store.update(
+        "stub-user", external=True, source_provider="stub", subject="stub-user", enabled=False
+    )
 
     resp = client.get("/api/v1/auth/oidc/stub/callback", follow_redirects=False)
 
@@ -967,7 +1007,9 @@ def test_callback_refuses_a_blocked_external_account(client, app):
     app.state.oidc_rp = _SubjectOidcRp("stub-user")
     store = app.state.account_store
     store.create("stub-user", "", groups=["dfe-viewers"])
-    store.update("stub-user", blocked=True, external=True, source_provider="stub")
+    store.update(
+        "stub-user", blocked=True, external=True, source_provider="stub", subject="stub-user"
+    )
 
     resp = client.get("/api/v1/auth/oidc/stub/callback", follow_redirects=False)
 

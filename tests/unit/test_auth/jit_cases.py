@@ -1,12 +1,12 @@
 #  Project:      dfe-engine
 #  File:         tests/unit/test_auth/jit_cases.py
-#  Purpose:      Case tables for linking a first IdP login to an account by its email
+#  Purpose:      Case tables for matching a first IdP login to an account
 #  Language:     Python
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-"""Case tables for linking a first IdP login to an account by its email."""
+"""Case tables for matching a first IdP login to an account, by email or provisioned identity."""
 
 from typing import Any, TypedDict
 
@@ -243,5 +243,68 @@ COMPLETE_LINK_STALE_CASES: list[CompleteLinkStaleCase] = [
                 username=ENTRA_SUBJECT,
             ),
         ],
+    },
+]
+
+
+class ScimIdentityCase(TypedDict):
+    """A first sign-in reaching a SCIM account that has no subject recorded."""
+
+    id: str
+    admitted: bool
+    external_id: str
+    subject: str
+    username: str
+
+
+SCIM_IDENTITY_CASES: list[ScimIdentityCase] = [
+    {
+        "id": "the_user_name",
+        "admitted": True,
+        "external_id": "",
+        "subject": "jane-doe",
+        "username": "jane-doe",
+    },
+    {
+        "id": "the_user_name_beside_another_external_id",
+        "admitted": True,
+        "external_id": "0001",
+        "subject": "jane-doe",
+        "username": "jane-doe",
+    },
+    {
+        "id": "the_external_id",
+        "admitted": True,
+        "external_id": "jane@corp.com",
+        "subject": "jane@corp.com",
+        "username": "jane-corp-com",
+    },
+    {
+        "id": "a_user_name_differing_in_punctuation",
+        "admitted": False,
+        "external_id": "",
+        "subject": "jane_doe",
+        "username": "jane-doe",
+    },
+    {
+        "id": "a_user_name_differing_in_case",
+        "admitted": False,
+        "external_id": "",
+        "subject": "Jane-Doe",
+        "username": "jane-doe",
+    },
+    {
+        "id": "an_email_with_no_external_id",
+        "admitted": False,
+        "external_id": "",
+        "subject": "jane@corp.com",
+        "username": "jane-corp-com",
+    },
+    {
+        "id": "an_external_id_differing_in_case",
+        "admitted": False,
+        "external_id": "Jane@corp.com",
+        "subject": "jane@corp.com",
+        "username": "jane-corp-com",
     },
 ]

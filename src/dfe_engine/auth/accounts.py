@@ -124,7 +124,8 @@ class Account(BaseModel):
     Several subjects share one JIT stem (``Alice.Smith@corp`` and
     ``alice-smith@corp`` both sanitise to ``alice-smith-corp``), so this is what
     tells the account's own identity from another that sanitises onto it. Empty on
-    an account no IdP login has reached yet."""
+    an account no IdP login has reached yet, which the first login must match exactly
+    by ``username`` or ``external_id``."""
     oidc_id: str = ""
     """OIDC provider name last used to log this account in.
 
