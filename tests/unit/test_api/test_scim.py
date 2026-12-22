@@ -96,6 +96,14 @@ class TestMapperRoundTrips:
         assert fields["source_provider"] == "scim"
 
 
+def _patch_leaver(client, headers, *operations: dict):
+    """PATCH the enabled user leaver with *operations*, each a replace unless it says otherwise."""
+    user = {"schemas": [USER_SCHEMA], "userName": "leaver"}
+    client.post(f"{BASE}/Users", json=user, headers=headers)
+    body = {"schemas": [PATCH_SCHEMA], "Operations": [{"op": "replace", **o} for o in operations]}
+    return client.patch(f"{BASE}/Users/leaver", json=body, headers=headers)
+
+
 def _send_active(client, headers, *, form: str, value: object, name: str = "active"):
     """Send ``active`` for the user leaver as one SCIM form does. All but a create start from it enabled."""
     user = {"schemas": [USER_SCHEMA], "userName": "leaver"}
@@ -311,7 +319,9 @@ class TestScimUsers:
         assert app.state.account_store.get("leaver").enabled is enabled
 
     @pytest.mark.parametrize("form", ["create", "put", "patch-path", "patch-value"])
-    @pytest.mark.parametrize("value", ["", "no", "off", "0", "1", "disabled", 0, 1, None, [], {}])
+    @pytest.mark.parametrize(
+        "value", ["", " False ", "no", "off", "0", "1", "disabled", 0, 1, None, [], {}]
+    )
     def test_any_other_active_is_refused_and_changes_nothing(
         self, app, client, admin_headers, form, value
     ):
@@ -323,7 +333,7 @@ class TestScimUsers:
         account = app.state.account_store.get("leaver")
         assert (account is None) if form == "create" else account.enabled
 
-    @pytest.mark.parametrize("name", ["Active", f"{USER_SCHEMA}:active"])
+    @pytest.mark.parametrize("name", ["Active", "active ", "ac-tive", f"{USER_SCHEMA}:active"])
     def test_patch_finds_active_under_any_name_scim_gives_it(
         self, app, client, admin_headers, name
     ):
@@ -333,6 +343,81 @@ class TestScimUsers:
             assert resp.status_code == 200, resp.text
             assert app.state.account_store.get("leaver").enabled is False
             app.state.account_store.delete("leaver")
+
+    @pytest.mark.parametrize(
+        "operation",
+        [
+            pytest.param({"value": False}, id="no-path-bare-value"),
+            pytest.param({"value": "False"}, id="no-path-text"),
+            pytest.param({"value": [{"active": False}]}, id="no-path-list"),
+            pytest.param({"value": {USER_SCHEMA: {"active": False}}}, id="under-the-schema-name"),
+            pytest.param({"value": {"active.value": False}}, id="value-sub-attribute"),
+            pytest.param({"path": "active.value", "value": False}, id="path-sub-attribute"),
+            pytest.param({"path": 'active[value eq "x"]', "value": False}, id="path-filter"),
+            pytest.param(
+                {"path": USER_SCHEMA, "value": {"active": False}}, id="path-is-the-schema"
+            ),
+            pytest.param({"path": f"{USER_SCHEMA}:active.value", "value": False}, id="path-urn"),
+            pytest.param({"op": "remove", "path": "active"}, id="remove"),
+        ],
+    )
+    def test_patch_never_ignores_an_attempt_at_active(self, app, client, admin_headers, operation):
+        """Ignored with a 200, the IdP would record as disabled a person who still has access."""
+        resp = _patch_leaver(client, admin_headers, operation)
+
+        assert resp.status_code == 400, resp.text
+        assert resp.headers["content-type"].startswith("application/scim+json")
+        assert app.state.account_store.get("leaver").enabled is True
+
+    @pytest.mark.parametrize(
+        "path",
+        ["displayName", "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:manager"],
+    )
+    def test_patch_still_answers_other_unsupported_paths(self, client, admin_headers, path):
+        resp = _patch_leaver(client, admin_headers, {"path": path, "value": "x"})
+        assert resp.status_code == 200, resp.text
+
+    def test_one_bad_operation_applies_none_of_them(self, app, client, admin_headers):
+        disable = {"path": "active", "value": False}
+        for bad in ({"path": "active", "value": "no"}, {"value": False}, {"path": "active.x"}):
+            resp = _patch_leaver(client, admin_headers, disable, bad)
+            assert resp.status_code == 400, resp.text
+            assert app.state.account_store.get("leaver").enabled is True
+
+    @pytest.mark.parametrize("form", ["create", "put", "patch-value"])
+    @pytest.mark.parametrize(
+        ("pair", "accepted"),
+        [
+            pytest.param('"active": false, "active": true', False, id="repeated-key"),
+            pytest.param('"active": false, "Active": "True"', False, id="two-spellings"),
+            pytest.param('"active": false, "Active": "False"', True, id="agreeing"),
+        ],
+    )
+    def test_active_given_twice_must_agree(self, app, client, admin_headers, form, pair, accepted):
+        user = f'"schemas": ["{USER_SCHEMA}"], "userName": "leaver"'
+        headers = {**admin_headers, "Content-Type": "application/scim+json"}
+        if form == "create":
+            resp = client.post(f"{BASE}/Users", content=f"{{{user}, {pair}}}", headers=headers)
+        else:
+            client.post(f"{BASE}/Users", content=f"{{{user}}}", headers=headers)
+            put = form == "put"
+            operations = f'[{{"op": "replace", "value": {{{pair}}}}}]'
+            resp = client.request(
+                "PUT" if put else "PATCH",
+                f"{BASE}/Users/leaver",
+                content=f"{{{user}, {pair}}}"
+                if put
+                else f'{{"schemas": ["{PATCH_SCHEMA}"], "Operations": {operations}}}',
+                headers=headers,
+            )
+
+        account = app.state.account_store.get("leaver")
+        if accepted:
+            assert resp.is_success, resp.text
+            assert account.enabled is False
+        else:
+            assert (resp.status_code, resp.json()["scimType"]) == (400, "invalidValue")
+            assert account is None or account.enabled
 
     @pytest.mark.parametrize("form", ["put", "patch-path", "patch-value"])
     @pytest.mark.parametrize("value", [False, "False"])

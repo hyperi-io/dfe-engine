@@ -29,6 +29,7 @@ Identity conventions:
 SCIM face so downstream tooling can tell IdP-owned records apart.
 """
 
+import re
 from datetime import datetime
 from typing import TypedDict
 
@@ -56,13 +57,26 @@ def _parse_dt(value: str) -> datetime | None:
 
 _ACTIVE_WORDS = {"false": False, "true": True}
 
+_USER_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:user"
+
 # An attribute name ignores case, and may carry its schema's URN (RFC 7644 3.10).
-_ACTIVE_NAMES = frozenset({"active", "urn:ietf:params:scim:schemas:core:2.0:user:active"})
+_ACTIVE_NAMES = frozenset({"active", f"{_USER_SCHEMA}:active"})
+
+
+def _folded_name(name: str) -> str:
+    """*name* as scim2_models matches it: lower case, and without punctuation unless it carries a URN."""
+    lowered = name.strip().lower()
+    return lowered if ":" in lowered else re.sub(r"[\W_]", "", lowered)
 
 
 def names_active(name: str) -> bool:
     """Whether a SCIM attribute name or path is the User ``active`` attribute."""
-    return name.lower() in _ACTIVE_NAMES
+    return _folded_name(name) in _ACTIVE_NAMES
+
+
+def may_mean_active(name: str) -> bool:
+    """Whether a name or path that is not ``active`` could be an attempt at it, which must not be ignored with a success."""
+    return not names_active(name) and _folded_name(name).startswith(("active", _USER_SCHEMA))
 
 
 def active_flag(value: object) -> bool:
