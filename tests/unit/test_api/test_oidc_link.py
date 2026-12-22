@@ -14,7 +14,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from dfe_engine.auth.identity_links import LINK_TICKET_AUDIENCE
+from dfe_engine.auth.jit import JitProvisioner
 from dfe_engine.auth.oidc.rp import NormalizedIdentity
+from dfe_engine.auth.scim_mapping import SCIM_SOURCE_PROVIDER
 from tests.support.oidc import serve_provider
 
 _EMAIL = "kaz@example.test"
@@ -299,39 +301,183 @@ class TestASecondSubjectFromOneProvider:
         linked = self._sign_in(client=client, rp=rp, subject="new", via="stub-2")
         assert self._me(client=client, signed_in=linked) == "old"
 
-    def test_a_new_provider_name_moves_everyone_whose_subject_changed(
+
+class TestReplacingAnAppRegistration:
+    """The steps in docs/control-plane/rbac-sign-in.md, run in order over the API."""
+
+    PEOPLE = {
+        "hal": ["g-staff"],
+        "ivy": ["g-admin"],
+        "leaver": ["g-admin"],
+        "sam": ["g-staff"],
+        "vic": ["g-staff"],
+    }
+
+    @pytest.fixture
+    def rp(self, app: FastAPI, client: TestClient, admin_headers: dict[str, str]) -> _ManyOidcRp:
+        """Everyone signed in through ``stub``: ivy an admin through its group, hal one by hand, sam from SCIM."""
+        serve_provider(app)
+        groups = app.state.group_store
+        groups.create("idp-admins", ["admin"], source_provider="stub", source_id="g-admin")
+        groups.create("idp-staff", ["data_viewer"], source_provider="stub", source_id="g-staff")
+        self._bind(app, {SCIM_SOURCE_PROVIDER: "stub"})
+        user = {"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"], "userName": "sam"}
+        assert client.post("/api/v1/scim/v2/Users", json=user, headers=admin_headers).is_success
+        rp = _ManyOidcRp()
+        app.state.oidc_rp = rp
+        for person in self.PEOPLE:
+            assert self._sign_in(client, rp, person, via="stub")["username"] == person
+        groups.add_member("dfe-admins", "hal")
+        app.state.account_store.update("hal", email_verified=None)
+        return rp
+
+    @staticmethod
+    def _bind(app: FastAPI, bindings: dict[str, str]) -> None:
+        """Start the sign-in half again on *bindings*, as an engine restart does."""
+        app.state.settings.auth.source_provider_bindings = bindings
+        app.state.jit_provisioner = JitProvisioner(
+            app.state.account_store, app.state.group_store, source_provider_bindings=bindings
+        )
+
+    def _sign_in(
+        self,
+        client: TestClient,
+        rp: _ManyOidcRp,
+        person: str,
+        *,
+        address: str = "",
+        subject: str = "",
+        via: str,
+    ) -> dict:
+        """Sign *person* in over the real callback, and return their account and token, or the refusal."""
+        rp.identities[via] = NormalizedIdentity(
+            email=f"{address or person}@example.test",
+            email_verified=True,
+            groups=self.PEOPLE.get(person, ["g-staff"]),
+            subject=subject or person,
+        )
+        client.cookies.clear()
+        answer = client.get(
+            f"https://testserver/api/v1/auth/oidc/{via}/callback", follow_redirects=False
+        )
+        if answer.status_code != 200:
+            return answer.json()
+        bearer = {"Authorization": f"Bearer {answer.json()['access_token']}"}
+        return {**client.get("/api/v1/auth/accounts/me", headers=bearer).json(), "bearer": bearer}
+
+    @staticmethod
+    def _repoint(client: TestClient, headers: dict[str, str]) -> list[int]:
+        """Point every group ``stub`` links at ``stub-2``, and return each answer's status."""
+        return [
+            client.put(
+                f"/api/v1/auth/groups/{name}",
+                headers=headers,
+                json={"source_id": source_id, "source_provider": "stub-2"},
+            ).status_code
+            for name, source_id in (("idp-admins", "g-admin"), ("idp-staff", "g-staff"))
+        ]
+
+    @staticmethod
+    def _switch_off(client: TestClient, headers: dict[str, str]) -> int:
+        """Disable ``stub`` and return the answer's status."""
+        return client.put(
+            "/api/v1/auth/oidc-providers/stub", headers=headers, json={"enabled": False}
+        ).status_code
+
+    @staticmethod
+    def _add_provider(client: TestClient, headers: dict[str, str]) -> int:
+        """Create ``stub-2`` trusting the same domain, and return the answer's status."""
+        body = {
+            "client_id": "new-registration",
+            "issuer": "https://idp.example",
+            "name": "stub-2",
+            "trusted_email_domains": ["example.test"],
+            "type": "generic",
+        }
+        return client.post("/api/v1/auth/oidc-providers", headers=headers, json=body).status_code
+
+    def test_the_documented_steps_move_everyone_to_their_own_account(
         self,
         admin_headers: dict[str, str],
         app: FastAPI,
         client: TestClient,
         rp: _ManyOidcRp,
     ):
-        """An IdP that replaces its app registration sends every person a new subject."""
-        people = [f"person{number}@example.test" for number in range(5)]
-        groups = app.state.group_store
-        groups.create("by-hand", ["data_analyst"])
-        for number, email in enumerate(people):
-            self._sign_in(client=client, email=email, rp=rp, subject=f"old-{number}")
-            groups.add_member("by-hand", f"old-{number}")
-        moved = [f"new-{number}" for number in range(len(people))]
-        in_place = [
-            self._sign_in(client=client, email=email, rp=rp, subject=subject).status_code
-            for email, subject in zip(people, moved, strict=True)
+        accounts = "/api/v1/auth/accounts"
+        # 1. Clear old addresses. The leaver's now belongs to a new hire.
+        assert client.delete(f"{accounts}/leaver", headers=admin_headers).status_code == 204
+        # 2. admin_headers is the local admin's session.
+        # 3. Fix unverified emails.
+        listed = client.get(accounts, headers=admin_headers).json()["items"]
+        unverified = [
+            row for row in listed if row["oidc_id"] == "stub" and row["email_verified"] is not True
         ]
-        assert in_place == [401] * len(people)
-
-        off = client.put(
-            "/api/v1/auth/oidc-providers/stub", headers=admin_headers, json={"enabled": False}
-        )
-        assert off.status_code == 200, off.text
-        app.state.oidc_rp = rp
-        groups.update("stub-viewers", source_provider="stub-2")
-
-        for number, (email, subject) in enumerate(zip(people, moved, strict=True)):
-            signed_in = self._sign_in(
-                client=client, email=email, rp=rp, subject=subject, via="stub-2"
+        assert [row["username"] for row in unverified] == ["hal"]
+        for row in unverified:
+            saved = client.put(
+                f"{accounts}/{row['username']}",
+                headers=admin_headers,
+                json={"email": row["email"].title()},
             )
-            assert signed_in.status_code == 200, signed_in.text
-            bearer = {"Authorization": f"Bearer {signed_in.json()['access_token']}"}
-            me = client.get("/api/v1/auth/accounts/me", headers=bearer).json()
-            assert (me["username"], me["groups"]) == (f"old-{number}", ["by-hand", "stub-viewers"])
+            assert saved.status_code == 200, saved.text
+        # 4. Create the new provider.
+        assert self._add_provider(client, admin_headers) == 201
+        app.state.oidc_rp = rp
+        # 5. Repoint the binding.
+        self._bind(app, {SCIM_SOURCE_PROVIDER: "stub-2"})
+        # 6. One admin signs in through the new provider.
+        ivy = self._sign_in(client, rp, "ivy", subject="new-ivy", via="stub-2")
+        assert (ivy["username"], ivy["admin"]) == ("ivy", True)
+        # 7. Repoint the groups.
+        assert self._repoint(client, admin_headers) == [200, 200]
+        # 8. Turn the old provider off.
+        assert self._switch_off(client, admin_headers) == 200
+        app.state.oidc_rp = rp
+
+        landed = {
+            person: self._sign_in(client, rp, person, subject=f"new-{person}", via="stub-2")
+            for person in ("hal", "ivy", "sam", "vic")
+        }
+        assert {p: (me["username"], me["groups"]) for p, me in landed.items()} == {
+            "hal": ("hal", ["dfe-admins", "idp-staff"]),
+            "ivy": ("ivy", ["idp-admins"]),
+            "sam": ("sam", ["idp-staff"]),
+            "vic": ("vic", ["idp-staff"]),
+        }
+        hire = self._sign_in(client, rp, "hire", address="leaver", subject="new-hire", via="stub-2")
+        assert (hire["username"], hire["groups"]) == ("new-hire", ["idp-staff"])
+
+    def test_a_disabled_account_still_holds_its_address(
+        self, admin_headers: dict[str, str], app: FastAPI, client: TestClient, rp: _ManyOidcRp
+    ):
+        """Why an account is deleted, not disabled, when its address has a new owner."""
+        assert self._add_provider(client, admin_headers) == 201
+        app.state.oidc_rp = rp
+        app.state.account_store.update("leaver", enabled=False)
+
+        held = self._sign_in(client, rp, "hire", address="leaver", subject="n", via="stub-2")
+
+        assert (held["status"], held["code"]) == (401, "account_disabled")
+
+    def test_an_admin_of_the_old_provider_cannot_finish(
+        self, admin_headers: dict[str, str], app: FastAPI, client: TestClient, rp: _ManyOidcRp
+    ):
+        """Why a local admin runs the steps."""
+        assert self._add_provider(client, admin_headers) == 201
+        app.state.oidc_rp = rp
+        ivy = self._sign_in(client, rp, "ivy", via="stub")["bearer"]
+        client.cookies.clear()
+
+        assert self._repoint(client, ivy)[0] == 200
+        assert self._switch_off(client, ivy) == 403
+
+    def test_binding_the_old_name_to_the_new_one_turns_everyone_away(
+        self, admin_headers: dict[str, str], app: FastAPI, client: TestClient, rp: _ManyOidcRp
+    ):
+        assert self._add_provider(client, admin_headers) == 201
+        app.state.oidc_rp = rp
+        self._bind(app, {"stub": "stub-2"})
+
+        refused = self._sign_in(client, rp, "vic", subject="new-vic", via="stub-2")
+
+        assert (refused["status"], refused["code"]) == (401, "unauthorized")

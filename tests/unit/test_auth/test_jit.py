@@ -21,6 +21,7 @@ from dfe_engine.auth.groups import GroupStore
 from dfe_engine.auth.jit import (
     JitAccountUnavailableError,
     JitIdentityCollisionError,
+    JitLinkRequiredError,
     JitNoRoleError,
     JitProvisioner,
     JitSubjectUnusableError,
@@ -377,6 +378,59 @@ class TestEnsureAccountLinks:
 
         assert refused.value.reason == "second_subject"
 
+    @pytest.mark.parametrize("held", ["own", "linked"])
+    @pytest.mark.parametrize(
+        ("known_as", "signs_in_as"), [("legacy", "entra"), ("entra", "legacy")]
+    )
+    def test_a_bound_name_is_the_same_provider(self, stores, held, known_as, signs_in_as):
+        """A provider renamed through a binding can't bring a second subject under its other name."""
+        accounts, groups = stores
+        accounts.create("jane", "", email=JANE)
+        if held == "own":
+            fields = {"oidc_id": known_as, "source_provider": known_as, "subject": "oid-0002"}
+        else:
+            identity = make_linked_identity(key="oid-0002", provider=known_as, subject="oid-0002")
+            fields = {"identities": [identity], "source_provider": "okta", "subject": "00u1"}
+        before = accounts.update("jane", email_verified=True, external=True, **fields)
+        jit = JitProvisioner(
+            account_store=accounts,
+            group_store=groups,
+            source_provider_bindings={"legacy": "entra"},
+        )
+
+        with pytest.raises(JitIdentityCollisionError) as refused:
+            jit.ensure_account(
+                ENTRA_SUBJECT, ["dfe-analysts"], signs_in_as, email=JANE, email_verified=True
+            )
+
+        assert refused.value.reason == "second_subject"
+        assert accounts.list() == [before]
+
+    @pytest.mark.parametrize("other", ["oid-0002", ""], ids=["refused", "admitted"])
+    def test_an_unlisted_link_record_goes_only_with_an_admitted_login(self, stores, other):
+        """The account stopped listing this sign-in, and may list another subject in its place."""
+        accounts, groups = stores
+        jit = _linked_jane(accounts=accounts, groups=groups)
+        identities = (
+            [make_linked_identity(key=other, provider="entra", subject=other)] if other else []
+        )
+        accounts.update("jane-okta", identities=identities)
+        before = accounts.list()
+
+        def sign_in():
+            return jit.ensure_account(
+                ENTRA_SUBJECT, ["dfe-analysts"], "entra", email=JANE, email_verified=True
+            )
+
+        if other:
+            with pytest.raises(JitIdentityCollisionError) as refused:
+                sign_in()
+            assert refused.value.reason == "second_subject"
+            assert accounts.list() == before
+        else:
+            assert [i.key for i in sign_in().identities] == [ENTRA_SUBJECT]
+            assert present(accounts.get(ENTRA_SUBJECT)).linked_to == "jane-okta"
+
     def test_a_subject_linked_during_this_login_refuses_the_second(self, tmp_path, stores):
         """Another replica links oid-0002 after this login read the account."""
         _, groups = stores
@@ -503,6 +557,29 @@ class TestCompleteLink:
 
         assert refused.value.reason == "second_subject"
         assert accounts.list() == before
+
+    def test_an_unlisted_link_record_does_not_block_the_password(self, stores):
+        """The callback leaves the record alone, so redeeming its ticket replaces it."""
+        accounts, groups = stores
+        accounts.create("kaz", "", email=JANE)
+        jit = make_jit_provisioner(account_store=accounts, group_store=groups)
+        ticket = make_link_ticket(
+            account="kaz",
+            email=JANE,
+            groups=["dfe-analysts"],
+            provider="entra",
+            subject=ENTRA_SUBJECT,
+        )
+        jit.complete_link(ticket=ticket)
+        accounts.update("kaz", identities=[])
+        with pytest.raises(JitLinkRequiredError):
+            jit.ensure_account(
+                ENTRA_SUBJECT, ["dfe-analysts"], "entra", email=JANE, email_verified=True
+            )
+
+        returned = jit.complete_link(ticket=ticket)
+
+        assert (returned.username, [i.key for i in returned.identities]) == ("kaz", [ENTRA_SUBJECT])
 
     def test_a_repeated_redemption_keeps_one_link(self, stores):
         accounts, groups = stores

@@ -308,6 +308,7 @@ class JitProvisioner:
         wanted_name = name.strip()
 
         key, existing = self._session_account(safe_name, user_id)
+        stale_record = ""
         if (existing is not None) and (existing.is_link_record):
             self._require_same_identity(existing, user_id, source_provider)
             person = self._linked_person(record=existing)
@@ -326,9 +327,8 @@ class JitProvisioner:
                     source_provider=source_provider,
                     user_id=user_id,
                 )
-            # Its account is gone or no longer lists it, so the sign-in starts again as a first login.
-            logger.warning("JIT removed a link record nothing lists", key=key, user_id=user_id)
-            self._accounts.delete(key)
+            # Its account is gone or no longer lists it, so the sign-in starts again as a first login. The record goes only once that login is admitted.
+            stale_record = key
             existing = None
         if existing is not None:
             self._require_same_identity(existing, user_id, source_provider)
@@ -381,6 +381,7 @@ class JitProvisioner:
                 oidc_groups=oidc_groups,
                 safe_name=safe_name,
                 source_provider=source_provider,
+                stale_record=stale_record,
                 user_id=user_id,
             )
             if linked is not None:
@@ -398,6 +399,7 @@ class JitProvisioner:
             self._refuse_without_role(user_id, source_provider)
 
         # First login -- create shadow account
+        self._drop_stale_record(stale_record, user_id=user_id)
         try:
             created = self._accounts.create(
                 email=wanted_email,
@@ -510,10 +512,16 @@ class JitProvisioner:
         now = datetime.now(UTC).isoformat()
         listed = self._groups.list() if groups is None else groups
 
-        _key, existing = self._session_account(safe_name, user_id)
+        key, existing = self._session_account(safe_name, user_id)
+        stale_record = ""
         if existing is not None:
             self._require_same_identity(existing, user_id, source_provider)
             person = self._linked_person(record=existing) if existing.is_link_record else None
+            if existing.is_link_record and (person is None):
+                # Nothing lists it, so it blocks no new link.
+                stale_record = key
+                existing = None
+        if existing is not None:
             if (person is None) or (person.username != ticket.account):
                 self._refuse_stale_link(source_provider=source_provider, user_id=user_id)
             self._require_reached(account=person, source_provider=source_provider, user_id=user_id)
@@ -542,16 +550,29 @@ class JitProvisioner:
             provider=source_provider,
             subject=user_id,
         )
-        return self._link(entry=entry, listed=listed, method="password", person=candidates[0])
+        return self._link(
+            entry=entry,
+            listed=listed,
+            method="password",
+            person=candidates[0],
+            stale_record=stale_record,
+        )
 
     def _link(
-        self, *, entry: LinkedIdentity, listed: Sequence[Group], method: str, person: Account
+        self,
+        *,
+        entry: LinkedIdentity,
+        listed: Sequence[Group],
+        method: str,
+        person: Account,
+        stale_record: str = "",
     ) -> Account:
         """Link *entry*'s sign-in to *person*: the link record at its name, then the entry on *person*.
 
-        Refused, with nothing written, when *person* is unavailable or would still hold no role. A record written before the entry fails is removed, and an unlisted record binds no session meanwhile.
+        Refused, with nothing written, when *person* is unavailable or would still hold no role. A record written before the entry fails is removed, and an unlisted record binds no session meanwhile. *stale_record* is the record nothing lists that this login found under its name.
         """
         self._require_linkable(entry=entry, listed=listed, person=person)
+        self._drop_stale_record(stale_record, user_id=entry.subject)
         try:
             created = self._accounts.create(password="", username=entry.key)
         except AccountExistsError:
@@ -593,6 +614,12 @@ class JitProvisioner:
         )
         return linked
 
+    def _drop_stale_record(self, key: str, *, user_id: str) -> None:
+        """Delete the link record *key* nothing lists, if the login found one, so its name can be used again."""
+        if key:
+            logger.warning("JIT removed a link record nothing lists", key=key, user_id=user_id)
+            self._accounts.delete(key)
+
     def _link_on_first_login(
         self,
         *,
@@ -602,6 +629,7 @@ class JitProvisioner:
         oidc_groups: list[str],
         safe_name: str,
         source_provider: str,
+        stale_record: str,
         user_id: str,
     ) -> Account | None:
         """Link a first login to the one account its trusted email matches, or None to give it its own.
@@ -627,7 +655,13 @@ class JitProvisioner:
             subject=user_id,
         )
         if person.source_provider:
-            return self._link(entry=entry, listed=listed, method="verified_email", person=person)
+            return self._link(
+                entry=entry,
+                listed=listed,
+                method="verified_email",
+                person=person,
+                stale_record=stale_record,
+            )
         self._require_linkable(entry=entry, listed=listed, person=person)
         raise JitLinkRequiredError(
             account=person.username, source_provider=source_provider, user_id=user_id
@@ -759,15 +793,11 @@ class JitProvisioner:
         listed = {(identity.provider, identity.subject) for identity in person.identities}
         if person.subject:
             # An account last signed in to before ``oidc_id`` existed names its provider by its stamp.
-            own = (
-                [person.oidc_id]
-                if person.oidc_id
-                else linked_providers([person.source_provider], self._bindings)
-            )
-            listed |= {(provider, person.subject) for provider in own}
-        if (entry.provider, entry.subject) in listed:
-            return
-        if entry.provider not in {provider for provider, _subject in listed}:
+            listed.add((person.oidc_id or person.source_provider, person.subject))
+        # A binding makes two names one provider, as when a provider was renamed.
+        same_provider = linked_providers([entry.provider], self._bindings)
+        subjects = {subject for provider, subject in listed if provider in same_provider}
+        if (not subjects) or (entry.subject in subjects):
             return
         logger.warning(
             "JIT refused a sign-in whose email matches an account that already has another "
