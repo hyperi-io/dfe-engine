@@ -111,8 +111,16 @@ def account_holds_system_admin(
 
 
 def _usable_admin_session(account: Account) -> bool:
-    """Whether *account* can sign in with roles (enabled, unblocked, past issued password)."""
-    return account.session_denied() is None and not account.password_change_required
+    """Whether *account* can sign in with roles (enabled, unblocked, past issued password, matched by some sign-in)."""
+    from dfe_engine.auth.jit import JitProvisioner
+
+    # An IdP-owned account no sign-in can match is one nobody can get into.
+    matched = (
+        not account.external
+        or bool(account.subject or account.identities)
+        or JitProvisioner.external_id_reaches(account)
+    )
+    return matched and account.session_denied() is None and not account.password_change_required
 
 
 def _keeps_deployment_running(account: Account) -> bool:
