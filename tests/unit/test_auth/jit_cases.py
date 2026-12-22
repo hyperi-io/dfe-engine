@@ -328,4 +328,25 @@ SCIM_IDENTITY_CASES: list[ScimIdentityCase] = [
         "subject": "jane@corp.com",
         "username": "jane-corp-com",
     },
+    {
+        "id": "a_subject_with_a_trailing_space",
+        "admitted": False,
+        "external_id": "jane@corp.com",
+        "subject": "jane@corp.com ",
+        "username": "jane-corp-com",
+    },
+    {
+        "id": "a_subject_with_a_look_alike_character",
+        "admitted": False,
+        "external_id": "jane@corp.com",
+        "subject": "jane\uff20corp.com",
+        "username": "jane-corp-com",
+    },
+    {
+        "id": "an_external_id_that_is_the_user_name_in_capitals",
+        "admitted": False,
+        "external_id": "JDOE",
+        "subject": "jdoe",
+        "username": "jdoe",
+    },
 ]

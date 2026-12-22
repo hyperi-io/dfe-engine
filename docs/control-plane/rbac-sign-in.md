@@ -127,13 +127,15 @@ An IdP `sub` looks up the account with that exact name, then the one named by it
 
 The first sign-in to an account a bound stamp provisioned must match it exactly, case and punctuation included:
 
-- An `externalId` that equals the account name, or folds to it, is the one `sub` that matches.
+- An `externalId` that equals the account name, or folds to it, is the one `sub` that matches. With `userName` `jdoe` and `externalId` `JDOE`, the `sub` `jdoe` is turned down.
 - With any other `externalId`, or none, the SCIM `userName` is the match.
 - An account the IdP created before the engine recorded subjects matches on `externalId` alone.
 
 The account then records that `sub`, and later sign-ins compare against it. Anything else that finds the account gets the plain `401` and an `auth.jit.login_refused` audit event with the reason `subject_unconfirmed`.
 
-To let the owner in, first check that the refused `sub` is theirs. Then set the account's `externalId` to it with a SCIM `PUT` that also sends the account's current `active` value, because a `PUT` without `active` enables the account. A SCIM `PATCH` doesn't set `externalId`. Deleting the account also lets the next sign-in create it, but it comes back without the groups it was added to by hand.
+To let the owner in, first check that the refused `sub` is theirs. Then set the account's `externalId` to it with a SCIM `PUT` that also sends `userName` and the account's current `active` value. A `PUT` without `userName` answers `400`, and one without `active` enables the account. Make the same change in the connector's attribute mapping, because its next sync can put the old value back before the owner signs in.
+
+Deleting the account also lets the next sign-in create it, but it comes back without the groups it was added to by hand. The connector's own attempt to create it again then gets a `409`.
 
 ## Sign-ins through a gateway
 

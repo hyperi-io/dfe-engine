@@ -111,10 +111,12 @@ def account_holds_system_admin(
 
 
 def _usable_admin_session(account: Account) -> bool:
-    """Whether *account* can sign in with roles (enabled, unblocked, past issued password, matched by some sign-in)."""
+    """Whether *account* can sign in with roles (enabled, unblocked, past issued password).
+
+    An account an IdP sign-in created must also be one a sign-in can still match.
+    """
     from dfe_engine.auth.jit import JitProvisioner
 
-    # An IdP-owned account no sign-in can match is one nobody can get into.
     matched = (
         not account.external
         or bool(account.subject or account.identities)

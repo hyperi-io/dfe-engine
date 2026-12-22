@@ -817,8 +817,8 @@ class JitProvisioner:
             reason = "subject_unconfirmed"
             logger.warning(
                 "JIT refused a sign-in that does not exactly match the provisioned account. "
-                "If the subject is the account owner's, set the account's externalId to it with a "
-                "SCIM PUT that also sends the account's current active value, or delete the account "
+                "If the subject is the account owner's, set externalId to it with a SCIM PUT that "
+                "also sends userName and the account's current active value, or delete the account "
                 "so the next sign-in creates it without the groups it was added to by hand",
                 account=existing.username,
                 user_id=user_id,
