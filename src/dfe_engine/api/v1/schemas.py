@@ -71,7 +71,6 @@ from dfe_engine.exchange.schemas import (
     apply_meta_schema_export,
     build_meta_schema_export,
 )
-from dfe_engine.git_identity import git_author
 from dfe_engine.gitcrud.routing import ReviewRouting
 from dfe_engine.schema.applier import SchemaApplyError
 from dfe_engine.schema.column_query import filter_columns
@@ -870,7 +869,7 @@ async def add_meta_schema_version(
                 set_current=True,
             ),
             message=f"schema: add {new_ver} to {canonical_path}",
-            created_by=git_author(user),
+            created_by=user.user_id,
             routing=routing,
         )
     except SchemaNotFoundError:
@@ -941,7 +940,7 @@ async def delete_meta_schema_version(
             canonical_path,
             lambda doc: delete_version_in(doc, version, origin=canonical_path),
             message=f"schema: delete {version} from {canonical_path}",
-            created_by=git_author(user),
+            created_by=user.user_id,
             routing=routing,
         )
     except SchemaNotFoundError:
@@ -1021,7 +1020,7 @@ async def create_meta_schema(
     try:
         saved = registry.save_schema(
             to_save,
-            created_by=git_author(user),
+            created_by=user.user_id,
             description=f"schema: create {canonical_path}",
             routing=routing,
         )
@@ -1103,7 +1102,7 @@ async def update_meta_schema(
             canonical_path,
             apply,
             message=f"schema: update {canonical_path}",
-            created_by=git_author(user),
+            created_by=user.user_id,
             routing=routing,
         )
     except SchemaNotFoundError:
@@ -1146,7 +1145,7 @@ async def delete_meta_schema(
         raise ProblemError(404, f"Schema {schema_path!r} not found", code="not_found")
     routing = ReviewRouting()
     try:
-        registry.delete_schema(schema_path, created_by=git_author(user), routing=routing)
+        registry.delete_schema(schema_path, created_by=user.user_id, routing=routing)
     except SchemaValidationError as exc:
         raise ProblemError(
             status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc), code="validation_error"
@@ -1235,9 +1234,7 @@ async def import_meta_schema(
     """
     routing = ReviewRouting()
     try:
-        result = apply_meta_schema_export(
-            registry, body, created_by=git_author(user), routing=routing
-        )
+        result = apply_meta_schema_export(registry, body, created_by=user.user_id, routing=routing)
     except ExchangeError as exc:
         raise_exchange_http(exc)
     if result.action == "created":
@@ -2198,7 +2195,7 @@ async def promote_field(
                 canonical,
                 fork_doc,
                 message=f"schema: fork {canonical} for source {source_name}",
-                created_by=git_author(user),
+                created_by=user.user_id,
                 routing=review,
             )
         else:
@@ -2206,7 +2203,7 @@ async def promote_field(
                 canonical,
                 add_promoted_version,
                 message=f"schema: promote fields into {canonical} {new_ver}",
-                created_by=git_author(user),
+                created_by=user.user_id,
                 routing=review,
             )
     except (SchemaVersionError, SchemaValidationError) as exc:
@@ -2231,7 +2228,7 @@ async def promote_field(
                 meta_schema_version=new_ver,
                 had_meta_schema=had_meta_schema,
             ),
-            created_by=git_author(user),
+            created_by=user.user_id,
             description=f"source: attach {canonical} {new_ver} after field promote",
             routing=review,
         )

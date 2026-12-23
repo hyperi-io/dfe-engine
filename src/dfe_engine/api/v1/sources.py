@@ -114,7 +114,6 @@ from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.exchange.models import SourceBundle, SourceImportResult
 from dfe_engine.exchange.schemas import ExchangeError
 from dfe_engine.exchange.sources import apply_source_bundle, build_source_bundle
-from dfe_engine.git_identity import git_author
 from dfe_engine.gitcrud.routing import MergedReview, ReviewRouting
 from dfe_engine.manifest import ManifestError
 from dfe_engine.orgs.ingest_tokens import resync_bearer_tokens
@@ -1508,9 +1507,7 @@ def create_source(
 
     routing = ReviewRouting()
     try:
-        source = registry.create_source_from_write(
-            body, created_by=git_author(user), routing=routing
-        )
+        source = registry.create_source_from_write(body, created_by=user.user_id, routing=routing)
     except SourceValidationError as e:
         _raise_save_validation_http(e)
     audit_resource_change(
@@ -1906,9 +1903,7 @@ def create_sources_from_catalogue(
             continue
         one = ReviewRouting()
         try:
-            source = registry.create_source_from_write(
-                write, created_by=git_author(user), routing=one
-            )
+            source = registry.create_source_from_write(write, created_by=user.user_id, routing=one)
         except SourceValidationError as exc:
             failed.append(_catalogue_failure(item.entry, exc, source=name))
             continue
@@ -3110,7 +3105,7 @@ def _record_source_deploy(
             registry.set_deployed_version(
                 name,
                 version_id,
-                created_by=git_author(user),
+                created_by=user.user_id,
                 description=f"source: deploy {name} version {version_id}",
                 routing=routing,
             )
@@ -3605,7 +3600,7 @@ def update_source(
     routing = ReviewRouting()
     try:
         source = registry.update_source_from_write(
-            name, body, created_by=git_author(user), routing=routing
+            name, body, created_by=user.user_id, routing=routing
         )
     except SourceNotFoundError:
         raise ProblemError(404, f"Source '{name}' not found", code="not_found") from None
@@ -3667,7 +3662,7 @@ def patch_source_enabled(
     try:
         saved = registry.save_source(
             updated,
-            created_by=git_author(user),
+            created_by=user.user_id,
             description=f"source: set {name} {target}",
             routing=routing,
         )
@@ -3765,7 +3760,7 @@ def _delete_stored_source(
     try:
         registry.delete_source(
             name,
-            created_by=git_author(user),
+            created_by=user.user_id,
             deployment_store=SourceDeploymentStore.from_settings(settings),
             routing=routing,
         )
@@ -3957,14 +3952,14 @@ def _apply_bulk(
                 # stored source still deletes, as it did before it had topics.
                 stored = registry.get_source(name) if registry.source_exists(name) else None
                 registry.delete_source(
-                    name, created_by=git_author(user), deployment_store=records, routing=one
+                    name, created_by=user.user_id, deployment_store=records, routing=one
                 )
                 if stored is not None and not one.review_required:
                     deleted.append(stored)
             else:
                 source = registry.get_source(name)
                 updated = source.model_copy(update={"state": action_to_state[body.action]})
-                registry.save_source(updated, created_by=git_author(user), routing=one)
+                registry.save_source(updated, created_by=user.user_id, routing=one)
             if one.review_required:
                 routing.fold(one)
                 held.append(name)
@@ -4065,7 +4060,7 @@ def import_source(
             registry,
             schema_registry,
             body,
-            created_by=git_author(user),
+            created_by=user.user_id,
             routing=review,
         )
     except ExchangeError as exc:

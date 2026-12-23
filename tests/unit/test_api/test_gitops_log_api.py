@@ -90,7 +90,9 @@ class TestGitopsLogApi:
         assert resp.status_code == 400
         assert resp.json()["code"] == "unknown_cursor"
 
-    def test_a_source_save_and_delete_name_the_user(self, client, app, admin_headers, tmp_path):
+    def test_a_source_and_a_helm_var_name_one_user_one_way(
+        self, client, app, admin_headers, tmp_path
+    ):
         gc = _wire_gitcrud(app, tmp_path)
         previous = _registries["source"]
         _registries["source"] = SourceRegistry(
@@ -105,6 +107,12 @@ class TestGitopsLogApi:
             assert created.status_code == 201, created.text
             deleted = client.delete("/api/v1/sources/fw-logs", headers=admin_headers)
             assert deleted.status_code == 200, deleted.text
+            put = client.put(
+                "/api/v1/helm/files/receiver-default/vars/keda.maxReplicas",
+                json={"value": 10},
+                headers=admin_headers,
+            )
+            assert put.status_code == 200, put.text
 
             resp = client.get("/api/v1/gitops/log", headers=admin_headers)
         finally:
@@ -113,5 +121,5 @@ class TestGitopsLogApi:
         assert resp.status_code == 200, resp.text
         entries = resp.json()["entries"]
         actors = [e["actor"] for e in entries if "sources/fw-logs" in e["resources"]]
-        assert len(actors) == 2
-        assert all(actor.startswith("admin <") for actor in actors), actors
+        assert actors == ["admin", "admin"]
+        assert {e["actor"] for e in entries} == {"admin"}, entries
