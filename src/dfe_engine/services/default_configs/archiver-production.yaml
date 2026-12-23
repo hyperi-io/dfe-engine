@@ -30,4 +30,3 @@ buffer:
 compression:
   codec: zstd
   level: 6  # higher compression for cold storage
-  enabled: true
