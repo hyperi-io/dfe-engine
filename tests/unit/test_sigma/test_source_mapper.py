@@ -380,7 +380,6 @@ def field_maps_dir(tmp_path):
 
 @pytest.fixture
 def fm_registry(field_maps_dir):
-    FieldMapRegistry.reset_instance()
     reg = FieldMapRegistry(
         field_maps_directory=field_maps_dir,
         writable=True,
@@ -388,7 +387,6 @@ def fm_registry(field_maps_dir):
     )
     yield reg
     reg.close()
-    FieldMapRegistry.reset_instance()
 
 
 @pytest.fixture

@@ -13,7 +13,6 @@ they catch drift between the contract and committed artefacts before CI does.
 """
 
 import json
-import re
 from pathlib import Path
 
 import pytest
@@ -252,21 +251,23 @@ class TestCommittedArtefactDrift:
         mismatches = validate_dockerfile(engine_deployment_contract(), DOCKERFILE)
         assert mismatches == [], f"committed Dockerfile drifted from contract: {mismatches}"
 
-    @pytest.mark.parametrize("stage", ["builder", "runtime"])
-    def test_stage_python_is_the_selected_python(self, stage: str) -> None:
-        # Digest pins can't follow .python-version at build time, so a version bump has to move each tag.
-        image = _stage_images()[stage]
-        found = re.search(r"python:?(\d+\.\d+)", image)
-        assert found, f"the {stage} stage's image {image} names no Python version"
-        assert found.group(1) == _selected_python()
+    def test_both_stages_start_from_the_contract_base(self) -> None:
+        base = engine_deployment_contract().base_image
+        assert _stage_images() == {"builder": base, "runtime": base}
+
+    def test_builder_installs_the_selected_python(self) -> None:
+        # With no version named, `uv python install` reads .python-version.
+        builder = DOCKERFILE.read_text(encoding="utf-8").split(" AS runtime", 1)[0]
+        assert "COPY .python-version " in builder
+        assert "uv python install --no-bin \\\n" in builder
+
+    def test_runtime_stage_holds_the_builders_python(self) -> None:
+        # The virtualenv links into it, so the image cannot start without it at the same path.
+        runtime = DOCKERFILE.read_text(encoding="utf-8").split(" AS runtime", 1)[1]
+        assert "COPY --from=builder /opt/python /opt/python" in runtime
 
     def test_contract_python_is_the_selected_python(self) -> None:
         assert engine_deployment_contract().python_version == _selected_python()
-
-    def test_runtime_stage_installs_the_contract_packages(self) -> None:
-        runtime = DOCKERFILE.read_text(encoding="utf-8").split(" AS runtime", 1)[1]
-        missing = set(engine_deployment_contract().native_deps.apt_packages) - set(runtime.split())
-        assert not missing, f"the runtime stage does not install {sorted(missing)}"
 
 
 # ---------------------------------------------------------------------------

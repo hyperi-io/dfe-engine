@@ -16,8 +16,6 @@ create/delete endpoints. The surface this client reaches is::
 
     GET  /team                    the caller's team (JIT-creates the default team)
     POST /team/invitation         invite an email to the caller's team
-    GET/POST /sources             telemetry sources on the caller's team
-    PUT/DELETE /sources/:id
 
 A team's ClickHouse CONNECTION is deliberately absent: the fork creates exactly
 one per team from the per-org material ``GET /api/v1/hyperdx/connection`` serves
@@ -141,25 +139,6 @@ class HyperDXClient:
     # ------------------------------------------------------------------
     # Sources (fork SourceSchema: kind-discriminated union, passed through)
     # ------------------------------------------------------------------
-
-    async def list_sources(self) -> list[dict[str, Any]] | None:
-        """List the caller's team sources, or None on failure."""
-        data = await self._request("get", "/sources", op="list_sources")
-        return data if isinstance(data, list) else None
-
-    async def delete_source(self, source_id: str) -> bool:
-        """Delete a source from the caller's team.
-
-        Returns:
-            True on success, False on failure.
-        """
-        data = await self._request(
-            "delete",
-            f"/sources/{source_id}",
-            op="delete_source",
-            source_id=source_id,
-        )
-        return data is not None
 
     # ------------------------------------------------------------------
     # DFE sources (the fork's cross-team fan-out, not the team-scoped surface)

@@ -139,6 +139,9 @@ class _RecordingCoordinator:
     def release(self, hunt_id: str, fire: int) -> None:
         self.calls.append("release")
 
+    def record_run(self, hunt_id: str, fire: int, rows_written: int, **extra) -> None:
+        """A failed fire's execution row, which most tests do not read."""
+
     @contextmanager
     def held(self, hunt_id: str, fire: int) -> Generator[None]:
         """The real coordinator's shape: the run, then the release whatever it raised."""
@@ -198,6 +201,9 @@ class _Worker:
     """A worker the safe horizon never holds, as one with no replicated table reads."""
 
     def hold_for_safe_horizon(self, spec, fire: int) -> bool:
+        return False
+
+    def fire_recorded(self, hunt_id: str, fire: int) -> bool:
         return False
 
 

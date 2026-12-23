@@ -18,6 +18,7 @@ import httpx
 import pytest
 
 from dfe_engine.appmgmt import argo_refresh
+from dfe_engine.kube_health import kube_health
 
 APPLICATIONS = "/apis/argoproj.io/v1alpha1/namespaces/argocd/applications"
 
@@ -195,6 +196,7 @@ def test_unreadable_applications_refresh_none_and_raise_nothing(cluster, code, t
         argo_refresh.read_application(overlays[0], transport=transport, service_account=account)
         is None
     )
+    assert [entry.use for entry in kube_health().broken()] == ["argo_applications"]
 
 
 def test_a_status_read_lists_the_applications_once(cluster):

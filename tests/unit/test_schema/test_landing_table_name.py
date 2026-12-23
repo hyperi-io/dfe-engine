@@ -65,7 +65,6 @@ def test_the_name_follows_the_manifest(renamed_landing_tree: Path):
 
 
 def test_the_core_source_follows_the_manifest(renamed_landing_tree: Path, tmp_path: Path):
-    SourceRegistry.reset_instance()
     sources = tmp_path / "sources"
     sources.mkdir()
     registry = SourceRegistry(sources_directory=sources, writable=True, refresh_interval=0)
@@ -91,7 +90,6 @@ def test_the_core_source_follows_the_manifest(renamed_landing_tree: Path, tmp_pa
         stored = registry.get_source(RENAMED)
     finally:
         registry.close()
-        SourceRegistry.reset_instance()
 
     assert changed == [RENAMED]
     assert stored.table_name == RENAMED

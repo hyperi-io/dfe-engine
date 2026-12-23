@@ -5,7 +5,6 @@ import pytest
 from dfe_engine.fieldmap.models import FieldMap
 from dfe_engine.fieldmap.registry import FieldMapError, FieldMapRegistry
 from dfe_engine.fieldmap.resolver import (
-    resolve_field,
     resolve_field_map,
     resolve_registry_mappings,
     split_by_columns,
@@ -88,18 +87,12 @@ class TestResolveFieldMap:
 
 
 # ---------------------------------------------------------------
-# resolve_field
-# ---------------------------------------------------------------
-
-
-# ---------------------------------------------------------------
 # resolve_registry_mappings (incl. the SourceView field_map pin)
 # ---------------------------------------------------------------
 
 
 @pytest.fixture
 def fm_registry(tmp_path):
-    FieldMapRegistry.reset_instance()
     reg = FieldMapRegistry(
         field_maps_directory=tmp_path / "field-maps",
         writable=True,
@@ -107,7 +100,6 @@ def fm_registry(tmp_path):
     )
     yield reg
     reg.close()
-    FieldMapRegistry.reset_instance()
 
 
 class TestResolveRegistryMappings:
@@ -157,23 +149,24 @@ class TestResolveRegistryMappings:
     def test_no_maps_returns_empty(self, fm_registry):
         assert resolve_registry_mappings(fm_registry, "sigma", "windows-audit") == {}
 
+    def test_default_only(self, fm_registry):
+        fm_registry.save_map(FieldMap(standard="sigma", mappings={"EventID": "event_id"}))
+        assert resolve_registry_mappings(fm_registry, "sigma", "windows-audit") == {
+            "EventID": "event_id"
+        }
 
-class TestResolveField:
-    def test_mapped_field(self):
-        resolved = {"User": "user_name", "Image": "process_name"}
-        assert resolve_field("User", resolved) == "user_name"
+    def test_source_map_only(self, fm_registry):
+        fm_registry.save_map(
+            FieldMap(standard="ecs", source="syslog", mappings={"source.ip": "src_ip"})
+        )
+        assert resolve_registry_mappings(fm_registry, "ecs", "syslog") == {"source.ip": "src_ip"}
 
-    def test_unmapped_field_passthrough(self):
-        resolved = {"User": "user_name"}
-        assert resolve_field("CommandLine", resolved) == "CommandLine"
-
-    def test_empty_map_passthrough(self):
-        assert resolve_field("anything", {}) == "anything"
-
-    def test_case_sensitive(self):
-        resolved = {"User": "user_name"}
-        assert resolve_field("user", resolved) == "user"
-        assert resolve_field("User", resolved) == "user_name"
+    def test_no_source_name_reads_the_default_alone(self, fm_registry):
+        self._seed(fm_registry)
+        assert resolve_registry_mappings(fm_registry, "sigma", None) == {
+            "A": "default_a",
+            "B": "b",
+        }
 
 
 class TestSplitByColumns:

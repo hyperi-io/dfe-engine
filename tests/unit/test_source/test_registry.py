@@ -30,7 +30,6 @@ def sources_dir(tmp_path):
 @pytest.fixture
 def registry(sources_dir) -> Iterator[SourceRegistry]:
     """Create a fresh SourceRegistry for each test."""
-    SourceRegistry.reset_instance()
     reg = SourceRegistry(
         sources_directory=sources_dir,
         writable=True,
@@ -38,7 +37,6 @@ def registry(sources_dir) -> Iterator[SourceRegistry]:
     )
     yield reg
     reg.close()
-    SourceRegistry.reset_instance()
 
 
 @pytest.fixture
@@ -898,24 +896,3 @@ class TestRoundTrip:
             deployment_store=store,
         )
         assert store.load_build("pre-deploy", "1.0.0") is None
-
-
-# ---------------------------------------------------------------------------
-# Singleton
-# ---------------------------------------------------------------------------
-
-
-class TestSingleton:
-    def test_get_instance_requires_dir(self):
-        SourceRegistry.reset_instance()
-        with pytest.raises(Exception, match="sources_directory is required"):
-            SourceRegistry.get_instance()
-
-    def test_get_instance_returns_same(self, sources_dir):
-        SourceRegistry.reset_instance()
-        try:
-            r1 = SourceRegistry.get_instance(sources_directory=sources_dir)
-            r2 = SourceRegistry.get_instance()
-            assert r1 is r2
-        finally:
-            SourceRegistry.reset_instance()

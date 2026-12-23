@@ -9,12 +9,14 @@
 
 from __future__ import annotations
 
-from dfe_engine.gitcrud.metadata import (
-    METADATA_KEY,
-    ResourceMetadata,
-    extract_metadata,
-    with_metadata,
-)
+from typing import Any
+
+from dfe_engine.gitcrud.metadata import METADATA_KEY, ResourceMetadata, with_metadata
+
+
+def extract_metadata(doc: dict[str, Any]) -> ResourceMetadata:
+    """The doc's metadata block, empty when it has none."""
+    return ResourceMetadata.model_validate(doc.get(METADATA_KEY) or {})
 
 
 def test_extract_absent_metadata_is_empty() -> None:
@@ -46,15 +48,6 @@ def test_with_metadata_omits_empty_and_can_clear() -> None:
     # setting then clearing removes the block
     doc = with_metadata({METADATA_KEY: {"description": "old"}, "spec": {}}, ResourceMetadata())
     assert METADATA_KEY not in doc
-
-
-def test_matches_label_and_tag_filters() -> None:
-    m = ResourceMetadata(labels={"vendor": "aws"}, tags=["cloud"])
-    assert m.matches(label=("vendor", "aws"))
-    assert not m.matches(label=("vendor", "azure"))
-    assert m.matches(tag="cloud")
-    assert not m.matches(tag="onprem")
-    assert m.matches(label=("vendor", "aws"), tag="cloud")
 
 
 def test_extra_metadata_is_forward_compatible() -> None:

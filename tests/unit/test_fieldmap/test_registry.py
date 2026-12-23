@@ -4,7 +4,6 @@ import pytest
 
 from dfe_engine.fieldmap.models import FieldMap
 from dfe_engine.fieldmap.registry import (
-    FieldMapError,
     FieldMapNotFoundError,
     FieldMapRegistry,
     FieldMapValidationError,
@@ -43,7 +42,6 @@ def field_maps_dir(tmp_path):
 
 @pytest.fixture
 def registry(field_maps_dir):
-    FieldMapRegistry.reset_instance()
     reg = FieldMapRegistry(
         field_maps_directory=field_maps_dir,
         writable=True,
@@ -51,7 +49,6 @@ def registry(field_maps_dir):
     )
     yield reg
     reg.close()
-    FieldMapRegistry.reset_instance()
 
 
 # ---------------------------------------------------------------
@@ -293,31 +290,6 @@ class TestSeedDefaults:
         assert cim.mappings["dest"] == "destination_domain"
         assert cim.mappings["src"] == "source_domain"
         assert cim.mappings["process"] == "process_command_line"
-
-
-# ---------------------------------------------------------------
-# Singleton
-# ---------------------------------------------------------------
-
-
-class TestSingleton:
-    def test_get_instance_requires_dir(self):
-        FieldMapRegistry.reset_instance()
-        with pytest.raises(FieldMapError, match="field_maps_directory is required"):
-            FieldMapRegistry.get_instance()
-        FieldMapRegistry.reset_instance()
-
-    def test_get_instance_returns_same(self, field_maps_dir):
-        FieldMapRegistry.reset_instance()
-        try:
-            inst1 = FieldMapRegistry.get_instance(
-                field_maps_directory=field_maps_dir,
-                refresh_interval=0,
-            )
-            inst2 = FieldMapRegistry.get_instance()
-            assert inst1 is inst2
-        finally:
-            FieldMapRegistry.reset_instance()
 
 
 # ---------------------------------------------------------------

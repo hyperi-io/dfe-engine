@@ -13,6 +13,7 @@ secret of every listener it is scoped to.
 """
 
 import functools
+import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
@@ -20,12 +21,14 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from scalo.logger import logger
+from scalo.metrics import create_metrics
 from scalo.secrets import SecretsError
 
 from dfe_engine.api.deps import _registries
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.governance import PolicyStore
+from dfe_engine.kube_health import KubeMetrics, kube_health
 from dfe_engine.orgs.home import PLAIN_FILE
 from dfe_engine.orgs.ingest_credentials import SYNTHETIC_DATA_CREDENTIAL, IngestCredential
 from dfe_engine.orgs.ingest_tokens import (
@@ -38,7 +41,12 @@ from dfe_engine.orgs.ingest_tokens import (
 from dfe_engine.settings import IngestSettings
 from tests.support.accounts import session_token
 from tests.support.held_callers import caller_in_group, define_role
-from tests.support.local_kube_api import local_kube_api, mirror_for
+from tests.support.local_kube_api import (
+    NAMESPACE,
+    SECRET,
+    local_kube_api,
+    mirror_for,
+)
 from tests.support.org_groups import seed_org_group
 from tests.support.present import present
 from tests.support.reauth import create_app_without_reauth
@@ -806,6 +814,37 @@ class TestTheMirrorSecret:
             assert _bearer(app, "http") == f"agents:{created['token']}\n"
             held = client.get(f"{BASE}/agents", headers=admin_headers).json()
             assert held["rotated_at"] == created["rotated_at"]
+
+    def test_a_revocation_the_secret_refused_reaches_it_once_the_api_is_back(
+        self, client, app, admin_headers, orgs, tmp_path
+    ):
+        manager = create_metrics("test", backend="prometheus", enable_auto_update=False)
+        kube_health().bind(KubeMetrics(manager))
+        token_file = tmp_path / "sa-token"
+        token_file.write_text(self.SA_TOKEN, encoding="utf-8")
+        with local_kube_api(self.SA_TOKEN) as kube:
+            kube.create_empty()
+            app.state.bearer_mirror = mirror_for(kube, token_file)
+            created = _create(client, admin_headers, listeners=["http"])
+            etag = {"If-Match": created.headers["ETag"]}
+            kube.granted.clear()
+            revoked = client.delete(f"{BASE}/agents", headers={**admin_headers, **etag})
+            held = kube.data()["http"]
+            down = 'kubernetes_api_up{use="bearer_token_mirror"} 0.0' in manager.metrics_text
+
+            kube.granted.add((NAMESPACE, SECRET))
+            # No call reaches the engine from here, so only its own retry can write the Secret.
+            back = 'kubernetes_api_up{use="bearer_token_mirror"} 1.0'
+            deadline = time.monotonic() + 30
+            while back not in manager.metrics_text and time.monotonic() < deadline:
+                time.sleep(0.05)
+
+            assert revoked.status_code == 503, revoked.text
+            assert held == f"agents:{created.json()['token']}\n"
+            assert down
+            assert kube.data()["http"] == "\n"
+            assert back in manager.metrics_text
+            assert kube_health().broken() == []
 
     def test_a_secret_recreated_empty_is_refilled_by_the_next_reconcile(
         self, client, app, admin_headers, orgs, tmp_path

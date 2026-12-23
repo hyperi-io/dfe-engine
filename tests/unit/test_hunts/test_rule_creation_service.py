@@ -8,7 +8,6 @@ import types
 import pytest
 
 from dfe_engine.hunts.rule_creation_service import (
-    AIAnalysisStub,
     CostEstimate,
     RuleCreateRequest,
     RuleCreationService,
@@ -570,51 +569,6 @@ class TestVolumePreview:
         assert ce.estimated_rows == 1000
         assert ce.window_minutes == 10
         assert ce.band == VolumeBand.UNMEASURED
-
-
-# -- AI analysis stub ----------------------------------------
-
-
-class TestAIAnalysisStub:
-    """Test AI context generation."""
-
-    def test_stub_populated(self, service):
-        result = service.create_rule(
-            RuleCreateRequest(
-                name="AI Test",
-                user_sql="SELECT * FROM db.tbl WHERE severity = 'high'",
-            ),
-            rule_id="ai1",
-        )
-        assert result.ai_context is not None
-        assert result.ai_context.rule_id == "ai1"
-        assert "severity" in result.ai_context.where_clause
-        assert result.ai_context.source_table == "tbl"
-        assert result.ai_context.source_db == "db"
-
-    def test_stub_without_sql(self, service):
-        result = service.create_rule(
-            RuleCreateRequest(
-                name="CEL Only",
-                cel_filter='x == "y"',
-            ),
-            rule_id="ai2",
-        )
-        assert result.ai_context is not None
-        assert result.ai_context.rule_id == "ai2"
-        assert result.ai_context.original_sql == ""
-
-    def test_stub_model_structure(self):
-        stub = AIAnalysisStub(
-            rule_id="test",
-            original_sql="SELECT 1",
-            clean_sql="SELECT 1",
-            where_clause="x = 1",
-            source_table="logs",
-            cost_estimate=CostEstimate(window_minutes=10),
-        )
-        assert stub.cost_estimate is not None
-        assert stub.cost_estimate.window_minutes == 10
 
 
 # -- Sanitize summary ---------------------------------------

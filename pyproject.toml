@@ -31,9 +31,6 @@ dependencies = [
     # LGPL-3.0: the one ClickHouse backend for pySigma.
     "pysigma-backend-clickhouse>=1.1.1",
     "tabulate>=0.10.0",
-    "pyparsing>=3.3.2",
-    "platformdirs>=4.13.0",
-    "psutil>=7.2.2",
     "dulwich>=1.2.7",
     "bcrypt>=5.0.0",
     "authlib>=1.9.4",

@@ -15,7 +15,7 @@ gitcrud metadata block rides on the stored file.
 import pytest
 
 from dfe_engine.gitcrud import GitCrud
-from dfe_engine.gitcrud.metadata import extract_metadata
+from dfe_engine.gitcrud.metadata import METADATA_KEY, ResourceMetadata
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.source.models import Source, SourceMatch, SourceView
 from dfe_engine.source.registry import (
@@ -63,7 +63,7 @@ class TestCrudBackedCrud:
     def test_stored_doc_carries_metadata_block(self, registry, crud):
         registry.save_source(_source())
         doc = yaml_load(crud.repo_path / "config" / "sources" / "filebeat.yaml")
-        meta = extract_metadata(doc)
+        meta = ResourceMetadata.model_validate(doc[METADATA_KEY])
         assert meta.description == "filebeat test source"
         assert meta.display_name == "Filebeat"
         # the metadata block does not break model round-trip (extra ignored)
@@ -116,15 +116,13 @@ class TestCrudBackedCrud:
         assert msg.startswith("source: delete filebeat")
         assert "(by kaz)" in msg
 
-    def test_versioned_doc_save_draft_refuses_self_managed_envelope(self, registry, crud):
-        """A sources doc carries semver version keys owned by the Source model -
-        VersionedDoc.save_draft must refuse it with the clear error instead of
-        writing a mixed draft/semver envelope."""
-        from dfe_engine.gitcrud.versioned import VersionedDoc
+    def test_the_version_list_refuses_a_self_managed_envelope(self, registry, crud):
+        """A sources doc carries semver version keys owned by the Source model."""
+        from dfe_engine.gitcrud.versioned import list_versions
 
         registry.save_source(_source())
         with pytest.raises(ValueError, match="self-managed"):
-            VersionedDoc(crud).save_draft("sources", "filebeat", {"x": 1}, actor="kaz")
+            list_versions(crud, "sources", "filebeat")
 
     def test_match_conflict_enforced_across_docs(self, registry):
         registry.save_source(_source("alpha", value="shared"))

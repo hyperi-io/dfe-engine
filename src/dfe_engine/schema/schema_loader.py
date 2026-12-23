@@ -865,16 +865,6 @@ class SchemaLoader:
 
         return errors
 
-    @staticmethod
-    def get_order_by_columns(columns: list[SchemaColumn]) -> list[str]:
-        """Extract ORDER BY columns sorted by their order field.
-
-        Returns column names where `order` is not None, sorted by order value.
-        """
-        ordered = [col for col in columns if col.order is not None]
-        ordered.sort(key=lambda c: c.order if c.order is not None else 0)
-        return [col.name for col in ordered]
-
     # -----------------------------------------------------------------
     # Internal
     # -----------------------------------------------------------------
