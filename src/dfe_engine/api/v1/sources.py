@@ -93,7 +93,7 @@ from dfe_engine.api.review import (
     set_review_headers,
 )
 from dfe_engine.api.v1.apps import commit_overlay, metrics_unavailable, remove_overlay
-from dfe_engine.api.write_turn import WRITE_TURN
+from dfe_engine.api.write_turn import WRITE_TURN, write_turn
 from dfe_engine.appmgmt import (
     LOADER_COMPILER,
     TRANSFORM_COMPILER,
@@ -172,6 +172,7 @@ from dfe_engine.source.registry import (
 )
 from dfe_engine.source.type_registry import LOW_CARDINALITY, Cardinality, fold_cardinality
 from dfe_engine.transport import SourceTransport
+from dfe_engine.yaml_utils import yaml_parse_scope
 
 router = APIRouter(prefix="/sources", tags=["Sources"], dependencies=[WRITE_TURN])
 
@@ -466,6 +467,7 @@ def _refuse_unknown_fetched_org(request: Request, body: SourceWriteRequest) -> N
     refuse_unknown_orgs(request, [org for org in named if org])
 
 
+@yaml_parse_scope()
 def reconcile_derived_apps(
     request: Request, user: Any, registry: Any, *, follows_review: MergedReview | None = None
 ) -> AppsSync:
@@ -638,18 +640,39 @@ async def _register_hyperdx_all_sources(*, database: str, request: Request) -> N
         logger.warning("HyperDX all_sources source not registered", **describe_http_error(exc=exc))
 
 
-async def _remove_hyperdx_source(request: Request, name: str) -> None:
-    """Drop the HyperDX source for a DFE source that is going away. Never raises."""
+async def _remove_hyperdx_source(request: Request, name: str) -> bool:
+    """Drop the HyperDX source for a DFE source that is going away. Never raises.
+
+    Returns False where HyperDX may still hold it, and True where it does not or
+    the deployment has no HyperDX.
+    """
     client = getattr(request.app.state, "hyperdx_client", None)
     if client is None:
-        return
+        return True
 
     from dfe_engine.hyperdx.sources import remove_source
 
     try:
-        await remove_source(client, name=name)
+        return await remove_source(client, name=name)
     except Exception as exc:
         logger.warning("HyperDX source not removed", source=name, error=str(exc))
+        return False
+
+
+async def _remove_deleted_hyperdx_source(request: Request, settings: Any, name: str) -> None:
+    """Drop the Search source of a source just deleted, marking it for a retry where that fails. Never raises.
+
+    :func:`retry_search_removals` reads the mark, and nothing runs it without a deploy repo.
+    """
+    if await _remove_hyperdx_source(request, name):
+        return
+    if getattr(request.app.state, "gitcrud", None) is None:
+        return
+    try:
+        store = SourceDeploymentStore.from_settings(settings)
+        await run_blocking(functools.partial(store.mark_search_removal, name))
+    except Exception as exc:
+        logger.warning("HyperDX source removal not marked for a retry", source=name, error=str(exc))
 
 
 def _resolve_source(name: str, registry: Any) -> Source:
@@ -2800,24 +2823,31 @@ async def _finish_merged_delete(
     store: SourceDeploymentStore,
     name: str,
     topics: list[str],
-) -> None:
-    """Take down what a held delete left once its review merged, as an unheld delete does."""
+) -> bool:
+    """Take down what a held delete left once its review merged, as an unheld delete does.
+
+    Returns False where HyperDX may still hold the source, which leaves a record of it for the next tick.
+    """
     removed, failed = await asyncio.to_thread(_remove_topics_named, name, topics, settings)
-    audit_resource_change(
-        _CONVERGE_ACTOR.user_id,
-        "source",
-        name,
-        "deleted",
-        details={
-            "topics_removed": removed,
-            "topics_failed": failed,
-            "follows_review": "merged delete",
-        },
-    )
-    await _remove_hyperdx_source(request, name)
+    search_removed = await _remove_hyperdx_source(request, name)
+    # A pass that only retries HyperDX destroys nothing, so it records nothing.
+    if removed or search_removed:
+        audit_resource_change(
+            _CONVERGE_ACTOR.user_id,
+            "source",
+            name,
+            "deleted",
+            details={
+                "topics_removed": removed,
+                "topics_failed": failed,
+                "follows_review": "merged delete",
+            },
+        )
     await _rebuild_all_sources(registry=registry, settings=settings, sources=[name])
     # Last, so a pass that fails above finds the source again on the next tick.
-    await run_blocking(functools.partial(store.delete_source_records, name))
+    forget = store.delete_source_records if search_removed else store.retire_source_records
+    await run_blocking(functools.partial(forget, name))
+    return search_removed
 
 
 async def converge_merged_deploys(app: Any) -> MergedDeploysPass:
@@ -2863,15 +2893,52 @@ async def converge_merged_deploys(app: Any) -> MergedDeploysPass:
     deletes = await run_blocking(functools.partial(merged_deletes, registry, store))
     for name, topics in deletes:
         try:
-            await _finish_merged_delete(request, registry, settings, store, name, topics)
+            finished = await _finish_merged_delete(request, registry, settings, store, name, topics)
         except Exception as exc:
             logger.warning("merged source delete not finished", source=name, error=str(exc))
             outcome.errors.append(f"{name} delete: {exc}")
+            continue
+        if not finished:
+            # Not an error: that backs the trigger off, which holds up every other merged deploy.
+            logger.warning("merged source delete waits on Search", source=name)
             continue
         logger.info("merged source delete finished", source=name, topics=topics)
         outcome.deleted.append(name)
     outcome.drift = await _converge_derived_drift(app, request, registry)
     return outcome
+
+
+@dataclass
+class SearchRemovalsPass:
+    """What one :func:`retry_search_removals` pass did.
+
+    ``errors`` stays empty: an error backs the trigger off, and a removal still pending waits for the next tick.
+    """
+
+    removed: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+
+async def retry_search_removals(app: Any) -> SearchRemovalsPass:
+    """Drop each Search source a delete marked as left behind, and do nothing else.
+
+    A source that has since taken the name keeps its Search source. Each removal
+    holds the write turn, so no request takes the name half way through.
+    """
+    done = SearchRemovalsPass()
+    registry = get_source_registry_optional()
+    if registry is None:
+        return done
+    store = SourceDeploymentStore.from_settings(app.state.settings)
+    request = Request({"type": "http", "method": "DELETE", "app": app, "headers": []})
+    for name in await run_blocking(store.pending_search_removals):
+        async with write_turn(request):
+            if not await run_blocking(functools.partial(registry.source_exists, name)):
+                if not await _remove_hyperdx_source(request, name):
+                    continue
+                done.removed.append(name)
+            await run_blocking(functools.partial(store.clear_search_removal, name))
+    return done
 
 
 async def _converge_derived_drift(app: Any, request: Request, registry: Any) -> list[str]:
@@ -3275,7 +3342,7 @@ def _apply_source_schema(
 
         # Only a dry run leaves ch unset, and a dry run has returned before this.
         if ch is not None:
-            fence_tables(ch._client, database=db)
+            fence_tables(ch._client, database=db, tables=[source.table_name], with_unfenced=True)
     except Exception as exc:
         logger.warning("Tenant fence not applied after deploying", source=name, error=str(exc))
 
@@ -3670,7 +3737,7 @@ async def delete_source(
         details={"topics_removed": topics_removed, "topics_failed": topics_failed},
     )
     apps = await run_blocking(functools.partial(reconcile_derived_apps, request, user, registry))
-    await _remove_hyperdx_source(request, name)
+    await _remove_deleted_hyperdx_source(request, settings, name)
     # The table stays in ClickHouse. Leaving the registry is what takes it out of all_sources.
     await _rebuild_all_sources(registry=registry, settings=settings, sources=[name])
     return SourceDeleteResponse(
@@ -3759,7 +3826,7 @@ async def bulk_action(
             await asyncio.to_thread(_remove_source_topics, source, settings)
         if body.action == "delete":
             for name in succeeded:
-                await _remove_hyperdx_source(request, name)
+                await _remove_deleted_hyperdx_source(request, settings, name)
             # Once for the batch: each rebuild reads the whole registry.
             await _rebuild_all_sources(registry=registry, settings=settings, sources=succeeded)
     return BulkActionResponse(

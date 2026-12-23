@@ -389,17 +389,26 @@ def valhalla_server():
     [
         ([], 1, "ok"),
         ([429], 2, "ok"),
-        ([429, 429], 3, "ok"),
-        ([429, 429, 429], 3, "429"),
+        ([429, 429, 429], 4, "ok"),
+        ([503], 2, "ok"),
+        ([429, 429, 429, 429], 4, "429"),
         ([401], 1, "401"),
     ],
-    ids=["no-429", "one-429", "two-429", "429-until-out-of-retries", "401-not-retried"],
+    ids=[
+        "no-429",
+        "one-429",
+        "three-429",
+        "one-503",
+        "429-until-out-of-retries",
+        "401-not-retried",
+    ],
 )
-async def test_valhalla_429_is_retried_by_the_engine_alone(
+async def test_valhalla_post_is_retried_on_429_and_5xx_but_not_on_a_refusal(
     valhalla_server, statuses, requests, outcome
 ):
-    """scalo replays only idempotent methods, so getsigma's POST gets one request per engine attempt."""
+    """getsigma only reads, so scalo replays its POST: `max_retries` retries after the first try."""
     import httpx
+    import stamina
 
     valhalla_server.statuses = list(statuses)
     base = f"http://127.0.0.1:{valhalla_server.server_port}"
@@ -407,12 +416,14 @@ async def test_valhalla_429_is_retried_by_the_engine_alone(
         _valhalla_config(demo=True, base_url=base, backoff_seconds=0, max_retries=3)
     )
 
-    if outcome == "ok":
-        assert {d.id for d in await provider.fetch()} == {_UUID_A}
-    else:
-        with pytest.raises(httpx.HTTPStatusError) as raised:
-            await provider.fetch()
-        assert raised.value.response.status_code == int(outcome)
+    # The suite caps every scalo client at one attempt. Cap=True keeps the client's own count.
+    with stamina.set_testing(True, attempts=100, cap=True):
+        if outcome == "ok":
+            assert {d.id for d in await provider.fetch()} == {_UUID_A}
+        else:
+            with pytest.raises(httpx.HTTPStatusError) as raised:
+                await provider.fetch()
+            assert raised.value.response.status_code == int(outcome)
     assert valhalla_server.requests == requests
 
 

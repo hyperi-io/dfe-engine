@@ -37,6 +37,10 @@ def _handler_for(*, api: LocalRefusingApi) -> type[BaseHTTPRequestHandler]:
             self.rfile.read(int(self.headers.get("Content-Length", "0")))
             self.do_GET()
 
+        def do_DELETE(self) -> None:
+            """Record and refuse as a GET does."""
+            self.do_GET()
+
         def log_message(self, format: str, *args: object) -> None:
             """Keep request logging out of the test output."""
 
@@ -44,7 +48,7 @@ def _handler_for(*, api: LocalRefusingApi) -> type[BaseHTTPRequestHandler]:
 
 
 class LocalRefusingApi:
-    """An identity provider API stand-in on 127.0.0.1 that answers every GET and POST with one refusal.
+    """An identity provider API stand-in on 127.0.0.1 that answers every GET, POST and DELETE with one refusal.
 
     ``status`` and ``body`` are the answer. ``paths`` records the path and query of
     each request as the client sent it.

@@ -15,10 +15,12 @@ source routes on.
 """
 
 import json
+import re
 from typing import Any
 
 import pytest
 from dfe_schemas.compat import load_compat_profile
+from pydantic import ValidationError
 from scalo.logger import logger
 from scalo.rules import CompileOptions
 from scalo.rules import RuleSet as ScaloRuleSet
@@ -420,6 +422,78 @@ class TestCompatProfiles:
         assert compiled.dropped == ("compat.regex-org",)
         assert _ids(compiled, "_org_id") == ["compat.regex-org", "default"]
         assert any("matches()" in warning for warning in compiled.warnings["compat.regex-org"])
+
+
+def _mutated(change) -> dict[str, Any]:
+    """The shipped legacy profile with *change* applied to its one version."""
+    doc = load_compat_profile(LEGACY)
+    change(doc["versions"]["1.0.0"])
+    return doc
+
+
+class TestProfileRowsAreChecked:
+    """A profile version the receiver's rule compile could never read is refused at load."""
+
+    @pytest.mark.parametrize(
+        ("change", "finding"),
+        [
+            pytest.param(
+                lambda v: v["rules"].append(dict(v["rules"][0])),
+                "ids are unique",
+                id="row-id-twice",
+            ),
+            pytest.param(
+                lambda v: v["rules"][0].update(when="true", match={"field": "a", "op": "exists"}),
+                "has both `match` and `when`",
+                id="match-and-when",
+            ),
+            pytest.param(
+                lambda v: v["rules"][0]["set"].update({"_org_id": {"value": "x"}}),
+                "a row sets exactly one",
+                id="two-targets",
+            ),
+            pytest.param(
+                lambda v: v.update(targets=["_source"], rules=[v["rules"][0], _org_row()]),
+                "is not one of the set's targets",
+                id="target-not-listed",
+            ),
+            pytest.param(
+                lambda v: v.update(targets=["_source", "_source"]),
+                "is listed twice",
+                id="target-twice",
+            ),
+            pytest.param(
+                lambda v: v["lookups"]["aliases"].update({"auth": ""}),
+                "empty text",
+                id="empty-lookup-value",
+            ),
+            pytest.param(
+                lambda v: v["rules"][0].update(id="Category.One"),
+                "lower-case words joined by hyphens",
+                id="row-id-not-hyphen-words",
+            ),
+            pytest.param(
+                lambda v: v.update(opt_in=["no-such-row"]),
+                "not listed",
+                id="opt-in-unknown-row",
+            ),
+            pytest.param(
+                lambda v: v.update(opt_in=["category", "category"]),
+                "twice",
+                id="opt-in-twice",
+            ),
+        ],
+    )
+    def test_a_malformed_version_is_refused(self, change, finding):
+        with pytest.raises(ValidationError, match=re.escape(finding)):
+            CompatProfile.model_validate(_mutated(change))
+
+    def test_the_shipped_profiles_load(self):
+        assert {_shipped(LEGACY).id, _shipped(ELASTIC).id} == {LEGACY, ELASTIC}
+
+
+def _org_row() -> dict[str, Any]:
+    return {"id": "org", "set": {"_org_id": {"from": "org_id"}}}
 
 
 # ---------------------------------------------------------------------------

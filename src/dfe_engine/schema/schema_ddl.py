@@ -232,6 +232,11 @@ class DDLGenerator:
         self._platform = platform
         self._tables = tables or table_ddl(platform)
 
+    @property
+    def renderer(self) -> TableDDL:
+        """The dfe-schemas renderer the column types come from, replaced after a reseed."""
+        return self._tables
+
     # -- CREATE TABLE ------------------------------------------------
 
     def generate_create_table(

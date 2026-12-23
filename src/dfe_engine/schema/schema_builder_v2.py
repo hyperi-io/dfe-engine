@@ -13,6 +13,8 @@ Usage:
     print(result.create_table_ddl)
 """
 
+import hashlib
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,6 +28,7 @@ from dfe_engine.schema.schema_loader import (
     SchemaLoader,
     SchemaLoadError,
     profile_file_stem,
+    profile_schema_path,
     resolve_schema_yaml_path,
 )
 from dfe_engine.source.models import (
@@ -39,11 +42,48 @@ from dfe_engine.source.models import (
 from dfe_engine.source.type_registry import TypeRegistry
 
 if TYPE_CHECKING:
+    from dfe_schemas.render import TableDDL
+
     from dfe_engine.fieldmap.registry import FieldMapRegistry
 
 
 class SchemaBuildError(Exception):
     """Error during schema build."""
+
+
+type ColumnShape = tuple[str, str, str | None, str | None]
+
+# One entry per source name: the renderer and a digest of the other inputs, then the columns.
+_column_builds: dict[str, tuple[TableDDL, str, tuple[ColumnShape, ...]]] = {}
+# Per schema file: a digest of the bytes read and the ``current`` they declare.
+_current_versions: dict[Path, tuple[bytes, str | None]] = {}
+
+
+def forget_column_builds(*, keep: Collection[str]) -> None:
+    """Drop the kept columns of every source not named in *keep*."""
+    for name in list(_column_builds):
+        if name not in keep:
+            _column_builds.pop(name, None)
+
+
+def _current_version(path: Path) -> str | None:
+    """A schema file's ``current``, parsed again only once its bytes change.
+
+    Raises:
+        SchemaLoadError: The file does not load.
+    """
+    try:
+        digest = hashlib.sha256(path.read_bytes()).digest()
+    except OSError:
+        digest = None
+    kept = _current_versions.get(path)
+    if kept is not None and kept[0] == digest:
+        return kept[1]
+    current = SchemaLoader.load_version_metadata(path).get("current")
+    found = str(current) if current else None
+    if digest is not None:
+        _current_versions[path] = (digest, found)
+    return found
 
 
 def _authored_header_profile(
@@ -254,13 +294,49 @@ class SchemaBuilderV2:
 
         ``(name, type, default kind, comment)`` per column, from the columns and the
         DDL generator the build itself uses, so they match the table it creates.
+        The columns are kept per source and built again once anything they are
+        built from changes.
 
         Raises:
             SchemaBuildError: The version is not defined, or its schemas do not load.
             TypeRegistryError: A column's type is not in the registry.
         """
+        snap = source.versions.get(source_version)
+        key = None if snap is None else self._column_key(snap)
+        renderer = self._ddl_gen.renderer
+        kept = _column_builds.get(source.source)
+        if kept is not None and kept[0] is renderer and kept[1] == key:
+            return list(kept[2])
         columns = self.load_columns_for_source_version(source, source_version=source_version)
-        return [(col.name, *self._ddl_gen.column_shape(col)) for col in columns]
+        shapes = [(col.name, *self._ddl_gen.column_shape(col)) for col in columns]
+        if key is not None:
+            _column_builds[source.source] = (renderer, key, tuple(shapes))
+        return shapes
+
+    def _column_key(self, snap: SourceVersion) -> str | None:
+        """A digest of a snapshot's column inputs bar the renderer, None where one does not read.
+
+        The files are resolved on every call, so a new one that takes precedence counts.
+        """
+        schema_cfg = snap.effective_schema()
+        header = _authored_header_profile(
+            snap,
+            default_type=self._default_header_type,
+            default_version=self._default_header_version or None,
+        )
+        try:
+            paths = [] if header is None else [profile_schema_path(header[0])]
+            if schema_cfg.meta_schema:
+                paths.append(self.resolve_meta_path(schema_cfg.meta_schema))
+            if schema_cfg.derived_schema:
+                paths.append(self.resolve_derived_path(schema_cfg.derived_schema))
+            if schema_cfg.additional_fields:
+                paths.append(self._resolve_path(schema_cfg.additional_fields))
+            files = [(str(path), hashlib.sha256(path.read_bytes()).hexdigest()) for path in paths]
+        except SchemaLoadError, OSError:
+            return None
+        inputs = (schema_cfg.model_dump_json(), header, self._registry.fingerprint, files)
+        return hashlib.sha256(repr(inputs).encode("utf-8")).hexdigest()
 
     @staticmethod
     def version_snapshot_has_schema_files(snap: SourceVersion) -> bool:
@@ -437,9 +513,7 @@ class SchemaBuilderV2:
             return None
         if schema_cfg.meta_schema_version:
             return schema_cfg.meta_schema_version
-        meta_path = self.resolve_meta_path(schema_cfg.meta_schema)
-        current = SchemaLoader.load_version_metadata(meta_path).get("current")
-        return str(current) if current else None
+        return _current_version(self.resolve_meta_path(schema_cfg.meta_schema))
 
     def effective_derived_schema_version(self, snap: SourceVersion) -> str | None:
         """The derived-schema version a snapshot's table is built from.
@@ -456,9 +530,7 @@ class SchemaBuilderV2:
             return None
         if schema_cfg.derived_schema_version:
             return schema_cfg.derived_schema_version
-        derived_path = self.resolve_derived_path(schema_cfg.derived_schema)
-        current = SchemaLoader.load_version_metadata(derived_path).get("current")
-        return str(current) if current else None
+        return _current_version(self.resolve_derived_path(schema_cfg.derived_schema))
 
     def _resolve_path(self, path_str: str) -> Path:
         """Resolve a schema file path (relative to schemas_base_dir or absolute)."""

@@ -24,16 +24,15 @@ Contract (github.com/NextronSystems/valhallaAPI): POST
 `https://valhalla.nextron-systems.com/api/v1/getsigma` with form fields
 `apikey` + `format=json`. The public DEMO key (64 '1' chars) returns the public
 SigmaHQ set. Valhalla is AGGRESSIVELY rate-limited (bulk abuse -> bans), so this
-backs off on 429 and the config's poll_interval_seconds is the caller's budget.
+retries a 429 and the config's poll_interval_seconds is the caller's budget.
 There is no server-side "modified since" filter, so incremental is done
 client-side (`modified >= since`) - the store's upsert skips the unchanged rest.
 """
 
-import asyncio
 from datetime import datetime
 from typing import Any, override
 
-from scalo.logger import logger
+from scalo.http import AsyncHttpClient
 
 from dfe_engine.outbound_tls import PUBLIC_SAAS
 
@@ -49,21 +48,9 @@ from .base import (
 _DEMO_KEY = "1" * 64  # public demo key: returns the public rule set (no subscription)
 _DEFAULT_BASE = "https://valhalla.nextron-systems.com"
 _GETSIGMA_PATH = "/api/v1/getsigma"
-
-
-def _retry_after_seconds(response: Any) -> float | None:
-    """Seconds to wait from a 429's ``Retry-After`` header, or None to fall back.
-
-    Handles the delta-seconds form (the common API case). The HTTP-date form is
-    rarer and left to the caller's linear backoff (returns None).
-    """
-    raw = response.headers.get("Retry-After")
-    if not raw:
-        return None
-    try:
-        return max(0.0, float(raw))
-    except ValueError:
-        return None
+# The longest wait between retries, a Retry-After included, so a rate-limited feed
+# cannot park the sync task.
+_DEFAULT_MAX_RETRY_INTERVAL = 30.0
 
 
 class ValhallaProvider(SigmaProvider):
@@ -77,8 +64,10 @@ class ValhallaProvider(SigmaProvider):
     def __init__(self, config: ProviderConfig, *, secrets=None):
         super().__init__(config, secrets=secrets)
         self._base = str(config.options.get("base_url", _DEFAULT_BASE)).rstrip("/")
-        self._max_retries = int(config.options.get("max_retries", 3))
-        self._backoff_seconds = float(config.options.get("backoff_seconds", 2.0))
+        self._retries = int(config.options.get("max_retries", 3))
+        self._max_retry_interval = float(
+            config.options.get("backoff_seconds", _DEFAULT_MAX_RETRY_INTERVAL)
+        )
 
     def _api_key(self) -> str:
         """The configured api_key secret, else the public demo key.
@@ -113,38 +102,20 @@ class ValhallaProvider(SigmaProvider):
     async def _fetch_raw(self) -> list[dict[str, Any]]:
         """POST getsigma. Return the raw rule dicts. Network call.
 
-        scalo replays only idempotent methods, so this POST gets no scalo retries on a
-        429, a 5xx or a transport error. The 429/Retry-After loop here is the only retry,
-        and it honours Retry-After uncapped where scalo caps its own wait at 30 s. A
-        non-429 error, a bad apikey's 401 included, surfaces at once.
+        The POST only reads, so the client retries it on a 408, 429, 5xx or transport
+        error, waiting the feed's Retry-After (at most ``backoff_seconds``) or a
+        jittered doubling. Any other error, a bad apikey's 401 included, surfaces at once.
         """
-        import httpx
-        from scalo.http import AsyncHttpClient
-
-        apikey = self._api_key()
-        payload = {"apikey": apikey, "format": "json"}
+        payload = {"apikey": self._api_key(), "format": "json"}
         async with AsyncHttpClient(
-            base_url=self._base, **PUBLIC_SAAS.http_kwargs(self._base)
+            base_url=self._base,
+            retries=self._retries,
+            retry_non_idempotent=True,
+            max_retry_interval=self._max_retry_interval,
+            **PUBLIC_SAAS.http_kwargs(self._base),
         ) as client:
-            for attempt in range(1, self._max_retries + 1):
-                try:
-                    resp = await client.post(_GETSIGMA_PATH, data=payload)
-                except httpx.HTTPStatusError as exc:
-                    if exc.response.status_code != 429 or attempt >= self._max_retries:
-                        raise  # non-429 4xx (real error) or out of 429 retries
-                    delay = _retry_after_seconds(exc.response) or self._backoff_seconds * attempt
-                    logger.warning(
-                        "valhalla rate-limited (429); backing off",
-                        provider=self.name,
-                        attempt=attempt,
-                        delay_seconds=delay,
-                    )
-                    await asyncio.sleep(delay)
-                    continue
-                return self._extract_rules(resp.json())
-        raise RuntimeError(
-            f"valhalla provider {self.name!r}: exhausted {self._max_retries} retries on 429"
-        )
+            resp = await client.post(_GETSIGMA_PATH, data=payload)
+        return self._extract_rules(resp.json())
 
     @override
     async def fetch(self, since: datetime | None = None) -> list[SigmaRuleDoc]:
