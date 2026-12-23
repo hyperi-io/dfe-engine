@@ -33,7 +33,7 @@ The committed `uv.lock` is the PyPI pin, with the floors at the pinned version. 
 ## Where each repo stands
 
 - dfe-engine: `uv.lock` is fully hash-pinned, and both Dockerfile base images
-  are `tag@sha256` (`BUILDER_IMAGE` and the runtime `FROM` in `Dockerfile`).
+  are `tag@sha256` (the `BASE_IMAGE` default and the uv `COPY --from` in `Dockerfile`).
 - dfe-docker: every image, the third-party services (ClickHouse, Kafka,
   Redpanda, Kafbat) included, takes the `tag@sha256` that
   `make stack VERSION=X.Y.Z` writes from the DFE stack's version file, and

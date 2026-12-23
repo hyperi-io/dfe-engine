@@ -3,7 +3,7 @@
   "extends": ["github>hyperi-io/renovate-config"],
   "customManagers": [
     {
-      "description": "The deployment contract carries the runtime base image as a literal that tests/unit/test_deployment/test_contract.py requires to match the Dockerfile's runtime FROM. No built-in manager reads it, so without this a base-image digest PR changes only the Dockerfile and fails that test.",
+      "description": "The deployment contract carries the base image as a literal that tests/unit/test_deployment/test_contract.py requires to match the Dockerfile's BASE_IMAGE default. No built-in manager reads it, so without this a base-image digest PR changes only the Dockerfile and fails that test.",
       "customType": "regex",
       "managerFilePatterns": ["/(^|/)src/dfe_engine/deployment_contract\\.py$/"],
       "matchStrings": [
@@ -14,10 +14,10 @@
   ],
   "packageRules": [
     {
-      "description": "The Dockerfile's runtime FROM and the deployment contract's base_image must move together, or the contract drift test fails, so one PR carries both.",
+      "description": "The Dockerfile's BASE_IMAGE default and the deployment contract's base_image must move together, or the contract drift test fails, so one PR carries both.",
       "matchDatasources": ["docker"],
-      "matchDepNames": ["python"],
-      "groupName": "python base image"
+      "matchDepNames": ["ubuntu"],
+      "groupName": "ubuntu base image"
     },
     {
       "description": "Held below 2.0 until after GA: their next majors change behaviour the engine relies on. Updates inside the held line, security fixes included, still arrive. The reason for each hold sits beside its dependency in pyproject.toml.",
