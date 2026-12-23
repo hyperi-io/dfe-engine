@@ -177,7 +177,6 @@ columns = SchemaLoader.apply_derived_schema(columns, "derived/beats/filebeat_aut
 columns = SchemaLoader.apply_additional_fields(columns, "additional.yaml")
 full = SchemaLoader.compose(profile, columns)
 errors = SchemaLoader.validate_columns(full, TypeRegistry.default())
-order_cols = SchemaLoader.get_order_by_columns(full)
 meta = SchemaLoader.load_version_metadata("meta/syslog.yaml")
 ```
 
