@@ -52,8 +52,8 @@ from dfe_engine.gitcrud import (
     ResourceNotFoundError,
     UnknownResourceClassError,
     VersionConflictError,
-    VersionedDoc,
     get_path,
+    list_versions,
     set_path,
 )
 from dfe_engine.gitcrud.commit_policy import (
@@ -512,7 +512,7 @@ def log_cmd(
 @_friendly
 def versions_cmd(cls: str, name: str, repo: Repo = None) -> None:
     """List published versions of a versioned resource (e.g. ch_tiers)."""
-    versions = VersionedDoc(_build_crud(repo)).list_versions(cls, name)
+    versions = list_versions(_build_crud(repo), cls, name)
     if not versions:
         typer.echo("(no published versions)")
         return
@@ -793,13 +793,12 @@ def restore_cmd(
 ) -> None:
     """Roll a versioned resource back to an earlier published version.
 
-    Mirrors VersionedDoc.rollback (point ``current`` at the version, keeping the
-    immutable version envelope intact) but writes a BREAK-GLASS-marked commit -
-    rollback itself would emit an ordinary conforming commit with no reason trailer.
+    Points ``current`` at the version and keeps the immutable version envelope intact,
+    in a BREAK-GLASS-marked commit that carries the reason trailer.
     """
     crud = _build_crud(repo)
     actor = _resolve_actor(actor)
-    versions = VersionedDoc(crud).list_versions(cls, name)  # ValueError if not versioned
+    versions = list_versions(crud, cls, name)  # ValueError if not versioned
     if version not in versions:
         fail(f"{cls}/{name}: no version {version} (have {versions})")
     before = crud.get(cls, name)

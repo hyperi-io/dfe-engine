@@ -16,7 +16,6 @@ from dfe_engine.settings import (
     SecretsSettings,
     TlsExceptionSettings,
     backing_from_environment,
-    load_clickhouse_settings,
     load_settings,
     reset_settings,
 )
@@ -102,10 +101,9 @@ def test_tags_that_are_not_a_string_map_refuse_to_load(monkeypatch, fresh_settin
     ],
 )
 def test_a_bad_secrets_value_leaves_the_narrow_loads_working(monkeypatch, name, value):
-    """dfe-schema reads only ClickHouse settings, so a secrets typo must not stop it."""
+    """The backing-service read takes no secrets setting, so a secrets typo must not stop it."""
     monkeypatch.setenv(name, value)
 
-    assert load_clickhouse_settings().host
     backing_from_environment()
 
 

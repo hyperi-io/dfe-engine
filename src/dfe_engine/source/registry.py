@@ -321,8 +321,6 @@ class SourceRegistry:
     conflicts) and change callbacks.
     """
 
-    _instance: SourceRegistry | None = None
-
     def __init__(
         self,
         sources_directory: str | Path | None = None,
@@ -366,33 +364,6 @@ class SourceRegistry:
             writable=writable,
         )
         self._store.start()
-
-    @classmethod
-    def get_instance(
-        cls,
-        sources_directory: str | Path | None = None,
-        writable: bool | None = None,
-        refresh_interval: int = 30,
-    ) -> SourceRegistry:
-        """Get singleton registry instance."""
-        if cls._instance is None:
-            if sources_directory is None:
-                raise SourceRegistryError(
-                    "sources_directory is required on first call to get_instance()"
-                )
-            cls._instance = SourceRegistry(
-                sources_directory=sources_directory,
-                writable=writable,
-                refresh_interval=refresh_interval,
-            )
-        return cls._instance
-
-    @classmethod
-    def reset_instance(cls) -> None:
-        """Reset singleton (for testing)."""
-        if cls._instance:
-            cls._instance.close()
-        cls._instance = None
 
     # -----------------------------------------------------------------
     # Backend primitives (gitcrud vs DirectoryConfigStore)
@@ -1353,25 +1324,6 @@ class SourceRegistry:
         refusal = appconfig.shared_refusal(self._crud, app.descriptor, source.source, doc, settings)
         if refusal:
             raise SourceValidationError(refusal)
-
-    # -----------------------------------------------------------------
-    # Change Callbacks
-    # -----------------------------------------------------------------
-
-    def on_change(self, source_name: str, callback: Any) -> None:
-        """Register a callback for when a source config changes.
-
-        Args:
-            source_name: The _source label.
-            callback: Function called with (table_name, data) on change.
-
-        No-op on the gitcrud backend: the engine is the only writer there, so
-        there is no background poller to observe out-of-band edits.
-        """
-        if self._crud is not None:
-            logger.debug("on_change is a no-op on the gitcrud sources backend")
-            return
-        self._require_store().on_change(source_name, callback)
 
     # -----------------------------------------------------------------
     # Built-in Sources

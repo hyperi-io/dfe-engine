@@ -130,10 +130,6 @@ class CommitContext:
     trailers_extra: dict[str, str] = field(default_factory=dict)
 
 
-def _is_ascii(text: str) -> bool:
-    return all(ord(c) < 128 for c in text)
-
-
 def fit_subject(ctype: str, scope: str, summary: str) -> str:
     """A ``type(scope): summary`` subject trimmed to fit ``SUBJECT_MAX``.
 
@@ -199,7 +195,7 @@ def with_actor(message: str, actor: str) -> str:
 
 def validate_subject(subject: str) -> None:
     """ASCII-only, single-line, <=50 chars, an allowed type prefix."""
-    if not _is_ascii(subject):
+    if not subject.isascii():
         raise CommitPolicyError(f"non-ASCII subject: {subject!r}")
     # A newline in the subject would split into the commit body and could forge
     # DFE-* audit trailers -- reject CR/LF outright.

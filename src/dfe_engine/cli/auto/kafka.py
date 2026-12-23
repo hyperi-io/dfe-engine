@@ -45,25 +45,7 @@ import tempfile
 from typing import Annotated, Literal
 
 import typer
-
-from dfe_engine.cli.auto.exit import fail
-
-
-def _emitters():
-    """Lazy-import the scalo tool-config emitters, which need scalo's ``kafka`` extra.
-
-    Without it this fails with a clean, actionable error rather than an ImportError traceback.
-    """
-    try:
-        from scalo.kafka.toolconfig import (
-            Connection,
-            emit_kafbat_cluster,
-            emit_kcat,
-            emit_librdkafka_properties,
-        )
-    except ImportError as exc:
-        fail(f"dfe kafka client-config needs scalo.kafka.toolconfig ({exc}): install scalo[kafka].")
-    return Connection, emit_librdkafka_properties, emit_kcat, emit_kafbat_cluster
+from scalo.kafka.toolconfig import Connection, emit_kafbat_cluster, emit_kcat
 
 
 def _write_600(body: str, path: str) -> str:
@@ -119,8 +101,7 @@ def client_config(
     username = username if username is not None else ks.sasl_username
     password = password if password is not None else ks.sasl_password
 
-    conn_cls, _, emit_kcat, emit_kafbat = _emitters()
-    conn = conn_cls(
+    conn = Connection(
         bootstrap_servers=bootstrap,
         username=username or "",
         password=password or "",
@@ -129,7 +110,7 @@ def client_config(
 
     if tool == "kafbat":
         # kafbat-ui cluster config (a dict) - JSON, for pasting into a clusters list.
-        typer.echo(json.dumps(emit_kafbat(provider, conn), indent=2))
+        typer.echo(json.dumps(emit_kafbat_cluster(provider, conn), indent=2))
         return
 
     body = emit_kcat(provider, conn)  # kcat + properties are the same librdkafka body

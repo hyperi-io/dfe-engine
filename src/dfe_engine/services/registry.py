@@ -385,17 +385,6 @@ class ServiceConfigRegistry:
             return ValidationResult(valid=False, errors=[str(exc)])
         return judge_config(found, config_data)
 
-    def on_change(self, service: str, instance: str, callback) -> None:
-        """Register a callback for when a service config changes.
-
-        Args:
-            service: Service name
-            instance: Deployment instance name
-            callback: Function called with (table_name, data) on change
-        """
-        table = self._table_name(service, instance)
-        self._store.on_change(table, callback)
-
     # -------------------------------------------------------------------------
     # Seed Defaults
     # -------------------------------------------------------------------------

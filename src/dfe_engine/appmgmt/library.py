@@ -25,12 +25,11 @@ Three things are deliberately separate:
   back by name instead of by number. Repointing a tag is its own operation, never
   a side effect of publishing.
 
-The versioning envelope is ``VersionedDoc``'s - ``{current, deployed, status,
+The versioning envelope is ``gitcrud.versioned``'s - ``{current, deployed, status,
 draft, versions}`` with monotonic integer versions and immutable published
 snapshots. These functions are pure document operations over that envelope so the
-router can commit the result through the governed write path; ``VersionedDoc``'s
-own writers commit straight to the repo, which would bypass the protected-var
-policy, review routing and audit every other mutation goes through.
+router can commit the result through the governed write path, which carries the
+protected-var policy, review routing and audit every other mutation goes through.
 
 An artefact is a gitcrud BUNDLE: a manifest describing the series, and the content
 itself as real files beside it, one per version plus a copy of the marked one::

@@ -28,7 +28,7 @@ from .registry import (
     UnknownResourceClassError,
     default_registry,
 )
-from .versioned import VersionConflictError, VersionedDoc
+from .versioned import VersionConflictError, list_versions
 
 __all__ = [
     "ConcurrencyConflictError",
@@ -40,7 +40,7 @@ __all__ = [
     "UnknownResourceClassError",
     "UnsafePathError",
     "VersionConflictError",
-    "VersionedDoc",
+    "list_versions",
     "default_registry",
     "del_path",
     "flatten",
