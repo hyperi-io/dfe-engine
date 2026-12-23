@@ -36,6 +36,7 @@ from scalo.resilience import ReconnectingResilience, ResilienceConfig, ServiceUn
 
 from ..settings import get_settings
 from .attribution import merge_log_comment
+from .client_settings import JSON_DATES_AS_TEXT
 from .errors import is_connection_error, is_retryable_error
 from .statements import split_statements
 from .tls import release_pool, resolve_clickhouse_tls
@@ -491,6 +492,7 @@ class ClickHouseManager:
                 # One client serves every worker thread, and the ClickHouse server
                 # refuses a second query in flight on one session (SESSION_IS_LOCKED).
                 "autogenerate_session_id": False,
+                "settings": dict(JSON_DATES_AS_TEXT),
             }
 
             # Add authentication if provided
