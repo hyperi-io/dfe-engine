@@ -78,6 +78,7 @@ from dfe_engine.gitcrud.table_defaults import (
 )
 from dfe_engine.gitcrud.table_defaults import resolve as resolve_defaults
 from dfe_engine.gitops.pins import UI_COMPONENT, component_overrides, load_pins, stack_version
+from dfe_engine.kube_health import kube_health
 from dfe_engine.orgs.home import HomeOrgStore
 from dfe_engine.schema.applier import LiveTable, SchemaApplyError, live_tables
 from dfe_engine.schema.core_schema import landing_table_name
@@ -304,23 +305,30 @@ class DeploymentResponse(BaseModel):
 
 
 class DegradedCondition(BaseModel):
-    """One condition the engine keeps serving through, with the old content in place."""
+    """One condition the engine keeps serving through."""
 
-    kind: Literal["yaml_write"] = Field(
-        description="yaml_write: a write was refused and its target kept the content it had."
-    )
-    target: str = Field(
-        description="The file path, or deploy-repo:<path> for a file in the deploy repo."
-    )
-    reason: Literal["dump", "verify"] = Field(
+    kind: Literal["yaml_write", "kubernetes_api"] = Field(
         description=(
-            "dump: turning the data into YAML failed. verify: the YAML produced does "
-            "not read back as the data."
+            "yaml_write: a write was refused and its target kept the content it had. "
+            "kubernetes_api: the last Kubernetes API call for the target failed."
         )
     )
-    error: str = Field(description="The exception type behind the refusal.")
+    target: str = Field(
+        description=(
+            "For yaml_write the file path, or deploy-repo:<path> for a file in the deploy "
+            "repo. For kubernetes_api what the call was for: bearer_token_mirror, "
+            "alert_destination_mirror or argo_applications."
+        )
+    )
+    reason: Literal["dump", "verify", "call_failed"] = Field(
+        description=(
+            "dump: turning the data into YAML failed. verify: the YAML produced does "
+            "not read back as the data. call_failed: the API did not answer, or refused."
+        )
+    )
+    error: str = Field(description="The exception type behind the condition.")
     since: str = Field(
-        description="RFC 3339 time of the first refusal since the target last wrote cleanly."
+        description="RFC 3339 time of the first failure since the target last succeeded."
     )
 
 
@@ -332,7 +340,7 @@ class SystemStatusResponse(BaseModel):
     )
     degraded: list[DegradedCondition] = Field(
         default_factory=list,
-        description="Each condition, cleared when its target next writes cleanly.",
+        description="Each condition, cleared when its target next succeeds.",
     )
 
 
@@ -485,7 +493,8 @@ async def get_system_status(user: CurrentUser) -> SystemStatusResponse:
     """Conditions that leave the engine degraded while it keeps serving.
 
     A refused YAML write keeps the old file or the old deploy-repo content, so reads
-    stay correct and readiness is not failed. This is where the refusal shows.
+    stay correct. A failed Kubernetes API call stops one feature, such as a revoked
+    ingest token reaching the receiver. Neither fails readiness, so both show here.
     """
     degraded = [
         DegradedCondition(
@@ -496,6 +505,16 @@ async def get_system_status(user: CurrentUser) -> SystemStatusResponse:
             since=entry.since,
         )
         for entry in write_health().degraded()
+    ]
+    degraded += [
+        DegradedCondition(
+            kind="kubernetes_api",
+            target=entry.use,
+            reason="call_failed",
+            error=entry.error,
+            since=entry.since,
+        )
+        for entry in kube_health().broken()
     ]
     return SystemStatusResponse(status="degraded" if degraded else "ok", degraded=degraded)
 

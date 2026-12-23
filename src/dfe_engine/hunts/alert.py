@@ -48,6 +48,7 @@ from scalo.expression import (
 from scalo.logger import logger
 from scalo.secrets import SecretsError, SecretsManager
 
+from dfe_engine.kube_health import kube_health
 from dfe_engine.names import MAX_NAME_LENGTH, VALID_NAME
 from dfe_engine.outbound_url import confine_apprise_url
 from dfe_engine.secrets import MIRROR_PROVIDER, DfeSecrets, mirror_put, mirror_remove
@@ -278,13 +279,15 @@ class AlertDestinationRegistry:
         if self._mirror is None:
             return []
         changed = []
+        # Read first, so a backend that refuses is not counted against the Kubernetes API.
         wanted = {d.name: _secret_value(d) for d in self.list()}
-        for name, value in wanted.items():
-            if mirror_put(self._mirror, name, value.encode("utf-8")):
-                changed.append(name)
-        for key in self._mirror.list_sync(provider=MIRROR_PROVIDER):
-            if key not in wanted and mirror_remove(self._mirror, key):
-                changed.append(key)
+        with kube_health().calling("alert_destination_mirror"):
+            for name, value in wanted.items():
+                if mirror_put(self._mirror, name, value.encode("utf-8")):
+                    changed.append(name)
+            for key in self._mirror.list_sync(provider=MIRROR_PROVIDER):
+                if key not in wanted and mirror_remove(self._mirror, key):
+                    changed.append(key)
         if changed:
             logger.info("alert destinations brought into step in the mirror Secret", keys=changed)
         return sorted(changed)

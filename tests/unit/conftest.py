@@ -12,6 +12,7 @@ import pytest
 from scalo.logger import logger
 
 from dfe_engine.governance.ch.trigger import WORKER_THREAD_NAME
+from dfe_engine.kube_health import KubeMetrics, kube_health
 from dfe_engine.yaml_health import YamlWriteMetrics, write_health
 
 # bcrypt's own floor -- gensalt() accepts 4-31, so this is not an arbitrary
@@ -68,6 +69,22 @@ def _forget_refused_writes() -> None:
     health.bind(YamlWriteMetrics())
     for entry in health.degraded():
         health.written(entry.target)
+
+
+def _forget_broken_kube_uses() -> None:
+    health = kube_health()
+    health.bind(KubeMetrics())
+    health.on_failed(None)
+    for entry in health.broken():
+        health.worked(entry.use)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_kube_health():
+    """Start and end every test with no failed Kubernetes API call recorded and no gauge bound."""
+    _forget_broken_kube_uses()
+    yield
+    _forget_broken_kube_uses()
 
 
 @pytest.fixture(autouse=True)
