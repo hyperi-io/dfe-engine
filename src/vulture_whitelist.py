@@ -61,7 +61,7 @@ _.existing_schema, _.explain_duration_ms, _.field_mappings, _.has_transform, _.h
 _.hyperdx_source_error, _.hyperdx_source_teams, _.hyperdx_team_api_key_env
 _.inherits, _.initial_setup, _.last_completed_at, _.last_login_at, _.linked_at, _.match_ratio
 _.matched_searchable, _.module_name, _.next_cursor, _.number, _.oidc_providers, _.parser_config
-_.pending_steps, _.placeholder, _.poll_interval_seconds, _.previous_deployed_versions, _.principal
+_.telemetry_unavailable, _.pending_steps, _.placeholder, _.poll_interval_seconds, _.previous_deployed_versions, _.principal
 _.projected_per_day, _.proposed_columns, _.proposed_indices, _.proposed_query, _.proposed_schema
 _.rationale, _.requested_limit, _.rows_in_window, _.secret_ref, _.step_details, _.topics_ensured
 _.total_count, _.total_estimated_cost, _.total_estimated_rows, _.trace_id
