@@ -188,12 +188,15 @@ class HyperDXClient:
         """Remove one DFE source from every team holding it.
 
         Returns:
-            ``{"name", "removed"}`` by team name, or None on failure.
+            ``{"name", "removed"}`` by team name, empty where the fork says for good
+            that it holds no engine source of that name, or None on failure.
         """
         data = await self._request(
             "delete",
             f"/dfe/sources/{name}",
             op="delete_dfe_source",
+            # 400 is a name its routes reject and 409 one that is not the engine's, so a repeat is refused too.
+            nothing_held_on=(400, 409),
             source=name,
         )
         return data if isinstance(data, dict) else None
@@ -214,13 +217,15 @@ class HyperDXClient:
         *,
         json_body: dict[str, Any] | None = None,
         op: str,
+        nothing_held_on: tuple[int, ...] = (),
         **log_fields: object,
     ) -> Any | None:
         """One non-fatal HTTP round trip, or None when it fails.
 
         Only a failure that says HyperDX is unreachable (see ``_is_unreachable``) counts
         against the breaker. A 4xx, an unreadable body or a token the engine could not
-        mint fails the one call and leaves the breaker closed.
+        mint fails the one call and leaves the breaker closed. A status in
+        ``nothing_held_on`` is logged and answered as an empty result, not None.
         """
         if not self._breaker.try_acquire_probe():
             logger.warning("HyperDX unreachable, skipping call", op=op, **log_fields)
@@ -253,6 +258,8 @@ class HyperDXClient:
             logger.warning(
                 "HyperDX call failed (non-fatal)", op=op, **describe_http_error(exc), **log_fields
             )
+            if isinstance(exc, httpx.HTTPStatusError):
+                return {} if exc.response.status_code in nothing_held_on else None
             return None
         except BaseException:
             # A cancelled probe never reports, and a HALF_OPEN breaker rejects every call

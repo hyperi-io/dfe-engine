@@ -773,27 +773,28 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     )
 
     # Production+team holds a source deploy until its review merges, and main is read
-    # here on a timer for the ones that have.
+    # here on a timer for the ones that have. Elsewhere no write is held, and the timer
+    # only retries the Search removals a delete left behind.
     from dfe_engine.gitcrud.auto_merge import gate
 
-    if gitcrud is not None and not gate(settings.env, settings.gitops.mode)[0]:
-        from dfe_engine.api.v1.sources import converge_merged_deploys
+    if gitcrud is not None:
+        from dfe_engine.api.v1.sources import converge_merged_deploys, retry_search_removals
         from dfe_engine.governance.ch.trigger import request_every
 
         loop = asyncio.get_running_loop()
+        held = not gate(settings.env, settings.gitops.mode)[0]
+        timed_pass = converge_merged_deploys if held else retry_search_removals
 
-        def converge_merged_now() -> Any:
-            # On the app's loop, which owns the HyperDX client the deploy writes through.
-            return asyncio.run_coroutine_threadsafe(converge_merged_deploys(app), loop).result()
+        def run_timed_pass() -> Any:
+            # On the app's loop, which owns the HyperDX client both passes write through.
+            return asyncio.run_coroutine_threadsafe(timed_pass(app), loop).result()
 
-        app.state.merged_deploy_converge = ReconcileTrigger(
-            converge_merged_now, reconcile="merged_deploys"
+        trigger = ReconcileTrigger(
+            run_timed_pass, reconcile="merged_deploys" if held else "search_removals"
         )
-        app.state.merged_deploy_ticker = asyncio.create_task(
-            request_every(
-                app.state.merged_deploy_converge, settings.gitops.converge_interval_seconds
-            ),
-            name="merged-deploy-ticker",
+        setattr(app.state, "merged_deploy_converge" if held else "search_removal_retry", trigger)
+        app.state.source_ticker = asyncio.create_task(
+            request_every(trigger, settings.gitops.converge_interval_seconds), name="source-ticker"
         )
 
     health.set_started()
@@ -829,14 +830,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     if startup_topic_ensure is not None:
         startup_topic_ensure.cancel()
         await asyncio.gather(startup_topic_ensure, return_exceptions=True)
-    merged_deploy_ticker = getattr(app.state, "merged_deploy_ticker", None)
-    if merged_deploy_ticker is not None:
-        merged_deploy_ticker.cancel()
-        await asyncio.gather(merged_deploy_ticker, return_exceptions=True)
-    merged_deploy_converge = getattr(app.state, "merged_deploy_converge", None)
-    if merged_deploy_converge is not None:
-        # A run deploys through the registries and the deploy repo, so it ends before they close.
-        await asyncio.to_thread(merged_deploy_converge.close, 10.0)
+    source_ticker = getattr(app.state, "source_ticker", None)
+    if source_ticker is not None:
+        source_ticker.cancel()
+        await asyncio.gather(source_ticker, return_exceptions=True)
+    for attribute in ("merged_deploy_converge", "search_removal_retry"):
+        if (source_trigger := getattr(app.state, attribute, None)) is not None:
+            # A run reads the registries and the deploy repo, so it ends before they close.
+            await asyncio.to_thread(source_trigger.close, 10.0)
     from dfe_engine.governance.ch import TRIGGER_ATTRIBUTES
 
     for attribute in TRIGGER_ATTRIBUTES:
