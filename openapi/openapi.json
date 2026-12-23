@@ -59545,7 +59545,19 @@
               }
             ],
             "title": "Reporting",
-            "description": "Whether the instance is reporting. Null for an app that emits no scalo telemetry (telemetry: none in the app manifest), whose state is unknown rather than not reporting."
+            "description": "Whether the instance is reporting. Null when its state is unknown rather than not reporting: the app emits no scalo telemetry (telemetry: none in the app manifest), or the telemetry tables could not be read (telemetry_unavailable)."
+          },
+          "telemetry_unavailable": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Telemetry Unavailable",
+            "description": "Why the telemetry tables could not be read, or null when they were not asked or answered."
           },
           "last_seen_epoch": {
             "anyOf": [
