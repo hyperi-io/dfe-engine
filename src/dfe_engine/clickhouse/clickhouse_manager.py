@@ -26,7 +26,7 @@ in scalo (promoted from dfe in scalo 2.29.6). Budget exhaustion raises scalo's
 
 from collections.abc import Callable
 from itertools import chain
-from threading import Lock
+from threading import Lock, local
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import clickhouse_connect
@@ -270,6 +270,11 @@ class ClickHouseManager:
         # Reconnect-and-retry engine (scalo), built lazily on first op so the
         # classifiers + config are read once the settings are in place.
         self._resilience: ReconnectingResilience | None = None
+        # One per budget, so the requests waiting on a down server share its outage.
+        self._bounded: dict[float, ReconnectingResilience] = {}
+        self._resilience_lock = Lock()
+        # The client each thread's last call ran on, which is all its reconnect may tear down.
+        self._used = local()
         # Injectable clock -> the resilience layer (tests pass fakes so they never
         # really sleep and never race a real clock).
         self._sleep = sleep
@@ -318,26 +323,16 @@ class ClickHouseManager:
         sit out the data-plane budget or wake a paused service. An attempt already
         in flight still runs to the driver's own timeout.
         """
-        ch = self._settings.clickhouse
-        config = ResilienceConfig(
-            **ch.resilience.model_dump(exclude={"budget_seconds", "waking_budget_seconds"}),
-            budget_seconds=budget_seconds,
-            waking_budget_seconds=budget_seconds,
-        )
-        clock: dict[str, Any] = {}
-        if self._sleep is not None:
-            clock["sleep"] = self._sleep
-        if self._now is not None:
-            clock["now"] = self._now
-        bounded = ReconnectingResilience(
-            config,
-            name="ClickHouse",
-            is_transient=is_retryable_error,
-            is_reconnectable=is_connection_error,
-            reconnect=self._reconnect,
-            unavailable_exc=ServiceUnavailable,
-            **clock,
-        )
+        with self._resilience_lock:
+            bounded = self._bounded.get(budget_seconds)
+            if bounded is None:
+                ch = self._settings.clickhouse
+                config = ResilienceConfig(
+                    **ch.resilience.model_dump(exclude={"budget_seconds", "waking_budget_seconds"}),
+                    budget_seconds=budget_seconds,
+                    waking_budget_seconds=budget_seconds,
+                )
+                bounded = self._bounded[budget_seconds] = self._build_resilience(config)
         return ClickHouseClientWrapper(self, run=bounded.run)
 
     def run_resilient(self, op: Callable[[], T]) -> T:
@@ -368,18 +363,26 @@ class ClickHouseManager:
 
     def _live_client(self) -> Client:
         """Return the live pooled client, building it if absent (or after a reconnect)."""
+        # A build that fails leaves this thread with no client to tear down.
+        self._used.client = None
         if self._client is None:
             self._initialize_client()
-        if self._client is None:  # _initialize_client sets it or raises
+        client = self._client
+        if client is None:  # _initialize_client sets it or raises
             raise RuntimeError("ClickHouse client failed to initialise")
-        return self._client
+        self._used.client = client
+        return client
 
     def _reconnect(self) -> None:
         """Resilience reconnect hook that tears the pooled client down.
 
         The next op rebuilds a fresh one against the recovered (or newly-woken) server.
+        A client built since this thread's call failed stays: each budget has its own
+        resilience over the one pool, and another's reconnect has already replaced it.
         """
-        self._cleanup()
+        with self.lock:
+            if self._client is getattr(self._used, "client", None):
+                self._cleanup()
 
     def _get_resilience(self) -> ReconnectingResilience:
         """Build (once) the CH-bound reconnect-and-retry engine from settings.
@@ -389,25 +392,34 @@ class ClickHouseManager:
         is on - the Cloud resume hook. Config is the ``clickhouse.resilience``
         block (config-cascade), passed straight into scalo's ``ResilienceConfig``.
         """
-        if self._resilience is None:
-            ch = self._settings.clickhouse
-            config = ResilienceConfig(**ch.resilience.model_dump())
-            clock: dict[str, Any] = {}
-            if self._sleep is not None:
-                clock["sleep"] = self._sleep
-            if self._now is not None:
-                clock["now"] = self._now
-            self._resilience = ReconnectingResilience(
-                config,
-                name="ClickHouse",
-                is_transient=is_retryable_error,
-                is_reconnectable=is_connection_error,
-                reconnect=self._reconnect,
-                on_connect_failure=self._autowake_resume if ch.cloud.autowake else None,
-                unavailable_exc=ServiceUnavailable,
-                **clock,
-            )
+        with self._resilience_lock:
+            if self._resilience is None:
+                ch = self._settings.clickhouse
+                self._resilience = self._build_resilience(
+                    ResilienceConfig(**ch.resilience.model_dump()),
+                    on_connect_failure=self._autowake_resume if ch.cloud.autowake else None,
+                )
         return self._resilience
+
+    def _build_resilience(
+        self, config: ResilienceConfig, *, on_connect_failure: Callable[[], bool] | None = None
+    ) -> ReconnectingResilience:
+        """A resilience layer over this manager's pooled client, on the injected clock."""
+        clock: dict[str, Any] = {}
+        if self._sleep is not None:
+            clock["sleep"] = self._sleep
+        if self._now is not None:
+            clock["now"] = self._now
+        return ReconnectingResilience(
+            config,
+            name="ClickHouse",
+            is_transient=is_retryable_error,
+            is_reconnectable=is_connection_error,
+            reconnect=self._reconnect,
+            on_connect_failure=on_connect_failure,
+            unavailable_exc=ServiceUnavailable,
+            **clock,
+        )
 
     def _autowake_resume(self) -> bool:
         """on_connect_failure hook (wired ONLY when clickhouse.cloud.autowake is on).
