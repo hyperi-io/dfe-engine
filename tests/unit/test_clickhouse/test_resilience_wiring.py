@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from typing import cast
 
 import pytest
 from scalo.resilience import OutageState, ServiceUnavailable
@@ -286,7 +287,7 @@ class _SlowSettings:
 def test_first_calls_at_once_share_one_resilience(build):
     """Two of them would hold two outages over the one pooled client."""
     manager = _manager(_settings(), clock=_Clock())
-    manager._settings = _SlowSettings(manager._settings)
+    manager._settings = cast("DFESettings", _SlowSettings(manager._settings))
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         first, second = pool.map(build, [manager, manager])
