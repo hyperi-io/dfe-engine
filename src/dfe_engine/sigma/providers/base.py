@@ -252,8 +252,8 @@ def build_provider(
 ) -> SigmaProvider:
     """Construct the adapter for a provider config.
 
-    `work_dir` is the git clone cache. `tls` is the profile a git_repo provider's HTTPS
-    clone and fetch handshake on.
+    `work_dir` is the git clone cache. `tls` is the profile a git_repo or valhalla provider's HTTPS
+    handshakes on.
     """
     from .git_repo import GitRepoProvider
     from .local_files import LocalFilesProvider
@@ -262,7 +262,7 @@ def build_provider(
     if config.kind == ProviderKind.GIT_REPO:
         return GitRepoProvider(config, secrets=secrets, work_dir=work_dir, tls=tls)
     if config.kind == ProviderKind.VALHALLA:
-        return ValhallaProvider(config, secrets=secrets)
+        return ValhallaProvider(config, secrets=secrets, tls=tls)
     if config.kind == ProviderKind.LOCAL_FILES:
         return LocalFilesProvider(config, secrets=secrets)
     raise ValueError(f"unknown sigma provider kind: {config.kind!r}")

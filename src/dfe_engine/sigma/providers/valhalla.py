@@ -34,7 +34,7 @@ from typing import Any, override
 
 from scalo.http import AsyncHttpClient
 
-from dfe_engine.outbound_tls import PUBLIC_SAAS
+from dfe_engine.outbound_tls import OutboundTls
 
 from .base import (
     AuthKind,
@@ -61,8 +61,9 @@ class ValhallaProvider(SigmaProvider):
     incremental filtering with canned data and NO live network.
     """
 
-    def __init__(self, config: ProviderConfig, *, secrets=None):
+    def __init__(self, config: ProviderConfig, *, secrets=None, tls: OutboundTls = OutboundTls()):
         super().__init__(config, secrets=secrets)
+        self._tls = tls
         self._base = str(config.options.get("base_url", _DEFAULT_BASE)).rstrip("/")
         self._retries = int(config.options.get("max_retries", 3))
         self._max_retry_interval = float(
@@ -112,7 +113,7 @@ class ValhallaProvider(SigmaProvider):
             retries=self._retries,
             retry_non_idempotent=True,
             max_retry_interval=self._max_retry_interval,
-            **PUBLIC_SAAS.http_kwargs(self._base),
+            **self._tls.for_url(self._base).http_kwargs(self._base),
         ) as client:
             resp = await client.post(_GETSIGMA_PATH, data=payload)
         return self._extract_rules(resp.json())
