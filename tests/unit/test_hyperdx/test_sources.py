@@ -327,11 +327,18 @@ class TestRouterHelpers:
 
         assert (teams, error) == (None, None)
 
-    async def test_delete_survives_a_raising_client(self):
-        await _remove_hyperdx_source(request_with(Exploding()), "filebeat")
-
-    async def test_delete_without_hyperdx(self):
-        await _remove_hyperdx_source(request_with(None), "filebeat")
+    @pytest.mark.parametrize(
+        ("client", "removed"),
+        [
+            (Exploding(), False),
+            (FakeHyperDX(reachable=False), False),
+            (FakeHyperDX(), True),
+            (None, True),
+        ],
+        ids=["raising", "unreachable", "already gone", "no HyperDX"],
+    )
+    async def test_delete_says_whether_search_may_still_hold_the_source(self, client, removed):
+        assert await _remove_hyperdx_source(request_with(client), "filebeat") is removed
 
     async def test_register_all_sources_points_every_team_at_the_merge_table(self):
         client = FakeHyperDX()

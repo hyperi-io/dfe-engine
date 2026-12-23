@@ -31,8 +31,10 @@ open (IdPs probe them before presenting a token). Responses use the SCIM
 media type and the SCIM error envelope.
 """
 
+import json
 import re
 from collections.abc import Callable
+from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
@@ -97,8 +99,13 @@ from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.auth.reauth import grant_target
 from dfe_engine.auth.scim_mapping import (
     account_to_scim_user,
+    active_flag,
     generate_provisioning_password,
     group_to_scim_group,
+    holds_active,
+    may_mean_active,
+    names_active,
+    names_user_schema,
     scim_group_to_group_fields,
     scim_user_to_account_fields,
 )
@@ -189,9 +196,39 @@ def _invalid_body(kind: str, exc: Exception) -> JSONResponse:
 async def _parse_body(request: Request):
     """Read and JSON-decode the request body, or None on malformed JSON."""
     try:
-        return await request.json()
+        return json.loads(await request.body(), object_pairs_hook=_keep_conflicting_active)
     except Exception:
         return None
+
+
+def _keep_conflicting_active(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """A JSON object as a dict, with ``active`` values that disagree kept as a list, which :func:`active_flag` refuses.
+
+    A plain decode keeps the last of a repeated key, so a disable sent beside an enable would be lost.
+    """
+    body = dict(pairs)
+    named = [(name, value) for name, value in pairs if names_active(name)]
+    if len({str(value).lower() for _name, value in named}) > 1:
+        body[named[-1][0]] = [value for _name, value in named]
+    return body
+
+
+def _named_active(values: object) -> list[bool]:
+    """Each ``active`` a SCIM User body or a pathless PATCH value names, read by :func:`active_flag`.
+
+    Raises:
+        ValueError: One is neither true nor false, or a name could be an attempt at ``active``.
+    """
+    if not isinstance(values, dict):
+        return []
+    unclear = [
+        name
+        for name, value in values.items()
+        if may_mean_active(name) or (names_user_schema(name) and holds_active(value))
+    ]
+    if unclear:
+        raise ValueError(f"{unclear[0]} is not supported: send active as a top-level attribute")
+    return [active_flag(value) for name, value in values.items() if names_active(name)]
 
 
 async def _named_in_body(*, field: str, request: Request) -> str:
@@ -456,6 +493,10 @@ async def create_user(user: CurrentUser, request: Request) -> Response:
     if body is None:
         return scim_error(400, "Malformed JSON body", "invalidSyntax")
     try:
+        _named_active(body)
+    except ValueError as exc:
+        return scim_error(400, str(exc), "invalidValue")
+    try:
         inbound = ScimUser.model_validate(body, scim_ctx=Context.RESOURCE_CREATION_REQUEST)
     except Exception as exc:
         return _invalid_body("User", exc)
@@ -521,6 +562,10 @@ async def replace_user(user_id: str, user: CurrentUser, request: Request) -> Res
     existing = _stored_user(store=store, user_id=user_id)
     if existing is None:
         return scim_error(404, f"User '{user_id}' not found")
+    try:
+        _named_active(body)
+    except ValueError as exc:
+        return scim_error(400, str(exc), "invalidValue")
     try:
         inbound = ScimUser.model_validate(body, scim_ctx=Context.RESOURCE_REPLACEMENT_REQUEST)
     except Exception as exc:
@@ -588,12 +633,23 @@ async def patch_user(user_id: str, user: CurrentUser, request: Request) -> Respo
     enabled: bool | None = None
     for op in patch.operations or []:
         # op.path may be a typed ``Path`` object. Coerce to a plain string.
-        path = str(op.path or "").lower()
-        value = op.value
-        if path == "active":
-            enabled = bool(value)
-        elif path == "" and isinstance(value, dict) and "active" in value:
-            enabled = bool(value["active"])
+        path = str(op.path or "")
+        whole_user = path == "" or names_user_schema(path)
+        removes = str(getattr(op.op, "value", op.op)).lower() == "remove"
+        if removes and (names_active(path) or (whole_user and holds_active(op.value))):
+            return scim_error(400, "active can't be removed: replace it with false", "mutability")
+        try:
+            if names_active(path):
+                enabled = active_flag(op.value)
+            elif whole_user and (named := _named_active(op.value)):
+                enabled = named[-1]
+        except ValueError as exc:
+            return scim_error(400, str(exc), "invalidValue")
+        if path == "" and not isinstance(op.value, dict):
+            return scim_error(400, "An operation with no path needs an object value", "noTarget")
+        unread = names_user_schema(path) and not isinstance(op.value, dict)
+        if may_mean_active(path) or (unread and holds_active(op.value)):
+            return scim_error(400, f"The path {path!r} is not supported", "invalidPath")
         # Other paths (userName is the immutable key, group membership is managed
         # on /Groups) are ignored - the record stays consistent either way.
     if enabled is not None:

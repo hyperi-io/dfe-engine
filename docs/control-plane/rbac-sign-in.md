@@ -121,6 +121,24 @@ A link names its provider. A group with a `source_id` and no `source_provider` w
 
 `auth.source_provider_bindings` joins each stamp straight to one OIDC provider, and settings turn down a chain such as `{"legacy": "scim", "scim": "entra"}`, where a target is itself a stamp. An IdP sign-in is admitted on the providers its account's stamp answers for, the set its roles resolve through, so a SCIM account stamped `scim` is admitted on `scim` and `entra` but not on another stamp bound to `entra`.
 
+## First sign-in to a provisioned account
+
+An IdP `sub` looks up the account with that exact name, then the one named by its folded form: lower case, with everything but letters, digits and `-` turned into `-`. A `sub` that finds neither gets an account of its own.
+
+The first sign-in to an account a bound stamp provisioned must match it exactly, case and punctuation included:
+
+- An `externalId` that equals the account name, or folds to it, is the one `sub` that matches. With `userName` `jdoe` and `externalId` `JDOE`, the `sub` `jdoe` is turned down.
+- With any other `externalId`, or none, the SCIM `userName` is the match.
+- An account the IdP created before the engine recorded subjects matches on `externalId` alone.
+
+The account then records that `sub`, and later sign-ins compare against it. Anything else that finds the account gets the plain `401` and an `auth.jit.login_refused` audit event with the reason `subject_unconfirmed`.
+
+To let the owner in, first check that the refused `sub` is theirs. Then set the account's `externalId` to it with a SCIM `PUT` that also sends `userName` and the account's current `active` value. A `PUT` without `userName` answers `400`, and one without `active` enables the account. Make the same change in the connector's attribute mapping, because its next sync can put the old value back before the owner signs in.
+
+Deleting the account also lets the next sign-in create it, but it comes back without the groups it was added to by hand. The connector's own attempt to create it again then gets a `409`.
+
+## Sign-ins through a gateway
+
 A sign-in through `X-Oidc-Groups` resolves its roles the way a token does, from the account the sign-in binds: the groups its asserted identifiers link to, plus every group with the account in its member list. A gateway that forwards no groups claim, Envoy among them, reaches roles through that membership and no other way, so on those deployments adding an account to a group by hand is how its roles arrive.
 
 ## The sign-in allowlist
@@ -146,10 +164,35 @@ A sign-in links on its first login through the OIDC callback when all of these h
 - The IdP vouches for the email: `email_verified` is true, or `xms_edov` from Entra, which sends no `email_verified` (see [idp-setup/entra.md](idp-setup/entra.md)). An address read from `preferred_username` or `upn` never counts.
 - The provider's `trusted_email_domains` lists the email's domain.
 - Exactly one account holds the email, ignoring case, among accounts whose email is vouched for: an admin set it, a trusted IdP verified it, or it is a local account's email from before linking existed. An email a user set on their own account through `PUT /api/v1/auth/accounts/me` never counts, so nobody can claim another person's address. The local admin, break-glass and soft-deleted accounts never count. With two holders the sign-in is refused, after an `auth.identity.link_skipped` audit event.
+- The account has no sign-in from the same provider under another `sub`, its own or a linked one. A second `sub` gets a plain `401` and an `auth.jit.login_refused` audit event with the reason `second_subject`. It isn't given an account of its own.
 
 An account an IdP owns links at once. A local account links only after its password: the callback answers `409 link_required` with `account` and a `link_ticket` (the console's hand-back carries them in the URL fragment), and `POST /api/v1/auth/oidc/link` with the ticket and the password links and signs in. The ticket lasts 10 minutes and authenticates nothing else. Wrong passwords count against the account's sign-in throttle. Either way the sign-in must leave the account holding a role, and a disabled or blocked account refuses it.
 
 A sign-in through `X-Oidc-*` headers never links, because the headers carry no proof, but it follows a link made through the callback.
+
+## When a person's `sub` changes
+
+A provider sends a new `sub` for the same person when the directory recreates them, and Entra does it for everyone when the app registration is replaced.
+
+For one person, check that both sign-ins are theirs. Then:
+
+- If the old sign-in is in the account's `identities`, unlink it with `DELETE /api/v1/auth/accounts/{username}/identities/{key}`. The next sign-in links.
+- If the old `sub` is the account's own, delete the account. The next sign-in creates it, without the groups it was added to by hand.
+
+## Replacing a provider's app registration
+
+Use these steps only when the provider will send a new `sub` for everyone, as Entra does for a new app registration. A new client secret on the same registration changes no `sub` and needs none of this.
+
+Add the new registration as a new provider with a new name. Each person links back to their own account by email at their next sign-in and keeps the groups they were added to by hand. Do the steps in order:
+
+1. **Clear old addresses first.** Disable the account of anyone who has left. If their address now belongs to somebody else, delete the account instead. **For anyone still here whose address has changed, save their current address on the account.** Whoever holds an address links to the account that has it, and a disabled account turns the address's new owner away.
+2. **Sign in as a local admin or break-glass.** An admin who signs in through the old provider loses that role part-way through and can't finish.
+3. **Fix unverified emails.** In `GET /api/v1/auth/accounts`, find each account with `email_verified` not true where `oidc_id` or an entry in `identities` names the old provider. Check the address and save it with different capitals: a changed address counts as verified, and matching ignores case. If the email is blank, enter the person's address, because a blank one can't be saved. Skip this and those people are turned away or get a second account.
+4. **Create the new provider** with the same `trusted_email_domains`. Register its own callback address at the IdP, because the address holds the provider name.
+5. **Repoint `auth.source_provider_bindings`.** Change every entry that names the old provider to the new one and restart the engine. Don't bind the old name to the new one: that makes them one provider, and everyone's new `sub` is turned down.
+6. **Have one admin sign in through the new provider.** Check that they land on their own account with their admin role. Stop here if they don't.
+7. **Point each linked group's `source_provider` at the new name.** From then on people hold those groups once they've signed in through the new provider. A local account is asked for its password once more, to link the new sign-in.
+8. **Set `enabled` to false on the old provider. Don't delete it:** deleting a provider soft-deletes every account it owns.
 
 ## Link records and shared emails
 

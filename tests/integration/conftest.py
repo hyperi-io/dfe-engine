@@ -85,8 +85,8 @@ from tests.support.producer_contract import in_ci
 # covers every language in the fleet. The digest is dfe-infra versions.yaml's
 # services-digests pin for the same tag, so a retag cannot change what runs.
 # renovate: datasource=docker depName=clickhouse/clickhouse-server
-_CH_TAG = "26.3.42.3"
-_CH_DIGEST = "sha256:21d572843e59539c7d100286b6f5a6053c341fe4b33c2d7b74b1ff7cb24c5399"
+_CH_TAG = "26.8.66.20"
+_CH_DIGEST = "sha256:c787699094569e879f7cb8e51145b75096785f7782eaca24aa88ddba19cb1fda"
 _DEFAULT_IMAGE = f"clickhouse/clickhouse-server:{_CH_TAG}@{_CH_DIGEST}"
 
 # The shared secrets backend replicas use, in dev mode. The digest is ghcr's multi-arch
@@ -99,8 +99,8 @@ _OPENBAO_PORT = 8200
 
 # The broker dfe-infra runs on the docker path, at the digest versions.yaml pins for the tag.
 # renovate: datasource=docker depName=apache/kafka
-_KAFKA_TAG = "4.3.1"
-_KAFKA_DIGEST = "sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837"
+_KAFKA_TAG = "4.3.2"
+_KAFKA_DIGEST = "sha256:852a0d49fc4e656b022e7f23785411802c9a088c78a7c5e39f33969de9c227a7"
 _KAFKA_IMAGE = f"apache/kafka:{_KAFKA_TAG}@{_KAFKA_DIGEST}"
 
 # The cluster name the {cluster} macro carries on every container this suite starts.

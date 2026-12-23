@@ -26,11 +26,11 @@ pytestmark = [pytest.mark.integration, pytest.mark.own_clickhouse]
 TABLE = "events"
 
 
-def _filter(ch_client, db: str) -> str | None:
+def _filter(ch_client, db: str, table: str = TABLE) -> str | None:
     rows = ch_client.query(
         "SELECT select_filter FROM system.row_policies "
         "WHERE database = {db:String} AND table = {tbl:String} AND short_name = {name:String}",
-        parameters={"db": db, "tbl": TABLE, "name": tenant_policy_name(db, TABLE)},
+        parameters={"db": db, "tbl": table, "name": tenant_policy_name(db, table)},
     ).result_rows
     return rows[0][0] if rows else None
 
@@ -124,6 +124,23 @@ def test_a_table_that_loses_org_id_is_denied_again(ch_client, ch_params, world):
     fence_tables(ch_client, tiers=[world["tier"]], database=db)
 
     assert _filter(ch_client, db) == "0"
+
+
+def test_a_deploy_fences_its_own_table_and_any_left_open(ch_client, world):
+    """The table with a policy is not rewritten, so its filter stays as it was set."""
+    db, tier = world["db"], world["tier"]
+    fence_tables(ch_client, tiers=[tier], database=db)
+    ch_client.command(f"ALTER TABLE {db}.{TABLE} ADD COLUMN _org_id String")
+    for table in ("deployed", "left_open"):
+        ch_client.command(
+            f"CREATE TABLE {db}.{table} (_org_id String) ENGINE = MergeTree ORDER BY _org_id"
+        )
+
+    fence_tables(ch_client, tiers=[tier], database=db, tables=["deployed"], with_unfenced=True)
+
+    filters = {t: _filter(ch_client, db, t) for t in (TABLE, "deployed", "left_open")}
+    assert filters[TABLE] == "0"
+    assert all("_org_id" in (filters[t] or "") for t in ("deployed", "left_open"))
 
 
 def test_the_fence_leaves_a_database_no_tier_grants_alone(ch_client, world):

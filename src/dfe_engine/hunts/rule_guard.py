@@ -161,6 +161,43 @@ def match_everything(where: str, source: str) -> str | None:
     return f"This rule matches every event in {source}: {why}. Add a condition that narrows it."
 
 
+# -- A rule that matches part of a value ----------------------------------
+
+# Literal text between two wildcards, which is how a Search view renders a field:value term.
+_SUBSTRING_PATTERN = re.compile(r"%((?:\\.|[^\\%_])+)%", re.DOTALL)
+
+
+def substring_warning(where: str) -> str | None:
+    """Say which terms a condition matches inside longer values, or None when it has none.
+
+    Args:
+        where: The rule's detection WHERE.
+
+    Returns:
+        The warning naming each term of an ``ILIKE '%term%'``, or None when there is
+        no such predicate or the condition cannot be read.
+    """
+    try:
+        tree = sqlglot.parse_one(where, read="clickhouse")
+    except SqlglotError, RecursionError:
+        return None
+    terms: dict[str, None] = {}
+    for node in tree.find_all(exp.ILike):
+        pattern = node.expression
+        if not isinstance(pattern, exp.Literal):
+            continue
+        found = _SUBSTRING_PATTERN.fullmatch(str(pattern.this))
+        if found:
+            terms[re.sub(r"\\(.)", r"\1", found[1])] = None
+    if not terms:
+        return None
+    named = ", ".join(repr(term) for term in terms)
+    return (
+        f"This rule matches part of a value: {named} also matches any longer value "
+        'containing it. To match the whole value, search with field:"value".'
+    )
+
+
 def _unwrap(node: exp.Expr) -> exp.Expr:
     while isinstance(node, exp.Paren):
         node = node.this

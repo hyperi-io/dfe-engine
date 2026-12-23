@@ -319,8 +319,9 @@ def audit_jit_login_refused(user_id: str, source_provider: str, reason: str) -> 
         user_id: The IdP-asserted subject that was refused.
         source_provider: OIDC provider name that asserted it.
         reason: ``protected_account``, ``local_account``, ``provider_mismatch``,
-            ``subject_mismatch``, ``api_key_subject``, ``account_disabled``,
-            ``account_blocked``, ``no_role_granted`` or ``link_stale``.
+            ``subject_mismatch``, ``subject_unconfirmed``, ``second_subject``,
+            ``api_key_subject``, ``account_disabled``, ``account_blocked``,
+            ``no_role_granted`` or ``link_stale``.
     """
     logger.warning(
         "auth.jit.login_refused",

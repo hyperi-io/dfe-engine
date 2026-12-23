@@ -132,7 +132,7 @@ The pages on tables, columns and standard field names.
 | [Schema sync](schema-sync.md) | The engine to loader runtime schema contract |
 | [Field mapping](field-mapping.md) | Standards translation layer (Sigma, ECS, CIM views) |
 | [Sigma](sigma.md) | Rule-provider pipeline and query cost leaderboard |
-| [Expressions](expressions-cel.md) | CEL profile, classifier tiers, SQL transpile |
+| [Expressions](expressions-cel.md) | [CEL](https://cel.dev/) profile, classifier tiers, SQL transpile |
 
 ### Query and hunts
 

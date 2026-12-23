@@ -13,14 +13,8 @@ of the nominal back-off, so it never exceeds a cap the caller set.
 """
 
 import random
-import time
 
 
 def jittered(seconds: float) -> float:
     """A wait between half of *seconds* and all of it."""
     return random.uniform(seconds / 2, seconds)  # noqa: S311 - schedules a retry, not crypto
-
-
-def jittered_sleep(seconds: float) -> None:
-    """Sleep a jittered share of *seconds*."""
-    time.sleep(jittered(seconds))

@@ -1,12 +1,12 @@
 #  Project:      dfe-engine
 #  File:         tests/unit/test_auth/jit_cases.py
-#  Purpose:      Case tables for linking a first IdP login to an account by its email
+#  Purpose:      Case tables for matching a first IdP login to an account
 #  Language:     Python
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-"""Case tables for linking a first IdP login to an account by its email."""
+"""Case tables for matching a first IdP login to an account, by email or provisioned identity."""
 
 from typing import Any, TypedDict
 
@@ -19,7 +19,7 @@ from dfe_engine.auth.jit import (
     JitNoRoleError,
 )
 from dfe_engine.auth.models import AuthenticationError
-from tests.unit.test_auth.factories import make_account
+from tests.unit.test_auth.factories import make_account, make_linked_identity
 
 ENTRA_SUBJECT = "oid-0001"
 """The entra login every row makes. It sanitises to itself, so it is also the sign-in's key."""
@@ -92,6 +92,39 @@ ENSURE_ACCOUNT_LINK_CASES: list[EnsureAccountLinkCase] = [
         "expected_linked_to": "jane-okta",
         "expected_username": "jane-okta",
         "stored": [_okta(email=" Jane@Corp.COM")],
+    },
+    {
+        "id": "an_account_its_provider_recorded_no_subject_for_links",
+        "email": JANE,
+        "email_verified": True,
+        "expected_identity_keys": [ENTRA_SUBJECT],
+        "expected_linked_to": "jane-entra",
+        "expected_username": "jane-entra",
+        "stored": [
+            make_account(
+                email=JANE,
+                email_verified=True,
+                external=True,
+                oidc_id="entra",
+                source_provider="entra",
+                username="jane-entra",
+            )
+        ],
+    },
+    {
+        "id": "a_listed_sign_in_with_no_record_links_again",
+        "email": JANE,
+        "email_verified": True,
+        "expected_identity_keys": [ENTRA_SUBJECT],
+        "expected_linked_to": "jane-okta",
+        "expected_username": "jane-okta",
+        "stored": [
+            _okta(
+                identities=[
+                    make_linked_identity(key=ENTRA_SUBJECT, provider="entra", subject=ENTRA_SUBJECT)
+                ]
+            )
+        ],
     },
     {
         "id": "a_proxied_login_never_links",
@@ -218,6 +251,65 @@ ENSURE_ACCOUNT_LINK_REFUSED_CASES: list[EnsureAccountLinkRefusedCase] = [
 ]
 
 
+class SecondSubjectCase(TypedDict):
+    """An account entra already signs another subject in to, holding the email of a new one."""
+
+    id: str
+    stored: Account
+
+
+_OTHER_ENTRA_SIGN_IN = make_linked_identity(key="oid-0002", provider="entra", subject="oid-0002")
+
+SECOND_SUBJECT_CASES: list[SecondSubjectCase] = [
+    {
+        "id": "its_own_recorded_subject",
+        "stored": make_account(
+            email=JANE,
+            email_verified=True,
+            external=True,
+            oidc_id="entra",
+            source_provider="entra",
+            subject="oid-0002",
+            username="jane",
+        ),
+    },
+    {
+        "id": "its_own_subject_from_before_oidc_id",
+        "stored": make_account(
+            email=JANE,
+            email_verified=True,
+            external=True,
+            source_provider="entra",
+            subject="oid-0002",
+            username="jane",
+        ),
+    },
+    {
+        "id": "a_scim_account_entra_signed_in_to",
+        "stored": make_account(
+            email=JANE,
+            email_verified=True,
+            oidc_id="entra",
+            source_provider="scim",
+            subject="oid-0002",
+            username="jane",
+        ),
+    },
+    {
+        "id": "a_sign_in_linked_to_an_idp_account",
+        "stored": _okta(identities=[_OTHER_ENTRA_SIGN_IN], username="jane"),
+    },
+    {
+        "id": "a_sign_in_linked_to_a_local_account",
+        "stored": _local(identities=[_OTHER_ENTRA_SIGN_IN], username="jane"),
+    },
+    {
+        "id": "a_disabled_account",
+        "stored": _okta(enabled=False, identities=[_OTHER_ENTRA_SIGN_IN], username="jane"),
+    },
+]
+
+
 class CompleteLinkStaleCase(TypedDict):
     """A store that changed after a ticket naming the local account kaz was issued."""
 
@@ -243,5 +335,110 @@ COMPLETE_LINK_STALE_CASES: list[CompleteLinkStaleCase] = [
                 username=ENTRA_SUBJECT,
             ),
         ],
+    },
+]
+
+
+class ScimIdentityCase(TypedDict):
+    """A first sign-in reaching a SCIM account that has no subject recorded."""
+
+    id: str
+    admitted: bool
+    external_id: str
+    subject: str
+    username: str
+
+
+SCIM_IDENTITY_CASES: list[ScimIdentityCase] = [
+    {
+        "id": "the_user_name",
+        "admitted": True,
+        "external_id": "",
+        "subject": "jane-doe",
+        "username": "jane-doe",
+    },
+    {
+        "id": "the_user_name_beside_another_external_id",
+        "admitted": True,
+        "external_id": "0001",
+        "subject": "jane-doe",
+        "username": "jane-doe",
+    },
+    {
+        "id": "the_external_id",
+        "admitted": True,
+        "external_id": "jane@corp.com",
+        "subject": "jane@corp.com",
+        "username": "jane-corp-com",
+    },
+    {
+        "id": "a_user_name_differing_in_punctuation",
+        "admitted": False,
+        "external_id": "",
+        "subject": "jane_doe",
+        "username": "jane-doe",
+    },
+    {
+        "id": "a_user_name_differing_in_case",
+        "admitted": False,
+        "external_id": "",
+        "subject": "Jane-Doe",
+        "username": "jane-doe",
+    },
+    {
+        "id": "an_email_with_no_external_id",
+        "admitted": False,
+        "external_id": "",
+        "subject": "jane@corp.com",
+        "username": "jane-corp-com",
+    },
+    {
+        "id": "an_external_id_differing_in_case",
+        "admitted": False,
+        "external_id": "Jane@corp.com",
+        "subject": "jane@corp.com",
+        "username": "jane-corp-com",
+    },
+    {
+        "id": "a_user_name_beside_the_owners_external_id",
+        "admitted": False,
+        "external_id": "jane@corp.com",
+        "subject": "jane-corp-com",
+        "username": "jane-corp-com",
+    },
+    {
+        "id": "an_external_id_with_a_trailing_space",
+        "admitted": False,
+        "external_id": "jane@corp.com ",
+        "subject": "jane@corp.com",
+        "username": "jane-corp-com",
+    },
+    {
+        "id": "an_external_id_with_a_look_alike_character",
+        "admitted": False,
+        "external_id": "jane\uff20corp.com",
+        "subject": "jane@corp.com",
+        "username": "jane-corp-com",
+    },
+    {
+        "id": "a_subject_with_a_trailing_space",
+        "admitted": False,
+        "external_id": "jane@corp.com",
+        "subject": "jane@corp.com ",
+        "username": "jane-corp-com",
+    },
+    {
+        "id": "a_subject_with_a_look_alike_character",
+        "admitted": False,
+        "external_id": "jane@corp.com",
+        "subject": "jane\uff20corp.com",
+        "username": "jane-corp-com",
+    },
+    {
+        "id": "an_external_id_that_is_the_user_name_in_capitals",
+        "admitted": False,
+        "external_id": "JDOE",
+        "subject": "jdoe",
+        "username": "jdoe",
     },
 ]

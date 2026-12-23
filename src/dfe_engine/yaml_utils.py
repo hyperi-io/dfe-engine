@@ -219,16 +219,16 @@ def _load_bytes(raw: bytes, name: str) -> Any:
     return _safe_load(raw.decode("utf-8"), name)
 
 
-_scoped_parses: ContextVar[dict[str, tuple[bytes, Any]] | None] = ContextVar(
-    "yaml_scoped_parses", default=None
-)
+_scoped_parses: ContextVar[dict[bytes, Any] | None] = ContextVar("yaml_scoped_parses", default=None)
 
 
 @contextmanager
 def yaml_parse_scope() -> Generator[None]:
     """Let :func:`yaml_load_scoped` reuse parses until the block exits.
 
-    A nested block shares the outermost one, and its parses are dropped when that one exits.
+    A parse is kept by the bytes it came from, and a write verified inside the block
+    keeps its own. A nested block shares the outermost one, and its parses are
+    dropped when that one exits.
     """
     if _scoped_parses.get() is not None:
         yield
@@ -250,13 +250,11 @@ def yaml_load_scoped(source: str | Path) -> Any:
     if parses is None:
         return yaml_load(source)
     path = Path(source)
-    name = str(path)
     raw = path.read_bytes()
-    hit = parses.get(name)
-    if hit is not None and hit[0] == raw:
-        return copy.deepcopy(hit[1])
-    data = _load_bytes(raw, name)
-    parses[name] = (raw, copy.deepcopy(data))
+    if raw in parses:
+        return copy.deepcopy(parses[raw])
+    data = _load_bytes(raw, str(path))
+    parses[raw] = copy.deepcopy(data)
     return data
 
 
@@ -341,12 +339,14 @@ def _verified_text(data: Any, target: str | None) -> str:
         raise _refusal("dump", target, type(exc).__name__) from exc
     text = stream.getvalue()
     try:
-        text.encode("utf-8")
+        raw = text.encode("utf-8")
         read = yaml_load_string(text)
     except (YAMLError, UnicodeEncodeError, RecursionError) as exc:
         raise _refusal("verify", target, type(exc).__name__) from exc
     if not same_data(data, read):
         raise _refusal("verify", target, "does not read back as the data")
+    if (parses := _scoped_parses.get()) is not None:
+        parses[raw] = read  # Nothing else holds it, and every hit is copied.
     return text
 
 

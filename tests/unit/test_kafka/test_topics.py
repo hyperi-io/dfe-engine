@@ -926,7 +926,7 @@ class TestAdminConfig:
 
     def test_plaintext_carries_no_sasl_keys(self):
         conf = admin_config(bootstrap="b:9092", provider="plaintext", username="", password="")
-        assert conf == {"bootstrap.servers": "b:9092"}
+        assert conf == {"bootstrap.servers": "b:9092", "security.protocol": "PLAINTEXT"}
 
     def test_the_in_cluster_listener_keeps_scram_and_drops_the_tls(self):
         """dfe-engine#332: the :9092 listener the deploy charts stand up."""

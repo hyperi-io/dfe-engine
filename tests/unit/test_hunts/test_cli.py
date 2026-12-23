@@ -35,6 +35,7 @@ from scalo.crypto import CryptoProfile, server_ssl_context
 from typer.testing import CliRunner
 
 from dfe_engine.api import _DfeEngineApp
+from dfe_engine.clickhouse.client_settings import JSON_DATES_AS_TEXT
 from dfe_engine.clickhouse.tls import ClickHouseCaCertUnreadable
 from dfe_engine.hunts import runner_cli as cli
 from dfe_engine.hunts import schedule
@@ -144,6 +145,7 @@ def test_ch_params_maps_settings_fields():
         "port": 8123,
         "username": "dfe",
         "password": "secret",
+        "settings": JSON_DATES_AS_TEXT,
         "secure": True,
         "verify": True,
     }
@@ -182,6 +184,7 @@ def test_ch_params_omits_tls_kwargs_when_insecure():
         "port": settings.clickhouse.port,
         "username": settings.clickhouse.username,
         "password": settings.clickhouse.password,
+        "settings": JSON_DATES_AS_TEXT,
     }
 
 

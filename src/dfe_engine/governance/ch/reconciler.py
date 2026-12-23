@@ -643,19 +643,22 @@ def fence_tables(
     database: str = "",
     tables: Collection[str] | None = None,
     tiers: list[Any] | None = None,
+    with_unfenced: bool = False,
 ) -> int:
     """Re-apply the tenant row policies alone, and report how many statements ran.
 
     Sources create their table one-per-source at deploy time, and the tier grant is
     database-wide, so a new table is readable the instant it exists. Only its row
-    policy waits for a reconcile. Running this on deploy closes that window. Mints
-    nothing and touches no user, so it is cheap enough to run every time.
+    policy waits for a reconcile. Running this on deploy closes that window. It mints
+    nothing and touches no user, but it runs two statements a table, one after another.
 
     It reaches only the databases the tiers grant, since a table anywhere else is
     not one a tenant can read, so a server shared with other deployments keeps
     their tables' policies as they were. A full reconcile covers every database.
 
     ``tables`` limits the policies to those tables of the reconciler's database. None fences every table discovered. The tenant role and its system grants are applied either way, since a policy names the role.
+
+    ``with_unfenced`` adds to ``tables`` every table holding no tenant policy, so a fence that failed on one deploy is applied by the next.
     """
     reconciler = ChRbacReconciler(admin_client, database=database or None)
     resolved = resolve_grant_databases(list(tiers or DEFAULT_TIERS), reconciler._database)
@@ -667,6 +670,13 @@ def fence_tables(
     ]
     if tables is not None:
         wanted = {(reconciler._database, name) for name in tables}
+        if with_unfenced:
+            held = set(reconciler._existing_row_policies())
+            wanted |= {
+                (db, table)
+                for db, table in (*org_tables, *deny_tables)
+                if (tenant_policy_name(db, table), db, table) not in held
+            }
         org_tables = [t for t in org_tables if t in wanted]
         deny_tables = [t for t in deny_tables if t in wanted]
 

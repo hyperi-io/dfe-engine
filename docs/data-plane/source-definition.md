@@ -75,7 +75,7 @@ match:
 # instance named for the source, with this stanza compiled into it, when the
 # source is active and deployed, and removes it when the source is not.
 # A source is ONE connector type across as many connections as it likes -- one
-# schema per source is what keeps its table one shape -- so a second type is
+# schema per source is what keeps its table to one set of columns -- so a second type is
 # refused on the write and again when the fetcher config is composed.
 # `topic: own` needs a schema (meta_schema, derived_schema or additional_fields),
 # because a source with none can never deploy. The write is refused until the
@@ -336,7 +336,7 @@ The table names each thing a write is validated against and the rule in brief. T
 | --- | --- |
 | `_source` label | Unique, a valid label, up to 40 chars |
 | match rule | No conflict across non-disabled sources |
-| match and `when` | Compile under the receiver's CEL Fast profile |
+| match and `when` | Compile under the receiver's [CEL](https://cel.dev/) Fast profile |
 | compatibility profiles | Each binding names a stored profile |
 | fetcher route | Must not name its own source |
 | fetcher connector type | One type per source |

@@ -96,7 +96,8 @@ class JitIdentityCollisionError(AuthenticationError):
         user_id: The IdP-asserted subject.
         source_provider: The provider that asserted it.
         reason: ``protected_account``, ``local_account``, ``provider_mismatch``,
-            ``subject_mismatch``, ``other_org``, ``api_key_subject`` or ``link_stale``.
+            ``subject_mismatch``, ``subject_unconfirmed``, ``second_subject``,
+            ``other_org``, ``api_key_subject`` or ``link_stale``.
     """
 
     def __init__(self, user_id: str, source_provider: str, reason: str) -> None:
@@ -271,8 +272,9 @@ class JitProvisioner:
         Raises:
             JitIdentityCollisionError: The asserted subject is in the API-key
                 namespace, or resolved onto a recovery credential or onto an
-                account this provider or this subject does not own. Nothing is
-                written.
+                account this provider or this subject does not own, or its
+                email matches an account this provider already signs another
+                subject in to. Nothing is written.
             JitSubjectUnusableError: The subject sanitises to no account name.
                 Nothing is written.
             JitNoRoleError: No group the account would hold carries a role. A
@@ -306,6 +308,7 @@ class JitProvisioner:
         wanted_name = name.strip()
 
         key, existing = self._session_account(safe_name, user_id)
+        stale_record = ""
         if (existing is not None) and (existing.is_link_record):
             self._require_same_identity(existing, user_id, source_provider)
             person = self._linked_person(record=existing)
@@ -324,9 +327,8 @@ class JitProvisioner:
                     source_provider=source_provider,
                     user_id=user_id,
                 )
-            # Its account is gone or no longer lists it, so the sign-in starts again as a first login.
-            logger.warning("JIT removed a link record nothing lists", key=key, user_id=user_id)
-            self._accounts.delete(key)
+            # Its account is gone or no longer lists it, so the sign-in starts again as a first login. The record goes only once that login is admitted.
+            stale_record = key
             existing = None
         if existing is not None:
             self._require_same_identity(existing, user_id, source_provider)
@@ -379,6 +381,7 @@ class JitProvisioner:
                 oidc_groups=oidc_groups,
                 safe_name=safe_name,
                 source_provider=source_provider,
+                stale_record=stale_record,
                 user_id=user_id,
             )
             if linked is not None:
@@ -396,6 +399,7 @@ class JitProvisioner:
             self._refuse_without_role(user_id, source_provider)
 
         # First login -- create shadow account
+        self._drop_stale_record(stale_record, user_id=user_id)
         try:
             created = self._accounts.create(
                 email=wanted_email,
@@ -508,10 +512,16 @@ class JitProvisioner:
         now = datetime.now(UTC).isoformat()
         listed = self._groups.list() if groups is None else groups
 
-        _key, existing = self._session_account(safe_name, user_id)
+        key, existing = self._session_account(safe_name, user_id)
+        stale_record = ""
         if existing is not None:
             self._require_same_identity(existing, user_id, source_provider)
             person = self._linked_person(record=existing) if existing.is_link_record else None
+            if existing.is_link_record and (person is None):
+                # Nothing lists it, so it blocks no new link.
+                stale_record = key
+                existing = None
+        if existing is not None:
             if (person is None) or (person.username != ticket.account):
                 self._refuse_stale_link(source_provider=source_provider, user_id=user_id)
             self._require_reached(account=person, source_provider=source_provider, user_id=user_id)
@@ -540,16 +550,29 @@ class JitProvisioner:
             provider=source_provider,
             subject=user_id,
         )
-        return self._link(entry=entry, listed=listed, method="password", person=candidates[0])
+        return self._link(
+            entry=entry,
+            listed=listed,
+            method="password",
+            person=candidates[0],
+            stale_record=stale_record,
+        )
 
     def _link(
-        self, *, entry: LinkedIdentity, listed: Sequence[Group], method: str, person: Account
+        self,
+        *,
+        entry: LinkedIdentity,
+        listed: Sequence[Group],
+        method: str,
+        person: Account,
+        stale_record: str = "",
     ) -> Account:
         """Link *entry*'s sign-in to *person*: the link record at its name, then the entry on *person*.
 
-        Refused, with nothing written, when *person* is unavailable or would still hold no role. A record written before the entry fails is removed, and an unlisted record binds no session meanwhile.
+        Refused, with nothing written, when *person* is unavailable or would still hold no role. A record written before the entry fails is removed, and an unlisted record binds no session meanwhile. *stale_record* is the record nothing lists that this login found under its name.
         """
         self._require_linkable(entry=entry, listed=listed, person=person)
+        self._drop_stale_record(stale_record, user_id=entry.subject)
         try:
             created = self._accounts.create(password="", username=entry.key)
         except AccountExistsError:
@@ -572,6 +595,8 @@ class JitProvisioner:
                 subject=entry.subject,
             )
             current = self._accounts.get(person.username) or person
+            # Another subject may have linked since the check above read the account.
+            self._refuse_second_subject(entry=entry, person=current)
             # oidc_id stays the person's own: deleting a provider soft-deletes the accounts it names.
             linked = self._accounts.update(
                 person.username,
@@ -589,6 +614,12 @@ class JitProvisioner:
         )
         return linked
 
+    def _drop_stale_record(self, key: str, *, user_id: str) -> None:
+        """Delete the link record *key* nothing lists, if the login found one, so its name can be used again."""
+        if key:
+            logger.warning("JIT removed a link record nothing lists", key=key, user_id=user_id)
+            self._accounts.delete(key)
+
     def _link_on_first_login(
         self,
         *,
@@ -598,6 +629,7 @@ class JitProvisioner:
         oidc_groups: list[str],
         safe_name: str,
         source_provider: str,
+        stale_record: str,
         user_id: str,
     ) -> Account | None:
         """Link a first login to the one account its trusted email matches, or None to give it its own.
@@ -623,7 +655,13 @@ class JitProvisioner:
             subject=user_id,
         )
         if person.source_provider:
-            return self._link(entry=entry, listed=listed, method="verified_email", person=person)
+            return self._link(
+                entry=entry,
+                listed=listed,
+                method="verified_email",
+                person=person,
+                stale_record=stale_record,
+            )
         self._require_linkable(entry=entry, listed=listed, person=person)
         raise JitLinkRequiredError(
             account=person.username, source_provider=source_provider, user_id=user_id
@@ -731,7 +769,8 @@ class JitProvisioner:
     def _require_linkable(
         self, *, entry: LinkedIdentity, listed: Sequence[Group], person: Account
     ) -> None:
-        """Refuse linking *entry* to *person* while *person* is disabled or blocked, or would hold no role with it."""
+        """Refuse linking *entry* to *person* while *person* has another subject from its provider, is disabled or blocked, or would hold no role with it."""
+        self._refuse_second_subject(entry=entry, person=person)
         self._require_available(person, entry.subject, entry.provider)
         identities = with_identity(entry=entry, identities=person.identities)
         holds_a_role = self._holds_a_role(
@@ -744,6 +783,33 @@ class JitProvisioner:
         )
         if not (holds_a_role):
             self._refuse_without_role(entry.subject, entry.provider)
+
+    def _refuse_second_subject(self, *, entry: LinkedIdentity, person: Account) -> None:
+        """Refuse linking *entry* when *person* already signs in through its provider as another subject.
+
+        A provider keeps one subject for one person and can give an address to somebody
+        else, so a second subject on the address is not known to be the same person.
+        """
+        listed = {(identity.provider, identity.subject) for identity in person.identities}
+        if person.subject:
+            # An account last signed in to before ``oidc_id`` existed names its provider by its stamp.
+            listed.add((person.oidc_id or person.source_provider, person.subject))
+        # A binding makes two names one provider, as when a provider was renamed.
+        same_provider = linked_providers([entry.provider], self._bindings)
+        subjects = {subject for provider, subject in listed if provider in same_provider}
+        if (not subjects) or (entry.subject in subjects):
+            return
+        logger.warning(
+            "JIT refused a sign-in whose email matches an account that already has another "
+            "subject from the same provider. If both are one person, unlink the old sign-in "
+            "from the account, or delete the account so the next sign-in creates it. If the "
+            "provider now sends a new subject for everyone, add it again under a new name",
+            account=person.username,
+            source_provider=entry.provider,
+            user_id=entry.subject,
+        )
+        audit_jit_login_refused(entry.subject, entry.provider, "second_subject")
+        raise JitIdentityCollisionError(entry.subject, entry.provider, "second_subject")
 
     def _refuse_held_email(self, *, email: str, source_provider: str, user_id: str) -> None:
         """Refuse a first sign-in whose email another account holds, unless that account's owner set the email themselves.
@@ -800,22 +866,56 @@ class JitProvisioner:
         The account key is a sanitised subject with no provider in it, so without
         this a provider asserting somebody else's subject would rewrite their
         groups, email and display name. Two subjects from one provider can share a
-        stem, so the account's recorded subject must be this one too.
+        stem, so the account's recorded subject must be this one too. An account
+        with none recorded must match exactly (:meth:`_provisioned_for`).
 
         Raises:
             JitIdentityCollisionError: The account is local, another provider's,
-                another subject's, or outside the provider's reach (:meth:`_reaches`).
+                another subject's, provisioned under no identity this subject
+                matches, or outside the provider's reach (:meth:`_reaches`).
         """
         if not self._may_adopt(existing, source_provider):
             reason = "provider_mismatch" if existing.source_provider else "local_account"
         elif existing.subject and existing.subject != user_id:
             reason = "subject_mismatch"
+        elif not existing.subject and not self._provisioned_for(existing, user_id):
+            reason = "subject_unconfirmed"
+            logger.warning(
+                "JIT refused a sign-in that does not exactly match the provisioned account. "
+                "If the subject is the account owner's, set externalId to it with a SCIM PUT that "
+                "also sends userName and the account's current active value, or delete the account "
+                "so the next sign-in creates it without the groups it was added to by hand",
+                account=existing.username,
+                user_id=user_id,
+                source_provider=source_provider,
+            )
         elif not (self._reaches(account=existing, provider=source_provider)):
             reason = "other_org"
         else:
             return
         audit_jit_login_refused(user_id, source_provider, reason)
         raise JitIdentityCollisionError(user_id, source_provider, reason)
+
+    @staticmethod
+    def _provisioned_for(existing: Account, user_id: str) -> bool:
+        """Whether *user_id* is exactly the identity *existing*, with no subject recorded, was provisioned for.
+
+        The SCIM face stores ``userName`` unchanged as the account name and
+        ``externalId`` as ``external_id``. An ``external_id`` whose sign-in reaches this
+        account is the owner's, so it is then the one match. The name of an ``external``
+        account is a sanitised stem, which other subjects share, so it never counts.
+        """
+        if JitProvisioner.external_id_reaches(existing):
+            return existing.external_id == user_id
+        return not existing.external and existing.username == user_id
+
+    @staticmethod
+    def external_id_reaches(account: Account) -> bool:
+        """Whether a sign-in by the subject *account* carries as ``external_id`` looks this account up."""
+        if not account.external_id:
+            return False
+        stem = JitProvisioner.sanitise_username(account.external_id)
+        return account.username in (account.external_id, stem)
 
     def _may_adopt(self, existing: Account, source_provider: str) -> bool:
         """Whether *source_provider* owns the identity behind *existing*.

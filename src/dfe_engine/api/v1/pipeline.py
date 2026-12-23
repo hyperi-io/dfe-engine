@@ -63,7 +63,6 @@ def _get_task_manager(request: Request) -> TaskManager:
 async def list_templates(
     query: ListParams,
     user: CurrentUser,
-    _auth: None = Depends(require_action(scopes_dict["pipeline_read"])),
 ) -> Page[PipelineTemplate]:
     """List available Vector pipeline templates."""
     from dfe_engine.pipeline.pipeline_controller import PipelineBuilderController
@@ -97,7 +96,6 @@ async def build_pipeline(
     request: Request,
     response: Response,
     user: CurrentUser,
-    _auth: None = Depends(require_action(scopes_dict["pipeline_write"])),
 ) -> TaskOperation:
     """Start pipeline manifest generation, answering the operation to poll."""
     manager = _get_task_manager(request)

@@ -2,24 +2,28 @@
 
 Where each engine API operation goes in the resource hierarchy. `scripts/route_map.py` generates this page from the engine's routes, `scripts/route-plan.toml` and `scripts/route-consumers.json`: change those and run `uv run python scripts/generate_openapi.py`, never this page.
 
-One row per operation the engine serves today. **New** is where it goes, and its operation id, `dfe` CLI command and MCP tool all come from that path. An MCP tool exists only for an operation that opts in. **Consumers** counts the files in each repo that name the old path, whatever the method (ui = dfe-ui 8c5e6a4a5bbe, infra = dfe-infra a235b788df2a, docker = dfe-docker 4ba5d7ab78f7, cli = dfe-engine 80f738fbc544).
+One row per operation in the app's spec, which holds every operation a deployment can serve. **New** is where it goes, and its operation id and `dfe` CLI command come from that path. **Consumers** counts the files in each repo that name the old path, whatever the method (ui = dfe-ui b5c4389e7f84, infra = dfe-infra 164f46877835, docker = dfe-docker a1e572a1570a, cli = dfe-engine 00d18ca3b046). Every path is below `/api/v1`. An operation the engine serves but the schema leaves out is listed under [Not in the schema](#not-in-the-schema).
 
 ## Summary
 
+The 342 operations, by what happens to each:
+
 | Status | Operations | Meaning |
-|---|---|---|
+| --- | ---: | --- |
 | moved | 88 | A new path, method or both |
 | merged into | 10 | Folded into the operation **New** names |
 | unchanged | 45 | Same method and path |
 | frozen | 57 | Kept as it is |
 | decide | 142 | Not placed yet: see its question |
 | removed | 0 | Gone, with nothing in its place |
-| total | 342 | |
+| total | 342 | - |
 
 ## Questions
 
+The 26 open questions, with the operations each holds:
+
 | Question | Operations |
-|---|---|
+| --- | ---: |
 | [apps-depth](#apps-depth) | 22 |
 | [detection-rules](#detection-rules) | 20 |
 | [groups-scope](#groups-scope) | 11 |
@@ -49,262 +53,545 @@ One row per operation the engine serves today. **New** is where it goes, and its
 
 ## deployment
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/app-contracts/{service}` | `GET /api/v1/deployment/apps/{app}/contract` | `deployment.apps.contract.get` | `dfe deployment apps contract get` | `dfe_deployment_apps_contract_get` | moved | 0 | One contract per app image, so a singleton under the app. |
-| `GET /api/v1/apps` | `GET /api/v1/deployment/apps` | `deployment.apps.list` | `dfe deployment apps list` | `dfe_deployment_apps_list` | moved | ui 4, infra 2 |  |
-| `POST /api/v1/apps/{service}/instances` | `PUT /api/v1/deployment/apps/{app}/instances/{instance}` | `deployment.apps.instances.apply` | `dfe deployment apps instances apply` | `dfe_deployment_apps_instances_apply` | moved | ui 3 | One PUT creates (`If-None-Match: *`) and replaces (`If-Match`). |
-| `DELETE /api/v1/apps/{service}/{instance}` | `DELETE /api/v1/deployment/apps/{app}/instances/{instance}` | `deployment.apps.instances.delete` | `dfe deployment apps instances delete` | `dfe_deployment_apps_instances_delete` | moved | ui 2 |  |
-| `GET /api/v1/apps/{service}/{instance}` | `GET /api/v1/deployment/apps/{app}/instances/{instance}` | `deployment.apps.instances.get` | `dfe deployment apps instances get` | `dfe_deployment_apps_instances_get` | moved | ui 2 |  |
-| `GET /api/v1/backing-services` | `GET /api/v1/deployment/backing-services` | `deployment.backing-services.list` | `dfe deployment backing-services list` | `dfe_deployment_backing_services_list` | moved | ui 2, infra 1 |  |
-| `GET /api/v1/backing-services/{service}` | `GET /api/v1/deployment/backing-services/{service}` | `deployment.backing-services.get` | `dfe deployment backing-services get` | `dfe_deployment_backing_services_get` | moved | 0 |  |
-| `GET /api/v1/deployment/admin-links` | `GET /api/v1/deployment/admin-links` | `deployment.admin-links.list` | `dfe deployment admin-links list` | `dfe_deployment_admin_links_list` | unchanged | ui 3, infra 1 |  |
-| `GET /api/v1/kafka/topics` | `GET /api/v1/deployment/topics` | `deployment.topics.list` | `dfe deployment topics list` | `dfe_deployment_topics_list` | moved | infra 1 |  |
-| `POST /api/v1/kafka/topics/ensure` | `POST /api/v1/deployment/topics/ensure` | `deployment.topics.ensure` | `dfe deployment topics ensure` | `dfe_deployment_topics_ensure` | moved | 0 |  |
-| `POST /api/v1/kafka/topics/remove` | `POST /api/v1/deployment/topics/remove` | `deployment.topics.remove` | `dfe deployment topics remove` | `dfe_deployment_topics_remove` | moved | 0 |  |
-| `POST /api/v1/kafka/topics/update` | `POST /api/v1/deployment/topics/update` | `deployment.topics.update` | `dfe deployment topics update` | `dfe_deployment_topics_update` | moved | 0 |  |
+12 operations under deployment, where each goes and how many consumer files name its old path:
+
+| Old | New | Status | Consumers |
+| --- | --- | --- | --- |
+| `GET /app-contracts/{service}` | `GET /deployment/apps/{app}/contract` | moved [1] | 0 |
+| `GET /apps` | `GET /deployment/apps` | moved | ui 4, infra 2 |
+| `POST /apps/{service}/instances` | `PUT /deployment/apps/{app}/instances/{instance}` | moved [2] | ui 3 |
+| `GET /apps/{service}/{instance}` | `GET /deployment/apps/{app}/instances/{instance}` | moved | ui 2, docker 1 |
+| `DELETE /apps/{service}/{instance}` | `DELETE /deployment/apps/{app}/instances/{instance}` | moved | ui 2, docker 1 |
+| `GET /backing-services` | `GET /deployment/backing-services` | moved | ui 2, infra 1 |
+| `GET /backing-services/{service}` | `GET /deployment/backing-services/{service}` | moved | 0 |
+| `GET /deployment/admin-links` | `GET /deployment/admin-links` | unchanged | ui 4 |
+| `GET /kafka/topics` | `GET /deployment/topics` | moved | infra 1 |
+| `POST /kafka/topics/ensure` | `POST /deployment/topics/ensure` | moved | 0 |
+| `POST /kafka/topics/remove` | `POST /deployment/topics/remove` | moved | 0 |
+| `POST /kafka/topics/update` | `POST /deployment/topics/update` | moved | 0 |
+
+Notes:
+
+1. One contract per app image, so a singleton under the app.
+2. One PUT creates (`If-None-Match: *`) and replaces (`If-Match`).
+
+The operation id and CLI command of each new path under deployment:
+
+| New | Operation id | CLI |
+| --- | --- | --- |
+| `GET /deployment/admin-links` | `deployment.admin-links.list` | `dfe deployment admin-links list` |
+| `GET /deployment/apps` | `deployment.apps.list` | `dfe deployment apps list` |
+| `GET /deployment/apps/{app}/contract` | `deployment.apps.contract.get` | `dfe deployment apps contract get` |
+| `GET /deployment/apps/{app}/instances/{instance}` | `deployment.apps.instances.get` | `dfe deployment apps instances get` |
+| `PUT /deployment/apps/{app}/instances/{instance}` | `deployment.apps.instances.apply` | `dfe deployment apps instances apply` |
+| `DELETE /deployment/apps/{app}/instances/{instance}` | `deployment.apps.instances.delete` | `dfe deployment apps instances delete` |
+| `GET /deployment/backing-services` | `deployment.backing-services.list` | `dfe deployment backing-services list` |
+| `GET /deployment/backing-services/{service}` | `deployment.backing-services.get` | `dfe deployment backing-services get` |
+| `GET /deployment/topics` | `deployment.topics.list` | `dfe deployment topics list` |
+| `POST /deployment/topics/ensure` | `deployment.topics.ensure` | `dfe deployment topics ensure` |
+| `POST /deployment/topics/remove` | `deployment.topics.remove` | `dfe deployment topics remove` |
+| `POST /deployment/topics/update` | `deployment.topics.update` | `dfe deployment topics update` |
 
 ## governance
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/gitops/auto-merge` | `GET /api/v1/governance/settings/{setting}` | `governance.settings.get` | `dfe governance settings get` | `dfe_governance_settings_get` | moved | ui 3 | Auto-merge is one of the governance settings. |
-| `PUT /api/v1/gitops/auto-merge` | `PUT /api/v1/governance/settings/{setting}` | `governance.settings.apply` | `dfe governance settings apply` | `dfe_governance_settings_apply` | moved | ui 3 | Auto-merge is one of the governance settings. |
-| `GET /api/v1/gitops/log` | `GET /api/v1/governance/changes` | `governance.changes.list` | `dfe governance changes list` | `dfe_governance_changes_list` | moved | ui 2 | The gitops log is the change history. |
-| `GET /api/v1/governance/actions` | `GET /api/v1/governance/actions` | `governance.actions.list` | `dfe governance actions list` | `dfe_governance_actions_list` | unchanged | ui 2 |  |
-| `GET /api/v1/governance/actions/{name}` | `GET /api/v1/governance/actions/{action}` | `governance.actions.get` | `dfe governance actions get` | `dfe_governance_actions_get` | moved | ui 2 | Same URL: the path parameter is renamed. |
-| `POST /api/v1/governance/actions/{name}/invoke` | `POST /api/v1/governance/actions/{action}/invoke` | `governance.actions.invoke` | `dfe governance actions invoke` | `dfe_governance_actions_invoke` | moved | ui 3 | Same URL: the path parameter is renamed. |
-| `POST /api/v1/governance/admin/actions` | `PUT /api/v1/governance/actions/{action}` | `governance.actions.apply` | `dfe governance actions apply` | `dfe_governance_actions_apply` | moved | ui 3 | One PUT creates (`If-None-Match: *`) and replaces (`If-Match`). |
-| `POST /api/v1/governance/admin/actions/validate` | `PUT /api/v1/governance/actions/{action}` | `governance.actions.apply` | `dfe governance actions apply` | `dfe_governance_actions_apply` | merged into | 0 | Validation is the apply with `dry_run=true`. |
-| `DELETE /api/v1/governance/admin/actions/{name}` | `DELETE /api/v1/governance/actions/{action}` | `governance.actions.delete` | `dfe governance actions delete` | `dfe_governance_actions_delete` | moved | ui 3 |  |
-| `POST /api/v1/governance/admin/policies` | `PUT /api/v1/governance/policies/{policy}` | `governance.policies.apply` | `dfe governance policies apply` | `dfe_governance_policies_apply` | moved | ui 2 | One PUT creates (`If-None-Match: *`) and replaces (`If-Match`). |
-| `DELETE /api/v1/governance/admin/policies/{name}` | `DELETE /api/v1/governance/policies/{policy}` | `governance.policies.delete` | `dfe governance policies delete` | `dfe_governance_policies_delete` | moved | ui 2 |  |
-| `POST /api/v1/governance/ch-rbac/reconcile` | `POST /api/v1/governance/ch-rbac/reconcile` | `governance.ch-rbac.reconcile` | `dfe governance ch-rbac reconcile` | `dfe_governance_ch_rbac_reconcile` | unchanged | ui 2 |  |
-| `GET /api/v1/governance/policies` | `GET /api/v1/governance/policies` | `governance.policies.list` | `dfe governance policies list` | `dfe_governance_policies_list` | unchanged | ui 2 |  |
-| `GET /api/v1/governance/policies/{name}` | `GET /api/v1/governance/policies/{policy}` | `governance.policies.get` | `dfe governance policies get` | `dfe_governance_policies_get` | moved | ui 2 | Same URL: the path parameter is renamed. |
-| `GET /api/v1/library` | `GET /api/v1/governance/library` | `governance.library.list` | `dfe governance library list` | `dfe_governance_library_list` | moved | ui 3, infra 1 |  |
-| `POST /api/v1/library` | `PUT /api/v1/governance/library/{item}` | `governance.library.apply` | `dfe governance library apply` | `dfe_governance_library_apply` | moved | ui 3, infra 1 | One PUT creates (`If-None-Match: *`) and replaces (`If-Match`). |
-| `GET /api/v1/library/kinds` | `GET /api/v1/governance/library/kinds` | `governance.library.kinds` | `dfe governance library kinds` | `dfe_governance_library_kinds` | moved | ui 2 |  |
-| `DELETE /api/v1/library/{artifact}` | `DELETE /api/v1/governance/library/{item}` | `governance.library.delete` | `dfe governance library delete` | `dfe_governance_library_delete` | moved | ui 2 |  |
-| `GET /api/v1/library/{artifact}` | `GET /api/v1/governance/library/{item}` | `governance.library.get` | `dfe governance library get` | `dfe_governance_library_get` | moved | ui 2 |  |
-| `PATCH /api/v1/library/{artifact}` | `PUT /api/v1/governance/library/{item}` | `governance.library.apply` | `dfe governance library apply` | `dfe_governance_library_apply` | merged into | ui 2 | PATCH folds into the apply, which takes the whole desired state. |
-| `POST /api/v1/library/{artifact}/rollback` | `POST /api/v1/governance/library/{item}/rollback` | `governance.library.rollback` | `dfe governance library rollback` | `dfe_governance_library_rollback` | moved | ui 2 |  |
-| `PUT /api/v1/library/{artifact}/state` | `PUT /api/v1/governance/library/{item}/state` | `governance.library.state.apply` | `dfe governance library state apply` | `dfe_governance_library_state_apply` | moved | ui 2 |  |
-| `DELETE /api/v1/library/{artifact}/tags/{tag}` | `DELETE /api/v1/governance/library/{item}/tags/{tag}` | `governance.library.tags.delete` | `dfe governance library tags delete` | `dfe_governance_library_tags_delete` | moved | ui 2 |  |
-| `PUT /api/v1/library/{artifact}/tags/{tag}` | `PUT /api/v1/governance/library/{item}/tags/{tag}` | `governance.library.tags.apply` | `dfe governance library tags apply` | `dfe_governance_library_tags_apply` | moved | ui 2 |  |
-| `GET /api/v1/library/{artifact}/usage` | `GET /api/v1/governance/library/{item}/usage` | `governance.library.usage.get` | `dfe governance library usage get` | `dfe_governance_library_usage_get` | moved | ui 2 |  |
-| `GET /api/v1/library/{artifact}/versions` | `GET /api/v1/governance/library/{item}/versions` | `governance.library.versions.list` | `dfe governance library versions list` | `dfe_governance_library_versions_list` | moved | ui 2 |  |
-| `POST /api/v1/library/{artifact}/versions` | `POST /api/v1/governance/library/{item}/versions` | `governance.library.versions.create` | `dfe governance library versions create` | `dfe_governance_library_versions_create` | moved | ui 2 |  |
-| `GET /api/v1/library/{artifact}/versions/{version}` | `GET /api/v1/governance/library/{item}/versions/{version}` | `governance.library.versions.get` | `dfe governance library versions get` | `dfe_governance_library_versions_get` | moved | ui 2 |  |
+<details>
+<summary>Routing under governance</summary>
+
+28 operations under governance, where each goes and how many consumer files name its old path:
+
+| Old | New | Status | Consumers |
+| --- | --- | --- | --- |
+| `GET /gitops/auto-merge` | `GET /governance/settings/{setting}` | moved [1] | ui 4 |
+| `PUT /gitops/auto-merge` | `PUT /governance/settings/{setting}` | moved [1] | ui 4 |
+| `GET /gitops/log` | `GET /governance/changes` | moved [2] | ui 3 |
+| `GET /governance/actions` | `GET /governance/actions` | unchanged | ui 2 |
+| `GET /governance/actions/{name}` | `GET /governance/actions/{action}` | moved [3] | ui 2 |
+| `POST /governance/actions/{name}/invoke` | `POST /governance/actions/{action}/invoke` | moved [3] | ui 3 |
+| `POST /governance/admin/actions` | `PUT /governance/actions/{action}` | moved [4] | ui 3 |
+| `POST /governance/admin/actions/validate` | `PUT /governance/actions/{action}` | merged into [5] | 0 |
+| `DELETE /governance/admin/actions/{name}` | `DELETE /governance/actions/{action}` | moved | ui 3 |
+| `POST /governance/admin/policies` | `PUT /governance/policies/{policy}` | moved [4] | ui 2 |
+| `DELETE /governance/admin/policies/{name}` | `DELETE /governance/policies/{policy}` | moved | ui 2 |
+| `POST /governance/ch-rbac/reconcile` | `POST /governance/ch-rbac/reconcile` | unchanged | ui 2 |
+| `GET /governance/policies` | `GET /governance/policies` | unchanged | ui 2 |
+| `GET /governance/policies/{name}` | `GET /governance/policies/{policy}` | moved [3] | ui 2 |
+| `GET /library` | `GET /governance/library` | moved | ui 3, infra 1 |
+| `POST /library` | `PUT /governance/library/{item}` | moved [4] | ui 3, infra 1 |
+| `GET /library/kinds` | `GET /governance/library/kinds` | moved | ui 2 |
+| `GET /library/{artifact}` | `GET /governance/library/{item}` | moved | ui 4 |
+| `PATCH /library/{artifact}` | `PUT /governance/library/{item}` | merged into [6] | ui 4 |
+| `DELETE /library/{artifact}` | `DELETE /governance/library/{item}` | moved | ui 4 |
+| `POST /library/{artifact}/rollback` | `POST /governance/library/{item}/rollback` | moved | ui 2 |
+| `PUT /library/{artifact}/state` | `PUT /governance/library/{item}/state` | moved | ui 2 |
+| `PUT /library/{artifact}/tags/{tag}` | `PUT /governance/library/{item}/tags/{tag}` | moved | ui 2 |
+| `DELETE /library/{artifact}/tags/{tag}` | `DELETE /governance/library/{item}/tags/{tag}` | moved | ui 2 |
+| `GET /library/{artifact}/usage` | `GET /governance/library/{item}/usage` | moved | ui 2 |
+| `GET /library/{artifact}/versions` | `GET /governance/library/{item}/versions` | moved | ui 2 |
+| `POST /library/{artifact}/versions` | `POST /governance/library/{item}/versions` | moved | ui 2 |
+| `GET /library/{artifact}/versions/{version}` | `GET /governance/library/{item}/versions/{version}` | moved | ui 3 |
+
+Notes:
+
+1. Auto-merge is one of the governance settings.
+2. The gitops log is the change history.
+3. Same URL: the path parameter is renamed.
+4. One PUT creates (`If-None-Match: *`) and replaces (`If-Match`).
+5. Validation is the apply with `dry_run=true`.
+6. PATCH folds into the apply, which takes the whole desired state.
+
+</details>
+
+<details>
+<summary>Names under governance</summary>
+
+The operation id and CLI command of each new path under governance:
+
+| New | Operation id | CLI |
+| --- | --- | --- |
+| `GET /governance/actions` | `governance.actions.list` | `dfe governance actions list` |
+| `GET /governance/actions/{action}` | `governance.actions.get` | `dfe governance actions get` |
+| `PUT /governance/actions/{action}` | `governance.actions.apply` | `dfe governance actions apply` |
+| `DELETE /governance/actions/{action}` | `governance.actions.delete` | `dfe governance actions delete` |
+| `POST /governance/actions/{action}/invoke` | `governance.actions.invoke` | `dfe governance actions invoke` |
+| `POST /governance/ch-rbac/reconcile` | `governance.ch-rbac.reconcile` | `dfe governance ch-rbac reconcile` |
+| `GET /governance/changes` | `governance.changes.list` | `dfe governance changes list` |
+| `GET /governance/library` | `governance.library.list` | `dfe governance library list` |
+| `GET /governance/library/kinds` | `governance.library.kinds` | `dfe governance library kinds` |
+| `GET /governance/library/{item}` | `governance.library.get` | `dfe governance library get` |
+| `PUT /governance/library/{item}` | `governance.library.apply` | `dfe governance library apply` |
+| `DELETE /governance/library/{item}` | `governance.library.delete` | `dfe governance library delete` |
+| `POST /governance/library/{item}/rollback` | `governance.library.rollback` | `dfe governance library rollback` |
+| `PUT /governance/library/{item}/state` | `governance.library.state.apply` | `dfe governance library state apply` |
+| `PUT /governance/library/{item}/tags/{tag}` | `governance.library.tags.apply` | `dfe governance library tags apply` |
+| `DELETE /governance/library/{item}/tags/{tag}` | `governance.library.tags.delete` | `dfe governance library tags delete` |
+| `GET /governance/library/{item}/usage` | `governance.library.usage.get` | `dfe governance library usage get` |
+| `GET /governance/library/{item}/versions` | `governance.library.versions.list` | `dfe governance library versions list` |
+| `POST /governance/library/{item}/versions` | `governance.library.versions.create` | `dfe governance library versions create` |
+| `GET /governance/library/{item}/versions/{version}` | `governance.library.versions.get` | `dfe governance library versions get` |
+| `GET /governance/policies` | `governance.policies.list` | `dfe governance policies list` |
+| `GET /governance/policies/{policy}` | `governance.policies.get` | `dfe governance policies get` |
+| `PUT /governance/policies/{policy}` | `governance.policies.apply` | `dfe governance policies apply` |
+| `DELETE /governance/policies/{policy}` | `governance.policies.delete` | `dfe governance policies delete` |
+| `GET /governance/settings/{setting}` | `governance.settings.get` | `dfe governance settings get` |
+| `PUT /governance/settings/{setting}` | `governance.settings.apply` | `dfe governance settings apply` |
+
+</details>
 
 ## identity
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/auth/accounts` | `GET /api/v1/identity/accounts` | `identity.accounts.list` | `dfe identity accounts list` | `dfe_identity_accounts_list` | moved | ui 2, cli 1 |  |
-| `POST /api/v1/auth/accounts` | `PUT /api/v1/identity/accounts/{account}` | `identity.accounts.apply` | `dfe identity accounts apply` | `dfe_identity_accounts_apply` | merged into | ui 2, cli 1 | One PUT creates (`If-None-Match: *`) and replaces (`If-Match`). |
-| `GET /api/v1/auth/accounts/availability` | `PUT /api/v1/identity/accounts/{account}` | `identity.accounts.apply` | `dfe identity accounts apply` | `dfe_identity_accounts_apply` | merged into | 0 | Validation is the apply with `dry_run=true`. |
-| `DELETE /api/v1/auth/accounts/{username}` | `DELETE /api/v1/identity/accounts/{account}` | `identity.accounts.delete` | `dfe identity accounts delete` | `dfe_identity_accounts_delete` | moved | ui 2 |  |
-| `GET /api/v1/auth/accounts/{username}` | `GET /api/v1/identity/accounts/{account}` | `identity.accounts.get` | `dfe identity accounts get` | `dfe_identity_accounts_get` | moved | ui 2 |  |
-| `PUT /api/v1/auth/accounts/{username}` | `PUT /api/v1/identity/accounts/{account}` | `identity.accounts.apply` | `dfe identity accounts apply` | `dfe_identity_accounts_apply` | moved | ui 2 |  |
-| `GET /api/v1/auth/accounts/{username}/attributes` | `GET /api/v1/identity/accounts/{account}/attributes` | `identity.accounts.attributes.get` | `dfe identity accounts attributes get` | `dfe_identity_accounts_attributes_get` | moved | 0 |  |
-| `PUT /api/v1/auth/accounts/{username}/attributes` | `PUT /api/v1/identity/accounts/{account}/attributes` | `identity.accounts.attributes.apply` | `dfe identity accounts attributes apply` | `dfe_identity_accounts_attributes_apply` | moved | 0 |  |
-| `GET /api/v1/auth/accounts/{username}/git-status` | `GET /api/v1/identity/accounts/{account}/git-status` | `identity.accounts.git-status` | `dfe identity accounts git-status` | `dfe_identity_accounts_git_status` | moved | 0 |  |
-| `DELETE /api/v1/auth/accounts/{username}/identities/{key}` | `DELETE /api/v1/identity/accounts/{account}/identities/{identity}` | `identity.accounts.identities.delete` | `dfe identity accounts identities delete` | `dfe_identity_accounts_identities_delete` | moved | 0 |  |
-| `POST /api/v1/auth/accounts/{username}/reset-password` | `POST /api/v1/identity/accounts/{account}/reset-password` | `identity.accounts.reset-password` | `dfe identity accounts reset-password` | `dfe_identity_accounts_reset_password` | moved | ui 2 |  |
-| `POST /api/v1/auth/accounts/{username}/rotate-password` | `POST /api/v1/identity/accounts/{account}/rotate-password` | `identity.accounts.rotate-password` | `dfe identity accounts rotate-password` | `dfe_identity_accounts_rotate_password` | moved | 0 |  |
-| `GET /api/v1/auth/accounts/{username}/sensitive-attributes` | `GET /api/v1/identity/accounts/{account}/sensitive-attributes` | `identity.accounts.sensitive-attributes.get` | `dfe identity accounts sensitive-attributes get` | `dfe_identity_accounts_sensitive_attributes_get` | moved | 0 |  |
-| `PUT /api/v1/auth/accounts/{username}/sensitive-attributes` | `PUT /api/v1/identity/accounts/{account}/sensitive-attributes` | `identity.accounts.sensitive-attributes.apply` | `dfe identity accounts sensitive-attributes apply` | `dfe_identity_accounts_sensitive_attributes_apply` | moved | 0 |  |
-| `GET /api/v1/auth/api-keys` | `GET /api/v1/identity/api-keys` | `identity.api-keys.list` | `dfe identity api-keys list` | `dfe_identity_api_keys_list` | moved | ui 2 |  |
-| `POST /api/v1/auth/api-keys` | `POST /api/v1/identity/api-keys` | `identity.api-keys.create` | `dfe identity api-keys create` | `dfe_identity_api_keys_create` | moved | ui 2 |  |
-| `DELETE /api/v1/auth/api-keys/{short_token}` | `DELETE /api/v1/identity/api-keys/{key}` | `identity.api-keys.delete` | `dfe identity api-keys delete` | `dfe_identity_api_keys_delete` | moved | ui 2 |  |
-| `GET /api/v1/auth/oidc-providers` | `GET /api/v1/identity/oidc-providers` | `identity.oidc-providers.list` | `dfe identity oidc-providers list` | `dfe_identity_oidc_providers_list` | moved | ui 2 |  |
-| `POST /api/v1/auth/oidc-providers` | `PUT /api/v1/identity/oidc-providers/{provider}` | `identity.oidc-providers.apply` | `dfe identity oidc-providers apply` | `dfe_identity_oidc_providers_apply` | merged into | ui 2 | One PUT creates (`If-None-Match: *`) and replaces (`If-Match`). |
-| `DELETE /api/v1/auth/oidc-providers/{name}` | `DELETE /api/v1/identity/oidc-providers/{provider}` | `identity.oidc-providers.delete` | `dfe identity oidc-providers delete` | `dfe_identity_oidc_providers_delete` | moved | ui 2 |  |
-| `GET /api/v1/auth/oidc-providers/{name}` | `GET /api/v1/identity/oidc-providers/{provider}` | `identity.oidc-providers.get` | `dfe identity oidc-providers get` | `dfe_identity_oidc_providers_get` | moved | ui 2 |  |
-| `PUT /api/v1/auth/oidc-providers/{name}` | `PUT /api/v1/identity/oidc-providers/{provider}` | `identity.oidc-providers.apply` | `dfe identity oidc-providers apply` | `dfe_identity_oidc_providers_apply` | moved | ui 2 |  |
-| `POST /api/v1/auth/oidc-providers/{name}/sync` | `POST /api/v1/identity/oidc-providers/{provider}/sync` | `identity.oidc-providers.sync` | `dfe identity oidc-providers sync` | `dfe_identity_oidc_providers_sync` | moved | ui 2 |  |
-| `GET /api/v1/auth/oidc-providers/{name}/test` | `GET /api/v1/identity/oidc-providers/{provider}/test` | `identity.oidc-providers.test` | `dfe identity oidc-providers test` | `dfe_identity_oidc_providers_test` | moved | ui 2 |  |
-| `GET /api/v1/auth/oidc-providers/{name}/verify-login` | `GET /api/v1/identity/oidc-providers/{provider}/verify-login` | `identity.oidc-providers.verify-login` | `dfe identity oidc-providers verify-login` | `dfe_identity_oidc_providers_verify_login` | moved | ui 2 |  |
-| `GET /api/v1/auth/roles` | `GET /api/v1/identity/roles` | `identity.roles.list` | `dfe identity roles list` | `dfe_identity_roles_list` | moved | ui 2 |  |
-| `POST /api/v1/auth/roles` | `PUT /api/v1/identity/roles/{role}` | `identity.roles.apply` | `dfe identity roles apply` | `dfe_identity_roles_apply` | merged into | ui 2 | One PUT creates (`If-None-Match: *`) and replaces (`If-Match`). |
-| `GET /api/v1/auth/roles/scopes` | `GET /api/v1/identity/roles/scopes` | `identity.roles.scopes` | `dfe identity roles scopes` | `dfe_identity_roles_scopes` | moved | ui 2 |  |
-| `DELETE /api/v1/auth/roles/{name}` | `DELETE /api/v1/identity/roles/{role}` | `identity.roles.delete` | `dfe identity roles delete` | `dfe_identity_roles_delete` | moved | ui 2 |  |
-| `GET /api/v1/auth/roles/{name}` | `GET /api/v1/identity/roles/{role}` | `identity.roles.get` | `dfe identity roles get` | `dfe_identity_roles_get` | moved | ui 2 |  |
-| `PUT /api/v1/auth/roles/{name}` | `PUT /api/v1/identity/roles/{role}` | `identity.roles.apply` | `dfe identity roles apply` | `dfe_identity_roles_apply` | moved | ui 2 |  |
+<details>
+<summary>Routing under identity</summary>
+
+31 operations under identity, where each goes and how many consumer files name its old path:
+
+| Old | New | Status | Consumers |
+| --- | --- | --- | --- |
+| `GET /auth/accounts` | `GET /identity/accounts` | moved | ui 11 |
+| `POST /auth/accounts` | `PUT /identity/accounts/{account}` | merged into [1] | ui 11 |
+| `GET /auth/accounts/availability` | `PUT /identity/accounts/{account}` | merged into [2] | ui 2 |
+| `GET /auth/accounts/{username}` | `GET /identity/accounts/{account}` | moved | ui 7 |
+| `PUT /auth/accounts/{username}` | `PUT /identity/accounts/{account}` | moved | ui 7 |
+| `DELETE /auth/accounts/{username}` | `DELETE /identity/accounts/{account}` | moved | ui 7 |
+| `GET /auth/accounts/{username}/attributes` | `GET /identity/accounts/{account}/attributes` | moved | 0 |
+| `PUT /auth/accounts/{username}/attributes` | `PUT /identity/accounts/{account}/attributes` | moved | 0 |
+| `GET /auth/accounts/{username}/git-status` | `GET /identity/accounts/{account}/git-status` | moved | 0 |
+| `DELETE /auth/accounts/{username}/identities/{key}` | `DELETE /identity/accounts/{account}/identities/{identity}` | moved | ui 2 |
+| `POST /auth/accounts/{username}/reset-password` | `POST /identity/accounts/{account}/reset-password` | moved | ui 2 |
+| `POST /auth/accounts/{username}/rotate-password` | `POST /identity/accounts/{account}/rotate-password` | moved | 0 |
+| `GET /auth/accounts/{username}/sensitive-attributes` | `GET /identity/accounts/{account}/sensitive-attributes` | moved | 0 |
+| `PUT /auth/accounts/{username}/sensitive-attributes` | `PUT /identity/accounts/{account}/sensitive-attributes` | moved | 0 |
+| `GET /auth/api-keys` | `GET /identity/api-keys` | moved | ui 7 |
+| `POST /auth/api-keys` | `POST /identity/api-keys` | moved | ui 7 |
+| `DELETE /auth/api-keys/{short_token}` | `DELETE /identity/api-keys/{key}` | moved | ui 4 |
+| `GET /auth/oidc-providers` | `GET /identity/oidc-providers` | moved | ui 5 |
+| `POST /auth/oidc-providers` | `PUT /identity/oidc-providers/{provider}` | merged into [1] | ui 5 |
+| `GET /auth/oidc-providers/{name}` | `GET /identity/oidc-providers/{provider}` | moved | ui 3 |
+| `PUT /auth/oidc-providers/{name}` | `PUT /identity/oidc-providers/{provider}` | moved | ui 3 |
+| `DELETE /auth/oidc-providers/{name}` | `DELETE /identity/oidc-providers/{provider}` | moved | ui 3 |
+| `POST /auth/oidc-providers/{name}/sync` | `POST /identity/oidc-providers/{provider}/sync` | moved | ui 2 |
+| `GET /auth/oidc-providers/{name}/test` | `GET /identity/oidc-providers/{provider}/test` | moved | ui 2 |
+| `GET /auth/oidc-providers/{name}/verify-login` | `GET /identity/oidc-providers/{provider}/verify-login` | moved | ui 2 |
+| `GET /auth/roles` | `GET /identity/roles` | moved | ui 7 |
+| `POST /auth/roles` | `PUT /identity/roles/{role}` | merged into [1] | ui 7 |
+| `GET /auth/roles/scopes` | `GET /identity/roles/scopes` | moved | ui 3 |
+| `GET /auth/roles/{name}` | `GET /identity/roles/{role}` | moved | ui 6 |
+| `PUT /auth/roles/{name}` | `PUT /identity/roles/{role}` | moved | ui 6 |
+| `DELETE /auth/roles/{name}` | `DELETE /identity/roles/{role}` | moved | ui 6 |
+
+Notes:
+
+1. One PUT creates (`If-None-Match: *`) and replaces (`If-Match`).
+2. Validation is the apply with `dry_run=true`.
+
+</details>
+
+<details>
+<summary>Names under identity</summary>
+
+The operation id and CLI command of each new path under identity:
+
+| New | Operation id | CLI |
+| --- | --- | --- |
+| `GET /identity/accounts` | `identity.accounts.list` | `dfe identity accounts list` |
+| `GET /identity/accounts/{account}` | `identity.accounts.get` | `dfe identity accounts get` |
+| `PUT /identity/accounts/{account}` | `identity.accounts.apply` | `dfe identity accounts apply` |
+| `DELETE /identity/accounts/{account}` | `identity.accounts.delete` | `dfe identity accounts delete` |
+| `GET /identity/accounts/{account}/attributes` | `identity.accounts.attributes.get` | `dfe identity accounts attributes get` |
+| `PUT /identity/accounts/{account}/attributes` | `identity.accounts.attributes.apply` | `dfe identity accounts attributes apply` |
+| `GET /identity/accounts/{account}/git-status` | `identity.accounts.git-status` | `dfe identity accounts git-status` |
+| `DELETE /identity/accounts/{account}/identities/{identity}` | `identity.accounts.identities.delete` | `dfe identity accounts identities delete` |
+| `POST /identity/accounts/{account}/reset-password` | `identity.accounts.reset-password` | `dfe identity accounts reset-password` |
+| `POST /identity/accounts/{account}/rotate-password` | `identity.accounts.rotate-password` | `dfe identity accounts rotate-password` |
+| `GET /identity/accounts/{account}/sensitive-attributes` | `identity.accounts.sensitive-attributes.get` | `dfe identity accounts sensitive-attributes get` |
+| `PUT /identity/accounts/{account}/sensitive-attributes` | `identity.accounts.sensitive-attributes.apply` | `dfe identity accounts sensitive-attributes apply` |
+| `GET /identity/api-keys` | `identity.api-keys.list` | `dfe identity api-keys list` |
+| `POST /identity/api-keys` | `identity.api-keys.create` | `dfe identity api-keys create` |
+| `DELETE /identity/api-keys/{key}` | `identity.api-keys.delete` | `dfe identity api-keys delete` |
+| `GET /identity/oidc-providers` | `identity.oidc-providers.list` | `dfe identity oidc-providers list` |
+| `GET /identity/oidc-providers/{provider}` | `identity.oidc-providers.get` | `dfe identity oidc-providers get` |
+| `PUT /identity/oidc-providers/{provider}` | `identity.oidc-providers.apply` | `dfe identity oidc-providers apply` |
+| `DELETE /identity/oidc-providers/{provider}` | `identity.oidc-providers.delete` | `dfe identity oidc-providers delete` |
+| `POST /identity/oidc-providers/{provider}/sync` | `identity.oidc-providers.sync` | `dfe identity oidc-providers sync` |
+| `GET /identity/oidc-providers/{provider}/test` | `identity.oidc-providers.test` | `dfe identity oidc-providers test` |
+| `GET /identity/oidc-providers/{provider}/verify-login` | `identity.oidc-providers.verify-login` | `dfe identity oidc-providers verify-login` |
+| `GET /identity/roles` | `identity.roles.list` | `dfe identity roles list` |
+| `GET /identity/roles/scopes` | `identity.roles.scopes` | `dfe identity roles scopes` |
+| `GET /identity/roles/{role}` | `identity.roles.get` | `dfe identity roles get` |
+| `PUT /identity/roles/{role}` | `identity.roles.apply` | `dfe identity roles apply` |
+| `DELETE /identity/roles/{role}` | `identity.roles.delete` | `dfe identity roles delete` |
+
+</details>
 
 ## ingest
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/ingest/compat` | `GET /api/v1/ingest/compat` | `ingest.compat.get` | `dfe ingest compat get` | `dfe_ingest_compat_get` | unchanged | 0 |  |
-| `PUT /api/v1/ingest/compat` | `PUT /api/v1/ingest/compat` | `ingest.compat.apply` | `dfe ingest compat apply` | `dfe_ingest_compat_apply` | unchanged | 0 |  |
-| `GET /api/v1/ingest/compat-profiles` | `GET /api/v1/ingest/compat-profiles` | `ingest.compat-profiles.list` | `dfe ingest compat-profiles list` | `dfe_ingest_compat_profiles_list` | unchanged | 0 |  |
-| `GET /api/v1/ingest/compat-profiles/{profile}` | `GET /api/v1/ingest/compat-profiles/{profile}` | `ingest.compat-profiles.get` | `dfe ingest compat-profiles get` | `dfe_ingest_compat_profiles_get` | unchanged | 0 |  |
-| `GET /api/v1/ingest/rules` | `GET /api/v1/ingest/rules` | `ingest.rules.list` | `dfe ingest rules list` | `dfe_ingest_rules_list` | unchanged | 0 |  |
-| `POST /api/v1/ingest/rules/order` | `POST /api/v1/ingest/rules/order` | `ingest.rules.order` | `dfe ingest rules order` | `dfe_ingest_rules_order` | unchanged | 0 |  |
+6 operations under ingest, where each goes and how many consumer files name its old path:
+
+| Old | New | Status | Consumers |
+| --- | --- | --- | --- |
+| `GET /ingest/compat` | `GET /ingest/compat` | unchanged | ui 3 |
+| `PUT /ingest/compat` | `PUT /ingest/compat` | unchanged | ui 3 |
+| `GET /ingest/compat-profiles` | `GET /ingest/compat-profiles` | unchanged | ui 2 |
+| `GET /ingest/compat-profiles/{profile}` | `GET /ingest/compat-profiles/{profile}` | unchanged | 0 |
+| `GET /ingest/rules` | `GET /ingest/rules` | unchanged | ui 3 |
+| `POST /ingest/rules/order` | `POST /ingest/rules/order` | unchanged | ui 3 |
+
+The operation id and CLI command of each new path under ingest:
+
+| New | Operation id | CLI |
+| --- | --- | --- |
+| `GET /ingest/compat` | `ingest.compat.get` | `dfe ingest compat get` |
+| `PUT /ingest/compat` | `ingest.compat.apply` | `dfe ingest compat apply` |
+| `GET /ingest/compat-profiles` | `ingest.compat-profiles.list` | `dfe ingest compat-profiles list` |
+| `GET /ingest/compat-profiles/{profile}` | `ingest.compat-profiles.get` | `dfe ingest compat-profiles get` |
+| `GET /ingest/rules` | `ingest.rules.list` | `dfe ingest rules list` |
+| `POST /ingest/rules/order` | `ingest.rules.order` | `dfe ingest rules order` |
 
 ## operations
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/operations` | `GET /api/v1/operations` | `operations.list` | `dfe operations list` | `dfe_operations_list` | unchanged | 0 | Background tasks are operations (AIP-151). |
-| `GET /api/v1/operations/{operation}` | `GET /api/v1/operations/{operation}` | `operations.get` | `dfe operations get` | `dfe_operations_get` | unchanged | 0 | Background tasks are operations (AIP-151). |
-| `POST /api/v1/operations/{operation}/cancel` | `POST /api/v1/operations/{operation}/cancel` | `operations.cancel` | `dfe operations cancel` | `dfe_operations_cancel` | unchanged | 0 | Background tasks are operations (AIP-151). |
+3 operations under operations, where each goes and how many consumer files name its old path:
+
+| Old | New | Status | Consumers |
+| --- | --- | --- | --- |
+| `GET /operations` | `GET /operations` | unchanged [1] | ui 1 |
+| `GET /operations/{operation}` | `GET /operations/{operation}` | unchanged [1] | ui 1 |
+| `POST /operations/{operation}/cancel` | `POST /operations/{operation}/cancel` | unchanged [1] | ui 1 |
+
+Notes:
+
+1. Background tasks are operations (AIP-151).
+
+The operation id and CLI command of each new path under operations:
+
+| New | Operation id | CLI |
+| --- | --- | --- |
+| `GET /operations` | `operations.list` | `dfe operations list` |
+| `GET /operations/{operation}` | `operations.get` | `dfe operations get` |
+| `POST /operations/{operation}/cancel` | `operations.cancel` | `dfe operations cancel` |
 
 ## orgs
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/orgs` | `GET /api/v1/orgs` | `orgs.list` | `dfe orgs list` | `dfe_orgs_list` | unchanged | ui 5, infra 1, cli 1 |  |
-| `POST /api/v1/orgs` | `PUT /api/v1/orgs/{org}` | `orgs.apply` | `dfe orgs apply` | `dfe_orgs_apply` | merged into | ui 5, infra 1, cli 1 | One PUT creates (`If-None-Match: *`) and replaces (`If-Match`). |
-| `GET /api/v1/orgs/available-ids` | `GET /api/v1/orgs/available-ids` | `orgs.available-ids` | `dfe orgs available-ids` | `dfe_orgs_available_ids` | unchanged | 0 |  |
-| `DELETE /api/v1/orgs/{name}` | `DELETE /api/v1/orgs/{org}` | `orgs.delete` | `dfe orgs delete` | `dfe_orgs_delete` | moved | ui 3 | Same URL: the path parameter is renamed. |
-| `GET /api/v1/orgs/{name}` | `GET /api/v1/orgs/{org}` | `orgs.get` | `dfe orgs get` | `dfe_orgs_get` | moved | ui 3 | Same URL: the path parameter is renamed. |
-| `PUT /api/v1/orgs/{name}` | `PUT /api/v1/orgs/{org}` | `orgs.apply` | `dfe orgs apply` | `dfe_orgs_apply` | moved | ui 3 | Same URL: the path parameter is renamed. |
-| `GET /api/v1/orgs/{org}/ingest-credentials` | `GET /api/v1/orgs/{org}/ingest-credentials` | `orgs.ingest-credentials.list` | `dfe orgs ingest-credentials list` | `dfe_orgs_ingest_credentials_list` | unchanged | 0 |  |
-| `DELETE /api/v1/orgs/{org}/ingest-credentials/{credential}` | `DELETE /api/v1/orgs/{org}/ingest-credentials/{credential}` | `orgs.ingest-credentials.delete` | `dfe orgs ingest-credentials delete` | `dfe_orgs_ingest_credentials_delete` | unchanged | 0 |  |
-| `GET /api/v1/orgs/{org}/ingest-credentials/{credential}` | `GET /api/v1/orgs/{org}/ingest-credentials/{credential}` | `orgs.ingest-credentials.get` | `dfe orgs ingest-credentials get` | `dfe_orgs_ingest_credentials_get` | unchanged | 0 |  |
-| `PUT /api/v1/orgs/{org}/ingest-credentials/{credential}` | `PUT /api/v1/orgs/{org}/ingest-credentials/{credential}` | `orgs.ingest-credentials.apply` | `dfe orgs ingest-credentials apply` | `dfe_orgs_ingest_credentials_apply` | unchanged | 0 |  |
-| `POST /api/v1/orgs/{org}/ingest-credentials/{credential}/rotate` | `POST /api/v1/orgs/{org}/ingest-credentials/{credential}/rotate` | `orgs.ingest-credentials.rotate` | `dfe orgs ingest-credentials rotate` | `dfe_orgs_ingest_credentials_rotate` | unchanged | 0 |  |
+11 operations under orgs, where each goes and how many consumer files name its old path:
+
+| Old | New | Status | Consumers |
+| --- | --- | --- | --- |
+| `GET /orgs` | `GET /orgs` | unchanged | ui 13, infra 1 |
+| `POST /orgs` | `PUT /orgs/{org}` | merged into [1] | ui 13, infra 1 |
+| `GET /orgs/available-ids` | `GET /orgs/available-ids` | unchanged | 0 |
+| `GET /orgs/{name}` | `GET /orgs/{org}` | moved [2] | ui 9, docker 1 |
+| `PUT /orgs/{name}` | `PUT /orgs/{org}` | moved [2] | ui 9, docker 1 |
+| `DELETE /orgs/{name}` | `DELETE /orgs/{org}` | moved [2] | ui 9, docker 1 |
+| `GET /orgs/{org}/ingest-credentials` | `GET /orgs/{org}/ingest-credentials` | unchanged | 0 |
+| `GET /orgs/{org}/ingest-credentials/{credential}` | `GET /orgs/{org}/ingest-credentials/{credential}` | unchanged | ui 1 |
+| `PUT /orgs/{org}/ingest-credentials/{credential}` | `PUT /orgs/{org}/ingest-credentials/{credential}` | unchanged | ui 1 |
+| `DELETE /orgs/{org}/ingest-credentials/{credential}` | `DELETE /orgs/{org}/ingest-credentials/{credential}` | unchanged | ui 1 |
+| `POST /orgs/{org}/ingest-credentials/{credential}/rotate` | `POST /orgs/{org}/ingest-credentials/{credential}/rotate` | unchanged | 0 |
+
+Notes:
+
+1. One PUT creates (`If-None-Match: *`) and replaces (`If-Match`).
+2. Same URL: the path parameter is renamed.
+
+The operation id and CLI command of each new path under orgs:
+
+| New | Operation id | CLI |
+| --- | --- | --- |
+| `GET /orgs` | `orgs.list` | `dfe orgs list` |
+| `GET /orgs/available-ids` | `orgs.available-ids` | `dfe orgs available-ids` |
+| `GET /orgs/{org}` | `orgs.get` | `dfe orgs get` |
+| `PUT /orgs/{org}` | `orgs.apply` | `dfe orgs apply` |
+| `DELETE /orgs/{org}` | `orgs.delete` | `dfe orgs delete` |
+| `GET /orgs/{org}/ingest-credentials` | `orgs.ingest-credentials.list` | `dfe orgs ingest-credentials list` |
+| `GET /orgs/{org}/ingest-credentials/{credential}` | `orgs.ingest-credentials.get` | `dfe orgs ingest-credentials get` |
+| `PUT /orgs/{org}/ingest-credentials/{credential}` | `orgs.ingest-credentials.apply` | `dfe orgs ingest-credentials apply` |
+| `DELETE /orgs/{org}/ingest-credentials/{credential}` | `orgs.ingest-credentials.delete` | `dfe orgs ingest-credentials delete` |
+| `POST /orgs/{org}/ingest-credentials/{credential}/rotate` | `orgs.ingest-credentials.rotate` | `dfe orgs ingest-credentials rotate` |
 
 ## schemas
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/schemas` | `GET /api/v1/schemas` | `schemas.list` | `dfe schemas list` | `dfe_schemas_list` | unchanged | ui 2, infra 1 |  |
-| `DELETE /api/v1/schemas/definitions/{schema_path}` | `DELETE /api/v1/schemas/{schema}` | `schemas.delete` | `dfe schemas delete` | `dfe_schemas_delete` | moved | ui 5 |  |
-| `PATCH /api/v1/schemas/definitions/{schema_path}` | `PUT /api/v1/schemas/{schema}` | `schemas.apply` | `dfe schemas apply` | `dfe_schemas_apply` | merged into | ui 5 | PATCH folds into the apply, which takes the whole desired state. |
-| `POST /api/v1/schemas/definitions/{schema_path}` | `PUT /api/v1/schemas/{schema}` | `schemas.apply` | `dfe schemas apply` | `dfe_schemas_apply` | moved | ui 5 | One PUT creates (`If-None-Match: *`) and replaces (`If-Match`). |
-| `GET /api/v1/schemas/definitions/{schema_path}/export` | `GET /api/v1/schemas/{schema}/export` | `schemas.export` | `dfe schemas export` | `dfe_schemas_export` | moved | 0 |  |
-| `POST /api/v1/schemas/definitions/{schema_path}/versions` | `POST /api/v1/schemas/{schema}/versions` | `schemas.versions.create` | `dfe schemas versions create` | `dfe_schemas_versions_create` | moved | ui 2 |  |
-| `GET /api/v1/schemas/definitions/{schema_path}/versions/columns` | `GET /api/v1/schemas/{schema}/versions/columns` | `schemas.versions.columns` | `dfe schemas versions columns` | `dfe_schemas_versions_columns` | moved | ui 3 |  |
-| `DELETE /api/v1/schemas/definitions/{schema_path}/versions/{version}` | `DELETE /api/v1/schemas/{schema}/versions/{version}` | `schemas.versions.delete` | `dfe schemas versions delete` | `dfe_schemas_versions_delete` | moved | ui 2 |  |
-| `POST /api/v1/schemas/elastic-converter` | `POST /api/v1/schemas/elastic-converter` | `schemas.elastic-converter` | `dfe schemas elastic-converter` | `dfe_schemas_elastic_converter` | unchanged | ui 2 |  |
-| `POST /api/v1/schemas/import` | `POST /api/v1/schemas/import` | `schemas.import` | `dfe schemas import` | `dfe_schemas_import` | unchanged | 0 |  |
-| `GET /api/v1/schemas/vocabulary` | `GET /api/v1/schemas/vocabulary` | `schemas.vocabulary` | `dfe schemas vocabulary` | `dfe_schemas_vocabulary` | unchanged | 0 |  |
+11 operations under schemas, where each goes and how many consumer files name its old path:
+
+| Old | New | Status | Consumers |
+| --- | --- | --- | --- |
+| `GET /schemas` | `GET /schemas` | unchanged | ui 4, infra 1 |
+| `POST /schemas/definitions/{schema_path}` | `PUT /schemas/{schema}` | moved [1] | ui 8 |
+| `PATCH /schemas/definitions/{schema_path}` | `PUT /schemas/{schema}` | merged into [2] | ui 8 |
+| `DELETE /schemas/definitions/{schema_path}` | `DELETE /schemas/{schema}` | moved | ui 8 |
+| `GET /schemas/definitions/{schema_path}/export` | `GET /schemas/{schema}/export` | moved | ui 1 |
+| `POST /schemas/definitions/{schema_path}/versions` | `POST /schemas/{schema}/versions` | moved | ui 2 |
+| `GET /schemas/definitions/{schema_path}/versions/columns` | `GET /schemas/{schema}/versions/columns` | moved | ui 3 |
+| `DELETE /schemas/definitions/{schema_path}/versions/{version}` | `DELETE /schemas/{schema}/versions/{version}` | moved | ui 2 |
+| `POST /schemas/elastic-converter` | `POST /schemas/elastic-converter` | unchanged | ui 2 |
+| `POST /schemas/import` | `POST /schemas/import` | unchanged | 0 |
+| `GET /schemas/vocabulary` | `GET /schemas/vocabulary` | unchanged | ui 3 |
+
+Notes:
+
+1. One PUT creates (`If-None-Match: *`) and replaces (`If-Match`).
+2. PATCH folds into the apply, which takes the whole desired state.
+
+The operation id and CLI command of each new path under schemas:
+
+| New | Operation id | CLI |
+| --- | --- | --- |
+| `GET /schemas` | `schemas.list` | `dfe schemas list` |
+| `POST /schemas/elastic-converter` | `schemas.elastic-converter` | `dfe schemas elastic-converter` |
+| `POST /schemas/import` | `schemas.import` | `dfe schemas import` |
+| `GET /schemas/vocabulary` | `schemas.vocabulary` | `dfe schemas vocabulary` |
+| `PUT /schemas/{schema}` | `schemas.apply` | `dfe schemas apply` |
+| `DELETE /schemas/{schema}` | `schemas.delete` | `dfe schemas delete` |
+| `GET /schemas/{schema}/export` | `schemas.export` | `dfe schemas export` |
+| `POST /schemas/{schema}/versions` | `schemas.versions.create` | `dfe schemas versions create` |
+| `GET /schemas/{schema}/versions/columns` | `schemas.versions.columns` | `dfe schemas versions columns` |
+| `DELETE /schemas/{schema}/versions/{version}` | `schemas.versions.delete` | `dfe schemas versions delete` |
 
 ## sources
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `DELETE /api/v1/field-maps/{standard}/{source}` | `DELETE /api/v1/sources/{source}/field-maps/{field_map}` | `sources.field-maps.delete` | `dfe sources field-maps delete` | `dfe_sources_field_maps_delete` | moved | ui 2 |  |
-| `GET /api/v1/field-maps/{standard}/{source}` | `GET /api/v1/sources/{source}/field-maps/{field_map}` | `sources.field-maps.get` | `dfe sources field-maps get` | `dfe_sources_field_maps_get` | moved | ui 2 |  |
-| `GET /api/v1/schemas/{source_name}/json-paths` | `GET /api/v1/sources/{source}/json-paths` | `sources.json-paths` | `dfe sources json-paths` | `dfe_sources_json_paths` | moved | ui 3 |  |
-| `POST /api/v1/schemas/{source_name}/promote-field` | `POST /api/v1/sources/{source}/promote-field` | `sources.promote-field` | `dfe sources promote-field` | `dfe_sources_promote_field` | moved | ui 3 |  |
-| `GET /api/v1/schemas/{source_name}/sample-rows` | `GET /api/v1/sources/{source}/sample-rows` | `sources.sample-rows` | `dfe sources sample-rows` | `dfe_sources_sample_rows` | moved | ui 2 |  |
-| `GET /api/v1/sources` | `GET /api/v1/sources` | `sources.list` | `dfe sources list` | `dfe_sources_list` | unchanged | ui 5, infra 4, docker 1 |  |
-| `POST /api/v1/sources` | `PUT /api/v1/sources/{source}` | `sources.apply` | `dfe sources apply` | `dfe_sources_apply` | merged into | ui 5, infra 4, docker 1 | One PUT creates (`If-None-Match: *`) and replaces (`If-Match`). |
-| `POST /api/v1/sources/bulk` | `POST /api/v1/sources/bulk` | `sources.bulk` | `dfe sources bulk` | `dfe_sources_bulk` | unchanged | ui 2 |  |
-| `GET /api/v1/sources/catalogue` | `GET /api/v1/sources/catalogue` | `sources.catalogue` | `dfe sources catalogue` | `dfe_sources_catalogue` | unchanged | ui 2 |  |
-| `GET /api/v1/sources/catalogue-tags` | `GET /api/v1/sources/catalogue-tags` | `sources.catalogue-tags` | `dfe sources catalogue-tags` | `dfe_sources_catalogue_tags` | unchanged | 0 |  |
-| `GET /api/v1/sources/engines` | `GET /api/v1/sources/engines` | `sources.engines` | `dfe sources engines` | `dfe_sources_engines` | unchanged | ui 2 |  |
-| `POST /api/v1/sources/from-catalogue` | `POST /api/v1/sources/from-catalogue` | `sources.from-catalogue` | `dfe sources from-catalogue` | `dfe_sources_from_catalogue` | unchanged | ui 2 |  |
-| `POST /api/v1/sources/import` | `POST /api/v1/sources/import` | `sources.import` | `dfe sources import` | `dfe_sources_import` | unchanged | 0 |  |
-| `POST /api/v1/sources/reconcile-apps` | `POST /api/v1/sources/reconcile-apps` | `sources.reconcile-apps` | `dfe sources reconcile-apps` | `dfe_sources_reconcile_apps` | unchanged | 0 |  |
-| `GET /api/v1/sources/reserved-names` | `GET /api/v1/sources/reserved-names` | `sources.reserved-names` | `dfe sources reserved-names` | `dfe_sources_reserved_names` | unchanged | 0 |  |
-| `POST /api/v1/sources/seed` | `POST /api/v1/sources/seed` | `sources.seed` | `dfe sources seed` | `dfe_sources_seed` | unchanged | ui 2 |  |
-| `DELETE /api/v1/sources/{name}` | `DELETE /api/v1/sources/{source}` | `sources.delete` | `dfe sources delete` | `dfe_sources_delete` | moved | ui 8, infra 2, docker 1 | Same URL: the path parameter is renamed. |
-| `GET /api/v1/sources/{name}` | `GET /api/v1/sources/{source}` | `sources.get` | `dfe sources get` | `dfe_sources_get` | moved | ui 8, infra 2, docker 1 | Same URL: the path parameter is renamed. |
-| `PATCH /api/v1/sources/{name}` | `PUT /api/v1/sources/{source}` | `sources.apply` | `dfe sources apply` | `dfe_sources_apply` | merged into | ui 8, infra 2, docker 1 | PATCH folds into the apply, which takes the whole desired state. |
-| `PUT /api/v1/sources/{name}` | `PUT /api/v1/sources/{source}` | `sources.apply` | `dfe sources apply` | `dfe_sources_apply` | moved | ui 8, infra 2, docker 1 | Same URL: the path parameter is renamed. |
-| `POST /api/v1/sources/{name}/build` | `POST /api/v1/sources/{source}/build` | `sources.build` | `dfe sources build` | `dfe_sources_build` | moved | ui 2 | Same URL: the path parameter is renamed. |
-| `GET /api/v1/sources/{name}/columns` | `GET /api/v1/sources/{source}/columns` | `sources.columns.list` | `dfe sources columns list` | `dfe_sources_columns_list` | moved | ui 2 | Same URL: the path parameter is renamed. |
-| `POST /api/v1/sources/{name}/deploy` | `POST /api/v1/sources/{source}/deploy` | `sources.deploy` | `dfe sources deploy` | `dfe_sources_deploy` | moved | ui 4, infra 1 | Same URL: the path parameter is renamed. |
-| `GET /api/v1/sources/{name}/export` | `GET /api/v1/sources/{source}/export` | `sources.export` | `dfe sources export` | `dfe_sources_export` | moved | 0 | Same URL: the path parameter is renamed. |
-| `GET /api/v1/sources/{name}/flow` | `GET /api/v1/sources/{source}/flow` | `sources.flow` | `dfe sources flow` | `dfe_sources_flow` | moved | ui 2 | Same URL: the path parameter is renamed. |
-| `GET /api/v1/sources/{name}/lag` | `GET /api/v1/sources/{source}/lag` | `sources.lag` | `dfe sources lag` | `dfe_sources_lag` | moved | 0 | Same URL: the path parameter is renamed. |
-| `POST /api/v1/sources/{name}/plan` | `POST /api/v1/sources/{source}/plan` | `sources.plan` | `dfe sources plan` | `dfe_sources_plan` | moved | ui 2 | Same URL: the path parameter is renamed. |
-| `GET /api/v1/sources/{name}/signals` | `GET /api/v1/sources/{source}/signals` | `sources.signals` | `dfe sources signals` | `dfe_sources_signals` | moved | 0 | Same URL: the path parameter is renamed. |
-| `GET /api/v1/sources/{name}/versions/{version}` | `GET /api/v1/sources/{source}/versions/{version}` | `sources.versions.get` | `dfe sources versions get` | `dfe_sources_versions_get` | moved | ui 2 | Same URL: the path parameter is renamed. |
-| `POST /api/v1/sources/{source}/sample` | `POST /api/v1/sources/{source}/sample` | `sources.sample` | `dfe sources sample` | `dfe_sources_sample` | unchanged | 0 |  |
+<details>
+<summary>Routing under sources</summary>
+
+30 operations under sources, where each goes and how many consumer files name its old path:
+
+| Old | New | Status | Consumers |
+| --- | --- | --- | --- |
+| `GET /field-maps/{standard}/{source}` | `GET /sources/{source}/field-maps/{field_map}` | moved | ui 2 |
+| `DELETE /field-maps/{standard}/{source}` | `DELETE /sources/{source}/field-maps/{field_map}` | moved | ui 2 |
+| `GET /schemas/{source_name}/json-paths` | `GET /sources/{source}/json-paths` | moved | ui 4 |
+| `POST /schemas/{source_name}/promote-field` | `POST /sources/{source}/promote-field` | moved | ui 3 |
+| `GET /schemas/{source_name}/sample-rows` | `GET /sources/{source}/sample-rows` | moved | ui 4 |
+| `GET /sources` | `GET /sources` | unchanged | ui 12, infra 4, docker 3 |
+| `POST /sources` | `PUT /sources/{source}` | merged into [1] | ui 12, infra 4, docker 3 |
+| `POST /sources/bulk` | `POST /sources/bulk` | unchanged | ui 3 |
+| `GET /sources/catalogue` | `GET /sources/catalogue` | unchanged | ui 3 |
+| `GET /sources/catalogue-tags` | `GET /sources/catalogue-tags` | unchanged | ui 2 |
+| `GET /sources/engines` | `GET /sources/engines` | unchanged | ui 2 |
+| `POST /sources/from-catalogue` | `POST /sources/from-catalogue` | unchanged | ui 2 |
+| `POST /sources/import` | `POST /sources/import` | unchanged | 0 |
+| `POST /sources/reconcile-apps` | `POST /sources/reconcile-apps` | unchanged | 0 |
+| `GET /sources/reserved-names` | `GET /sources/reserved-names` | unchanged | 0 |
+| `POST /sources/seed` | `POST /sources/seed` | unchanged | ui 2 |
+| `GET /sources/{name}` | `GET /sources/{source}` | moved [2] | ui 20, infra 2, docker 1 |
+| `PUT /sources/{name}` | `PUT /sources/{source}` | moved [2] | ui 20, infra 2, docker 1 |
+| `PATCH /sources/{name}` | `PUT /sources/{source}` | merged into [3] | ui 20, infra 2, docker 1 |
+| `DELETE /sources/{name}` | `DELETE /sources/{source}` | moved [2] | ui 20, infra 2, docker 1 |
+| `POST /sources/{name}/build` | `POST /sources/{source}/build` | moved [2] | ui 3 |
+| `GET /sources/{name}/columns` | `GET /sources/{source}/columns` | moved [2] | ui 2 |
+| `POST /sources/{name}/deploy` | `POST /sources/{source}/deploy` | moved [2] | ui 6, infra 1 |
+| `GET /sources/{name}/export` | `GET /sources/{source}/export` | moved [2] | 0 |
+| `GET /sources/{name}/flow` | `GET /sources/{source}/flow` | moved [2] | ui 4 |
+| `GET /sources/{name}/lag` | `GET /sources/{source}/lag` | moved [2] | ui 2 |
+| `POST /sources/{name}/plan` | `POST /sources/{source}/plan` | moved [2] | ui 2 |
+| `GET /sources/{name}/signals` | `GET /sources/{source}/signals` | moved [2] | 0 |
+| `GET /sources/{name}/versions/{version}` | `GET /sources/{source}/versions/{version}` | moved [2] | ui 2 |
+| `POST /sources/{source}/sample` | `POST /sources/{source}/sample` | unchanged | 0 |
+
+Notes:
+
+1. One PUT creates (`If-None-Match: *`) and replaces (`If-Match`).
+2. Same URL: the path parameter is renamed.
+3. PATCH folds into the apply, which takes the whole desired state.
+
+</details>
+
+<details>
+<summary>Names under sources</summary>
+
+The operation id and CLI command of each new path under sources:
+
+| New | Operation id | CLI |
+| --- | --- | --- |
+| `GET /sources` | `sources.list` | `dfe sources list` |
+| `POST /sources/bulk` | `sources.bulk` | `dfe sources bulk` |
+| `GET /sources/catalogue` | `sources.catalogue` | `dfe sources catalogue` |
+| `GET /sources/catalogue-tags` | `sources.catalogue-tags` | `dfe sources catalogue-tags` |
+| `GET /sources/engines` | `sources.engines` | `dfe sources engines` |
+| `POST /sources/from-catalogue` | `sources.from-catalogue` | `dfe sources from-catalogue` |
+| `POST /sources/import` | `sources.import` | `dfe sources import` |
+| `POST /sources/reconcile-apps` | `sources.reconcile-apps` | `dfe sources reconcile-apps` |
+| `GET /sources/reserved-names` | `sources.reserved-names` | `dfe sources reserved-names` |
+| `POST /sources/seed` | `sources.seed` | `dfe sources seed` |
+| `GET /sources/{source}` | `sources.get` | `dfe sources get` |
+| `PUT /sources/{source}` | `sources.apply` | `dfe sources apply` |
+| `DELETE /sources/{source}` | `sources.delete` | `dfe sources delete` |
+| `POST /sources/{source}/build` | `sources.build` | `dfe sources build` |
+| `GET /sources/{source}/columns` | `sources.columns.list` | `dfe sources columns list` |
+| `POST /sources/{source}/deploy` | `sources.deploy` | `dfe sources deploy` |
+| `GET /sources/{source}/export` | `sources.export` | `dfe sources export` |
+| `GET /sources/{source}/field-maps/{field_map}` | `sources.field-maps.get` | `dfe sources field-maps get` |
+| `DELETE /sources/{source}/field-maps/{field_map}` | `sources.field-maps.delete` | `dfe sources field-maps delete` |
+| `GET /sources/{source}/flow` | `sources.flow` | `dfe sources flow` |
+| `GET /sources/{source}/json-paths` | `sources.json-paths` | `dfe sources json-paths` |
+| `GET /sources/{source}/lag` | `sources.lag` | `dfe sources lag` |
+| `POST /sources/{source}/plan` | `sources.plan` | `dfe sources plan` |
+| `POST /sources/{source}/promote-field` | `sources.promote-field` | `dfe sources promote-field` |
+| `POST /sources/{source}/sample` | `sources.sample` | `dfe sources sample` |
+| `GET /sources/{source}/sample-rows` | `sources.sample-rows` | `dfe sources sample-rows` |
+| `GET /sources/{source}/signals` | `sources.signals` | `dfe sources signals` |
+| `GET /sources/{source}/versions/{version}` | `sources.versions.get` | `dfe sources versions get` |
+
+</details>
 
 ## system
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/system/defaults` | `GET /api/v1/system/defaults` | `system.defaults.get` | `dfe system defaults get` | `dfe_system_defaults_get` | unchanged | ui 2 |  |
-| `PATCH /api/v1/system/defaults` | `PUT /api/v1/system/defaults` | `system.defaults.apply` | `dfe system defaults apply` | `dfe_system_defaults_apply` | moved | ui 2 | PATCH folds into the apply, which takes the whole desired state. |
-| `GET /api/v1/system/defaults/drift` | `GET /api/v1/system/defaults/drift` | `system.defaults.drift` | `dfe system defaults drift` | `dfe_system_defaults_drift` | unchanged | ui 2 |  |
-| `GET /api/v1/system/organisation` | `GET /api/v1/system/organisation` | `system.organisation.get` | `dfe system organisation get` | `dfe_system_organisation_get` | unchanged | 0 |  |
-| `PUT /api/v1/system/organisation` | `PUT /api/v1/system/organisation` | `system.organisation.apply` | `dfe system organisation apply` | `dfe_system_organisation_apply` | unchanged | 0 |  |
-| `GET /api/v1/system/retention` | `GET /api/v1/system/retention` | `system.retention.get` | `dfe system retention get` | `dfe_system_retention_get` | unchanged | ui 2 |  |
-| `PUT /api/v1/system/retention` | `PUT /api/v1/system/retention` | `system.retention.apply` | `dfe system retention apply` | `dfe_system_retention_apply` | unchanged | ui 2 |  |
-| `GET /api/v1/system/schema` | `GET /api/v1/system/schema` | `system.schema` | `dfe system schema` | `dfe_system_schema` | unchanged | infra 98, docker 3 |  |
-| `GET /api/v1/system/settings` | `GET /api/v1/system/settings` | `system.settings` | `dfe system settings` | `dfe_system_settings` | unchanged | ui 2 |  |
-| `GET /api/v1/system/status` | `GET /api/v1/system/status` | `system.status` | `dfe system status` | `dfe_system_status` | unchanged | 0 |  |
-| `GET /api/v1/system/version` | `GET /api/v1/system/version` | `system.version` | `dfe system version` | `dfe_system_version` | unchanged | ui 3, infra 1 |  |
+11 operations under system, where each goes and how many consumer files name its old path:
+
+| Old | New | Status | Consumers |
+| --- | --- | --- | --- |
+| `GET /system/defaults` | `GET /system/defaults` | unchanged | ui 2 |
+| `PATCH /system/defaults` | `PUT /system/defaults` | moved [1] | ui 2 |
+| `GET /system/defaults/drift` | `GET /system/defaults/drift` | unchanged | ui 2 |
+| `GET /system/organisation` | `GET /system/organisation` | unchanged | ui 6 |
+| `PUT /system/organisation` | `PUT /system/organisation` | unchanged | ui 6 |
+| `GET /system/retention` | `GET /system/retention` | unchanged | ui 2 |
+| `PUT /system/retention` | `PUT /system/retention` | unchanged | ui 2 |
+| `GET /system/schema` | `GET /system/schema` | unchanged | infra 100, docker 3 |
+| `GET /system/settings` | `GET /system/settings` | unchanged | ui 3 |
+| `GET /system/status` | `GET /system/status` | unchanged | 0 |
+| `GET /system/version` | `GET /system/version` | unchanged | ui 3, infra 1 |
+
+Notes:
+
+1. PATCH folds into the apply, which takes the whole desired state.
+
+The operation id and CLI command of each new path under system:
+
+| New | Operation id | CLI |
+| --- | --- | --- |
+| `GET /system/defaults` | `system.defaults.get` | `dfe system defaults get` |
+| `PUT /system/defaults` | `system.defaults.apply` | `dfe system defaults apply` |
+| `GET /system/defaults/drift` | `system.defaults.drift` | `dfe system defaults drift` |
+| `GET /system/organisation` | `system.organisation.get` | `dfe system organisation get` |
+| `PUT /system/organisation` | `system.organisation.apply` | `dfe system organisation apply` |
+| `GET /system/retention` | `system.retention.get` | `dfe system retention get` |
+| `PUT /system/retention` | `system.retention.apply` | `dfe system retention apply` |
+| `GET /system/schema` | `system.schema` | `dfe system schema` |
+| `GET /system/settings` | `system.settings` | `dfe system settings` |
+| `GET /system/status` | `system.status` | `dfe system status` |
+| `GET /system/version` | `system.version` | `dfe system version` |
 
 ## Frozen: protocol
 
-Protocol surface: token issue, OIDC or SCIM (RFC 7644) fixes its shape.
+Protocol surface: token issue, OIDC or SCIM (RFC 7644) fixes its format.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `POST /api/v1/auth/login` | `POST /api/v1/auth/login` | `auth.login` | `dfe auth login` | - | frozen | ui 6, infra 1, docker 1, cli 1 |  |
-| `POST /api/v1/auth/logout` | `POST /api/v1/auth/logout` | `auth.logout` | `dfe auth logout` | - | frozen | ui 3 |  |
-| `GET /api/v1/auth/me` | `GET /api/v1/auth/me` | `auth.me.list` | `dfe auth me list` | - | frozen | ui 7, cli 1 |  |
-| `POST /api/v1/auth/oidc/link` | `POST /api/v1/auth/oidc/link` | `auth.oidc.link` | `dfe auth oidc link` | - | frozen | 0 |  |
-| `POST /api/v1/auth/oidc/reauth` | `POST /api/v1/auth/oidc/reauth` | `auth.oidc.reauth` | `dfe auth oidc reauth` | - | frozen | 0 |  |
-| `GET /api/v1/auth/oidc/{provider}/callback` | `GET /api/v1/auth/oidc/{provider}/callback` | `auth.oidc.callback.list` | `dfe auth oidc callback list` | - | frozen | ui 2, infra 3 |  |
-| `GET /api/v1/auth/oidc/{provider}/login` | `GET /api/v1/auth/oidc/{provider}/login` | `auth.oidc.login.list` | `dfe auth oidc login list` | - | frozen | ui 3, infra 1 |  |
-| `GET /api/v1/auth/permissions` | `GET /api/v1/auth/permissions` | `auth.permissions.list` | `dfe auth permissions list` | - | frozen | ui 2 |  |
-| `POST /api/v1/auth/reauth` | `POST /api/v1/auth/reauth` | `auth.reauth` | `dfe auth reauth` | - | frozen | 0 |  |
-| `POST /api/v1/auth/refresh` | `POST /api/v1/auth/refresh` | `auth.refresh` | `dfe auth refresh` | - | frozen | ui 5 |  |
-| `GET /api/v1/auth/setup-status` | `GET /api/v1/auth/setup-status` | `auth.setup-status.list` | `dfe auth setup-status list` | - | frozen | ui 4, infra 5, docker 3 |  |
-| `POST /api/v1/auth/setup/retire-admin` | `POST /api/v1/auth/setup/retire-admin` | `auth.setup.retire-admin` | `dfe auth setup retire-admin` | - | frozen | docker 1 |  |
-| `GET /api/v1/scim/v2/Groups` | `GET /api/v1/scim/v2/Groups` | `scim.v2.groups.list` | `dfe scim v2 groups list` | - | frozen | 0 |  |
-| `POST /api/v1/scim/v2/Groups` | `POST /api/v1/scim/v2/Groups` | `scim.v2.groups.create` | `dfe scim v2 groups create` | - | frozen | 0 |  |
-| `DELETE /api/v1/scim/v2/Groups/{group_id}` | `DELETE /api/v1/scim/v2/Groups/{group_id}` | `scim.v2.groups.delete` | `dfe scim v2 groups delete` | - | frozen | 0 |  |
-| `GET /api/v1/scim/v2/Groups/{group_id}` | `GET /api/v1/scim/v2/Groups/{group_id}` | `scim.v2.groups.get` | `dfe scim v2 groups get` | - | frozen | 0 |  |
-| `PATCH /api/v1/scim/v2/Groups/{group_id}` | `PATCH /api/v1/scim/v2/Groups/{group_id}` | `scim.v2.groups.update` | `dfe scim v2 groups update` | - | frozen | 0 |  |
-| `PUT /api/v1/scim/v2/Groups/{group_id}` | `PUT /api/v1/scim/v2/Groups/{group_id}` | `scim.v2.groups.apply` | `dfe scim v2 groups apply` | - | frozen | 0 |  |
-| `GET /api/v1/scim/v2/ResourceTypes` | `GET /api/v1/scim/v2/ResourceTypes` | `scim.v2.resource-types.list` | `dfe scim v2 resource-types list` | - | frozen | 0 |  |
-| `GET /api/v1/scim/v2/Schemas` | `GET /api/v1/scim/v2/Schemas` | `scim.v2.schemas.list` | `dfe scim v2 schemas list` | - | frozen | 0 |  |
-| `GET /api/v1/scim/v2/ServiceProviderConfig` | `GET /api/v1/scim/v2/ServiceProviderConfig` | `scim.v2.service-provider-config.list` | `dfe scim v2 service-provider-config list` | - | frozen | 0 |  |
-| `GET /api/v1/scim/v2/Users` | `GET /api/v1/scim/v2/Users` | `scim.v2.users.list` | `dfe scim v2 users list` | - | frozen | infra 1 |  |
-| `POST /api/v1/scim/v2/Users` | `POST /api/v1/scim/v2/Users` | `scim.v2.users.create` | `dfe scim v2 users create` | - | frozen | infra 1 |  |
-| `DELETE /api/v1/scim/v2/Users/{user_id}` | `DELETE /api/v1/scim/v2/Users/{user_id}` | `scim.v2.users.delete` | `dfe scim v2 users delete` | - | frozen | 0 |  |
-| `GET /api/v1/scim/v2/Users/{user_id}` | `GET /api/v1/scim/v2/Users/{user_id}` | `scim.v2.users.get` | `dfe scim v2 users get` | - | frozen | 0 |  |
-| `PATCH /api/v1/scim/v2/Users/{user_id}` | `PATCH /api/v1/scim/v2/Users/{user_id}` | `scim.v2.users.update` | `dfe scim v2 users update` | - | frozen | 0 |  |
-| `PUT /api/v1/scim/v2/Users/{user_id}` | `PUT /api/v1/scim/v2/Users/{user_id}` | `scim.v2.users.apply` | `dfe scim v2 users apply` | - | frozen | 0 |  |
+<details>
+<summary>Frozen operations under protocol</summary>
+
+The 27 frozen operations keep their paths:
+
+| Operation | Operation id | CLI | Consumers |
+| --- | --- | --- | --- |
+| `POST /auth/login` | `auth.login` | `dfe auth login` | ui 12, infra 1, docker 2, cli 1 |
+| `POST /auth/logout` | `auth.logout` | `dfe auth logout` | ui 4 |
+| `GET /auth/me` | `auth.me.list` | `dfe auth me list` | ui 12, cli 1 |
+| `POST /auth/oidc/link` | `auth.oidc.link` | `dfe auth oidc link` | ui 2 |
+| `POST /auth/oidc/reauth` | `auth.oidc.reauth` | `dfe auth oidc reauth` | ui 3 |
+| `GET /auth/oidc/{provider}/callback` | `auth.oidc.callback.list` | `dfe auth oidc callback list` | ui 2, infra 3 |
+| `GET /auth/oidc/{provider}/login` | `auth.oidc.login.list` | `dfe auth oidc login list` | ui 3, infra 1 |
+| `GET /auth/permissions` | `auth.permissions.list` | `dfe auth permissions list` | ui 2 |
+| `POST /auth/reauth` | `auth.reauth` | `dfe auth reauth` | ui 10, docker 1 |
+| `POST /auth/refresh` | `auth.refresh` | `dfe auth refresh` | ui 5 |
+| `GET /auth/setup-status` | `auth.setup-status.list` | `dfe auth setup-status list` | ui 6, infra 5, docker 2 |
+| `POST /auth/setup/retire-admin` | `auth.setup.retire-admin` | `dfe auth setup retire-admin` | infra 1, docker 1 |
+| `GET /scim/v2/Groups` | `scim.v2.groups.list` | `dfe scim v2 groups list` | 0 |
+| `POST /scim/v2/Groups` | `scim.v2.groups.create` | `dfe scim v2 groups create` | 0 |
+| `GET /scim/v2/Groups/{group_id}` | `scim.v2.groups.get` | `dfe scim v2 groups get` | 0 |
+| `PUT /scim/v2/Groups/{group_id}` | `scim.v2.groups.apply` | `dfe scim v2 groups apply` | 0 |
+| `PATCH /scim/v2/Groups/{group_id}` | `scim.v2.groups.update` | `dfe scim v2 groups update` | 0 |
+| `DELETE /scim/v2/Groups/{group_id}` | `scim.v2.groups.delete` | `dfe scim v2 groups delete` | 0 |
+| `GET /scim/v2/ResourceTypes` | `scim.v2.resource-types.list` | `dfe scim v2 resource-types list` | 0 |
+| `GET /scim/v2/Schemas` | `scim.v2.schemas.list` | `dfe scim v2 schemas list` | 0 |
+| `GET /scim/v2/ServiceProviderConfig` | `scim.v2.service-provider-config.list` | `dfe scim v2 service-provider-config list` | 0 |
+| `GET /scim/v2/Users` | `scim.v2.users.list` | `dfe scim v2 users list` | infra 1 |
+| `POST /scim/v2/Users` | `scim.v2.users.create` | `dfe scim v2 users create` | infra 1 |
+| `GET /scim/v2/Users/{user_id}` | `scim.v2.users.get` | `dfe scim v2 users get` | 0 |
+| `PUT /scim/v2/Users/{user_id}` | `scim.v2.users.apply` | `dfe scim v2 users apply` | 0 |
+| `PATCH /scim/v2/Users/{user_id}` | `scim.v2.users.update` | `dfe scim v2 users update` | 0 |
+| `DELETE /scim/v2/Users/{user_id}` | `scim.v2.users.delete` | `dfe scim v2 users delete` | 0 |
+
+</details>
 
 ## Frozen: sigma
 
-Inert for 2.2.1 and hidden from the CLI and MCP. Placed when sigma returns.
+Inert for 2.2.1. The routes mount only when `sigma.enabled` is on, and the CLI builds from the default settings, so it has no sigma commands until then. Placed when sigma returns.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/sigma/bindings` | `GET /api/v1/sigma/bindings` | `sigma.bindings.list` | - | - | frozen | 0 |  |
-| `DELETE /api/v1/sigma/bindings/{rule_id}` | `DELETE /api/v1/sigma/bindings/{rule_id}` | `sigma.bindings.delete` | - | - | frozen | 0 |  |
-| `GET /api/v1/sigma/bindings/{rule_id}` | `GET /api/v1/sigma/bindings/{rule_id}` | `sigma.bindings.get` | - | - | frozen | 0 |  |
-| `GET /api/v1/sigma/catalogue` | `GET /api/v1/sigma/catalogue` | `sigma.catalogue.list` | - | - | frozen | 0 |  |
-| `DELETE /api/v1/sigma/catalogue/{rule_id}` | `DELETE /api/v1/sigma/catalogue/{rule_id}` | `sigma.catalogue.delete` | - | - | frozen | 0 |  |
-| `GET /api/v1/sigma/catalogue/{rule_id}` | `GET /api/v1/sigma/catalogue/{rule_id}` | `sigma.catalogue.get` | - | - | frozen | 0 |  |
-| `PUT /api/v1/sigma/catalogue/{rule_id}` | `PUT /api/v1/sigma/catalogue/{rule_id}` | `sigma.catalogue.apply` | - | - | frozen | 0 |  |
-| `POST /api/v1/sigma/catalogue/{rule_id}/adopt` | `POST /api/v1/sigma/catalogue/{rule_id}/adopt` | `sigma.catalogue.adopt` | - | - | frozen | 0 |  |
-| `POST /api/v1/sigma/catalogue/{rule_id}/deselect` | `POST /api/v1/sigma/catalogue/{rule_id}/deselect` | `sigma.catalogue.deselect` | - | - | frozen | 0 |  |
-| `POST /api/v1/sigma/catalogue/{rule_id}/select` | `POST /api/v1/sigma/catalogue/{rule_id}/select` | `sigma.catalogue.select` | - | - | frozen | 0 |  |
-| `GET /api/v1/sigma/logsource` | `GET /api/v1/sigma/logsource` | `sigma.logsource.list` | - | - | frozen | 0 |  |
-| `GET /api/v1/sigma/mappings/{source_name}` | `GET /api/v1/sigma/mappings/{source_name}` | `sigma.mappings.get` | - | - | frozen | 0 |  |
-| `POST /api/v1/sigma/propagate` | `POST /api/v1/sigma/propagate` | `sigma.propagate` | - | - | frozen | 0 |  |
-| `GET /api/v1/sigma/propagations/{task_id}` | `GET /api/v1/sigma/propagations/{task_id}` | `sigma.propagations.get` | - | - | frozen | 0 |  |
-| `GET /api/v1/sigma/providers` | `GET /api/v1/sigma/providers` | `sigma.providers.list` | - | - | frozen | 0 |  |
-| `POST /api/v1/sigma/providers` | `POST /api/v1/sigma/providers` | `sigma.providers.create` | - | - | frozen | 0 |  |
-| `DELETE /api/v1/sigma/providers/{name}` | `DELETE /api/v1/sigma/providers/{name}` | `sigma.providers.delete` | - | - | frozen | 0 |  |
-| `GET /api/v1/sigma/providers/{name}` | `GET /api/v1/sigma/providers/{name}` | `sigma.providers.get` | - | - | frozen | 0 |  |
-| `PUT /api/v1/sigma/providers/{name}` | `PUT /api/v1/sigma/providers/{name}` | `sigma.providers.apply` | - | - | frozen | 0 |  |
-| `POST /api/v1/sigma/providers/{name}/disable` | `POST /api/v1/sigma/providers/{name}/disable` | `sigma.providers.disable` | - | - | frozen | 0 |  |
-| `POST /api/v1/sigma/providers/{name}/enable` | `POST /api/v1/sigma/providers/{name}/enable` | `sigma.providers.enable` | - | - | frozen | 0 |  |
-| `POST /api/v1/sigma/providers/{name}/sync` | `POST /api/v1/sigma/providers/{name}/sync` | `sigma.providers.sync` | - | - | frozen | 0 |  |
-| `GET /api/v1/sigma/selected` | `GET /api/v1/sigma/selected` | `sigma.selected.list` | - | - | frozen | 0 |  |
-| `GET /api/v1/sigma/syncs/{task_id}` | `GET /api/v1/sigma/syncs/{task_id}` | `sigma.syncs.get` | - | - | frozen | 0 |  |
-| `GET /api/v1/sigma/views` | `GET /api/v1/sigma/views` | `sigma.views.list` | - | - | frozen | 0 |  |
-| `POST /api/v1/sigma/views` | `POST /api/v1/sigma/views` | `sigma.views.create` | - | - | frozen | 0 |  |
-| `DELETE /api/v1/sigma/views/{source_name}` | `DELETE /api/v1/sigma/views/{source_name}` | `sigma.views.delete` | - | - | frozen | 0 |  |
-| `GET /api/v1/sigma/views/{source_name}` | `GET /api/v1/sigma/views/{source_name}` | `sigma.views.get` | - | - | frozen | 0 |  |
-| `POST /api/v1/sigma/views/{source_name}` | `POST /api/v1/sigma/views/{source_name}` | `sigma.views.post` | - | - | frozen | 0 |  |
-| `PUT /api/v1/sigma/views/{source_name}` | `PUT /api/v1/sigma/views/{source_name}` | `sigma.views.apply` | - | - | frozen | 0 |  |
+<details>
+<summary>Frozen operations under sigma</summary>
+
+The 30 frozen operations keep their paths:
+
+| Operation | Operation id | CLI | Consumers |
+| --- | --- | --- | ---: |
+| `GET /sigma/bindings` | `sigma.bindings.list` | `dfe sigma bindings list` | 0 |
+| `GET /sigma/bindings/{rule_id}` | `sigma.bindings.get` | `dfe sigma bindings get` | 0 |
+| `DELETE /sigma/bindings/{rule_id}` | `sigma.bindings.delete` | `dfe sigma bindings delete` | 0 |
+| `GET /sigma/catalogue` | `sigma.catalogue.list` | `dfe sigma catalogue list` | 0 |
+| `GET /sigma/catalogue/{rule_id}` | `sigma.catalogue.get` | `dfe sigma catalogue get` | 0 |
+| `PUT /sigma/catalogue/{rule_id}` | `sigma.catalogue.apply` | `dfe sigma catalogue apply` | 0 |
+| `DELETE /sigma/catalogue/{rule_id}` | `sigma.catalogue.delete` | `dfe sigma catalogue delete` | 0 |
+| `POST /sigma/catalogue/{rule_id}/adopt` | `sigma.catalogue.adopt` | `dfe sigma catalogue adopt` | 0 |
+| `POST /sigma/catalogue/{rule_id}/deselect` | `sigma.catalogue.deselect` | `dfe sigma catalogue deselect` | 0 |
+| `POST /sigma/catalogue/{rule_id}/select` | `sigma.catalogue.select` | `dfe sigma catalogue select` | 0 |
+| `GET /sigma/logsource` | `sigma.logsource.list` | `dfe sigma logsource list` | 0 |
+| `GET /sigma/mappings/{source_name}` | `sigma.mappings.get` | `dfe sigma mappings get` | 0 |
+| `POST /sigma/propagate` | `sigma.propagate` | `dfe sigma propagate` | 0 |
+| `GET /sigma/propagations/{task_id}` | `sigma.propagations.get` | `dfe sigma propagations get` | 0 |
+| `GET /sigma/providers` | `sigma.providers.list` | `dfe sigma providers list` | 0 |
+| `POST /sigma/providers` | `sigma.providers.create` | `dfe sigma providers create` | 0 |
+| `GET /sigma/providers/{name}` | `sigma.providers.get` | `dfe sigma providers get` | 0 |
+| `PUT /sigma/providers/{name}` | `sigma.providers.apply` | `dfe sigma providers apply` | 0 |
+| `DELETE /sigma/providers/{name}` | `sigma.providers.delete` | `dfe sigma providers delete` | 0 |
+| `POST /sigma/providers/{name}/disable` | `sigma.providers.disable` | `dfe sigma providers disable` | 0 |
+| `POST /sigma/providers/{name}/enable` | `sigma.providers.enable` | `dfe sigma providers enable` | 0 |
+| `POST /sigma/providers/{name}/sync` | `sigma.providers.sync` | `dfe sigma providers sync` | 0 |
+| `GET /sigma/selected` | `sigma.selected.list` | `dfe sigma selected list` | 0 |
+| `GET /sigma/syncs/{task_id}` | `sigma.syncs.get` | `dfe sigma syncs get` | 0 |
+| `GET /sigma/views` | `sigma.views.list` | `dfe sigma views list` | 0 |
+| `POST /sigma/views` | `sigma.views.create` | `dfe sigma views create` | 0 |
+| `GET /sigma/views/{source_name}` | `sigma.views.get` | `dfe sigma views get` | 0 |
+| `POST /sigma/views/{source_name}` | `sigma.views.post` | `dfe sigma views post` | 0 |
+| `PUT /sigma/views/{source_name}` | `sigma.views.apply` | `dfe sigma views apply` | 0 |
+| `DELETE /sigma/views/{source_name}` | `sigma.views.delete` | `dfe sigma views delete` | 0 |
+
+</details>
 
 ## To decide
 
@@ -312,322 +599,392 @@ Inert for 2.2.1 and hidden from the CLI and MCP. Placed when sigma returns.
 
 An instance's children sit 4 levels deep under the `deployment` root: drop `deployment` from the apps path, or raise the depth limit to 4.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `DELETE /api/v1/apps/{service}/{instance}/config` | - | - | - | - | decide | ui 3 |  |
-| `GET /api/v1/apps/{service}/{instance}/config` | - | - | - | - | decide | ui 3 |  |
-| `PUT /api/v1/apps/{service}/{instance}/config` | - | - | - | - | decide | ui 3 |  |
-| `GET /api/v1/apps/{service}/{instance}/files/{set_name}` | - | - | - | - | decide | ui 3 |  |
-| `POST /api/v1/apps/{service}/{instance}/files/{set_name}/copy` | - | - | - | - | decide | ui 2 |  |
-| `POST /api/v1/apps/{service}/{instance}/files/{set_name}/dry-run` | - | - | - | - | decide | ui 2 |  |
-| `POST /api/v1/apps/{service}/{instance}/files/{set_name}/link` | - | - | - | - | decide | ui 2 |  |
-| `GET /api/v1/apps/{service}/{instance}/files/{set_name}/links` | - | - | - | - | decide | ui 2 |  |
-| `POST /api/v1/apps/{service}/{instance}/files/{set_name}/relink` | - | - | - | - | decide | ui 2 |  |
-| `DELETE /api/v1/apps/{service}/{instance}/files/{set_name}/{filename}` | - | - | - | - | decide | ui 3 |  |
-| `GET /api/v1/apps/{service}/{instance}/files/{set_name}/{filename}` | - | - | - | - | decide | ui 3 |  |
-| `PUT /api/v1/apps/{service}/{instance}/files/{set_name}/{filename}` | - | - | - | - | decide | ui 3 |  |
-| `GET /api/v1/apps/{service}/{instance}/history` | - | - | - | - | decide | ui 2 |  |
-| `GET /api/v1/apps/{service}/{instance}/metrics` | - | - | - | - | decide | ui 2 |  |
-| `GET /api/v1/apps/{service}/{instance}/metrics/series` | - | - | - | - | decide | ui 2 |  |
-| `GET /api/v1/apps/{service}/{instance}/metrics/totals` | - | - | - | - | decide | 0 |  |
-| `GET /api/v1/apps/{service}/{instance}/routing` | - | - | - | - | decide | ui 2 |  |
-| `POST /api/v1/apps/{service}/{instance}/routing/sync` | - | - | - | - | decide | ui 2 |  |
-| `GET /api/v1/apps/{service}/{instance}/scaling` | - | - | - | - | decide | ui 5 |  |
-| `PUT /api/v1/apps/{service}/{instance}/scaling` | - | - | - | - | decide | ui 5 |  |
-| `GET /api/v1/apps/{service}/{instance}/status` | - | - | - | - | decide | ui 2 |  |
-| `GET /api/v1/apps/{service}/{instance}/values` | - | - | - | - | decide | 0 |  |
+<details>
+<summary>Operations under apps-depth</summary>
+
+The 22 operations this question holds:
+
+| Operation | Consumers |
+| --- | --- |
+| `GET /apps/{service}/{instance}/config` | ui 3 |
+| `PUT /apps/{service}/{instance}/config` | ui 3 |
+| `DELETE /apps/{service}/{instance}/config` | ui 3 |
+| `GET /apps/{service}/{instance}/files/{set_name}` | ui 3 |
+| `POST /apps/{service}/{instance}/files/{set_name}/copy` | ui 2 |
+| `POST /apps/{service}/{instance}/files/{set_name}/dry-run` | ui 2 |
+| `POST /apps/{service}/{instance}/files/{set_name}/link` | ui 2 |
+| `GET /apps/{service}/{instance}/files/{set_name}/links` | ui 2 |
+| `POST /apps/{service}/{instance}/files/{set_name}/relink` | ui 2 |
+| `GET /apps/{service}/{instance}/files/{set_name}/{filename}` | ui 4, infra 1, docker 1 |
+| `PUT /apps/{service}/{instance}/files/{set_name}/{filename}` | ui 4, infra 1, docker 1 |
+| `DELETE /apps/{service}/{instance}/files/{set_name}/{filename}` | ui 4, infra 1, docker 1 |
+| `GET /apps/{service}/{instance}/history` | ui 2 |
+| `GET /apps/{service}/{instance}/metrics` | ui 2 |
+| `GET /apps/{service}/{instance}/metrics/series` | ui 2 |
+| `GET /apps/{service}/{instance}/metrics/totals` | ui 2 |
+| `GET /apps/{service}/{instance}/routing` | ui 2 |
+| `POST /apps/{service}/{instance}/routing/sync` | ui 2 |
+| `GET /apps/{service}/{instance}/scaling` | ui 5 |
+| `PUT /apps/{service}/{instance}/scaling` | ui 5 |
+| `GET /apps/{service}/{instance}/status` | ui 2 |
+| `GET /apps/{service}/{instance}/values` | 0 |
+
+</details>
 
 ### detection-rules
 
-Detection rules (hunt SQL and CEL): `rules` is kept for routing rules under `sources` and `ingest`, so these need a place of their own.
+Detection rules (hunt SQL and [CEL](https://cel.dev/)): `rules` is kept for routing rules under `sources` and `ingest`, so these need a place of their own.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/rules` | - | - | - | - | decide | ui 3, infra 1 |  |
-| `POST /api/v1/rules` | - | - | - | - | decide | ui 3, infra 1 |  |
-| `GET /api/v1/rules-v2` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/rules-v2` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/rules-v2/from-hyperdx` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/rules-v2/preview` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/rules-v2/run` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/rules-v2/validate` | - | - | - | - | decide | 0 |  |
-| `DELETE /api/v1/rules-v2/{name}` | - | - | - | - | decide | 0 |  |
-| `GET /api/v1/rules-v2/{name}` | - | - | - | - | decide | 0 |  |
-| `PUT /api/v1/rules-v2/{name}` | - | - | - | - | decide | 0 |  |
-| `GET /api/v1/rules-v2/{name}/executions` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/rules/from-hyperdx` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/rules/from-hyperdx/validate` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/rules/import` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/rules/preview` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/rules/validate` | - | - | - | - | decide | ui 2 |  |
-| `DELETE /api/v1/rules/{name}` | - | - | - | - | decide | ui 3 |  |
-| `GET /api/v1/rules/{name}` | - | - | - | - | decide | ui 3 |  |
-| `PUT /api/v1/rules/{name}` | - | - | - | - | decide | ui 3 |  |
+<details>
+<summary>Operations under detection-rules</summary>
+
+The 20 operations this question holds:
+
+| Operation | Consumers |
+| --- | --- |
+| `GET /rules` | ui 6, infra 1 |
+| `POST /rules` | ui 6, infra 1 |
+| `GET /rules-v2` | ui 2 |
+| `POST /rules-v2` | ui 2 |
+| `POST /rules-v2/from-hyperdx` | 0 |
+| `POST /rules-v2/preview` | 0 |
+| `POST /rules-v2/run` | ui 2 |
+| `POST /rules-v2/validate` | ui 2 |
+| `GET /rules-v2/{name}` | ui 2 |
+| `PUT /rules-v2/{name}` | ui 2 |
+| `DELETE /rules-v2/{name}` | ui 2 |
+| `GET /rules-v2/{name}/executions` | ui 2 |
+| `POST /rules/from-hyperdx` | 0 |
+| `POST /rules/from-hyperdx/validate` | 0 |
+| `POST /rules/import` | 0 |
+| `POST /rules/preview` | 0 |
+| `POST /rules/validate` | ui 2 |
+| `GET /rules/{name}` | ui 6 |
+| `PUT /rules/{name}` | ui 6 |
+| `DELETE /rules/{name}` | ui 6 |
+
+</details>
 
 ### groups-scope
 
 A group is system- or org-scoped, so `orgs/{org}/groups` cannot own a system group: one `identity/groups/{group}` collection with the scope as a field, or split between the two.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/auth/groups` | - | - | - | - | decide | ui 2 |  |
-| `POST /api/v1/auth/groups` | - | - | - | - | decide | ui 2 |  |
-| `DELETE /api/v1/auth/groups/{name}` | - | - | - | - | decide | ui 2 |  |
-| `GET /api/v1/auth/groups/{name}` | - | - | - | - | decide | ui 2 |  |
-| `PUT /api/v1/auth/groups/{name}` | - | - | - | - | decide | ui 2 |  |
-| `GET /api/v1/auth/groups/{name}/attributes` | - | - | - | - | decide | 0 |  |
-| `PUT /api/v1/auth/groups/{name}/attributes` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/auth/groups/{name}/members` | - | - | - | - | decide | ui 2 |  |
-| `DELETE /api/v1/auth/groups/{name}/members/{username}` | - | - | - | - | decide | ui 2 |  |
-| `GET /api/v1/auth/groups/{name}/sensitive-attributes` | - | - | - | - | decide | 0 |  |
-| `PUT /api/v1/auth/groups/{name}/sensitive-attributes` | - | - | - | - | decide | 0 |  |
+The 11 operations this question holds:
+
+| Operation | Consumers |
+| --- | --- |
+| `GET /auth/groups` | ui 7 |
+| `POST /auth/groups` | ui 7 |
+| `GET /auth/groups/{name}` | ui 4 |
+| `PUT /auth/groups/{name}` | ui 4 |
+| `DELETE /auth/groups/{name}` | ui 4 |
+| `GET /auth/groups/{name}/attributes` | 0 |
+| `PUT /auth/groups/{name}/attributes` | 0 |
+| `POST /auth/groups/{name}/members` | ui 2 |
+| `DELETE /auth/groups/{name}/members/{username}` | ui 2 |
+| `GET /auth/groups/{name}/sensitive-attributes` | 0 |
+| `PUT /auth/groups/{name}/sensitive-attributes` | 0 |
 
 ### compute-helpers
 
 A compute-only helper that owns no resource: an action on the resource it serves, or a shared root for helpers.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `POST /api/v1/authoring/ai/create` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/authoring/ai/generate-vrl` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/authoring/ai/review` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/authoring/ai/suggest-schema` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/authoring/from-hyperdx` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/authoring/scaffold` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/cel/check` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/cel/check-batch` | - | - | - | - | decide | 0 |  |
+The 8 operations this question holds:
+
+| Operation | Consumers |
+| --- | --- |
+| `POST /authoring/ai/create` | 0 |
+| `POST /authoring/ai/generate-vrl` | 0 |
+| `POST /authoring/ai/review` | 0 |
+| `POST /authoring/ai/suggest-schema` | 0 |
+| `POST /authoring/from-hyperdx` | 0 |
+| `POST /authoring/scaffold` | 0 |
+| `POST /cel/check` | ui 2 |
+| `POST /cel/check-batch` | ui 2 |
 
 ### hunts-orgs
 
 A hunt can target several customer orgs, so `orgs/{org}/hunts` cannot own every hunt.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/hunts` | - | - | - | - | decide | ui 4, infra 1 |  |
-| `POST /api/v1/hunts` | - | - | - | - | decide | ui 4, infra 1 |  |
-| `GET /api/v1/hunts/status` | - | - | - | - | decide | ui 2 |  |
-| `DELETE /api/v1/hunts/{name}` | - | - | - | - | decide | ui 4 |  |
-| `GET /api/v1/hunts/{name}` | - | - | - | - | decide | ui 4 |  |
-| `PUT /api/v1/hunts/{name}` | - | - | - | - | decide | ui 4 |  |
-| `GET /api/v1/hunts/{name}/executions` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/hunts/{name}/run` | - | - | - | - | decide | ui 2 |  |
+The 8 operations this question holds:
+
+| Operation | Consumers |
+| --- | --- |
+| `GET /hunts` | ui 6, infra 1 |
+| `POST /hunts` | ui 6, infra 1 |
+| `GET /hunts/status` | ui 2 |
+| `GET /hunts/{name}` | ui 7 |
+| `PUT /hunts/{name}` | ui 7 |
+| `DELETE /hunts/{name}` | ui 7 |
+| `GET /hunts/{name}/executions` | ui 2 |
+| `POST /hunts/{name}/run` | 0 |
 
 ### synthetic-data
 
 No root holds synthetic data.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `POST /api/v1/synthetic-data/generate` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/synthetic-data/lookalike` | - | - | - | - | decide | 0 |  |
-| `GET /api/v1/synthetic-data/packs` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/synthetic-data/stream` | - | - | - | - | decide | 0 |  |
-| `GET /api/v1/synthetic-data/streams` | - | - | - | - | decide | 0 |  |
-| `GET /api/v1/synthetic-data/streams/{operation}` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/synthetic-data/streams/{operation}/cancel` | - | - | - | - | decide | 0 |  |
+The 7 operations this question holds:
+
+| Operation | Consumers |
+| --- | --- |
+| `POST /synthetic-data/generate` | 0 |
+| `POST /synthetic-data/lookalike` | 0 |
+| `GET /synthetic-data/packs` | 0 |
+| `POST /synthetic-data/stream` | ui 1 |
+| `GET /synthetic-data/streams` | 0 |
+| `GET /synthetic-data/streams/{operation}` | ui 1 |
+| `POST /synthetic-data/streams/{operation}/cancel` | 0 |
 
 ### queries
 
 No root holds queries: parameterised views, raw SQL and the cost leaderboard.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/queries/cost-leaderboard` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/queries/raw` | - | - | - | - | decide | 0 |  |
-| `GET /api/v1/queries/views` | - | - | - | - | decide | 0 |  |
-| `GET /api/v1/queries/views/namespaces` | - | - | - | - | decide | 0 |  |
-| `GET /api/v1/queries/views/{label}` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/queries/views/{label}/execute` | - | - | - | - | decide | 0 |  |
+The 6 operations this question holds:
+
+| Operation | Consumers |
+| --- | ---: |
+| `GET /queries/cost-leaderboard` | 0 |
+| `POST /queries/raw` | 0 |
+| `GET /queries/views` | 0 |
+| `GET /queries/views/namespaces` | 0 |
+| `GET /queries/views/{label}` | 0 |
+| `POST /queries/views/{label}/execute` | 0 |
 
 ### repository
 
 Console preferences and small objects scoped system, org or user: no root holds them.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/repository/objects/{scope}/{scope_id}/{namespace}` | - | - | - | - | decide | ui 2 |  |
-| `DELETE /api/v1/repository/objects/{scope}/{scope_id}/{namespace}/{key}` | - | - | - | - | decide | ui 2 |  |
-| `GET /api/v1/repository/objects/{scope}/{scope_id}/{namespace}/{key}` | - | - | - | - | decide | ui 2 |  |
-| `PUT /api/v1/repository/objects/{scope}/{scope_id}/{namespace}/{key}` | - | - | - | - | decide | ui 2 |  |
-| `GET /api/v1/repository/preferences` | - | - | - | - | decide | ui 2 |  |
-| `PATCH /api/v1/repository/preferences` | - | - | - | - | decide | ui 2 |  |
+The 6 operations this question holds:
+
+| Operation | Consumers |
+| --- | --- |
+| `GET /repository/objects/{scope}/{scope_id}/{namespace}` | ui 2 |
+| `GET /repository/objects/{scope}/{scope_id}/{namespace}/{key}` | ui 2 |
+| `PUT /repository/objects/{scope}/{scope_id}/{namespace}/{key}` | ui 2 |
+| `DELETE /repository/objects/{scope}/{scope_id}/{namespace}/{key}` | ui 2 |
+| `GET /repository/preferences` | ui 2 |
+| `PATCH /repository/preferences` | ui 2 |
 
 ### services-overlap
 
 ServiceConfigRegistry overlaps the apps router's instance config: merge into `deployment/apps/{app}/instances/{instance}`, or retire.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/services` | - | - | - | - | decide | infra 1 |  |
-| `POST /api/v1/services/seed` | - | - | - | - | decide | 0 |  |
-| `DELETE /api/v1/services/{service}/{instance}` | - | - | - | - | decide | 0 |  |
-| `GET /api/v1/services/{service}/{instance}` | - | - | - | - | decide | 0 |  |
-| `PUT /api/v1/services/{service}/{instance}` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/services/{service}/{instance}/validate` | - | - | - | - | decide | 0 |  |
+The 6 operations this question holds:
+
+| Operation | Consumers |
+| --- | --- |
+| `GET /services` | infra 1 |
+| `POST /services/seed` | 0 |
+| `GET /services/{service}/{instance}` | 0 |
+| `PUT /services/{service}/{instance}` | 0 |
+| `DELETE /services/{service}/{instance}` | 0 |
+| `POST /services/{service}/{instance}/validate` | 0 |
 
 ### alert-destinations
 
 Alert destinations are deployment-wide, optionally bound to a hunt: under `orgs/{org}` with alerts, or deployment-wide.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/alerts/destinations` | - | - | - | - | decide | ui 2 |  |
-| `POST /api/v1/alerts/destinations` | - | - | - | - | decide | ui 2 |  |
-| `DELETE /api/v1/alerts/destinations/{name}` | - | - | - | - | decide | ui 2 |  |
-| `GET /api/v1/alerts/destinations/{name}` | - | - | - | - | decide | ui 2 |  |
-| `PUT /api/v1/alerts/destinations/{name}` | - | - | - | - | decide | ui 2 |  |
+The 5 operations this question holds:
+
+| Operation | Consumers |
+| --- | --- |
+| `GET /alerts/destinations` | ui 2 |
+| `POST /alerts/destinations` | ui 2 |
+| `GET /alerts/destinations/{name}` | ui 3 |
+| `PUT /alerts/destinations/{name}` | ui 3 |
+| `DELETE /alerts/destinations/{name}` | ui 3 |
 
 ### derived-schemas
 
 A derived schema's base is not in its path today, and nesting under `schemas/{schema}/derived` needs it there.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/schemas/definitions/derived` | - | - | - | - | decide | 0 |  |
-| `DELETE /api/v1/schemas/definitions/derived/{schema_path}` | - | - | - | - | decide | 0 |  |
-| `GET /api/v1/schemas/definitions/derived/{schema_path}` | - | - | - | - | decide | 0 |  |
-| `POST /api/v1/schemas/definitions/derived/{schema_path}` | - | - | - | - | decide | 0 |  |
-| `PUT /api/v1/schemas/definitions/derived/{schema_path}` | - | - | - | - | decide | 0 |  |
+The 5 operations this question holds:
+
+| Operation | Consumers |
+| --- | --- |
+| `GET /schemas/definitions/derived` | 0 |
+| `GET /schemas/definitions/derived/{schema_path}` | ui 1 |
+| `POST /schemas/definitions/derived/{schema_path}` | ui 1 |
+| `PUT /schemas/definitions/derived/{schema_path}` | ui 1 |
+| `DELETE /schemas/definitions/derived/{schema_path}` | ui 1 |
 
 ### fieldmap-defaults
 
 Default field maps belong to no source: an `ingest/field-maps/{field_map}` collection, or another root.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/field-maps` | - | - | - | - | decide | ui 2, infra 1 |  |
-| `POST /api/v1/field-maps` | - | - | - | - | decide | ui 2, infra 1 |  |
-| `POST /api/v1/field-maps/seed` | - | - | - | - | decide | ui 2 |  |
-| `GET /api/v1/field-maps/{standard}` | - | - | - | - | decide | ui 2 |  |
+The 4 operations this question holds:
+
+| Operation | Consumers |
+| --- | --- |
+| `GET /field-maps` | ui 2, infra 1 |
+| `POST /field-maps` | ui 2, infra 1 |
+| `POST /field-maps/seed` | ui 2 |
+| `GET /field-maps/{standard}` | ui 2 |
 
 ### helm-vars
 
 Generic overlay-var CRUD: under `governance/settings`, under `deployment`, or retired once apps and backing services cover it.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/helm/files` | - | - | - | - | decide | ui 2 |  |
-| `GET /api/v1/helm/files/{name}/vars` | - | - | - | - | decide | ui 2 |  |
-| `DELETE /api/v1/helm/files/{name}/vars/{path}` | - | - | - | - | decide | ui 2 |  |
-| `PUT /api/v1/helm/files/{name}/vars/{path}` | - | - | - | - | decide | ui 2 |  |
+The 4 operations this question holds:
+
+| Operation | Consumers |
+| --- | --- |
+| `GET /helm/files` | ui 2 |
+| `GET /helm/files/{name}/vars` | ui 2 |
+| `PUT /helm/files/{name}/vars/{path}` | ui 2 |
+| `DELETE /helm/files/{name}/vars/{path}` | ui 2 |
 
 ### overlays
 
 Backing-service overlay files: under `deployment/backing-services/{service}`, which needs each overlay's service, or a collection of their own.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/backing-services/overlays` | - | - | - | - | decide | 0 |  |
-| `GET /api/v1/backing-services/overlays/{name}/vars` | - | - | - | - | decide | 0 |  |
-| `DELETE /api/v1/backing-services/overlays/{name}/vars/{path}` | - | - | - | - | decide | ui 2 |  |
-| `PUT /api/v1/backing-services/overlays/{name}/vars/{path}` | - | - | - | - | decide | ui 2 |  |
+The 4 operations this question holds:
+
+| Operation | Consumers |
+| --- | --- |
+| `GET /backing-services/overlays` | 0 |
+| `GET /backing-services/overlays/{name}/vars` | 0 |
+| `PUT /backing-services/overlays/{name}/vars/{path}` | ui 2 |
+| `DELETE /backing-services/overlays/{name}/vars/{path}` | ui 2 |
 
 ### accounts-me
 
 The caller's own account: an `identity/accounts/me` alias, or an `identity/me` singleton beside the frozen `auth/me`.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/auth/accounts/me` | - | - | - | - | decide | ui 2 |  |
-| `PUT /api/v1/auth/accounts/me` | - | - | - | - | decide | ui 2 |  |
-| `POST /api/v1/auth/accounts/reset-password` | - | - | - | - | decide | ui 2 |  |
+The 3 operations this question holds:
+
+| Operation | Consumers |
+| --- | --- |
+| `GET /auth/accounts/me` | ui 2 |
+| `PUT /auth/accounts/me` | ui 2 |
+| `POST /auth/accounts/reset-password` | ui 2 |
 
 ### clickhouse-cloud
 
 ClickHouse Cloud status, start and stop: actions on `deployment/backing-services/{service}`, or a singleton of their own.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/system/clickhouse-cloud` | - | - | - | - | decide | ui 2 |  |
-| `POST /api/v1/system/clickhouse-cloud/start` | - | - | - | - | decide | ui 2 |  |
-| `POST /api/v1/system/clickhouse-cloud/stop` | - | - | - | - | decide | ui 2 |  |
+The 3 operations this question holds:
+
+| Operation | Consumers |
+| --- | --- |
+| `GET /system/clickhouse-cloud` | ui 3 |
+| `POST /system/clickhouse-cloud/start` | ui 2 |
+| `POST /system/clickhouse-cloud/stop` | ui 2 |
 
 ### gitops-classes
 
 The resource-class enumeration generated clients build their selects from: no root holds it.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/gitops/classes` | - | - | - | - | decide | 0 |  |
-| `GET /api/v1/gitops/classes/{cls}/resources` | - | - | - | - | decide | 0 |  |
-| `GET /api/v1/gitops/classes/{cls}/resources/{name}/vars` | - | - | - | - | decide | 0 |  |
+The 3 operations this question holds:
+
+| Operation | Consumers |
+| --- | ---: |
+| `GET /gitops/classes` | 0 |
+| `GET /gitops/classes/{cls}/resources` | 0 |
+| `GET /gitops/classes/{cls}/resources/{name}/vars` | 0 |
 
 ### samples
 
 Sample tasks: fold into `system/operations/{operation}` with the result inline, or keep a collection of their own.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `POST /api/v1/sample` | - | - | - | - | decide | infra 1 |  |
-| `GET /api/v1/samples` | - | - | - | - | decide | infra 1 |  |
-| `GET /api/v1/samples/{task_id}` | - | - | - | - | decide | 0 |  |
+The 3 operations this question holds:
+
+| Operation | Consumers |
+| --- | --- |
+| `POST /sample` | infra 1 |
+| `GET /samples` | infra 1 |
+| `GET /samples/{task_id}` | 0 |
 
 ### client-config
 
 The console's runtime bootstrap: `system/client-config`, or where the console first reads it.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/config/client` | - | - | - | - | decide | ui 2, infra 1 |  |
-| `GET /api/v1/config/features` | - | - | - | - | decide | 0 |  |
+The 2 operations this question holds:
+
+| Operation | Consumers |
+| --- | --- |
+| `GET /config/client` | ui 2, infra 1 |
+| `GET /config/features` | ui 2 |
 
 ### hyperdx
 
 The Search reads for the caller's org: under `orgs/{org}`, or a root of their own.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/hyperdx/connection` | - | - | - | - | decide | 0 |  |
-| `GET /api/v1/hyperdx/sources` | - | - | - | - | decide | ui 1 |  |
+The 2 operations this question holds:
+
+| Operation | Consumers |
+| --- | --- |
+| `GET /hyperdx/connection` | 0 |
+| `GET /hyperdx/sources` | ui 1 |
 
 ### lifecycle
 
 Lifecycle state covers apps and backing services: an action on each, or a collection of its own.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/lifecycle` | - | - | - | - | decide | ui 2, infra 1 |  |
-| `POST /api/v1/lifecycle/{name}` | - | - | - | - | decide | ui 2 |  |
+The 2 operations this question holds:
+
+| Operation | Consumers |
+| --- | --- |
+| `GET /lifecycle` | ui 3, infra 1 |
+| `POST /lifecycle/{name}` | ui 2 |
 
 ### pipeline-templates
 
 Whether these Vector templates are what the `pipelines/{pipeline}` root holds.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `POST /api/v1/pipeline/build` | - | - | - | - | decide | 0 |  |
-| `GET /api/v1/pipeline/templates` | - | - | - | - | decide | 0 |  |
+The 2 operations this question holds:
+
+| Operation | Consumers |
+| --- | ---: |
+| `POST /pipeline/build` | 0 |
+| `GET /pipeline/templates` | 0 |
 
 ### source-schema-overlap
 
 Overlaps the sources router's own route for the same source: merge into it, or keep both.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `POST /api/v1/schemas/{source_name}/build` | - | - | - | - | decide | 0 |  |
-| `GET /api/v1/schemas/{source_name}/columns` | - | - | - | - | decide | 0 |  |
+The 2 operations this question holds:
+
+| Operation | Consumers |
+| --- | --- |
+| `POST /schemas/{source_name}/build` | 0 |
+| `GET /schemas/{source_name}/columns` | ui 1 |
 
 ### usage-scope
 
 Usage reads the whole deployment or one org, and `orgs/{org}/usage` covers only the second.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/usage` | - | - | - | - | decide | 0 |  |
-| `GET /api/v1/usage/overview` | - | - | - | - | decide | 0 |  |
+The 2 operations this question holds:
+
+| Operation | Consumers |
+| --- | --- |
+| `GET /usage` | infra 1 |
+| `GET /usage/overview` | ui 5 |
 
 ### defaults-apply
 
 The action's name is the apply verb, which `PUT /system/defaults` takes.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `POST /api/v1/system/defaults/apply` | - | - | - | - | decide | ui 2 |  |
+The 1 operation this question holds:
+
+| Operation | Consumers |
+| --- | --- |
+| `POST /system/defaults/apply` | ui 2 |
 
 ### deployment-facts
 
 What this deployment runs: the `deployment` singleton's own read, kept for the Big Dial, or a read beside it.
 
-| Old | New | Operation id | CLI | MCP tool | Status | Consumers | Note |
-|---|---|---|---|---|---|---|---|
-| `GET /api/v1/system/deployment` | - | - | - | - | decide | infra 2 |  |
+The 1 operation this question holds:
+
+| Operation | Consumers |
+| --- | --- |
+| `GET /system/deployment` | ui 2, infra 2 |
+
+## Not in the schema
+
+The 1 operation the engine serves that `openapi.json` leaves out, so the plan holds no row for it:
+
+| Operation | Consumers |
+| --- | ---: |
+| `GET /operations/{operation}/stream` | 0 |

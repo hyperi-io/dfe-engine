@@ -23,18 +23,24 @@ admins (governance:write). Everything commits to gitops via the engine.
 import functools
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel
-from scalo.api import ListParams, Page, ProblemError, paginate
+from scalo.api import DryRun, ListParams, Page, ProblemError, paginate
 
-from dfe_engine.api.deps import CurrentUser, live_role_config, require_action
+from dfe_engine.api.deps import (
+    CurrentUser,
+    Settings,
+    check_action,
+    live_role_config,
+    require_action,
+)
 from dfe_engine.api.errors import backend_failure
 from dfe_engine.api.review import apply_review_headers
 from dfe_engine.api.v1.backing_services import guard_action_change
+from dfe_engine.api.v1.helm import has_override
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.appmgmt import contract
 from dfe_engine.auth.audit import audit_resource_change
-from dfe_engine.auth.engine import authorize
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud import GitCrud, ResourceNotFoundError
 from dfe_engine.gitcrud.commit_policy import CommitPolicyError, validate_name
@@ -178,8 +184,8 @@ def invoke_action(
     name: str,
     user: CurrentUser,
     request: Request,
+    dry_run: DryRun,
     body: InvokeRequest | None = None,
-    dry_run: bool = Query(default=False),
 ) -> InvokeResponse:
     """Invoke a defined action - gated on the action's OWN required_action.
 
@@ -204,14 +210,10 @@ def invoke_action(
         raise ProblemError(404, str(exc), code="not_found") from exc
 
     # Per-action RBAC: the action declares the permission needed to run it.
-    decision = authorize(user, action.required_action, role_config=request.app.state.role_config)
-    if not decision.allowed:
-        raise ProblemError(403, decision.reason, code="forbidden")
+    check_action(request, user, action.required_action)
 
     policy = getattr(request.app.state, "policy_store", None)
-    override = authorize(
-        user, "helmvars:override", role_config=request.app.state.role_config
-    ).allowed
+    override = has_override(request, user)
 
     # Validate + build the diff via a dry run first: this surfaces protected-var /
     # forbidden / policy / param violations BEFORE any review-vs-direct routing,
@@ -326,9 +328,7 @@ def validate_action(body: ActionDef, user: CurrentUser, request: Request) -> Val
     """
     _check_name(body.name)
     policy = getattr(request.app.state, "policy_store", None)
-    override = authorize(
-        user, "helmvars:override", role_config=request.app.state.role_config
-    ).allowed
+    override = has_override(request, user)
     diff, errors = _actions(request).preview(
         body,
         policy=policy,
@@ -468,7 +468,9 @@ def delete_policy(name: str, user: CurrentUser, request: Request, response: Resp
     "/ch-rbac/reconcile",
     dependencies=[Depends(require_action(scopes_dict["governance_write"]))],
 )
-def reconcile_ch_rbac_endpoint(user: CurrentUser, request: Request) -> dict[str, Any]:
+def reconcile_ch_rbac_endpoint(
+    user: CurrentUser, request: Request, settings: Settings
+) -> dict[str, Any]:
     """Reconcile ClickHouse quota tiers, service roles and per-org row policies.
 
     It mints the service-user secrets in the configured secrets backend, and a repeat run
@@ -481,9 +483,7 @@ def reconcile_ch_rbac_endpoint(user: CurrentUser, request: Request) -> dict[str,
         note_ch_rbac_reconciled,
         reconcile_from_stores,
     )
-    from dfe_engine.settings import load_settings
 
-    settings = load_settings()
     try:
         admin_client = ch_admin_client(settings)
     except Exception as exc:

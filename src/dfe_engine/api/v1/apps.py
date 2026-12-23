@@ -74,13 +74,14 @@ from dfe_engine.api.deps import (
     CurrentUser,
     Settings,
     SourceReg,
+    check_action,
     get_source_registry,
     request_tenancy,
     require_action,
 )
 from dfe_engine.api.errors import backend_failure
 from dfe_engine.api.v1.app_contracts import read_contract
-from dfe_engine.api.v1.helm import conflict_error
+from dfe_engine.api.v1.helm import conflict_error, has_override
 from dfe_engine.api.v1.sampler import check_sample_scope, sample_org_scope
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.appmgmt import (
@@ -109,7 +110,6 @@ from dfe_engine.appmgmt import (
     validate,
 )
 from dfe_engine.auth.audit import audit_resource_change
-from dfe_engine.auth.engine import authorize
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.deployment_contract import engine_deployment_contract
 from dfe_engine.gitcrud import ConcurrencyConflictError, GitCrud
@@ -823,9 +823,7 @@ def _require_metrics_read(request: Request, user: Any, service: str) -> None:
     binds to ``service:{service}:metrics:read`` - the per-service action the shipped
     roles already grant to infra_viewer and infra_admin.
     """
-    action = f"service:{service}:metrics:read"
-    if not authorize(user, action, role_config=request.app.state.role_config).allowed:
-        raise ProblemError(403, f"requires {action}", code="forbidden")
+    check_action(request, user, f"service:{service}:metrics:read")
 
 
 def _require_source(request: Request, app: AppInstance) -> None:
@@ -924,9 +922,7 @@ def _enforce(request: Request, user: Any, name: str, doc: dict) -> bool:
     policy = _policy(request)
     if policy is None:
         return False
-    override = authorize(
-        user, "helmvars:override", role_config=request.app.state.role_config
-    ).allowed
+    override = has_override(request, user, _CLASS)
     try:
         return policy.enforce_document(_CLASS, name, stored, doc, override=override)
     except ProtectedVarError as exc:
@@ -936,6 +932,21 @@ def _enforce(request: Request, user: Any, name: str, doc: dict) -> bool:
 def _followed(review: MergedReview | None) -> dict[str, str]:
     """The audit detail naming the merged review a write follows, empty for any other write."""
     return {"follows_review": str(review)} if review else {}
+
+
+def refresh_pushed(settings: Any, overlays: list[str]) -> None:
+    """Have Argo CD re-read the repository for each overlay just pushed.
+
+    Only on Kubernetes, where Argo applies the overlays. A webhook refresh that lands
+    while a compare is running can be folded into it, so the push is not seen until
+    the next one. Never raises or waits: the push has landed either way.
+
+    Never for a removed overlay: an Application that ignores a missing values file
+    would sync chart defaults until Argo CD drops it.
+    """
+    if not overlays or settings.deployment.target != DeployTarget.KUBERNETES:
+        return
+    argo_refresh.refresh_in_background(overlays, tls=settings.outbound_tls("kubernetes"))
 
 
 def commit_overlay(
@@ -952,8 +963,8 @@ def commit_overlay(
 ) -> WriteResult:
     """Write the whole overlay through the governed routing path.
 
-    ``render=False`` leaves the app config render to a caller that writes several
-    overlays and renders once after them. ``follows_review`` names the merged review
+    ``render=False`` leaves the app config render and the Argo CD refresh to a caller
+    that writes several overlays and does each once after them. ``follows_review`` names the merged review
     an overlay the engine compiled follows, which commits it to main in
     production+team. No route takes it from a request.
     """
@@ -1004,6 +1015,9 @@ def commit_overlay(
     audit_resource_change(
         user.user_id, "helmvars", name, "updated", {"summary": summary, **_followed(follows_review)}
     )
+    # A write held for review is not on the branch Argo CD reads.
+    if render and outcome.changed and not outcome.review_required:
+        refresh_pushed(settings, [name])
     return WriteResult(
         changed=outcome.changed,
         commit_sha=outcome.commit_sha,
@@ -1785,9 +1799,7 @@ def _require_library_read(request: Request, user: Any) -> None:
     Linking resolves content out of the library, which is a different resource
     from the overlay the resolved content lands in.
     """
-    action = f"{links.LIBRARY_CLASS}:read"
-    if not authorize(user, action, role_config=request.app.state.role_config).allowed:
-        raise ProblemError(403, f"requires {action}", code="forbidden")
+    check_action(request, user, f"{links.LIBRARY_CLASS}:read")
 
 
 def _link_model(link: links.Link) -> LinkModel:
@@ -2323,9 +2335,7 @@ def _require_dry_run(request: Request, user: Any) -> None:
     It executes caller-supplied code, which is a strictly higher privilege than
     anything else on this router.
     """
-    action = scopes_dict["dryrun_execute"]
-    if not authorize(user, action, role_config=request.app.state.role_config).allowed:
-        raise ProblemError(403, f"requires {action}", code="forbidden")
+    check_action(request, user, scopes_dict["dryrun_execute"])
 
 
 def _require_sampler_read(request: Request, user: Any) -> None:
@@ -2334,9 +2344,7 @@ def _require_sampler_read(request: Request, user: Any) -> None:
     A dry run returns real events, so it must not become a way to read rows the
     caller could not have sampled directly.
     """
-    action = scopes_dict["sampler_read"]
-    if not authorize(user, action, role_config=request.app.state.role_config).allowed:
-        raise ProblemError(403, f"requires {action}", code="forbidden")
+    check_action(request, user, scopes_dict["sampler_read"])
 
 
 async def _sample_events(
@@ -2513,7 +2521,7 @@ def _argo_sync(request: Request, app: AppInstance) -> ArgoSync | None:
         return None
     state = request.app.state
     body = argo_refresh.read_application(
-        app.application_name,
+        app.overlay_name,
         transport=getattr(state, "argo_transport", None),
         service_account=getattr(state, "argo_service_account", argo_refresh.SERVICE_ACCOUNT),
         tls=state.settings.outbound_tls("kubernetes"),
@@ -2535,7 +2543,7 @@ def _argo_sync(request: Request, app: AppInstance) -> ArgoSync | None:
         )
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         logger.warning(
-            "argo application status unreadable", application=app.application_name, error=str(exc)
+            "argo application status unreadable", overlay=app.overlay_name, error=str(exc)
         )
         return None
 

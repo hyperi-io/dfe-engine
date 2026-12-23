@@ -29,6 +29,7 @@ Identity conventions:
 SCIM face so downstream tooling can tell IdP-owned records apart.
 """
 
+import re
 from datetime import datetime
 from typing import TypedDict
 
@@ -52,6 +53,52 @@ def _parse_dt(value: str) -> datetime | None:
         return datetime.fromisoformat(value)
     except ValueError:
         return None
+
+
+_ACTIVE_WORDS = {"false": False, "true": True}
+
+_USER_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:user"
+
+
+def _folded_name(name: str) -> str:
+    """*name* as scim2_models matches it: lower case, without the User schema's URN (RFC 7644 3.10) and then without punctuation."""
+    lowered = name.strip().lower().removeprefix(f"{_USER_SCHEMA}:")
+    return lowered if ":" in lowered else re.sub(r"[\W_]", "", lowered)
+
+
+def names_active(name: str) -> bool:
+    """Whether a SCIM attribute name or path is the User ``active`` attribute."""
+    return _folded_name(name) == "active"
+
+
+def names_user_schema(name: str) -> bool:
+    """Whether a SCIM name or path is the User schema's own, with no attribute after it."""
+    return name.strip().lower().rstrip(":") == _USER_SCHEMA
+
+
+def may_mean_active(name: str) -> bool:
+    """Whether a name or path that is not ``active`` could be an attempt at it, which must not be ignored with a success."""
+    return not names_active(name) and _folded_name(name).startswith("active")
+
+
+def holds_active(value: object) -> bool:
+    """Whether an object, or a list of them, has a key that is ``active`` or could be an attempt at it."""
+    items = value if isinstance(value, list) else [value]
+    keys = [key for item in items if isinstance(item, dict) for key in item]
+    return any(names_active(key) or may_mean_active(key) for key in keys)
+
+
+def active_flag(value: object) -> bool:
+    """The state a SCIM ``active`` value asks for: a boolean, or ``"True"``/``"False"`` in any case, as Entra sends.
+
+    Raises:
+        ValueError: *value* is anything else. Guessing would leave a person who was meant to be disabled signed in.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.lower() in _ACTIVE_WORDS:
+        return _ACTIVE_WORDS[value.lower()]
+    raise ValueError("active must be true or false")
 
 
 # -- Account <-> SCIM User ------------------------------------

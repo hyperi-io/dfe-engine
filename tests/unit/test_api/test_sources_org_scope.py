@@ -164,6 +164,27 @@ def test_a_source_read_opens_for_a_caller_exactly_where_the_list_shows_it(
     assert statuses == {name: 200 if name in openable else 403 for name in EVERY_SOURCE}
 
 
+@pytest.mark.parametrize(
+    ("identity", "fenced"),
+    [
+        pytest.param("dfe-admin", set(), id="system-admin"),
+        pytest.param("dfe-infra-admin", set(FETCHERS), id="infra-admin-holds-no-source-read"),
+    ],
+)
+def test_the_schema_build_holds_a_caller_to_the_sources_it_may_read(
+    client_as, wired_sources, identity, fenced
+):
+    caller = client_as(identity)
+
+    refused = {
+        name
+        for name in ("shared-source", *FETCHERS)
+        if caller.post(f"/api/v1/schemas/{name}/build").status_code == 403
+    }
+
+    assert refused == fenced
+
+
 @pytest.mark.parametrize("route", UNNAMED_READS)
 @pytest.mark.parametrize(
     ("identity", "status"),

@@ -7,7 +7,6 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """The uvicorn server ``dfe-engine run`` serves on."""
 
-import os
 import ssl
 from collections.abc import Callable
 from types import FrameType
@@ -17,7 +16,7 @@ import uvicorn
 from scalo.crypto import server_ssl_context
 
 from dfe_engine.settings import ApiTlsSettings
-from dfe_engine.startup_stop import main_thread_waiting
+from dfe_engine.startup_stop import exit_if_stopped, main_thread_waiting, record_stop
 
 type SslContextFactory = Callable[[uvicorn.Config, Callable[[], ssl.SSLContext]], ssl.SSLContext]
 
@@ -90,14 +89,15 @@ class DaemonServer(uvicorn.Server):
     uvicorn records a SIGTERM or SIGINT and acts on it once startup returns. One that
     lands inside a :func:`~dfe_engine.startup_stop.stoppable_wait` ends the process at
     once with status 128 plus the signal number, the status a shell gives a process
-    that signal ended. Anywhere else the stop waits for startup and drains as uvicorn's
-    does.
+    that signal ended. One that lands in the schema pass ends it at the next object, once
+    the schema lease is released. Anywhere else the stop waits for startup and drains as
+    uvicorn's does.
     """
 
     # Called by uvicorn's signal capture, so vulture sees no caller.
     @override
     def handle_exit(self, sig: int, frame: FrameType | None) -> None:  # noqa: V105
+        record_stop(sig)
         if not self.started and main_thread_waiting():
-            # PID 1 ignores a signal re-raised under its default action, so exit outright.
-            os._exit(128 + sig)
+            exit_if_stopped()
         super().handle_exit(sig, frame)

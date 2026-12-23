@@ -842,3 +842,38 @@ class TestRuleCreationCallSite:
             "AND (toString(_json.`user`.`name`) NOT IN ('SYSTEM')))"
         )
         assert "ORDER BY _timestamp DESC" in result.sanitize_summary["stripped_clauses"]
+
+    @pytest.mark.parametrize(
+        ("source_type", "where", "named"),
+        [
+            # field:u1 in a Search view, which also matches u10 and xu1y.
+            ("hyperdx", "toString(_json.`user`) ILIKE '%u1%'", "'u1'"),
+            ("hyperdx", "a ILIKE '%bob%' AND b NOT ILIKE '%bob%'", "'bob'"),
+            ("hyperdx", r"a ILIKE '%50\%%'", "'50%'"),
+            # field:"u1", a whole word, the author's own wildcard or a prefix.
+            ("hyperdx", "toString(_json.`user`) = 'u1'", None),
+            ("hyperdx", "hasToken(lower(body), lower('u1'))", None),
+            ("hyperdx", "lower(a) LIKE lower('%u1%')", None),
+            ("hyperdx", "a ILIKE 'u1%'", None),
+            ("hyperdx", "a ILIKE '%u%1%'", None),
+            # SQL the author wrote shows its own ILIKE.
+            ("raw", "a ILIKE '%u1%'", None),
+        ],
+    )
+    def test_a_search_that_matches_part_of_a_value_is_warned(self, source_type, where, named):
+        result = RuleCreationService().create_rule(
+            RuleCreateRequest(
+                name="Loose",
+                source_type=source_type,
+                user_sql=f"SELECT * FROM dfe.main WHERE {where}",
+            ),
+            rule_id="loose",
+        )
+
+        warned = [w for w in result.rule.warnings if "part of a value" in w]
+        assert result.sql_errors == []
+        if named is None:
+            assert warned == []
+        else:
+            assert len(warned) == 1
+            assert f": {named} also matches" in warned[0]

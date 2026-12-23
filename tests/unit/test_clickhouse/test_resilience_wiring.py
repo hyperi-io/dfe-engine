@@ -20,6 +20,11 @@ and never touches the network.
 
 from __future__ import annotations
 
+import contextlib
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from typing import cast
+
 import pytest
 from scalo.resilience import OutageState, ServiceUnavailable
 
@@ -254,3 +259,37 @@ class TestDisabled:
 
         assert mgr.run_resilient(op) == "rows"
         assert op.calls == 1
+
+
+class _SlowSettings:
+    """Real settings whose ClickHouse block is read by two callers at once, where they can be."""
+
+    def __init__(self, settings: DFESettings) -> None:
+        self._settings = settings
+        self._both = threading.Barrier(2)
+
+    @property
+    def clickhouse(self):
+        # Broken where the callers take turns, which is what a build under a lock does.
+        with contextlib.suppress(threading.BrokenBarrierError):
+            self._both.wait(timeout=1)
+        return self._settings.clickhouse
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda manager: manager._get_resilience(),
+        lambda manager: manager.get_bounded_client(1.0)._run_resilient.__self__,
+    ],
+    ids=["data-plane", "bounded"],
+)
+def test_first_calls_at_once_share_one_resilience(build):
+    """Two of them would hold two outages over the one pooled client."""
+    manager = _manager(_settings(), clock=_Clock())
+    manager._settings = cast("DFESettings", _SlowSettings(manager._settings))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(build, [manager, manager])
+
+    assert first is second

@@ -1616,7 +1616,9 @@ class TestEverySettingIsRead:
     KNOWN_UNREAD = {
         ("DFESettings", "e2e_server"),
         ("DFESettings", "tls_exceptions"),
+        # TlsExceptionSettings.to_scalo, inside settings.py, reads each axis.
         ("TlsExceptionSettings", "ciphers"),
+        ("TlsExceptionSettings", "signatures"),
     }
 
     # Names a ClickHouse SERVER setting also carries, where SQL naming the

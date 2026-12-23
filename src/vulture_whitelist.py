@@ -99,7 +99,7 @@ _.reference_root, _.to_csv, _.to_pandas
 _.to_pydict, _.to_pylist
 
 # Helpers and constants currently used only by tests.
-_._resolve_roles_from_groups, _.add_verify_key_pem, _.candidate_fields
+_.add_verify_key_pem, _.candidate_fields
 _.FORK_ACCEPTS
 _.get_version, _.list_adapters
 _.load_plan, _.protocol_paths, _.query_names, _.read_payload, _.save_plan
