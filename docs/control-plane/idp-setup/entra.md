@@ -45,12 +45,12 @@ sequenceDiagram
     participant E as Entra ID
     participant G as Microsoft Graph
     U->>D: Open DFE sign-in
-    D->>E: Redirect with scopes openid email profile
+    D->>E: Redirect, scopes openid email profile
     E-->>D: Authorisation code, via the redirect URI
-    D->>E: Exchange the code with the client ID and secret
-    E-->>D: ID token with the groups claim, and the user's access token
+    D->>E: Exchange the code, client ID and secret
+    E-->>D: ID token with groups claim, access token
     alt User in more than 200 groups
-        D->>G: GET /me/transitiveMemberOf with the user's token
+        D->>G: GET /me/transitiveMemberOf, user's token
         G-->>D: Group object ids
     end
     D-->>U: Signed in, roles from the linked groups
@@ -70,7 +70,7 @@ sequenceDiagram
 Three optional extras, for when the operator asks:
 
 - Group names on the Graph path, which otherwise returns each group's id with a blank name: **API permissions > Add a permission > Microsoft Graph > Delegated permissions > GroupMember.Read.All**, then **Grant admin consent for <tenant>**. DFE links on the id, so sign-in works without it.
-- An app-only fallback: the Microsoft Graph application permission **GroupMember.Read.All** with admin consent. DFE then reads a user's groups with the app's secret when Graph turns down the user's token, and the operator can run a group sync.
+- An app-only fallback: the Microsoft Graph application permissions **GroupMember.Read.All** and **User.Read.All**, with admin consent. Graph turns down another user's group lookup on **GroupMember.Read.All** alone. DFE then reads a user's groups with the app's secret when Graph turns down the user's token, and the operator can run a group sync.
 - Linking sign-ins to existing DFE accounts by email: **Token configuration > Add optional claim**, token type **ID**, tick **email** and **xms_edov**, then **Add**. Entra sends no `email_verified`, so DFE treats an Entra email as verified only when `xms_edov` is true.
 
 ## Send these to the operator

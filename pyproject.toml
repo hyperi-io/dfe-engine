@@ -10,9 +10,9 @@ readme = "README.md"
 
 dependencies = [
     # [kafka] supplies genson to scalo.kafka.providers. Without [metrics], /metrics 404s.
-    "scalo[api,cli,expression,http,kafka,metrics,secrets-kubernetes]>=2.32.31,<3",
+    "scalo[api,cli,expression,http,kafka,metrics,secrets-kubernetes]>=2.32.49,<3",
     # Floor: min_bytes_for_wide_part in JSON_TABLE_SETTINGS, so JSON tables keep fresh parts Compact.
-    "dfe-schemas>=0.2.34rc1,<1",
+    "dfe-schemas>=0.2.34,<1",
     "pandas>=3.0.3",
     "numpy>=2.5.4",
     "clickhouse-connect>=1.10.0",
@@ -66,6 +66,10 @@ dependencies = [
     "logreducer[enhanced]>=3.5.7",
     "faker>=40.43.0",
     "sqlglot>=30.22.0",
+    # Imported directly: the CA bundle fallback, the write turn lock, the .env loader.
+    "certifi>=2026.11.20",
+    "anyio>=4.16.0",
+    "python-dotenv>=1.2.4",
 ]
 
 [project.urls]
@@ -94,9 +98,7 @@ dev = [
     "moto[s3,secretsmanager]>=5.2.4",
     "werkzeug>=3.1.9",
     "ruff>=0.17.0",
-    "Faker>=40.43.0",
     "types-requests>=2.33.0.20261006",
-    "python-dotenv>=1.2.2",
     "pytest-timeout>=2.4.0",
     "hypothesis>=6.170.29",
 ]

@@ -25,6 +25,7 @@ from typing import Any, Literal
 from pydantic import ValidationError
 from scalo.logger import logger
 
+from dfe_engine.auth.oidc.field_rules import field_problems
 from dfe_engine.auth.oidc.models import OIDCProvider
 from dfe_engine.auth.store_names import store_key
 from dfe_engine.http_errors import describe_http_error
@@ -86,6 +87,8 @@ class OIDCProviderRegistry:
         self._metrics = metrics if metrics is not None else ProviderMetrics()
         # Files already reported as failing, so a listing on every scheduler tick logs each once.
         self._skipped: set[str] = set()
+        # The rule-breaking fields last reported for each file, so a listing logs a change and never a repeat.
+        self._incomplete: dict[str, list[str]] = {}
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -123,7 +126,29 @@ class OIDCProviderRegistry:
             self._skip(path, "invalid", exc)
             return None
         self._skipped.discard(path.name)
+        if provider is not None:
+            self._report_field_problems(path, provider)
         return provider
+
+    def _report_field_problems(self, path: Path, provider: OIDCProvider) -> None:
+        """Warn about a provider the API would refuse, once until its problems change. It still loads.
+
+        A file written before a rule existed, or past the API, is never checked by it.
+        """
+        problems = field_problems(provider=provider, sent_group_fields=frozenset())
+        fields = [problem.field for problem in problems]
+        if self._incomplete.get(path.name, []) == fields:
+            return
+        self._incomplete[path.name] = fields
+        if not fields:
+            return
+        logger.warning(
+            # The console format drops the structured fields, so the text names them too.
+            f"OIDC provider {path.stem!r} breaks its type's field rules, so its sign-ins or group sync can fail: {', '.join(fields)}",
+            provider=path.stem,
+            fields=fields,
+            problems=[f"{problem.field} ({problem.message})" for problem in problems],
+        )
 
     def _skip(self, path: Path, reason: ProviderSkipReason, exc: Exception) -> None:
         """Warn about and count a provider file that does not load, unless it is already reported."""

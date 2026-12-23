@@ -3,12 +3,16 @@
 The hunt runner is the part of [dfe-engine](architecture.md) that runs each scheduled hunt inside ClickHouse and tells someone when it matched.
 
 | | |
-|---|---|
-| Repo | [hyperi-io/dfe-engine](https://github.com/hyperi-io/dfe-engine) |
-| Image and chart | `ghcr.io/hyperi-io/dfe-engine`, command `dfe-hunt-runner run`. dfe-infra chart `helm/charts/dfe-extras`, `templates/engine-hunt-runner.yaml` |
-| Config reference | `DFE_ENGINE_HUNTS_` environment variables (`src/dfe_engine/settings.py`), and the chart's `huntRunner` values |
-| Endpoints | None. The runner has no HTTP listener |
-| Metrics | `dfe_hunt_*`, pushed over OTLP ([observability standard](deployment/observability-standard.md#the-hunt-runner-pushes-its-metrics)) |
+| --- | --- |
+| Repo | <https://github.com/hyperi-io/dfe-engine> |
+| Image | `ghcr.io/hyperi-io/dfe-engine` |
+| Command | `dfe-hunt-runner run` |
+| Chart | dfe-infra `helm/charts/dfe-extras` |
+| Config | `DFE_ENGINE_HUNTS_*` variables, `huntRunner` chart values |
+| Endpoints | None, the runner has no HTTP listener |
+| Metrics | `dfe_hunt_*`, pushed over OTLP |
+
+The `DFE_ENGINE_HUNTS_` variables are defined in `src/dfe_engine/settings.py`. The chart template is dfe-infra `helm/charts/dfe-extras/templates/engine-hunt-runner.yaml`. The metrics are in the [observability standard](deployment/observability-standard.md#the-hunt-runner-pushes-its-metrics).
 
 A hunt needs only the deploy repo and ClickHouse to fire.
 
@@ -130,6 +134,8 @@ flowchart LR
 
 ## Key metrics
 
+What each metric reads when the runner is healthy:
+
 | Metric | Healthy |
 |---|---|
 | `dfe_hunt_runs_total{outcome}` | Rising, mostly `success` |
@@ -143,5 +149,6 @@ flowchart LR
 - [Hunt runner internals](hunt-runner-internals.md): the claim, the run, the fire lifecycle and the coordination tables.
 - [Hunt-runner scaling](data-plane/hunt-runner-scaling.md): the leases, the schedule table and KEDA.
 - [Hunt schedule smoothing](data-plane/hunt-schedule-smoothing.md).
+- [Hunt runner reliability](deployment/hunt-runner-reliability.md): failed fires, the detection cap and late rows.
 - [How a hunt match reaches a person](data-plane/hunt-match-delivery.md).
 - [Source detections](data-plane/source-detections.md) and [Sigma](data-plane/sigma.md).

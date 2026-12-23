@@ -3,6 +3,7 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
+from scalo.crypto import CryptoProfile, server_ssl_context
 
 from dfe_engine.clickhouse import ClickHouseManager
 from dfe_engine.query.datasources import (
@@ -19,6 +20,7 @@ from dfe_engine.query.datasources.clickhouse import (
 from dfe_engine.query.models import ExplainPlan, ExplainStepType
 from dfe_engine.secrets import build_secrets
 from dfe_engine.settings import DFESettings, SecretsSettings
+from tests.support.tls import handshake, mint_pki
 
 
 class TestAdapterRegistry:
@@ -173,13 +175,14 @@ class TestClickHouseAdapter:
 class TestGetRestrictedClientTls:
     """The restricted query client takes the engine's ClickHouseSettings TLS posture."""
 
-    def test_secure_settings_pass_verify_and_ca_cert(self, monkeypatch, tmp_path) -> None:
-        ca = tmp_path / "internal-ca.pem"
-        ca.write_text("cert")
+    def test_secure_settings_pool_on_the_profile_trusting_the_ca_cert(
+        self, monkeypatch, tmp_path
+    ) -> None:
+        pki = mint_pki(tmp_path)
         settings = DFESettings(env="test")
         settings.query_views.restricted_password = "reader-pw"
         settings.clickhouse.secure = True
-        settings.clickhouse.ca_cert = str(ca)
+        settings.clickhouse.ca_cert = str(pki.ca_file)
         monkeypatch.setattr("dfe_engine.settings.get_settings", lambda: settings)
 
         adapter = ClickHouseAdapter("default")
@@ -188,7 +191,11 @@ class TestGetRestrictedClientTls:
         kwargs = get_client.call_args[1]
         assert kwargs["secure"] is True
         assert kwargs["verify"] is True
-        assert kwargs["ca_cert"] == str(ca)
+        context = kwargs["pool_mgr"].connection_pool_kw["ssl_context"]
+        server = server_ssl_context(
+            CryptoProfile.CNSA2, cert_file=str(pki.server_cert), key_file=str(pki.server_key)
+        )
+        assert handshake(context, server) == "TLSv1.3"
 
     def test_insecure_settings_pass_no_tls_kwargs(self, monkeypatch) -> None:
         settings = DFESettings(env="test")
@@ -202,7 +209,7 @@ class TestGetRestrictedClientTls:
         kwargs = get_client.call_args[1]
         assert "secure" not in kwargs
         assert "verify" not in kwargs
-        assert "ca_cert" not in kwargs
+        assert "pool_mgr" not in kwargs
 
 
 class TestRestrictedReaderPassword:

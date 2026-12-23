@@ -156,7 +156,7 @@ Providers are YAML files (one per provider, filename stem = name) managed by
 `groups` block (mode, claim name and the per-provider directory fields) and
 [`trusted_email_domains`](rbac-sign-in.md#linked-sign-ins).
 
-A provider file that does not load, with unreadable YAML or fields that fail validation, is left out of the provider list, the relying party and the sync scheduler. The engine logs it once and counts it on `auth_oidc_providers_skipped_total{reason}` (`unreadable`, `invalid`), and every other provider keeps working.
+A provider file that does not load, with unreadable YAML or fields that fail validation, is left out of the provider list, the relying party and the sync scheduler. The engine logs it once and counts it on `auth_oidc_providers_skipped_total{reason}` (`unreadable`, `invalid`), and every other provider keeps working. A stored provider that loads but breaks the field rules the API enforces stays in the list, and the engine logs one warning naming the provider and the fields until they change.
 
 A secret is never stored in config. The client id is not secret and is held in
 the clear. Every other credential is a PATH into the `DfeSecrets` store or the
@@ -213,7 +213,7 @@ The adapter is where the provider quirks live.
 
 - Refs are names (dex, Okta), ids (Entra) or absent (Google). The adapter resolves ids by `source_id` and calls the directory API when the token lacks the name. Built: id resolution by `source_id` match.
 - The id is stable and the name mutable. The adapter maps roles on `id` and displays `name`. Built: `source_id` is the stable key.
-- Entra gives a Graph pointer over 200 groups. The adapter detects the marker and falls back to the directory API. Built: `rp.py` detects `_claim_names` and fetches `transitiveMemberOf` with the user's login token. On `/me`, User.Read returns each group's id, which is all role resolution needs and `GroupMember.Read.All` adds names. It falls back to app credentials (tenant id + client secret) when Graph turns that token down.
+- Entra gives a Graph pointer over 200 groups. The adapter detects the marker and falls back to the directory API. Built: `rp.py` detects `_claim_names` and fetches `transitiveMemberOf` with the user's login token. On `/me`, User.Read returns each group's id, which is all role resolution needs and `GroupMember.Read.All` adds names. It falls back to app credentials (tenant id + client secret, with the `User.Read.All` and `GroupMember.Read.All` application permissions) when Graph turns that token down.
 - AD, Entra and Google nest groups. The adapter takes the closure the provider emits, or walks it when it does not. Built: Entra emits the full closure in the token and it is honoured per provider, not by a global toggle.
 - Bare names are not unique across tenants so the key should be namespaced (source + domain). Partial: a name held by a group not linked to that IdP group is skipped (`name_taken`). Namespacing is not built.
 - Not all groups grant access so the adapter should filter by group type. Not built.

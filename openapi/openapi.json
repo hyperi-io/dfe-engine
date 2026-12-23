@@ -3,7 +3,7 @@
   "info": {
     "title": "DFE Engine API",
     "description": "Configuration, scheduling and query API for the Data Fusion Engine.\n\nEvery route sits under `/api/v1` on the engine URL your deployment publishes. Get a token with `POST /api/v1/auth/login` (JSON body `username` and `password`, the console's accounts work here), then send it as `Authorization: Bearer <token>` on every other call.",
-    "version": "1.22.94"
+    "version": "1.22.96"
   },
   "paths": {
     "/api/v1/auth/login": {
@@ -9706,11 +9706,11 @@
             "required": false,
             "schema": {
               "type": "boolean",
-              "description": "Plan only: generate + validate the DDL without applying it",
+              "description": "Validate and report the change without committing it",
               "default": false,
               "title": "Dry Run"
             },
-            "description": "Plan only: generate + validate the DDL without applying it"
+            "description": "Validate and report the change without committing it"
           }
         ],
         "responses": {
@@ -11851,11 +11851,11 @@
             "required": false,
             "schema": {
               "type": "boolean",
-              "description": "Report what would change without changing it",
+              "description": "Validate and report the change without committing it",
               "default": false,
               "title": "Dry Run"
             },
-            "description": "Report what would change without changing it"
+            "description": "Validate and report the change without committing it"
           }
         ],
         "responses": {
@@ -11966,11 +11966,11 @@
             "required": false,
             "schema": {
               "type": "boolean",
-              "description": "Report what would change without changing it",
+              "description": "Validate and report the change without committing it",
               "default": false,
               "title": "Dry Run"
             },
-            "description": "Report what would change without changing it"
+            "description": "Validate and report the change without committing it"
           }
         ],
         "responses": {
@@ -12086,11 +12086,11 @@
             "required": false,
             "schema": {
               "type": "boolean",
-              "description": "Report what would change without changing it",
+              "description": "Validate and report the change without committing it",
               "default": false,
               "title": "Dry Run"
             },
-            "description": "Report what would change without changing it"
+            "description": "Validate and report the change without committing it"
           }
         ],
         "responses": {
@@ -24205,11 +24205,11 @@
             "required": false,
             "schema": {
               "type": "boolean",
-              "description": "Return the proposed diff without committing",
+              "description": "Validate and report the change without committing it",
               "default": false,
               "title": "Dry Run"
             },
-            "description": "Return the proposed diff without committing"
+            "description": "Validate and report the change without committing it"
           }
         ],
         "requestBody": {
@@ -35909,9 +35909,11 @@
             "required": false,
             "schema": {
               "type": "boolean",
+              "description": "Validate and report the change without committing it",
               "default": false,
               "title": "Dry Run"
-            }
+            },
+            "description": "Validate and report the change without committing it"
           }
         ],
         "requestBody": {

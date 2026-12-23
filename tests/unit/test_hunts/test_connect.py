@@ -109,7 +109,8 @@ def test_a_server_out_of_memory_at_connect_is_waited_out_not_fatal():
     )
 
     assert result == "connected"
-    assert waits == [0.01, 0.02]
+    # scalo spreads each back-off step 20% either side.
+    assert waits == pytest.approx([0.01, 0.02], rel=0.2)
     assert _unavailable(manager) == {("connect", "capacity"): 2.0}
 
 
@@ -129,7 +130,7 @@ def test_a_refused_login_is_retried_with_back_off_until_the_user_exists():
 
     assert result == "connected"
     assert attempts.calls == 5
-    assert waits == [0.01, 0.02, 0.04, 0.04]
+    assert waits == pytest.approx([0.01, 0.02, 0.04, 0.04], rel=0.2)
     assert _unavailable(manager) == {
         ("connect", "authentication"): 3.0,
         ("connect", "connection"): 1.0,

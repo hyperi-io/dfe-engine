@@ -59,7 +59,8 @@ class OktaAdapter(OIDCGroupAdapter):
         if not directory_id:
             return []
 
-        base, headers = await run_blocking(self._api_base_and_headers)
+        # The login deadline cancels this lookup, so the thread is left behind.
+        base, headers = await run_blocking(self._api_base_and_headers, abandon_on_cancel=True)
         if base is None or headers is None:
             # A token that is set but never sent finds no groups, so the login says why once.
             if base is None:

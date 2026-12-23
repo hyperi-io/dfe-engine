@@ -36,7 +36,6 @@ from scalo.secrets.exceptions import (
     SecretPendingDeletionError,
 )
 
-from dfe_engine.outbound_tls import exception_config
 from dfe_engine.settings import SecretsSettings
 
 # Providers whose "path" is a real filesystem path - prefix with the configured root.
@@ -263,7 +262,7 @@ def build_secret_mirror(
         return None
     section: dict[str, Any] = {"secret_name": secret_name}
     if exception is not None:
-        section["tls"] = {"exception": exception_config(exception)}
+        section["tls"] = {"exception": exception.to_config()}
     return SecretsManager.from_config({MIRROR_PROVIDER: section, "cache": {"enabled": False}})
 
 
@@ -327,7 +326,7 @@ def _to_scalo_config(cfg: SecretsSettings) -> dict[str, Any]:
             auth["role_id"] = cfg.role
         scfg["openbao"] = {"address": cfg.addr, "auth": auth}
         if cfg.tls_exception is not None:
-            scfg["openbao"]["tls"] = {"exception": exception_config(cfg.tls_exception.to_scalo())}
+            scfg["openbao"]["tls"] = {"exception": cfg.tls_exception.to_scalo().to_config()}
     elif cfg.provider == "aws":
         # Credentials come from the SDK chain (pod identity, profile or env), never config.
         aws: dict[str, Any] = {

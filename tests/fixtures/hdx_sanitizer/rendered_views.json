@@ -1,5 +1,5 @@
 {
-  "source": "Rendered by renderChartConfig (packages/common-utils/src/core/renderChartConfig.ts) and parameterizedQueryToSql in hyperi-io/dfe-hyperdx at 748f212ff, against a stub schema for dfe.main, dfe.otel_logs and system.text_log. The two __formatted cases are the same SQL passed through the fork's sqlFormatter format(), which is the other form the export-sql route returns.",
+  "source": "Rendered by renderChartConfig (packages/common-utils/src/core/renderChartConfig.ts) and parameterizedQueryToSql in hyperi-io/dfe-hyperdx at 748f212ff, against a stub schema for dfe.main, dfe.otel_logs and system.text_log. The two __formatted cases are the same SQL passed through the fork's sqlFormatter format(), which is the other form the export-sql route returns. The conditions of search_main_lucene_implicit_text, search_main_multi_word_implicit and search_main_lucene_range_and_wildcard are renderWhereExpressionStr's at 11eee586b, against real tables.",
   "cases": [
     {
       "name": "search_main_default",
@@ -13,8 +13,8 @@
     },
     {
       "name": "search_main_lucene_implicit_text",
-      "input": "SELECT _timestamp,_json FROM dfe.main WHERE (_timestamp >= fromUnixTimestamp64Milli(1790553600000) AND _timestamp <= fromUnixTimestamp64Milli(1790557200000)) AND ((hasToken(lower(_json), lower('certutil')))) ORDER BY _timestamp DESC LIMIT 200 OFFSET 0 SETTINGS optimize_read_in_order = 0, cast_keep_nullable = 1",
-      "clean_sql": "SELECT _timestamp, _json FROM dfe.main WHERE ((hasToken(lower(_json), lower('certutil'))))"
+      "input": "SELECT _timestamp,_json FROM dfe.main WHERE (_timestamp >= fromUnixTimestamp64Milli(1790553600000) AND _timestamp <= fromUnixTimestamp64Milli(1790557200000)) AND ((hasToken(lower(replaceAll(replaceRegexpAll(replaceRegexpAll(replaceAll(toString(_json), '\\\\\\\\', char(1)), '\\\\\\\\([bfnrt]|u00[0-9a-fA-F][0-9a-fA-F])', ' '), '\\\\\\\\([\"/])', '\\\\1'), char(1), '\\\\')), lower('certutil')))) ORDER BY _timestamp DESC LIMIT 200 OFFSET 0 SETTINGS optimize_read_in_order = 0, cast_keep_nullable = 1",
+      "clean_sql": "SELECT _timestamp, _json FROM dfe.main WHERE ((hasToken(lower(replaceAll(replaceRegexpAll(replaceRegexpAll(replaceAll(toString(_json), '\\\\\\\\', char(1)), '\\\\\\\\([bfnrt]|u00[0-9a-fA-F][0-9a-fA-F])', ' '), '\\\\\\\\([\"/])', '\\\\1'), char(1), '\\\\')), lower('certutil'))))"
     },
     {
       "name": "search_main_lucene_or_not",
@@ -43,9 +43,8 @@
     },
     {
       "name": "search_main_lucene_range_and_wildcard",
-      "input": "SELECT _timestamp,_json FROM dfe.main WHERE (_timestamp >= fromUnixTimestamp64Milli(1790553600000) AND _timestamp <= fromUnixTimestamp64Milli(1790557200000)) AND ((( BETWEEN 100 AND 500) AND (toString(`_json`.`host`.`name`) ILIKE '%web%'))) ORDER BY _timestamp DESC LIMIT 200 OFFSET 0 SETTINGS optimize_read_in_order = 0, cast_keep_nullable = 1",
-      "clean_sql": "SELECT _timestamp, _json FROM dfe.main WHERE (((BETWEEN 100 AND 500) AND (toString(`_json`.`host`.`name`) ILIKE '%web%')))",
-      "renderer_defect": "The renderer emits a range on a native-JSON path with no left-hand side; the sanitizer passes it through unchanged and rule validation reports it."
+      "input": "SELECT _timestamp,_json FROM dfe.main WHERE (_timestamp >= fromUnixTimestamp64Milli(1790553600000) AND _timestamp <= fromUnixTimestamp64Milli(1790557200000)) AND (((dynamicType(`_json`.`bytes`) IN ('Int8', 'Int16', 'Int32', 'Int64', 'Int128', 'Int256', 'UInt8', 'UInt16', 'UInt32', 'UInt64', 'UInt128', 'UInt256', 'Float32', 'Float64') AND toFloat64OrNull(toString(_json.`bytes`)) BETWEEN 100 AND 500) AND (toString(`_json`.`host`.`name`) ILIKE '%web%'))) ORDER BY _timestamp DESC LIMIT 200 OFFSET 0 SETTINGS optimize_read_in_order = 0, cast_keep_nullable = 1",
+      "clean_sql": "SELECT _timestamp, _json FROM dfe.main WHERE (((dynamicType(`_json`.`bytes`) IN ('Int8', 'Int16', 'Int32', 'Int64', 'Int128', 'Int256', 'UInt8', 'UInt16', 'UInt32', 'UInt64', 'UInt128', 'UInt256', 'Float32', 'Float64') AND toFloat64OrNull(toString(_json.`bytes`)) BETWEEN 100 AND 500) AND (toString(`_json`.`host`.`name`) ILIKE '%web%')))"
     },
     {
       "name": "search_main_lucene_quoted_keywords",
@@ -154,8 +153,8 @@
     },
     {
       "name": "search_main_multi_word_implicit",
-      "input": "SELECT _timestamp,_json FROM dfe.main WHERE (_timestamp >= fromUnixTimestamp64Milli(1790553600000) AND _timestamp <= fromUnixTimestamp64Milli(1790557200000)) AND (((hasToken(lower(_json), lower('failed'))) AND (hasToken(lower(_json), lower('password'))) AND (hasToken(lower(_json), lower('root'))))) ORDER BY _timestamp DESC LIMIT 200 OFFSET 0 SETTINGS optimize_read_in_order = 0, cast_keep_nullable = 1",
-      "clean_sql": "SELECT _timestamp, _json FROM dfe.main WHERE (((hasToken(lower(_json), lower('failed'))) AND (hasToken(lower(_json), lower('password'))) AND (hasToken(lower(_json), lower('root')))))"
+      "input": "SELECT _timestamp,_json FROM dfe.main WHERE (_timestamp >= fromUnixTimestamp64Milli(1790553600000) AND _timestamp <= fromUnixTimestamp64Milli(1790557200000)) AND (((hasToken(lower(replaceAll(replaceRegexpAll(replaceRegexpAll(replaceAll(toString(_json), '\\\\\\\\', char(1)), '\\\\\\\\([bfnrt]|u00[0-9a-fA-F][0-9a-fA-F])', ' '), '\\\\\\\\([\"/])', '\\\\1'), char(1), '\\\\')), lower('failed'))) AND (hasToken(lower(replaceAll(replaceRegexpAll(replaceRegexpAll(replaceAll(toString(_json), '\\\\\\\\', char(1)), '\\\\\\\\([bfnrt]|u00[0-9a-fA-F][0-9a-fA-F])', ' '), '\\\\\\\\([\"/])', '\\\\1'), char(1), '\\\\')), lower('password'))) AND (hasToken(lower(replaceAll(replaceRegexpAll(replaceRegexpAll(replaceAll(toString(_json), '\\\\\\\\', char(1)), '\\\\\\\\([bfnrt]|u00[0-9a-fA-F][0-9a-fA-F])', ' '), '\\\\\\\\([\"/])', '\\\\1'), char(1), '\\\\')), lower('root'))))) ORDER BY _timestamp DESC LIMIT 200 OFFSET 0 SETTINGS optimize_read_in_order = 0, cast_keep_nullable = 1",
+      "clean_sql": "SELECT _timestamp, _json FROM dfe.main WHERE (((hasToken(lower(replaceAll(replaceRegexpAll(replaceRegexpAll(replaceAll(toString(_json), '\\\\\\\\', char(1)), '\\\\\\\\([bfnrt]|u00[0-9a-fA-F][0-9a-fA-F])', ' '), '\\\\\\\\([\"/])', '\\\\1'), char(1), '\\\\')), lower('failed'))) AND (hasToken(lower(replaceAll(replaceRegexpAll(replaceRegexpAll(replaceAll(toString(_json), '\\\\\\\\', char(1)), '\\\\\\\\([bfnrt]|u00[0-9a-fA-F][0-9a-fA-F])', ' '), '\\\\\\\\([\"/])', '\\\\1'), char(1), '\\\\')), lower('password'))) AND (hasToken(lower(replaceAll(replaceRegexpAll(replaceRegexpAll(replaceAll(toString(_json), '\\\\\\\\', char(1)), '\\\\\\\\([bfnrt]|u00[0-9a-fA-F][0-9a-fA-F])', ' '), '\\\\\\\\([\"/])', '\\\\1'), char(1), '\\\\')), lower('root')))))"
     },
     {
       "name": "metric_gauge",

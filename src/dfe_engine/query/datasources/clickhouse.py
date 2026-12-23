@@ -80,6 +80,7 @@ class ClickHouseAdapter(DatasourceAdapter):
         if self._restricted_client is None:
             import clickhouse_connect
 
+            from dfe_engine.clickhouse.client_settings import JSON_DATES_AS_TEXT
             from dfe_engine.clickhouse.tls import resolve_clickhouse_tls
             from dfe_engine.settings import get_settings
 
@@ -91,7 +92,12 @@ class ClickHouseAdapter(DatasourceAdapter):
                 raise RestrictedReaderUnavailableError(
                     f"ClickHouse user {qv.restricted_user!r} has no password yet"
                 )
-            tls = resolve_clickhouse_tls(secure=ch.secure, ca_cert=ch.ca_cert)
+            tls = resolve_clickhouse_tls(
+                secure=ch.secure,
+                ca_cert=ch.ca_cert,
+                host=ch.host,
+                outbound=settings.outbound_tls("clickhouse"),
+            )
 
             connect_params: dict[str, Any] = {
                 "host": ch.host,
@@ -99,6 +105,7 @@ class ClickHouseAdapter(DatasourceAdapter):
                 "username": qv.restricted_user,
                 "password": password,
                 "database": ch.database,
+                "settings": dict(JSON_DATES_AS_TEXT),
             }
             connect_params.update(tls.connect_kwargs())
 

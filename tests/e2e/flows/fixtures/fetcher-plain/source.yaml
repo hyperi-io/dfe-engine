@@ -14,8 +14,10 @@ sources:
       source_type: crates_io
       topic: own
       config:
+        # A crate's record grows with every release, and one over the fetcher's
+        # 900 KiB record limit goes to the dead-letter topic.
         crates:
-          - scalo
+          - itoa
         interval_secs: 60
     header:
       type: common-header/timeseries

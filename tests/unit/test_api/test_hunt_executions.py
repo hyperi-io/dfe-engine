@@ -82,7 +82,7 @@ def test_executions_list_the_fire_without_its_rows(
     from dfe_engine.api.v1 import hunts
 
     clickhouse = _Executions()
-    monkeypatch.setattr(hunts, "_data_database_client", lambda: (clickhouse, "dfe"))
+    monkeypatch.setattr(hunts, "_data_database_client", lambda _settings: (clickhouse, "dfe"))
 
     response = client.get(f"/api/v1/hunts/{created_hunt}/executions", headers=admin_headers)
 
@@ -114,7 +114,9 @@ def test_an_unreachable_coordination_table_is_a_503(
 ):
     from dfe_engine.api.v1 import hunts
 
-    monkeypatch.setattr(hunts, "_data_database_client", lambda: (_Executions(fail=True), "dfe"))
+    monkeypatch.setattr(
+        hunts, "_data_database_client", lambda _settings: (_Executions(fail=True), "dfe")
+    )
 
     response = client.get(f"/api/v1/hunts/{created_hunt}/executions", headers=admin_headers)
 
@@ -134,7 +136,7 @@ def test_executions_need_hunt_read(
 ):
     from dfe_engine.api.v1 import hunts
 
-    monkeypatch.setattr(hunts, "_data_database_client", lambda: (_Executions(), "dfe"))
+    monkeypatch.setattr(hunts, "_data_database_client", lambda _settings: (_Executions(), "dfe"))
     url = f"/api/v1/hunts/{created_hunt}/executions"
     if permissions is None:
         response = client.get(url)

@@ -21,12 +21,12 @@ WHERE that detection compiles to.
 import functools
 import re
 import time
-from datetime import date, datetime
 from typing import Annotated, Any, Literal
 
 import sqlglot
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, BeforeValidator, Field, model_validator
+from pydantic_core import to_jsonable_python
 from scalo.api import (
     ListParams,
     ListQuery,
@@ -54,6 +54,7 @@ from dfe_engine.api.deps import (
     Settings,
     SourceReg,
     allowed_at_system_or_own_org,
+    get_clickhouse_client,
     held_tenant_ids,
     require_action,
 )
@@ -80,6 +81,7 @@ from dfe_engine.hunts.rule_model import RuleCreate as StoredRuleCreate
 from dfe_engine.hunts.rule_registry import RuleNotFoundError
 from dfe_engine.hunts.run_status import RuleExecutionRow, read_rule_executions
 from dfe_engine.names import MAX_NAME_LENGTH, RuleName
+from dfe_engine.settings import DFESettings
 
 router = APIRouter(prefix="/rules-v2", tags=["Rules V2"], dependencies=[WRITE_TURN])
 
@@ -892,7 +894,7 @@ def run_rule_draft(
     dependencies=[Depends(require_action(scopes_dict["rule_read"]))],
 )
 def list_rule_executions(
-    name: str, registry: RuleReg, hunts: HuntConfigReg, query: ListParams
+    name: str, registry: RuleReg, hunts: HuntConfigReg, query: ListParams, settings: Settings
 ) -> Page[RuleExecution]:
     """List the finished fires of the hunts that name this rule, newest first.
 
@@ -916,20 +918,20 @@ def list_rule_executions(
         return Page[RuleExecution](items=[], next_page_token=None, total_size=0)
 
     try:
-        client, db = _data_database_client()
+        client, db = _data_database_client(settings)
         rows, total = read_rule_executions(
             client, db, hunt_ids, limit=query.page_size, offset=start
         )
     except Exception as exc:
         if not _clickhouse_unreachable(exc):
-            logger.exception(f"could not list executions for rule '{name}': {exc}")
+            logger.exception("could not list rule executions", rule=name, error=str(exc))
             raise ProblemError(
                 500,
                 "The executions could not be listed and the cause was not a ClickHouse "
                 "connection failure; the error is in the engine log",
                 code="executions_unavailable",
             ) from exc
-        logger.error(f"could not list executions for rule '{name}': {exc}")
+        logger.error("could not list rule executions", rule=name, error=str(exc))
         raise ProblemError(
             503,
             "The hunt coordination tables in ClickHouse are unreachable, so the "
@@ -1397,21 +1399,6 @@ def _unmeasured_cost(window: int, reason: str) -> CostEstimate:
     return CostEstimate(window_minutes=window, warnings=[reason])
 
 
-def _json_cell(value: Any) -> Any:
-    """One ClickHouse value as JSON: dates as text, nested values walked."""
-    if value is None or isinstance(value, str | int | float | bool):
-        return value
-    if isinstance(value, bytes | bytearray):
-        return bytes(value).decode("utf-8", "replace")
-    if isinstance(value, datetime | date):
-        return value.isoformat()
-    if isinstance(value, list | tuple):
-        return [_json_cell(item) for item in value]
-    if isinstance(value, dict):
-        return {str(key): _json_cell(item) for key, item in value.items()}
-    return str(value)
-
-
 def _match_sql(match_rule, source_name: str) -> str:
     """The landing-table filter for a source match, empty when the source owns its table.
 
@@ -1637,7 +1624,7 @@ def _run_stored_rule(
         )
     columns = [str(column) for column in getattr(result, "column_names", ()) or ()]
     rows = [
-        {column: _json_cell(value) for column, value in zip(columns, row, strict=True)}
+        to_jsonable_python(dict(zip(columns, row, strict=True)), fallback=str)
         for row in result.result_rows
     ]
     return answer(
@@ -1761,15 +1748,9 @@ def _unique_rule_id(registry, saved_search_name: str | None) -> str:
     return candidate
 
 
-def _data_database_client() -> tuple[Any, str]:
+def _data_database_client(settings: DFESettings) -> tuple[Any, str]:
     """The ClickHouse client and data database the coordination tables live in."""
-    from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
-    from dfe_engine.settings import get_settings
-
-    return (
-        ClickHouseManager.get_instance().get_clickhouse_client(),
-        get_settings().clickhouse.effective_data_database,
-    )
+    return get_clickhouse_client(settings), settings.clickhouse.effective_data_database
 
 
 def _clickhouse_unreachable(exc: BaseException) -> bool:

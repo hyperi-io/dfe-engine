@@ -20,9 +20,11 @@ from typing import Any
 import pytest
 import yaml
 from clickhouse_connect.driver.exceptions import DatabaseError, OperationalError
+from scalo.crypto import CryptoProfile, server_ssl_context
 
 from dfe_engine.keda_shim.shim import _BUILTIN_QUERIES, QueryShim, _ch_client
 from dfe_engine.settings import DFESettings
+from tests.support.tls import handshake, mint_pki
 
 # Each message is the text clickhouse-connect raises for that failure against a live server.
 _QUERY_ERRORS = [
@@ -132,18 +134,21 @@ class _ConnectRecorder:
 class TestChClientTls:
     """The shim's raw client takes the engine's ClickHouseSettings TLS posture."""
 
-    def test_secure_settings_pass_verify_and_ca_cert(self, tmp_path):
-        ca = tmp_path / "internal-ca.pem"
-        ca.write_text("cert")
+    def test_secure_settings_pool_on_the_profile_trusting_the_ca_cert(self, tmp_path):
+        pki = mint_pki(tmp_path)
         settings = DFESettings(env="test")
         settings.clickhouse.secure = True
-        settings.clickhouse.ca_cert = str(ca)
+        settings.clickhouse.ca_cert = str(pki.ca_file)
         connect = _ConnectRecorder()
 
         assert _ch_client(settings, connect=connect) is connect.client
         assert connect.kwargs["secure"] is True
         assert connect.kwargs["verify"] is True
-        assert connect.kwargs["ca_cert"] == str(ca)
+        context = connect.kwargs["pool_mgr"].connection_pool_kw["ssl_context"]
+        server = server_ssl_context(
+            CryptoProfile.CNSA2, cert_file=str(pki.server_cert), key_file=str(pki.server_key)
+        )
+        assert handshake(context, server) == "TLSv1.3"
 
     def test_insecure_settings_pass_no_tls_kwargs(self):
         settings = DFESettings(env="test")
@@ -155,7 +160,7 @@ class TestChClientTls:
         assert connect.kwargs["host"] == settings.clickhouse.host
         assert "secure" not in connect.kwargs
         assert "verify" not in connect.kwargs
-        assert "ca_cert" not in connect.kwargs
+        assert "pool_mgr" not in connect.kwargs
 
 
 def test_pressure_returns_value():

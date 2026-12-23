@@ -99,7 +99,7 @@ _.get_order_by_columns, _.reference_root, _.to_csv, _.to_pandas
 _.to_pydict, _.to_pylist
 
 # Helpers and constants currently used only by tests.
-_._resolve_roles_from_groups, _.add_verify_key_pem, _.candidate_fields
+_.add_verify_key_pem, _.candidate_fields
 _.execute_ddl_statements, _.extract_metadata, _.FORK_ACCEPTS
 _.get_draft, _.get_published, _.get_version, _.list_adapters, _.load_clickhouse_settings
 _.load_plan, _.protocol_paths, _.query_names, _.read_payload, _.save_draft, _.save_plan

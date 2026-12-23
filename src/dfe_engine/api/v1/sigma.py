@@ -34,12 +34,14 @@ from dfe_engine.api.deps import (
 )
 from dfe_engine.api.review import ReviewFields, apply_routing_headers, set_review_headers
 from dfe_engine.api.task_manager import TaskInfo, TaskManager, TaskStatus
+from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.clickhouse.quoting import plain_table_name
 from dfe_engine.fieldmap.registry import FieldMapError
 from dfe_engine.gitcrud import GitCrud, ResourceNotFoundError
 from dfe_engine.gitcrud.routing import WritePosture
+from dfe_engine.outbound_tls import OutboundTls
 from dfe_engine.outbound_url import confine_outbound_url
 from dfe_engine.schema.schema_builder_v2 import SchemaBuildError
 from dfe_engine.schema.schema_loader import SchemaLoadError
@@ -60,7 +62,7 @@ from dfe_engine.sigma.views import (
 from dfe_engine.source.models import Source
 from dfe_engine.source.registry import SourceNotFoundError
 
-router = APIRouter(prefix="/sigma", tags=["sigma"])
+router = APIRouter(prefix="/sigma", tags=["sigma"], dependencies=[WRITE_TURN])
 
 _READ = Depends(require_action(scopes_dict["sigma_read"]))
 _WRITE = Depends(require_action(scopes_dict["sigma_write"]))
@@ -216,7 +218,6 @@ async def get_field_mappings(
     source_name: str,
     request: Request,
     user: CurrentUser,
-    _auth: None = Depends(require_action(scopes_dict["sigma_read"])),
 ) -> SourceMappingSummary:
     """Get Sigma field mappings for a source."""
     mapper = _get_source_mapper(request)
@@ -387,7 +388,6 @@ async def find_sources_for_logsource(
     service: str | None = Query(
         None, description="Sigma logsource service (e.g. sysmon, security)"
     ),
-    _auth: None = Depends(require_action(scopes_dict["sigma_read"])),
 ) -> Page[LogsourceMatch]:
     """Find sources matching a Sigma logsource selector."""
     mapper = _get_source_mapper(request)
@@ -517,7 +517,9 @@ def _sigma_work_dir(request: Request) -> Path:
 
 def _make_provider(request: Request, config: ProviderConfig):
     secrets = getattr(request.app.state, "dfe_secrets", None)
-    return build_provider(config, secrets=secrets, work_dir=_sigma_work_dir(request))
+    # A rules repo is not the operator's forge, so it takes the profile and no connection's exception.
+    tls = OutboundTls(request.app.state.settings.crypto_profile)
+    return build_provider(config, secrets=secrets, work_dir=_sigma_work_dir(request), tls=tls)
 
 
 def _confine_provider_url(url: str, field: str) -> None:

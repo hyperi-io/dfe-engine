@@ -600,14 +600,32 @@ class TestYamlLoadScoped:
             path.write_text("k: two\n", encoding="utf-8")
             assert yaml_load_scoped(path) == {"k": "two"}
 
-    def test_a_caller_cannot_change_what_the_next_caller_gets(self, tmp_path):
+    @pytest.mark.parametrize("kept_by", ["a read", "a write"])
+    def test_a_caller_cannot_change_what_the_next_caller_gets(self, tmp_path, kept_by):
         path = tmp_path / "a.yaml"
         path.write_text("k: [1, 2]\n", encoding="utf-8")
         with yaml_parse_scope():
+            if kept_by == "a write":
+                written = {"k": [1, 2]}
+                yaml_dump(written, path)
+                written["k"].append(9)
             yaml_load_scoped(path)["k"].append(3)
             first = yaml_load_scoped(path)
             first["k"].append(4)
             assert yaml_load_scoped(path) == {"k": [1, 2]}
+
+    def test_a_file_written_in_a_scope_is_not_parsed_again(self, tmp_path, monkeypatch):
+        path = tmp_path / "a.yaml"
+        parsed = _count_parses(monkeypatch)
+        with yaml_parse_scope():
+            yaml_dump({"k": "one"}, path)
+            assert yaml_load_scoped(path) == {"k": "one"}
+            assert parsed == ["<string>"], "the read-back that guards the write, and no other"
+
+            path.write_text("k: two\n", encoding="utf-8")
+            assert yaml_load_scoped(path) == {"k": "two"}
+
+        assert parsed == ["<string>", str(path)]
 
     @pytest.mark.parametrize(
         ("body", "error"),

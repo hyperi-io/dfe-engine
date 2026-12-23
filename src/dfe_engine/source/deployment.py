@@ -699,7 +699,7 @@ class SourceDeploymentStore:
             merged_versions[vid] = data
         if not merged_versions:
             return None
-        latest = max(merged_versions.keys())
+        latest = max(merged_versions, key=_semver_sort_key)
         out: dict[str, Any] = {
             "source": source_name,
             "current": latest,
@@ -768,7 +768,7 @@ class SourceDeploymentStore:
                 path.unlink()
             return True
         if doc.current not in doc.versions:
-            doc.current = sorted(doc.versions.keys())[-1]
+            doc.current = max(doc.versions, key=_semver_sort_key)
         yaml_dump(doc.model_dump(mode="json"), path)
         return True
 
@@ -786,6 +786,35 @@ class SourceDeploymentStore:
                 path.unlink()
                 removed.append(path)
         return removed
+
+    def retire_source_records(self, source_name: str) -> None:
+        """Empty a deleted source's records, leaving a deploy record that still names it.
+
+        The empty record keeps a held delete's cleanup due, and a source that later
+        takes the name reads no history from it.
+        """
+        path = self._source_file(self.deploys_dir, source_name)
+        yaml_dump(SourceDeployDocument(source=source_name).model_dump(mode="json"), path)
+        for root in (self.builds_dir, self.plans_dir):
+            self._source_file(root, source_name).unlink(missing_ok=True)
+
+    @property
+    def _search_removals_dir(self) -> Path:
+        # No source name holds a dot, so this is never a source's own record folder.
+        return self.deploys_dir / ".search-removals"
+
+    def mark_search_removal(self, source_name: str) -> None:
+        """Record that a deleted source's Search source still has to go."""
+        self._search_removals_dir.mkdir(exist_ok=True)
+        self._source_file(self._search_removals_dir, source_name).touch()
+
+    def clear_search_removal(self, source_name: str) -> None:
+        """Drop the mark for a source name, where there is one."""
+        self._source_file(self._search_removals_dir, source_name).unlink(missing_ok=True)
+
+    def pending_search_removals(self) -> list[str]:
+        """Every source name whose Search source is marked to go."""
+        return sorted(path.stem for path in self._search_removals_dir.glob("*.yaml"))
 
     def load_build(self, source_name: str, version: str) -> SourceBuildArtifact | None:
         """The stored build of a source version, or None."""
@@ -818,8 +847,14 @@ class SourceDeploymentStore:
             return None
         return _plan_artifact_from_record(source_name, version, doc.versions[version])
 
-    def save_deploy(self, result: SchemaDeployResult, source: Source) -> Path:
-        """Store a deploy result, recording its version as deployed when it applied."""
+    def save_deploy(
+        self, result: SchemaDeployResult, source: Source, *, deployed: bool | None = None
+    ) -> Path:
+        """Store a deploy result, recording its version as deployed when it applied.
+
+        ``deployed`` marks the version deployed in place of ``result.applied``, so a
+        record can be stored before its apps reconcile without reading as applied.
+        """
         _assert_version_on_source(source, result.version)
         doc = self._read_document(
             self.deploys_dir,
@@ -832,7 +867,7 @@ class SourceDeploymentStore:
             versions={},
         )
         doc.versions[result.version] = result
-        if result.applied:
+        if result.applied if deployed is None else deployed:
             doc.deployed_version = result.version
         doc.versions = _prune_versions_to_source(doc.versions, source)
         path = self._source_file(self.deploys_dir, source.source)

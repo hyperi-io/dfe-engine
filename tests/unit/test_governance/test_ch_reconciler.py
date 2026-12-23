@@ -22,7 +22,12 @@ from clickhouse_connect.driver.exceptions import OperationalError
 from scalo.logger import logger
 from scalo.secrets import SecretsManager
 
-from dfe_engine.governance.ch.models import ChServiceRole, ChTier, GroupChBinding
+from dfe_engine.governance.ch.models import (
+    ChServiceRole,
+    ChTier,
+    GroupChBinding,
+    tenant_policy_name,
+)
 from dfe_engine.governance.ch.reconciler import (
     ChRbacReconciler,
     _default_tier_name,
@@ -89,14 +94,25 @@ class _FakeAdminClient:
 
 
 class _DiscoveringAdminClient(_FakeAdminClient):
-    """Records executed DDL. The fence's discovery finds ``ORG_TABLES`` carrying ``_org_id`` and ``REACHABLE_TABLES`` in the granted database."""
+    """Records executed DDL. The fence's discovery finds ``ORG_TABLES`` carrying ``_org_id`` and ``REACHABLE_TABLES`` in the granted database, plus ``extra`` tables in both. ``held`` are the (name, database, table) policies already in ClickHouse."""
+
+    def __init__(
+        self,
+        extra: list[tuple[str, str]] | None = None,
+        held: list[tuple[str, str, str]] | None = None,
+    ) -> None:
+        super().__init__()
+        self._extra = extra or []
+        self._held = held or []
 
     def query(self, sql: str, parameters: dict | None = None) -> SimpleNamespace:
         """Answer the fence's two discovery reads, and every other read as the base client does."""
         if "FROM system.columns" in sql:
-            return SimpleNamespace(result_rows=ORG_TABLES)
+            return SimpleNamespace(result_rows=ORG_TABLES + self._extra)
         if "FROM system.tables" in sql:
-            return SimpleNamespace(result_rows=REACHABLE_TABLES)
+            return SimpleNamespace(result_rows=REACHABLE_TABLES + self._extra)
+        if "FROM system.row_policies" in sql:
+            return SimpleNamespace(result_rows=self._held)
         return super().query(sql=sql, parameters=parameters)
 
 
@@ -945,6 +961,36 @@ class TestFenceTables:
 
         policies = [stmt for stmt in client.executed if "ROW POLICY" in stmt]
         assert (applied, policies) == (case["expected_applied"], case["expected_policies"])
+
+    @pytest.mark.parametrize("sources", [0, 200])
+    def test_a_deploy_runs_the_same_statements_however_many_tables_exist(self, sources):
+        extra = [("dfe", f"source_{i}") for i in range(sources)]
+        held = [(tenant_policy_name(db, t), db, t) for db, t in REACHABLE_TABLES + extra]
+        client = _DiscoveringAdminClient(extra=extra, held=held)
+
+        applied = fence_tables(client, database="dfe", tables=["zeek"], with_unfenced=True)
+
+        policies = [stmt for stmt in client.executed if "ROW POLICY" in stmt]
+        assert applied == 4
+        assert len(policies) == 2
+        assert all("ON `dfe`.`zeek`" in stmt for stmt in policies)
+
+    @pytest.mark.parametrize(
+        ("missing", "using"),
+        [("main", "_org_id"), ("hunt_state", "USING 0")],
+    )
+    def test_a_deploy_fences_a_table_an_earlier_one_left_open(self, missing, using):
+        held = [
+            (tenant_policy_name(db, t) if t != missing else "dfe_rowpol_handmade", db, t)
+            for db, t in REACHABLE_TABLES
+        ]
+        client = _DiscoveringAdminClient(held=held)
+
+        fence_tables(client, database="dfe", tables=["zeek"], with_unfenced=True)
+
+        fenced = [stmt for stmt in client.executed if f"ON `dfe`.`{missing}`" in stmt]
+        assert len(fenced) == 2
+        assert all(using in stmt for stmt in fenced)
 
     def test_the_conftest_guard_refuses_a_real_driver_client_and_runs_a_stand_in(self):
         """The source deploy route reaches the fence by name with the manager's own client."""

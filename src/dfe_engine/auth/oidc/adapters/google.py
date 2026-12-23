@@ -234,8 +234,9 @@ class GoogleAdapter(OIDCGroupAdapter):
 
         Transitive search also names the groups the user holds through nesting,
         but only Enterprise and Cloud Identity Premium editions serve it, so its
-        403 falls back to direct groups. Direct search refuses a label filter, so
-        it asks by member alone and keeps the results that carry the group label.
+        403 falls back to direct groups. Direct search answers a label filter with
+        400, though Google's reference requires one, so it asks by member alone and
+        keeps the results that carry the group label.
         """
         from scalo.http import AsyncHttpClient
 
@@ -354,7 +355,8 @@ class GoogleAdapter(OIDCGroupAdapter):
         No service account is a refusal, unless one is configured and the secret store
         holding it did not answer.
         """
-        service = await run_blocking(self._get_service)
+        # The login deadline cancels this lookup, so the thread is left behind.
+        service = await run_blocking(self._get_service, abandon_on_cancel=True)
         if service is None:
             if not self._names_a_service_account:
                 return LookupFailure.REFUSED
@@ -363,7 +365,8 @@ class GoogleAdapter(OIDCGroupAdapter):
 
         try:
             raw = await run_blocking(
-                functools.partial(self._fetch_user_groups_sync, service, user_key)
+                functools.partial(self._fetch_user_groups_sync, service, user_key),
+                abandon_on_cancel=True,
             )
         except Exception as exc:
             failure = lookup_failure(exc)

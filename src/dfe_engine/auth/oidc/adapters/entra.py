@@ -298,7 +298,8 @@ class EntraAdapter(OIDCGroupAdapter):
                 return by_user
 
         try:
-            token = await run_blocking(self._get_token)
+            # The login deadline cancels this lookup, so the thread is left behind.
+            token = await run_blocking(self._get_token, abandon_on_cancel=True)
         except Exception as exc:
             failure = lookup_failure(exc)
             logger.warning(

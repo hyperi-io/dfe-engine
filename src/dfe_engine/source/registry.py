@@ -415,6 +415,10 @@ class SourceRegistry:
             return self._crud.list(_SOURCES_CLASS)
         return list(self._require_store().list_tables())
 
+    def stored_names(self) -> list[str]:
+        """Every source name main stores, including one whose definition does not parse."""
+        return self._names()
+
     def _get_raw(self, source_name: str) -> dict[str, Any] | None:
         """Raw stored doc for a source, or None when absent."""
         if self._crud is not None:
@@ -1183,8 +1187,8 @@ class SourceRegistry:
     def _validate_fetcher_types(source: Source, version: SourceVersion | None) -> None:
         """A source is one connector type, however many connections it polls.
 
-        One schema per source is what keeps its table one shape, so the write is
-        refused here. dfe-fetcher takes any mix and is never asked to.
+        One schema per source is what keeps its table to one set of columns, so
+        the write is refused here. dfe-fetcher takes any mix and is never asked to.
         """
         from dfe_engine.settings import get_settings
 
@@ -1318,7 +1322,7 @@ class SourceRegistry:
             appconfig.shares_one_container(app.descriptor, settings) and appconfig.enabled(settings)
         ):
             return
-        tenancy = _tenancy_reader() if _tenancy_reader is not None else None
+        tenancy = current_tenancy()
         org = source.fetcher.org if source.fetcher is not None else None
         judged = source
         if tenancy is None and org and source.fetcher is not None:
@@ -1452,6 +1456,11 @@ def read_tenancy_from(reader: Callable[[], Any] | None) -> None:
     """Set where a source save reads the orgs from, or stop reading them with None."""
     global _tenancy_reader
     _tenancy_reader = reader
+
+
+def current_tenancy() -> Any | None:
+    """Return the orgs as they are now, or None where nothing reads them."""
+    return _tenancy_reader() if _tenancy_reader is not None else None
 
 
 class _WithCandidate:

@@ -3,6 +3,99 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [1.22.96](https://github.com/hyperi-io/dfe-engine/compare/v1.22.95...v1.22.96) (2026-12-22)
+
+### What's Changed
+* fix(ci): give the tests the org read token by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1339
+* fix(transport): compile https push endpoints when direct hops run TLS by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1332
+* fix(ci): grant id-token write for release signing by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1331
+* fix(e2e): verify ClickHouse TLS against a private CA by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1334
+* fix(yaml): key the parse cache on the file's bytes by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1328
+* fix(deps): move dfe-engine to Python 3.15 by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1335
+* fix(auth): sign the session cookie with SHA-384, 256-bit API keys by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1330
+* fix(appmgmt): mark Kafka TLS trust keys as deployment-owned by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1336
+* fix(check): run app release checks from the engine by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1329
+* fix(tls): always verify certs, serve API over TLS by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1338
+* fix(rules): fetch a rule's executions from rules v2 by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1341
+* fix(services): reread saved service config even if mtime is unchanged by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1344
+* fix(test): read a public contract without a stale token by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1342
+* fix(test): stop the index tests reloading after a failed load by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1343
+* fix(ci): run private-repo jobs on ARC and Namespace runners by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1345
+* fix(cel): match scalo-rs filter tiers using grippo by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1347
+* fix(deps): upgrade the engine lock to the latest releases by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1348
+* fix(test): stop a hung test holding a CI job for hours by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1349
+* fix(deps): move to scalo-py 2.32.21 and cnsa2 TLS by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1350
+* fix(test): check a reconcile burst without timing the runner by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1351
+* fix(appmgmt): bundle the plaintext opt-in keys from apps.yaml by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1352
+* fix(appmgmt): avoid repeated reads and compiles by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1354
+* fix(gitcrud): open forgejo review PRs with basic auth by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1355
+* fix(deps): update clickhouse/clickhouse-server Docker tag to v26.3.77.6 by @renovate[bot] in https://github.com/hyperi-io/dfe-engine/pull/1312
+* fix(deps): update github-actions by @renovate[bot] in https://github.com/hyperi-io/dfe-engine/pull/1313
+* fix(test): set the TLS listener test client minimum to TLS 1.3 by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1356
+* fix(sources): render app config once per reconcile by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1357
+* fix(kafka): use kafka TLS exception for topic admin and sampler clients by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1358
+* fix(deps): move to scalo-py 2.32.25 by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1353
+* fix(sigma): correct Valhalla retry docstring and test by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1359
+* docs(contributing): point at the HyperI contributing guide by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1360
+* fix(lint): update ty 0.0.113 ignore comments by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1362
+* fix(security): reject paths in pipeline build requests by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1361
+* fix(security): limit aliases, depth and field sizes by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1363
+* fix(security): limit sigma paths and body nesting by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1364
+* fix(security): bound hunt intervals and alert templates by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1365
+* fix(gitops): confine symlink reads and writes to checkout by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1367
+* fix(sigma): skip rule files that fail to read or parse by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1368
+* fix(alerts): check every channel the hunt runner sends to by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1366
+* fix(test): fuzz the schedule, template and YAML parsers by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1371
+* fix(schemas): reject an Elastic template that won't decode by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1369
+* fix(sampler): cap bytes per sample read by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1370
+* fix(test): fuzz the channel guard, sigma reader and template converter by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1372
+* fix(api): resolve outbound URL hosts off the event loop by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1374
+* fix(sources): process each bulk source once by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1375
+* fix(api): cap account and org display fields by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1376
+* fix(security): confine a caller-chosen stream receiver by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1373
+* fix(deps): bump scalo to 2.32.27 by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1377
+* fix(tests): stop warning on a producer pin ahead of its release by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1378
+* fix(api): publish list sort, search and filter options in openapi.json by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1379
+* fix(deps): move to scalo 2.32.29 and grippo 0.5.0 by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1380
+* fix(deps): move to grippo 0.5.1 by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1381
+* fix(e2e): merge held writes in the flows suite by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1383
+* fix(test): record a fake server call before it replies by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1384
+* fix(deps): move to scalo 2.32.31 and grippo 0.5.4 by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1385
+* docs: bring the control-plane pages to the docs standard by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1387
+* docs: bring the data-plane pages to the docs standard by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1389
+* docs: bring the deployment and integrations pages to the docs standard by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1388
+* fix(source): reserve the landing table name by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1392
+* fix(gitops): commit a merged deploy's overlays by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1394
+* fix(auth): admin first user and last-admin floor by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1397
+* fix: stop logging hunt configs and attribute saves by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1396
+* fix(sources): publish the reserved table names by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1398
+* fix: engine TLS, gitops auth and version order by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1395
+* docs: rewrite the README, architecture and API server pages by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1386
+* docs: bring the top-level engine pages to the docs standard by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1390
+* fix(hunts): keep channel URLs out of the alert log by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1400
+* fix(gitops): run deploy-repo git on the forge TLS profile by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1402
+* fix(clickhouse): share one TLS pool per context by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1401
+* fix(sigma): run the git rules provider on the engine TLS profile by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1403
+* fix(docs): fit the Entra sign-in diagram to the page by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1407
+* fix(sources): read a deploy as applied once its apps land by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1408
+* fix: engine API settings, gates and hunt alerts by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1406
+* fix(deps): move to scalo 2.32.42 by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1409
+* fix(sources): finish a merged delete and commit derived routing to main by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1410
+* fix(test): allow scalo back-off jitter in hunt runner connect test by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1411
+* docs: lay out the API route map in tables the docs standard allows by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1391
+* fix(deps): move to scalo-py 2.32.45 and grippo 0.5.7 by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1412
+* fix(docs): describe a source table's columns by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1415
+* fix(schema): retry schema passes after dead-letter topic failures by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1418
+* fix(docs): link CEL to cel.dev on every page that names it by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1417
+* fix(deps): update dependency node to v26.15.0 by @renovate[bot] in https://github.com/hyperi-io/dfe-engine/pull/1416
+* fix(docs): say the engine's CEL runs on grippo by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1419
+* fix(auth): match a provisioned account on its exact identity by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1426
+* fix(auth): link one subject per provider and read SCIM active strictly by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1428
+* fix(deps): move to scalo 2.32.49 and grippo 0.5.10 by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1414
+* fix(gitops): refresh the Argo app a push changed by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1430
+* fix(gitops): wait out a running Argo refresh by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1431
+* fix(tests): read the deploy target from the scaling route by @catinspace-au in https://github.com/hyperi-io/dfe-engine/pull/1432
+
 ## [1.22.95](https://github.com/hyperi-io/dfe-engine/compare/v1.22.94...v1.22.95) (2026-12-01)
 
 ### What's Changed

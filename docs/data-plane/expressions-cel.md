@@ -1,20 +1,21 @@
 # DFE Expression Language -- CEL
 
-DFE uses **[CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) (Common Expression Language)** for conditions across the Python engine, the Rust services and the CLI. CEL is not Turing-complete: no loops, no recursion, no side effects, so every expression terminates. An expression is compiled once and evaluated against every row.
+DFE uses **[CEL](https://cel.dev/) (Common Expression Language)** for conditions across the Python engine, the Rust services and the CLI. CEL is not Turing-complete: no loops, no recursion, no side effects, so every expression terminates. An expression is compiled once and evaluated against every row.
 
 | Language | Package | Notes |
 | --- | --- | --- |
-| Rust | `cel` | Native implementation, through `scalo::expression` |
-| Python | `common-expression-language` | PyO3 bindings, through `scalo.expression` |
+| Rust | `grippo` | Lowers what it can and runs the rest on the `cel` crate, through `scalo::expression` |
+| Python | `grippo` | The same, through `scalo.expression` |
 
 scalo-rs's `Cargo.toml` and scalo-py's `pyproject.toml` carry the versions.
 
 References:
 
+- [Why DFE uses CEL](https://github.com/hyperi-io/dfe-infra/blob/main/docs/design-principles.md#cel-what-it-is-and-why-dfe-uses-it)
 - [CEL Specification](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md)
 - [CEL Overview](https://cel.dev/overview/cel-overview)
 - [cel crate](https://crates.io/crates/cel)
-- [Python CEL package](https://pypi.org/project/common-expression-language/)
+- [grippo](https://github.com/hyperi-io/grippo-rs)
 
 ---
 
@@ -220,7 +221,7 @@ flowchart LR
 
 *Figure 1. L4 Detail -- CEL implementations.* Up: [Data plane](README.md).
 
-scalo-py wraps `common-expression-language` and scalo-rs the `cel` crate. Both enforce the same allowed operators, functions and types. In the engine the callers are `hunts/alert.py`, the rule filters and source routing. In dfe-loader it is `src/transform/computed.rs`, and in dfe-receiver the filter validation in `src/config/mod.rs`.
+scalo-rs and scalo-py both run CEL on grippo, with the `cel` crate for whatever grippo doesn't lower. Both enforce the same allowed operators, functions and types. In the engine the callers are `hunts/alert.py`, the rule filters and source routing. In dfe-loader it is `src/transform/computed.rs`, and in dfe-receiver the filter validation in `src/config/mod.rs`.
 
 scalo-py's names (`scalo.expression`):
 

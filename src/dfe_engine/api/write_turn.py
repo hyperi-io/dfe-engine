@@ -39,6 +39,20 @@ async def write_turn(request: Request) -> AsyncGenerator[None]:
         yield
 
 
+@contextlib.asynccontextmanager
+async def background_write_turn(request: Request) -> AsyncGenerator[None]:
+    """The write turn for a write no request is waiting on, with one such write queued at a time.
+
+    Writes started together would otherwise all queue for the turn ahead of a request that arrives after them. The turn is not re-entrant, so a path a request already runs in turn must not take this.
+    """
+    state = request.app.state
+    lane = getattr(state, "background_write_lane", None)
+    if lane is None:
+        lane = state.background_write_lane = anyio.Lock()
+    async with lane, write_turn(request):
+        yield
+
+
 async def take_write_turn(request: Request) -> AsyncIterator[None]:
     """Hold a mutating request until no other one is in flight. Reads pass straight through."""
     if request.method in _READ_METHODS:
@@ -51,4 +65,4 @@ async def take_write_turn(request: Request) -> AsyncIterator[None]:
 WRITE_TURN = Depends(take_write_turn)
 """The dependency a router or route declares to put its writes in turn."""
 
-__all__ = ["WRITE_TURN", "take_write_turn", "write_turn"]
+__all__ = ["WRITE_TURN", "background_write_turn", "take_write_turn", "write_turn"]

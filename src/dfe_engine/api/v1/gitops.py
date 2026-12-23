@@ -31,11 +31,10 @@ from pydantic import BaseModel
 from scalo.api import ListParams, Page, ProblemError, paginate
 from scalo.logger import logger
 
-from dfe_engine.api.deps import CurrentUser, require_action
+from dfe_engine.api.deps import CurrentUser, check_action, require_action
 from dfe_engine.api.v1.helm import shown_vars
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
-from dfe_engine.auth.engine import authorize
 from dfe_engine.auth.models import AuthContext
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud import GitCrud, ResourceNotFoundError
@@ -151,9 +150,7 @@ def _resource_class(gc: GitCrud, cls: str) -> ResourceClass:
 
 def _require_class_read(request: Request, user: AuthContext, rc: ResourceClass) -> None:
     """Gate on the CLASS's own :read grant - never a blanket one."""
-    decision = authorize(user, rc.action("read"), role_config=request.app.state.role_config)
-    if not decision.allowed:
-        raise ProblemError(403, decision.reason, code="forbidden")
+    check_action(request, user, rc.action("read"))
 
 
 @router.get("/classes", response_model=Page[ClassInfo])

@@ -17,20 +17,18 @@ from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import urlsplit
 
-from scalo.crypto import CryptoProfile, ExceptionAxis, TlsException, ssl_context
+from scalo.crypto import CryptoProfile, TlsException, ssl_context
 
-PUBLIC_REST = TlsException(
-    "public-rest",
-    "public REST APIs serve RSA or P-256 CA chains, and some accept only X25519 key exchange",
-    signatures="public_pki",
-    groups="x25519",
-)
+PUBLIC_REST = TlsException.built_in("public-rest")
 
 # GHCR answers a blob request with a redirect to this host.
 GHCR_BLOB_ORIGIN = "https://pkg-containers.githubusercontent.com"
 
-# Hosts an operator's forge and registry settings default to, which can't do cnsa2.
-_PUBLIC_HOSTS = frozenset({"api.github.com", "ghcr.io"})
+# Public forge and registry hosts, which can't do cnsa2.
+_PUBLIC_HOSTS = frozenset({"github.com", "api.github.com", "gitlab.com", "ghcr.io"})
+
+# ClickHouse Cloud's certificate chain and key exchange are both outside cnsa2.
+_PUBLIC_DOMAINS = (".clickhouse.cloud",)
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,18 +81,28 @@ class OutboundTls:
         )
 
     def for_url(self, url: str) -> OutboundTls:
-        """Return this posture with ``public-rest`` where ``url`` is GitHub's API or registry.
-
-        An exception the operator set for the connection is kept, and so is a ``public-web``
-        profile, which already takes what ``public-rest`` adds.
+        """Return this posture with ``public-rest`` where ``url`` is a public service's host.
 
         Args:
             url: The URL the connection is made to.
         """
+        return self.for_host(urlsplit(url).hostname or "")
+
+    def for_host(self, host: str) -> OutboundTls:
+        """Return this posture with ``public-rest`` where ``host`` is a public service's.
+
+        The public services are GitHub's git host, API and registry, gitlab.com, and
+        ClickHouse Cloud. An exception the operator set for the connection is kept, and so is
+        a ``public-web`` profile, which already takes what ``public-rest`` adds.
+
+        Args:
+            host: The host the connection is made to.
+        """
         if self.exception is not None or self.profile is CryptoProfile.PUBLIC_WEB:
             return self
-        host = (urlsplit(url).hostname or "").lower()
-        return replace(self, exception=PUBLIC_REST) if host in _PUBLIC_HOSTS else self
+        host = host.lower()
+        public = host in _PUBLIC_HOSTS or host.endswith(_PUBLIC_DOMAINS)
+        return replace(self, exception=PUBLIC_REST) if public else self
 
 
 def registry_origins(base_url: str) -> tuple[str, ...]:
@@ -111,20 +119,6 @@ PUBLIC_SAAS = OutboundTls(exception=PUBLIC_REST)
 """A client of a fixed public SaaS API: an IdP's directory, Valhalla, ClickHouse Cloud."""
 
 
-def exception_config(exception: TlsException) -> dict[str, Any]:
-    """Return ``exception`` as the mapping a scalo ``tls.exception`` config key holds.
-
-    Args:
-        exception: The exception.
-    """
-    config: dict[str, Any] = {"name": exception.name, "reason": exception.reason}
-    for axis in ExceptionAxis:
-        names = exception.names(axis)
-        if names:
-            config[axis.value] = list(names)
-    return config
-
-
 def kafka_tls_section(exception: TlsException | None) -> dict[str, Any]:
     """Return the ``tls`` section of a scalo Kafka config, empty without an exception.
 
@@ -133,4 +127,4 @@ def kafka_tls_section(exception: TlsException | None) -> dict[str, Any]:
     Args:
         exception: The exception set for the ``kafka`` connection, or None.
     """
-    return {} if exception is None else {"exception": exception_config(exception)}
+    return {} if exception is None else {"exception": exception.to_config()}

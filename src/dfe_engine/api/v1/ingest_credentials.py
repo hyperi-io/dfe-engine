@@ -497,10 +497,6 @@ def list_ingest_credentials(
     org: str, request: Request, query: ListParams
 ) -> Page[IngestCredentialResponse]:
     """List the ingest credentials an org owns, by id. Takes no filter or order_by."""
-    if query.filter or query.order_by:
-        raise ProblemError(
-            400, "This list is ordered by id and takes no filter", code="unsupported_query"
-        )
     registry = _registry(request)
     _require_org(registry, org)
     return paginate([_response(c) for c in registry.ingest_credentials.owned_by(org)], query)

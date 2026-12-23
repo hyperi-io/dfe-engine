@@ -1002,7 +1002,9 @@ class TestAnotherAdminExists:
         """A name the IdP sends links no group, so its session holds no admin role."""
         store, groups = self._stores(tmp_path, crud)
         store.create("jane-corp-com", "", groups=["dfe-admins"])
-        store.update("jane-corp-com", external=True, source_provider="entra")
+        store.update(
+            "jane-corp-com", external=True, source_provider="entra", subject="jane@corp.com"
+        )
 
         assert admin_retirement.another_admin_exists(store, groups, "admin", bindings={}) is False
 
@@ -1013,7 +1015,9 @@ class TestAnotherAdminExists:
         store, groups = self._stores(tmp_path, crud)
         groups.update("dfe-admins", source_provider="entra", source_id="dfe-admins")
         store.create("jane-corp-com", "", groups=["dfe-admins"])
-        store.update("jane-corp-com", external=True, source_provider="entra")
+        store.update(
+            "jane-corp-com", external=True, source_provider="entra", subject="jane@corp.com"
+        )
 
         assert admin_retirement.another_admin_exists(store, groups, "admin", bindings={}) is True
 
@@ -1025,7 +1029,9 @@ class TestAnotherAdminExists:
         guid = "7b1d0f3e-0000-4000-8000-000000000002"
         groups.update("dfe-admins", source_provider="entra", source_id=guid)
         store.create("jane-corp-com", "", groups=[guid])
-        store.update("jane-corp-com", external=True, source_provider="entra")
+        store.update(
+            "jane-corp-com", external=True, source_provider="entra", subject="jane@corp.com"
+        )
 
         assert admin_retirement.another_admin_exists(store, groups, "admin", bindings={}) is True
 
@@ -1037,7 +1043,9 @@ class TestAnotherAdminExists:
         groups.create("entra-analysts", roles=["data_analyst"])
         groups.update("dfe-admins", source_provider="entra", source_id="entra-analysts")
         store.create("jane-corp-com", "", groups=["entra-analysts"])
-        store.update("jane-corp-com", external=True, source_provider="entra")
+        store.update(
+            "jane-corp-com", external=True, source_provider="entra", subject="jane@corp.com"
+        )
 
         assert admin_retirement.another_admin_exists(store, groups, "admin", bindings={}) is True
 
@@ -1045,7 +1053,9 @@ class TestAnotherAdminExists:
         store, groups = self._stores(tmp_path, crud)
         groups.update("dfe-admins", source_provider="okta", source_id="00g-admins")
         store.create("jane-corp-com", "", groups=["00g-admins"])
-        store.update("jane-corp-com", external=True, source_provider="entra")
+        store.update(
+            "jane-corp-com", external=True, source_provider="entra", subject="jane@corp.com"
+        )
 
         assert admin_retirement.another_admin_exists(store, groups, "admin", bindings={}) is False
         bound = {"entra": "okta"}
