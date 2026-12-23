@@ -17,6 +17,7 @@ Usage:
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -226,6 +227,8 @@ class TypeRegistry:
     def __init__(self, data: dict[str, Any]) -> None:
         if not (isinstance(data, dict)) or not (isinstance(data.get("primitives"), dict)):
             raise TypeRegistryError("type registry must map its primitives under 'primitives'")
+        #: A digest of the data the registry was built from.
+        self.fingerprint = hashlib.sha256(repr(data).encode("utf-8")).hexdigest()
         self._primitives: dict[str, dict[str, Any]] = data["primitives"]
         self._use_cases: dict[str, dict[str, Any]] = data.get("use_cases", {})
         self._attributes: dict[str, dict[str, Any]] = data.get("attributes", {})

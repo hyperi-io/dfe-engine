@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import typer
+from scalo.logger import logger
 
 from dfe_engine.cli.auto.exit import fail
 from dfe_engine.cli.ch_cloud import ch_cloud_app
@@ -116,7 +117,34 @@ def _build_crud(repo: str | None) -> GitCrud:
 
     # The deploy repo's own write check judges an overlay by this deployment.
     appconfig.judge_writes_by(get_settings)
-    return GitCrud(grepo)
+    crud = GitCrud(grepo)
+    _read_orgs(crud)
+    return crud
+
+
+def _read_orgs(crud: GitCrud) -> None:
+    """Give the write check the orgs, where the engine's config directory is on this host."""
+    from dfe_engine.orgs.home import HomeOrgStore
+    from dfe_engine.orgs.registry import OrgRegistry
+    from dfe_engine.orgs.tenancy import Tenancy
+    from dfe_engine.source.registry import read_tenancy_from
+
+    config_root = Path(get_settings().config_dir or "config")
+    # The orgs are not in the clone, and reading none as the truth would compile every org away.
+    if not (config_root / "orgs").is_dir():
+        read_tenancy_from(None)
+        return
+
+    def _tenancy() -> Tenancy | None:
+        try:
+            registry = OrgRegistry(config_root / "orgs")
+            registry.home = HomeOrgStore(config_dir=config_root, crud=crud)
+            return Tenancy.read(registry)
+        except Exception as exc:  # damaged org files must not block a break-glass write
+            logger.warning("orgs not read, overlays are compared as stored", error=str(exc))
+            return None
+
+    read_tenancy_from(_tenancy)
 
 
 # --- break-glass commit marking ---------------------------------------------

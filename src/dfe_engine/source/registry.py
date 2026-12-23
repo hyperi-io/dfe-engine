@@ -1322,7 +1322,7 @@ class SourceRegistry:
             appconfig.shares_one_container(app.descriptor, settings) and appconfig.enabled(settings)
         ):
             return
-        tenancy = _tenancy_reader() if _tenancy_reader is not None else None
+        tenancy = current_tenancy()
         org = source.fetcher.org if source.fetcher is not None else None
         judged = source
         if tenancy is None and org and source.fetcher is not None:
@@ -1456,6 +1456,11 @@ def read_tenancy_from(reader: Callable[[], Any] | None) -> None:
     """Set where a source save reads the orgs from, or stop reading them with None."""
     global _tenancy_reader
     _tenancy_reader = reader
+
+
+def current_tenancy() -> Any | None:
+    """Return the orgs as they are now, or None where nothing reads them."""
+    return _tenancy_reader() if _tenancy_reader is not None else None
 
 
 class _WithCandidate:

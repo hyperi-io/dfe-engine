@@ -88,6 +88,7 @@ from .rule_guard import (
     refuse_condition_escape,
     refuse_offbox_calls,
     source_label,
+    substring_warning,
     unmeasured_warning,
     volume_verdict,
 )
@@ -616,6 +617,12 @@ class RuleCreationService:
             if empty_filter
             else []
         )
+
+        # A Search view writes the SQL, so its author has not seen how loosely a term matches.
+        if request.source_type == "hyperdx" and not sql_errors:
+            loose = substring_warning(rule.where_clause)
+            if loose is not None:
+                rule.warnings.append(loose)
 
         # Phase 4: a rule the API will refuse is neither judged nor measured further.
         refused = bool(sql_errors or rule.validate_rule())

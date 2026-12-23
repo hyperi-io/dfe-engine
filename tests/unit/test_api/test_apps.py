@@ -207,7 +207,16 @@ class TestCatalogue:
         assert got["has_compiled_routing"] is catalogue.descriptor(VRL).has_compiled_routing
 
 
-ARGO_SYNCED = {
+HYPERDX_APPLICATION = {
+    "metadata": {"name": "dfe-hyperdx-default-dfe-aws"},
+    "spec": {
+        "sources": [
+            {"helm": {"valueFiles": ["$values/values/dfe-hyperdx-default-values.yaml"]}},
+            {"ref": "values"},
+        ]
+    },
+}
+ARGO_SYNCED = HYPERDX_APPLICATION | {
     "status": {
         "sync": {"status": "Synced", "revision": "3f2a9c1"},
         "health": {"status": "Healthy"},
@@ -217,7 +226,7 @@ ARGO_RELEASE_NAME_REFUSED = (
     'release name "dfe-transform-vector-umbrellavector-dfe-local-dfe-local": '
     "invalid release name ... the length must not be longer than 53"
 )
-ARGO_COMPARISON_ERROR = {
+ARGO_COMPARISON_ERROR = HYPERDX_APPLICATION | {
     "status": {
         "sync": {"status": "OutOfSync", "revision": "9b7e0d4"},
         "health": {"status": "Unknown"},
@@ -292,7 +301,9 @@ class TestArgoSync:
             if isinstance(answer, Exception):
                 raise answer
             code, body = answer
-            return httpx.Response(code, json=body)
+            return httpx.Response(code, json={"items": [body]} if code == 200 else body)
+
+        monkeypatch.setattr(argo_refresh, "_names", {})
 
         app.state.argo_transport = httpx.MockTransport(respond)
         app.state.argo_service_account = account
@@ -305,9 +316,7 @@ class TestArgoSync:
         assert len(seen) == sent
         if sent:
             assert seen[0].method == "GET"
-            assert seen[0].url.path == (
-                "/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/dfe-hyperdx-default"
-            )
+            assert seen[0].url.path == ("/apis/argoproj.io/v1alpha1/namespaces/argocd/applications")
             assert seen[0].headers["authorization"] == "Bearer tkn"
 
     def test_an_unreadable_ca_leaves_the_status_intact(

@@ -15,7 +15,7 @@ from pathlib import Path
 
 from scalo.secrets.exceptions import SecretNotFoundError
 
-from dfe_engine.auth.accounts import Account, AccountStore
+from dfe_engine.auth.accounts import Account, AccountStore, LinkedIdentity
 from dfe_engine.secrets import DfeSecrets
 
 
@@ -36,6 +36,28 @@ class RacingAccountStore(AccountStore):
             self._blind_to = ""
             return None
         return super().get(username)
+
+
+class LinkingAccountStore(AccountStore):
+    """A real store where another sign-in links to one account during the next create, once armed.
+
+    What a login sees when a second one links to the same account between its own
+    read of that account and its write.
+    """
+
+    def __init__(self, accounts_dir: Path, *, identity: LinkedIdentity, username: str) -> None:
+        super().__init__(accounts_dir)
+        self.armed = False
+        self._identity = identity
+        self._username = username
+
+    def create(self, username: str, password: str, **kwargs) -> Account:
+        """Create as the store does, then link the other sign-in the first time once armed."""
+        created = super().create(username, password, **kwargs)
+        if self.armed:
+            self.armed = False
+            self.update(self._username, identities=[self._identity])
+        return created
 
 
 class RacingSecrets(DfeSecrets):

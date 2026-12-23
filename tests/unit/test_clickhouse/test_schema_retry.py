@@ -148,6 +148,61 @@ class TestWhatAnotherPassCanClear:
         assert schema_ready() is False
 
 
+class _Client:
+    def command(self, statement: str) -> str:
+        return "1"
+
+
+class _Manager:
+    def get_clickhouse_client(self) -> _Client:
+        return _Client()
+
+
+class TestConnectWaitsForClickHouse:
+    """The bootstrap rides out a ClickHouse that starts in the same wave, for a bounded window."""
+
+    @staticmethod
+    def _refusing(monkeypatch, *, refusals: int) -> list[int]:
+        from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
+
+        calls: list[int] = []
+
+        def get_instance(*_args, **_kwargs) -> _Manager:
+            calls.append(1)
+            if len(calls) <= refusals:
+                raise ConnectionRefusedError(111, "Connection refused")
+            return _Manager()
+
+        monkeypatch.setattr(ClickHouseManager, "get_instance", get_instance)
+        return calls
+
+    def test_a_clickhouse_that_answers_inside_the_window_is_used(self, monkeypatch):
+        calls = self._refusing(monkeypatch, refusals=1)
+
+        client = phase._connect(DFESettings(env="dev"), wait_seconds=5)
+
+        assert isinstance(client, _Client)
+        assert len(calls) == 2
+
+    def test_a_clickhouse_that_stays_down_fails_the_phase_naming_the_cause(self, monkeypatch):
+        calls = self._refusing(monkeypatch, refusals=99)
+
+        with pytest.raises(SchemaApplyError, match="ClickHouse did not answer") as raised:
+            phase._connect(DFESettings(env="dev"), wait_seconds=1.2)
+
+        assert len(calls) >= 2
+        assert isinstance(raised.value.__cause__, ConnectionRefusedError)
+        assert is_transient_failure(raised.value) is True
+
+    def test_no_window_means_one_try(self, monkeypatch):
+        calls = self._refusing(monkeypatch, refusals=99)
+
+        with pytest.raises(SchemaApplyError):
+            phase._connect(DFESettings(env="dev"), wait_seconds=0)
+
+        assert len(calls) == 1
+
+
 def _passes(outcomes: list[SchemaBootstrapState], ready_before: list[bool]):
     """A pass that reports each outcome in turn, as the real pass does, and notes readiness first."""
     remaining = list(outcomes)

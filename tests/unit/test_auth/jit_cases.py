@@ -19,7 +19,7 @@ from dfe_engine.auth.jit import (
     JitNoRoleError,
 )
 from dfe_engine.auth.models import AuthenticationError
-from tests.unit.test_auth.factories import make_account
+from tests.unit.test_auth.factories import make_account, make_linked_identity
 
 ENTRA_SUBJECT = "oid-0001"
 """The entra login every row makes. It sanitises to itself, so it is also the sign-in's key."""
@@ -92,6 +92,39 @@ ENSURE_ACCOUNT_LINK_CASES: list[EnsureAccountLinkCase] = [
         "expected_linked_to": "jane-okta",
         "expected_username": "jane-okta",
         "stored": [_okta(email=" Jane@Corp.COM")],
+    },
+    {
+        "id": "an_account_its_provider_recorded_no_subject_for_links",
+        "email": JANE,
+        "email_verified": True,
+        "expected_identity_keys": [ENTRA_SUBJECT],
+        "expected_linked_to": "jane-entra",
+        "expected_username": "jane-entra",
+        "stored": [
+            make_account(
+                email=JANE,
+                email_verified=True,
+                external=True,
+                oidc_id="entra",
+                source_provider="entra",
+                username="jane-entra",
+            )
+        ],
+    },
+    {
+        "id": "a_listed_sign_in_with_no_record_links_again",
+        "email": JANE,
+        "email_verified": True,
+        "expected_identity_keys": [ENTRA_SUBJECT],
+        "expected_linked_to": "jane-okta",
+        "expected_username": "jane-okta",
+        "stored": [
+            _okta(
+                identities=[
+                    make_linked_identity(key=ENTRA_SUBJECT, provider="entra", subject=ENTRA_SUBJECT)
+                ]
+            )
+        ],
     },
     {
         "id": "a_proxied_login_never_links",
@@ -214,6 +247,65 @@ ENSURE_ACCOUNT_LINK_REFUSED_CASES: list[EnsureAccountLinkRefusedCase] = [
         "expected_message": EMAIL_HELD_MESSAGE,
         "oidc_groups": ["dfe-analysts"],
         "stored": [_okta(email_verified=False)],
+    },
+]
+
+
+class SecondSubjectCase(TypedDict):
+    """An account entra already signs another subject in to, holding the email of a new one."""
+
+    id: str
+    stored: Account
+
+
+_OTHER_ENTRA_SIGN_IN = make_linked_identity(key="oid-0002", provider="entra", subject="oid-0002")
+
+SECOND_SUBJECT_CASES: list[SecondSubjectCase] = [
+    {
+        "id": "its_own_recorded_subject",
+        "stored": make_account(
+            email=JANE,
+            email_verified=True,
+            external=True,
+            oidc_id="entra",
+            source_provider="entra",
+            subject="oid-0002",
+            username="jane",
+        ),
+    },
+    {
+        "id": "its_own_subject_from_before_oidc_id",
+        "stored": make_account(
+            email=JANE,
+            email_verified=True,
+            external=True,
+            source_provider="entra",
+            subject="oid-0002",
+            username="jane",
+        ),
+    },
+    {
+        "id": "a_scim_account_entra_signed_in_to",
+        "stored": make_account(
+            email=JANE,
+            email_verified=True,
+            oidc_id="entra",
+            source_provider="scim",
+            subject="oid-0002",
+            username="jane",
+        ),
+    },
+    {
+        "id": "a_sign_in_linked_to_an_idp_account",
+        "stored": _okta(identities=[_OTHER_ENTRA_SIGN_IN], username="jane"),
+    },
+    {
+        "id": "a_sign_in_linked_to_a_local_account",
+        "stored": _local(identities=[_OTHER_ENTRA_SIGN_IN], username="jane"),
+    },
+    {
+        "id": "a_disabled_account",
+        "stored": _okta(enabled=False, identities=[_OTHER_ENTRA_SIGN_IN], username="jane"),
     },
 ]
 

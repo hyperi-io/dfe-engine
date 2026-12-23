@@ -234,8 +234,9 @@ class GoogleAdapter(OIDCGroupAdapter):
 
         Transitive search also names the groups the user holds through nesting,
         but only Enterprise and Cloud Identity Premium editions serve it, so its
-        403 falls back to direct groups. Direct search refuses a label filter, so
-        it asks by member alone and keeps the results that carry the group label.
+        403 falls back to direct groups. Direct search answers a label filter with
+        400, though Google's reference requires one, so it asks by member alone and
+        keeps the results that carry the group label.
         """
         from scalo.http import AsyncHttpClient
 

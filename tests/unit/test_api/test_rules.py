@@ -729,6 +729,22 @@ class TestRulesRefuseUncompilable:
         assert "toString(_json.`user_name`) IN ('root')" in rule["where_clause"]
         assert rule["sql_errors"] == []
 
+    def test_a_substring_warning_stays_on_the_stored_rule(self, client, admin_headers):
+        body = {
+            "raw_sql": "SELECT * FROM default.events WHERE user ILIKE '%u1%'",
+            "saved_search_name": "Loose user",
+        }
+
+        checked = client.post(
+            "/api/v1/rules/from-hyperdx/validate", json=body, headers=admin_headers
+        )
+        created = client.post("/api/v1/rules/from-hyperdx", json=body, headers=admin_headers)
+
+        assert created.status_code == 201, created.text
+        rule = client.get("/api/v1/rules/loose-user", headers=admin_headers).json()
+        for found in (checked.json(), created.json(), rule):
+            assert any("'u1' also matches" in w for w in found["warnings"]), found
+
     @pytest.mark.parametrize(
         ("sql", "bounds"),
         [

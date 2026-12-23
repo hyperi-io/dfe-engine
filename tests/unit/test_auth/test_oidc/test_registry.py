@@ -232,6 +232,94 @@ class TestAProviderFileThatDoesNotLoad:
         assert "sentinel-type-7731" not in json.dumps(audit_events, default=str)
 
 
+INCOMPLETE_PROVIDER_FILES = [
+    pytest.param("type: generic\nclient_id: c\n", ["issuer"], id="generic-no-issuer"),
+    pytest.param(
+        "type: okta\nissuer: https://acme.okta.com\nclient_id: c\ngroups: {mode: api}\n",
+        ["groups.okta_domain", "groups.api_token"],
+        id="okta-api-no-directory",
+    ),
+    pytest.param(
+        "type: entra_id\nissuer: https://login.microsoftonline.com/t/v2.0\nclient_id: c\n"
+        "groups: {mode: api}\n",
+        ["groups.tenant_id", "groups.client_secret"],
+        id="entra-api-no-directory",
+    ),
+    pytest.param(
+        "type: google\nissuer: https://accounts.google.com\nclient_id: c\n"
+        "groups: {mode: token_claim}\n",
+        ["groups.mode"],
+        id="google-wrong-mode",
+    ),
+]
+
+
+def _field_warnings(events: list[dict]) -> list[dict]:
+    """The warnings that name a stored provider breaking its type's field rules."""
+    return [e for e in events if "field rules" in e["event"]]
+
+
+class TestAStoredProviderThatBreaksTheFieldRules:
+    """The API refuses these on a write. One already stored still loads, and says what it lacks."""
+
+    @pytest.mark.parametrize(("content", "fields"), INCOMPLETE_PROVIDER_FILES)
+    def test_it_loads_and_the_log_names_its_fields(self, tmp_path, audit_events, content, fields):
+        registry = OIDCProviderRegistry(tmp_path / "oidc")
+        (tmp_path / "oidc" / "acme.yaml").write_text(content, encoding="utf-8")
+
+        assert [name for name, _ in registry.list()] == ["acme"]
+
+        (line,) = _field_warnings(audit_events)
+        assert (line["provider"], line["fields"]) == ("acme", fields)
+        assert "'acme'" in line["event"]
+        assert line["event"].endswith(f": {', '.join(fields)}")
+
+    def test_it_is_logged_once_until_its_problems_change(self, tmp_path, audit_events):
+        registry = OIDCProviderRegistry(tmp_path / "oidc")
+        acme = tmp_path / "oidc" / "acme.yaml"
+        okta = "type: okta\nissuer: https://acme.okta.com\nclient_id: c\n"
+        half = okta + "groups: {mode: api, okta_domain: acme.okta.com}\n"
+
+        acme.write_text(okta + "groups: {mode: api}\n", encoding="utf-8")
+        registry.list()
+        registry.list()
+        acme.write_text(half, encoding="utf-8")
+        registry.list()
+        acme.write_text(okta, encoding="utf-8")
+        registry.list()
+        acme.write_text(half, encoding="utf-8")
+        registry.list()
+
+        assert [line["fields"] for line in _field_warnings(audit_events)] == [
+            ["groups.okta_domain", "groups.api_token"],
+            ["groups.api_token"],
+            ["groups.api_token"],
+        ]
+
+    def test_a_complete_provider_logs_nothing(self, tmp_path, audit_events):
+        registry = OIDCProviderRegistry(tmp_path / "oidc")
+        registry.create("sso", _make_generic_provider())
+
+        registry.list()
+
+        assert _field_warnings(audit_events) == []
+
+    def test_the_log_holds_no_stored_value(self, tmp_path, audit_events):
+        """A credential pasted where an env var name or a path belongs must not reach the log."""
+        registry = OIDCProviderRegistry(tmp_path / "oidc")
+        (tmp_path / "oidc" / "acme.yaml").write_text(
+            "type: okta\nclient_id: sentinel-7731\nclient_secret_env: sentinel-7731\n"
+            "client_secret_path: sentinel-7731\n"
+            "groups: {mode: api, okta_domain: sentinel-7731, client_secret_env: sentinel-7731}\n",
+            encoding="utf-8",
+        )
+
+        registry.list()
+
+        assert len(_field_warnings(audit_events)) == 1
+        assert "sentinel-7731" not in json.dumps(audit_events, default=str)
+
+
 class TestOIDCProviderRegistryUpdate:
     def test_update_display_name(self, tmp_path):
         registry = OIDCProviderRegistry(tmp_path / "oidc")
