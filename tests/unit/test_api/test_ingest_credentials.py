@@ -20,12 +20,10 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from scalo.backoff import Backoff
 from scalo.logger import logger
 from scalo.metrics import create_metrics
 from scalo.secrets import SecretsError
 
-from dfe_engine.api import mirror_retry
 from dfe_engine.api.deps import _registries
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitops.repo import GitopsRepo
@@ -818,9 +816,8 @@ class TestTheMirrorSecret:
             assert held["rotated_at"] == created["rotated_at"]
 
     def test_a_revocation_the_secret_refused_reaches_it_once_the_api_is_back(
-        self, client, app, admin_headers, orgs, tmp_path, monkeypatch
+        self, client, app, admin_headers, orgs, tmp_path
     ):
-        monkeypatch.setattr(mirror_retry, "RETRY", Backoff(0.05, 0.2))
         manager = create_metrics("test", backend="prometheus", enable_auto_update=False)
         kube_health().bind(KubeMetrics(manager))
         token_file = tmp_path / "sa-token"

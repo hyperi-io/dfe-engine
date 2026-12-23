@@ -18,7 +18,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from fastapi import Request
-from scalo.backoff import Backoff
 from scalo.concurrency import run_blocking
 from scalo.secrets import SecretsError
 
@@ -27,8 +26,9 @@ from dfe_engine.governance.ch.trigger import ReconcileTrigger
 from dfe_engine.kube_health import KubeUse, kube_health
 from dfe_engine.orgs.ingest_tokens import sync_bearer_tokens
 
-RETRY = Backoff(5.0, 60.0)
-"""The wait between retries, so an API that is back is written within about a minute."""
+RETRY_INITIAL_SECONDS = 5.0
+RETRY_MAX_SECONDS = 60.0
+"""The longest wait between retries, so an API that is back is written within about a minute."""
 
 _MIRRORS: frozenset[KubeUse] = frozenset({"alert_destination_mirror", "bearer_token_mirror"})
 
@@ -79,7 +79,10 @@ def start_mirror_retry(app: Any) -> ReconcileTrigger:
         return asyncio.run_coroutine_threadsafe(_sync(app), loop).result()
 
     trigger = ReconcileTrigger(
-        run, reconcile="secret_mirrors", delay=lambda failures: RETRY.delay(failures)
+        run,
+        reconcile="secret_mirrors",
+        retry_initial_seconds=RETRY_INITIAL_SECONDS,
+        retry_max_seconds=RETRY_MAX_SECONDS,
     )
 
     def retry(use: KubeUse) -> None:
