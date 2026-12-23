@@ -705,6 +705,7 @@ class TestLoaderStack:
                 "default_db": settings.clickhouse.effective_data_database,
                 "default_org_id": "unassigned",
                 "source_to_table": {"filebeat": "filebeat"},
+                "table_schema_versions": {},
             }
         }
 
