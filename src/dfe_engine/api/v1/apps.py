@@ -934,6 +934,21 @@ def _followed(review: MergedReview | None) -> dict[str, str]:
     return {"follows_review": str(review)} if review else {}
 
 
+def refresh_pushed(settings: Any, overlays: list[str]) -> None:
+    """Have Argo CD re-read the repository for each overlay just pushed.
+
+    Only on Kubernetes, where Argo applies the overlays. A webhook refresh that lands
+    while a compare is running can be folded into it, so the push is not seen until
+    the next one. Never raises or waits: the push has landed either way.
+
+    Never for a removed overlay: an Application that ignores a missing values file
+    would sync chart defaults until Argo CD drops it.
+    """
+    if not overlays or settings.deployment.target != DeployTarget.KUBERNETES:
+        return
+    argo_refresh.refresh_in_background(overlays, tls=settings.outbound_tls("kubernetes"))
+
+
 def commit_overlay(
     request: Request,
     user: Any,
@@ -948,8 +963,8 @@ def commit_overlay(
 ) -> WriteResult:
     """Write the whole overlay through the governed routing path.
 
-    ``render=False`` leaves the app config render to a caller that writes several
-    overlays and renders once after them. ``follows_review`` names the merged review
+    ``render=False`` leaves the app config render and the Argo CD refresh to a caller
+    that writes several overlays and does each once after them. ``follows_review`` names the merged review
     an overlay the engine compiled follows, which commits it to main in
     production+team. No route takes it from a request.
     """
@@ -1000,6 +1015,9 @@ def commit_overlay(
     audit_resource_change(
         user.user_id, "helmvars", name, "updated", {"summary": summary, **_followed(follows_review)}
     )
+    # A write held for review is not on the branch Argo CD reads.
+    if render and outcome.changed and not outcome.review_required:
+        refresh_pushed(settings, [name])
     return WriteResult(
         changed=outcome.changed,
         commit_sha=outcome.commit_sha,
