@@ -934,6 +934,7 @@ def create_app(
     from dfe_engine.api.metrics import ApiMetrics
     from dfe_engine.auth.oidc.rp import LoginMetrics
     from dfe_engine.auth.oidc.sync import SyncMetrics
+    from dfe_engine.kube_health import KubeMetrics, kube_health
     from dfe_engine.schema.metrics import SchemaMetrics
     from dfe_engine.yaml_health import YamlWriteMetrics, write_health
 
@@ -962,6 +963,7 @@ def create_app(
     app.state.ch_projection_skips = ProjectionSkips(metrics_manager)
     # Every store writes YAML without the app in reach, so its refusals count process-wide.
     write_health().bind(YamlWriteMetrics(metrics_manager))
+    kube_health().bind(KubeMetrics(metrics_manager))
 
     # Parsed once here, so a bad entry is logged and counted once rather than per request.
     from dfe_engine.admin_links import AdminLinkMetrics, AdminLinks, parse_links

@@ -37,6 +37,7 @@ from typing import Any
 import httpx
 from scalo.logger import logger
 
+from dfe_engine.kube_health import kube_health
 from dfe_engine.outbound_tls import OutboundTls
 
 ARGO_NAMESPACE = "argocd"
@@ -128,6 +129,7 @@ def _api_client(
     try:
         verify = tls.context(cafile=str(ca) if ca.is_file() else None, connection=host or None)
     except (OSError, ssl.SSLError) as exc:
+        kube_health().failed("argo_applications", exc)
         _warn_once("ca", "argo client unavailable: the service account CA is unreadable", str(exc))
         return None
     return httpx.Client(
@@ -203,8 +205,10 @@ def refresh_applications(
         try:
             readers = _read_applications(client, url)
         except _UNREADABLE as exc:
+            kube_health().failed("argo_applications", exc)
             logger.warning("argo applications unreadable, none refreshed", error=str(exc))
             return wanted
+        kube_health().worked("argo_applications")
         unasked: list[tuple[str, dict[str, Any]]] = []
         for overlay in wanted:
             applications = readers.get(overlay, [])
@@ -219,6 +223,7 @@ def refresh_applications(
                     if not _ask(client, url, application):
                         busy.append((overlay, application))
                 except _UNREADABLE as exc:
+                    kube_health().failed("argo_applications", exc)
                     logger.warning("argo hard refresh failed", overlay=overlay, error=str(exc))
                     failed.append(overlay)
             unasked = busy
@@ -271,16 +276,19 @@ def read_application(
                     response.raise_for_status()
                     known: dict[str, Any] = response.json()
                     if overlay in _overlays(known):
+                        kube_health().worked("argo_applications")
                         _warned.pop(overlay, None)
                         return known
                 _names.pop(overlay, None)
             applications = _read_applications(client, url).get(overlay, [])
+            kube_health().worked("argo_applications")
             found = min(applications, key=_own_cluster_first, default=None)
             if found is None:
                 _warn_once(overlay, "no Argo CD Application reads the overlay", "missing")
                 return None
             _names[overlay] = found["metadata"]["name"]
         except _UNREADABLE as exc:
+            kube_health().failed("argo_applications", exc)
             _warn_once(overlay, "argo application read failed", type(exc).__name__, str(exc))
             return None
     _warned.pop(overlay, None)
