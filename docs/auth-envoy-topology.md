@@ -1,5 +1,5 @@
 <!--
-Project:   DFE (Data Forensics Engine) - product suite
+Project:   DFE (Data Fusion Engine) - product suite
 File:      docs/auth-envoy-topology.md
 Purpose:   How a request is authenticated at the edge proxy and by each app,
            on Kubernetes and on Docker.
