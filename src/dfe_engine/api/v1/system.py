@@ -61,7 +61,6 @@ from dfe_engine.appmgmt import DeployTarget, appconfig, routing
 from dfe_engine.auth.audit import audit_org_change, audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.auth.reauth import grant_target
-from dfe_engine.git_identity import git_author
 from dfe_engine.gitcrud import GitCrud
 from dfe_engine.gitcrud.retention import (
     MAX_DEFAULT_TTL_DAYS,
@@ -1139,7 +1138,6 @@ def apply_defaults(
     held: list[str] = []
     saved: list[Source] = []
     review = ReviewRouting()
-    author = git_author(user)
     for source in loaded:
         pin = ApplyDefaultsPin(source=source.source, version=source.current)
         pinned = pin_table_defaults(
@@ -1156,7 +1154,7 @@ def apply_defaults(
         one = ReviewRouting()
         stored = registry.save_source(
             pinned,
-            created_by=author,
+            created_by=user.user_id,
             description=f"source: apply table defaults to {source.source}",
             routing=one,
         )

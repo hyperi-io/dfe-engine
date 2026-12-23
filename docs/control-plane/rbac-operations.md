@@ -44,7 +44,7 @@ No custom ClickHouse audit table -- standard OTel log ingestion is used.
 class AuthContext(BaseModel):
     org_id: str = ""  # The account's or API key's org, empty when bound to none
     user_id: str  # Required unique identifier
-    email: str | None = None  # From the OIDC/JWT claim, for git author attribution
+    email: str | None = None  # From the OIDC/JWT claim
     roles: list[str]  # Resolved DFE roles
     grants: list[ScopedGrant] = []  # Roles with the scope each was bound at
     groups: list[str] = []  # OIDC or local groups

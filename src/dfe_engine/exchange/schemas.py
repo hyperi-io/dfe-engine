@@ -114,7 +114,7 @@ def apply_meta_schema_export(
         registry: Schema registry to write through.
         document: The exchange document.
         dry_run: Run every check and report the outcome, writing nothing.
-        created_by: Git author for the schema commit.
+        created_by: The actor the schema commit names.
         routing: Records the write when it went to a review branch instead of main.
 
     Returns:

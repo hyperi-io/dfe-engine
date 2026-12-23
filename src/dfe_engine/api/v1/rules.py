@@ -38,7 +38,6 @@ from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.clickhouse.statements import CLICKHOUSE_DEFAULT_MAX_QUERY_SIZE
-from dfe_engine.git_identity import git_author
 from dfe_engine.hunts.customers import hunt_tenant_ids
 from dfe_engine.hunts.hunt_config_registry import HuntConfigNotFoundError, default_display_name
 from dfe_engine.hunts.rule_condition import RuleCondition
@@ -506,7 +505,7 @@ def create_rule(
     result = service.create_rule(svc_request, body.name, tenant_ids=fence)
     _refuse_uncompilable(result)
     _refuse_matches_everything(result)
-    outcome = registry.save(result.rule, created_by=git_author(user))
+    outcome = registry.save(result.rule, created_by=user.user_id)
     apply_review_headers(response, outcome)
     audit_resource_change(user.user_id, "rule", body.name, "created", review_audit_detail(outcome))
     return _build_create_response(result)
@@ -656,7 +655,7 @@ def _create_rule_from_sql(
     rule_id, result = _check_search_rule(
         body, user, settings, registry, request, hunts, sources, True
     )
-    outcome = registry.save(result.rule, created_by=git_author(user))
+    outcome = registry.save(result.rule, created_by=user.user_id)
     apply_review_headers(response, outcome)
     audit_resource_change(user.user_id, "rule", rule_id, "created", review_audit_detail(outcome))
     return RuleFromHyperdxResponse(
@@ -833,7 +832,7 @@ def update_rule(
     updated = result.rule.model_copy(
         update={"created_at": existing.created_at, "name": effective_display},
     )
-    outcome = registry.save(updated, created_by=git_author(user))
+    outcome = registry.save(updated, created_by=user.user_id)
     apply_review_headers(response, outcome)
     audit_resource_change(user.user_id, "rule", name, "updated", review_audit_detail(outcome))
     return _build_create_response(result.model_copy(update={"rule": updated}))
@@ -861,7 +860,7 @@ def delete_rule(
         hunts = ", ".join(sorted(used_by))
         raise ProblemError(409, f"Rule '{name}' is referenced by hunt(s): {hunts}", code="conflict")
     try:
-        outcome = registry.delete(name, created_by=git_author(user))
+        outcome = registry.delete(name, created_by=user.user_id)
     except RuleNotFoundError:
         raise ProblemError(404, f"Rule '{name}' not found", code="not_found") from None
     apply_review_headers(response, outcome)

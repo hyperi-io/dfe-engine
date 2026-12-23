@@ -31,7 +31,6 @@ from dfe_engine.api.review import routing_audit_detail, set_review_headers
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
-from dfe_engine.git_identity import git_author
 from dfe_engine.gitcrud.routing import ReviewRouting
 from dfe_engine.schema.derived import (
     DerivedSchema,
@@ -285,7 +284,7 @@ async def create_derived_schema(
     routing = ReviewRouting()
     saved = registry.save(
         schema,
-        created_by=git_author(user),
+        created_by=user.user_id,
         description=f"schema: create derived/{path}",
         routing=routing,
     )
@@ -319,7 +318,7 @@ async def update_derived_schema(
     routing = ReviewRouting()
     saved = registry.save(
         schema,
-        created_by=git_author(user),
+        created_by=user.user_id,
         description=f"schema: update derived/{path}",
         routing=routing,
     )
@@ -347,7 +346,7 @@ async def delete_derived_schema(
     path = _canonical(schema_path)
     routing = ReviewRouting()
     try:
-        registry.delete(path, created_by=git_author(user), routing=routing)
+        registry.delete(path, created_by=user.user_id, routing=routing)
     except DerivedSchemaNotFoundError as exc:
         raise ProblemError(404, f"Derived schema {path!r} not found", code="not_found") from exc
     audit_resource_change(

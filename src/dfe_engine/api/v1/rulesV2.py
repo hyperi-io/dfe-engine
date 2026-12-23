@@ -65,7 +65,6 @@ from dfe_engine.auth import AuthorizationError
 from dfe_engine.auth.audit import audit_permission_denied, audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.clickhouse.errors import server_message
-from dfe_engine.git_identity import git_author
 from dfe_engine.hunts.customers import hunt_tenant_ids
 from dfe_engine.hunts.hunt_config_registry import HuntConfigNotFoundError, default_display_name
 from dfe_engine.hunts.rule_condition import RuleCondition, RuleConditionError, compile_condition
@@ -665,7 +664,7 @@ def create_rule(
         settings, body, rule_id=body.name, display_name=display, description=body.description
     )
     _refuse_detection(rule, sql_errors)
-    outcome = registry.save(rule, created_by=git_author(user))
+    outcome = registry.save(rule, created_by=user.user_id)
     apply_review_headers(response, outcome)
     audit_resource_change(user.user_id, "rule", body.name, "created", review_audit_detail(outcome))
     return _build_create_response(rule, sql_errors, hunts=hunts)
@@ -738,7 +737,7 @@ def _create_rule_from_sql(
     stored = _without_hunt_or_source(result.rule, description=body.description).model_copy(
         update={"source_type": "hyperdx", "original_sql": body.sql}
     )
-    outcome = registry.save(stored, created_by=git_author(user))
+    outcome = registry.save(stored, created_by=user.user_id)
     apply_review_headers(response, outcome)
     audit_resource_change(user.user_id, "rule", rule_id, "created", review_audit_detail(outcome))
     return RuleV2FromHyperdxResponse(
@@ -1016,7 +1015,7 @@ def update_rule(
     )
     _refuse_detection(rule, sql_errors)
     updated = rule.model_copy(update={"created_at": existing.created_at})
-    outcome = registry.save(updated, created_by=git_author(user))
+    outcome = registry.save(updated, created_by=user.user_id)
     apply_review_headers(response, outcome)
     audit_resource_change(user.user_id, "rule", name, "updated", review_audit_detail(outcome))
     return _build_create_response(updated, sql_errors, hunts=hunts)
@@ -1044,7 +1043,7 @@ def delete_rule(
         hunts = ", ".join(sorted(used_by))
         raise ProblemError(409, f"Rule '{name}' is referenced by hunt(s): {hunts}", code="conflict")
     try:
-        outcome = registry.delete(name, created_by=git_author(user))
+        outcome = registry.delete(name, created_by=user.user_id)
     except RuleNotFoundError:
         raise ProblemError(404, f"Rule '{name}' not found", code="not_found") from None
     apply_review_headers(response, outcome)
