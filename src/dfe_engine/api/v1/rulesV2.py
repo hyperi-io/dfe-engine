@@ -21,12 +21,12 @@ WHERE that detection compiles to.
 import functools
 import re
 import time
-from datetime import date, datetime
 from typing import Annotated, Any, Literal
 
 import sqlglot
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, BeforeValidator, Field, model_validator
+from pydantic_core import to_jsonable_python
 from scalo.api import (
     ListParams,
     ListQuery,
@@ -1399,21 +1399,6 @@ def _unmeasured_cost(window: int, reason: str) -> CostEstimate:
     return CostEstimate(window_minutes=window, warnings=[reason])
 
 
-def _json_cell(value: Any) -> Any:
-    """One ClickHouse value as JSON: dates as text, nested values walked."""
-    if value is None or isinstance(value, str | int | float | bool):
-        return value
-    if isinstance(value, bytes | bytearray):
-        return bytes(value).decode("utf-8", "replace")
-    if isinstance(value, datetime | date):
-        return value.isoformat()
-    if isinstance(value, list | tuple):
-        return [_json_cell(item) for item in value]
-    if isinstance(value, dict):
-        return {str(key): _json_cell(item) for key, item in value.items()}
-    return str(value)
-
-
 def _match_sql(match_rule, source_name: str) -> str:
     """The landing-table filter for a source match, empty when the source owns its table.
 
@@ -1639,7 +1624,7 @@ def _run_stored_rule(
         )
     columns = [str(column) for column in getattr(result, "column_names", ()) or ()]
     rows = [
-        {column: _json_cell(value) for column, value in zip(columns, row, strict=True)}
+        to_jsonable_python(dict(zip(columns, row, strict=True)), fallback=str)
         for row in result.result_rows
     ]
     return answer(

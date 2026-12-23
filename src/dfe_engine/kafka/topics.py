@@ -67,7 +67,7 @@ from scalo.kafka.config import merge_config
 from scalo.kafka.openssl_floor import build_client
 from scalo.logger import logger
 
-from dfe_engine.outbound_tls import kafka_tls_section
+from dfe_engine.kafka.client_config import kafka_client_config
 from dfe_engine.source.models import (
     manifest_max_message_bytes,
     manifest_replication_factor,
@@ -267,53 +267,17 @@ def admin_config(
     broker other than the configured one inherits no credentials - pass them
     alongside it, or the connection is made unauthenticated.
     """
-    from dfe_engine.kafka import contract
     from dfe_engine.settings import get_settings
 
     resolved = settings or get_settings()
-    ks = resolved.kafka
-
-    # A credential belongs to the broker it was issued for. When the caller points
-    # somewhere other than the configured broker and brings no credentials of its
-    # own, the configured broker's password does NOT follow the address. Compare
-    # the EFFECTIVE address: an empty override falls back and is not a redirect.
-    bootstrap = bootstrap or ks.bootstrap_servers
-    redirected = bootstrap != ks.bootstrap_servers
-    unaccompanied = provider is None and username is None and password is None
-
-    if redirected and unaccompanied:
-        logger.warning(
-            f"Kafka admin: bootstrap overridden to {bootstrap}, which is not the configured "
-            "broker; connecting with no credentials rather than sending that broker's. "
-            "Pass a provider and username/password for this address to authenticate."
-        )
-        protocol, mechanism = ("PLAINTEXT", "")
-    else:
-        provider = provider if provider is not None else ks.provider
-        username = username if username is not None else ks.sasl_username
-        password = password if password is not None else ks.sasl_password
-        protocol, mechanism = (
-            contract.derive(provider) if provider else (ks.security_protocol, ks.sasl_mechanism)
-        )
-
-    conf: dict[str, Any] = {"bootstrap.servers": bootstrap}
-    if protocol and protocol.upper() != "PLAINTEXT":
-        conf["security.protocol"] = protocol
-    if mechanism:
-        # librdkafka accepts a mechanism on a non-SASL transport, warns to its own
-        # stderr, and then connects UNAUTHENTICATED - configured-looking and open.
-        # Refuse instead. ensure_topics reports it rather than deploying blind.
-        if not protocol.upper().startswith("SASL"):
-            raise contract.KafkaContractError(
-                f"sasl.mechanism={mechanism!r} needs a SASL transport, got "
-                f"security_protocol={protocol!r}; credentials would be silently dropped"
-            )
-        conf["sasl.mechanisms"] = mechanism
-        conf["sasl.username"] = username or ""
-        conf["sasl.password"] = password or ""
-    if tls := kafka_tls_section(resolved.outbound_tls("kafka").exception):
-        conf["tls"] = tls
-    return conf
+    return kafka_client_config(
+        resolved.kafka,
+        resolved.outbound_tls("kafka").exception,
+        bootstrap=bootstrap,
+        provider=provider,
+        username=username,
+        password=password,
+    )
 
 
 class TopicAdmin:
