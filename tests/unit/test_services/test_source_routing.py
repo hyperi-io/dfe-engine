@@ -16,13 +16,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from dfe_schemas.render import TableDDL
 from pydantic import ValidationError
 
 from dfe_engine.ingest.models import IngestRules
-from dfe_engine.schema import schema_builder_v2, schema_ddl, schema_loader
 from dfe_engine.schema.schema_builder_v2 import SchemaBuilderV2
-from dfe_engine.schema.schema_loader import resolve_registry_path
 from dfe_engine.services.routing_models import (
     DestinationsConfig,
     LoaderRoutingConfig,
@@ -36,10 +33,9 @@ from dfe_engine.services.source_routing import (
     compile_receiver_routing,
     compile_receiver_rules,
 )
-from dfe_engine.source.models import Source
+from dfe_engine.source.models import Source, SourceVersion
 from dfe_engine.source.registry import SourceNotFoundError
-from dfe_engine.source.type_registry import TypeRegistry
-from dfe_engine.yaml_utils import yaml_load
+from dfe_engine.yaml_utils import yaml_dump_string
 from tests.support.producer_contract import DFE_LOADER, ProducerFile, producer_file
 
 # ---------------------------------------------------------------------------
@@ -680,318 +676,70 @@ class TestCompileLoaderRouting:
             FakeSourceRegistry([fw]), schemas_base_dir=tmp_path, derived_base_dir=tmp_path
         )
         assert config.table_schema_versions == {"fw": "1.0.0"}
-        assert config.table_schemas == {}, "the loader reads that table from ClickHouse"
 
 
-def _ddl_column_lines(ddl: str) -> list[str]:
-    """Each column definition in a CREATE TABLE, without its trailing comma."""
-    body = ddl.split("\n(\n", 1)[1].split("\n)\n", 1)[0]
-    lines = [line.strip().rstrip(",") for line in body.splitlines()]
-    return [line for line in lines if not line.startswith(("INDEX ", "PROJECTION "))]
-
-
-class TestLoaderTableSchemas:
-    """``table_schemas`` holds the columns the deploy's CREATE TABLE declares, column for column."""
-
-    _COLUMN = "{ name: %s, type: string }"
-
-    def _write_schemas(self, root, *, meta_current: str) -> None:
-        (root / "meta").mkdir()
-        (root / "derived").mkdir()
-        (root / "meta" / "fw.yaml").write_text(
-            f"current: '{meta_current}'\n"
-            "versions:\n"
-            "  '1.0.0':\n"
-            "    columns:\n"
-            f"      - {self._COLUMN % 'a'}\n"
-            f"      - {self._COLUMN % 'b'}\n"
-            "      - { name: shout, type: string, attribute: [materialized],"
-            " default: 'upper(a)', comment: 'a, loud' }\n"
-            "      - { name: user_id, type: string, _field_type: promoted }\n"
-            "  '1.1.0':\n"
-            "    columns:\n"
-            f"      - {self._COLUMN % 'a'}\n"
-            f"      - {self._COLUMN % 'b'}\n"
-            f"      - {self._COLUMN % 'c'}\n"
-            "      - { name: shout, type: string, attribute: [materialized],"
-            " default: 'upper(a)', comment: 'a, loud' }\n"
-            "      - { name: user_id, type: string, _field_type: promoted }\n",
-            encoding="utf-8",
-        )
-        (root / "derived" / "fw.yaml").write_text(
-            "current: '1.0.0'\n"
-            "versions:\n"
-            "  '1.0.0': {select: [{name: a}, {name: b}, {name: c}, {name: shout}]}\n",
-            encoding="utf-8",
-        )
+class TestLoaderConfigCarriesNoColumns:
+    """The loader overlay lists table names, so its size doesn't follow the columns."""
 
     @staticmethod
-    def _deployed(schema: dict) -> Source:
-        return Source.model_validate(
-            {
-                "source": "fw",
-                "current": "1.0.0",
-                "deployed_version": "1.0.0",
-                "versions": {
-                    "1.0.0": {
-                        "date_time": "2026-01-01",
-                        "match": {"field": "agent.type", "operator": "equals", "value": "fw"},
-                        "schema": schema,
-                    }
-                },
-            }
+    def _compiled(root: Path, columns: int, sources: int) -> dict:
+        (root / "meta").mkdir(parents=True)
+        fields = "".join(f"      - {{ name: field_{i}, type: string }}\n" for i in range(columns))
+        (root / "meta" / "fw.yaml").write_text(
+            f"current: '1.0.0'\nversions:\n  '1.0.0':\n    columns:\n{fields}", encoding="utf-8"
         )
-
-    @pytest.mark.parametrize(
-        ("meta_current", "schema", "added"),
-        [
-            pytest.param("1.0.0", {"meta_schema": "meta/fw"}, set(), id="new-table"),
-            pytest.param("1.1.0", {"meta_schema": "meta/fw"}, {"c"}, id="meta-schema-change"),
-            pytest.param(
-                "1.0.0",
-                {"meta_schema": "meta/fw", "derived_schema": "derived/fw"},
-                set(),
-                id="promoted-column",
-            ),
-        ],
-    )
-    def test_the_emitted_columns_are_the_ddl_s_columns(self, tmp_path, meta_current, schema, added):
-        from dfe_engine.schema.schema_builder_v2 import SchemaBuilderV2
-
-        if schema.get("derived_schema"):
-            # The derived schema selects c, which only 1.1.0 holds.
-            meta_current = "1.1.0"
-        self._write_schemas(tmp_path, meta_current=meta_current)
-        fw = self._deployed(schema)
-        config = compile_loader_routing(
-            FakeSourceRegistry([fw]), schemas_base_dir=tmp_path, derived_base_dir=tmp_path
-        )
-        ddl = (
-            SchemaBuilderV2(schemas_base_dir=tmp_path, derived_base_dir=tmp_path)
-            .build_for_source_version(fw, source_version="1.0.0")
-            .create_table_ddl
-        )
-
-        emitted = config.table_schemas["fw"]
-        lines = _ddl_column_lines(ddl)
-        assert [c.name for c in emitted] == [line.split(" ", 1)[0].strip("`") for line in lines]
-        for column, line in zip(emitted, lines, strict=True):
-            definition = line.split(" ", 1)[1]
-            assert definition.startswith(column.type), f"{column.name}: {line}"
-            kinds = [
-                k for k in ("DEFAULT", "MATERIALIZED", "ALIAS") if f" {k} " in f" {definition} "
-            ]
-            assert kinds == ([column.default_kind] if column.default_kind else []), line
-            assert ("COMMENT '" in definition) == bool(column.comment), line
-            if column.comment:
-                quoted = column.comment.replace("\\", "\\\\").replace("'", "\\'")
-                assert f"COMMENT '{quoted}'" in definition, line
-        names = {c.name for c in emitted}
-        assert {"a", "b", "user_id"} | added <= names, "promoted and new columns are listed"
-        shout = next(c for c in emitted if c.name == "shout")
-        assert (shout.default_kind, shout.comment) == ("MATERIALIZED", "a, loud")
-
-    def test_a_source_never_deployed_lists_no_columns(self, tmp_path):
-        self._write_schemas(tmp_path, meta_current="1.0.0")
-        draft = self._deployed({"meta_schema": "meta/fw"}).model_copy(
-            update={"deployed_version": None}
-        )
-        config = compile_loader_routing(
-            FakeSourceRegistry([draft]), schemas_base_dir=tmp_path, derived_base_dir=tmp_path
-        )
-        assert config.table_schemas == {}
-
-    def test_an_emitted_column_carries_no_null(self, tmp_path):
-        self._write_schemas(tmp_path, meta_current="1.0.0")
-        compiled = compile_loader_routing(
-            FakeSourceRegistry([self._deployed({"meta_schema": "meta/fw"})]),
-            schemas_base_dir=tmp_path,
-            derived_base_dir=tmp_path,
-        ).model_dump(mode="json", exclude_unset=True)
-        a = next(c for c in compiled["table_schemas"]["fw"] if c["name"] == "a")
-        assert set(a) == {"name", "type"}
-
-
-def _rewrite(path: Path, old: str, new: str) -> None:
-    text = path.read_text(encoding="utf-8")
-    assert old in text
-    path.write_text(text.replace(old, new), encoding="utf-8")
-
-
-def _meta_current_moves(root: Path) -> dict:
-    _rewrite(root / "meta" / "fw.yaml", "current: '1.0.0'", "current: '1.1.0'")
-    return {}
-
-
-def _meta_column_edited(root: Path) -> dict:
-    _rewrite(root / "meta" / "fw.yaml", "name: b,", "name: d,")
-    return {}
-
-
-def _derived_selects_less(root: Path) -> dict:
-    _rewrite(root / "derived" / "fw.yaml", "{name: b}, ", "")
-    return {}
-
-
-def _additional_edited(root: Path) -> dict:
-    _rewrite(root / "additional" / "fw.yaml", "name: x", "name: y")
-    return {}
-
-
-def _deploy_repo_takes_precedence(root: Path) -> dict:
-    (root / "repo" / "derived").mkdir(parents=True)
-    (root / "repo" / "derived" / "fw.yaml").write_text(
-        "current: '1.0.0'\nversions:\n  '1.0.0': {select: [{name: a}]}\n", encoding="utf-8"
-    )
-    return {}
-
-
-def _default_header_changes(root: Path) -> dict:
-    return {"default_header_type": "minimal"}
-
-
-def _type_registry_changes(root: Path) -> dict:
-    data = yaml_load(resolve_registry_path("types.yaml"))
-    del data["primitives"]["string"]
-    return {"registry": TypeRegistry(data)}
-
-
-class TestLoaderColumnsAreKept:
-    """A deployed source's columns are built once, and again when anything they come from changes."""
-
-    _SCHEMA = {
-        "meta_schema": "meta/fw",
-        "derived_schema": "derived/fw",
-        "additional_fields": "additional/fw",
-    }
-
-    @pytest.fixture(autouse=True)
-    def _nothing_kept(self, monkeypatch) -> None:
-        monkeypatch.setattr(schema_builder_v2, "_column_builds", {})
-        monkeypatch.setattr(schema_builder_v2, "_current_versions", {})
-
-    def _write(self, root: Path) -> None:
-        TestLoaderTableSchemas()._write_schemas(root, meta_current="1.0.0")
-        # The shared derived schema selects c, which the current meta version lacks.
-        _rewrite(root / "derived" / "fw.yaml", "{name: c}, ", "")
-        (root / "additional").mkdir()
-        (root / "additional" / "fw.yaml").write_text(
-            "columns:\n  - { name: x, type: string }\n", encoding="utf-8"
-        )
-
-    def _source(self, name: str = "fw", schema: dict | None = None) -> Source:
-        source = TestLoaderTableSchemas._deployed(schema or self._SCHEMA)
-        return source.model_copy(update={"source": name})
-
-    def _compile(self, root: Path, sources: list[Source], **builder_kwargs) -> LoaderRoutingConfig:
+        deployed = [
+            Source.model_validate(
+                {
+                    "source": f"source-{index:03d}",
+                    "current": "1.0.0",
+                    "deployed_version": "1.0.0",
+                    "versions": {
+                        "1.0.0": {
+                            "date_time": "2026-01-01",
+                            "match": {"field": "a", "operator": "equals", "value": str(index)},
+                            "schema": {"meta_schema": "meta/fw"},
+                        }
+                    },
+                }
+            )
+            for index in range(sources)
+        ]
         return compile_loader_routing(
-            FakeSourceRegistry(sources),
-            schemas_base_dir=root,
-            derived_base_dir=root / "repo",
-            builder_kwargs=builder_kwargs,
-        )
+            FakeSourceRegistry(deployed), schemas_base_dir=root, derived_base_dir=root
+        ).model_dump(mode="json", exclude_unset=True)
 
-    _META_ONLY = {"meta_schema": "meta/fw"}
-
-    @pytest.mark.parametrize(
-        ("edit", "schema"),
-        [
-            (_meta_current_moves, _META_ONLY),
-            (_meta_column_edited, _META_ONLY),
-            (_derived_selects_less, _SCHEMA),
-            (_additional_edited, _SCHEMA),
-            (_deploy_repo_takes_precedence, _SCHEMA),
-            (_default_header_changes, _SCHEMA),
-            (_type_registry_changes, _SCHEMA),
-        ],
-    )
-    def test_an_edited_input_gives_new_columns(self, tmp_path, monkeypatch, edit, schema):
-        self._write(tmp_path)
-        before = self._compile(tmp_path, [self._source(schema=schema)])
-        assert before.table_schemas["fw"]
-
-        kwargs = edit(tmp_path)
-        after = self._compile(tmp_path, [self._source(schema=schema)], **kwargs)
-
-        assert after.table_schemas != before.table_schemas
-        monkeypatch.setattr(schema_builder_v2, "_column_builds", {})
-        monkeypatch.setattr(schema_builder_v2, "_current_versions", {})
-        assert after == self._compile(tmp_path, [self._source(schema=schema)], **kwargs)
-
-    def test_a_reloaded_renderer_gives_new_columns(self, tmp_path, monkeypatch):
-        self._write(tmp_path)
-        before = self._compile(tmp_path, [self._source()])
-        # What a reseed of the schemas tree leaves: another renderer, reading other types.
-        reloaded = TableDDL.load()
-        reloaded._registry.primitives["string"]["ch_type"] = "FixedString(4)"
-        monkeypatch.setattr(schema_ddl, "table_ddl", lambda platform: reloaded)
-
-        after = self._compile(tmp_path, [self._source()])
-
-        assert after.table_schemas != before.table_schemas
-
-    def test_only_a_source_whose_columns_are_not_kept_is_built(self, tmp_path, monkeypatch):
-        self._write(tmp_path)
-        built: list[str] = []
-        real = SchemaBuilderV2.load_columns_for_source_version
-
-        def counting(builder, source, **kwargs):
-            built.append(source.source)
-            return real(builder, source, **kwargs)
-
-        monkeypatch.setattr(SchemaBuilderV2, "load_columns_for_source_version", counting)
-        a, b = self._source("a"), self._source("b")
-
-        # A source that leaves the compile is forgotten, so it is built again on return.
-        for held, expected in [
-            ([a], ["a"]),
-            ([a, b], ["b"]),
-            ([a, b], []),
-            ([b], []),
-            ([a], ["a"]),
-        ]:
-            built.clear()
-            self._compile(tmp_path, held)
-            assert built == expected, [s.source for s in held]
-
-    def test_an_input_that_does_not_read_is_never_kept(self, tmp_path):
-        source = self._source(schema={"meta_schema": "meta/fw"})
-        assert self._compile(tmp_path, [source]).table_schemas == {}
-
-        TestLoaderTableSchemas()._write_schemas(tmp_path, meta_current="1.0.0")
-
-        assert [c.name for c in self._compile(tmp_path, [source]).table_schemas["fw"]]
-
-    def test_a_caller_cannot_change_the_kept_columns(self, tmp_path):
-        self._write(tmp_path)
-        builder = SchemaBuilderV2(schemas_base_dir=tmp_path)
-        first = builder.table_columns_for_source_version(self._source(), source_version="1.0.0")
-        expected = list(first)
-        first.clear()
-
-        second = builder.table_columns_for_source_version(self._source(), source_version="1.0.0")
-        second.reverse()
-
-        third = builder.table_columns_for_source_version(self._source(), source_version="1.0.0")
-        assert third == expected
-
-    def test_every_file_a_build_reads_is_in_its_key(self, tmp_path, monkeypatch):
-        self._write(tmp_path)
-        loaded: set[str] = set()
-        keyed: set[str] = set()
-        load, read = schema_loader.yaml_load_scoped, Path.read_bytes
+    def test_a_hundred_deployed_sources_stay_small_whatever_their_columns(
+        self, tmp_path, monkeypatch
+    ):
         monkeypatch.setattr(
-            schema_loader, "yaml_load_scoped", lambda path: (loaded.add(str(path)), load(path))[1]
+            SchemaBuilderV2,
+            "load_columns_for_source_version",
+            lambda *_args, **_kwargs: pytest.fail("the compile built columns"),
         )
+
+        narrow = self._compiled(tmp_path / "narrow", columns=1, sources=100)
+        wide = self._compiled(tmp_path / "wide", columns=500, sources=100)
+
+        assert narrow == wide
+        assert len(wide["table_schema_versions"]) == 100
+        assert len(yaml_dump_string(wide).encode("utf-8")) < 100 * 1024
+
+    def test_a_current_that_moves_on_disk_is_read_again(self, tmp_path):
+        self._compiled(tmp_path, columns=1, sources=0)
         builder = SchemaBuilderV2(schemas_base_dir=tmp_path)
-        source = self._source()
+        snapshot = SourceVersion.model_validate(
+            {"date_time": "2026-01-01", "schema": {"meta_schema": "meta/fw"}}
+        )
+        assert builder.effective_meta_schema_version(snapshot) == "1.0.0"
 
-        builder.load_columns_for_source_version(source, source_version="1.0.0")
-        monkeypatch.setattr(Path, "read_bytes", lambda path: (keyed.add(str(path)), read(path))[1])
-        builder._column_key(source.versions["1.0.0"])
+        path = tmp_path / "meta" / "fw.yaml"
+        path.write_text(
+            path.read_text(encoding="utf-8").replace("current: '1.0.0'", "current: '1.1.0'"),
+            encoding="utf-8",
+        )
 
-        assert len(loaded) == 4, "header profile, meta, derived and additional"
-        assert loaded <= keyed
+        assert builder.effective_meta_schema_version(snapshot) == "1.1.0"
 
 
 # ---------------------------------------------------------------------------

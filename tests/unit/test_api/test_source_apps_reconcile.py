@@ -83,7 +83,7 @@ class TestACreateReusesWhatItHasRead:
     LOADER_OVERLAY = "dfe-loader-main-values"
 
     @pytest.mark.parametrize("deployed", [1, 3])
-    def test_a_create_builds_no_column_and_parses_the_loader_map_three_times(
+    def test_a_create_builds_no_column_and_parses_the_loader_overlay_three_times(
         self, client, app, admin_headers, tmp_path, monkeypatch, deployed
     ):
         from ruamel.yaml import YAML
@@ -117,7 +117,7 @@ class TestACreateReusesWhatItHasRead:
             name = f"held{index}"
             create(name)
             _registries["source"].set_deployed_version(name, "1.0.0", created_by="test")
-            # A deploy ends in this reconcile, which is where its columns are first built.
+            # A deploy ends in this reconcile, which lists its table.
             client.post("/api/v1/sources/reconcile-apps", headers=admin_headers)
 
         built: list[str] = []
@@ -129,7 +129,7 @@ class TestACreateReusesWhatItHasRead:
             return build(builder, source, **kwargs)
 
         def counting_load(yaml, stream):
-            if "table_schemas" in stream.getvalue():
+            if "table_schema_versions" in stream.getvalue():
                 loader_maps.append(stream.name)
             return load(yaml, stream)
 
