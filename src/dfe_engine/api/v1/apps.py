@@ -718,10 +718,16 @@ class StatusResponse(BaseModel):
     telemetry_name: str
     reporting: bool | None = Field(
         description=(
-            "Whether the instance is reporting. Null for an app that emits no "
-            "scalo telemetry (telemetry: none in the app manifest), whose state "
-            "is unknown rather than not reporting."
+            "Whether the instance is reporting. Null when its state is unknown "
+            "rather than not reporting: the app emits no scalo telemetry "
+            "(telemetry: none in the app manifest), or the telemetry tables could "
+            "not be read (telemetry_unavailable)."
         ),
+    )
+    telemetry_unavailable: str | None = Field(
+        default=None,
+        description="Why the telemetry tables could not be read, or null when they were not asked "
+        "or answered.",
     )
     last_seen_epoch: float | None = None
     started_epoch: float | None = None
@@ -2568,7 +2574,13 @@ def get_status(
     try:
         status = _reader(request, client).status(telemetry_name)
     except MetricsUnavailableError as exc:
-        raise metrics_unavailable(exc) from exc
+        # Argo CD answers without ClickHouse, and a rejected Application can be why nothing reports.
+        return StatusResponse(
+            telemetry_name=telemetry_name,
+            reporting=None,
+            telemetry_unavailable=metrics_unavailable(exc).problem.detail,
+            sync=_argo_sync(request, app),
+        )
     return StatusResponse(
         telemetry_name=status.telemetry_name,
         reporting=status.reporting,
