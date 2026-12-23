@@ -14,10 +14,12 @@ absent-logreducer error is proved by hiding the module.
 
 import asyncio
 import sys
+from typing import Any
 
 import pytest
 from logreducer.kafka import KafkaSource
 from pydantic import ValidationError
+from scalo.kafka.config import merge_config
 
 from dfe_engine.clickhouse import function_guard
 from dfe_engine.sampling import (
@@ -26,6 +28,7 @@ from dfe_engine.sampling import (
     Sampler,
     SampleRequest,
     SamplerError,
+    kafka_reader,
 )
 from dfe_engine.sampling import clickhouse_reader as ch_reader
 from dfe_engine.sampling.clickhouse_reader import build_where, filter_predicate
@@ -469,6 +472,28 @@ def test_the_kafka_scan_is_a_bounded_logreducer_source():
     assert source.topics == ["events_land"]
     assert source.max_messages == 5
     assert "dfe-sampler-ab12" in repr(source)
+
+
+def test_the_kafka_scan_builds_its_consumer_under_the_tls_floor(monkeypatch):
+    built: list[Any] = []
+
+    class Built(Exception):
+        pass
+
+    def recording(factory, config):
+        built.append(config)
+        raise Built
+
+    monkeypatch.setattr(kafka_reader, "build_client", recording)
+    conf = {"bootstrap.servers": "localhost:9092", "security.protocol": "SSL"}
+    source = build_source(conf, "events_land", max_messages=5, group_suffix="ab12")
+
+    with pytest.raises(Built):
+        next(iter(source))
+
+    assert built[0].tls_floor is not None
+    assert built[0].tls_floor == merge_config(conf, {}).tls_floor
+    assert built[0]["group.id"] == "dfe-sampler-ab12"
 
 
 # -- helpers ----------------------------------------------------

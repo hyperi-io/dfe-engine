@@ -63,7 +63,7 @@ dependencies = [
     # Kafka topic admin: a source deploy creates its _land and _load topics.
     "confluent-kafka>=2.16.2",
     # The sampler's smart and anomaly modes. [enhanced] adds the fuzzy dedup SamplerSettings.level uses.
-    "logreducer[enhanced]>=3.5.7",
+    "logreducer[enhanced]>=3.5.10",
     "faker>=40.43.0",
     "sqlglot>=30.22.0",
     # Imported directly: the CA bundle fallback, the write turn lock, the .env loader.
