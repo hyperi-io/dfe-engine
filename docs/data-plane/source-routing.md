@@ -124,7 +124,7 @@ with no lookup at all:
 
 1. The loader reads `_source` from the payload
 2. `_source` is the target table: `{default_db}.{_source}`
-3. `source_to_table` maps every active and dormant source to its table. A dormant source's rows still arrive through a parent source's transform, and a loader sent `table_schema_versions` routes only to the tables these blocks list, sending anything else to `main`
+3. `source_to_table` maps every active and dormant source to its table. A dormant source's rows still arrive through a parent source's transform, and a loader sent `table_schema_versions`, empty or not, routes only to the tables these blocks list, sending anything else to `main`
 4. The table's columns come from ClickHouse `system.columns`, which the engine created from the source definition ([schema-sync.md](schema-sync.md))
 5. `table_schema_versions` maps each deployed source's table to `<deployed version>+<meta-schema version>+<derived-schema version>`, so a deploy that adds columns changes the block and the loader re-reads that table. The last two parts are the versions the table was built from: the source's pin, else the schema's `current`, so a new version changes the string for a source that pins none. A part is left out when the source has no such schema
 6. The block holds table names and versions, never columns. It is rendered into one ConfigMap, which Kubernetes caps at 1 MiB

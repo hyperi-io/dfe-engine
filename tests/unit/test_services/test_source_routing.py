@@ -533,6 +533,7 @@ class TestCompileLoaderRouting:
                 "present-src": "present-src",
                 "dormant-src": "dormant-src",
             },
+            "table_schema_versions": {},
         }
 
     def test_routes_on_the_field_the_receiver_stamps(self, registry):
@@ -560,6 +561,7 @@ class TestCompileLoaderRouting:
         empty = FakeSourceRegistry([])
         config = compile_loader_routing(empty)
         assert config.source_to_table == {}
+        assert config.model_dump(mode="json", exclude_unset=True)["table_schema_versions"] == {}
         assert config.table_fields == ["_source"]
 
     @pytest.mark.parametrize("deployed", ["1.0.0", "2.0.0"])

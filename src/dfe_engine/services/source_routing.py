@@ -802,8 +802,8 @@ def compile_loader_routing(
 
     Dormant sources are listed too: their table is deployed, and a parent
     source's transform still writes their rows. A loader that is sent
-    ``table_schema_versions`` routes only to listed tables, so leaving one out sends
-    its rows to the default table. Disabled sources are left out.
+    ``table_schema_versions``, empty or not, routes only to listed tables, so leaving
+    one out sends its rows to the default table. Disabled sources are left out.
 
     ``default_org_id`` is the tenant a record naming no org takes, the same value
     the receiver and fetcher are compiled with, so a record no first hop stamped
@@ -858,10 +858,9 @@ def compile_loader_routing(
         default_db=db,
         default_org_id=default_tenant_id(tenancy),
         source_to_table=source_to_table,
+        # Present even when empty: the loader reads an absent key as a hand-written config.
+        table_schema_versions=schema_versions,
     )
-    # Each is set only when non-empty, so a block with nothing to carry is unchanged.
-    if schema_versions:
-        config.table_schema_versions = schema_versions
     if external:
         config.external_topics = external
     return config

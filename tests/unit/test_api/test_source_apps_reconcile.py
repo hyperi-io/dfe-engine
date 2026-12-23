@@ -30,6 +30,7 @@ from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.gitcrud.routing import MergedReview, ReviewRouting
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.governance import PolicyStore
+from dfe_engine.yaml_utils import yaml_load
 from tests.unit.test_hyperdx.fake_hyperdx import FakeHyperDX
 
 RECEIVER_OVERLAY = "dfe-receiver-main-values"
@@ -160,6 +161,41 @@ class TestACreateReusesWhatItHasRead:
                 assert again == stored
                 routing.apply(receiver, again, changed)
                 assert again != stored
+
+
+class TestAnUndeployedSourceSetStillMarksTheLoaderConfigAsTheEngines:
+    def test_the_values_file_and_the_rendered_config_keep_the_empty_map(
+        self, client, app, admin_headers, tmp_path, monkeypatch
+    ):
+        from dfe_engine.api.deps import _registries
+        from dfe_engine.source.registry import SourceRegistry
+
+        gc = _wire(app, tmp_path)
+        # A registry with no core source, so no table is deployed yet.
+        _registries["source"] = SourceRegistry(crud=gc)
+        monkeypatch.setattr(app.state.settings.deployment, "target", "docker")
+        rendered = tmp_path / "app-config"
+        monkeypatch.setattr(app.state.settings.deployment, "app_config_dir", str(rendered))
+        gc.put(
+            "helmvars",
+            "dfe-loader-main-values",
+            {"deploy": {"service": "dfe-loader", "instance": "main"}},
+            "test",
+            message="test: deploy loader",
+        )
+
+        resp = client.post("/api/v1/sources", json=_receiver_body("fw"), headers=admin_headers)
+
+        assert resp.status_code == 201, resp.text
+        folder = gc.repo_path / gc.resource_class("helmvars").directory
+        values = yaml_load(folder / "dfe-loader-main-values.yaml")
+        assert values["config"]["routing"]["table_schema_versions"] == {}
+        configs = [yaml_load(path) for path in rendered.rglob("*.yaml")]
+        routed = [
+            c["routing"] for c in configs if "source_to_table" in (c or {}).get("routing", {})
+        ]
+        assert routed
+        assert all(routing["table_schema_versions"] == {} for routing in routed)
 
 
 class TestReceiverRoutingFollowsTheSources:

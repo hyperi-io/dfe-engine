@@ -315,7 +315,8 @@ class LoaderRoutingConfig(BaseModel):
     source_to_table: dict[str, str] = Field(default_factory=dict)
     table_schema_versions: dict[str, str] = Field(
         default_factory=dict,
-        description="Each table's schema version. A change makes the loader re-read that table",
+        description="Each table's schema version. A change makes the loader re-read that table. "
+        "Its presence, even empty, tells the loader the engine wrote this block",
     )
     topic_suffixes: list[str] = Field(default_factory=lambda: ["_land", "_load"])
     dlq: LoaderDlqConfig = Field(default_factory=LoaderDlqConfig)
