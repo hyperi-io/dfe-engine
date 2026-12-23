@@ -50,8 +50,10 @@ ReconcileOutcome = Literal["ok", "partial", "failed"]
 - ``failed``: it raised -- ClickHouse unreachable, say -- and runs again after a back-off.
 """
 
-ReconcileKind = Literal["rbac", "service_roles", "retention", "merged_deploys", "search_removals"]
-"""Which reconcile a trigger runs: the full RBAC set, the service roles alone, the default TTL, the source deploys main has merged, or the Search sources a delete left behind."""
+ReconcileKind = Literal[
+    "rbac", "service_roles", "retention", "merged_deploys", "search_removals", "secret_mirrors"
+]
+"""Which reconcile a trigger runs: the full RBAC set, the service roles alone, the default TTL, the source deploys main has merged, the Search sources a delete left behind, or the mirror Secrets a refused write left stale."""
 
 # Long enough to fold the writes of one request and a UI saving several records
 # into one run, short beside the run itself.
@@ -70,6 +72,7 @@ _DESCRIBED: dict[str, str] = {
     "retention": "default TTL",
     "merged_deploys": "merged source deploy",
     "search_removals": "Search source removal",
+    "secret_mirrors": "mirror Secret",
 }
 
 
@@ -190,6 +193,7 @@ class ReconcileTrigger:
         settle_seconds: how long a run waits for the rest of a burst.
         retry_initial_seconds: the wait before the first retry of a failed run.
         retry_max_seconds: the longest wait between retries.
+        delay: the wait after that many failures in a row, in place of the two above.
     """
 
     def __init__(
@@ -201,6 +205,7 @@ class ReconcileTrigger:
         settle_seconds: float = SETTLE_SECONDS,
         retry_initial_seconds: float = RETRY_INITIAL_SECONDS,
         retry_max_seconds: float = RETRY_MAX_SECONDS,
+        delay: Callable[[int], float] | None = None,
     ) -> None:
         self._run = run
         self._metrics = metrics or ReconcileMetrics()
@@ -209,6 +214,7 @@ class ReconcileTrigger:
         self._settle = settle_seconds
         self._retry_initial = retry_initial_seconds
         self._retry_max = retry_max_seconds
+        self._delay = delay
         self._lock = threading.Lock()
         self._idle = threading.Condition(self._lock)
         # Set by close(): no run starts after it, and a settling one stands down.
@@ -315,6 +321,8 @@ class ReconcileTrigger:
 
     def _backoff(self, failures: int) -> float:
         """The jittered wait after ``failures`` runs in a row that did not get through."""
+        if self._delay is not None:
+            return self._delay(failures)
         nominal = min(self._retry_initial * 2 ** (failures - 1), self._retry_max)
         return jittered(nominal)
 

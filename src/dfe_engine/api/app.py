@@ -797,6 +797,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             request_every(trigger, settings.gitops.converge_interval_seconds), name="source-ticker"
         )
 
+    from dfe_engine.api.mirror_retry import start_mirror_retry
+
+    app.state.mirror_retry = start_mirror_retry(app)
+
     health.set_started()
     health.set_ready()
     logger.info("DFE Engine API started", port=settings.api.port)
@@ -845,6 +849,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         if reconcile_trigger is not None:
             # A run reads the org and group stores, so it ends before the stores close.
             await asyncio.to_thread(reconcile_trigger.close, 10.0)
+    mirror_retry = getattr(app.state, "mirror_retry", None)
+    if mirror_retry is not None:
+        from dfe_engine.kube_health import kube_health
+
+        kube_health().on_failed(None)
+        # A sync reads the org and destination registries, so it ends before they close.
+        await asyncio.to_thread(mirror_retry.close, 10.0)
     schema_retry = getattr(app.state, "schema_retry", None)
     if schema_retry is not None:
         # A pass seeds the core sources through the registry, so it ends before the registries close.

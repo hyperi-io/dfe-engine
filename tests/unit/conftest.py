@@ -74,6 +74,7 @@ def _forget_refused_writes() -> None:
 def _forget_broken_kube_uses() -> None:
     health = kube_health()
     health.bind(KubeMetrics())
+    health.on_failed(None)
     for entry in health.broken():
         health.worked(entry.use)
 

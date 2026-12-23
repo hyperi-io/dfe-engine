@@ -19,7 +19,7 @@ metrics manager at app creation. With none bound, the gauge records nothing.
 
 import contextlib
 import threading
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -80,11 +80,17 @@ class KubeHealth:
         self._lock = threading.Lock()
         self._broken: dict[KubeUse, BrokenUse] = {}
         self._metrics = KubeMetrics()
+        self._on_failed: Callable[[KubeUse], None] | None = None
 
     def bind(self, metrics: KubeMetrics) -> None:
         """Record later calls on *metrics*."""
         with self._lock:
             self._metrics = metrics
+
+    def on_failed(self, listener: Callable[[KubeUse], None] | None) -> None:
+        """Call *listener* after each later failed call, or nothing when None."""
+        with self._lock:
+            self._on_failed = listener
 
     def failed(self, use: KubeUse, error: Exception) -> None:
         """Record a failed call, and leave *use* broken."""
@@ -93,6 +99,9 @@ class KubeHealth:
             earlier = self._broken.get(use)
             since = earlier.since if earlier else datetime.now(UTC).isoformat()
             self._broken[use] = BrokenUse(use, type(error).__name__, since)
+            listener = self._on_failed
+        if listener is not None:
+            listener(use)
 
     def worked(self, use: KubeUse) -> None:
         """Record a call that worked, which clears *use*."""
