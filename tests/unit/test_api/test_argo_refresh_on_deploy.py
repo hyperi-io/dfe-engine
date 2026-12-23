@@ -17,9 +17,17 @@ import pytest
 from scalo.crypto import CryptoProfile
 
 from dfe_engine.appmgmt import argo_refresh
+from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.outbound_tls import OutboundTls
 from dfe_engine.settings import TlsExceptionSettings
-from tests.unit.test_api.test_app_contracts import _deploy_vrl, _wire
+from tests.unit.test_api.test_app_contracts import LOADER, _deploy, _deploy_vrl, _wire, _write
+
+
+class _Forge:
+    """Opens the review a production+team write needs, as a forge would answer."""
+
+    def open_pull_request(self, *, head, base, title, body) -> PullRequest:
+        return PullRequest(number=1, url="http://forge/pr/1", branch=head)
 
 
 def _set_state(client, headers, state: str) -> None:
@@ -98,3 +106,54 @@ def test_the_refresh_goes_out_on_the_settings_kubernetes_tls(
     assert postures[0].profile is CryptoProfile.CNSA2
     assert postures[0].exception is not None
     assert postures[0].exception.name == "rsa-apiserver"
+
+
+@pytest.mark.parametrize(
+    ("target", "refreshed"), [("kubernetes", True), ("docker", False), ("unknown", False)]
+)
+def test_an_app_write_refreshes_its_application_once_only_when_it_pushed(
+    client, app, admin_headers, tmp_path, monkeypatch, target, refreshed
+):
+    """A write that changes the overlay asks once. A repeat, or an undeploy, asks nothing."""
+    _wire(app, tmp_path)
+    app.state.settings.deployment.target = target
+    asked: list[list[str]] = []
+    monkeypatch.setattr(
+        argo_refresh, "refresh_in_background", lambda names, **_kw: asked.append(list(names))
+    )
+    one = [["dfe-loader-default-values"]] if refreshed else []
+
+    assert _deploy(client, admin_headers).status_code == 200
+    assert asked == one
+
+    asked.clear()
+    changes = {"config.batch_processing.max_chunk_size": 1000}
+    first = _write(client, admin_headers, changes)
+    assert first.status_code == 200, first.text
+    assert asked == one
+
+    asked.clear()
+    assert _write(client, admin_headers, changes).json()["changed"] is False
+    gone = client.delete(f"/api/v1/apps/{LOADER}/default", headers=admin_headers)
+    assert gone.status_code == 200, gone.text
+    assert asked == []
+
+
+def test_an_app_write_held_for_review_refreshes_nothing(
+    client, app, admin_headers, tmp_path, monkeypatch
+):
+    _wire(app, tmp_path)
+    assert _deploy(client, admin_headers).status_code == 200
+    app.state.settings.env = "production"
+    app.state.settings.gitops.mode = "team"
+    app.state.forge = _Forge()
+    asked: list[list[str]] = []
+    monkeypatch.setattr(
+        argo_refresh, "refresh_in_background", lambda names, **_kw: asked.append(list(names))
+    )
+
+    held = _write(client, admin_headers, {"config.batch_processing.max_chunk_size": 1000})
+
+    assert held.status_code == 200, held.text
+    assert held.json()["review_required"] is True
+    assert asked == []

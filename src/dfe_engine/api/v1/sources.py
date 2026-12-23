@@ -93,16 +93,19 @@ from dfe_engine.api.review import (
     routing_audit_detail,
     set_review_headers,
 )
-from dfe_engine.api.v1.apps import commit_overlay, metrics_unavailable, remove_overlay
+from dfe_engine.api.v1.apps import (
+    commit_overlay,
+    metrics_unavailable,
+    refresh_pushed,
+    remove_overlay,
+)
 from dfe_engine.api.write_turn import WRITE_TURN, background_write_turn
 from dfe_engine.appmgmt import (
     LOADER_COMPILER,
     TRANSFORM_COMPILER,
-    DeployTarget,
     MetricsUnavailableError,
     OperationalReader,
     appconfig,
-    argo_refresh,
     derived,
     instances,
 )
@@ -532,15 +535,16 @@ def reconcile_derived_apps(
                     render=False,
                     follows_review=follows_review,
                 )
+                if written.changed and not written.review_required:
+                    pushed.append(change.app.overlay_name)
                 # A restore held for review keeps its parked copy until the overlay lands.
                 if change.unpark and not written.review_required:
                     derived.drop_parked(gc, change.app, user.user_id)
-                if written.changed and not written.review_required:
-                    pushed.append(change.app.overlay_name)
             done.append(change.describe())
     except (ProblemError, SharedInstanceConflictError) as exc:
         logger.warning("apps not reconciled with the sources", error=str(exc))
-        # The writes that did land still need their config rendered.
+        # The writes that did land still need their refresh and their config rendered.
+        refresh_pushed(settings, pushed)
         hints += appconfig.render_and_report(gc, settings)
         return AppsSync(changes=done, error=str(exc), restart_required=_one_per_app(hints))
     except Exception as exc:
@@ -550,9 +554,10 @@ def reconcile_derived_apps(
             exc,
             event="apps not reconciled with the sources",
         )
+        refresh_pushed(settings, pushed)
         hints += appconfig.render_and_report(gc, settings)
         return AppsSync(changes=done, error=error, restart_required=_one_per_app(hints))
-    _hard_refresh_pushed(settings, pushed)
+    refresh_pushed(settings, pushed)
     # Re-rendered even when the reconcile wrote nothing: a source deploy changes
     # the loader's table map through the same overlay the plan found in step.
     hints += appconfig.render_and_report(gc, settings)
@@ -563,18 +568,6 @@ def reconcile_derived_apps(
         topics_removed=removed,
         topics_pending_removal=pending,
     )
-
-
-def _hard_refresh_pushed(settings: Any, overlays: list[str]) -> None:
-    """Have Argo CD re-read the repository for each overlay the pass pushed.
-
-    Only on Kubernetes, where Argo applies the overlays. A webhook refresh that lands
-    while a compare is running can be folded into it, so the push is not seen until
-    the next one. Never raises or waits: the push has landed either way.
-    """
-    if not overlays or settings.deployment.target != DeployTarget.KUBERNETES:
-        return
-    argo_refresh.refresh_in_background(overlays, tls=settings.outbound_tls("kubernetes"))
 
 
 async def _sync_hyperdx_source(
