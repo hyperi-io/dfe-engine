@@ -24,6 +24,7 @@ in the same wave needs.
 """
 
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -51,11 +52,12 @@ from dfe_engine.schema.plan import (
     LEDGER_ID,
     LOCK_ID,
     DatabaseEngineError,
+    RenderedObject,
     SchemaPlan,
     SchemaPlanError,
     build_plan,
 )
-from dfe_engine.startup_stop import stoppable_wait
+from dfe_engine.startup_stop import exit_if_stopped, stop_requested, stoppable_wait
 
 if TYPE_CHECKING:
     from dfe_engine.kafka.topics import TopicAdmin, TopicSpec
@@ -274,6 +276,23 @@ def _connect(settings: DFESettings, *, wait_seconds: float) -> Any:
                 time.sleep(min(5.0, max(wait_seconds / 10.0, 1.0)))
 
 
+class SchemaStoppedError(Exception):
+    """A stop signal landed, so the pass ended between two objects."""
+
+
+def _apply_each(applier: ManifestApplier, objects: Sequence[RenderedObject]) -> None:
+    """Apply *objects* in order, ending the pass before the next one once a stop has landed.
+
+    Raises:
+        SchemaStoppedError: A stop signal landed. What was applied is in the ledger.
+    """
+    for rendered in objects:
+        if stop_requested():
+            applier.flush()
+            raise SchemaStoppedError(f"stopped before {rendered.id}")
+        applier.apply(rendered)
+
+
 def apply_plan(
     client: Any,
     plan: SchemaPlan,
@@ -286,6 +305,9 @@ def apply_plan(
     The ledger and the lease table are ordinary manifest objects, and the
     manifest declares them first, so they are created by this same loop before
     anything is recorded into them.
+
+    Raises:
+        SchemaStoppedError: A stop signal landed before the last object.
     """
     applier = ManifestApplier(
         client,
@@ -303,8 +325,7 @@ def apply_plan(
     # Up to and including the ledger first, so the compare that follows has a
     # table to read. The ledger's own row is written by the same pass.
     head = next(i for i, obj in enumerate(objects) if obj.id == LEDGER_ID) + 1
-    for rendered in objects[:head]:
-        applier.apply(rendered)
+    _apply_each(applier, objects[:head])
 
     if not dry_run:
         try:
@@ -316,8 +337,7 @@ def apply_plan(
             )
 
     _flush_query_log(client, dry_run=dry_run)
-    for rendered in objects[head:]:
-        applier.apply(rendered)
+    _apply_each(applier, objects[head:])
 
     applier.flush()
     return applier.manifest
@@ -550,6 +570,14 @@ def run_bootstrap(
         report = _apply_under_lock(
             client, plan, lock, wait=wait, allow_drift=allow_drift, state=state
         )
+    except SchemaStoppedError as exc:
+        logger.info("schema bootstrap ended by a stop signal", reason=str(exc))
+        exit_if_stopped()
+        state.state = STATE_FAILED
+        state.error = "the engine was stopped during the schema pass"
+        state.transient = True
+        _finish(state, started, metrics)
+        return state
     except (
         SchemaApplyError,
         SchemaPlanError,
