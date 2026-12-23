@@ -338,6 +338,52 @@ class TestArgoSync:
 
         assert (resp.status_code, resp.json()["sync"], len(seen)) == (200, None, 0)
 
+    def test_telemetry_that_cannot_be_read_still_carries_argo_cds_verdict(
+        self, client, app, admin_headers, tmp_path, monkeypatch
+    ):
+        from dfe_engine.api.deps import get_clickhouse_client
+
+        _wire(app, tmp_path, target="kubernetes")
+        made = client.post(
+            "/api/v1/apps/dfe-loader/instances", json={"instance": "main"}, headers=admin_headers
+        )
+        assert made.status_code in (200, 201), made.text
+        account = tmp_path / "serviceaccount"
+        account.mkdir()
+        (account / "token").write_text("tkn\n", encoding="utf-8")
+        monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+        monkeypatch.setattr(argo_refresh, "_names", {})
+        loader = ARGO_SYNCED | {
+            "metadata": {"name": "dfe-loader-main-dfe-aws"},
+            "spec": {
+                "sources": [
+                    {"helm": {"valueFiles": ["$values/values/dfe-loader-main-values.yaml"]}},
+                    {"ref": "values"},
+                ]
+            },
+        }
+        app.state.argo_transport = httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"items": [loader]})
+        )
+        app.state.argo_service_account = account
+
+        class Down:
+            def execute(self, *args, **kwargs):
+                raise RuntimeError("clickhouse is down")
+
+        app.dependency_overrides[get_clickhouse_client] = Down
+        try:
+            resp = client.get("/api/v1/apps/dfe-loader/main/status", headers=admin_headers)
+        finally:
+            app.dependency_overrides.pop(get_clickhouse_client)
+
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["reporting"] is None
+        assert body["sync"]["status"] == "Synced"
+        assert "telemetry tables could not be read" in body["telemetry_unavailable"]
+        assert "clickhouse is down" not in resp.text
+
     def test_a_read_that_keeps_failing_logs_once(
         self, client, app, admin_headers, tmp_path, monkeypatch, audit_events
     ):
