@@ -9,6 +9,7 @@
 
 import json
 import uuid
+from collections.abc import Generator
 
 import clickhouse_connect
 import pytest
@@ -36,7 +37,7 @@ def settings(ch_params) -> DFESettings:
 
 
 @pytest.fixture
-def reader_settings(ch_client, settings) -> DFESettings:
+def reader_settings(ch_client, settings) -> Generator[DFESettings]:
     """The settings of a deployment whose view reader is held at ``readonly=2``."""
     user = f"reader_{uuid.uuid4().hex[:8]}"
     password = uuid.uuid4().hex
