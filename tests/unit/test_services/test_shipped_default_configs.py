@@ -147,3 +147,10 @@ def test_no_shipped_fetcher_config_authors_a_dlq_topic():
             continue
         routing = (yaml_load_string(text) or {}).get("routing") or {}
         assert "dlq" not in routing, f"{name} still authors routing.dlq"
+
+
+@pytest.mark.parametrize(("name", "text"), _ARCHIVER, ids=[n for n, _ in _ARCHIVER])
+def test_no_shipped_archiver_config_writes_the_compression_switch(name: str, text: str):
+    # dfe-archiver #250 takes codec and level only, and fails to load on the key.
+    compression = (yaml_load_string(text) or {})["compression"]
+    assert "enabled" not in compression, f"{name} writes compression.enabled"
