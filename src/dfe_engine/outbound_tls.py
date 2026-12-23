@@ -24,8 +24,10 @@ PUBLIC_REST = TlsException.built_in("public-rest")
 # GHCR answers a blob request with a redirect to this host.
 GHCR_BLOB_ORIGIN = "https://pkg-containers.githubusercontent.com"
 
-# Public forge and registry hosts, which can't do cnsa2.
-_PUBLIC_HOSTS = frozenset({"github.com", "api.github.com", "gitlab.com", "ghcr.io"})
+# Public forge, registry and rule-feed hosts, which get public-rest.
+_PUBLIC_HOSTS = frozenset(
+    {"github.com", "api.github.com", "gitlab.com", "ghcr.io", "valhalla.nextron-systems.com"}
+)
 
 # ClickHouse Cloud's certificate chain and key exchange are both outside cnsa2.
 _PUBLIC_DOMAINS = (".clickhouse.cloud",)
@@ -91,8 +93,8 @@ class OutboundTls:
     def for_host(self, host: str) -> OutboundTls:
         """Return this posture with ``public-rest`` where ``host`` is a public service's.
 
-        The public services are GitHub's git host, API and registry, gitlab.com, and
-        ClickHouse Cloud. An exception the operator set for the connection is kept, and so is
+        The public services are GitHub's git host, API and registry, gitlab.com, the
+        Valhalla rule feed and ClickHouse Cloud. An exception the operator set for the connection is kept, and so is
         a ``public-web`` profile, which already takes what ``public-rest`` adds.
 
         Args:
@@ -116,7 +118,7 @@ def registry_origins(base_url: str) -> tuple[str, ...]:
 
 
 PUBLIC_SAAS = OutboundTls(exception=PUBLIC_REST)
-"""A client of a fixed public SaaS API: an IdP's directory, Valhalla, ClickHouse Cloud."""
+"""A client of a fixed public SaaS API: an IdP's directory, ClickHouse Cloud."""
 
 
 def kafka_tls_section(exception: TlsException | None) -> dict[str, Any]:

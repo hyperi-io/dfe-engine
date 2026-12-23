@@ -17,7 +17,9 @@ from __future__ import annotations
 from datetime import datetime
 
 import pytest
+from scalo.crypto import CryptoProfile
 
+from dfe_engine.outbound_tls import OutboundTls
 from dfe_engine.sigma.providers import (
     AuthKind,
     GitRepoProvider,
@@ -25,8 +27,10 @@ from dfe_engine.sigma.providers import (
     ProviderConfig,
     ProviderKind,
     ValhallaProvider,
+    build_provider,
     parse_sigma_dicts,
     parse_sigma_yaml,
+    valhalla,
 )
 
 _UUID_A = "11111111-1111-1111-1111-111111111111"
@@ -326,6 +330,26 @@ async def test_valhalla_fetch_normalises_and_since_filters():
     assert {d.id for d in all_docs} == {_UUID_A, _UUID_B}
     recent = await provider.fetch(since=datetime(2023, 1, 1))
     assert {d.id for d in recent} == {_UUID_B}
+
+
+@pytest.mark.parametrize("profile", list(CryptoProfile))
+async def test_valhalla_connects_on_the_configured_profile(monkeypatch, profile):
+    built: list[dict] = []
+
+    class Built(Exception):
+        pass
+
+    def client(**kwargs):
+        built.append(kwargs)
+        raise Built
+
+    monkeypatch.setattr(valhalla, "AsyncHttpClient", client)
+    provider = build_provider(_valhalla_config(demo=True), tls=OutboundTls(profile))
+
+    with pytest.raises(Built):
+        await provider.fetch()
+
+    assert built[0]["crypto_profile"] is profile
 
 
 def test_valhalla_api_key_defaults_to_demo():
