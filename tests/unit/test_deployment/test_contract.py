@@ -13,7 +13,6 @@ they catch drift between the contract and committed artefacts before CI does.
 """
 
 import json
-import re
 from pathlib import Path
 
 import pytest
