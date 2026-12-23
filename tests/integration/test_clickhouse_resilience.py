@@ -22,6 +22,7 @@ be caught by a real server accepting real rows.
 from __future__ import annotations
 
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from scalo.resilience import ServiceUnavailable
@@ -61,6 +62,38 @@ def test_execute_scalar_through_resilient_wrapper(manager):
     client = manager.get_clickhouse_client()
     rows = client.execute("SELECT 42")
     assert rows[0][0] == 42
+
+
+def _drops_once(client, meanwhile=lambda: None):
+    """An op whose first run loses its connection, after *meanwhile* has run."""
+    dropped = []
+
+    def op():
+        live = client._client
+        if not dropped:
+            dropped.append(live)
+            meanwhile()
+            raise ConnectionError("connection reset by peer")
+        return live
+
+    return op
+
+
+def test_a_bounded_reconnect_leaves_a_client_built_since_the_call_failed(manager):
+    """The data plane and a console read lose the one client, and it is rebuilt once."""
+    shared = manager.get_clickhouse_client()
+    bounded = manager.get_bounded_client(30.0)
+    rebuilt = []
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+
+        def data_plane_recovers():
+            op = _drops_once(shared)
+            rebuilt.append(pool.submit(shared._run_resilient, op).result())
+
+        used = bounded._run_resilient(_drops_once(bounded, data_plane_recovers))
+
+    assert used is rebuilt[0]
 
 
 def test_non_transient_ch_error_surfaces_immediately(manager):

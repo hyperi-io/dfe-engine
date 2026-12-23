@@ -66,20 +66,6 @@ wheels = [
 ]
 
 [[package]]
-name = "asyncer"
-version = "0.0.20"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "anyio" },
-    { name = "sniffio" },
-    { name = "typing-extensions" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/33/29/b6e9cc2b554e62535e647065331258a44e3d44e384a09fa0d1178e023d2e/asyncer-0.0.20.tar.gz", hash = "sha256:9e384a3e4ce13cff0caaca9dc0f242c3515ffd38589e8c657f1b80d98bff6fe5", size = 24460, upload-time = "2026-11-13T16:59:18.283Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/de/68/ff0d65b047b66d50ce9828b04d1d45499d24c9fb0d6193b93e3440cc740a/asyncer-0.0.20-py3-none-any.whl", hash = "sha256:0e10a8a9e6a8dc36428e9b80b9ddb9e82ecec3d0a0fb8b55452794399973bb13", size = 12158, upload-time = "2026-11-13T16:59:17.126Z" },
-]
-
-[[package]]
 name = "authlib"
 version = "1.9.11"
 source = { registry = "https://pypi.org/simple" }
@@ -558,7 +544,7 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0.4" },
     { name = "requests", specifier = ">=2.34.2" },
     { name = "ruamel-yaml", specifier = ">=0.19.1" },
-    { name = "scalo", extras = ["api", "cli", "expression", "http", "kafka", "metrics", "secrets-kubernetes"], specifier = ">=2.32.49,<3" },
+    { name = "scalo", extras = ["api", "cli", "expression", "http", "kafka", "metrics", "secrets-kubernetes"], specifier = ">=2.32.55,<3" },
     { name = "scim2-models", specifier = ">=0.6.12,<0.7" },
     { name = "sqlglot", specifier = ">=30.22.0" },
     { name = "sse-starlette", specifier = ">=3.4.5" },
@@ -1979,11 +1965,10 @@ wheels = [
 
 [[package]]
 name = "scalo"
-version = "2.32.49"
+version = "2.32.55"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
-    { name = "asyncer" },
     { name = "dulwich" },
     { name = "dynaconf" },
     { name = "grippo" },
@@ -1995,9 +1980,9 @@ dependencies = [
     { name = "tomli-w" },
     { name = "typer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d3/b6/4a46607d36e357095a1f30a8dfbde87854a3ff88ad996769148cc2f01c77/scalo-2.32.49.tar.gz", hash = "sha256:728e8772a5fd1b410b6d8acde790c65108ce722fb98edd45701234258195e14e", size = 586503, upload-time = "2026-12-22T04:15:03.926Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/11/12/229412c8023733f031a82c636545071ab18dc9dc94d048fef81d8ada064e/scalo-2.32.55.tar.gz", hash = "sha256:1e51cf796ec96209e23a21b29c43997128418a51a4c9e9b44650a49d318900be", size = 607163, upload-time = "2026-12-22T12:56:17.896Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/47/d1/7ed48ba435e572bab9d3fb8db95053ac50cbf6e5d380a1cdda3a13fda598/scalo-2.32.49-py3-none-any.whl", hash = "sha256:7ed7efa40648542cf3115f7819fe309afc164e7a7e534ec0214cda5b6b0cf712", size = 688892, upload-time = "2026-12-22T04:15:02.275Z" },
+    { url = "https://files.pythonhosted.org/packages/3d/50/fcd1a0c330f50b9d9bb80621b7df0e2bcf6caea433f53de545054dc7897d/scalo-2.32.55-py3-none-any.whl", hash = "sha256:0c367c96cab30792505ca7732830d0dc33f9d3b499a3c23c8dd805dea066bacb", size = 710959, upload-time = "2026-12-22T12:56:16.236Z" },
 ]
 
 [package.optional-dependencies]
@@ -2118,15 +2103,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/94/e7/b2c673351809dca68a0e064b6af791aa332cf192da575fd474ed7d6f16a2/six-1.17.0.tar.gz", hash = "sha256:ff70335d468e7eb6ec65b95b99d3a2836546063f63acc5171de367e834932a81", size = 34031, upload-time = "2024-12-04T17:35:28.174Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/b7/ce/149a00dd41f10bc29e5921b496af8b574d8413afcd5e30dfa0ed46c2cc5e/six-1.17.0-py2.py3-none-any.whl", hash = "sha256:4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274", size = 11050, upload-time = "2024-12-04T17:35:26.475Z" },
-]
-
-[[package]]
-name = "sniffio"
-version = "1.3.1"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/a2/87/a6771e1546d97e7e041b6ae58d80074f81b7d5121207425c964ddf5cfdbd/sniffio-1.3.1.tar.gz", hash = "sha256:f4324edc670a0f49750a81b895f35c3adb843cca46f0530f79fc1babb23789dc", size = 20372, upload-time = "2024-02-25T23:20:04.057Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/e9/44/75a9c9421471a6c4805dbf2356f7c181a29c1879239abab1ea2cc8f38b40/sniffio-1.3.1-py3-none-any.whl", hash = "sha256:2f6da418d1f1e0fddd844478f41680e794e6051915791a034ff65e5f100525a2", size = 10235, upload-time = "2024-02-25T23:20:01.196Z" },
 ]
 
 [[package]]
