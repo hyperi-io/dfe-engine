@@ -109,6 +109,14 @@ SECRET_GROUPS = ("secrets",)
 mapping is masked.
 """
 
+CREDENTIAL_REFERENCE_PREFIXES = ("vault:", "bao:", "openbao:", "env:", "file:")
+"""What a value starts with when it names where a credential is kept.
+
+dfe-fetcher's RESOLVED_PREFIXES (crates/core/src/secret.rs), verbatim. ``aws:`` is
+left out: that build carries no provider for it, so such a reference reaches its
+consumer as literal text.
+"""
+
 _AUTHORITY_ENDS = frozenset("/?#\\")
 """Characters that end a URL's authority, so a host a client reads can sit after one."""
 
