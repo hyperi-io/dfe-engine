@@ -61,8 +61,10 @@ def test_the_server_message_carries_no_driver_wrapper_or_url(raw, shown):
     assert server_message(Exception(raw)) == shown
 
 
-def _served(code: int, tail: str) -> DatabaseError:
-    return DatabaseError(f"Received ClickHouse exception, server response: Code: {code}. {tail}")
+def _served(code: int, tail: str, name: str | None = None) -> DatabaseError:
+    """The driver's error for a server's text, *name* being what it read from all of it."""
+    text = f"Received ClickHouse exception, server response: Code: {code}. {tail}"
+    return DatabaseError(text, code=code, name=name)
 
 
 _STOPPED = "ClickHouse stopped with {} on a value it read from a row or was given{}; the engine log has the reason"
@@ -108,14 +110,36 @@ _OR_NULL = ", and the function's ...OrNull form reads such a value as NULL"
             )
         ),
         pytest.param(
-            _served(252, "DB::Exception: 'held back' (TOO_MANY_PARTS)"),
+            _served(252, "DB::Exception: 'held back' (TOO_MANY_PARTS)", "TOO_MANY_PARTS"),
             "ClickHouse stopped with TOO_MANY_PARTS (code 252); the engine log has the reason",
             id="a-code-the-engine-does-not-list",
         ),
         pytest.param(
             _served(60, "DB::Exception: x: Code: 36. DB::Exception: 'held back' (BAD_ARGUMENTS)"),
-            "ClickHouse stopped with an error (code 60); the engine log has the reason",
+            "ClickHouse stopped with UNKNOWN_TABLE (code 60); the engine log has the reason",
             id="another-servers-error-inside",
+        ),
+        pytest.param(
+            _served(
+                252, "DB::Exception: x: Code: 36. DB::Exception: y (BAD_ARGUMENTS)", "BAD_ARGUMENTS"
+            ),
+            "ClickHouse stopped with code 252; the engine log has the reason",
+            id="another-servers-error-inside-a-code-the-engine-does-not-list",
+        ),
+        pytest.param(
+            _served(6, "DB::Exception: some text (PLACEHOLDER) (for url http://ch:8123)"),
+            _STOPPED.format("CANNOT_PARSE_TEXT (code 6)", _OR_NULL),
+            id="a-bracketed-word-ends-a-cut-text",
+        ),
+        pytest.param(
+            _served(252, "DB::Exception: some text (PLACEHOLDER) (for url http://ch:8123)"),
+            "ClickHouse stopped with code 252; the engine log has the reason",
+            id="a-bracketed-word-and-no-name-from-the-driver",
+        ),
+        pytest.param(
+            _served(252, "DB::Exception: some text (for url http://ch:8123)", "TOO_MANY_PARTS"),
+            "ClickHouse stopped with TOO_MANY_PARTS (code 252); the engine log has the reason",
+            id="a-cut-text-the-driver-named",
         ),
         pytest.param(
             DatabaseError("'held back'"),
