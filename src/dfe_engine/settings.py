@@ -1884,6 +1884,10 @@ class HyperDXSettings(BaseModel):
     """HyperDX integration settings."""
 
     base_url: str = Field(default="", description="HyperDX API base URL")
+    ca_cert: str | None = Field(
+        default=None,
+        description="PEM CA file trusted in place of the system store to verify the HyperDX API's certificate (DFE_ENGINE_HYPERDX_CA_CERT).",
+    )
     enabled: bool = Field(default=False, description="Enable HyperDX integration")
 
 
@@ -2862,6 +2866,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_AUTH_LOCAL_ADMIN_SECRET_NAME": "auth.local.admin_secret_name",
             "DFE_ENGINE_AUTH_LOCAL_ADMIN_SECRET_KEY": "auth.local.admin_secret_key",
             "DFE_ENGINE_HYPERDX_BASE_URL": "hyperdx.base_url",
+            "DFE_ENGINE_HYPERDX_CA_CERT": "hyperdx.ca_cert",
             "DFE_ENGINE_GITOPS_REPO_URL": "gitops.repo_url",
             "DFE_ENGINE_GITOPS_BRANCH": "gitops.branch",
             "DFE_ENGINE_GITOPS_LOCAL_PATH": "gitops.local_path",

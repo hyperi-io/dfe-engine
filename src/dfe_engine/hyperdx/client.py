@@ -89,9 +89,11 @@ class HyperDXClient:
         api_key: str = "",
         token_provider: Callable[[], str] | None = None,
         tls: OutboundTls = OutboundTls(),
+        ca_cert: str | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._tls = tls
+        self._ca_cert = ca_cert
         self._api_key = api_key
         # Engine-minted machine JWT supplier. Wins over any static api_key.
         self._token_provider = token_provider
@@ -218,6 +220,7 @@ class HyperDXClient:
                 base_url=self._base_url,
                 timeout=_TIMEOUT_SECONDS,
                 retries=_RETRIES,
+                cafile=self._ca_cert,
                 **self._tls.http_kwargs(self._base_url),
             ) as client:
                 verb = getattr(client, method)

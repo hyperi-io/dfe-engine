@@ -195,6 +195,12 @@ class TestEnvOverrides:
                 "hyperdx.base_url",
                 "http://hdx:8080",
             ),
+            (
+                "DFE_ENGINE_HYPERDX_CA_CERT",
+                "/etc/dfe-tls/ca.crt",
+                "hyperdx.ca_cert",
+                "/etc/dfe-tls/ca.crt",
+            ),
             ("DFE_ENGINE_API_TLS_PROFILE", "cnsa2", "api.tls.profile", CryptoProfile.CNSA2),
             (
                 "DFE_ENGINE_API_TLS_CA_FILES",

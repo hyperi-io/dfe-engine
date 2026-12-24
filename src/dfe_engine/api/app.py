@@ -545,6 +545,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             base_url=settings.hyperdx.base_url,
             token_provider=token_source.token,
             tls=settings.outbound_tls("hyperdx"),
+            ca_cert=settings.hyperdx.ca_cert,
         )
         logger.info("HyperDX client initialized", base_url=settings.hyperdx.base_url)
 
