@@ -57,6 +57,9 @@ def delete_destinations_owned_by_hunt(
     still alerts, so none is removed. A failure never fails the delete.
 
     Args:
+        registry: The alert destinations.
+        hunt_registry: The hunts, read for another that names a destination.
+        hunt_name: The deleted hunt.
         named: The destinations the hunt file names, reported if none can be listed.
         held: The delete waits on a review branch.
 
