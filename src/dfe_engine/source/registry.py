@@ -76,8 +76,11 @@ class SourceNotFoundError(SourceRegistryError):
     """Source not found in the registry."""
 
 
-class SourceUnreadableError(SourceRegistryError):
-    """A stored source no longer parses, so it can be deleted or replaced and not used."""
+class SourceUnreadableError(SourceRegistryError, ValueError):
+    """A stored source no longer parses, so it can be deleted or replaced and not used.
+
+    A ``ValueError`` like the pydantic error it replaces, so callers that skip a bad source still do.
+    """
 
     def __init__(self, source: str, exc: ValidationError) -> None:
         reasons = "; ".join(
