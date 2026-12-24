@@ -13,7 +13,6 @@ without it, and the orgs and the window hold by the statement alone.
 
 import time
 import uuid
-from types import SimpleNamespace
 
 import pytest
 
@@ -31,7 +30,7 @@ from dfe_engine.hunts.run_status import read_hunt_executions
 from dfe_engine.hunts.runner import HuntRunner
 from dfe_engine.hunts.schedule import current_fire
 from dfe_engine.hunts.worker import HuntWorker
-from dfe_engine.settings import HuntsSettings
+from dfe_engine.settings import DFESettings
 from tests.support.caller_conditions import ORDINARY_SCOPE_TEXT, SCOPE_TEXT
 
 pytest.importorskip("clickhouse_connect")
@@ -234,7 +233,7 @@ def test_an_error_holds_no_value_from_another_orgs_row(ch_client, dfe_db, monkey
         [[loaded, loaded, "own", own], [loaded, loaded, "other", HELD_BACK]],
         column_names=["_timestamp_load", "_timestamp", "_org_id", "_raw"],
     )
-    rule = Rule(rule_id="r1", where_clause=where, source_db=dfe_db, source_table="main")
+    rule = Rule(rule_id="r1", name="r1", where_clause=where, source_db=dfe_db, source_table="main")
     service = RuleCreationService(ch_client=ch_client)
     monkeypatch.setattr(rulesV2, "_rule_service", lambda _settings: service)
     monkeypatch.setattr(rulesV2, "_source_read", lambda *_args: (dfe_db, "main", ""))
@@ -249,7 +248,7 @@ def test_an_error_holds_no_value_from_another_orgs_row(ch_client, dfe_db, monkey
         source_name="main",
         cost_window_minutes=60,
         tenant_ids=OWN,
-        settings=SimpleNamespace(hunts=HuntsSettings()),
+        settings=DFESettings(env="test"),
         registry=None,
         sources=None,
         schemas=None,
