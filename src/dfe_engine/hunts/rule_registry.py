@@ -68,12 +68,12 @@ class RuleNotFoundError(RuleRegistryError):
 
 @dataclass(frozen=True, slots=True)
 class PendingRule:
-    """A rule name a review branch not yet merged is for, and the rule it holds.
+    """A rule name a review branch not yet merged is for, and the rule asked after if it holds it.
 
     Attributes:
         name: The rule's file stem.
         branch: The review branch.
-        rule: None where the branch holds no readable rule of that name.
+        rule: None where the branch holds no rule of that name that was asked after.
     """
 
     name: str
@@ -144,11 +144,13 @@ class RuleRegistry:
             return self._deploy.names()
         return list(self._require_store().list_tables())
 
-    def pending_creates(self, could_be: Callable[[str], bool]) -> list[PendingRule]:
+    def pending_creates(
+        self, could_be: Callable[[str], bool], wanted: Callable[[Rule], bool]
+    ) -> list[PendingRule]:
         """The rules *could_be* picks by name that wait on review branches and not on main.
 
-        A branch's name gives its rule, so no other branch is read. Empty where the
-        deployment writes straight to main.
+        A branch's name gives its rule, so no other branch is read, and only the branch of a
+        *wanted* rule is compared with main. Empty where the deployment writes straight to main.
 
         Raises:
             GitopsRemoteError: The deploy repo's review branches could not be fetched.
@@ -166,7 +168,14 @@ class RuleRegistry:
             waiting[branch] = name
             return True
 
-        docs = {(change.branch, change.name): change.doc for change in deploy.pending(only=reads)}
+        def holds(name: str, read: Callable[[], dict[str, Any]]) -> bool:
+            rule = _readable(name, read()) if name in waiting.values() else None
+            return rule is not None and wanted(rule)
+
+        docs = {
+            (change.branch, change.name): change.doc
+            for change in deploy.pending(only=reads, holds=holds)
+        }
         return [
             PendingRule(name=name, branch=branch, rule=_readable(name, docs.get((branch, name))))
             for branch, name in waiting.items()

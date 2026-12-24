@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import pytest
 from common.hunt_files import plant_hunt
-from dulwich import porcelain
+from dulwich import graph, porcelain
 
 from dfe_engine.api.deps import _registries, get_hunt_config_registry, get_rule_registry
 from dfe_engine.gitcrud import GitCrud, default_registry
@@ -379,6 +379,27 @@ class TestARepeatedCreateFromSearchUnderReview:
 
         assert self._create(client, admin_headers, _search(2)).json()["id"] == "slow-search"
         assert sorted(read) == [b"rules-slow-search", b"rules-slow-search-7"]
+
+    def test_only_the_branch_that_holds_this_search_has_its_history_walked(
+        self, client, admin_headers, deploy_repo, monkeypatch
+    ):
+        """The walk is the slow part, and rules made from unnamed searches all share one name."""
+        _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
+        for number in range(3):
+            self._create(client, admin_headers, _search(where=f"a = {number}"))
+        walked = []
+        find = graph.find_merge_base
+        monkeypatch.setattr(
+            graph, "find_merge_base", lambda repo, ids: walked.append(ids[0]) or find(repo, ids)
+        )
+
+        made = [
+            self._create(client, admin_headers, _search(2, f"a = {number}")).json()["id"]
+            for number in (3, 1)
+        ]
+
+        assert made == ["slow-search-4", "slow-search-2"]
+        assert len(walked) == 1
 
     def test_a_rule_whose_branch_name_reads_the_same_is_not_the_repeat(
         self, client, admin_headers, deploy_repo

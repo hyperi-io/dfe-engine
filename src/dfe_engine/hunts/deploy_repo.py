@@ -114,30 +114,36 @@ class DeployRepoStore:
         *,
         bound: Literal["read", "write"] = "write",
         only: Callable[[str], bool] | None = None,
+        holds: Callable[[str, Callable[[], dict[str, Any]]], bool] = lambda _name, _read: True,
     ) -> list[PendingDoc]:
         """Each doc a review branch not yet merged changes, beside its merge-base doc.
 
         Args:
             bound: How the fetch waits on the forge (``GitopsRepo.review_branch_files``).
             only: Picks the branches to read by name. None reads every one.
+            holds: Picks the docs to list by name and a call that reads one, before their
+                branch's history is walked.
 
         Raises:
             GitopsRemoteError: The deploy repo's review branches could not be fetched.
         """
         cls = self._crud.resource_class(self._cls_name)
-        docs = []
-        for change in self._crud.repo.review_branch_files(cls.directory, bound=bound, only=only):
-            if not change.name.endswith(cls.suffix):
-                continue
-            docs.append(
-                PendingDoc(
-                    branch=change.branch,
-                    name=change.name.removesuffix(cls.suffix),
-                    doc=_mapping(change.content),
-                    base=_mapping(change.base_content),
-                )
+
+        def listed(file: str, read: Callable[[], str]) -> bool:
+            name = file.removesuffix(cls.suffix)
+            return name != file and holds(name, lambda: _mapping(read()))
+
+        return [
+            PendingDoc(
+                branch=change.branch,
+                name=change.name.removesuffix(cls.suffix),
+                doc=_mapping(change.content),
+                base=_mapping(change.base_content),
             )
-        return docs
+            for change in self._crud.repo.review_branch_files(
+                cls.directory, bound=bound, only=only, holds=listed
+            )
+        ]
 
     def put(self, name: str, doc: dict[str, Any], *, actor: str) -> WriteOutcome:
         """Write one doc verbatim and commit it, routed by posture.
