@@ -25,7 +25,7 @@ The repository layout:
 
 The subject is `type(scope): summary`, ASCII, 50 characters at most, imperative. The type is a gitops-operational type, never a release type: `cfg` (a config or helm-var change), `hunt`, `rbac`, `action` (a defined-action invocation), `ops` (restart, scale, rollback), `schema`, `seed` or `lifecycle` (a service set running, paused or stopped). The scope is the resource, for example `cfg(receiver-default-values)`, `hunt(bruteforce)` or `action(receiver-surge)`. When the subject would overrun, the summary is cut first, and the scope is cut too when the type and scope alone pass 50 characters.
 
-The engine writes no prose body. The audit trailers follow the subject, and `[skip ci]` closes every message, because the deploy repo runs no release. One logical change is one commit, so a defined action that touches N vars is one commit. A helm-var write reads:
+The engine writes no prose body. The audit trailers follow the subject, and `[skip ci]` closes the message of a commit made straight to `main`, because the deploy repo's release workflow runs on every push to `main`. A review branch's commit leaves it out, because GitHub skips the checks of a PR whose head commit has it. One logical change is one commit, so a defined action that touches N vars is one commit. A helm-var write reads:
 
 ```text
 cfg(receiver-default-values): set maxReplicaCount
@@ -51,8 +51,8 @@ Argo CD's best practice is PRs for production-controlling branches, enforced at 
 
 - Direct-commit mode (a dev `DFE_ENGINE_ENV`, unprotected vars, any class but `governance`): the engine commits to `main` and Argo CD auto-syncs. The RBAC check and the audit trail are the gate.
 - PR mode (a production environment, a protected var, or the `governance` class): the engine commits to a short-lived branch `dfe/<class>/<resource>/<request-id>` and opens a PR through the git provider's REST API, Forgejo, GitHub or GitLab, over scalo's `HttpClient` (`src/dfe_engine/gitcrud/forge.py`). A required approval merges it, and branch protection lives at the git level.
-- The same change sent again by the same caller answers with the review it already has. If that PR was closed, a new one opens on the same branch.
-- A new rule goes to one fixed branch per name, `dfe/rule/rules-<name>/new-<digest>`, so the first replica to push it takes the name. The name stays taken until the review merges or its branch is deleted.
+- The same change sent again by the same caller answers with the review it already has. If that PR was closed, a new one opens on the same branch. An account change must carry the same `X-Request-ID` too, because its commit names the request.
+- A new rule or hunt goes to one fixed branch per name, `dfe/<class>/<resource>/new-<digest>`, so the first replica to push it takes the name. The name stays taken until the review merges or its branch is deleted.
 - `resolve_mode` in `commit_policy.py` decides per change. The auto-merge setting (`governance/settings/gitops.yaml`), allowed only on a dev environment or in solo mode, sends everything direct.
 - Sources, derived schemas, hunts, rules and app overlays take this path. With no forge configured, a production team-mode write still goes to the branch, never to `main`, and takes effect once the branch is merged.
 - Once a source deploy's review merges, the engine applies the deploy and commits the app overlays it compiles from the sources on `main` straight to `main`, each carrying a `DFE-Follows-Review: sources/<name>@<version>` trailer. An operator's overlay write and every other reconcile still go to review.
@@ -62,7 +62,7 @@ Argo CD's best practice is PRs for production-controlling branches, enforced at 
 
 - The commit SHA is the version token (`If-Match`). A stale base answers 409 with the current doc and revision, so the caller can build a 3-way diff (`ConcurrencyConflictError` in `src/dfe_engine/gitcrud/engine.py`).
 - Roll forward only. A rollback is `git revert` or the prior tag pinned, never an Argo CD rollback, which auto-sync undoes, and never `--force` or a history rewrite on `main`, which makes Argo CD thrash. A revert is a normal commit under this standard.
-- A non-fast-forward push (another writer pushed first) pulls, re-evaluates, then retries or surfaces the conflict. A new rule is written only if its file is still absent after the pull, so it never replaces another rule. Git is the one shared coordination point.
+- A non-fast-forward push (another writer pushed first) pulls, re-evaluates, then retries or surfaces the conflict. A new rule or hunt is written only if its file is still absent after the pull, so it never replaces another. Git is the one shared coordination point.
 - The engine does not sign its commits, and neither the engine nor dfe-infra configures Argo CD's `sourceIntegrity` verification. Provenance rests on the `DFE-*` trailers, the audit log and the forge's branch protection.
 
 - Never write a field an in-cluster controller owns under self-heal. KEDA owns `replicas`, so a scale sets `keda.minReplicaCount` and `keda.maxReplicaCount`, never `replicaCount`. Declare `ignoreDifferences` for any dynamic field before self-heal is turned on.

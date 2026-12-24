@@ -11,6 +11,7 @@ The app under test is one replica. The other is a rule registry over a second cl
 writes in the gap between the app's check of a name and its commit or push.
 """
 
+import contextlib
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -25,9 +26,11 @@ from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitcrud.forge import ForgeError, PullRequest
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.hunts.deploy_repo import DeployRepoStore
+from dfe_engine.hunts.hunt_config_registry import HuntConfigRegistry
 from dfe_engine.hunts.rule_model import Rule
 from dfe_engine.hunts.rule_registry import RuleRegistry
 from tests.support.deploy_remote import seeded_remote
+from tests.support.held_callers import define_role
 from tests.support.present import present
 from tests.unit.test_api.test_hunts_review_routing import _HUNT, _rebind, _search
 
@@ -44,10 +47,14 @@ class _Forge:
 
     def __init__(self) -> None:
         self.open: list[str] = []
+        self.before_next: Callable[[str], Any] | None = None
 
     def open_pull_request(self, *, head: str, base: str, title: str, body: str) -> PullRequest:
+        before, self.before_next = self.before_next, None
+        if before is not None:
+            before(head)
         if head in self.open:
-            raise ForgeError("a pull request for this branch already exists", status=409)
+            raise ForgeError(f"A pull request already exists for acme:{head}.", status=422)
         self.open.append(head)
         return PullRequest(number=len(self.open), url=f"http://forge/{head}", branch=head)
 
@@ -203,6 +210,28 @@ class TestTwoReplicasCreateAtOnce:
 
         assert replicas.rules() == {"taken": ["a = 1"]}
 
+    @_POSTURES
+    def test_a_hunt_name_another_replica_took_first_is_refused(
+        self, client, admin_headers, replicas, once_checked, posture
+    ):
+        replicas.at(_SOLO)
+        get_rule_registry().save(_rule("taken", "a = 0"))
+        replicas.at(posture)
+        store = DeployRepoStore(replicas.other, "hunts", forge=replicas.forge, **posture)
+        theirs = {**_HUNT, "rules": ["taken"], "description": "theirs"}
+        once_checked(
+            lambda: HuntConfigRegistry(deploy_repo=store).save("nightly", theirs, create_only=True)
+        )
+
+        mine = {**_HUNT, "name": "nightly", "rules": ["taken"], "description": "mine"}
+        answer = client.post("/api/v1/hunts", json=mine, headers=admin_headers)
+
+        assert answer.status_code == 409, answer.text
+        assert "Hunt 'nightly' already exists" in answer.text
+        waiting = replicas.other.repo.review_branch_files("config/hunts")
+        kept = [change.content for change in waiting] or [store.text("nightly")]
+        assert [("theirs" in text, "mine" in text) for text in kept] == [(True, False)]
+
 
 class TestARepeatedSearchOnV2:
     @_POSTURES
@@ -217,6 +246,20 @@ class TestARepeatedSearchOnV2:
         assert [answer["id"] for answer in answers] == ["slow-search"] * 2
         assert "no new one was made" in answers[1]["warnings"][-1]
         assert changed.json()["id"] == "slow-search-2"
+
+    @_API
+    def test_a_rule_given_a_filter_since_is_another_rule(
+        self, client, admin_headers, replicas, api
+    ):
+        replicas.at(_SOLO)
+        url = f"{api}/from-hyperdx"
+        first = client.post(url, json=_search(), headers=admin_headers).json()["id"]
+        rules = get_rule_registry()
+        rules.save(rules.get(first).model_copy(update={"cel_filter": "count > 1"}))
+
+        again = client.post(url, json=_search(2), headers=admin_headers)
+
+        assert again.json()["id"] == f"{first}-2"
 
     def test_a_rule_the_other_api_saved_with_a_source_is_another_rule(
         self, client, admin_headers, replicas
@@ -281,7 +324,91 @@ class TestARepeatedWriteUnderReview:
         answer = self._send(client, admin_headers, api, "create", "severity = 'medium'")
 
         assert answer.status_code == 409
-        assert "'fresh' already exists on a review branch" in answer.text
+        assert f"'fresh' already exists on review branch {held.forge.open[0]}." in answer.text
+        assert len(held.forge.open) == 1
+
+    def test_a_later_account_with_the_authors_name_is_not_the_author(
+        self, client, admin_headers, held
+    ):
+        now, held.clock_ahead = held.clock_ahead, -60
+        self._send(client, admin_headers, "/api/v1/rules", "create")
+        held.clock_ahead = now
+
+        assert self._send(client, admin_headers, "/api/v1/rules", "create").status_code == 409
+
+    def test_a_name_a_squashed_branch_still_holds_names_the_branch(
+        self, client, admin_headers, held
+    ):
+        self._send(client, admin_headers, "/api/v1/rules", "create")
+        [branch] = held.forge.open
+        [change] = held.other.repo.review_branch_files("config/rules")
+        held.other.repo.publish({f"config/rules/{change.name}": change.content}, "squash")
+        RuleRegistry(deploy_repo=_rules_store(held.other, _SOLO)).delete("fresh")
+
+        answer = self._send(client, admin_headers, "/api/v1/rules", "create", "a = 1")
+
+        assert answer.status_code == 409
+        assert f"on review branch {branch}." in answer.text
+        assert "If that review was merged or closed, delete the branch" in answer.text
+
+    @pytest.mark.parametrize("name", ["fresh-", "-fresh"])
+    def test_a_repeat_of_a_name_with_a_dash_at_one_end_is_known(
+        self, client, admin_headers, held, name
+    ):
+        body = _body("/api/v1/rules", name)
+
+        answers = [client.post("/api/v1/rules", json=body, headers=admin_headers) for _ in range(2)]
+
+        assert [answer.status_code for answer in answers] == [201, 201], answers[1].text
+        assert len(held.forge.open) == 1
+
+    @_API
+    @pytest.mark.parametrize("why", ["the forge was down", "the PR was closed"])
+    def test_a_repeated_search_opens_the_pr_it_lacks(self, client, admin_headers, held, api, why):
+        def down(_branch: str) -> None:
+            raise ForgeError("timed out")
+
+        if why == "the forge was down":
+            held.forge.before_next = down
+        url = f"{api}/from-hyperdx"
+        with contextlib.suppress(ForgeError):
+            client.post(url, json=_search(), headers=admin_headers)
+        held.forge.open.clear()
+
+        again = client.post(url, json=_search(2), headers=admin_headers)
+
+        assert again.json()["id"] == "slow-search", again.text
+        [branch] = held.forge.open
+        assert again.headers["X-DFE-PR-Url"] == f"http://forge/{branch}"
+        assert "no new one was made" in again.json()["warnings"][-1]
+
+    def test_another_callers_repeated_search_opens_no_pr(
+        self, app, api_settings, client, admin_headers, held
+    ):
+        from tests.unit.test_api.test_hunts_review_routing import _caller_of
+
+        url = "/api/v1/rules/from-hyperdx"
+        first = client.post(url, json=_search(), headers=admin_headers).json()["id"]
+        held.forge.open.clear()
+        app.state.org_registry.create("ours", org_ids=["t-ours"])
+        define_role(app, "org_author", ["rule:*"], scoped=True)
+
+        again = _caller_of(app, api_settings, "someone", "ours").post(url, json=_search(2))
+
+        assert again.json()["id"] == first
+        assert held.forge.open == []
+
+    @pytest.mark.parametrize("verb", ["create", "update", "delete"])
+    def test_the_same_change_on_the_other_replica_opens_the_pr_first(
+        self, client, admin_headers, held, verb
+    ):
+        """It arrives after this replica's push and before its PR."""
+        held.forge.before_next = held.forge.open.append
+
+        answer = self._send(client, admin_headers, "/api/v1/rules", verb)
+
+        assert answer.is_success, answer.text
+        assert answer.headers["X-DFE-Review-Required"] == "true"
         assert len(held.forge.open) == 1
 
     @pytest.mark.parametrize("verb", ["create", "update", "delete"])
@@ -344,7 +471,6 @@ class TestARepeatedWriteUnderReview:
     def test_a_repeated_search_is_known_after_the_forge_merged_main_in(
         self, app, api_settings, client, held
     ):
-        from tests.support.held_callers import define_role
         from tests.unit.test_api.test_hunts_review_routing import _caller_of
 
         define_role(app, "org_author", ["rule:*"], scoped=True)

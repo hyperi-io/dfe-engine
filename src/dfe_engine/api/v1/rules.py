@@ -719,7 +719,7 @@ def _create_rule_from_sql(
         checked = service.check_reading(reading, saved.rule.rule_id, ask_clickhouse=False)
         _refuse_uncompilable(checked)
         _refuse_matches_everything(checked)
-        set_review_headers(response, review_required=saved.branch is not None, pr_url=None)
+        set_review_headers(response, review_required=saved.branch is not None, pr_url=saved.pr_url)
         return RuleFromHyperdxResponse(
             id=saved.rule.rule_id,
             display_name=saved.rule.name,
@@ -1007,6 +1007,7 @@ def _repeat_test(
         body.hunt_name or None,
         # A console save fills in the source a create may leave out.
         _resolved(body.source, parsed.source_table, sources) or None,
+        None,  # A search has no CEL filter.
     )
 
     def repeats(rule: Rule) -> bool:
@@ -1017,6 +1018,7 @@ def _repeat_test(
             rule.severity,
             rule.hunt_name or None,
             _resolved(rule.source, rule.source_table, sources) or None,
+            rule.cel_filter or None,
         )
         return bool(parsed.source_table) and stored == asked
 

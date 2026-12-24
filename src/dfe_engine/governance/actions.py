@@ -236,8 +236,6 @@ class InvokeResult:
     """
     branch: str | None = None
     """The review branch the write is on, None when it went to main."""
-    repeated: bool = False
-    """Whether that review was open for the same change already."""
 
 
 class ActionStore:
@@ -669,5 +667,4 @@ class ActionStore:
             diff=diff,
             documents=docs,
             branch=res.branch,
-            repeated=res.repeated,
         )

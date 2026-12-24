@@ -54,11 +54,17 @@ class UnsafePathError(ValueError):
 
 
 class ResourceExistsError(Exception):
-    """A create-only write found the resource there, on main or on an open review branch."""
+    """A create-only write found the resource there.
 
-    def __init__(self, cls_name: str, name: str) -> None:
+    Attributes:
+        name: The resource.
+        branch: The review branch that holds it, None when it is on main.
+    """
+
+    def __init__(self, cls_name: str, name: str, branch: str | None = None) -> None:
         super().__init__(f"{cls_name}/{name} already exists")
         self.name = name
+        self.branch = branch
 
 
 class ConcurrencyConflictError(Exception):
@@ -427,7 +433,7 @@ class GitCrud:
         except GitopsHeadMovedError as exc:
             raise self._conflict(cls_name, name) from exc
         except GitopsFileExistsError as exc:
-            raise ResourceExistsError(cls_name, name) from exc
+            raise ResourceExistsError(cls_name, name, exc.branch) from exc
 
     def put(
         self,

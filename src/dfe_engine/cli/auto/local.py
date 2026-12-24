@@ -57,6 +57,7 @@ from dfe_engine.gitcrud import (
     set_path,
 )
 from dfe_engine.gitcrud.commit_policy import (
+    SKIP_CI,
     CommitContext,
     CommitPolicyError,
     build_message,
@@ -176,7 +177,7 @@ def _break_glass_message(ctype: str, scope: str, summary: str, actor: str, reaso
         f"DFE-Actor: {_oneline(actor)}",
         f"DFE-Reason: {_oneline(reason)}",
     ]
-    return f"{BREAK_GLASS_PREFIX}{subject}\n\n" + "\n".join(trailers) + "\n\n[skip ci]"
+    return f"{BREAK_GLASS_PREFIX}{subject}\n\n" + "\n".join(trailers) + f"\n\n{SKIP_CI}"
 
 
 def _bg_message_for_class(

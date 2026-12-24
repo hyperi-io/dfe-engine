@@ -259,11 +259,13 @@ class GitopsFileExistsError(Exception):
 
     Attributes:
         path: The repo-relative path that is taken.
+        branch: The review branch that holds it, None when it is on main.
     """
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, branch: str | None = None) -> None:
         super().__init__(f"{path} is already in the deploy repo")
         self.path = path
+        self.branch = branch
 
 
 @dataclass
@@ -277,8 +279,6 @@ class PublishResult:
     # Set to the short-lived branch name when the commit was routed to a review
     # branch (PR mode) instead of the tracked branch. None => committed to main.
     branch: str | None = None
-    # ``branch`` is an open review that already carried this change, so nothing was pushed.
-    repeated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -408,6 +408,21 @@ def _holds_any(repo: Any, head: bytes, paths: Iterable[str]) -> str | None:
         if name.casefold() in held:
             return path
     return None
+
+
+def _is_ancestor(repo: Any, ancestor: bytes, head: bytes) -> bool:
+    """Whether *head*'s history holds *ancestor*, or is it, whatever times the commits carry.
+
+    dulwich's ``can_fast_forward`` looks at no commit older than *ancestor*, and so misses it
+    under one from a clock that runs behind. False where a commit is missing.
+    """
+    from dulwich.graph import find_merge_base
+    from dulwich.objects import ObjectID
+
+    try:
+        return ancestor in find_merge_base(repo, [ObjectID(ancestor), ObjectID(head)])
+    except KeyError:
+        return False
 
 
 def _in_history(repo: Any, tracked: bytes | None, heads: set[bytes]) -> set[bytes]:
@@ -1193,13 +1208,12 @@ class GitopsRepo:
         """Whether ``head``'s history holds ``ancestor`` (or is it).
 
         False for a commit this clone has never fetched: it cannot prove the history,
-        and every caller treats an unproven one as not held. dulwich's
-        ``can_fast_forward`` can miss a branch merged in the second it was committed.
+        and every caller treats an unproven one as not held.
         """
         from dulwich.repo import Repo
 
         with Repo(str(self._path)) as repo:
-            return bool(_in_history(repo, head, {ancestor}))
+            return _is_ancestor(repo, ancestor, head)
 
     def _take_head(self, remote: str) -> bool:
         """Reset onto ``remote`` and return whether this clone moved.
@@ -1281,8 +1295,6 @@ class GitopsRepo:
         """
         if remote_head is None:
             return False
-        from dulwich.graph import can_fast_forward
-        from dulwich.objects import ObjectID
         from dulwich.repo import Repo
 
         local = self.head_revision()
@@ -1290,7 +1302,7 @@ class GitopsRepo:
             return False
         if local is not None and not discard_local:
             with Repo(str(self._path)) as repo:
-                if not can_fast_forward(repo, ObjectID(local.encode()), ObjectID(remote_head)):
+                if not _is_ancestor(repo, local.encode(), remote_head):
                     raise GitopsDivergedError(self._branch, local, remote_head.decode())
         repo_path = str(self._path)
         porcelain.update_ref(repo_path, b"refs/heads/" + self._branch.encode(), remote_head)
@@ -1493,7 +1505,8 @@ class GitopsRepo:
           locally and remotely -- a reviewer merges the PR. This is how a
           production+team write is kept off main (see gitcrud/routing.py). Where an
           open branch for the same resource already carries this change, under the same
-          message, that branch is returned and nothing is pushed.
+          message, that branch is returned and nothing is pushed. Its commit carries no
+          skip marker, since a forge skips the checks of a PR whose head has one.
 
         ``expected_head`` makes the write conditional on that revision. A head that
         has moved off it, when the write fetches or after a refused push, raises
@@ -1509,6 +1522,10 @@ class GitopsRepo:
             GitopsHeadMovedError: The head moved off ``expected_head``.
             GitopsFileExistsError: ``create_only``, and the file is there.
         """
+        from ..gitcrud.commit_policy import review_message
+
+        if branch:
+            message = review_message(message)
         # The tree lock is taken inside for the local work only, so a read waits for
         # the commit and never for the fetch or the push.
         with self._write_outcome():
@@ -1679,10 +1696,10 @@ class GitopsRepo:
                 if not (same or taken) or self._descends(base.encode(), head):
                     continue
                 if not same:
-                    raise GitopsFileExistsError(cast("str", taken))
+                    raise GitopsFileExistsError(cast("str", taken), _branch_name(ref))
                 logger.info("This change is already in review", branch=_branch_name(ref))
                 return PublishResult(
-                    changed=True, commit_sha=head.decode(), branch=_branch_name(ref), repeated=True
+                    changed=True, commit_sha=head.decode(), branch=_branch_name(ref)
                 )
         return None
 
@@ -2055,7 +2072,7 @@ class GitopsRepo:
                 porcelain.branch_delete(str(self._path), branch)
                 beaten = there is not None and not self._descends(sha_str.encode(), there)
             if beaten:
-                raise GitopsFileExistsError(written[0]) from None
+                raise GitopsFileExistsError(written[0], branch) from None
             raise
 
     def _push_review_branch(self, sha_str: str, branch: str, written: list[str]) -> PublishResult:

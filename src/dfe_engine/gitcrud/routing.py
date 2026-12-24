@@ -248,7 +248,7 @@ def route_write(
     if not res.changed:
         # A no-op write (same value) -- nothing pushed, no PR to open.
         return WriteOutcome(changed=False)
-    branch, repeated = landed_on(res, asked)
+    branch = landed_on(res, asked)
     pr_url = None
     try:
         # Asked for an open review too, whose PR may have been closed or never opened.
@@ -256,7 +256,8 @@ def route_write(
             head=branch, base=gc.repo.branch, title=title, body=body
         ).url
     except ForgeError as exc:
-        if not (repeated and exc.exists):
+        # The same change on another replica may have opened it since this one's push.
+        if not exc.exists:
             raise
     logger.warning(
         "REVIEW REQUIRED: production+team governed write routed to a PR (not main)",
@@ -274,9 +275,9 @@ def route_write(
     )
 
 
-def landed_on(res: _Published, asked: str) -> tuple[str, bool]:
-    """The review branch a write is on, and whether it was open for the same change already."""
-    return getattr(res, "branch", None) or asked, getattr(res, "repeated", False)
+def landed_on(res: _Published, asked: str) -> str:
+    """The review branch a write is on: *asked*, or the one that carried the change already."""
+    return getattr(res, "branch", None) or asked
 
 
 @dataclass(frozen=True, slots=True)
@@ -354,7 +355,7 @@ class WritePosture:
         except ReviewRequiredError:
             asked = branch or pr_branch_name(rbac_class, resource, "")
             res = write(asked)
-            branch, _ = landed_on(res, asked)
+            branch = landed_on(res, asked)
             logger.warning(
                 "REVIEW REQUIRED: change committed to a branch; no forge to open a PR, "
                 "so it takes effect only once the branch is merged",

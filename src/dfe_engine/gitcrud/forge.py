@@ -17,6 +17,7 @@ bridge.
 """
 
 import base64
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, override
 from urllib.parse import quote, urlsplit
@@ -41,6 +42,10 @@ class PullRequest:
     branch: str
 
 
+# GitHub and Forgejo say "pull request already exists", GitLab "open merge request already exists".
+_PR_EXISTS = re.compile(r"(pull|merge) request already exists", re.IGNORECASE)
+
+
 class ForgeError(RuntimeError):
     """Raised when the forge refuses or fails to open the PR.
 
@@ -54,8 +59,11 @@ class ForgeError(RuntimeError):
 
     @property
     def exists(self) -> bool:
-        """Whether the forge refused a PR its branch has open: 422 on GitHub, 409 elsewhere."""
-        return self.status in (409, 422)
+        """Whether the forge refused a PR its branch has open: 422 on GitHub, 409 elsewhere.
+
+        Both statuses refuse a PR for other reasons too, so the text decides.
+        """
+        return self.status in (409, 422) and bool(_PR_EXISTS.search(str(self)))
 
 
 class ForgeProvider(Protocol):

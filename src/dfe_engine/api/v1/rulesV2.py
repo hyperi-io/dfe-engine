@@ -757,7 +757,7 @@ def _create_rule_from_sql(
             rule.where_clause == reading.parsed.where_clause
             and rule.severity == body.severity
             and (rule.description or "").strip() == (body.description or "").strip()
-            and not (rule.source_table or rule.source or rule.hunt_name)
+            and not (rule.source_table or rule.source or rule.hunt_name or rule.cel_filter)
         )
 
     saved = save_search_rule(
@@ -774,7 +774,7 @@ def _create_rule_from_sql(
         checked = service.check_reading(reading, saved.rule.rule_id, ask_clickhouse=False)
         _refuse_uncompilable(checked)
         _refuse_matches_everything(checked)
-        set_review_headers(response, review_required=saved.branch is not None, pr_url=None)
+        set_review_headers(response, review_required=saved.branch is not None, pr_url=saved.pr_url)
         return RuleV2FromHyperdxResponse(
             id=saved.rule.rule_id,
             display_name=saved.rule.name,

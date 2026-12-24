@@ -1,6 +1,7 @@
 """Real-git tests for GitopsRepo (dulwich, tempdirs -- no mocks)."""
 
 import io
+import random
 import shutil
 import socket
 import threading
@@ -457,30 +458,98 @@ def test_a_refused_ref_raises_instead_of_reporting_a_successful_push(tmp_path: P
         repo._raise_on_refused(result)
 
 
-def test_a_branch_merged_in_the_second_it_was_committed_reads_as_merged(tmp_path: Path) -> None:
-    # Commit ids settle the order within one second, so many merges cover each order.
+def _commit(git: Repo, message: str, when: int, *parents: ObjectID) -> ObjectID:
+    made = Commit()
+    made.tree, made.parents, made.message = Tree().id, list(parents), message.encode()
+    made.author = made.committer = b"t <t@t>"
+    made.author_time = made.commit_time = when
+    made.author_timezone = made.commit_timezone = 0
+    git.object_store.add_object(made)
+    return made.id
+
+
+@pytest.mark.parametrize("seconds", [0, 1, 100], ids=["one second", "two seconds", "skewed clocks"])
+def test_a_commit_is_in_a_history_whatever_the_clocks_said(tmp_path: Path, seconds: int) -> None:
+    """Merged, unmerged and unrelated commits, each stamped by a clock of its own."""
     work = tmp_path / "work"
     repo = GitopsRepo(local_path=str(work), repo_url="", branch="main", push=False)
     repo.ensure()
-    unmerged = []
+    dice = random.Random(1474)
+    wrong = []
     with Repo(str(work)) as git:
-        tree = Tree()
-        git.object_store.add_object(tree)
+        for graph in range(60):
+            histories: dict[ObjectID, set[ObjectID]] = {}
+            for number in range(9):
+                parents = dice.sample(
+                    list(histories), min(len(histories), dice.choice([0, 1, 1, 2]))
+                )
+                made = _commit(git, f"{graph}.{number}", 1000 + dice.randint(0, seconds), *parents)
+                histories[made] = {made}.union(*(histories[parent] for parent in parents))
+            head = made
+            wrong += [
+                (graph, commit in histories[head])
+                for commit in histories
+                if repo._descends(head, commit) != (commit in histories[head])
+            ]
+        assert not repo._descends(head, b"1" * 40)
 
-        def commit(message: str, when: int, *parents: ObjectID) -> ObjectID:
-            made = Commit()
-            made.tree, made.parents, made.message = tree.id, list(parents), message.encode()
-            made.author = made.committer = b"t <t@t>"
-            made.author_time = made.commit_time = when
-            made.author_timezone = made.commit_timezone = 0
-            git.object_store.add_object(made)
-            return made.id
+    assert wrong == []
 
-        for number in range(100):
-            base = commit(f"base {number}", 100)
-            branch = commit("second", 100, commit("first", 100, base))
-            head = commit("later", 101, commit("merge", 100, base, branch))
-            if not repo._descends(head, branch):
-                unmerged.append(number)
 
-    assert unmerged == []
+@pytest.fixture
+def two_clones(tmp_path: Path) -> tuple[GitopsRepo, GitopsRepo]:
+    remote, branch = _seeded_remote(tmp_path)
+    mine, theirs = (
+        GitopsRepo(local_path=str(tmp_path / name), repo_url=remote, branch=branch, push=True)
+        for name in ("mine", "theirs")
+    )
+    mine.ensure()
+    theirs.ensure()
+    return mine, theirs
+
+
+@pytest.mark.parametrize("ahead", [-90, 0, 2, 90])
+def test_local_commits_are_pushed_onto_a_head_another_clock_stamped(
+    two_clones: tuple[GitopsRepo, GitopsRepo], monkeypatch: pytest.MonkeyPatch, ahead: int
+) -> None:
+    mine, theirs = two_clones
+    now = time.time
+    monkeypatch.setattr(time, "time", lambda: now() + ahead)
+    theirs.publish({"theirs.yaml": "x: 1\n"}, message="theirs")
+    monkeypatch.setattr(time, "time", now)
+    mine.refresh()
+    offline = GitopsRepo(local_path=str(mine._path), branch=mine._branch, push=False)
+    offline.publish({"mine.yaml": "x: 1\n"}, message="break glass")
+
+    assert mine.push_local_commits().pushed
+
+    theirs.refresh()
+    assert (theirs._path / "mine.yaml").exists()
+
+
+@pytest.mark.parametrize("ahead", [-90, 0, 90])
+def test_a_push_that_landed_is_not_applied_over_the_writes_that_followed(
+    two_clones: tuple[GitopsRepo, GitopsRepo], monkeypatch: pytest.MonkeyPatch, ahead: int
+) -> None:
+    """The answer to the push is lost, and a replica with another clock writes twice on top."""
+    mine, theirs = two_clones
+    now, real_push = time.time, mine._push_refspec
+    landed: list[bytes] = []
+
+    def lost(refspec: bytes) -> None:
+        real_push(refspec)
+        if landed:
+            return
+        landed.append(refspec)
+        monkeypatch.setattr(time, "time", lambda: now() + ahead)
+        for value in (2, 3):
+            theirs.publish({"a.yaml": f"x: {value}\n"}, message=f"theirs {value}")
+        monkeypatch.setattr(time, "time", now)
+        raise GitopsRemoteError("connection reset")
+
+    monkeypatch.setattr(mine, "_push_refspec", lost)
+
+    mine.publish({"a.yaml": "x: 1\n"}, message="mine")
+
+    theirs.refresh()
+    assert (theirs._path / "a.yaml").read_text(encoding="utf-8") == "x: 3\n"

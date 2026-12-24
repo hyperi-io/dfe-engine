@@ -32,7 +32,7 @@ from dfe_engine.gitcrud.commit_policy import (
     message_actor,
 )
 from dfe_engine.gitcrud.engine import ResourceNotFoundError
-from dfe_engine.gitcrud.routing import WriteOutcome, WritePosture, branch_resource
+from dfe_engine.gitcrud.routing import WriteOutcome, WritePosture, branch_resource, pr_branch_name
 from dfe_engine.yaml_utils import yaml_load_string
 
 if TYPE_CHECKING:
@@ -126,6 +126,12 @@ class DeployRepoStore:
     def branch_resource(self, branch: str) -> str | None:
         """The resource of this class a review branch was opened for, by its name, or None."""
         return branch_resource(branch, self._rbac_class, self._cls_name)
+
+    def branch_name_of(self, name: str) -> str | None:
+        """What :meth:`branch_resource` gives for a branch opened for *name*."""
+        return self.branch_resource(
+            pr_branch_name(self._rbac_class, f"{self._cls_name}/{name}", "any")
+        )
 
     def pending(
         self,

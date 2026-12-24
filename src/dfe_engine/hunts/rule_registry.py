@@ -18,7 +18,6 @@ from scalo.config import DirectoryConfigStore
 from scalo.logger import logger
 
 from dfe_engine.gitcrud.engine import ResourceExistsError
-from dfe_engine.gitcrud.routing import branch_slug
 from dfe_engine.hunts.deploy_repo import read_mapping
 from dfe_engine.hunts.hunt_config_registry import (
     resolve_display_name,
@@ -88,7 +87,15 @@ class RuleNotFoundError(RuleRegistryError):
 
 
 class RuleExistsError(RuleRegistryError):
-    """A new rule's name is taken, on main or on a review branch not yet merged."""
+    """A new rule's name is taken.
+
+    Attributes:
+        branch: The review branch that holds it, None when it is on main.
+    """
+
+    def __init__(self, name: str, branch: str | None = None) -> None:
+        super().__init__(f"Rule '{name}' already exists")
+        self.branch = branch
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,7 +192,8 @@ class RuleRegistry:
         git records no close and the forge is not asked.
 
         Args:
-            could_be: Picks a rule by its file stem.
+            could_be: Picks a rule by its file stem, which a branch's name gives without the
+                dashes it ends in.
             where: The condition every *wanted* rule has. A file without it is not parsed.
             wanted: Picks the rules to return whole.
 
@@ -200,6 +208,9 @@ class RuleRegistry:
         slugs: set[str] = set()
         waiting: list[str] = []
 
+        def slug(name: str) -> str:
+            return (deploy.branch_name_of(name) or "").casefold()
+
         def reads(branch: str) -> bool:
             name = deploy.branch_resource(branch)
             if name is None or name.casefold() in stored or not could_be(name):
@@ -209,7 +220,7 @@ class RuleRegistry:
             return True
 
         def holds(name: str, read: Callable[[], str]) -> bool:
-            if branch_slug(name).casefold() not in slugs or not could_be(name):
+            if slug(name) not in slugs or not could_be(name):
                 return False
             text = read()
             rule = _readable(name, read_mapping(text)) if may_store(text, where) else None
@@ -224,7 +235,7 @@ class RuleRegistry:
                 committed_at=change.committed_at,
             )
             for change in deploy.pending(only=reads, holds=holds, unmerged=waiting.append)
-            if branch_slug(change.name).casefold() == named[change.branch].casefold()
+            if slug(change.name) == named[change.branch].casefold()
         }
         return [
             found.get(branch) or PendingRule(name=named[branch], branch=branch)
@@ -252,13 +263,13 @@ class RuleRegistry:
                     name, doc, actor=created_by or "engine", create_only=create_only
                 )
             except ResourceExistsError as exc:
-                raise RuleExistsError(f"Rule '{name}' already exists") from exc
+                raise RuleExistsError(name, exc.branch) from exc
             logger.info(f"Saved rule '{name}' -> deploy repo config/rules")
             return outcome
 
         store = self._require_store()
         if create_only and self.name_exists(name):
-            raise RuleExistsError(f"Rule '{name}' already exists")
+            raise RuleExistsError(name)
         yaml_path = rule_file(self._rules_directory, name, ".yaml")
         yaml_dump(doc, yaml_path)
         store._refresh_all()

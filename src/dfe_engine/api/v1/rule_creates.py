@@ -30,7 +30,7 @@ from dfe_engine.api.deps import (
     held_tenant_ids,
     is_action_allowed,
 )
-from dfe_engine.api.review import review_audit_detail
+from dfe_engine.api.review import name_taken, review_audit_detail
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.jit import API_KEY_SUBJECT_PREFIX
 from dfe_engine.auth.rbac_scopes import scopes_dict
@@ -59,13 +59,19 @@ class SavedRule:
         rule: The rule it made, or the one an earlier create of the same search made.
         repeated: Whether an earlier create made it.
         branch: The review branch a repeated rule waits on, None when it is on main.
-        outcome: Where a new rule was written, None off gitops and for a repeated one.
+        outcome: Where a new rule was written, or the review of the caller's repeated one.
+            None off gitops, and for any other repeated rule.
     """
 
     rule: Rule
     repeated: bool = False
     branch: str | None = None
     outcome: WriteOutcome | None = None
+
+    @property
+    def pr_url(self) -> str | None:
+        """The PR this create opened, None when it opened none."""
+        return self.outcome.pr_url if self.outcome else None
 
 
 def save_new_rule(
@@ -80,29 +86,35 @@ def save_new_rule(
     """
     try:
         return registry.save(rule, created_by=user.user_id, create_only=True)
-    except RuleExistsError:
-        pass
+    except RuleExistsError as exc:
+        taken = exc
     key = rule.rule_id.casefold()
     made = _caller_made_at(request, user.user_id)
     waiting = registry.pending_creates(
-        lambda name: name.casefold() == key,
+        lambda name: name.casefold() in (key, key.rstrip("-")),
         rule.where_clause,
         lambda held: held.model_copy(update={"created_at": rule.created_at}) == rule,
     )
     for pending in waiting:
-        if pending.rule is not None and _is_author(pending, user, made):
-            try:
-                return registry.save(pending.rule, created_by=user.user_id, create_only=True)
-            except RuleExistsError:
-                break
-    if waiting and not registry.name_exists(rule.rule_id):
-        raise ProblemError(
-            409,
-            f"Rule '{rule.rule_id}' already exists on a review branch. Merge that review, or "
-            "delete its branch to free the name",
-            code="conflict",
-        )
-    raise ProblemError(409, f"Rule '{rule.rule_id}' already exists", code="conflict")
+        outcome = _review_again(registry, pending, user, made)
+        if outcome is not None:
+            return outcome
+    raise name_taken("Rule", rule.rule_id, taken.branch)
+
+
+def _review_again(
+    registry: RuleReg, pending: PendingRule, user: CurrentUser, made: float
+) -> WriteOutcome | None:
+    """The review the caller's waiting rule is in, its PR opened again where it has none.
+
+    None for another author's rule, and for one that no longer waits.
+    """
+    if pending.rule is None or not _is_author(pending, user, made):
+        return None
+    try:
+        return registry.save(pending.rule, created_by=user.user_id, create_only=True)
+    except RuleExistsError:
+        return None
 
 
 def save_search_rule(
@@ -135,7 +147,8 @@ def save_search_rule(
     bases = _rule_id_bases(label)
     name = (label or "").strip()
     readable = is_action_allowed(request, user, scopes_dict["rule_read"])
-    may_tell = _telling_test(hunts, request, user) if readable else None
+    made = _caller_made_at(request, user.user_id)
+    may_tell = _telling_test(hunts, request, user, made) if readable else None
 
     def is_repeat(rule: Rule) -> bool:
         # A stored label is read back without its outer spaces.
@@ -150,8 +163,12 @@ def save_search_rule(
         stored = _rules_named(registry, bases, where)
         repeat = _repeated_rule(stored, pending, bases, is_repeat, may_tell) if may_tell else None
         if repeat is not None:
-            logger.info("Create from a search repeated a rule", rule_id=repeat.rule.rule_id)
-            return repeat
+            rule, held = repeat
+            logger.info("Create from a search repeated a rule", rule_id=rule.rule_id)
+            if held is None:
+                return SavedRule(rule, repeated=True)
+            outcome = _review_again(registry, held, user, made)
+            return SavedRule(rule, repeated=True, branch=held.branch, outcome=outcome)
         waiting = {held.name for held in pending}
         if hunts is not None:
             # A hunt in review would run whichever rule holds the name once it merged.
@@ -170,7 +187,7 @@ def save_search_rule(
 
 
 def _telling_test(
-    hunts: Any, request: Request, user: CurrentUser
+    hunts: Any, request: Request, user: CurrentUser, made: float
 ) -> Callable[[Rule, PendingRule | None], bool]:
     """Whether a caller may be told of a rule, and of what it waits on, None when it is on main.
 
@@ -179,7 +196,6 @@ def _telling_test(
     rule's author is told of it.
     """
     held = held_tenant_ids(request, user, scopes_dict["rule_read"])
-    made = _caller_made_at(request, user.user_id)
 
     def may_tell(rule: Rule, pending: PendingRule | None) -> bool:
         own = rule.hunt_name
@@ -247,18 +263,18 @@ def _repeated_rule(
     bases: Sequence[str],
     repeats: Callable[[Rule], bool],
     may_tell: Callable[[Rule, PendingRule | None], bool],
-) -> SavedRule | None:
-    """The rule *repeats* and *may_tell* accept, or None.
+) -> tuple[Rule, PendingRule | None] | None:
+    """The rule *repeats* and *may_tell* accept, and what it waits on, or None.
 
     The *stored* rules on main come before *pending*, which hold only those *repeats*
     accepted, and a lower number comes first.
     """
     for rule in stored:
         if repeats(rule) and may_tell(rule, None):
-            return SavedRule(rule, repeated=True)
+            return rule, None
     for held in sorted(pending, key=lambda rule: _id_number(rule.name, bases) or 0):
         if held.rule is not None and may_tell(held.rule, held):
-            return SavedRule(held.rule, repeated=True, branch=held.branch)
+            return held.rule, held
     return None
 
 

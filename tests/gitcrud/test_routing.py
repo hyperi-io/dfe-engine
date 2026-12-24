@@ -17,11 +17,17 @@ covered in test_forge.py.
 
 import pytest
 from dulwich import porcelain
+from dulwich.objects import Commit
 from dulwich.refs import Ref
 from dulwich.repo import Repo
 
 from dfe_engine.gitcrud import GitCrud, ResourceNotFoundError, default_registry
-from dfe_engine.gitcrud.commit_policy import ResourceNameError
+from dfe_engine.gitcrud.commit_policy import (
+    CommitContext,
+    ResourceNameError,
+    build_message,
+    message_actor,
+)
 from dfe_engine.gitcrud.forge import ForgeError, PullRequest
 from dfe_engine.gitcrud.routing import MergedReview, ReviewRequiredError, route_write
 from dfe_engine.gitops.repo import GitopsRepo
@@ -140,6 +146,27 @@ def test_prod_team_routes_to_review_pr(wired):
     assert _remote_main(bare) == main_before
     # the review branch really was pushed to the remote
     assert f"refs/heads/{outcome.branch}" in _remote_refs(bare)
+
+
+@pytest.mark.parametrize(
+    ("mode", "marked"), [("solo", True), ("team", False)], ids=["main", "review branch"]
+)
+def test_only_a_commit_made_to_main_skips_the_checks(wired, mode, marked):
+    gc, bare = wired
+    message = build_message(CommitContext("cfg", "receiver-default", "set", actor="alice"))
+
+    def write(branch):
+        return gc.put("helmvars", "receiver-default", {"a": 1}, "alice", message, branch=branch)
+
+    outcome = _held_write(gc, _RecordingForge(), write, mode=mode)
+
+    with Repo(str(bare)) as remote:
+        head = remote.refs[Ref(f"refs/heads/{outcome.branch or 'main'}".encode())]
+        commit = remote[head]
+    assert isinstance(commit, Commit)
+    written = commit.message.decode()
+    assert ("[skip ci]" in written) is marked
+    assert message_actor(written) == "alice"
 
 
 def test_prod_team_refused_without_forge(wired):
@@ -275,16 +302,15 @@ def test_a_merged_review_names_itself_in_one_trailer():
 
 
 class _OnePerBranchForge(_RecordingForge):
-    """Answers *status* to a second PR for a branch."""
+    """Answers a second PR for a branch as GitHub does, or with *status*."""
 
     def __init__(self, status: int = 422) -> None:
         super().__init__()
         self._status = status
-        self.closed = False
 
     def open_pull_request(self, *, head, base, title, body) -> PullRequest:
-        if self.closed or head in [call["head"] for call in self.calls]:
-            raise ForgeError("refused", status=self._status)
+        if head in [call["head"] for call in self.calls]:
+            raise ForgeError(f"A pull request already exists for acme:{head}.", status=self._status)
         return super().open_pull_request(head=head, base=base, title=title, body=body)
 
 
@@ -297,12 +323,12 @@ def _invoke_action(gc: GitCrud):
     return lambda branch: store.invoke("scale", "alice", branch=branch)
 
 
-def _held_write(gc: GitCrud, forge: _RecordingForge, write):
+def _held_write(gc: GitCrud, forge: _RecordingForge, write, mode: str = "team"):
     return route_write(
         gc=gc,
         forge=forge,
         environment="production",
-        mode="team",
+        mode=mode,
         rbac_class="helmvars",
         resource="helmvars/receiver-default",
         actor="alice",
@@ -324,10 +350,35 @@ def test_a_held_write_sent_again_answers_with_its_open_review(wired, made):
     assert [ref for ref in _remote_refs(bare) if "/dfe/" in ref] == [f"refs/heads/{first.branch}"]
 
 
-def test_a_forge_that_refuses_a_first_pr_is_an_error(wired):
+def test_a_pr_another_replica_opened_first_is_the_review(wired):
     gc, _ = wired
     forge = _OnePerBranchForge()
-    forge.closed = True
+    write = _set_helm(gc, 10)
+
+    def raced(branch):
+        made = write(branch)
+        forge.open_pull_request(head=branch, base="main", title="t", body="b")
+        return made
+
+    outcome = _held_write(gc, forge, raced)
+
+    assert (outcome.review_required, outcome.pr_url) == (True, None)
+    assert outcome.branch == forge.calls[0]["head"]
+
+
+@pytest.mark.parametrize("sent", [1, 2])
+def test_a_forge_that_refuses_a_pr_for_another_reason_is_an_error(wired, sent):
+    gc, _ = wired
+
+    class _NoCommits(_RecordingForge):
+        def open_pull_request(self, *, head, base, title, body) -> PullRequest:
+            if len(self.calls) == sent - 1:
+                raise ForgeError(f"No commits between {base} and {head}", status=422)
+            return super().open_pull_request(head=head, base=base, title=title, body=body)
+
+    forge = _NoCommits()
+    for _ in range(sent - 1):
+        _held_write(gc, forge, _set_helm(gc, 10))
 
     with pytest.raises(ForgeError):
         _held_write(gc, forge, _set_helm(gc, 10))

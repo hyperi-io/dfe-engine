@@ -304,7 +304,7 @@ def _route(
     except ReviewRequiredError:
         asked = pr_branch_name(_RBAC_CLASS, resource, request_id)
         res = write(asked)
-        branch, _ = landed_on(res, asked)
+        branch = landed_on(res, asked)
         logger.warning(
             "REVIEW REQUIRED: account change committed to a branch; no forge to open a PR",
             actor=actor,
