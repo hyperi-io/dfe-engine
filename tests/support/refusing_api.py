@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-from tests.support.loopback import stop_server
+from tests.support.loopback import serve_tls, stop_server
 
 
 def _handler_for(*, api: LocalRefusingApi) -> type[BaseHTTPRequestHandler]:
@@ -68,7 +68,7 @@ class LocalRefusingApi:
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), _handler_for(api=self))
         self._scheme = "https" if tls else "http"
         if tls:
-            self._server.socket = tls.wrap_socket(self._server.socket, server_side=True)
+            serve_tls(self._server, tls)
         self._thread = threading.Thread(daemon=True, target=self._server.serve_forever)
 
     @property

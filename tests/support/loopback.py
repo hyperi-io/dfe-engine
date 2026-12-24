@@ -15,6 +15,7 @@ when it cannot.
 
 import contextlib
 import socket
+import ssl
 import struct
 import threading
 from collections.abc import Callable
@@ -163,6 +164,17 @@ class CountingListener:
         with self._lock:
             for conn in self._held:
                 conn.close()
+
+
+def serve_tls(server: TCPServer, context: ssl.SSLContext) -> None:
+    """Put ``server``'s listener behind TLS, each handshake on its connection's own thread.
+
+    A handshake in ``accept()`` holds the ``serve_forever`` loop for as long as a client
+    that connected says nothing.
+    """
+    server.socket = context.wrap_socket(
+        server.socket, server_side=True, do_handshake_on_connect=False
+    )
 
 
 def stop_server(
