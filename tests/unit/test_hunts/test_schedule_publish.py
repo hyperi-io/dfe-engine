@@ -93,12 +93,14 @@ def held() -> Iterator[_HeldClickHouse]:
     clickhouse.release.set()
 
 
-def _schedule(tmp_path: Path, client, *, poll: float = 60) -> StoredHuntSchedule:
+def _schedule(
+    tmp_path: Path, client, *, poll: float = 60, budget: float = 10
+) -> StoredHuntSchedule:
     (tmp_path / "hunts").mkdir()
     return StoredHuntSchedule(
         DFESettings(
             env="test",
-            clickhouse=ClickHouseSettings(interactive_budget_seconds=10),
+            clickhouse=ClickHouseSettings(interactive_budget_seconds=budget),
             hunts=HuntsSettings(runner_poll_seconds=poll),
         ),
         client=client,
@@ -154,6 +156,49 @@ def test_close_waits_for_the_attempt_in_flight_and_starts_no_retry(tmp_path, hel
 
     assert waited
     assert not held.asked.acquire(timeout=0.2)
+
+
+def test_close_gives_an_attempt_and_the_change_behind_it_a_budget_each(tmp_path, held):
+    schedule = _schedule(tmp_path, held, budget=1)
+    schedule.publish(tmp_path / "hunts")
+    assert held.asked.acquire(timeout=10)
+    schedule.publish(tmp_path / "hunts")
+
+    closing = threading.Thread(target=schedule.close)
+    closing.start()
+    closing.join(1.5)
+    waited = closing.is_alive()
+    held.release.set()
+    closing.join(10)
+
+    assert waited
+    assert len(held.attempts) == 2
+
+
+def test_the_hunts_load_with_the_tree_held_and_the_schedule_is_written_without_it(
+    tmp_path, monkeypatch
+):
+    tree, held_during = threading.Lock(), {}
+
+    class Client:
+        def query(self, _sql):
+            pass
+
+    monkeypatch.setattr(
+        "dfe_engine.hunts.schedule_publish.load_specs",
+        lambda *_args, **_kwargs: held_during.setdefault("load", tree.locked()) and {},
+    )
+    monkeypatch.setattr(
+        "dfe_engine.hunts.schedule_publish.publish_hunt_schedule",
+        lambda *_args: held_during.setdefault("write", tree.locked()),
+    )
+    schedule = StoredHuntSchedule(
+        DFESettings(env="test"), client=Client, rules_dir=tmp_path, reading=lambda: tree
+    )
+
+    schedule._run(tmp_path)
+
+    assert held_during == {"load": True, "write": False}
 
 
 def test_an_outage_is_logged_when_it_starts_and_when_it_ends(tmp_path, monkeypatch, audit_events):

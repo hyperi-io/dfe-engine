@@ -15,6 +15,7 @@ changes, so the engine API publishes it after every hunt change too. Both go thr
 
 import threading
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -112,14 +113,21 @@ class StoredHuntSchedule:
         settings: The engine settings.
         client: Returns the ClickHouse client a publish runs on, called once per publish.
         rules_dir: The directory the hunts' rule files are read from.
+        reading: Holds the deploy repo's tree still while the hunt files load.
     """
 
     def __init__(
-        self, settings: DFESettings, *, client: Callable[[], Any], rules_dir: str | Path
+        self,
+        settings: DFESettings,
+        *,
+        client: Callable[[], Any],
+        rules_dir: str | Path,
+        reading: Callable[[], AbstractContextManager[object]] = nullcontext,
     ) -> None:
         self._settings = settings
         self._client = client
         self._rules_dir = rules_dir
+        self._reading = reading
         self._turn = threading.Lock()
         self._timer_guard = threading.Lock()
         self._next: threading.Timer | None = None
@@ -137,17 +145,18 @@ class StoredHuntSchedule:
     def close(self) -> None:
         """Take no more, publish a change still waiting its turn, and wait for the attempt in flight.
 
-        The wait is one ClickHouse budget, ``clickhouse.interactive_budget_seconds``.
+        The wait is two ClickHouse budgets (``clickhouse.interactive_budget_seconds``),
+        one for an attempt in flight and one for the change waiting behind it.
         """
         with self._timer_guard:
             self._closed = True
             if self._next is not None and not self._next_is_change:
                 self._next.cancel()
             waiting = self._next if self._next_is_change else None
-        budget = self._settings.clickhouse.interactive_budget_seconds
+        wait = 2 * self._settings.clickhouse.interactive_budget_seconds
         if waiting is not None:
-            waiting.join(timeout=budget)
-        elif self._turn.acquire(timeout=budget):
+            waiting.join(timeout=wait)
+        elif self._turn.acquire(timeout=wait):
             self._turn.release()
 
     def _try(self, hunt_dir: Path) -> bool:
@@ -159,9 +168,10 @@ class StoredHuntSchedule:
             client = self._client()
             # Loading asks ClickHouse again for each CEL rule, so a down server ends the try here.
             client.query("SELECT 1")
-            specs = load_specs(
-                hunt_dir, **spec_sources(self._settings, db, self._rules_dir, client)
-            )
+            with self._reading():
+                specs = load_specs(
+                    hunt_dir, **spec_sources(self._settings, db, self._rules_dir, client)
+                )
             publish_hunt_schedule(client, db, specs, self._settings)
         except Exception as exc:  # the hunt change has already been saved, so this cannot fail it
             if not self._failing:
