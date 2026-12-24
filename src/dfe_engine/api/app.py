@@ -1003,9 +1003,8 @@ def create_app(
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
-        # A browser hides every other response header from a cross-origin
-        # caller, and If-Match writes need the ETag the read returned.
-        expose_headers=["ETag"],
+        # A browser hides every other response header from a cross-origin caller.
+        expose_headers=["ETag", "Retry-After", "X-DFE-Review-Required", "X-DFE-PR-Url"],
     )
 
     # Session cookie for the OIDC relying-party flow: Authlib's starlette client
