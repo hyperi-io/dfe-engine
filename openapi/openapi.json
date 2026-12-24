@@ -13717,7 +13717,7 @@
           "Rules"
         ],
         "summary": "Create Rule From Search",
-        "description": "Create a hunt rule from the SQL a Search view renders to.\n\nWraps the create pipeline with ``source_type='hyperdx'`` and auto-derives a\nunique rule id from the saved-search name, so the caller need not supply one.\nA view whose SQL the hunt runner could not compile, or that matches every\nevent, is refused with 422. RBAC: ``rule:write`` (data_analyst) --\n``org_viewer`` has neither this grant nor the UI button.\n``POST /rules/from-hyperdx/validate`` runs the same checks and writes nothing.",
+        "description": "Create a hunt rule from the SQL a Search view renders to.\n\nWraps the create pipeline with ``source_type='hyperdx'`` and auto-derives a\nunique rule id from the saved-search name, so the caller need not supply one.\nA view whose SQL the hunt runner could not compile, or that matches every\nevent, is refused with 422. RBAC: ``rule:write`` (data_analyst) --\n``org_viewer`` has neither this grant nor the UI button.\n``POST /rules/from-hyperdx/validate`` runs the same checks and writes nothing.\n\nA create is safe to send again. Where a rule the caller may read already has this\nsaved-search name, table, condition, severity, hunt and source, that rule comes back\nas it stands, with 201 and nothing written, and a warning that its alert volume was not\nmeasured again. A difference in any of them makes a new rule. In production+team a rule\nwaiting on a review branch counts too, and ``X-DFE-Review-Required`` is set for it.",
         "operationId": "rules.from-hyperdx",
         "requestBody": {
           "content": {

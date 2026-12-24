@@ -18,7 +18,7 @@ import pytest
 from clickhouse_connect.driver.exceptions import ClickHouseError
 from sqlglot.tokens import TokenType
 
-from dfe_engine.clickhouse.errors import unknown_identifier
+from dfe_engine.clickhouse.errors import parse_code, unknown_identifier
 from dfe_engine.clickhouse.function_guard import tokenize
 from dfe_engine.hunts import rule_creation_service
 from dfe_engine.hunts.hunt_output import matching_rows, tenant_condition
@@ -133,6 +133,157 @@ def test_a_condition_clickhouse_cannot_plan_is_refused(
             f"ClickHouse cannot plan this rule against {events_table}.events"
         )
         assert "for url" not in errors[0].message
+
+
+@pytest.fixture
+def indexed_table(ch_client, events_table):
+    """``indexed``, with a row and each type of skip index a source's table carries."""
+    ch_client.command(
+        f"CREATE TABLE `{events_table}`.`indexed` (host String, port UInt32, kind String, "
+        "msg String, _json JSON, "
+        "INDEX host_bloom host TYPE bloom_filter GRANULARITY 1, "
+        "INDEX port_minmax port TYPE minmax GRANULARITY 1, "
+        "INDEX kind_set kind TYPE set(0) GRANULARITY 1, "
+        "INDEX msg_text msg TYPE text(tokenizer = 'splitByNonAlpha') GRANULARITY 1"
+        ") ENGINE = MergeTree ORDER BY tuple()"
+    )
+    ch_client.command(
+        f"INSERT INTO `{events_table}`.`indexed` (host, port, kind, msg, _json) "
+        "VALUES ('a', 1, 'k', 'a message', '{\"a\": 1}')"
+    )
+    return f"{events_table}.indexed"
+
+
+def _plan_codes(ch_client, table, condition) -> tuple[int | None, int | None]:
+    """ClickHouse's error code for a plan with every index, and for one without skip indexes."""
+    codes = []
+    for settings in ({}, {"use_skip_indexes": 0}):
+        try:
+            ch_client.command(
+                f"EXPLAIN PLAN SELECT 1 FROM {table} WHERE {condition}", settings=settings
+            )
+        except ClickHouseError as exc:
+            codes.append(parse_code(exc))
+        else:
+            codes.append(None)
+    return codes[0], codes[1]
+
+
+# Mistakes an index could be the first to notice: a value its type can't hold, a pattern it can't
+# read, a token it would split.
+_MISTAKES = r"""
+hasAllTokens(msg, [1])
+hasAnyTokens(msg, 'a b')
+hasAnyTokens(msg, ['a b'])
+hasToken(msg, '')
+hasToken(msg, 'a b')
+hasToken(msg, 1)
+hasToken(host, 'a b')
+hasPhrase(msg, 1)
+kind IN (toUInt8(300))
+kind IN (1, 2)
+kind IN (1, tuple(2))
+port IN ('x')
+port IN (1, 'a')
+port = '1'
+port = -1
+port = 1.5
+port > 'x'
+port BETWEEN 'a' AND 'b'
+match(msg, '(')
+match(host, '[')
+msg LIKE 'a\\'
+host LIKE 'a\\'
+startsWith(msg, 1)
+multiSearchAny(host, ['a', 1])
+host = toFixedString('a', 1)
+host = [1]
+host IN (['a'])
+host IN (NULL)
+host = NULL
+has([1], host)
+has(['a'], port)
+mapContains(host, 'a')
+host.a = 1
+_json.a > 'x'
+toDate('2026-13-45') = today()
+toUInt8('x') = port
+port / 0 = 1
+intDiv(1, 0) = port
+throwIf(1) = port
+length(port) = 1
+host + 1 = 2
+isIPAddressInRange(host, 'bad')
+toIPv4('bad') = host
+cast(host AS NoType) = 1
+sum(port) = 1
+arrayExists(x -> x = 1, [host])
+(host, port) IN (('a', 'b'))
+(host, port) = ('a', 'b')
+host = 'a' OR port = 'b'
+NOT host
+extractAll(msg, '(') = []
+""".split("\n")
+
+
+def test_no_mistake_is_seen_by_only_one_of_the_two_plans(ch_client, indexed_table):
+    codes = {
+        condition: _plan_codes(ch_client, indexed_table, condition)
+        for condition in _MISTAKES
+        if condition
+    }
+
+    assert {condition: pair for condition, pair in codes.items() if pair[0] != pair[1]} == {}
+    assert len({pair[0] for pair in codes.values()}) > 5
+
+
+@pytest.mark.parametrize(
+    ("condition", "code"),
+    [
+        pytest.param("host = 'a' AND port > 1 AND hasToken(msg, 'message')", None, id="valid"),
+        pytest.param("nope = 1", 47, id="unknown_column"),
+        pytest.param("host = 'a' AND nope.b = 1", 47, id="unknown_column_beside_an_index"),
+        pytest.param("host = 1", 386, id="string_against_number"),
+        pytest.param("port = 'a'", 53, id="number_against_text"),
+        pytest.param("lower(port) = 'a'", 43, id="wrong_argument_type"),
+        pytest.param("lower(host, host) = 'x'", 42, id="wrong_argument_count"),
+        pytest.param("noSuchFunction(host) = 1", 46, id="unknown_function"),
+        pytest.param("hasAnyTokens(port, ['a'])", 43, id="text_search_on_a_number"),
+        pytest.param("host", 59, id="not_a_condition"),
+    ],
+)
+def test_a_plan_without_skip_indexes_refuses_what_a_full_plan_does(
+    ch_client, no_sqlglot, indexed_table, condition, code
+):
+    codes = _plan_codes(ch_client, indexed_table, condition)
+
+    errors = RuleCreationService(ch_client=ch_client).validate_sql(
+        f"SELECT * FROM {indexed_table} WHERE {condition}"
+    )
+
+    assert codes == (code, code)
+    assert bool(errors) is (code in rule_creation_service._SQL_REFUSALS), errors
+
+
+def test_the_plan_check_leaves_skip_indexes_out(ch_client, indexed_table):
+    sent = []
+
+    class Recording:
+        def command(self, cmd, *args, settings=None, **kwargs):
+            sent.append((cmd, settings))
+            return ch_client.command(cmd, *args, settings=settings, **kwargs)
+
+        def query(self, query, *args, **kwargs):
+            return ch_client.query(query, *args, **kwargs)
+
+    RuleCreationService(ch_client=Recording()).validate_sql(
+        f"SELECT * FROM {indexed_table} WHERE host = 'a'"
+    )
+
+    [(plan, settings)] = [one for one in sent if one[0].startswith("EXPLAIN PLAN")]
+    with_indexes = plan.replace("EXPLAIN PLAN", "EXPLAIN PLAN indexes = 1", 1)
+    assert "host_bloom" in str(ch_client.command(with_indexes))
+    assert "host_bloom" not in str(ch_client.command(with_indexes, settings=settings))
 
 
 def test_a_run_naming_an_unknown_column_fails_with_a_name_the_mapping_reads(

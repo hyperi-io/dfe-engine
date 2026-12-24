@@ -25,6 +25,7 @@ from dfe_engine.hunts.deploy_repo import DeployRepoStore
 from dfe_engine.hunts.hunt_config_registry import HuntConfigRegistry
 from dfe_engine.hunts.spec_loader import load_specs
 from dfe_engine.yaml_utils import yaml_load
+from tests.support.unreadable_yaml import UNREADABLE
 
 pytestmark = pytest.mark.usefixtures("certutil_rule")
 
@@ -405,6 +406,19 @@ class TestATenantIdAHuntStillReadsForAnotherOrg:
             (["acme-1"], True),
             (["acme-2"], False),
         ]
+
+    @pytest.mark.parametrize("text", UNREADABLE.values(), ids=UNREADABLE)
+    def test_a_review_file_no_runner_could_load_holds_no_id(
+        self, client, admin_headers, deploy_repo, orgs, text
+    ):
+        _under_review(client, admin_headers, deploy_repo)
+        deploy_repo.repo.publish({"config/hunts/bad.yaml": text}, "r", branch="dfe/hunt/by-hand/1")
+
+        resp = client.post(
+            ORGS, json={"name": "newcorp", "org_ids": ["newcorp-1"]}, headers=admin_headers
+        )
+
+        assert resp.status_code == 201, resp.text
 
     def test_an_id_no_hunt_reads_is_free_while_a_review_waits(
         self, client, admin_headers, deploy_repo, orgs

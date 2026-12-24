@@ -25,11 +25,9 @@ their DirectoryConfigStore over the shared config volume the docker runner reads
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-from ruamel.yaml import YAMLError
-
 from dfe_engine.gitcrud.commit_policy import CommitContext, CommitPolicyError, build_message
 from dfe_engine.gitcrud.engine import ResourceNotFoundError
-from dfe_engine.gitcrud.routing import WriteOutcome, WritePosture
+from dfe_engine.gitcrud.routing import WriteOutcome, WritePosture, branch_resource
 from dfe_engine.yaml_utils import yaml_load_string
 
 if TYPE_CHECKING:
@@ -61,7 +59,7 @@ def _mapping(raw: str | None) -> dict[str, Any]:
         return {}
     try:
         doc = yaml_load_string(raw)
-    except YAMLError:  # an unparsable hunt is one the runner refuses, so it holds no ids
+    except Exception:  # ruamel raises what a bad value does, and the runner refuses the file too
         return {}
     return doc if isinstance(doc, dict) else {}
 
@@ -87,6 +85,11 @@ class DeployRepoStore:
         """Working-tree path of the class's directory in the deploy repo."""
         return self._crud.repo_path / self._crud.resource_class(self._cls_name).directory
 
+    @property
+    def holds_for_review(self) -> bool:
+        """Whether a write goes to a review branch rather than main."""
+        return self._posture.holds_for_review
+
     def names(self) -> list[str]:
         """Stored resource names (file stems), which are the runner's identities."""
         return self._crud.list(self._cls_name)
@@ -102,29 +105,45 @@ class DeployRepoStore:
         except ResourceNotFoundError, CommitPolicyError:
             return None
 
-    def pending(self, *, bound: Literal["read", "write"] = "write") -> list[PendingDoc]:
+    def branch_resource(self, branch: str) -> str | None:
+        """The resource of this class a review branch was opened for, by its name, or None."""
+        return branch_resource(branch, self._rbac_class, self._cls_name)
+
+    def pending(
+        self,
+        *,
+        bound: Literal["read", "write"] = "write",
+        only: Callable[[str], bool] | None = None,
+        holds: Callable[[str, Callable[[], dict[str, Any]]], bool] = lambda _name, _read: True,
+    ) -> list[PendingDoc]:
         """Each doc a review branch not yet merged changes, beside its merge-base doc.
 
         Args:
             bound: How the fetch waits on the forge (``GitopsRepo.review_branch_files``).
+            only: Picks the branches to read by name. None reads every one.
+            holds: Picks the docs to list by name and a call that reads one, before their
+                branch's history is walked.
 
         Raises:
             GitopsRemoteError: The deploy repo's review branches could not be fetched.
         """
         cls = self._crud.resource_class(self._cls_name)
-        docs = []
-        for change in self._crud.repo.review_branch_files(cls.directory, bound=bound):
-            if not change.name.endswith(cls.suffix):
-                continue
-            docs.append(
-                PendingDoc(
-                    branch=change.branch,
-                    name=change.name.removesuffix(cls.suffix),
-                    doc=_mapping(change.content),
-                    base=_mapping(change.base_content),
-                )
+
+        def listed(file: str, read: Callable[[], str]) -> bool:
+            name = file.removesuffix(cls.suffix)
+            return name != file and holds(name, lambda: _mapping(read()))
+
+        return [
+            PendingDoc(
+                branch=change.branch,
+                name=change.name.removesuffix(cls.suffix),
+                doc=_mapping(change.content),
+                base=_mapping(change.base_content),
             )
-        return docs
+            for change in self._crud.repo.review_branch_files(
+                cls.directory, bound=bound, only=only, holds=listed
+            )
+        ]
 
     def put(self, name: str, doc: dict[str, Any], *, actor: str) -> WriteOutcome:
         """Write one doc verbatim and commit it, routed by posture.
