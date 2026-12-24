@@ -10,7 +10,9 @@ from pathlib import Path
 
 import pytest
 from dulwich import porcelain
+from dulwich.objects import Commit, ObjectID, Tree
 from dulwich.refs import Ref
+from dulwich.repo import Repo
 
 from dfe_engine.gitops import repo as repo_module
 from dfe_engine.gitops.repo import GitopsRemoteError, GitopsRepo, PublishResult
@@ -453,3 +455,32 @@ def test_a_refused_ref_raises_instead_of_reporting_a_successful_push(tmp_path: P
 
     with pytest.raises(GitopsRemoteError, match="refused"):
         repo._raise_on_refused(result)
+
+
+def test_a_branch_merged_in_the_second_it_was_committed_reads_as_merged(tmp_path: Path) -> None:
+    # Commit ids settle the order within one second, so many merges cover each order.
+    work = tmp_path / "work"
+    repo = GitopsRepo(local_path=str(work), repo_url="", branch="main", push=False)
+    repo.ensure()
+    unmerged = []
+    with Repo(str(work)) as git:
+        tree = Tree()
+        git.object_store.add_object(tree)
+
+        def commit(message: str, when: int, *parents: ObjectID) -> ObjectID:
+            made = Commit()
+            made.tree, made.parents, made.message = tree.id, list(parents), message.encode()
+            made.author = made.committer = b"t <t@t>"
+            made.author_time = made.commit_time = when
+            made.author_timezone = made.commit_timezone = 0
+            git.object_store.add_object(made)
+            return made.id
+
+        for number in range(100):
+            base = commit(f"base {number}", 100)
+            branch = commit("second", 100, commit("first", 100, base))
+            head = commit("later", 101, commit("merge", 100, base, branch))
+            if not repo._descends(head, branch):
+                unmerged.append(number)
+
+    assert unmerged == []

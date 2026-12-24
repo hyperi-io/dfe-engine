@@ -1193,17 +1193,13 @@ class GitopsRepo:
         """Whether ``head``'s history holds ``ancestor`` (or is it).
 
         False for a commit this clone has never fetched: it cannot prove the history,
-        and every caller treats an unproven one as not held.
+        and every caller treats an unproven one as not held. dulwich's
+        ``can_fast_forward`` can miss a branch merged in the second it was committed.
         """
-        from dulwich.graph import can_fast_forward
-        from dulwich.objects import ObjectID
         from dulwich.repo import Repo
 
         with Repo(str(self._path)) as repo:
-            try:
-                return can_fast_forward(repo, ObjectID(ancestor), ObjectID(head))
-            except KeyError:
-                return False
+            return bool(_in_history(repo, head, {ancestor}))
 
     def _take_head(self, remote: str) -> bool:
         """Reset onto ``remote`` and return whether this clone moved.

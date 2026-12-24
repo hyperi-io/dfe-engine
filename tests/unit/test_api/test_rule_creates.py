@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 from dulwich import porcelain
-from dulwich.repo import Repo
+from dulwich.refs import Ref
 
 from dfe_engine.api.deps import get_rule_registry
 from dfe_engine.gitcrud import GitCrud, default_registry
@@ -28,6 +28,7 @@ from dfe_engine.hunts.deploy_repo import DeployRepoStore
 from dfe_engine.hunts.rule_model import Rule
 from dfe_engine.hunts.rule_registry import RuleRegistry
 from tests.support.deploy_remote import seeded_remote
+from tests.support.present import present
 from tests.unit.test_api.test_hunts_review_routing import _HUNT, _rebind, _search
 
 pytestmark = pytest.mark.usefixtures("customer_orgs", "rule_sources")
@@ -51,24 +52,34 @@ class _Forge:
         return PullRequest(number=len(self.open), url=f"http://forge/{head}", branch=head)
 
 
+def _rules_store(
+    crud: GitCrud, posture: dict[str, str], forge: _Forge | None = None
+) -> DeployRepoStore:
+    return DeployRepoStore(
+        crud, "rules", environment=posture["environment"], mode=posture["mode"], forge=forge
+    )
+
+
 @dataclass
 class _Replicas:
     app: GitCrud
     other: GitCrud
     remote: str
     forge: _Forge
+    # A commit's time is in whole seconds, so each write is made well after its account.
+    clock_ahead: float = 5
 
     def at(self, posture: dict[str, str]) -> RuleRegistry:
         """Put both replicas at *posture*, and return the other's rule registry."""
-        _rebind(self.app, **posture, forge=self.forge)
-        return RuleRegistry(
-            deploy_repo=DeployRepoStore(self.other, "rules", **posture, forge=self.forge)
+        _rebind(
+            self.app, environment=posture["environment"], mode=posture["mode"], forge=self.forge
         )
+        return RuleRegistry(deploy_repo=_rules_store(self.other, posture, self.forge))
 
     def rules(self) -> dict[str, list[str]]:
         """Every condition the remote holds for each rule, on main and on its review branches."""
         held: dict[str, set[str]] = {}
-        registry = RuleRegistry(deploy_repo=DeployRepoStore(self.other, "rules", **_SOLO))
+        registry = RuleRegistry(deploy_repo=_rules_store(self.other, _SOLO))
         for name in registry.names():
             held.setdefault(name, set()).add(registry.get(name).where_clause)
         for change in self.other.repo.review_branch_files("config/rules"):
@@ -79,9 +90,6 @@ class _Replicas:
 
 @pytest.fixture
 def replicas(client, tmp_path, monkeypatch) -> _Replicas:
-    # A commit's time is in whole seconds, so each write is made well after its account.
-    now = time.time
-    monkeypatch.setattr(time, "time", lambda: now() + 5)
     remote, branch = seeded_remote(tmp_path)
     app, other = (
         GitCrud(
@@ -92,7 +100,10 @@ def replicas(client, tmp_path, monkeypatch) -> _Replicas:
         )
         for name in ("app", "other")
     )
-    return _Replicas(app, other, str(remote), _Forge())
+    made = _Replicas(app, other, str(remote), _Forge())
+    now = time.time
+    monkeypatch.setattr(time, "time", lambda: now() + made.clock_ahead)
+    return made
 
 
 def _rule(name: str, where: str) -> Rule:
@@ -294,9 +305,9 @@ class TestARepeatedWriteUnderReview:
         before = get_rule_registry().get("taken")
         self._send(client, admin_headers, "/api/v1/rules", "update")
         [branch] = held.forge.open
-        solo = RuleRegistry(deploy_repo=DeployRepoStore(held.other, "rules", **_SOLO))
+        solo = RuleRegistry(deploy_repo=_rules_store(held.other, _SOLO))
         if since == "merged":
-            _merge(held.remote, branch)
+            _merge(held, branch)
         elif since == "squashed":
             [change] = held.other.repo.review_branch_files("config/rules")
             held.other.repo.publish({f"config/rules/{change.name}": change.content}, "squash")
@@ -311,8 +322,8 @@ class TestARepeatedWriteUnderReview:
         self, client, admin_headers, held
     ):
         self._send(client, admin_headers, "/api/v1/rules", "create")
-        _merge(held.remote, held.forge.open.pop())
-        RuleRegistry(deploy_repo=DeployRepoStore(held.other, "rules", **_SOLO)).delete("fresh")
+        _merge(held, held.forge.open.pop())
+        RuleRegistry(deploy_repo=_rules_store(held.other, _SOLO)).delete("fresh")
 
         again = self._send(client, admin_headers, "/api/v1/rules", "create", "a = 1")
 
@@ -379,29 +390,29 @@ def test_a_long_name_a_waiting_hunt_gives_a_number_is_not_used_again(
     assert made.json()["id"] == "x" * 126 + "-3"
 
 
-def _merge(remote: str, branch: str) -> None:
+def _take_branch(replicas: _Replicas, branch: str) -> tuple[str, bytes]:
+    """Bring a review branch into the other replica's clone. Returns its path and main's name."""
+    # dulwich refuses some pushes onto a branch merged in the second it was committed.
+    replicas.clock_ahead += 1
+    path = str(replicas.other.repo_path)
+    refs = porcelain.fetch(path, replicas.remote).refs
+    ref = Ref(f"refs/heads/{branch}".encode())
+    porcelain.update_ref(path, ref, present(refs[ref]))
+    return path, porcelain.active_branch(path)
+
+
+def _merge(replicas: _Replicas, branch: str) -> None:
     """Merge a review on the remote with a merge commit, leaving its branch behind."""
-    with Repo(remote) as repo:
-        main = repo.refs.follow(b"HEAD")[0][-1]
-        head = repo.refs[f"refs/heads/{branch}".encode()]
-        commit = repo[head].copy()
-        commit.parents = [repo.refs[main], head]
-        commit.message = b"merge"
-        repo.object_store.add_object(commit)
-        repo.refs[main] = commit.id
+    path, main = _take_branch(replicas, branch)
+    porcelain.merge(path, branch, no_ff=True, author=b"forge <f@f>", committer=b"forge <f@f>")
+    porcelain.push(path, replicas.remote, b"refs/heads/" + main)
 
 
 def _update_branch(replicas: _Replicas, branch: str) -> None:
     """Merge main into a review branch, as a forge's "update branch" button does."""
-    path = str(replicas.other.repo_path)
     replicas.other.repo.publish({"other.txt": "x\n"}, "main moves on")
-    main = porcelain.active_branch(path)
-    ref = f"refs/heads/{branch}".encode()
-    porcelain.fetch(path, replicas.remote)
-    with Repo(replicas.remote) as remote:
-        head = remote.refs[ref]
-    porcelain.update_ref(path, ref, head)
+    path, main = _take_branch(replicas, branch)
     porcelain.checkout(path, branch)
     porcelain.merge(path, main, author=b"forge <f@f>", committer=b"forge <f@f>")
-    porcelain.push(path, replicas.remote, ref + b":" + ref)
+    porcelain.push(path, replicas.remote, f"refs/heads/{branch}".encode())
     porcelain.checkout(path, main)
