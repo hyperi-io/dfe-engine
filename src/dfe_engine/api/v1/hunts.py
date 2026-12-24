@@ -1049,20 +1049,23 @@ def delete_hunt(
     alert_registry: OptionalAlertDestRegistry,
     response: Response,
 ):
-    """Delete a hunt configuration.
+    """Delete a hunt configuration, and the alert destinations only it uses.
 
     A production+team delete is routed to a review branch, so the runner keeps
     executing the hunt until that branch is merged. ``X-DFE-Review-Required`` says so.
+    Its destinations stay, because the hunt still alerts to them, and are deleted
+    through ``DELETE /alerts/destinations/{name}`` once it is gone.
     """
     try:
         registry.get(name)
     except HuntConfigNotFoundError:
         raise ProblemError(404, f"Hunt '{name}' not found", code="not_found") from None
-    if alert_registry is not None:
-        delete_destinations_owned_by_hunt(alert_registry, registry, name)
     outcome = registry.delete(name, created_by=user.user_id)
     apply_review_headers(response, outcome)
     audit_resource_change(user.user_id, "hunt", name, "deleted", review_audit_detail(outcome))
+    held = outcome is not None and outcome.review_required
+    if alert_registry is not None and not held:
+        delete_destinations_owned_by_hunt(alert_registry, registry, name)
 
 
 @router.post(

@@ -10,7 +10,7 @@ from dfe_engine.hunts.hunt_config_registry import (
 
 if TYPE_CHECKING:
     from dfe_engine.gitcrud.routing import WriteOutcome
-    from dfe_engine.hunts.alert import AlertDestination, AlertDestinationRegistry
+    from dfe_engine.hunts.alert import AlertDestinationRegistry
 
 
 def add_destination_to_hunt(
@@ -44,28 +44,14 @@ def delete_destinations_owned_by_hunt(
     hunt_registry: HuntConfigRegistry,
     hunt_name: str,
 ) -> list[str]:
-    """Delete destinations owned by ``hunt_name`` when they are not used by other hunts."""
+    """Delete the destinations a deleted hunt owned and no other hunt uses."""
     deleted: list[str] = []
     for dest in registry.list():
         if dest.hunt_name != hunt_name:
             continue
-        hunts_using = hunt_registry.hunt_names_referencing_destination(dest.name)
-        if len(hunts_using) > 1:
-            _clear_hunt_name_if_owned(registry, dest, hunt_name)
-            continue
-        if len(hunts_using) == 1 and hunts_using[0] != hunt_name:
-            _clear_hunt_name_if_owned(registry, dest, hunt_name)
+        if hunt_registry.hunt_names_referencing_destination(dest.name):
+            registry.add(dest.model_copy(update={"hunt_name": None}))
             continue
         registry.remove(dest.name)
         deleted.append(dest.name)
     return deleted
-
-
-def _clear_hunt_name_if_owned(
-    registry: AlertDestinationRegistry,
-    dest: AlertDestination,
-    hunt_name: str,
-) -> None:
-    if dest.hunt_name != hunt_name:
-        return
-    registry.add(dest.model_copy(update={"hunt_name": None}))

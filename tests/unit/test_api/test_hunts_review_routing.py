@@ -29,7 +29,8 @@ from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitcrud.forge import ForgeError, PullRequest
 from dfe_engine.gitcrud.log import read_log
 from dfe_engine.gitops import repo as repo_module
-from dfe_engine.gitops.repo import GitopsRepo
+from dfe_engine.gitops.repo import GitopsRepo, GitopsUnavailableError
+from dfe_engine.hunts.alert import AlertDestination, AlertDestinationRegistry
 from dfe_engine.hunts.deploy_repo import DeployRepoStore
 from dfe_engine.hunts.hunt_config_registry import HuntConfigRegistry
 from dfe_engine.hunts.rule_model import Rule
@@ -247,8 +248,6 @@ class TestProductionTeamWritesReportReview:
         self, client, admin_headers, deploy_repo
     ):
         """The link is a hunt write, so the hunt does not alert until it merges."""
-        from dfe_engine.hunts.alert import AlertDestinationRegistry
-
         # The shared app fixture configures no destinations dir, and the destination
         # store itself is not the subject here -- only the hunt write the link makes.
         _registries["alert_destinations"] = AlertDestinationRegistry()
@@ -272,6 +271,36 @@ class TestProductionTeamWritesReportReview:
         assert resp.status_code == 201, resp.text
         assert resp.headers["X-DFE-Review-Required"] == "true"
         assert resp.headers["X-DFE-PR-Url"] == "http://forge/pr/46"
+
+    @pytest.mark.parametrize("held", [True, False], ids=["held-for-review", "refused"])
+    def test_a_hunt_delete_that_has_not_landed_keeps_its_alert_destinations(
+        self, client, admin_headers, deploy_repo, monkeypatch, held
+    ):
+        """The hunt still runs and alerts, and a removed destination's webhook is gone for good."""
+        destinations = AlertDestinationRegistry()
+        _registries["alert_destinations"] = destinations
+        destinations.add(
+            AlertDestination(name="oncall", url="slack://token", hunt_name="windows_hunt")
+        )
+        hunt = {**_HUNT, "alerts": {"destinations": ["oncall"]}}
+        deploy_repo.put("hunts", "windows_hunt", hunt, "seed")
+        _rebind(
+            deploy_repo,
+            environment="production" if held else "dev",
+            mode="team",
+            forge=_RecordingForge(),
+        )
+        if not held:
+
+            def refuse(*_args, **_kwargs):
+                raise GitopsUnavailableError("the deploy repo can't be reached")
+
+            monkeypatch.setattr(HuntConfigRegistry, "delete", refuse)
+
+        resp = client.delete("/api/v1/hunts/windows_hunt", headers=admin_headers)
+
+        assert resp.status_code == (204 if held else 503), resp.text
+        assert destinations.resolve("oncall") == "slack://token"
 
     def test_no_forge_still_reports_review_rather_than_committing_to_main(
         self, client, admin_headers, deploy_repo

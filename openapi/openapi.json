@@ -18278,7 +18278,7 @@
           "hunts"
         ],
         "summary": "Delete Hunt",
-        "description": "Delete a hunt configuration.\n\nA production+team delete is routed to a review branch, so the runner keeps\nexecuting the hunt until that branch is merged. ``X-DFE-Review-Required`` says so.",
+        "description": "Delete a hunt configuration, and the alert destinations only it uses.\n\nA production+team delete is routed to a review branch, so the runner keeps\nexecuting the hunt until that branch is merged. ``X-DFE-Review-Required`` says so.\nIts destinations stay, because the hunt still alerts to them, and are deleted\nthrough ``DELETE /alerts/destinations/{name}`` once it is gone.",
         "operationId": "hunts.delete",
         "parameters": [
           {
