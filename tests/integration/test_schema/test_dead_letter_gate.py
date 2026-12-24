@@ -1,6 +1,6 @@
 #  Project:      dfe-engine
 #  File:         tests/integration/test_schema/test_dead_letter_gate.py
-#  Purpose:      A deployment that cannot record a dead letter is held NotReady
+#  Purpose:      A deployment missing a bootstrap topic is held NotReady
 #  Language:     Python
 #
 #  License:      BUSL-1.1
@@ -58,12 +58,12 @@ def _settings(ch: dict, *, bus: bool) -> DFESettings:
     )
 
 
-def test_a_broker_that_cannot_hold_the_dead_letters_leaves_the_engine_not_ready(local_ch):
+def test_a_broker_that_cannot_hold_the_topics_leaves_the_engine_not_ready(local_ch):
     state = phase.run_bootstrap(settings=_settings(local_ch, bus=True))
 
     assert state.state == phase.STATE_FAILED
-    assert "dead-letter topic(s) are not on the broker" in state.error
-    assert "dfe_receiver_dlq" in state.error
+    assert "bootstrap topic(s) are not on the broker" in state.error
+    assert "main_land" in state.error
     assert "dfe_loader_dlq" in state.error
     assert phase.schema_ready() is False
 

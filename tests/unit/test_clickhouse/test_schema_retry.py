@@ -105,11 +105,11 @@ class TestWhatAnotherPassCanClear:
         assert (state.state, state.transient) == (STATE_FAILED, True)
         assert schema_ready() is False
 
-    def test_a_dead_letter_topic_the_broker_cannot_confirm_yet_runs_again(self, monkeypatch):
+    def test_a_topic_the_broker_cannot_hold_yet_runs_again(self, monkeypatch):
         """A Kafka CA or broker that arrives after startup clears on a later pass, not a restart."""
 
         def unconfirmed(plan, settings, *, wait_seconds):
-            raise phase.DeadLetterPathError("dfe_loader_dlq: broker unreachable")
+            raise phase.BootstrapTopicError("main_land: broker unreachable")
 
         real_plan = phase.build_plan
         monkeypatch.setattr(phase, "_connect", lambda settings, *, wait_seconds: None)
@@ -122,14 +122,13 @@ class TestWhatAnotherPassCanClear:
             phase, "SchemaLock", lambda *args, **kwargs: type("Lock", (), {"holder": "test"})()
         )
         monkeypatch.setattr(phase, "_apply_under_lock", lambda *args, **kwargs: None)
-        monkeypatch.setattr(phase, "_apply_topics", lambda plan, settings: (0, "", ""))
-        monkeypatch.setattr(phase, "require_dead_letter_topics", unconfirmed)
+        monkeypatch.setattr(phase, "apply_topics", unconfirmed)
         settings = DFESettings(env="dev", clickhouse=ClickHouseSettings(bootstrap_tables=True))
 
         state = run_bootstrap(settings=settings, wait_seconds=0)
 
         assert (state.state, state.transient) == (STATE_FAILED, True)
-        assert "dfe_loader_dlq" in state.error
+        assert "main_land" in state.error
         assert schema_ready() is False
 
     def test_the_pass_records_a_transient_failure(self, monkeypatch):
