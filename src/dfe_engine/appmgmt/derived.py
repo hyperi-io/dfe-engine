@@ -41,13 +41,14 @@ from typing import Any, Literal
 
 from scalo.logger import logger
 
-from dfe_engine.gitcrud import GitCrud
+from dfe_engine.gitcrud import GitCrud, del_path
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
 from dfe_engine.gitcrud.engine import ResourceNotFoundError
 from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.source.reader import SourceReader, SourceSnapshot
 
 from . import appconfig, catalogue, files, instances, routing
+from .catalogue import AppDescriptor
 from .instances import AppInstance
 
 DerivedAction = Literal["deploy", "sync", "remove", "forget"]
@@ -90,9 +91,22 @@ class DerivedChange:
 
 def _moved_instances(changes: Sequence[DerivedChange]) -> set[str]:
     """The sources the plan takes off one app and puts on another."""
-    removed = {change.app.instance for change in changes if change.action == "remove"}
-    written = {change.app.instance for change in changes if change.action in ("deploy", "sync")}
+    # A stack app's instance names no source, so it is never part of a move.
+    routed = [change for change in changes if change.app.descriptor.routing_is_per_instance]
+    removed = {change.app.instance for change in routed if change.action == "remove"}
+    written = {change.app.instance for change in routed if change.action in ("deploy", "sync")}
     return removed & written
+
+
+def grouped(changes: Sequence[DerivedChange]) -> list[list[DerivedChange]]:
+    """The plan in the units that land together: a moved source's writes, else one write."""
+    moved = _moved_instances(changes)
+    groups: dict[str | int, list[DerivedChange]] = {}
+    for position, change in enumerate(changes):
+        routed = change.app.descriptor.routing_is_per_instance
+        key = change.app.instance if routed and change.app.instance in moved else position
+        groups.setdefault(key, []).append(change)
+    return list(groups.values())
 
 
 def moves_an_instance(changes: Sequence[DerivedChange]) -> bool:
@@ -171,6 +185,9 @@ def plan(
             routing.apply(desc, doc, compiled)
             kept = parked.get(app)
             if kept is not None:
+                # Programs the source carries win over a copy parked before it did.
+                if desc.program_set and desc.program_set.name in compiled:
+                    del_path(kept, desc.program_set.values_path)
                 files.restore_authored_content(desc.files, doc, kept)
             changes.append(DerivedChange(app, "deploy", doc, unpark=kept is not None))
 
@@ -178,7 +195,10 @@ def plan(
             if name in wanted:
                 continue
             # A deleted source takes its authored files with it.
-            authored = files.parkable_content(desc, docs[app]) if name in known else {}
+            authored = {}
+            if name in known:
+                carried = _carries_programs(registry, name, desc)
+                authored = files.parkable_content(desc, docs[app], programs_carried=carried)
             changes.append(
                 DerivedChange(app, "remove", None, park=authored or None, unpark=app in parked)
             )
@@ -188,6 +208,14 @@ def plan(
             changes.append(DerivedChange(app, "forget", None, unpark=True))
 
     return changes
+
+
+def _carries_programs(registry: SourceReader, name: str, app: AppDescriptor) -> bool:
+    """Whether the source holds the programs *app* runs, so a removal need not keep them."""
+    transform = registry.get_source(name).version().transform
+    if transform is None or transform.programs is None:
+        return False
+    return catalogue.transform_service(transform.engine) == app.service
 
 
 def reconcile(
@@ -202,34 +230,40 @@ def reconcile(
 
     Derived state is never hand-authored, so it takes no review: this is the
     same commit shape the API makes, signed by the engine rather than a user.
+    A write the shared container rejects is logged and left, with the rest of its
+    move where it is half of one.
     """
     done: list[str] = []
-    changes = plan(gc, registry, settings, tenancy=tenancy)
-    moved = _moved_instances(changes)
-    with one_commit(gc, changes, actor):
-        for change in changes:
-            message = _message(change.app, change.summary, actor)
-            name = change.app.overlay_name
-            if change.action == "forget":
-                drop_parked(gc, change.app, actor)
-            elif change.action == "remove":
-                keep_parked(gc, change, actor)
-                gc.delete(instances.HELMVARS_CLASS, name, actor, message=message)
-            else:
-                doc = change.doc or {}
-                try:
-                    gc.put(instances.HELMVARS_CLASS, name, doc, actor, message=message)
-                except appconfig.SharedInstanceConflictError as exc:
-                    if change.app.instance in moved:
-                        # Skipping it would commit the removal without its replacement.
-                        raise
-                    # The deploy repo kept the overlay, so the shared container runs as it did.
-                    logger.warning("an app overlay was not written", app=name, reason=str(exc))
-                    continue
-                if change.unpark:
-                    drop_parked(gc, change.app, actor)
-            done.append(change.describe())
+    for group in grouped(plan(gc, registry, settings, tenancy=tenancy)):
+        landed: list[str] = []
+        name = ""
+        try:
+            with one_commit(gc, group, actor):
+                for change in group:
+                    name = change.app.overlay_name
+                    _write_change(gc, change, actor)
+                    landed.append(change.describe())
+        except appconfig.SharedInstanceConflictError as exc:
+            # The deploy repo kept the overlay, so the shared container runs as it did.
+            logger.warning("an app overlay was not written", app=name, reason=str(exc))
+            continue
+        done.extend(landed)
     return done
+
+
+def _write_change(gc: GitCrud, change: DerivedChange, actor: str) -> None:
+    """Commit one change of the plan as the engine."""
+    message = _message(change.app, change.summary, actor)
+    name = change.app.overlay_name
+    if change.action == "forget":
+        drop_parked(gc, change.app, actor)
+    elif change.action == "remove":
+        keep_parked(gc, change, actor)
+        gc.delete(instances.HELMVARS_CLASS, name, actor, message=message)
+    else:
+        gc.put(instances.HELMVARS_CLASS, name, change.doc or {}, actor, message=message)
+        if change.unpark:
+            drop_parked(gc, change.app, actor)
 
 
 def _message(app: AppInstance, summary: str, actor: str) -> str:

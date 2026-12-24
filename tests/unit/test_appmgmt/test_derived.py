@@ -466,19 +466,17 @@ class TestAMoveTheSharedContainerRefuses:
         appconfig.render(crud, compose)
         return [_fetcher_source("crates-b"), _fetcher_source("crates-a")]
 
-    def test_nothing_lands_and_the_refused_instance_is_named(self, crud, compose, clashing):
+    def test_neither_half_lands_and_another_sources_change_does(self, crud, compose, clashing):
         # crates-a has dropped its transform, so its fetcher replaces this one.
         left = instances.instance_of(VRL, "crates-a")
         _put(crud, left, instances.initial_overlay(left))
-        head = crud.head_revision()
 
-        with pytest.raises(
-            appconfig.SharedInstanceConflictError, match="source 'crates-a' cannot share"
-        ):
-            _reconcile(crud, _Registry(clashing), compose)
+        done = _reconcile(crud, _Registry(clashing), compose)
 
-        assert left.overlay_name in crud.list(instances.HELMVARS_CLASS)
-        assert crud.head_revision() == head
+        assert done == [f"{FETCHER}/crates-b: sync routing"]
+        written = crud.list(instances.HELMVARS_CLASS)
+        assert left.overlay_name in written
+        assert instances.instance_of(FETCHER, "crates-a").overlay_name not in written
 
     def test_a_move_lands_when_the_refused_instance_is_another_source(
         self, crud, compose, clashing

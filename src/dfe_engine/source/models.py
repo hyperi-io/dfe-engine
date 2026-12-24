@@ -939,13 +939,14 @@ class SourceTransform(ExternalPipeline):
     config_file: str | None = Field(default=None, description="Path to engine-specific config")
     env: dict[str, str] = Field(default_factory=dict, description="Per-transform ENV overrides")
     files: list[str] = Field(default_factory=list, description="Enrichment files (CSV, MMDB)")
-    programs: list[TransformProgram] = Field(
-        default_factory=list,
+    programs: list[TransformProgram] | None = Field(
+        default=None,
         description=(
-            "The programs this version's transform runs, at most 512 KiB together. A write "
-            "that leaves programs out keeps what is stored, and an empty list clears it. "
-            "Writing them also needs helmvars:write. Only an app that reads authored "
-            "programs takes them."
+            "The programs this version's transform runs, at most 512 KiB together. Null "
+            "means nobody has set them here, and the files the instance holds are left "
+            "alone. An empty list clears them. A write that leaves programs out or sends "
+            "null keeps what is stored. Writing them also needs helmvars:write. Only an "
+            "app that reads authored programs takes them."
         ),
     )
     _programs_withheld: bool = PrivateAttr(default=False)
@@ -1863,33 +1864,33 @@ def _build_merged_version_snapshot(existing: Source, write: SourceWriteRequest) 
         if field not in write.model_fields_set
     }
     given = write.transform
-    if given is not None and "programs" not in given.model_fields_set:
-        kept = [program.model_dump() for program in programs_after_write(write, edited)]
-        if kept:
+    if given is not None and given.programs is None:
+        kept = programs_after_write(write, edited)
+        if kept is not None:
             inherited["transform"] = SourceTransform.model_validate(
-                {**given.model_dump(), "programs": kept}
+                {**given.model_dump(), "programs": [program.model_dump() for program in kept]}
             )
     return snapshot.model_copy(update=inherited) if inherited else snapshot
 
 
 def programs_after_write(
     write: SourceWriteRequest, edited: SourceVersion
-) -> list[TransformProgram]:
-    """The programs *write* leaves the version *edited* with.
+) -> list[TransformProgram] | None:
+    """The programs *write* leaves the version *edited* with, None where nobody set them.
 
     Leaving ``programs`` out keeps the stored ones for the same engine. Another
-    engine cannot run them, so it starts with none.
+    engine cannot run them, so it starts with them unset.
     """
     held = edited.transform
-    stored = held.programs if held else []
+    stored = held.programs if held else None
     if "transform" not in write.model_fields_set:
         return stored
     given = write.transform
     if given is None:
-        return []
-    if "programs" in given.model_fields_set:
+        return None
+    if given.programs is not None:
         return given.programs
-    return stored if held and given.engine == held.engine else []
+    return stored if held and given.engine == held.engine else None
 
 
 def _schema_pin_for_bump(schema: SourceSchema) -> tuple[Any, ...]:

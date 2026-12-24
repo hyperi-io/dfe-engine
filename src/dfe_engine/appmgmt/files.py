@@ -247,10 +247,10 @@ def authored_content(file_sets: Iterable[ConsumedFileSet], doc: dict, *, skip: s
     return kept
 
 
-def parkable_content(app: AppDescriptor, doc: dict) -> dict:
-    """:func:`authored_content` less the programs, which the source carries."""
+def parkable_content(app: AppDescriptor, doc: dict, *, programs_carried: bool) -> dict:
+    """:func:`authored_content`, less the programs where the source holds them."""
     program_set = app.program_set
-    skip = program_set.values_path if program_set else ""
+    skip = program_set.values_path if program_set and programs_carried else ""
     return authored_content(app.files, doc, skip=skip)
 
 

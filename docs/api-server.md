@@ -315,7 +315,7 @@ flowchart LR
 
 *Figure 3. L4 Detail -- Instance deploy path.* Up: [L3 Components -- API server](api-server.md).
 
-The file is `values/<service>-<instance>-values.yaml`, and dfe-infra's git-files ApplicationSet (`argocd/appsets/layer2-apps.yaml`) matches it. Removing the file removes the app. A transform's programs belong to the version of its source, and the engine writes the deployed version's into the file. An instance removed while its source still exists keeps its lookup tables and library links in `values/<service>-<instance>-parked.yaml`, which the glob doesn't match, and its next deploy restores them.
+The file is `values/<service>-<instance>-values.yaml`, and dfe-infra's git-files ApplicationSet (`argocd/appsets/layer2-apps.yaml`) matches it. Removing the file removes the app. A transform's programs belong to the version of its source, and the engine writes the deployed version's into the file. An instance removed while its source still exists keeps its lookup tables, library links and any programs the source doesn't hold in `values/<service>-<instance>-parked.yaml`, which the glob doesn't match, and its next deploy restores them.
 
 ## Scaling and failure
 

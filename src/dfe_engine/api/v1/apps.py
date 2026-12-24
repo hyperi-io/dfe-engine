@@ -1811,13 +1811,18 @@ def _program_source(app: AppInstance) -> Source:
 
 
 def _file_doc(request: Request, app: AppInstance, fs) -> dict:
-    """The overlay, with a program set read from the source's working version."""
+    """The overlay, with a program set read from the source's working version.
+
+    Where nobody has set the version's programs, the overlay's own files are the set.
+    """
     doc = _overlay(_gitcrud(request), app)
     if not _carries_programs(app, fs):
         return doc
     source = _program_source(app)
     transform = source.version(source.current).transform
-    _put_programs(doc, fs, transform.programs if transform else [])
+    if transform is not None and transform.programs is None:
+        return doc
+    _put_programs(doc, fs, (transform.programs or []) if transform else [])
     return doc
 
 

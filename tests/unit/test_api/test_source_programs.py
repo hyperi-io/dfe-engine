@@ -15,12 +15,13 @@ import json
 import pytest
 
 from dfe_engine.api.deps import _registries
-from dfe_engine.appmgmt import derived
-from dfe_engine.gitcrud.engine import get_path
+from dfe_engine.appmgmt import appconfig, derived
+from dfe_engine.gitcrud.engine import get_path, set_path
 from dfe_engine.governance.policies import PolicyStore
 from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.source import catalogue as source_catalogue
 from dfe_engine.source.catalogue import load_source_catalogue
+from dfe_engine.source.registry import SourceRegistry
 from tests.support.held_callers import caller_in_group
 from tests.unit.test_api.test_app_contracts import _wire
 from tests.unit.test_api.test_governed_ops import _scoped_headers
@@ -64,9 +65,11 @@ def _deploy(client, headers, version: str) -> None:
     assert resp.status_code == 200, resp.text
 
 
-def _stored(version: str | None = None) -> list[dict]:
+def _stored(version: str | None = None) -> list[dict] | None:
     source = _registries["source"].get_source(SOURCE)
     transform = source.version(version or source.current).transform
+    if transform.programs is None:
+        return None
     return [program.model_dump() for program in transform.programs]
 
 
@@ -121,7 +124,7 @@ def test_another_engine_starts_with_no_programs(client, app, admin_headers, tmp_
     resp = _edit(client, admin_headers, _body() | {"transform": {"engine": engine}})
 
     assert resp.status_code == 200, resp.text
-    assert _stored() == []
+    assert _stored() is None
 
 
 def test_an_edit_naming_no_transform_keeps_the_programs(client, app, admin_headers, tmp_path):
@@ -387,7 +390,7 @@ def test_a_caller_who_may_read_them_sees_no_marker(client, app, admin_headers, t
     client.headers.update(admin_headers)
 
     for transform in _shown(client):
-        assert transform["programs"] == (programs or [])
+        assert transform["programs"] == programs
         assert "programs_withheld" not in transform
 
 
@@ -411,11 +414,18 @@ def test_the_var_listing_withholds_program_text(client, app, api_settings, admin
 
 
 @pytest.mark.parametrize(
-    "programs", [pytest.param([SECOND], id="changed"), pytest.param([], id="cleared")]
+    ("held", "programs"),
+    [
+        pytest.param([FIRST], [SECOND], id="changed"),
+        pytest.param([FIRST], [], id="cleared"),
+        pytest.param(None, [], id="cleared-from-unset"),
+    ],
 )
-def test_a_governed_action_cannot_change_programs(client, app, admin_headers, tmp_path, programs):
+def test_a_governed_action_cannot_change_programs(
+    client, app, admin_headers, tmp_path, held, programs
+):
     gc = _wire(app, tmp_path)
-    stored = {"1.0.0": {"transform": {"engine": "vrl", "programs": [FIRST]}}}
+    stored = {"1.0.0": {"transform": {"engine": "vrl", "programs": held}}}
     gc.put("sources", SOURCE, {"versions": stored}, "seed")
     wanted = {"1.0.0": {"transform": {"engine": "vrl", "programs": programs}}}
     change = {"cls": "sources", "name": SOURCE, "path": "versions", "value": wanted}
@@ -502,7 +512,7 @@ class TestAProtectedProgramSet:
             pytest.param("file", False, 403, [PLAIN_B], id="file-put-back"),
             pytest.param("file", True, 200, [PLAIN_A], id="file-put-back-override"),
             pytest.param("engine", False, 403, [PLAIN_B], id="engine-change"),
-            pytest.param("engine", True, 200, [], id="engine-change-override"),
+            pytest.param("engine", True, 200, None, id="engine-change-override"),
         ],
     )
     def test_a_write_is_compared_with_the_working_version(
@@ -593,6 +603,146 @@ def test_an_engine_change_lands_whole_or_not_at_all(
 
     assert retried.status_code == 200, retried.text
     assert _overlays(gc) == {f"dfe-transform-{new}-{SOURCE}-values"}
+
+
+@pytest.mark.parametrize("through", ["route", "startup"])
+def test_a_refused_move_leaves_another_sources_change_to_land(
+    client, app, admin_headers, tmp_path, monkeypatch, through
+):
+    gc = _wire(app, tmp_path)
+    _create(client, admin_headers)
+    _deploy(client, admin_headers, "1.0.0")
+    other = _body() | {"source": "other", "match": {"field": "tags.x", "value": "other"}}
+    assert client.post(SOURCES, json=other, headers=admin_headers).status_code == 201
+    _edit(client, admin_headers, _body() | {"transform": {"engine": "vector"}})
+    _registries["source"].set_deployed_version(SOURCE, "2.0.0")
+    _registries["source"].set_deployed_version("other", "1.0.0")
+    refused = f"dfe-transform-vector-{SOURCE}-values"
+    real = gc.put
+
+    def _refusing(cls_name, name, *args, **kwargs):
+        if name == refused:
+            raise appconfig.SharedInstanceConflictError("source 'edge' cannot share")
+        return real(cls_name, name, *args, **kwargs)
+
+    monkeypatch.setattr(gc, "put", _refusing)
+    if through == "route":
+        resp = client.post(f"{SOURCES}/reconcile-apps", headers=admin_headers)
+        assert resp.status_code == 502, resp.text
+        assert "source 'edge' cannot share" in resp.json()["detail"]
+        done = resp.json()["changes"]
+    else:
+        done = derived.reconcile(
+            gc,
+            _registries["source"],
+            app.state.settings,
+            tenancy=Tenancy.read(app.state.org_registry),
+        )
+
+    assert "dfe-transform-vrl/other: deploy instance" in done
+    assert not [line for line in done if f"/{SOURCE}:" in line]
+    assert _overlays(gc) == {OVERLAY, "dfe-transform-vrl-other-values"}
+
+
+class TestASourceStoredBeforeItCarriedPrograms:
+    """The instance holds programs written on it, and the stored source names none."""
+
+    SITE_A = {"name": "000_parse.vrl", "content": ".a = 1\n"}
+    SITE_B = {"name": "010_more.vrl", "content": ".b = 1\n"}
+
+    @pytest.fixture
+    def site(self, app, client, admin_headers, tmp_path):
+        gc = _wire(app, tmp_path)
+        _registries["source"] = SourceRegistry(crud=gc)
+        assert _create(client, admin_headers).status_code == 201
+        _deploy(client, admin_headers, "1.0.0")
+        stored = gc.get("sources", SOURCE)
+        for version in stored["versions"].values():
+            version["transform"].pop("programs", None)
+        gc.put("sources", SOURCE, stored, "seed")
+        overlay = gc.get("helmvars", OVERLAY)
+        set_path(overlay, "fileSets.transforms.files", [self.SITE_A, self.SITE_B])
+        gc.put("helmvars", OVERLAY, overlay, "site")
+        return gc
+
+    def test_a_reconcile_keeps_the_programs(self, client, admin_headers, site):
+        resp = client.post(f"{SOURCES}/reconcile-apps", headers=admin_headers)
+
+        assert resp.status_code == 200, resp.text
+        assert _rendered(site) == [self.SITE_A, self.SITE_B]
+
+    def test_an_undeploy_and_redeploy_brings_them_back(self, client, admin_headers, site):
+        url = f"{SOURCES}/{SOURCE}"
+        client.patch(url, json={"state": "dormant"}, headers=admin_headers)
+        assert OVERLAY not in site.list("helmvars")
+
+        client.patch(url, json={"state": "active"}, headers=admin_headers)
+
+        assert _rendered(site) == [self.SITE_A, self.SITE_B]
+
+    def test_programs_saved_while_undeployed_win_over_the_parked_copy(
+        self, client, admin_headers, site
+    ):
+        url = f"{SOURCES}/{SOURCE}"
+        client.patch(url, json={"state": "dormant"}, headers=admin_headers)
+        assert _edit(client, admin_headers, _body([self.SITE_A])).status_code == 200
+        _registries["source"].set_deployed_version(
+            SOURCE, _registries["source"].get_source(SOURCE).current
+        )
+
+        client.patch(url, json={"state": "active"}, headers=admin_headers)
+
+        assert _rendered(site) == [self.SITE_A]
+
+    def test_editing_one_file_keeps_the_other(self, client, admin_headers, site):
+        edited = {"name": self.SITE_A["name"], "content": ".a = 2\n"}
+
+        resp = client.put(
+            f"{FILES}/{edited['name']}",
+            json={"content": edited["content"]},
+            headers=admin_headers,
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert _stored() == [edited, self.SITE_B]
+        _deploy(client, admin_headers, resp.json()["source_version"])
+        assert _rendered(site) == [edited, self.SITE_B]
+
+    def test_clearing_them_removes_the_block(self, client, admin_headers, site):
+        assert _edit(client, admin_headers, _body([])).status_code == 200
+        _deploy(client, admin_headers, _registries["source"].get_source(SOURCE).current)
+
+        assert get_path(site.get("helmvars", OVERLAY), "fileSets.transforms.files") is None
+
+    def test_writing_back_what_was_read_keeps_them(self, client, admin_headers, site):
+        read = client.get(f"{SOURCES}/{SOURCE}", headers=admin_headers).json()
+        transform = read["versions"][read["current"]]["transform"]
+        assert transform["programs"] is None
+
+        resp = _edit(client, admin_headers, _body() | {"transform": transform})
+
+        assert resp.status_code == 200, resp.text
+        assert _stored() is None
+        assert _rendered(site) == [self.SITE_A, self.SITE_B]
+
+    @pytest.mark.parametrize("state", ["active", "dormant"])
+    def test_an_export_is_refused_rather_than_leaving_them_behind(
+        self, client, admin_headers, site, state
+    ):
+        client.patch(f"{SOURCES}/{SOURCE}", json={"state": state}, headers=admin_headers)
+
+        resp = client.get(f"{SOURCES}/{SOURCE}/export", headers=admin_headers)
+
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["code"] == "programs_not_saved"
+
+    def test_clearing_them_needs_the_app_config_write(self, client, app, api_settings, site):
+        feeds = caller_in_group(app, api_settings, "feeds", roles=["ingest_admin"], org_ids=[])
+
+        resp = feeds.request("PUT", f"{SOURCES}/{SOURCE}", json=_body([]))
+
+        assert resp.status_code == 403, resp.text
+        assert _rendered(site) == [self.SITE_A, self.SITE_B]
 
 
 @pytest.mark.parametrize(

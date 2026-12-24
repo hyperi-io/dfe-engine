@@ -452,14 +452,18 @@ def _transform(
 def _write_programs(
     app: AppDescriptor, blocks: dict[str, Any], transform: SourceTransform | None
 ) -> None:
-    """Carry the source's programs in the shape the app's file set stores them."""
+    """Carry the source's programs in the shape the app's file set stores them.
+
+    Programs nobody has set emit no block, which leaves the overlay's files alone.
+    A cleared set emits an empty one, which :func:`apply` removes.
+    """
     file_set = app.program_set
-    if file_set is None or transform is None or not transform.programs:
+    if file_set is None or transform is None or transform.programs is None:
         return
     doc: dict[str, Any] = {}
     for program in transform.programs:
         files.upsert_file(doc, file_set, program.name, program.content)
-    blocks[file_set.name] = get_path(doc, file_set.values_path)
+    blocks[file_set.name] = get_path(doc, file_set.values_path, default=[])
 
 
 def _write_detection(
@@ -565,9 +569,15 @@ def status(
 
 def compare(app: AppDescriptor, doc: dict, compiled: dict[str, Any]) -> RoutingStatus:
     """Compare routing :func:`compile_for` already returned against what the overlay carries."""
+    program_set = app.program_set.name if app.program_set else None
     deployed: dict[str, Any] = {}
     for name, path in app.derived_paths.items():
+        if name == program_set and name not in compiled:
+            continue
         found = get_path(doc, path, default=None)
+        # A cleared set has no block, which agrees with the empty one compiled.
+        if found is None and name == program_set and compiled[name] == [] and deployed:
+            found = []
         if found is not None:
             deployed[name] = found
     return RoutingStatus(
@@ -582,9 +592,18 @@ def apply(app: AppDescriptor, doc: dict, compiled: dict[str, Any]) -> None:
     """Write the compiled blocks into the overlay. Mutates ``doc``.
 
     The one writer of derived state: a block the compile no longer emits is
-    removed, so nothing survives a source moving between transports.
+    removed, so nothing survives a source moving between transports. The program
+    set is the exception: a compile without it says nothing, and an empty one
+    removes it.
     """
+    program_set = app.program_set.name if app.program_set else None
     for name, path in app.derived_paths.items():
+        if name == program_set:
+            if name not in compiled:
+                continue
+            if not compiled[name]:
+                del_path(doc, path)
+                continue
         if name in compiled:
             set_path(doc, path, compiled[name])
         else:

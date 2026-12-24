@@ -58886,12 +58886,19 @@
             "description": "Enrichment files (CSV, MMDB)"
           },
           "programs": {
-            "items": {
-              "$ref": "#/components/schemas/TransformProgram"
-            },
-            "type": "array",
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/TransformProgram"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Programs",
-            "description": "The programs this version's transform runs, at most 512 KiB together. A write that leaves programs out keeps what is stored, and an empty list clears it. Writing them also needs helmvars:write. Only an app that reads authored programs takes them."
+            "description": "The programs this version's transform runs, at most 512 KiB together. Null means nobody has set them here, and the files the instance holds are left alone. An empty list clears them. A write that leaves programs out or sends null keeps what is stored. Writing them also needs helmvars:write. Only an app that reads authored programs takes them."
           },
           "programs_withheld": {
             "type": "boolean",

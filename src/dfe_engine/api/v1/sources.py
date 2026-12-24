@@ -107,6 +107,7 @@ from dfe_engine.api.write_turn import WRITE_TURN, background_write_turn
 from dfe_engine.appmgmt import (
     LOADER_COMPILER,
     TRANSFORM_COMPILER,
+    InvalidInstanceError,
     MetricsUnavailableError,
     OperationalReader,
     appconfig,
@@ -121,6 +122,7 @@ from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.exchange.models import SourceBundle, SourceImportResult
 from dfe_engine.exchange.schemas import ExchangeError
 from dfe_engine.exchange.sources import apply_source_bundle, build_source_bundle
+from dfe_engine.gitcrud import ResourceNotFoundError, get_path
 from dfe_engine.gitcrud.routing import MergedReview, ReviewRouting
 from dfe_engine.manifest import ManifestError
 from dfe_engine.orgs.ingest_tokens import resync_bearer_tokens
@@ -483,7 +485,7 @@ def _gate_program_write(
     source: str,
     engine: str | None,
     edited: SourceVersion | None,
-    written: list[TransformProgram],
+    written: list[TransformProgram] | None,
 ) -> bool:
     """Hold a write that changes a source's programs to what the app file endpoint asks.
 
@@ -502,23 +504,94 @@ def _gate_program_write(
     same_engine = held is None or held.engine == engine
     if written == stored and (same_engine or not written):
         return False
+    if edited is None and not written:
+        return False
     check_action(request, user, scopes_dict["helmvars_write"])
     app = app_catalogue.APP_CATALOGUE.get(app_catalogue.transform_service(engine or ""))
-    for program in written:
-        if same_engine and program in stored:
+    for program in written or []:
+        if same_engine and program in (stored or []):
             continue
         if app and app.program_set:
             checked_program(request, app.program_set, program.content)
-    working = None if edited is None else stored if same_engine else []
-    protected = enforce_programs(request, user, engine, source, written, working=working)
+    protected = False
+    if written is not None:
+        # Programs nobody has set are whatever the overlay holds, so compare with it.
+        working = None if edited is None else stored if same_engine else []
+        protected = enforce_programs(request, user, engine, source, written, working=working)
     if held and not same_engine and stored:
         # The old engine's instance loses its programs, which is a write to it too.
         protected |= enforce_programs(request, user, held.engine, source, [], working=stored)
     return protected
 
 
-def _programs_of(transform: SourceTransform | None) -> list[TransformProgram]:
-    return transform.programs if transform else []
+def _programs_of(transform: SourceTransform | None) -> list[TransformProgram] | None:
+    return transform.programs if transform else None
+
+
+def _refuse_export_without_programs(request: Request, name: str, transform: Any) -> None:
+    """Refuse a bundle that would leave behind programs only the deploy repo holds.
+
+    An undeployed instance keeps them in its parked copy.
+
+    Raises:
+        ProblemError: 409 ``programs_not_saved``.
+    """
+    gc = getattr(request.app.state, "gitcrud", None)
+    if gc is None or transform is None or transform.programs is not None:
+        return
+    service = app_catalogue.transform_service(transform.engine)
+    app = app_catalogue.APP_CATALOGUE.get(service)
+    if app is None or app.program_set is None:
+        return
+    try:
+        instance = instances.instance_of(service, name)
+    except InvalidInstanceError:
+        return
+    for overlay in (instance.overlay_name, instance.parked_name):
+        try:
+            held = get_path(gc.get("helmvars", overlay), app.program_set.values_path, default=None)
+        except ResourceNotFoundError:
+            continue
+        if held:
+            raise ProblemError(
+                409,
+                f"source {name!r} does not carry the programs its {service} instance holds; "
+                "deploy it and save one of them through the app file endpoint, then export",
+                code="programs_not_saved",
+            )
+
+
+def _write_derived(
+    request: Request,
+    user: Any,
+    change: derived.DerivedChange,
+    follows_review: MergedReview | None,
+    pushed: list[str],
+) -> None:
+    """Write one change of the plan on the governed path, noting what it pushed in *pushed*."""
+    gc = request.app.state.gitcrud
+    if change.action == "forget":
+        derived.drop_parked(gc, change.app, user.user_id)
+        return
+    if change.action == "remove":
+        derived.keep_parked(gc, change, user.user_id)
+        remove_overlay(request, user, change.app, render=False, follows_review=follows_review)
+        return
+    # No _enforce: compiled from the sources on main, so it commits to main.
+    written = commit_overlay(
+        request,
+        user,
+        change.app,
+        change.doc or {},
+        summary=change.summary,
+        render=False,
+        follows_review=follows_review,
+    )
+    if written.changed and not written.review_required:
+        pushed.append(change.app.overlay_name)
+    # A restore held for review keeps its parked copy until the overlay lands.
+    if change.unpark and not written.review_required:
+        derived.drop_parked(gc, change.app, user.user_id)
 
 
 @yaml_parse_scope()
@@ -558,7 +631,7 @@ def reconcile_derived_apps(
     done: list[str] = []
     hints: list[str] = []
     pushed: list[str] = []
-    changes: list[derived.DerivedChange] = []
+    refused: list[str] = []
     try:
         changes = derived.plan(gc, registry, settings, tenancy=request_tenancy(request))
         if follows_review is None and changes:
@@ -566,47 +639,36 @@ def reconcile_derived_apps(
             follows_review = MergedReview("main", head[:12] if head else "unborn")
         transforms = transform_instances(gc)
         cited = follows_review.trailer if follows_review else None
-        with derived.one_commit(gc, changes, user.user_id, cited):
-            for change in changes:
-                if change.action == "forget":
-                    derived.drop_parked(gc, change.app, user.user_id)
-                    done.append(change.describe())
-                    continue
-                if change.action == "remove":
-                    derived.keep_parked(gc, change, user.user_id)
-                    written = remove_overlay(
-                        request,
-                        user,
-                        change.app,
-                        render=False,
-                        follows_review=follows_review,
-                    )
-                else:
-                    # No _enforce: compiled from the sources on main, so it commits to main.
-                    written = commit_overlay(
-                        request,
-                        user,
-                        change.app,
-                        change.doc or {},
-                        summary=change.summary,
-                        render=False,
-                        follows_review=follows_review,
-                    )
-                    if written.changed and not written.review_required:
-                        pushed.append(change.app.overlay_name)
-                    # A restore held for review keeps its parked copy until the overlay lands.
-                    if change.unpark and not written.review_required:
-                        derived.drop_parked(gc, change.app, user.user_id)
-                done.append(change.describe())
+        for group in derived.grouped(changes):
+            atomic = derived.moves_an_instance(group)
+            # A move is one commit, so what it pushes counts only once all of it is in.
+            sent: list[str] = [] if atomic else pushed
+            landed: list[str] = []
+            try:
+                with derived.one_commit(gc, group, user.user_id, cited):
+                    for change in group:
+                        _write_derived(request, user, change, follows_review, sent)
+                        landed.append(change.describe())
+            except (ProblemError, SharedInstanceConflictError) as exc:
+                if not atomic:
+                    raise
+                logger.warning(
+                    "an app move was not written",
+                    app=", ".join(change.app.overlay_name for change in group),
+                    reason=str(exc),
+                )
+                refused.append(str(exc))
+                continue
+            done.extend(landed)
+            if atomic:
+                pushed.extend(sent)
     except (ProblemError, SharedInstanceConflictError) as exc:
         logger.warning("apps not reconciled with the sources", error=str(exc))
-        if derived.moves_an_instance(changes):
-            # One commit, so none of them landed.
-            done, pushed = [], []
         # A write that did land still needs its refresh and its config rendered.
         refresh_pushed(settings, pushed)
         hints += appconfig.render_and_report(gc, settings)
-        return AppsSync(changes=done, error=str(exc), restart_required=_one_per_app(hints))
+        error = "; ".join([*refused, str(exc)])
+        return AppsSync(changes=done, error=error, restart_required=_one_per_app(hints))
     except Exception as exc:
         # Anything but a ProblemError can be the deploy repo's own text.
         error = hide_backend_text(
@@ -614,12 +676,14 @@ def reconcile_derived_apps(
             exc,
             event="apps not reconciled with the sources",
         )
-        if derived.moves_an_instance(changes):
-            done, pushed = [], []
         refresh_pushed(settings, pushed)
         hints += appconfig.render_and_report(gc, settings)
         return AppsSync(changes=done, error=error, restart_required=_one_per_app(hints))
     refresh_pushed(settings, pushed)
+    if refused:
+        hints += appconfig.render_and_report(gc, settings)
+        error = "; ".join(refused)
+        return AppsSync(changes=done, error=error, restart_required=_one_per_app(hints))
     # Re-rendered even when the reconcile wrote nothing: a source deploy changes
     # the loader's table map through the same overlay the plan found in step.
     hints += appconfig.render_and_report(gc, settings)
@@ -3638,6 +3702,7 @@ def export_source(
         raise_exchange_http(exc)
     if _programs_of(bundle.transform):
         check_action(request, user, scopes_dict["helmvars_read"])
+    _refuse_export_without_programs(request, name, bundle.transform)
     return bundle
 
 

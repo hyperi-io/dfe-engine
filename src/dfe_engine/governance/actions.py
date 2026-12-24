@@ -188,7 +188,8 @@ def _programs_by_version(doc: Any) -> dict[str, tuple[Any, Any]]:
     held: dict[str, tuple[Any, Any]] = {}
     for version_id, snap in versions.items():
         transform = snap.get("transform") if isinstance(snap, dict) else None
-        if isinstance(transform, dict) and transform.get("programs"):
+        # An empty list counts: it clears files that an unset one leaves alone.
+        if isinstance(transform, dict) and transform.get("programs") is not None:
             held[str(version_id)] = (transform.get("engine"), transform["programs"])
     return held
 
