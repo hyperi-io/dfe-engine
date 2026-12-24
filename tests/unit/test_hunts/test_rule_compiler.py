@@ -26,6 +26,7 @@ from dfe_engine.hunts.rule_compiler import NIL_UUID, compile_hunt_queries, detec
 from dfe_engine.hunts.rule_model import Rule
 from dfe_engine.hunts.rule_registry import RuleRegistry
 from dfe_engine.settings import MAX_DETECTIONS_PER_RUN
+from tests.support.caller_conditions import REFUSED
 
 
 def _save_rule(rules_dir: Path, **kwargs) -> None:
@@ -368,6 +369,7 @@ OFFBOX_CONDITIONS = {
     "globalIn": "globalIn(_source, dfe.main)",
     "in": "in(_source, dfe.main)",
     "beside a real condition": "a = 1 AND url('http://203.0.113.9/') = 1",
+    **REFUSED,
 }
 
 

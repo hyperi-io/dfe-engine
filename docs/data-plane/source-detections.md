@@ -25,6 +25,7 @@ A save answers 422 `invalid_sql`, with each reason as `{message, position, sugge
 - anything past a row filter
 - a condition over 240 KiB, which with the runner's own SQL would pass ClickHouse's 256 KiB query limit (about 1,000 pasted addresses fit)
 - a call outside the row
+- text the engine can't be sure ClickHouse reads the same way. Write strings in plain `'...'` quotes, comments as `-- ...` or `/* ... */`, and a name that is an SQL keyword or holds a symbol in backticks, as `` `from` ``
 - a condition ClickHouse cannot plan against the source's table
 
 A bare name that is not a column of the table is answered by name, as in ``test` is not a column of this source's table. A field that isn't promoted to a column is read as `_json.test`.``, with ClickHouse's `clickhouse_code` and `clickhouse_error` beside it. A `_json` path that recent rows of the source never carried comes back as a warning, never a refusal.

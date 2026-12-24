@@ -5,16 +5,27 @@
 # License:   BUSL-1.1
 # Copyright: (c) 2026 HYPERI PTY LIMITED
 
-"""The rule parse check asks ClickHouse ``EXPLAIN AST`` and never falls back to sqlglot."""
+"""The rule parse check asks ClickHouse ``EXPLAIN AST`` and never falls back to sqlglot.
 
+The caller-SQL guard is held to ClickHouse here too: a condition it accepts has the
+same brackets there, and reads one table and one org.
+"""
+
+import re
 import uuid
 
 import pytest
 from clickhouse_connect.driver.exceptions import ClickHouseError
+from sqlglot.tokens import TokenType
 
 from dfe_engine.clickhouse.errors import parse_code, unknown_identifier
+from dfe_engine.clickhouse.function_guard import tokenize
 from dfe_engine.hunts import rule_creation_service
+from dfe_engine.hunts.hunt_output import matching_rows, tenant_condition
 from dfe_engine.hunts.rule_creation_service import RuleCreationService, unknown_field_error
+from dfe_engine.hunts.rule_guard import refuse_rule_condition
+from dfe_engine.sampling.clickhouse_reader import filter_predicate
+from tests.support.caller_conditions import ACCEPTED, STATEMENT_WORDS
 
 pytestmark = pytest.mark.integration
 
@@ -311,3 +322,79 @@ def test_an_unknown_field_is_named_and_the_error_is_clickhouses_own(
     [error] = errors
     assert error.message == message
     assert (error.clickhouse_code, error.clickhouse_error) == (47, "UNKNOWN_IDENTIFIER")
+
+
+@pytest.fixture
+def two_org_table(ch_client):
+    """A database whose ``main`` has the same row for two orgs, beside a table ``items``."""
+    database = f"dfe_rule_guard_{uuid.uuid4().hex[:8]}"
+    words = "".join(f", `{word}` UInt8 DEFAULT 1" for word in STATEMENT_WORDS)
+    ch_client.command(f"CREATE DATABASE `{database}`")
+    ch_client.command(
+        f"CREATE TABLE `{database}`.main (_org_id String, host String, severity String,"
+        f" port UInt16, seen DateTime, _json JSON{words}) ENGINE = MergeTree ORDER BY _org_id"
+    )
+    ch_client.command(
+        f"INSERT INTO `{database}`.main (_org_id, host, severity, port, seen, _json) VALUES"
+        " ('own', 'own', 'high', 22, now(), '{}'), ('other', 'own', 'high', 22, now(), '{}')"
+    )
+    ch_client.command(f"CREATE TABLE `{database}`.items (id UInt16) ENGINE = MergeTree ORDER BY id")
+    ch_client.command(f"INSERT INTO `{database}`.items VALUES (22)")
+    yield database
+    ch_client.command(f"DROP DATABASE IF EXISTS `{database}` SYNC")
+
+
+def _orgs_and_tables(client, database: str, where: str) -> tuple[list[str], list[str]]:
+    """The orgs of the rows a hunt held to ``own`` matches, and the tables ClickHouse reads."""
+    matched = matching_rows(
+        database, "main", ["_org_id"], where, "1", tenant_condition=tenant_condition(["own"])
+    )
+    orgs = client.query(f"SELECT _org_id FROM {matched}").result_rows
+    tree = client.query(f"EXPLAIN QUERY TREE SELECT _org_id FROM {matched}").result_rows
+    tables = re.findall(rf"table_name: {database}\.(\w+)", str(tree))
+    return [org for (org,) in orgs], tables
+
+
+def _brackets_clickhouse_reads(client, where: str) -> list[int]:
+    """The byte offset of each round bracket ClickHouse's own lexer finds."""
+    rows = client.query(
+        "SELECT toUInt64(token.1) FROM (SELECT arrayJoin(tokenizeQuery({sql:String})) AS token)"
+        " WHERE toString(token.3) LIKE '%RoundBracket'",
+        parameters={"sql": where},
+    ).result_rows
+    return [offset for (offset,) in rows]
+
+
+# The sampler's parser reads a condition starting with a statement word as a statement.
+_NOT_A_FILTER = {"hex literal", "hex literal after IN"} | {
+    f"{word} {use}" for word in STATEMENT_WORDS for use in ("as a column", "before IN")
+}
+
+
+# The run's shared server is an older ClickHouse than the one deployed.
+@pytest.mark.own_clickhouse
+def test_every_accepted_condition_reads_one_table_and_one_org(ch_client, two_org_table):
+    lookup = f"port IN (SELECT id FROM {two_org_table}.items)"
+    assert _orgs_and_tables(ch_client, two_org_table, lookup) == (["own"], ["main", "items"])
+
+    read, expected = {}, {}
+    for name, where in ACCEPTED.items():
+        assert refuse_rule_condition(where) is None
+        # "accented text" matches neither row.
+        expected[name] = ([] if name == "accented text" else ["own"], ["main"])
+        read[name] = _orgs_and_tables(ch_client, two_org_table, where)
+        if name not in _NOT_A_FILTER:
+            as_filter = f"{name}, as a filter"
+            rendered = filter_predicate(where)
+            assert rendered
+            expected[as_filter] = expected[name]
+            read[as_filter] = _orgs_and_tables(ch_client, two_org_table, rendered)
+
+        expected[f"{name}, brackets"] = _brackets_clickhouse_reads(ch_client, where)
+        read[f"{name}, brackets"] = [
+            len(where[: token.start].encode())
+            for token in tokenize(where, subject="A rule")
+            if token.token_type in (TokenType.L_PAREN, TokenType.R_PAREN)
+        ]
+
+    assert read == expected

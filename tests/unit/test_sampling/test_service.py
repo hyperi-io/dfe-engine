@@ -36,6 +36,7 @@ from dfe_engine.sampling.kafka_reader import build_source
 from dfe_engine.sampling.service import _reservoir
 from dfe_engine.settings import ClickHouseSettings, KafkaSettings, SamplerSettings
 from dfe_engine.source.registry import SourceNotFoundError
+from tests.support.caller_conditions import REFUSED
 from tests.support.clickhouse_local import clickhouse_names
 from tests.support.streamed_rows import StreamsQueryRows
 
@@ -227,6 +228,7 @@ REFUSED_FILTERS.update(
         "serial counter written to Keeper": "generateSerialID(msg) > 0",
     }
 )
+REFUSED_FILTERS.update(REFUSED)
 
 
 @pytest.mark.parametrize("filter_sql", list(REFUSED_FILTERS.values()), ids=list(REFUSED_FILTERS))
@@ -280,6 +282,8 @@ def test_every_clickhouse_function_named_like_in_is_refused():
     for name in names:
         with pytest.raises(ValueError):
             filter_predicate(f"{name}(_source, ('a', 'b')) = 1")
+        with pytest.raises(ValueError):
+            filter_predicate(f"arrayMap({name}, [_source], [('a', 'b')]) = [1]")
 
 
 def test_every_clickhouse_dictionary_function_is_refused():
@@ -291,6 +295,8 @@ def test_every_clickhouse_dictionary_function_is_refused():
     for name in names:
         with pytest.raises(ValueError, match="reads outside the table"):
             filter_predicate(f"{name}('d', 'v', toUInt64(1)) = 'x'")
+        with pytest.raises(ValueError, match="may not pass"):
+            filter_predicate(f"arrayMap({name}, ['d'], ['v'], [1]) = ['x']")
 
 
 def test_every_clickhouse_ai_function_and_alias_is_refused():
@@ -302,6 +308,8 @@ def test_every_clickhouse_ai_function_and_alias_is_refused():
     for name in names:
         with pytest.raises(ValueError, match="sends data to another service"):
             filter_predicate(f"{name}(msg, 'x') = 'y'")
+        with pytest.raises(ValueError, match="may not pass"):
+            filter_predicate(f"arrayMap({name}, [msg]) = ['y']")
 
 
 @pytest.mark.parametrize(

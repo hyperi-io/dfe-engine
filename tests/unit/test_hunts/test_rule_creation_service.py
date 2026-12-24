@@ -17,11 +17,24 @@ from dfe_engine.hunts.rule_creation_service import (
 from dfe_engine.hunts.rule_guard import VolumeBand
 from dfe_engine.hunts.rule_rewriter import RuleRewriter
 from dfe_engine.settings import DetectionGuardSettings, HuntsSettings
+from tests.support.caller_conditions import ACCEPTED, REFUSED
 
 
 @pytest.fixture
 def service():
     return RuleCreationService()
+
+
+@pytest.mark.parametrize("where", REFUSED.values(), ids=list(REFUSED))
+def test_a_stored_condition_clickhouse_could_read_differently_is_refused(service, where):
+    [error] = service.condition_errors(where)
+
+    assert error.message.startswith("A rule's detection condition ")
+
+
+@pytest.mark.parametrize("where", ACCEPTED.values(), ids=list(ACCEPTED))
+def test_a_stored_condition_read_one_way_passes(service, where):
+    assert service.condition_errors(where) == []
 
 
 # -- RuleCreateRequest model ---------------------------------
@@ -338,11 +351,17 @@ class TestSqlValidation:
         errors = service.validate_sql("SELECT count() FROM logs WHERE x = 1))")
         assert any("parenthesis" in e.message.lower() for e in errors)
 
-    def test_reject_garbage_that_passes_the_keyword_checks(self, service):
+    @pytest.mark.parametrize(
+        ("sql", "message"),
+        [
+            ("SELECT 1 SELECT 1 FROM dfe.main LIMIT 1", "parse"),
+            ("SELECT 1SELECT 1 FROM dfe.main LIMIT 1", "put a space after a number"),
+        ],
+    )
+    def test_reject_garbage_that_passes_the_keyword_checks(self, service, sql, message):
         # SELECT and FROM both present, still not SQL.
-        errors = service.validate_sql("SELECT 1SELECT 1 FROM dfe.main LIMIT 1")
-        assert errors, "a query that does not parse must not validate"
-        assert any("parse" in e.message.lower() for e in errors)
+        errors = service.validate_sql(sql)
+        assert any(message in e.message.lower() for e in errors)
 
     def test_reject_two_statements(self, service):
         errors = service.validate_sql("SELECT 1 FROM logs; SELECT 2 FROM logs")

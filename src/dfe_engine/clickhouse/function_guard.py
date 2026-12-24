@@ -39,10 +39,15 @@ with one of those names must be backtick-quoted before ``IN``. Any other keyword
 sqlglot accepts as a name, such as ``END`` or ``SETTINGS``, is read as ending an
 operand, and ClickHouse 26.9.4 refuses ``x END in(...)`` and its like as a
 syntax error.
+
+The check holds only while sqlglot and ClickHouse split the text into the same
+tokens, so :func:`tokenize` refuses text the two may split differently. Every path
+that takes caller SQL reads its tokens there.
 """
 
 import itertools
 import re
+from collections.abc import Sequence
 from typing import ClassVar
 
 from sqlglot.dialects.clickhouse import ClickHouse
@@ -54,13 +59,48 @@ _CLICKHOUSE = Dialect.get_or_raise("clickhouse")
 
 
 class _CallerTokenizer(ClickHouse.Tokenizer):
-    """ClickHouse's tokens, with every word read as a word.
-
-    sqlglot takes a leading ``SYSTEM``, ``SHOW`` or ``RENAME`` for a command and hands back
-    the rest of the text as one string, so ``system = 1 AND url(x)`` would show no call.
-    """
+    """ClickHouse's tokens, with a statement word such as SHOW read as any other word."""
 
     COMMANDS: ClassVar[set[TokenType]] = set()  # noqa: V107
+
+
+# Text sqlglot and ClickHouse 26.8 and 26.10 split into the same tokens. A match ends at
+# the first character the two may read differently.
+_READ_ALIKE = re.compile(
+    r"""
+    (?: [\t\n\r !%&()*+,:;<=>?@\[\]^|}~]
+      # ClickHouse reads no escape in a hex or binary literal, x'4a' or b'01'.
+      | [xXbB] ' [0-9A-Fa-f]*+ ' (?!')
+      | (?! [xXbB] ' ) [A-Za-z_] \w*+
+      | 0 (?: [xX][0-9A-Fa-f]++ | [bB][01]++ ) (?![\w.])
+      | \d++ (?:_\d++)*+ (?: \. (?:\d++ (?:_\d++)*+ )?+ )?+ (?:[eE][+-]?\d++)?+ (?![\w.])
+      | \. \d++ (?:_\d++)*+ (?:[eE][+-]?\d++)?+ (?![\w.])
+      # A path segment, which may start with a digit, as in _json.4xx.
+      | (?<= [\w)\]"`] ) \. (?: (?! \d++ [eE][+-] | [xXbB] ' ) \w++ )?+
+      | --[^\n]*+
+      | -(?!\|-)
+      | \{(?!\{[-+]|[%#])
+      | /\* (?: (?!/\*|\*/) . )*+ \*/
+      | /(?![/*])
+      | \#[ !][^\n]*+
+      | ' (?: [^'\\] | \\. | '' )*+ '
+      | " (?: [^"\\] | \\. | "" )*+ "
+      | ` (?: [^`\\] | \\. | `` )*+ `
+    )*+
+    """,
+    re.VERBOSE | re.DOTALL | re.ASCII,
+)
+
+# What to write in place of a character that ends _READ_ALIKE.
+_PLAIN_FORMS = {
+    "$": "put a name or text holding it in plain quotes",
+    "/": "write a comment as -- to the end of the line, or as /* */ with no comment inside it",
+    "#": "write a comment as -- to the end of the line",
+    ".": "write a number with a digit before its point, and a path with no space in it",
+    "-": "put a space after it",
+    "{": "write a template's value in place of its braces",
+    "\\": "put text holding it in plain quotes",
+}
 
 
 class CallNotPermittedError(ValueError):
@@ -224,6 +264,13 @@ _OPERAND_ENDS = (
             TokenType.R_PAREN,
             TokenType.STRING,
             TokenType.UNICODE_STRING,
+            # Statement words ClickHouse reads as a column before IN.
+            TokenType.ALTER,
+            TokenType.CREATE,
+            TokenType.DROP,
+            TokenType.FETCH,
+            TokenType.GRANT,
+            TokenType.REVOKE,
         }
     )
     - _EXPRESSION_LEADS
@@ -232,6 +279,25 @@ _OPERAND_ENDS = (
 
 # Words between an operand and the IN operator: x NOT IN (...), x GLOBAL IN (...).
 _IN_MODIFIERS = frozenset({TokenType.GLOBAL, TokenType.NOT})
+
+# Calls written with FROM between their arguments, as in extract(day FROM ts).
+_CALLS_TAKING_FROM = frozenset({"extract", "overlay", "substring", "trim"})
+
+# ClickHouse's array* and map* functions take another function by its name alone, as in
+# arrayMap(lower, names), and so does the APPLY column modifier. Names keep their case.
+_HIGHER_ORDER = re.compile(r"(?:array|map)[A-Z]\w*")
+_REFUSED_BY_NAME = re.compile(
+    r"file|dict(?:Get|Has|Is)\w*|region(?:To|In|Hierarchy)\w*|joinGet\w*|hasColumnInTable"
+    r"|naiveBayes\w*|(?:ai|AI)[A-Z]\w*|generateSerialID"
+)
+
+_NAME_TOKENS = frozenset({TokenType.VAR, TokenType.IDENTIFIER, TokenType.DOT})
+_LITERAL_TOKENS = frozenset(
+    {TokenType.STRING, TokenType.NUMBER, TokenType.HEX_STRING, TokenType.BIT_STRING}
+)
+
+_OPENING = frozenset({TokenType.L_PAREN, TokenType.L_BRACKET, TokenType.L_BRACE})
+_CLOSING = frozenset({TokenType.R_PAREN, TokenType.R_BRACKET, TokenType.R_BRACE})
 
 
 def _leads_an_expression(token: Token) -> bool:
@@ -269,16 +335,146 @@ def tokenize(sql: str, *, subject: str) -> list[Token]:
 
     Raises:
         CallNotPermittedError: If ClickHouse's tokens cannot be read, which
-            leaves the calls in the SQL unknown.
+            leaves the calls in the SQL unknown, or if a query has no SELECT.
     """
     try:
-        return _CallerTokenizer(dialect=_CLICKHOUSE).tokenize(sql)
+        tokens = _CallerTokenizer(dialect=_CLICKHOUSE).tokenize(sql)
     except SqlglotError as exc:
         detail = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
         raise CallNotPermittedError(f"{subject} is not ClickHouse SQL: {detail}") from exc
     # sqlglot raises AttributeError and RecursionError on some input it cannot read.
     except Exception as exc:
         raise CallNotPermittedError(f"{subject} is not ClickHouse SQL") from exc
+    _refuse_text_read_two_ways(sql, subject)
+    _refuse_from_without_select(tokens, subject)
+    return tokens
+
+
+def _refuse_text_read_two_ways(sql: str, subject: str) -> None:
+    """Raise at the first character outside quotes and comments that has two readings."""
+    alike = _READ_ALIKE.match(sql)
+    end = alike.end() if alike else 0
+    if end == len(sql):
+        return
+    character = sql[end]
+    shown = character if "!" <= character <= "~" else f"U+{ord(character):04X}"
+    form = _PLAIN_FORMS.get(character, "use plain quotes and spaces")
+    if character.isdecimal():
+        form = "put a space after a number, and quote a name that starts with a digit"
+    raise CallNotPermittedError(
+        f"{subject} may not use {shown} outside quotes (character {end + 1}): {form}"
+    )
+
+
+def _refuse_from_without_select(tokens: Sequence[Token], subject: str) -> None:
+    """Raise for a query written without SELECT, which ClickHouse reads as ``SELECT *``."""
+    for index, token in enumerate(tokens):
+        if token.token_type is not TokenType.FROM or not _may_start_a_from_clause(tokens, index):
+            continue
+        opener, selects = _own_brackets(tokens, index)
+        argument = opener is not None and 0 < opener < index - 1
+        if selects or (argument and tokens[opener - 1].text.lower() in _CALLS_TAKING_FROM):
+            continue
+        raise CallNotPermittedError(
+            f"{subject} may not use FROM without a SELECT: "
+            "a column named from must be backtick-quoted, as `from`"
+        )
+
+
+def _may_start_a_from_clause(tokens: Sequence[Token], index: int) -> bool:
+    """Whether the FROM at ``index`` has a table after it.
+
+    It has none as a path segment (``_json.from``), in ``IS DISTINCT FROM`` or before
+    an operator (``from = 'a'``).
+    """
+    before = [token.token_type for token in tokens[max(index - 2, 0) : index]]
+    if before[-1:] == [TokenType.DOT]:
+        return False
+    if before[-1:] == [TokenType.DISTINCT] and before[0] in (TokenType.IS, TokenType.NOT):
+        return False
+    if index + 1 == len(tokens):
+        return False
+    following = tokens[index + 1]
+    # ClickHouse takes a string as a table's name too.
+    return following.token_type in _OPENING | {TokenType.STRING} or names_a_table(following)
+
+
+def _own_brackets(tokens: Sequence[Token], index: int) -> tuple[int | None, bool]:
+    """The bracket open around ``index``, None at the top, and whether it holds a SELECT."""
+    selects = False
+    opener = None
+    for step, ends in ((-1, TokenType.L_PAREN), (1, TokenType.R_PAREN)):
+        depth = 0
+        at = index + step
+        while 0 <= at < len(tokens):
+            kind = tokens[at].token_type
+            if kind is ends and depth == 0:
+                opener = at if step < 0 else opener
+                break
+            if kind in (TokenType.L_PAREN, TokenType.R_PAREN):
+                depth += -1 if kind is ends else 1
+            selects = selects or (kind is TokenType.SELECT and depth == 0)
+            at += step
+    return opener, selects
+
+
+def names_a_table(token: Token) -> bool:
+    """Whether a token can be part of a table name: a word, a quoted name or a dot.
+
+    sqlglot reads a pair such as ``DOUBLE PRECISION`` as one token, and ClickHouse may
+    read it as a table and its alias.
+    """
+    if token.token_type in _NAME_TOKENS:
+        return True
+    words = token.text.split()
+    return token.token_type not in _LITERAL_TOKENS and all(word.isidentifier() for word in words)
+
+
+def in_takes_a_table(tokens: Sequence[Token], index: int) -> bool:
+    """Whether the IN at ``index`` takes a table: ``IN t``, ``IN db.t``, ``IN (t)``, ``IN ((t))``.
+
+    ClickHouse reads a lone name after IN, bracketed or not, as a table unless a
+    column of that name shadows it. Anything but a bracket after IN is refused, and
+    a bracket holding nothing but a name is too.
+    """
+    following = tokens[index + 1 :]
+    opened = 0
+    while opened < len(following) and following[opened].token_type is TokenType.L_PAREN:
+        opened += 1
+    if not opened:
+        return True
+    inside = following[opened:]
+    run = 0
+    while run < len(inside) and names_a_table(inside[run]):
+        run += 1
+    return 0 < run < len(inside) and inside[run].token_type is TokenType.R_PAREN
+
+
+def refuse_more_than_a_value(sql: str, *, subject: str, a_list: bool = False) -> None:
+    """Raise unless ``sql`` is one expression over the row, or a list of them.
+
+    Args:
+        sql: SQL spliced into a longer statement as written.
+        subject: What the caller supplied, named in the message.
+        a_list: Whether commas separate its parts, as in an enum's values.
+
+    Raises:
+        CallNotPermittedError: It ends the expression it stands for, leaves a bracket
+            open, holds a SELECT, or names a table after IN.
+    """
+    depth = 0
+    tokens = tokenize(sql, subject=subject)
+    for index, token in enumerate(tokens):
+        kind = token.token_type
+        depth += (kind in _OPENING) - (kind in _CLOSING)
+        if depth < 0:
+            break
+        if kind is TokenType.SEMICOLON or (kind is TokenType.COMMA and depth == 0 and not a_list):
+            raise CallNotPermittedError(f"{subject} must be one expression, with no {token.text}")
+        if kind is TokenType.SELECT or (kind is TokenType.IN and in_takes_a_table(tokens, index)):
+            raise CallNotPermittedError(f"{subject} may not read another table")
+    if depth:
+        raise CallNotPermittedError(f"{subject} has a bracket with no partner")
 
 
 def refuse_calls_outside_the_row(
@@ -297,6 +493,11 @@ def refuse_calls_outside_the_row(
     """
     if tokens is None:
         tokens = tokenize(sql, subject=subject)
+    for index, token in enumerate(tokens):
+        if _passed_as_a_function(tokens, index):
+            raise CallNotPermittedError(
+                f"{subject} may not pass {token.text} where ClickHouse calls it as a function"
+            )
     for index, (name, following) in enumerate(itertools.pairwise(tokens)):
         if following.token_type is not TokenType.L_PAREN:
             continue
@@ -317,6 +518,35 @@ def refuse_calls_outside_the_row(
             raise CallNotPermittedError(
                 f"{subject} may not call {name.text}(), which sends data to another service"
             )
+
+
+def _passed_as_a_function(tokens: Sequence[Token], index: int) -> bool:
+    """Whether ClickHouse calls a refused function named at ``index``, with no bracket after it.
+
+    It does for the name after APPLY, and for the first of several arguments of an
+    ``array*`` or ``map*`` call, in extra brackets or with an alias too.
+    """
+    name = tokens[index]
+    if name.token_type in _LITERAL_TOKENS or not (
+        _REFUSED_BY_NAME.fullmatch(name.text) or IN_FUNCTION.fullmatch(name.text)
+    ):
+        return False
+    before = index - 1
+    while before >= 0 and tokens[before].token_type is TokenType.L_PAREN:
+        before -= 1
+    if before < 0:
+        return False
+    if tokens[before].text.lower() == "apply":
+        return True
+    brackets = index - 1 - before
+    if not brackets or not _HIGHER_ORDER.fullmatch(tokens[before].text):
+        return False
+    after = index + 1
+    while after < len(tokens) and tokens[after].token_type is TokenType.R_PAREN:
+        after += 1
+    if after - index > brackets or after == len(tokens):
+        return False
+    return tokens[after].token_type is TokenType.COMMA or names_a_table(tokens[after])
 
 
 def _before_in(tokens: list[Token], index: int) -> Token | None:

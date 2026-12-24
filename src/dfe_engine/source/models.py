@@ -37,6 +37,7 @@ from dfe_engine.api.conventions import PathTree
 from dfe_engine.clickhouse.function_guard import (
     CallNotPermittedError,
     refuse_calls_outside_the_row,
+    refuse_more_than_a_value,
 )
 from dfe_engine.core_resources.yaml_resource_type import ResourceType
 from dfe_engine.masking import (
@@ -319,14 +320,16 @@ class SchemaColumn(BaseModel):
 
         A DEFAULT, MATERIALIZED or ALIAS expression is evaluated by ClickHouse on
         every insert or read of the column, so a call reading outside the row or
-        posting it to another service fires on the data path, not on one query.
+        posting it to another service fires on the data path, not on one query. An
+        enum with no ``ch_override`` holds its values there, so it may be a list.
         """
         if not self.default:
             return []
+        subject = f"The default for column {self.name!r}"
+        values = self.type == "enum" and not self.ch_override
         try:
-            refuse_calls_outside_the_row(
-                self.default, subject=f"The default for column {self.name!r}"
-            )
+            refuse_calls_outside_the_row(self.default, subject=subject)
+            refuse_more_than_a_value(self.default, subject=subject, a_list=values)
         except CallNotPermittedError as exc:
             return [str(exc)]
         return []

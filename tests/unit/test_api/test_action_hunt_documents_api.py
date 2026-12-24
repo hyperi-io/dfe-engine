@@ -120,9 +120,20 @@ def test_an_action_that_keeps_the_hunt_valid_is_applied(client, app, admin_heade
     assert crud.get("hunts", "windows_hunt")["global_source_table_name"] == "dfe.cisco-ios"
 
 
-def test_an_action_that_breaks_a_rules_condition_is_422(client, app, admin_headers, tmp_path):
+@pytest.mark.parametrize(
+    ("where", "refusal"),
+    [
+        (_EXFIL, "may not call url()"),
+        ("EXISTS(FROM ref.items)", "may not use FROM without a SELECT"),
+        ("host = $$web$$", "may not use $ outside quotes"),
+    ],
+    ids=["a call", "a query without SELECT", "a dollar-quoted string"],
+)
+def test_an_action_that_breaks_a_rules_condition_is_422(
+    client, app, admin_headers, tmp_path, where, refusal
+):
     crud = _wire_rule(app, tmp_path)
-    _define_rule(client, admin_headers, "where_clause", _EXFIL)
+    _define_rule(client, admin_headers, "where_clause", where)
 
     resp = client.post("/api/v1/governance/actions/retune/invoke", headers=admin_headers)
 
@@ -130,7 +141,7 @@ def test_an_action_that_breaks_a_rules_condition_is_422(client, app, admin_heade
     body = resp.json()
     assert body["code"] == "invalid_document"
     assert body["detail"].startswith("rules/certutil: ")
-    assert "may not call url()" in body["detail"]
+    assert refusal in body["detail"]
     assert crud.get("rules", "certutil") == _RULE
 
 
