@@ -11,6 +11,7 @@ per-request via ``Depends()``.  Authentication checks four paths in order:
 """
 
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import nullcontext
 from datetime import timedelta
 from typing import TYPE_CHECKING, Annotated, Any, NamedTuple
 
@@ -183,6 +184,7 @@ def bootstrap_registries(
             settings,
             client=lambda: get_interactive_clickhouse_client(settings),
             rules_dir=rules.directory if rules is not None else settings.hunts.rules_dir,
+            reading=gitcrud.reading if gitcrud is not None else nullcontext,
         )
         _registries["hunt_schedule"] = schedule
         _registries["hunt_configs"] = HuntConfigRegistry(
