@@ -171,6 +171,7 @@ from dfe_engine.source.registry import (
     SourceNotFoundError,
     SourceReservedTableError,
     SourceRuleError,
+    SourceUnreadableError,
     SourceValidationError,
 )
 from dfe_engine.source.type_registry import LOW_CARDINALITY, Cardinality, fold_cardinality
@@ -250,7 +251,7 @@ def invalid_rule_problem(exc: SourceRuleError) -> ProblemError:
 def _raise_save_validation_http(exc: SourceValidationError) -> NoReturn:
     """Map registry validation errors to HTTP responses (never 500)."""
     # 409, matching the core-resource guard's answer for roles, schemas and field maps.
-    if isinstance(exc, (SourceCoreResourceError, SourceReservedTableError)):
+    if isinstance(exc, (SourceCoreResourceError, SourceReservedTableError, SourceUnreadableError)):
         raise ProblemError(409, str(exc), code="conflict", source=exc.source) from exc
     if isinstance(exc, SourceMatchConflictError):
         raise ProblemError(
@@ -3706,6 +3707,9 @@ async def delete_source(
     A delete production+team sends to review answers ``review_required`` and
     touches nothing else: main still carries the source, so its topics, records and
     Search source stay until the branch is merged.
+
+    A stored source that no longer parses is deleted too. Its topics stay, because
+    only the definition says which are its own, and ``message`` says so.
     """
     routing = ReviewRouting()
     source = await run_blocking(
@@ -3721,7 +3725,11 @@ async def delete_source(
         return SourceDeleteResponse(source=name, message=AWAITING_REVIEW, **review_fields(routing))
     # Off the event loop: the admin calls block for their full timeout when no
     # broker answers, which is the norm on the Kafka-less profile.
-    topics_removed, topics_failed = await asyncio.to_thread(_remove_source_topics, source, settings)
+    topics_removed, topics_failed = (
+        ([], [])
+        if source is None
+        else await asyncio.to_thread(_remove_source_topics, source, settings)
+    )
     # Deleting a topic destroys what is on it, so it is attributable and belongs
     # in the audit record rather than only in a log line.
     audit_resource_change(
@@ -3737,18 +3745,30 @@ async def delete_source(
     await _rebuild_all_sources(registry=registry, settings=settings, sources=[name])
     return SourceDeleteResponse(
         source=name,
+        message="deleted" if source is not None else _DELETED_UNREADABLE,
         apps_synced=apps.changes,
         apps_sync_error=apps.error,
         restart_required=apps.restart_required,
     )
 
 
+_DELETED_UNREADABLE = (
+    "deleted, but any Kafka topics it had stay, because its stored definition can't be read"
+)
+
+
 def _delete_stored_source(
     name: str, user: Any, registry: Any, settings: Any, routing: ReviewRouting
-) -> Source:
-    """Delete one source and its deployment records and return it as it was, or 404."""
+) -> Source | None:
+    """Delete one source and its deployment records, or 404.
+
+    Returns:
+        The source as it was, None when its stored definition no longer parses.
+    """
     try:
         source = registry.get_source(name)
+    except SourceUnreadableError:
+        source = None
     except SourceNotFoundError:
         raise ProblemError(404, f"Source {name!r} not found", code="not_found") from None
     try:
@@ -3944,7 +3964,10 @@ def _apply_bulk(
             if body.action == "delete":
                 # Read before the delete, for the topics it owns. A name with no
                 # stored source still deletes, as it did before it had topics.
-                stored = registry.get_source(name) if registry.source_exists(name) else None
+                try:
+                    stored = registry.get_source(name)
+                except SourceNotFoundError, SourceUnreadableError:
+                    stored = None
                 registry.delete_source(
                     name, created_by=user.user_id, deployment_store=records, routing=one
                 )

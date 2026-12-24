@@ -64,6 +64,9 @@ if TYPE_CHECKING:
 
 _SOURCES_CLASS = "sources"
 
+# How many failed fields an unreadable source names, so one broken document can't flood a log line.
+_UNREADABLE_REASONS = 5
+
 
 class SourceRegistryError(Exception):
     """Base exception for source registry errors."""
@@ -71,6 +74,26 @@ class SourceRegistryError(Exception):
 
 class SourceNotFoundError(SourceRegistryError):
     """Source not found in the registry."""
+
+
+class SourceUnreadableError(SourceRegistryError):
+    """A stored source no longer parses, so it can be deleted or replaced and not used."""
+
+    def __init__(self, source: str, exc: ValidationError) -> None:
+        reasons = "; ".join(
+            ": ".join(part for part in (".".join(map(str, e["loc"])), e["msg"]) if part)
+            for e in exc.errors(include_input=False, include_url=False)[:_UNREADABLE_REASONS]
+        )
+        self.source = source
+        super().__init__(f"stored source {source!r} can't be read: {reasons}")
+
+
+def _parse_stored(name: str, stored: dict[str, Any]) -> Source:
+    """The stored document as a source, or :class:`SourceUnreadableError` saying why it isn't one."""
+    try:
+        return Source.model_validate(stored)
+    except ValidationError as exc:
+        raise SourceUnreadableError(name, exc) from exc
 
 
 class SourceValidationError(SourceRegistryError):
@@ -573,12 +596,13 @@ class SourceRegistry:
 
         Raises:
             SourceNotFoundError: Source not found.
+            SourceUnreadableError: The stored source no longer parses.
         """
         config_data = self._get_raw(source_name)
         if config_data is None:
             raise SourceNotFoundError(f"Source not found: {source_name!r}")
 
-        return Source.model_validate(config_data)
+        return _parse_stored(source_name, config_data)
 
     def core_source_names(self) -> list[str]:
         """Every stored engine-owned source, by name.
@@ -853,9 +877,9 @@ class SourceRegistry:
                 continue
 
             try:
-                source = Source.model_validate(config_data)
-            except Exception:
-                logger.warning(f"Failed to parse source {table!r}, skipping")
+                source = _parse_stored(table, config_data)
+            except SourceUnreadableError as exc:
+                logger.warning("source skipped", source=table, error=str(exc))
                 continue
 
             if enabled_only and not source.enabled:
@@ -914,15 +938,16 @@ class SourceRegistry:
             if config_data is None:
                 continue
             try:
-                source = Source.model_validate(config_data)
-                if states is not None:
-                    if source.state not in states:
-                        continue
-                elif enabled_only and not source.enabled:
+                source = _parse_stored(table, config_data)
+            except SourceUnreadableError as exc:
+                logger.warning("source skipped", source=table, error=str(exc))
+                continue
+            if states is not None:
+                if source.state not in states:
                     continue
-                sources.append(source)
-            except Exception:
-                logger.warning(f"Failed to parse source {table!r}, skipping")
+            elif enabled_only and not source.enabled:
+                continue
+            sources.append(source)
 
         return sources
 
@@ -1006,9 +1031,9 @@ class SourceRegistry:
                 continue
 
             try:
-                existing = Source.model_validate(config_data)
-            except Exception:
-                logger.warning(f"Failed to parse source {table!r}, skipping its conflict check")
+                existing = _parse_stored(table, config_data)
+            except SourceUnreadableError as exc:
+                logger.warning("source skipped in the conflict check", source=table, error=str(exc))
                 continue
             # Dormant counts as conflicting, because its schema is pre-positioned and it
             # may activate later. Only a disabled source releases its condition.

@@ -1,6 +1,7 @@
 """Tests for sources router -- CRUD, pagination, search, sort, bulk."""
 
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -1242,6 +1243,49 @@ class TestDeleteSource:
             client.delete("/api/v1/sources/test-source", headers=admin_headers).status_code == 200
         )
         assert removed == ["test-source_land"]
+
+    @pytest.mark.parametrize("bulk", [False, True])
+    def test_a_stored_source_that_no_longer_parses_is_named_and_deletes(
+        self,
+        client: TestClient,
+        admin_headers: dict,
+        app,
+        sample_source: dict,
+        monkeypatch,
+        bulk: bool,
+    ):
+        removed: list[str] = []
+        monkeypatch.setattr(
+            "dfe_engine.kafka.topics.remove_topics",
+            lambda names, **kw: _removed(removed, names),
+        )
+        client.post("/api/v1/sources", json=sample_source, headers=admin_headers)
+        stored = Path(app.state.settings.source.sources_dir) / "test-source.yaml"
+        stored.write_text("source: test-source\nstate: paused\n", encoding="utf-8")
+        _registries["source"]._require_store()._refresh_all()
+
+        for method, path in (("GET", ""), ("POST", "/build")):
+            resp = client.request(
+                method, f"/api/v1/sources/test-source{path}", headers=admin_headers
+            )
+            assert resp.status_code == 409, resp.text
+            assert resp.json()["code"] == "conflict"
+            assert "stored source 'test-source' can't be read: state: " in resp.json()["detail"]
+            assert "paused" not in resp.text
+
+        if bulk:
+            resp = client.post(
+                "/api/v1/sources/bulk",
+                json={"action": "delete", "sources": ["test-source"]},
+                headers=admin_headers,
+            )
+            assert resp.json()["succeeded"] == ["test-source"]
+        else:
+            resp = client.delete("/api/v1/sources/test-source", headers=admin_headers)
+            assert "topics it had stay" in resp.json()["message"]
+        assert resp.status_code == 200, resp.text
+        assert not stored.exists()
+        assert removed == []
 
     def test_bulk_delete_takes_each_source_topics_with_it(
         self, client: TestClient, admin_headers: dict, app, monkeypatch
