@@ -7,9 +7,8 @@ contract the server does not implement. The workflow triggers on CHANGES to the
 file, so a spec that is never regenerated never fires the sync either: the drift
 is silent at both ends.
 
-``dfe-api`` is NOT a consumer: it builds its command tree from
-``create_app().openapi()`` live, so it is immune to this file going stale
-(``dfe_engine/cli/auto/app.py``). dfe-ui is the one that inherits the drift.
+The ``dfe`` CLI builds its command tree from the same file
+(``dfe_engine/cli/auto/app.py``), so an operation missing here has no command.
 
 ``info.version`` is dropped from the STRUCTURAL comparison deliberately. It comes
 from package metadata, which is the release version in a built artefact and
