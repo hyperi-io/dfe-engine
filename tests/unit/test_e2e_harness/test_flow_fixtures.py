@@ -23,6 +23,7 @@ import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import get_args
 
 import httpx
 import pytest
@@ -32,6 +33,7 @@ from dfe_engine.appmgmt import catalogue
 from dfe_engine.settings import DFESettings
 from dfe_engine.source.flow import FlowError, resolve_flow, runs_per_source_apps
 from dfe_engine.source.models import Source
+from dfe_engine.transport import SourceTransport
 from tests.e2e.flows import shapes, test_flows
 from tests.e2e.flows.conftest import (
     FlowEngine,
@@ -226,7 +228,7 @@ class TestTheTransportRule:
         # Every catalogue entry runs a dfe-transform-elastic of its own.
         elastic = catalogue.APP_CATALOGUE["dfe-transform-elastic"]
         entry = next(s for s in shapes.load_shapes() if s.name == "catalogue")
-        for transport in shapes.transports_for("both"):
+        for transport in get_args(SourceTransport):
             runs = elastic.carries(transport) and runs_per_source_apps(transport)
             assert (entry.skip_reason(transport) is None) is runs
 
