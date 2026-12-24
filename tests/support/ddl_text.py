@@ -41,6 +41,7 @@ REFUSED_TEXT = {
     "default, a column comment": ("default", "1 COMMENT 'a'"),
     "default, a time to live": ("default", "1 TTL now()"),
     "default, a codec": ("default", "1 CODEC(NONE)"),
+    "default, a codec after a column named interval": ("default", "interval CODEC(NONE)"),
     "default, a position": ("default", "1 FIRST"),
     "default, a second default": ("default", "1 MATERIALIZED 2"),
     "default, a null clause": ("default", "1 NOT NULL"),

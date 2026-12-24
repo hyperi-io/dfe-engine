@@ -504,9 +504,13 @@ def refuse_more_than_a_value(sql: str, *, subject: str, a_list: bool = False) ->
 def _is_one_expression(sql: str, tokens: Sequence[Token]) -> bool:
     """Whether ``sql`` parses as one expression, with no alias or column clause after it."""
     try:
-        sqlglot.parse_one(sql, read=_CLICKHOUSE, into=exp.Condition)
+        tree = sqlglot.parse_one(sql, read=_CLICKHOUSE, into=exp.Condition)
+        units = [interval.text("unit").upper() for interval in tree.find_all(exp.Interval)]
     # sqlglot raises AttributeError and RecursionError on some input it cannot read.
     except Exception:
+        return False
+    # With no unit ClickHouse reads a column named interval, and a clause after it.
+    if any(unit not in _CLICKHOUSE.VALID_INTERVAL_UNITS for unit in units):
         return False
     # sqlglot takes these two into the expression, and ClickHouse reads a column clause.
     kinds = [token.token_type for token in tokens]
