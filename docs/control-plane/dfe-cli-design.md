@@ -16,7 +16,7 @@ The command tree:
 
 - One group per API tag, one command per operation: `dfe hunts list | get | create | apply | delete | run | status`.
 - Path parameters are positional arguments, in path order. Body fields become flags, and `--cli-input-json`, `--cli-input-yaml` and `--generate-cli-skeleton` take or print the whole body.
-- The tree is read from the installed engine package's app factory (`load_live_spec`), so it matches the engine version installed beside it. An endpoint opts out with `x-scalo.cli.hidden`.
+- The tree is read from the committed `openapi/openapi.json`, which the image holds too, so it matches the engine version installed beside it. It lists every operation a deployment can switch on, so a `dfe sigma` command answers 404 where Sigma is off. An installed wheel has no copy of the file and builds the app to read its document, which more than doubles a command's memory. An endpoint opts out with `x-scalo.cli.hidden`.
 - Commands with no operation behind them are mounted on top: `login`, `logout`, `config`, `auth list`, `auth print-access-token`, `local`, `schema` and `kafka client-config`.
 
 Global options:

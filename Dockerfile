@@ -36,6 +36,8 @@ RUN uv python install --no-bin \
     && UV_NO_BUILD=1 uv sync --frozen --no-dev --no-install-project
 
 COPY src/ src/
+# The dfe command builds its tree from it
+COPY openapi/openapi.json openapi/
 RUN uv sync --frozen --no-dev
 
 # The schema seed bootstrap.py copies on first run (README.md, Configuration), and
