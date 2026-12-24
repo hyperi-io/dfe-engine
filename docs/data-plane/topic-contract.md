@@ -77,7 +77,7 @@ The table lists the settings that govern the topics DFE creates.
 | `kafka.ensure_topics` | Whether the topics are DFE's to manage |
 
 - `kafka.topic_partitions`: a converge widens an existing topic to it.
-- `kafka.topic_replication_factor`: unset takes the dfe-schemas landing default (3) clamped to the broker count the bus reports so a managed broker that rejects fewer than 3 replicas gets 3. A converge reports a difference and changes nothing.
+- `kafka.topic_replication_factor`: covers the bootstrap topics and each source's. Unset takes the dfe-schemas landing default (3) clamped to the broker count the bus reports so a managed broker that rejects fewer than 3 replicas gets 3. A converge reports a difference and changes nothing.
 - `kafka.topic_retention_ms`: applies to the topics DFE creates and converges. Unset leaves the broker default.
 - `kafka.topic_cleanup_policy`: applies to the same topics as retention.
 - `kafka.topic_compression_type`: applies to the topics DFE creates and converges. Default `producer`: the broker stores each batch in the codec its producer chose (zstd level 3 across DFE) and never recompresses it. Empty leaves the broker default.
