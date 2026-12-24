@@ -31,7 +31,7 @@ from pydantic import BaseModel
 from scalo.api import ListParams, Page, ProblemError, paginate
 from scalo.logger import logger
 
-from dfe_engine.api.deps import CurrentUser, check_action, require_action
+from dfe_engine.api.deps import CurrentUser, check_action, is_action_allowed, require_action
 from dfe_engine.api.v1.helm import shown_vars
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
@@ -187,6 +187,18 @@ def list_class_resources(
     return paginate(gc.list(cls), query)
 
 
+def _without_programs(flat: dict[str, Any]) -> dict[str, Any]:
+    """A source's vars with each version's program text replaced by a withheld marker."""
+    kept: dict[str, Any] = {}
+    for path, value in flat.items():
+        head, found, _ = path.partition("transform.programs[")
+        if found:
+            kept[f"{head}transform.programs_withheld"] = True
+        else:
+            kept[path] = value
+    return kept
+
+
 @router.get("/classes/{cls}/resources/{name}/vars", response_model=Page[VarEntry])
 def list_class_resource_vars(
     query: ListParams, cls: str, name: str, user: CurrentUser, request: Request
@@ -208,6 +220,8 @@ def list_class_resource_vars(
         flat = shown_vars(gc, cls, name)
     except ResourceNotFoundError as exc:
         raise ProblemError(404, str(exc), code="not_found") from exc
+    if cls == "sources" and not is_action_allowed(request, user, scopes_dict["helmvars_read"]):
+        flat = _without_programs(flat)
     return paginate(
         [
             VarEntry(

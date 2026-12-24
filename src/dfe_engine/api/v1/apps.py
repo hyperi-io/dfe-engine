@@ -50,6 +50,7 @@ the same privilege as reading configuration.
 
 import copy
 import functools
+from collections.abc import Sequence
 from dataclasses import asdict
 from typing import Any
 
@@ -1811,10 +1812,46 @@ def _file_doc(request: Request, app: AppInstance, fs) -> dict:
         return doc
     source = _program_source(app)
     transform = source.version(source.current).transform
-    set_path(doc, fs.values_path, [])
-    for program in transform.programs if transform else []:
-        files.upsert_file(doc, fs, program.name, program.content)
+    _put_programs(doc, fs, transform.programs if transform else [])
     return doc
+
+
+def _put_programs(doc: dict, fs, programs: Sequence[TransformProgram]) -> None:
+    """Replace the overlay's program set with *programs*."""
+    set_path(doc, fs.values_path, [])
+    for program in programs:
+        files.upsert_file(doc, fs, program.name, program.content)
+
+
+def enforce_programs(
+    request: Request,
+    user: Any,
+    engine: str | None,
+    source: str,
+    programs: Sequence[TransformProgram],
+) -> bool:
+    """Hold a source write's programs to the protected vars of the instance that would run them.
+
+    Returns:
+        Whether a protected var changes, on the caller's override.
+
+    Raises:
+        ProblemError: 403 ``protected_var`` or ``policy_violation``.
+    """
+    app = catalogue.APP_CATALOGUE.get(catalogue.transform_service(engine or ""))
+    gc = getattr(request.app.state, "gitcrud", None)
+    if gc is None or app is None or app.program_set is None:
+        return False
+    try:
+        instance = instances.instance_of(app.service, source)
+    except InvalidInstanceError:
+        return False
+    try:
+        doc = instances.read_overlay(gc, instance)
+    except ResourceNotFoundError:
+        doc = {}
+    _put_programs(doc, app.program_set, programs)
+    return _enforce(request, user, instance.overlay_name, doc)
 
 
 def checked_program(request: Request, fs, content: str) -> ValidationResult:
@@ -1877,7 +1914,7 @@ def _commit_files(
             TransformProgram(name=f.name, content=f.content) for f in files.list_files(doc, fs)
         ]
         source = registry.set_programs(
-            app.instance, programs, created_by=user.user_id, routing=review
+            app.instance, programs, created_by=user.user_id, routing=review, protected=protected
         )
     except SourceValidationError as exc:
         raise ProblemError(400, str(exc), code="invalid_programs") from exc

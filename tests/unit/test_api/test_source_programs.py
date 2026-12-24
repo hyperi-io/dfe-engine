@@ -10,12 +10,18 @@
 Real API and real local deploy repos.
 """
 
+import json
+
 import pytest
 
 from dfe_engine.api.deps import _registries
 from dfe_engine.gitcrud.engine import get_path
+from dfe_engine.governance.policies import PolicyStore
+from dfe_engine.source import catalogue as source_catalogue
+from dfe_engine.source.catalogue import load_source_catalogue
 from tests.support.held_callers import caller_in_group
 from tests.unit.test_api.test_app_contracts import _wire
+from tests.unit.test_api.test_governed_ops import _scoped_headers
 
 SOURCE = "edge"
 SOURCES = "/api/v1/sources"
@@ -281,3 +287,234 @@ class TestWritingAProgramNeedsTheAppConfigPermission:
 
         assert resp.status_code == 403, resp.text
         assert not _registries["source"].source_exists(SOURCE)
+
+
+def _shown(caller) -> list[dict]:
+    """The transform of every response that returns a source version."""
+    detail = caller.get(f"{SOURCES}/{SOURCE}")
+    assert detail.status_code == 200, detail.text
+    current = detail.json()["current"]
+    one = caller.get(f"{SOURCES}/{SOURCE}/versions/{current}")
+    assert one.status_code == 200, one.text
+    return [
+        detail.json()["versions"][current]["transform"],
+        detail.json()["transform"],
+        one.json()["version"]["transform"],
+    ]
+
+
+class TestACallerWithoutTheAppConfigRead:
+    """``ingest_admin`` reads sources and holds no ``helmvars:read``."""
+
+    @pytest.fixture
+    def feeds(self, app, client, api_settings):
+        return caller_in_group(app, api_settings, "feeds", roles=["ingest_admin"], org_ids=[])
+
+    def test_reads_the_source_without_its_program_text(
+        self, client, app, admin_headers, tmp_path, feeds
+    ):
+        _wire(app, tmp_path)
+        _create(client, admin_headers, [FIRST])
+
+        for transform in _shown(feeds):
+            assert transform["programs_withheld"] is True
+            assert "programs" not in transform
+            assert transform["engine"] == "vrl"
+
+    def test_a_source_with_no_programs_is_not_marked(
+        self, client, app, admin_headers, tmp_path, feeds
+    ):
+        _wire(app, tmp_path)
+        _create(client, admin_headers)
+
+        for transform in _shown(feeds):
+            assert "programs_withheld" not in transform
+
+    def test_writing_back_what_it_read_keeps_the_programs(
+        self, client, app, admin_headers, tmp_path, feeds
+    ):
+        _wire(app, tmp_path)
+        _create(client, admin_headers, [FIRST])
+        read = feeds.get(f"{SOURCES}/{SOURCE}").json()
+        version = read["versions"][read["current"]]
+
+        resp = feeds.put(
+            f"{SOURCES}/{SOURCE}",
+            json={
+                "source": SOURCE,
+                "match": version["match"],
+                "transform": version["transform"],
+                "description": "x",
+            },
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert _stored() == [FIRST]
+
+    def test_it_cannot_export_a_source_with_programs(
+        self, client, app, admin_headers, tmp_path, feeds
+    ):
+        _wire(app, tmp_path)
+        _create(client, admin_headers, [FIRST])
+
+        resp = feeds.get(f"{SOURCES}/{SOURCE}/export")
+
+        assert resp.status_code == 403, resp.text
+        assert FIRST["content"].strip() not in resp.text
+
+    def test_it_exports_a_source_without_programs(
+        self, client, app, admin_headers, tmp_path, feeds
+    ):
+        _wire(app, tmp_path)
+        _create(client, admin_headers)
+
+        resp = feeds.get(f"{SOURCES}/{SOURCE}/export")
+
+        assert resp.status_code == 200, resp.text
+
+
+@pytest.mark.parametrize(
+    "programs", [pytest.param([FIRST], id="with"), pytest.param(None, id="without")]
+)
+def test_a_caller_who_may_read_them_sees_no_marker(client, app, admin_headers, tmp_path, programs):
+    _wire(app, tmp_path)
+    _create(client, admin_headers, programs)
+    client.headers.update(admin_headers)
+
+    for transform in _shown(client):
+        assert transform["programs"] == (programs or [])
+        assert "programs_withheld" not in transform
+
+
+def test_the_var_listing_withholds_program_text(client, app, api_settings, admin_headers, tmp_path):
+    gc = _wire(app, tmp_path)
+    doc = {"versions": {"1.0.0": {"transform": {"engine": "vrl", "programs": [FIRST]}}}}
+    gc.put("sources", SOURCE, doc, "seed")
+    reader = _scoped_headers(
+        app, api_settings, username="varreader", role="var-reader", permissions=["sources:read"]
+    )
+    url = f"/api/v1/gitops/classes/sources/resources/{SOURCE}/vars"
+
+    withheld = client.get(url, headers=reader)
+    shown = client.get(url, headers=admin_headers)
+
+    assert withheld.status_code == 200, withheld.text
+    paths = {item["path"]: item["value"] for item in withheld.json()["items"]}
+    assert paths["versions.1.0.0.transform.programs_withheld"] is True
+    assert not [path for path in paths if "programs[" in path]
+    assert "programs[0].content" in shown.text
+
+
+@pytest.mark.parametrize(
+    "programs", [pytest.param([SECOND], id="changed"), pytest.param([], id="cleared")]
+)
+def test_a_governed_action_cannot_change_programs(client, app, admin_headers, tmp_path, programs):
+    gc = _wire(app, tmp_path)
+    stored = {"1.0.0": {"transform": {"engine": "vrl", "programs": [FIRST]}}}
+    gc.put("sources", SOURCE, {"versions": stored}, "seed")
+    wanted = {"1.0.0": {"transform": {"engine": "vrl", "programs": programs}}}
+    change = {"cls": "sources", "name": SOURCE, "path": "versions", "value": wanted}
+    action = {
+        "name": "swap-program",
+        "description": "swap",
+        "required_action": "action:invoke:swap-program",
+        "changes": [change],
+    }
+    created = client.post("/api/v1/governance/admin/actions", json=action, headers=admin_headers)
+    before = gc.head_revision()
+
+    resp = client.post("/api/v1/governance/actions/swap-program/invoke", headers=admin_headers)
+
+    assert "may not change a source's programs" in created.text + resp.text
+    assert resp.status_code >= 400, resp.text
+    assert gc.head_revision() == before
+    assert gc.get("sources", SOURCE)["versions"] == stored
+
+
+class TestAProtectedProgramSet:
+    """A caller who writes sources and app config, and holds no override."""
+
+    @pytest.fixture
+    def writer(self, app, client, api_settings):
+        return _scoped_headers(
+            app,
+            api_settings,
+            username="feedwriter",
+            role="feed-writer",
+            permissions=["source:read", "source:write", "helmvars:read", "helmvars:write"],
+        )
+
+    def _lock(self, client, admin_headers) -> None:
+        resp = client.post(
+            "/api/v1/governance/admin/policies",
+            json={"name": "lock", "protected": ["helmvars:*:fileSets.transforms.files"]},
+            headers=admin_headers,
+        )
+        assert resp.status_code < 300, resp.text
+
+    def test_a_create_is_refused(self, client, app, admin_headers, tmp_path, writer):
+        app.state.policy_store = PolicyStore(_wire(app, tmp_path))
+        self._lock(client, admin_headers)
+
+        resp = _create(client, writer, [FIRST])
+
+        assert resp.status_code == 403, resp.text
+        assert resp.json()["code"] == "protected_var"
+        assert not _registries["source"].source_exists(SOURCE)
+
+    @pytest.mark.parametrize(
+        "programs", [pytest.param([SECOND], id="changed"), pytest.param([], id="cleared")]
+    )
+    def test_an_edit_of_a_deployed_one_is_refused(
+        self, client, app, admin_headers, tmp_path, writer, programs
+    ):
+        app.state.policy_store = PolicyStore(_wire(app, tmp_path))
+        _create(client, admin_headers, [FIRST])
+        _deploy(client, admin_headers, "1.0.0")
+        self._lock(client, admin_headers)
+
+        resp = _edit(client, writer, _body(programs))
+
+        assert resp.status_code == 403, resp.text
+        assert resp.json()["code"] == "protected_var"
+        assert _stored() == [FIRST]
+
+    def test_an_edit_that_keeps_them_passes(self, client, app, admin_headers, tmp_path, writer):
+        app.state.policy_store = PolicyStore(_wire(app, tmp_path))
+        _create(client, admin_headers, [FIRST])
+        _deploy(client, admin_headers, "1.0.0")
+        self._lock(client, admin_headers)
+
+        resp = _edit(client, writer, _body(description="x"))
+
+        assert resp.status_code == 200, resp.text
+
+
+@pytest.mark.parametrize(
+    ("role", "codes"),
+    [("ingest_admin", ["forbidden"]), ("platform_admin", [])],
+    ids=["refused", "allowed"],
+)
+def test_a_catalogue_entry_with_a_program_passes_the_same_gate(
+    client, app, api_settings, admin_headers, tmp_path, monkeypatch, role, codes
+):
+    _wire(app, tmp_path / "apps")
+    entries = tmp_path / "catalogue"
+    entries.mkdir()
+    block = {"package": "p", "data_stream": "d", "intakes": ["receiver"], "variants": ["any"]}
+    entry = _body([FIRST]) | {"catalogue": block}
+    (entries / f"{SOURCE}.yaml").write_text(json.dumps(entry), encoding="utf-8")
+    loaded = load_source_catalogue(directory=entries)
+    monkeypatch.setattr(source_catalogue, "source_catalogue", lambda: loaded)
+    headers = admin_headers
+    caller = client
+    if role == "ingest_admin":
+        headers = {}
+        caller = caller_in_group(app, api_settings, "feeds", roles=[role], org_ids=[])
+
+    resp = caller.post(
+        f"{SOURCES}/from-catalogue", json={"entries": [{"entry": SOURCE}]}, headers=headers
+    )
+
+    assert [item["code"] for item in resp.json()["failed"]] == codes, resp.text
+    assert _registries["source"].source_exists(SOURCE) is (not codes)

@@ -73,6 +73,7 @@ from dfe_engine.api.deps import (
     get_interactive_clickhouse_client,
     get_source_registry_optional,
     held_orgs,
+    is_action_allowed,
     reads_every_org,
     refuse_unknown_orgs,
     request_tenancy,
@@ -97,6 +98,7 @@ from dfe_engine.api.review import (
 from dfe_engine.api.v1.apps import (
     checked_program,
     commit_overlay,
+    enforce_programs,
     metrics_unavailable,
     refresh_pushed,
     remove_overlay,
@@ -114,7 +116,7 @@ from dfe_engine.appmgmt import (
 from dfe_engine.appmgmt import catalogue as app_catalogue
 from dfe_engine.appmgmt.appconfig import SharedInstanceConflictError
 from dfe_engine.auth.audit import audit_resource_change
-from dfe_engine.auth.models import AuthContext
+from dfe_engine.auth.models import AuthContext, AuthorizationError
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.exchange.models import SourceBundle, SourceImportResult
 from dfe_engine.exchange.schemas import ExchangeError
@@ -478,23 +480,37 @@ def _refuse_unknown_fetched_org(request: Request, body: SourceWriteRequest) -> N
 def _gate_program_write(
     request: Request,
     user: Any,
+    source: str,
     engine: str | None,
+    held: SourceTransform | None,
     written: list[TransformProgram],
-    stored: list[TransformProgram],
-) -> None:
+) -> bool:
     """Hold a write that changes a source's programs to what the app file endpoint asks.
+
+    Returns:
+        Whether a protected var changes, on the caller's override.
 
     Raises:
         AuthorizationError: The caller may not write app config.
-        ProblemError: 400 ``invalid_transform``, or 413 for a file over the object cap.
+        ProblemError: 400 ``invalid_transform``, 403 ``protected_var`` or
+            ``policy_violation``, or 413 for a file over the object cap.
     """
-    if written == stored:
-        return
+    stored = _programs_of(held)
+    same_engine = held is None or held.engine == engine
+    if written == stored and (same_engine or not written):
+        return False
     check_action(request, user, scopes_dict["helmvars_write"])
     app = app_catalogue.APP_CATALOGUE.get(app_catalogue.transform_service(engine or ""))
     for program in written:
-        if program not in stored and app and app.program_set:
+        if same_engine and program in stored:
+            continue
+        if app and app.program_set:
             checked_program(request, app.program_set, program.content)
+    protected = enforce_programs(request, user, engine, source, written)
+    if held and not same_engine and stored:
+        # The old engine's instance loses its programs, which is a write to it too.
+        protected |= enforce_programs(request, user, held.engine, source, [])
+    return protected
 
 
 def _programs_of(transform: SourceTransform | None) -> list[TransformProgram]:
@@ -1529,11 +1545,13 @@ def create_source(
         raise ProblemError(409, f"Source {name!r} already exists", code="conflict")
     _refuse_unknown_fetched_org(request, body)
     engine = body.transform.engine if body.transform else None
-    _gate_program_write(request, user, engine, _programs_of(body.transform), [])
+    protected = _gate_program_write(request, user, name, engine, None, _programs_of(body.transform))
 
     routing = ReviewRouting()
     try:
-        source = registry.create_source_from_write(body, created_by=user.user_id, routing=routing)
+        source = registry.create_source_from_write(
+            body, created_by=user.user_id, routing=routing, protected=protected
+        )
     except SourceValidationError as e:
         _raise_save_validation_http(e)
     audit_resource_change(
@@ -1927,9 +1945,26 @@ def create_sources_from_catalogue(
                 )
             )
             continue
+        engine = write.transform.engine if write.transform else None
+        try:
+            protected = _gate_program_write(
+                request, user, name, engine, None, _programs_of(write.transform)
+            )
+        except ProblemError as exc:
+            failed.append(_catalogue_http_failure(item.entry, exc, source=name))
+            continue
+        except AuthorizationError as exc:
+            failed.append(
+                CatalogueSourceFailure(
+                    entry=item.entry, source=name, code="forbidden", message=str(exc)
+                )
+            )
+            continue
         one = ReviewRouting()
         try:
-            source = registry.create_source_from_write(write, created_by=user.user_id, routing=one)
+            source = registry.create_source_from_write(
+                write, created_by=user.user_id, routing=one, protected=protected
+            )
         except SourceValidationError as exc:
             failed.append(_catalogue_failure(item.entry, exc, source=name))
             continue
@@ -1979,6 +2014,7 @@ def get_source_version(
     user: CurrentUser,
     registry: SourceReg,
     settings: Settings,
+    request: Request,
 ):
     """Get one immutable source version snapshot by id, with build/deploy status."""
     try:
@@ -2009,7 +2045,9 @@ def get_source_version(
         versions=version_ids,
         previous_deployed_versions=prev_deployed,
         current_table_topic_type=source.table_topic_type,
-        version=_version_detail_from_snapshot(source.source, version, snap, store),
+        version=_readable_version(
+            request, user, _version_detail_from_snapshot(source.source, version, snap, store)
+        ),
         connection=_connection_model(source, settings, version),
     )
 
@@ -3386,14 +3424,21 @@ def _apply_source_schema(
         Depends(require_source_in_held_orgs),
     ],
 )
-def get_source(name: str, user: CurrentUser, registry: SourceReg, settings: Settings):
+def get_source(
+    name: str, user: CurrentUser, registry: SourceReg, settings: Settings, request: Request
+):
     """Get a full source definition by name, including build/deploy per version."""
     try:
         source = registry.get_source(name)
     except SourceNotFoundError:
         raise ProblemError(404, f"Source {name!r} not found", code="not_found") from None
     store = SourceDeploymentStore.from_settings(settings)
-    return _to_source_detail_response(source, store, settings)
+    detail = _to_source_detail_response(source, store, settings)
+    detail.versions = {
+        version_id: _readable_version(request, user, snap)
+        for version_id, snap in detail.versions.items()
+    }
+    return detail
 
 
 @router.get(
@@ -3554,6 +3599,7 @@ def export_source(
     user: CurrentUser,
     registry: SourceReg,
     schema_registry: SchemaReg,
+    request: Request,
     version: str | None = Query(
         None, description="Version id to export; omitted takes the source's current"
     ),
@@ -3565,12 +3611,18 @@ def export_source(
     pins name. A pinned schema with ``resource_type: core`` travels as a
     REFERENCE and a version pin rather than a copy of its columns, so importing
     the bundle cannot fork the read-only definition dfe-schemas ships.
+
+    A version whose transform has programs also needs ``helmvars:read``: a bundle
+    without them would import as a different transform.
     """
     _resolve_source(name, registry)
     try:
-        return build_source_bundle(registry, schema_registry, name, version=version)
+        bundle = build_source_bundle(registry, schema_registry, name, version=version)
     except ExchangeError as exc:
         raise_exchange_http(exc)
+    if _programs_of(bundle.transform):
+        check_action(request, user, scopes_dict["helmvars_read"])
+    return bundle
 
 
 @router.put(
@@ -3627,12 +3679,12 @@ def update_source(
     held = edited.transform
     engine = body.transform.engine if body.transform else held.engine if held else None
     written = programs_after_write(body, edited)
-    _gate_program_write(request, user, engine, written, _programs_of(held))
+    protected = _gate_program_write(request, user, name, engine, held, written)
 
     routing = ReviewRouting()
     try:
         source = registry.update_source_from_write(
-            name, body, created_by=user.user_id, routing=routing
+            name, body, created_by=user.user_id, routing=routing, protected=protected
         )
     except SourceNotFoundError:
         raise ProblemError(404, f"Source '{name}' not found", code="not_found") from None
@@ -4087,7 +4139,9 @@ def import_source(
     ``unresolved_reference``.
     """
     engine = body.transform.engine if body.transform else None
-    _gate_program_write(request, user, engine, _programs_of(body.transform), [])
+    protected = _gate_program_write(
+        request, user, body.source, engine, None, _programs_of(body.transform)
+    )
 
     review = ReviewRouting()
     try:
@@ -4097,6 +4151,7 @@ def import_source(
             body,
             created_by=user.user_id,
             routing=review,
+            protected=protected,
         )
     except ExchangeError as exc:
         raise_exchange_http(exc)
@@ -4250,6 +4305,18 @@ def _connection_model(
         ],
         sample_record=sample_record(source),
     )
+
+
+def _readable_version(
+    request: Request, user: Any, version: SourceVersionDetail
+) -> SourceVersionDetail:
+    """The version without its program text for a caller who may not read app config."""
+    transform = version.transform
+    if transform is None or not transform.programs:
+        return version
+    if is_action_allowed(request, user, scopes_dict["helmvars_read"]):
+        return version
+    return version.model_copy(update={"transform": transform.without_programs()})
 
 
 def _to_source_detail_response(

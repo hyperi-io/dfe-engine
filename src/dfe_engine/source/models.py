@@ -25,12 +25,16 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    GetJsonSchemaHandler,
+    PrivateAttr,
     SerializerFunctionWrapHandler,
     computed_field,
     field_validator,
     model_serializer,
     model_validator,
 )
+from pydantic.json_schema import JsonSchemaValue
+from pydantic_core import CoreSchema
 from scalo.api import ListQuery, Page, paginate
 
 from dfe_engine.api.conventions import PathTree
@@ -944,6 +948,37 @@ class SourceTransform(ExternalPipeline):
             "programs takes them."
         ),
     )
+    _programs_withheld: bool = PrivateAttr(default=False)
+
+    def without_programs(self) -> SourceTransform:
+        """Return the transform as a caller who may not read its programs sees it."""
+        if not self.programs:
+            return self
+        held_back = self.model_copy(update={"programs": []})
+        held_back._programs_withheld = True
+        return held_back
+
+    @classmethod
+    def __get_pydantic_json_schema__(
+        cls, core_schema: CoreSchema, handler: GetJsonSchemaHandler
+    ) -> JsonSchemaValue:
+        """Publish the marker the serialiser adds, so a generated client types it."""
+        schema = handler(core_schema)
+        handler.resolve_ref_schema(schema).setdefault("properties", {})["programs_withheld"] = {
+            "type": "boolean",
+            "readOnly": True,
+            "description": "Present and true when the caller may not read the programs",
+        }
+        return schema
+
+    # No return annotation, so the published schema stays the model's own.
+    @model_serializer(mode="wrap")
+    def _mark_withheld(self, handler: SerializerFunctionWrapHandler):
+        data = handler(self)
+        if self._programs_withheld:
+            data.pop("programs", None)
+            data["programs_withheld"] = True
+        return data
 
     @model_validator(mode="after")
     def _validate_programs(self) -> SourceTransform:
