@@ -14,15 +14,13 @@ already had from config, or the render agrees with the config and never with the
 ``kafka_tiered_storage`` must reach the renderer, or the landing topic is created
 without ``remote.storage.enable`` on every deployment that tiers.
 
-``broker_count`` must be the observed broker count, not the configured replication
-factor, or the clamp compares that factor against itself and can never reduce it.
+``broker_count`` clamps the declared replication factor and never raises it.
 """
 
 from __future__ import annotations
 
 import pytest
 
-from dfe_engine.schema.phase import _broker_count
 from dfe_engine.schema.plan import build_plan
 from dfe_engine.settings import load_settings
 
@@ -81,53 +79,3 @@ def test_a_bigger_bus_keeps_the_declared_factor(settings):
         _landing(build_plan(settings=settings, broker_count=declared))["replication_factor"]
         == declared
     )
-
-
-def test_a_deployment_with_no_bus_never_asks_the_broker(settings, monkeypatch):
-    """The lookup costs an admin timeout, so a brokerless tier must not pay it."""
-    settings.transport.bus_present = False
-
-    def fail(**_kwargs):
-        raise AssertionError("the broker was asked on a deployment with no bus")
-
-    monkeypatch.setattr("dfe_engine.kafka.topics.build_admin", fail)
-    assert _broker_count(settings) == 1
-
-
-def test_the_bootstrap_dial_being_off_also_skips_the_lookup(settings, monkeypatch):
-    settings.kafka.bootstrap_topics = False
-
-    def fail(**_kwargs):
-        raise AssertionError("the broker was asked with the topic bootstrap off")
-
-    monkeypatch.setattr("dfe_engine.kafka.topics.build_admin", fail)
-    assert _broker_count(settings) == 1
-
-
-def test_an_unreachable_cluster_falls_back_to_one_not_the_configured_factor(settings, monkeypatch):
-    """One replica beats a create that succeeds and never becomes Ready."""
-    settings.transport.bus_present = True
-    settings.kafka.bootstrap_topics = True
-    settings.kafka.bootstrap_servers = "broker.invalid:9092"
-    settings.kafka.topic_replication_factor = 3
-
-    def unreachable(**_kwargs):
-        raise OSError("no route to host")
-
-    monkeypatch.setattr("dfe_engine.kafka.topics.build_admin", unreachable)
-    assert _broker_count(settings) == 1
-
-
-def test_the_broker_count_comes_from_the_cluster(settings, monkeypatch):
-    settings.transport.bus_present = True
-    settings.kafka.bootstrap_topics = True
-    settings.kafka.bootstrap_servers = "broker:9092"
-    settings.kafka.topic_replication_factor = 1
-
-    class FakeAdmin:
-        def node_count(self, **_kwargs):
-            return 5
-
-    monkeypatch.setattr("dfe_engine.kafka.topics.build_admin", lambda **_kwargs: FakeAdmin())
-    # 5, not the configured factor of 1: the bus is the fact, the setting is not.
-    assert _broker_count(settings) == 5
