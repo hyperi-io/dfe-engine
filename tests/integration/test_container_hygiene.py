@@ -43,7 +43,7 @@ from tests.integration.conftest import (
 # The probe image, tag and digest apart so one Renovate regex covers them.
 # renovate: datasource=docker depName=busybox
 _BUSYBOX_TAG = "1.38.0"
-_BUSYBOX_DIGEST = "sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4"
+_BUSYBOX_DIGEST = "sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5"
 _BUSYBOX_IMAGE = f"busybox:{_BUSYBOX_TAG}@{_BUSYBOX_DIGEST}"
 
 
