@@ -9,6 +9,9 @@
 description: A catalogue entry compiles into an ordinary source whose records land in its own table.
 origin: catalogue
 
+expected_skip:
+  direct: every catalogue entry runs a transform of its own, and the direct transport carries none
+
 # {entry} is the catalogue entry the suite picks at run time, one the deployed
 # transform's contract does not refuse. An engine whose dfe-schemas ships no
 # catalogue answers 502, which fails the case.
