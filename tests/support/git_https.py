@@ -25,7 +25,7 @@ from dulwich.repo import Repo
 from dulwich.server import DictBackend
 from dulwich.web import make_wsgi_chain
 
-from tests.support.loopback import stop_server
+from tests.support.loopback import serve_tls, stop_server
 from tests.support.tls import mint_pki
 
 
@@ -71,7 +71,7 @@ def https_git_server(
         server_class=_ThreadingServer,
         handler_class=_QuietHandler,
     )
-    server.socket = server_context.wrap_socket(server.socket, server_side=True)
+    serve_tls(server, server_context)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
