@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 from scalo.config import DirectoryConfigStore
 from scalo.logger import logger
 
+from dfe_engine.gitcrud.engine import ResourceExistsError
 from dfe_engine.gitcrud.routing import branch_slug
 from dfe_engine.hunts.deploy_repo import read_mapping
 from dfe_engine.hunts.hunt_config_registry import (
@@ -84,6 +85,10 @@ class RuleRegistryError(Exception):
 
 class RuleNotFoundError(RuleRegistryError):
     """Rule not found in the registry."""
+
+
+class RuleExistsError(RuleRegistryError):
+    """A new rule's name is taken, on main or on a review branch not yet merged."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,6 +197,7 @@ class RuleRegistry:
             return []
         stored = {name.casefold() for name in self.names()}
         named: dict[str, str] = {}
+        slugs: set[str] = set()
         waiting: list[str] = []
 
         def reads(branch: str) -> bool:
@@ -199,10 +205,11 @@ class RuleRegistry:
             if name is None or name.casefold() in stored or not could_be(name):
                 return False
             named[branch] = name
+            slugs.add(name.casefold())
             return True
 
         def holds(name: str, read: Callable[[], str]) -> bool:
-            if branch_slug(name) not in named.values() or not could_be(name):
+            if branch_slug(name).casefold() not in slugs or not could_be(name):
                 return False
             text = read()
             rule = _readable(name, read_mapping(text)) if may_store(text, where) else None
@@ -217,7 +224,7 @@ class RuleRegistry:
                 committed_at=change.committed_at,
             )
             for change in deploy.pending(only=reads, holds=holds, unmerged=waiting.append)
-            if branch_slug(change.name) == named[change.branch]
+            if branch_slug(change.name).casefold() == named[change.branch].casefold()
         }
         return [
             found.get(branch) or PendingRule(name=named[branch], branch=branch)
@@ -231,7 +238,7 @@ class RuleRegistry:
         return self._require_store().get(name)
 
     def _put_raw(
-        self, name: str, doc: dict[str, Any], *, created_by: str | None
+        self, name: str, doc: dict[str, Any], *, created_by: str | None, create_only: bool
     ) -> WriteOutcome | None:
         """Write one rule doc and log where it landed. Returns the git outcome.
 
@@ -240,11 +247,18 @@ class RuleRegistry:
         write, then a cache refresh, and no routing outcome to report.
         """
         if self._deploy is not None:
-            outcome = self._deploy.put(name, doc, actor=created_by or "engine")
+            try:
+                outcome = self._deploy.put(
+                    name, doc, actor=created_by or "engine", create_only=create_only
+                )
+            except ResourceExistsError as exc:
+                raise RuleExistsError(f"Rule '{name}' already exists") from exc
             logger.info(f"Saved rule '{name}' -> deploy repo config/rules")
             return outcome
 
         store = self._require_store()
+        if create_only and self.name_exists(name):
+            raise RuleExistsError(f"Rule '{name}' already exists")
         yaml_path = rule_file(self._rules_directory, name, ".yaml")
         yaml_dump(doc, yaml_path)
         store._refresh_all()
@@ -301,13 +315,20 @@ class RuleRegistry:
         except Exception:  # ruamel raises what a bad value does, and the runner refuses it too
             return None
 
-    def save(self, rule: Rule, *, created_by: str | None = None) -> WriteOutcome | None:
+    def save(
+        self, rule: Rule, *, created_by: str | None = None, create_only: bool = False
+    ) -> WriteOutcome | None:
         """Persist one rule. Returns the git routing outcome, None off gitops.
 
         A production+team write lands on a review branch rather than the branch the
         runner git-syncs, so the caller has to be able to say so.
+
+        Raises:
+            RuleExistsError: ``create_only``, and the name is taken when the write commits.
         """
-        return self._put_raw(rule.rule_id, _rule_to_yaml_dict(rule), created_by=created_by)
+        return self._put_raw(
+            rule.rule_id, _rule_to_yaml_dict(rule), created_by=created_by, create_only=create_only
+        )
 
     def delete(self, name: str, created_by: str | None = None) -> WriteOutcome | None:
         """Remove one rule. Returns the git routing outcome, None off gitops."""

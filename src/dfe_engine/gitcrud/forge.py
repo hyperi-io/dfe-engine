@@ -42,7 +42,20 @@ class PullRequest:
 
 
 class ForgeError(RuntimeError):
-    """Raised when the forge refuses or fails to open the PR."""
+    """Raised when the forge refuses or fails to open the PR.
+
+    Attributes:
+        status: The HTTP status the forge answered, None when it did not answer.
+    """
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+    @property
+    def exists(self) -> bool:
+        """Whether the forge refused a PR its branch has open: 422 on GitHub, 409 elsewhere."""
+        return self.status in (409, 422)
 
 
 class ForgeProvider(Protocol):
@@ -154,7 +167,8 @@ class _RestForge:
                 else exc.response.text
             )
             raise ForgeError(
-                f"{self.provider} PR failed: {exc.response.status_code} {text}"
+                f"{self.provider} PR failed: {exc.response.status_code} {text}",
+                status=exc.response.status_code,
             ) from exc
         except httpx.HTTPError as exc:
             raise ForgeError(f"{self.provider} PR request error: {exc}") from exc

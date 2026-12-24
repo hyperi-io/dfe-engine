@@ -21,6 +21,7 @@ WHERE that detection compiles to.
 import functools
 import re
 import time
+from dataclasses import replace
 from typing import Annotated, Any, Literal
 
 import sqlglot
@@ -59,7 +60,16 @@ from dfe_engine.api.deps import (
     require_action,
 )
 from dfe_engine.api.errors import ErrorCode, empty_filter_refusal
-from dfe_engine.api.review import apply_review_headers, review_audit_detail
+from dfe_engine.api.review import (
+    apply_review_headers,
+    review_audit_detail,
+    set_review_headers,
+)
+from dfe_engine.api.v1.rule_creates import (
+    repeat_warning,
+    save_new_rule,
+    save_search_rule,
+)
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth import AuthorizationError
 from dfe_engine.auth.audit import audit_permission_denied, audit_resource_change
@@ -79,7 +89,7 @@ from dfe_engine.hunts.rule_model import Rule, RuleText, Severity, SeverityName
 from dfe_engine.hunts.rule_model import RuleCreate as StoredRuleCreate
 from dfe_engine.hunts.rule_registry import RuleNotFoundError
 from dfe_engine.hunts.run_status import RuleExecutionRow, read_rule_executions
-from dfe_engine.names import MAX_NAME_LENGTH, RuleName
+from dfe_engine.names import RuleName
 from dfe_engine.settings import DFESettings
 
 router = APIRouter(prefix="/rules-v2", tags=["Rules V2"], dependencies=[WRITE_TURN])
@@ -640,6 +650,7 @@ def create_rule(
     user: CurrentUser,
     settings: Settings,
     registry: RuleReg,
+    request: Request,
     hunts: OptionalHuntConfigReg,
     response: Response,
 ):
@@ -664,7 +675,7 @@ def create_rule(
         settings, body, rule_id=body.name, display_name=display, description=body.description
     )
     _refuse_detection(rule, sql_errors)
-    outcome = registry.save(rule, created_by=user.user_id)
+    outcome = save_new_rule(registry, rule, request=request, user=user)
     apply_review_headers(response, outcome)
     audit_resource_change(user.user_id, "rule", body.name, "created", review_audit_detail(outcome))
     return _build_create_response(rule, sql_errors, hunts=hunts)
@@ -693,6 +704,9 @@ async def create_rule_from_hyperdx(
     stored rule names no source and no hunt. A view that does not compile, or
     that matches every event, is refused with 422. RBAC: ``rule:write``
     (data_analyst) -- ``org_viewer`` has neither this grant nor the UI button.
+
+    A create sent again returns the rule the first one made, on main or in review,
+    with a warning that says so. No second rule is written.
     """
     return await run_blocking(
         functools.partial(
@@ -713,35 +727,64 @@ def _create_rule_from_sql(
     """The deploy-repo and ClickHouse half of ``create_rule_from_hyperdx``, on a worker thread."""
     from dfe_engine.hunts.rule_creation_service import RuleCreateRequest as SvcRequest
 
-    rule_id = _unique_rule_id(registry, body.saved_search_name)
-    display = body.saved_search_name or default_display_name(rule_id)
-
     service = _rule_service(settings)
-    svc_request = SvcRequest(
-        name=display,
-        severity=body.severity,
-        source_type="hyperdx",
-        user_sql=_with_source_table(body.sql, settings),
+    reading = service.read_request(
+        SvcRequest(
+            name=body.saved_search_name or "",
+            severity=body.severity,
+            source_type="hyperdx",
+            user_sql=_with_source_table(body.sql, settings),
+        )
     )
+    plan = _SOURCE_PLACEHOLDER.search(body.sql) is None
+    results: list[Any] = []
 
-    fence = _preview_tenant_ids(request, user, hunts, rule_id, None)
-    result = service.create_rule(
-        svc_request,
-        rule_id,
-        tenant_ids=fence,
-        plan=_SOURCE_PLACEHOLDER.search(body.sql) is None,
+    def check(rule_id: str) -> Rule:
+        named = {"name": body.saved_search_name or default_display_name(rule_id)}
+        named_reading = replace(reading, request=reading.request.model_copy(update=named))
+        fence = _preview_tenant_ids(request, user, hunts, rule_id, None)
+        result = service.check_reading(named_reading, rule_id, tenant_ids=fence, plan=plan)
+        _refuse_uncompilable(result)
+        _refuse_matches_everything(result)
+        results.append(result)
+        # Search SQL names a table. The rule keeps the WHERE; the hunt names the source.
+        return _without_hunt_or_source(result.rule, description=body.description).model_copy(
+            update={"source_type": "hyperdx", "original_sql": body.sql}
+        )
+
+    def repeats(rule: Rule) -> bool:
+        return (
+            rule.where_clause == reading.parsed.where_clause
+            and rule.severity == body.severity
+            and (rule.description or "").strip() == (body.description or "").strip()
+            and not (rule.source_table or rule.source or rule.hunt_name)
+        )
+
+    saved = save_search_rule(
+        body.saved_search_name,
+        repeats,
+        reading.parsed.where_clause,
+        check,
+        registry=registry,
+        hunts=hunts,
+        request=request,
+        user=user,
     )
-    _refuse_uncompilable(result)
-    _refuse_matches_everything(result)
-    # Search SQL names a table. The rule keeps the WHERE; the hunt names the source.
-    stored = _without_hunt_or_source(result.rule, description=body.description).model_copy(
-        update={"source_type": "hyperdx", "original_sql": body.sql}
-    )
-    outcome = registry.save(stored, created_by=user.user_id)
-    apply_review_headers(response, outcome)
-    audit_resource_change(user.user_id, "rule", rule_id, "created", review_audit_detail(outcome))
+    if saved.repeated:
+        checked = service.check_reading(reading, saved.rule.rule_id, ask_clickhouse=False)
+        _refuse_uncompilable(checked)
+        _refuse_matches_everything(checked)
+        set_review_headers(response, review_required=saved.branch is not None, pr_url=None)
+        return RuleV2FromHyperdxResponse(
+            id=saved.rule.rule_id,
+            display_name=saved.rule.name,
+            sanitize_summary=reading.sanitize_summary,
+            warnings=[*saved.rule.warnings, repeat_warning(saved.branch)],
+        )
+    apply_review_headers(response, saved.outcome)
+    result = results[-1]
     return RuleV2FromHyperdxResponse(
-        id=rule_id,
+        id=saved.rule.rule_id,
         display_name=result.rule.name,
         sanitize_summary=result.sanitize_summary or {},
         warnings=[*result.rule.warnings, *result.volume_warnings],
@@ -1723,28 +1766,6 @@ def _refuse_matches_everything(result) -> None:
         source=source_label(result.rule),
         where_clause=result.rule.where_clause,
     )
-
-
-def _slugify_rule_id(text: str | None) -> str:
-    """Slug free text into a rule name (``DETECTION_NAME``), falling back to a default."""
-    base = re.sub(r"[^a-zA-Z0-9_-]+", "-", (text or "").strip()).strip("-").lower()
-    return base[:MAX_NAME_LENGTH] or "hyperdx-rule"
-
-
-def _unique_rule_id(registry, saved_search_name: str | None) -> str:
-    """Derive a rule id from the saved-search name, de-duplicated against the registry.
-
-    The base is cut short to fit each ``-N`` suffix, so every candidate is a name a
-    hunt can reference.
-    """
-    base = _slugify_rule_id(saved_search_name)
-    candidate = base
-    n = 2
-    while registry.name_exists(candidate):
-        suffix = f"-{n}"
-        candidate = f"{base[: MAX_NAME_LENGTH - len(suffix)]}{suffix}"
-        n += 1
-    return candidate
 
 
 def _data_database_client(settings: DFESettings) -> tuple[Any, str]:

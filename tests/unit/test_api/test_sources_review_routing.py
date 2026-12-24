@@ -91,6 +91,29 @@ def test_a_dev_create_is_saved_and_says_so(client, admin_headers, deploy_repo):
     assert _on_main(deploy_repo, "fw-logs")
 
 
+@pytest.mark.parametrize("write", ["create", "update", "enable"])
+def test_the_same_change_sent_again_answers_with_its_open_review(
+    client, admin_headers, deploy_repo, write
+):
+    if write != "create":
+        _rebind(deploy_repo, environment="dev", mode="team")
+        assert _create(client, admin_headers).status_code == 201
+    _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
+
+    def send() -> str:
+        if write == "create":
+            answer = _create(client, admin_headers)
+        elif write == "update":
+            changed = {**_SOURCE, "description": "changed"}
+            answer = client.put(f"{SOURCES}/fw-logs", json=changed, headers=admin_headers)
+        else:
+            url = f"{SOURCES}/fw-logs"
+            answer = client.patch(url, json={"enabled": False}, headers=admin_headers)
+        return answer.json()["review_branch"]
+
+    assert send() == send()
+
+
 @pytest.mark.parametrize("forge", [True, False], ids=["forge", "no-forge"])
 @pytest.mark.parametrize("write", ["create", "update", "enable"])
 def test_a_production_team_save_answers_awaiting_review(

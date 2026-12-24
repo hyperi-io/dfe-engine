@@ -18,6 +18,7 @@ straight to main. In production+team, only a write the engine compiles from what
 merged review changed (:class:`MergedReview`) commits to main.
 """
 
+import hashlib
 import re
 import uuid
 from collections.abc import Callable
@@ -28,6 +29,7 @@ from scalo.logger import logger
 
 from .auto_merge import apply_auto_merge, gate, resolve_state
 from .commit_policy import resolve_mode, validate_name, validate_resource_path
+from .forge import ForgeError
 
 if TYPE_CHECKING:
     from dfe_engine.settings import DFESettings
@@ -144,6 +146,17 @@ def pr_branch_name(rbac_class: str, resource: str, request_id: str) -> str:
     return f"dfe/{rbac_class}/{branch_slug(resource)}/{rid}"
 
 
+def create_branch_name(rbac_class: str, resource: str) -> str:
+    """The one review branch a create of *resource* may open, in any case of its name.
+
+    Two replicas that create one name push one branch, and the forge takes only the first.
+    The digest keeps apart two names one slug is made from.
+    """
+    key = resource.casefold()
+    digest = hashlib.sha256(key.encode()).hexdigest()[:8]
+    return pr_branch_name(rbac_class, key, f"new-{digest}")
+
+
 def branch_resource(branch: str, rbac_class: str, cls_name: str) -> str | None:
     """The resource of *cls_name* a :func:`pr_branch_name` branch was opened for, or None.
 
@@ -169,6 +182,7 @@ def route_write(
     protected: bool = False,
     request_id: str = "",
     follows_review: bool = False,
+    branch: str = "",
 ) -> WriteOutcome:
     """Resolve direct-vs-PR, then perform the write on the chosen target.
 
@@ -181,6 +195,9 @@ def route_write(
     ``follows_review`` is True only for a write the engine compiles from what a
     merged review changed. In production+team it commits to main rather than
     opening a second review, unless the write is protected or governance-class.
+
+    ``branch`` names the review branch a held write takes, in place of a random one. A
+    write that an open review already carries answers with that review.
     """
     state = resolve_state(gc, environment=environment, mode=mode)
     resolved = resolve_mode(
@@ -226,26 +243,40 @@ def route_write(
             "review PR is required but no git forge is configured (set "
             "DFE_ENGINE_GITOPS_FORGE_* / DFE_ENGINE_GITOPS_REPO_URL, or use a solo/dev posture)"
         )
-    branch = pr_branch_name(rbac_class, resource, request_id)
-    res = write(branch)
+    asked = branch or pr_branch_name(rbac_class, resource, request_id)
+    res = write(asked)
     if not res.changed:
         # A no-op write (same value) -- nothing pushed, no PR to open.
         return WriteOutcome(changed=False)
-    pr = forge.open_pull_request(head=branch, base=gc.repo.branch, title=title, body=body)
+    branch, repeated = landed_on(res, asked)
+    pr_url = None
+    try:
+        # Asked for an open review too, whose PR may have been closed or never opened.
+        pr_url = forge.open_pull_request(
+            head=branch, base=gc.repo.branch, title=title, body=body
+        ).url
+    except ForgeError as exc:
+        if not (repeated and exc.exists):
+            raise
     logger.warning(
         "REVIEW REQUIRED: production+team governed write routed to a PR (not main)",
         actor=actor,
         resource=resource,
         branch=branch,
-        pr=pr.url,
+        pr=pr_url,
     )
     return WriteOutcome(
         changed=True,
         commit_sha=res.commit_sha,
         review_required=True,
-        pr_url=pr.url,
+        pr_url=pr_url,
         branch=branch,
     )
+
+
+def landed_on(res: _Published, asked: str) -> tuple[str, bool]:
+    """The review branch a write is on, and whether it was open for the same change already."""
+    return getattr(res, "branch", None) or asked, getattr(res, "repeated", False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,8 +321,11 @@ class WritePosture:
         actor: str,
         title: str,
         write: Callable[[str], _Published],
+        create_only: bool = False,
     ) -> WriteOutcome:
         """Write one resource of *cls_name* to main, or to a review branch where main is refused.
+
+        A *create_only* write takes the resource's one create branch.
 
         Production with team mode refuses main. With no forge to open the PR, the change still goes to a branch and never to
         main, and takes effect once someone merges it.
@@ -299,6 +333,7 @@ class WritePosture:
         rc = gc.resource_class(cls_name)
         rbac_class = rc.rbac_prefix or rc.name
         resource = f"{cls_name}/{name}"
+        branch = create_branch_name(rbac_class, resource) if create_only else ""
         try:
             return route_write(
                 gc=gc,
@@ -314,10 +349,12 @@ class WritePosture:
                     "because production+team may not commit straight to main."
                 ),
                 write=write,
+                branch=branch,
             )
         except ReviewRequiredError:
-            branch = pr_branch_name(rbac_class, resource, "")
-            res = write(branch)
+            asked = branch or pr_branch_name(rbac_class, resource, "")
+            res = write(asked)
+            branch, _ = landed_on(res, asked)
             logger.warning(
                 "REVIEW REQUIRED: change committed to a branch; no forge to open a PR, "
                 "so it takes effect only once the branch is merged",
