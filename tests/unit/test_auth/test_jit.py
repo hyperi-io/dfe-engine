@@ -97,7 +97,7 @@ def external_account(
     return store.update(username, external=True, source_provider=provider, subject=subject)
 
 
-def scim_account(store, username: str, *, external_id: str = ""):
+def scim_account(store, username: str, *, external_id: str = "", user_name: str = ""):
     """Seed an account as the SCIM face provisions one (``api/v1/scim.py`` create_user).
 
     The stamp comes from the mapper the route uses, so the test follows a change
@@ -105,7 +105,11 @@ def scim_account(store, username: str, *, external_id: str = ""):
     """
     store.create(username, "provisioned-Pw-1", groups=[])
     return store.update(
-        username, enabled=True, external_id=external_id, source_provider=SCIM_SOURCE_PROVIDER
+        username,
+        enabled=True,
+        external_id=external_id,
+        scim_user_name=user_name,
+        source_provider=SCIM_SOURCE_PROVIDER,
     )
 
 
@@ -1125,7 +1129,12 @@ class TestSourceProviderBinding:
         _, groups = stores
         username = case["username"]
         directory = tmp_path / "accounts"
-        before = scim_account(AccountStore(directory), username, external_id=case["external_id"])
+        before = scim_account(
+            AccountStore(directory),
+            username,
+            external_id=case["external_id"],
+            user_name=case.get("user_name", ""),
+        )
         accounts = (
             RacingAccountStore(directory, blind_to=username) if raced else AccountStore(directory)
         )
@@ -1144,6 +1153,45 @@ class TestSourceProviderBinding:
             assert str(refused.value) == "OIDC login refused"
             assert refusals(audit_events) == [(case["subject"], "entra", "subject_unconfirmed")]
             assert accounts.get(username) == before
+
+    @pytest.mark.parametrize("vouched", [None, True])
+    def test_a_name_that_differs_only_in_case_is_a_plain_refusal(
+        self, stores, audit_events, vouched
+    ):
+        """Whether the sign-in would get an account of its own or link by its email."""
+        accounts, groups = stores
+        scim_account(accounts, "Kim-Lee")
+        before = accounts.update("Kim-Lee", email="kim@corp.com", email_verified=True)
+        jit = JitProvisioner(
+            account_store=accounts,
+            group_store=groups,
+            source_provider_bindings={SCIM_SOURCE_PROVIDER: "entra"},
+        )
+
+        with pytest.raises(JitIdentityCollisionError):
+            jit.ensure_account(
+                "kim-lee", ["dfe-admins"], "entra", email="kim@corp.com", email_verified=vouched
+            )
+
+        assert refusals(audit_events) == [("kim-lee", "entra", "name_case_differs")]
+        assert accounts.list() == [before]
+
+    def test_two_old_names_bound_to_one_provider_are_one_provider(self, stores, audit_events):
+        accounts, groups = stores
+        external_account(accounts, "oid-1", "old-a", ["dfe-admins"], subject="oid-1")
+        accounts.update("oid-1", email="jane@corp.com", email_verified=True)
+        jit = JitProvisioner(
+            account_store=accounts,
+            group_store=groups,
+            source_provider_bindings={"old-a": "entra", "old-b": "entra"},
+        )
+
+        with pytest.raises(JitIdentityCollisionError):
+            jit.ensure_account(
+                "oid-2", ["dfe-admins"], "old-b", email="jane@corp.com", email_verified=True
+            )
+
+        assert refusals(audit_events) == [("oid-2", "old-b", "second_subject")]
 
     def test_a_refusal_tells_the_operator_how_to_confirm_the_account(self, stores, audit_events):
         accounts, groups = stores

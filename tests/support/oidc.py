@@ -10,6 +10,7 @@
 from typing import Any
 
 from dfe_engine.auth.oidc.models import OIDCProvider
+from dfe_engine.auth.oidc.rp import NormalizedIdentity
 
 # The domains the stub relying parties' test identities carry, so their sign-ins pass the trusted-domain check.
 TEST_EMAIL_DOMAINS = ("acme.test", "example.com", "example.test")
@@ -25,3 +26,19 @@ def serve_provider(app: Any, name: str = "stub") -> None:
             type="generic",
         ),
     )
+
+
+class ManyOidcRp:
+    """An RP stub that answers each provider's callback with the identity the test gives it."""
+
+    def __init__(self) -> None:
+        """Start with no provider signing anyone in."""
+        self.identities: dict[str, NormalizedIdentity] = {}
+
+    def has_provider(self, name: str) -> bool:
+        """Serve the providers the test has given an identity."""
+        return name in self.identities
+
+    async def handle_callback(self, provider: str, request: object) -> NormalizedIdentity:
+        """Answer with *provider*'s current identity."""
+        return self.identities[provider]

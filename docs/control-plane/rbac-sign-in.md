@@ -104,7 +104,7 @@ flowchart LR
 | OIDC headers | `X-Oidc-Subject` | `X-Oidc-Groups` |
 | Password login | `POST /auth/login` | The account's |
 | Bearer JWT | The verified `sub` | The account's |
-| API key | `X-API-Key` | The key's `groups` field |
+| API key | `X-API-Key`, or `Authorization` on the SCIM routes | The key's `groups` field |
 
 - OIDC headers are read when `auth.trust_proxy_auth_headers` is on and `X-Oidc-Groups` is recorded on the account the sign-in binds.
 - A password login checks `AccountStore.verify_password()` and an API key checks `APIKeyStore.verify()`.
@@ -121,9 +121,33 @@ A link names its provider. A group with a `source_id` and no `source_provider` w
 
 `auth.source_provider_bindings` joins each stamp straight to one OIDC provider, and settings turn down a chain such as `{"legacy": "scim", "scim": "entra"}`, where a target is itself a stamp. An IdP sign-in is admitted on the providers its account's stamp answers for, the set its roles resolve through, so a SCIM account stamped `scim` is admitted on `scim` and `entra` but not on another stamp bound to `entra`.
 
+## Provisioning people over SCIM
+
+Okta and Entra work with their default attribute mappings. To connect one:
+
+1. Create an API key whose group has a role that can write accounts and groups.
+2. In the IdP's provisioning settings, set the base URL to `https://<engine host>/api/v1/scim/v2` and the token to the API key. The SCIM routes take the key in `Authorization`, with or without `Bearer`. Every other route takes it in `X-API-Key` alone.
+3. Bind the connector to the OIDC provider people sign in through: `auth.source_provider_bindings` of `{"scim": "<provider>"}`. While `scim` is bound, only that provider's sign-ins join provisioned accounts.
+4. List the email domain in that provider's `trusted_email_domains`.
+5. Give each pushed group a role. A group arrives with none, and a person who holds no role can't sign in. Its name can hold letters, digits, `.`, `_` and `-`.
+
+A person's first sign-in joins the account with their verified email ([Linked sign-ins](#linked-sign-ins)) and holds the groups the connector put it in.
+
+- `userName` is kept as sent and is unique ignoring case. The account's name, which is its SCIM `id`, is the `userName` in lower case with everything but letters, digits and `-` turned into `-`. A short hash follows when that name is taken.
+- `emails` gives the account its primary address, else the `work` one. An address that isn't valid, or is in a special-use domain such as `.local`, is left out and logged.
+- `password` is kept on a create at 12 characters or more. A shorter one, such as the placeholder Okta sends, isn't stored, and the engine log and the audit event name the account. A `PUT` or `PATCH` never changes a password.
+
+A `PUT` clears an `emails` or `externalId` it leaves out. A `PATCH` stores `active`, `userName`, `externalId` and `emails`, and answers `200` to any other attribute without storing it. SCIM can't change the `userName` or email of the local admin or break-glass account.
+
+**After upgrading an engine that already had a connector,** restart provisioning at the IdP once, so it sends every address again. An account has no email from SCIM until then.
+
+**Before giving an address to somebody else,** disable the old account and change its address (or delete the account), let the connector finish, then create the new person. If the new account was created first, provision that person again.
+
+**A twin** is a provisioned account whose address another account already holds, as when somebody signed in before the connector was set up. The person keeps signing in to the account they have. The engine logs both names, and turning off the twin doesn't turn off the other account, so disable that one as well.
+
 ## First sign-in to a provisioned account
 
-An IdP `sub` looks up the account with that exact name, then the one named by its folded form: lower case, with everything but letters, digits and `-` turned into `-`. A `sub` that finds neither gets an account of its own.
+An IdP `sub` looks up the account with that exact name, then the one named by its folded form: lower case, with everything but letters, digits and `-` turned into `-`. A `sub` that finds neither joins an account by email or gets one of its own. If only the case of a stored name differs, it gets the plain `401` and the audit reason `name_case_differs`.
 
 The first sign-in to an account a bound stamp provisioned must match it exactly, case and punctuation included:
 
@@ -163,7 +187,7 @@ A sign-in links on its first login through the OIDC callback when all of these h
 
 - The IdP vouches for the email: `email_verified` is true, or `xms_edov` from Entra, which sends no `email_verified` (see [idp-setup/entra.md](idp-setup/entra.md)). An address read from `preferred_username` or `upn` never counts.
 - The provider's `trusted_email_domains` lists the email's domain.
-- Exactly one account holds the email, ignoring case, among accounts whose email is vouched for: an admin set it, a trusted IdP verified it, or it is a local account's email from before linking existed. An email a user set on their own account through `PUT /api/v1/auth/accounts/me` never counts, so nobody can claim another person's address. The local admin, break-glass and soft-deleted accounts never count. With two holders the sign-in is refused, after an `auth.identity.link_skipped` audit event.
+- Exactly one account holds the email, ignoring case, among accounts whose email is vouched for: an admin set it, a trusted IdP verified it, a SCIM connector sent it, or it is a local account's email from before linking existed. An email a user set on their own account through `PUT /api/v1/auth/accounts/me` never counts, so nobody can claim another person's address. The local admin, break-glass and soft-deleted accounts never count. With two holders the sign-in is refused, after an `auth.identity.link_skipped` audit event.
 - The account has no sign-in from the same provider under another `sub`, its own or a linked one. A second `sub` gets a plain `401` and an `auth.jit.login_refused` audit event with the reason `second_subject`. It isn't given an account of its own.
 
 An account an IdP owns links at once. A local account links only after its password: the callback answers `409 link_required` with `account` and a `link_ticket` (the console's hand-back carries them in the URL fragment), and `POST /api/v1/auth/oidc/link` with the ticket and the password links and signs in. The ticket lasts 10 minutes and authenticates nothing else. Wrong passwords count against the account's sign-in throttle. Either way the sign-in must leave the account holding a role, and a disabled or blocked account refuses it.

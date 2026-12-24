@@ -50,6 +50,7 @@ from dfe_engine.auth.identity_links import (
 from dfe_engine.auth.membership import groups_held_by, linked_groups, linked_providers
 from dfe_engine.auth.models import AuthenticationError, Scope, ScopedGrant, platform_grants
 from dfe_engine.auth.protected_accounts import resolve_floor
+from dfe_engine.auth.scim_mapping import SCIM_SOURCE_PROVIDER
 from dfe_engine.http_errors import describe_http_error
 from dfe_engine.names import VALID_NAME
 from dfe_engine.orgs.role_groups import org_role_groups_held
@@ -97,7 +98,7 @@ class JitIdentityCollisionError(AuthenticationError):
         source_provider: The provider that asserted it.
         reason: ``protected_account``, ``local_account``, ``provider_mismatch``,
             ``subject_mismatch``, ``subject_unconfirmed``, ``second_subject``,
-            ``other_org``, ``api_key_subject`` or ``link_stale``.
+            ``other_org``, ``api_key_subject``, ``name_case_differs`` or ``link_stale``.
     """
 
     def __init__(self, user_id: str, source_provider: str, reason: str) -> None:
@@ -371,6 +372,11 @@ class JitProvisioner:
             if wanted_name and existing.name != wanted_name:
                 updates["name"] = wanted_name
             return self._accounts.update(key, allow_protected=False, **updates)
+
+        # Names are unique ignoring case, so neither an account nor a link record can be stored here.
+        if self._accounts.taken_name(safe_name) not in (None, safe_name):
+            audit_jit_login_refused(user_id, source_provider, "name_case_differs")
+            raise JitIdentityCollisionError(user_id, source_provider, "name_case_differs")
 
         listed = self._groups.list() if groups is None else groups
         if email_verified and wanted_email:
@@ -668,7 +674,8 @@ class JitProvisioner:
         )
 
     def _link_candidates(self, *, email: str, provider: str) -> list[Account]:
-        """The accounts a sign-in through *provider* may link to by *email*, each one it reaches (:meth:`_reaches`)."""
+        """The accounts a sign-in through *provider* may link to by *email*, each one it reaches (:meth:`_reaches`). While ``scim`` is bound to a provider, that provider alone links to SCIM accounts."""
+        scim_provider = self._bindings.get(SCIM_SOURCE_PROVIDER, provider)
         candidates = link_candidates(
             accounts=self._accounts.scan(), email=email, protected=self._protected
         )
@@ -676,6 +683,7 @@ class JitProvisioner:
             candidate
             for candidate in candidates
             if self._reaches(account=candidate, provider=provider)
+            and (candidate.source_provider != SCIM_SOURCE_PROVIDER or scim_provider == provider)
         ]
 
     def _require_reached(self, *, account: Account, source_provider: str, user_id: str) -> None:
@@ -794,9 +802,13 @@ class JitProvisioner:
         if person.subject:
             # An account last signed in to before ``oidc_id`` existed names its provider by its stamp.
             listed.add((person.oidc_id or person.source_provider, person.subject))
-        # A binding makes two names one provider, as when a provider was renamed.
-        same_provider = linked_providers([entry.provider], self._bindings)
-        subjects = {subject for provider, subject in listed if provider in same_provider}
+        # A binding makes its two names one provider, and so every name bound to one target.
+        bound = self._bindings.get(entry.provider, entry.provider)
+        subjects = {
+            subject
+            for provider, subject in listed
+            if self._bindings.get(provider, provider) == bound
+        }
         if (not subjects) or (entry.subject in subjects):
             return
         logger.warning(
@@ -900,14 +912,14 @@ class JitProvisioner:
     def _provisioned_for(existing: Account, user_id: str) -> bool:
         """Whether *user_id* is exactly the identity *existing*, with no subject recorded, was provisioned for.
 
-        The SCIM face stores ``userName`` unchanged as the account name and
+        The SCIM face stores ``userName`` unchanged (``Account.provisioned_name``) and
         ``externalId`` as ``external_id``. An ``external_id`` whose sign-in reaches this
         account is the owner's, so it is then the one match. The name of an ``external``
         account is a sanitised stem, which other subjects share, so it never counts.
         """
         if JitProvisioner.external_id_reaches(existing):
             return existing.external_id == user_id
-        return not existing.external and existing.username == user_id
+        return not existing.external and existing.provisioned_name == user_id
 
     @staticmethod
     def external_id_reaches(account: Account) -> bool:

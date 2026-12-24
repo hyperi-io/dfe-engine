@@ -25,20 +25,24 @@ Mounted under ``/api/v1/scim/v2``::
     GET  /ResourceTypes
     GET  /Schemas
 
-Resource ``id`` == the store key (username / group name). Writes are gated
+Resource ``id`` == the store key (username / group name). A user's is made from its
+``userName``, which is stored beside it unchanged. Writes are gated
 behind the same RBAC actions as the native routers. Discovery endpoints are
 open (IdPs probe them before presenting a token). Responses use the SCIM
 media type and the SCIM error envelope.
 """
 
+import hashlib
 import json
 import re
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
+from scalo.logger import logger
 from scim2_models import (
     AuthenticationScheme,
     Bulk,
@@ -65,6 +69,7 @@ from scim2_models import (
 from dfe_engine.api.deps import (
     CurrentUser,
     ReauthGrant,
+    accept_connector_key,
     is_own_account,
     provider_bindings,
     refuse_without_grant,
@@ -72,7 +77,7 @@ from dfe_engine.api.deps import (
     require_scim_group_reauth,
     require_scim_user_reauth,
 )
-from dfe_engine.api.password_floor import FLOOR_MESSAGE, below_floor, count_floor_refusal
+from dfe_engine.api.password_floor import below_floor
 from dfe_engine.api.v1.account_groups import (
     check_group_changes,
     check_role_assignment,
@@ -94,6 +99,8 @@ from dfe_engine.auth.groups import (
     identifier_holder,
     source_id_holder,
 )
+from dfe_engine.auth.identity_links import link_candidates
+from dfe_engine.auth.jit import JitProvisioner
 from dfe_engine.auth.membership import forget_member, groups_held, linked_providers
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.auth.reauth import grant_target
@@ -106,13 +113,17 @@ from dfe_engine.auth.scim_mapping import (
     may_mean_active,
     names_active,
     names_user_schema,
+    patched_identity,
+    provisioned_email,
     scim_group_to_group_fields,
     scim_user_to_account_fields,
+    take_emails,
+    usable_email,
 )
 from dfe_engine.governance.ch import request_ch_rbac_reconcile
-from dfe_engine.names import InvalidNameError, validate_store_name
+from dfe_engine.names import MAX_NAME_LENGTH, InvalidNameError, validate_store_name
 
-router = APIRouter(prefix="/scim/v2", tags=["SCIM"])
+router = APIRouter(prefix="/scim/v2", tags=["SCIM"], dependencies=[Depends(accept_connector_key)])
 
 SCIM_MEDIA_TYPE = "application/scim+json"
 
@@ -137,7 +148,7 @@ _MEMBER_TERM_RE = re.compile(
 
 def _location(request: Request, kind: str, rid: str) -> str:
     """Absolute self-link for a SCIM resource (``meta.location``)."""
-    return f"{str(request.base_url).rstrip('/')}{SCIM_ROOT}/{kind}/{rid}"
+    return f"{str(request.base_url).rstrip('/')}{SCIM_ROOT}/{kind}/{quote(rid, safe='')}"
 
 
 def _scim_json(model, status_code: int, request: Request | None = None) -> JSONResponse:
@@ -169,9 +180,9 @@ def scim_error(status_code: int, detail: str, scim_type: str | None = None) -> J
     )
 
 
-def _user_exists(username: str) -> JSONResponse:
-    """The 409 a create answers when an account already holds *username*."""
-    return scim_error(409, f"User '{username}' already exists", "uniqueness")
+def _user_exists(user_name: str) -> JSONResponse:
+    """The 409 a write answers when an account already holds the ``userName`` *user_name*."""
+    return scim_error(409, f"User '{user_name}' already exists", "uniqueness")
 
 
 def _invalid_body(kind: str, exc: Exception) -> JSONResponse:
@@ -196,9 +207,15 @@ def _invalid_body(kind: str, exc: Exception) -> JSONResponse:
 async def _parse_body(request: Request):
     """Read and JSON-decode the request body, or None on malformed JSON."""
     try:
-        return json.loads(await request.body(), object_pairs_hook=_keep_conflicting_active)
+        body = json.loads(await request.body(), object_pairs_hook=_keep_conflicting_active)
     except Exception:
         return None
+    schemas = body.get("schemas") if isinstance(body, dict) else None
+    for core in (ScimUser.__schema__, ScimGroup.__schema__):
+        # Entra lists extension schemas, which scim2_models refuses. Nothing here reads them.
+        if isinstance(schemas, list) and core in schemas:
+            body["schemas"] = [core]
+    return body
 
 
 def _keep_conflicting_active(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -272,18 +289,20 @@ def _filtered[T](request: Request, items: list[T], forms: _Forms[T]) -> list[T] 
     return [item for item in items if match(item, terms)]
 
 
-def _ascii_ieq(name: str, value: str) -> bool:
-    """Match *name* ignoring ASCII case, refusing a value only a Unicode fold maps onto it."""
-    return value.isascii() and name.lower() == value.lower()
+def _ascii_fold(name: str) -> bytes:
+    """*name* as a caseExact false attribute compares it: only ASCII letters fold, so no lookalike matches."""
+    return name.encode().lower()
 
 
 # The forms each list honours. userName and displayName are caseExact false (RFC 7643 8.7.1).
 _USER_FILTERS: _Forms = {
-    frozenset({"username"}): lambda a, t: _ascii_ieq(a.username, t["username"]),
+    frozenset({"username"}): lambda a, t: (
+        _ascii_fold(a.provisioned_name) == _ascii_fold(t["username"])
+    ),
     frozenset({"externalid"}): lambda a, t: a.external_id == t["externalid"],
 }
 _GROUP_FILTERS: _Forms = {
-    frozenset({"displayname"}): lambda g, t: _ascii_ieq(g.name, t["displayname"]),
+    frozenset({"displayname"}): lambda g, t: _ascii_fold(g.name) == _ascii_fold(t["displayname"]),
     frozenset({"id"}): lambda g, t: g.name == t["id"],
     frozenset({"id", "members[value]"}): lambda g, t: (
         g.name == t["id"] and t["members[value]"] in g.members
@@ -295,6 +314,68 @@ def _stored_user(*, store: AccountStore, user_id: str) -> Account | None:
     """The account stored as *user_id*, or None for a link record, which belongs to the account it links to."""
     account = store.get(user_id)
     return None if (account is None) or (account.is_link_record) else account
+
+
+def _user_name_taken(*, excluding: str = "", store: AccountStore, user_name: str) -> bool:
+    """Whether an account other than *excluding* has the ``userName`` *user_name*, or it is a recovery credential's."""
+    held = {
+        _ascii_fold(account.provisioned_name)
+        for account in store.scan()
+        if account.username != excluding and not account.is_link_record
+    }
+    held.update(_ascii_fold(name) for name in store.protected.usernames)
+    return _ascii_fold(user_name) in held
+
+
+def _account_names(*, store: AccountStore, user_name: str) -> list[str]:
+    """The names an account for *user_name* may be stored under, in order: its folded form, then that with a hash of it."""
+    stem = JitProvisioner.sanitise_username(user_name)
+    digest = hashlib.sha256(_ascii_fold(user_name)).hexdigest()[:8]
+    hashed = f"{stem[: MAX_NAME_LENGTH - len(digest) - 1]}-{digest}"
+    protected = {name.lower() for name in store.protected.usernames}
+    # A name ending in -deleted reads as a soft-deleted account's.
+    return [hashed] if stem in protected or stem.endswith("-deleted") else [stem, hashed]
+
+
+def _email_fields(*, address: str, store: AccountStore, username: str) -> dict[str, object]:
+    """The email fields a SCIM *address* gives *username*, vouched for unless another account a sign-in could link to holds it."""
+    email = usable_email(address)
+    if address and not email:
+        reason = "the address isn't valid or its domain is special-use"
+        logger.warning("SCIM sent an email that can't be stored", account=username, reason=reason)
+    holders = link_candidates(
+        accounts=store.scan(), email=email, protected=store.protected.usernames
+    )
+    others = [holder.username for holder in holders if holder.username != username]
+    if others:
+        logger.warning(
+            "SCIM sent an email another account holds. Sign-ins with it go to that account until "
+            "the address is off it and SCIM sends it again",
+            account=username,
+            held_by=others,
+        )
+    return {"email": email, "email_verified": not others if email else None}
+
+
+def _identity_changes(
+    *, account: Account, disables: bool, store: AccountStore, updates: dict[str, str]
+) -> dict[str, object] | JSONResponse:
+    """The fields *updates* (:func:`patched_identity`) change on *account*, or the refusal. A recovery credential keeps its ``userName`` and email."""
+    username = account.username
+    current = {"scim_user_name": account.provisioned_name, "email": account.email}
+    fields: dict[str, object] = {k: v for k, v in updates.items() if v != current.get(k)}
+    if store.protected.is_protected(username) and current.keys() & fields.keys():
+        detail = f"'{username}' is a recovery credential: SCIM can't change its userName or email"
+        return scim_error(403, detail, "mutability")
+    user_name = str(fields.get("scim_user_name", ""))
+    if user_name and _user_name_taken(excluding=username, store=store, user_name=user_name):
+        if not disables:
+            return _user_exists(user_name)
+        # A name clash must not keep a leaver enabled.
+        del fields["scim_user_name"]
+    if "email" in updates:
+        fields |= _email_fields(address=updates["email"], store=store, username=username)
+    return {name: value for name, value in fields.items() if getattr(account, name) != value}
 
 
 def _page_params(request: Request) -> tuple[int, int]:
@@ -486,14 +567,15 @@ async def get_user(user_id: str, user: CurrentUser, request: Request) -> Respons
 async def create_user(user: CurrentUser, request: Request) -> Response:
     """Provision a user. IdP-owned. Local password is randomised when omitted.
 
-    A password the IdP does send is held to the same length floor as every other
-    password the API sets, and one under it is refused rather than replaced.
+    A password under the length floor every other route holds is treated as omitted,
+    because Okta sends a short placeholder even with password sync off.
     """
     body = await _parse_body(request)
     if body is None:
         return scim_error(400, "Malformed JSON body", "invalidSyntax")
     try:
         _named_active(body)
+        address = provisioned_email(take_emails(body)) or ""
     except ValueError as exc:
         return scim_error(400, str(exc), "invalidValue")
     try:
@@ -504,23 +586,35 @@ async def create_user(user: CurrentUser, request: Request) -> Response:
         return scim_error(400, "userName is required", "invalidValue")
 
     store = request.app.state.account_store
-    if store.get(inbound.user_name) is not None:
-        return _user_exists(inbound.user_name)
+    user_name = inbound.user_name
+    if _user_name_taken(store=store, user_name=user_name):
+        return _user_exists(user_name)
 
     fields = scim_user_to_account_fields(inbound)
-    username = str(fields["username"])
-    password = str(fields.pop("password", generate_provisioning_password()))
-    if below_floor(password):
-        count_floor_refusal(request)
-        return scim_error(400, FLOOR_MESSAGE, "invalidValue")
-    # The create decides: another replica can take the name after the lookup above.
-    try:
-        created = store.create(username, password, groups=[])
-    except AccountExistsError:
-        return _user_exists(username)
-    except ValueError as exc:
-        # A userName no account can have, or a password the hash refuses.
-        return scim_error(400, str(exc), "invalidValue")
+    password = str(fields.get("password", ""))
+    unstored = bool(password) and below_floor(password)
+    password = generate_provisioning_password() if below_floor(password) else password
+    created = None
+    for name in _account_names(store=store, user_name=user_name):
+        try:
+            created = store.create(name, password, groups=[], scim_user_name=user_name)
+            break
+        except AccountExistsError:
+            # The create decides: another replica can provision this user after the lookup above.
+            if _user_name_taken(store=store, user_name=user_name):
+                break
+        except ValueError as exc:
+            # A userName no account can have, or a password the hash refuses.
+            return scim_error(400, str(exc), "invalidValue")
+    if created is None:
+        return _user_exists(user_name)
+    username = created.username
+    details = _audit_details(enabled=bool(fields["enabled"]))
+    if unstored:
+        details["password"] = "sent password not stored: under the minimum length"
+        logger.warning(
+            "SCIM sent a password under the minimum length, not stored", account=username
+        )
     # Apply the remaining writable attributes (enabled, external_id, provider).
     try:
         store.update(
@@ -528,14 +622,13 @@ async def create_user(user: CurrentUser, request: Request) -> Response:
             enabled=fields["enabled"],
             external_id=fields["external_id"],
             source_provider=fields["source_provider"],
+            **_email_fields(address=address, store=store, username=username),
         )
     except Exception:
         # Left unstamped, the account reads as a local one and the IdP's retry meets a 409.
         discard_created(store, created)
         raise
-    audit_account_change(
-        user.user_id, username, "created", _audit_details(enabled=bool(fields["enabled"]))
-    )
+    audit_account_change(user.user_id, username, "created", details)
     account = store.get(username)
     scim_user = account_to_scim_user(
         account, groups=[], location=_location(request, "Users", username)
@@ -551,7 +644,7 @@ async def create_user(user: CurrentUser, request: Request) -> Response:
     ],
 )
 async def replace_user(user_id: str, user: CurrentUser, request: Request) -> Response:
-    """Replace a user's writable attributes (SCIM PUT)."""
+    """Replace a user's writable attributes (SCIM PUT). One the body leaves out is cleared."""
     from dfe_engine.auth import admin_retirement
 
     body = await _parse_body(request)
@@ -564,6 +657,8 @@ async def replace_user(user_id: str, user: CurrentUser, request: Request) -> Res
         return scim_error(404, f"User '{user_id}' not found")
     try:
         _named_active(body)
+        emails = take_emails(body)
+        address = provisioned_email(emails) or ""
     except ValueError as exc:
         return scim_error(400, str(exc), "invalidValue")
     try:
@@ -591,12 +686,18 @@ async def replace_user(user_id: str, user: CurrentUser, request: Request) -> Res
                 "other than break-glass with the system admin role"
             ),
         )
-    store.update(
-        user_id,
-        enabled=fields["enabled"],
-        external_id=fields["external_id"],
+    if emails is None and store.protected.is_protected(user_id):
+        address = existing.email
+    updates = {"scim_user_name": inbound.user_name or existing.provisioned_name, "email": address}
+    changes = _identity_changes(
+        account=existing, disables=not fields["enabled"], store=store, updates=updates
     )
-    details = _audit_details(fields=["enabled", "external_id"], enabled=bool(fields["enabled"]))
+    if isinstance(changes, JSONResponse):
+        return changes
+    store.update(user_id, enabled=fields["enabled"], external_id=fields["external_id"], **changes)
+    details = _audit_details(
+        fields=["enabled", "external_id", *sorted(changes)], enabled=bool(fields["enabled"])
+    )
     audit_account_change(user.user_id, user_id, "updated", details)
     account = store.get(user_id)
     groups = groups_held(account, group_store.list(), bindings=provider_bindings(request))
@@ -614,7 +715,7 @@ async def replace_user(user_id: str, user: CurrentUser, request: Request) -> Res
     ],
 )
 async def patch_user(user_id: str, user: CurrentUser, request: Request) -> Response:
-    """Apply a PatchOp - primarily the ``active`` toggle IdPs use to deprovision."""
+    """Apply a PatchOp to ``active``, ``userName``, ``externalId`` and ``emails``. Other attributes are ignored."""
     from dfe_engine.auth import admin_retirement
 
     body = await _parse_body(request)
@@ -631,11 +732,12 @@ async def patch_user(user_id: str, user: CurrentUser, request: Request) -> Respo
         return _invalid_body("PatchOp", exc)
 
     enabled: bool | None = None
+    identity: dict[str, str] = {}
     for op in patch.operations or []:
         # op.path may be a typed ``Path`` object. Coerce to a plain string.
         path = str(op.path or "")
         whole_user = path == "" or names_user_schema(path)
-        removes = str(getattr(op.op, "value", op.op)).lower() == "remove"
+        removes = _op_kind(op) == "remove"
         if removes and (names_active(path) or (whole_user and holds_active(op.value))):
             return scim_error(400, "active can't be removed: replace it with false", "mutability")
         try:
@@ -643,6 +745,7 @@ async def patch_user(user_id: str, user: CurrentUser, request: Request) -> Respo
                 enabled = active_flag(op.value)
             elif whole_user and (named := _named_active(op.value)):
                 enabled = named[-1]
+            identity |= patched_identity(path, op.value, op=_op_kind(op))
         except ValueError as exc:
             return scim_error(400, str(exc), "invalidValue")
         if path == "" and not isinstance(op.value, dict):
@@ -650,8 +753,7 @@ async def patch_user(user_id: str, user: CurrentUser, request: Request) -> Respo
         unread = names_user_schema(path) and not isinstance(op.value, dict)
         if may_mean_active(path) or (unread and holds_active(op.value)):
             return scim_error(400, f"The path {path!r} is not supported", "invalidPath")
-        # Other paths (userName is the immutable key, group membership is managed
-        # on /Groups) are ignored - the record stays consistent either way.
+        # A 400 for any other attribute could stop the IdP provisioning altogether.
     if enabled is not None:
         # Recovery credentials before self-deactivate: admin/breakglass stay mutability 403.
         if not enabled:
@@ -672,8 +774,17 @@ async def patch_user(user_id: str, user: CurrentUser, request: Request) -> Respo
                     "other than break-glass with the system admin role"
                 ),
             )
-        store.update(user_id, enabled=enabled)
-        details = _audit_details(fields=["enabled"], enabled=enabled)
+    changes = _identity_changes(
+        account=existing, disables=enabled is False, store=store, updates=identity
+    )
+    if isinstance(changes, JSONResponse):
+        return changes
+    details = _audit_details(fields=sorted(changes))
+    if enabled is not None:
+        changes["enabled"] = enabled
+        details |= {"fields": ["enabled", *details["fields"]], "enabled": enabled}
+    if changes:
+        store.update(user_id, **changes)
         audit_account_change(user.user_id, user_id, "updated", details)
 
     account = store.get(user_id)

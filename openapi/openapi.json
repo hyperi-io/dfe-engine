@@ -23995,7 +23995,7 @@
           "SCIM"
         ],
         "summary": "Create User",
-        "description": "Provision a user. IdP-owned. Local password is randomised when omitted.\n\nA password the IdP does send is held to the same length floor as every other\npassword the API sets, and one under it is refused rather than replaced.",
+        "description": "Provision a user. IdP-owned. Local password is randomised when omitted.\n\nA password under the length floor every other route holds is treated as omitted,\nbecause Okta sends a short placeholder even with password sync off.",
         "operationId": "scim.v2.users.create",
         "parameters": [
           {
@@ -24182,7 +24182,7 @@
           "SCIM"
         ],
         "summary": "Replace User",
-        "description": "Replace a user's writable attributes (SCIM PUT).",
+        "description": "Replace a user's writable attributes (SCIM PUT). One the body leaves out is cleared.",
         "operationId": "scim.v2.users.apply",
         "parameters": [
           {
@@ -24285,7 +24285,7 @@
           "SCIM"
         ],
         "summary": "Patch User",
-        "description": "Apply a PatchOp - primarily the ``active`` toggle IdPs use to deprovision.",
+        "description": "Apply a PatchOp to ``active``, ``userName``, ``externalId`` and ``emails``. Other attributes are ignored.",
         "operationId": "scim.v2.users.update",
         "parameters": [
           {

@@ -321,7 +321,7 @@ def audit_jit_login_refused(user_id: str, source_provider: str, reason: str) -> 
         reason: ``protected_account``, ``local_account``, ``provider_mismatch``,
             ``subject_mismatch``, ``subject_unconfirmed``, ``second_subject``,
             ``api_key_subject``, ``account_disabled``, ``account_blocked``,
-            ``no_role_granted`` or ``link_stale``.
+            ``no_role_granted``, ``name_case_differs`` or ``link_stale``.
     """
     logger.warning(
         "auth.jit.login_refused",
