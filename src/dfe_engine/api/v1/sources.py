@@ -2442,10 +2442,9 @@ def _ensure_source_topics(
     """
     from dfe_engine.kafka.topics import (
         build_admin,
-        deployment_topic_config,
+        deployment_topic_specs,
         ensure_topics,
         source_replication_factor,
-        source_topic_specs,
         stranded_source_topics,
         topics_managed,
     )
@@ -2460,11 +2459,10 @@ def _ensure_source_topics(
     except Exception:
         admin = None
 
-    specs = source_topic_specs(
+    specs = deployment_topic_specs(
         source,
-        partitions=settings.kafka.topic_partitions,
+        settings,
         replication_factor=source_replication_factor(settings, admin=admin),
-        config=deployment_topic_config(settings),
         version_id=version_id,
     )
     outcome = ensure_topics(specs, admin=admin, settings=settings)
