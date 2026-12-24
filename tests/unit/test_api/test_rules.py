@@ -749,7 +749,9 @@ class TestARepeatedCreateFromSearch:
         again = self._create(client, _search(start=60_000, **fields), admin_headers)
 
         assert again["id"] == first["id"]
-        assert again["warnings"] == stored["warnings"]
+        assert again["warnings"][:-1] == stored["warnings"]
+        assert "already saved" in again["warnings"][-1]
+        assert "not measured again" in again["warnings"][-1]
         assert self._files() == files == [f"{first['id']}.yaml"]
         kept = client.get(f"/api/v1/rules/{first['id']}", headers=admin_headers).json()
         assert kept == stored
@@ -771,7 +773,6 @@ class TestARepeatedCreateFromSearch:
             pytest.param({"where": "severity = 'low'"}, id="condition"),
             pytest.param({"severity": "low"}, id="severity"),
             pytest.param({"hunt_name": "nightly"}, id="hunt"),
-            pytest.param({"source": "events"}, id="source"),
             pytest.param({"table": "dfe.main"}, id="table"),
             pytest.param({"table": "other.events"}, id="database"),
         ],
@@ -780,11 +781,58 @@ class TestARepeatedCreateFromSearch:
         first = self._create(client, _search(), admin_headers)
 
         second = self._create(client, _search(**other), admin_headers)
-        again = self._create(client, _search(start=9), admin_headers)
+        repeats = [self._create(client, _search(start=9, **f), admin_headers) for f in ({}, other)]
 
         assert (first["id"], second["id"]) == ("slow-search", "slow-search-2")
-        assert again["id"] == "slow-search"
+        assert [again["id"] for again in repeats] == ["slow-search", "slow-search-2"]
         assert self._files() == ["slow-search-2.yaml", "slow-search.yaml"]
+
+    @pytest.mark.parametrize(
+        ("first", "again"), [({}, {"source": "events"}), ({"source": "events"}, {})]
+    )
+    def test_a_source_left_out_is_the_one_its_table_names(
+        self, client, admin_headers, first, again
+    ):
+        self._create(client, _search(**first), admin_headers)
+
+        assert self._create(client, _search(start=2, **again), admin_headers)["id"] == "slow-search"
+
+    def test_a_rule_stored_under_another_source_is_not_a_repeat(self, client, admin_headers):
+        self._create(client, _search(), admin_headers)
+        rules = get_rule_registry()
+        rules.save(rules.get("slow-search").model_copy(update={"source": "cisco-ios"}))
+
+        assert self._create(client, _search(), admin_headers)["id"] == "slow-search-2"
+
+    def test_a_rule_saved_unchanged_in_the_console_is_still_a_repeat(self, client, admin_headers):
+        """The save fills in the source the create left out."""
+        self._create(client, _search(), admin_headers)
+        shown = client.get("/api/v1/rules/slow-search", headers=admin_headers).json()
+        saved = client.put(
+            "/api/v1/rules/slow-search",
+            json={"severity": shown["severity"], "user_sql": shown["original_sql"]},
+            headers=admin_headers,
+        )
+        assert saved.status_code == 200, saved.text
+        assert get_rule_registry().get("slow-search").source == "events"
+
+        assert self._create(client, _search(start=2), admin_headers)["id"] == "slow-search"
+
+    @pytest.mark.parametrize("where", ["1 = 1", "url('http://203.0.113.9/') = 1"])
+    def test_a_stored_rule_refused_today_is_refused_as_validate_does(
+        self, client, admin_headers, where
+    ):
+        self._create(client, _search(), admin_headers)
+        rules = get_rule_registry()
+        rules.save(rules.get("slow-search").model_copy(update={"where_clause": f"({where})"}))
+
+        created, validated = (
+            client.post(path, json=_search(where=where), headers=admin_headers)
+            for path in (self._PATH, f"{self._PATH}/validate")
+        )
+
+        assert created.status_code == 422, created.text
+        assert created.json() == validated.json()
 
     def test_the_numbered_copy_is_found_past_a_deleted_rule(self, client, admin_headers):
         self._create(client, _search(), admin_headers)
@@ -852,26 +900,56 @@ class TestARepeatedCreateFromSearch:
                 {"acme": ["t-acme"], "globex": ["t-globex"]}, "slow-search-2", id="both orgs"
             ),
             pytest.param({"acme": []}, "slow-search-2", id="org ids not stored"),
+            pytest.param(
+                {"acme": ["t-acme"], "globex": []}, "slow-search-2", id="one org's ids not stored"
+            ),
             pytest.param({"acme": ["t-acme"]}, "slow-search", id="its own org"),
         ],
     )
+    @pytest.mark.parametrize("named_by", ["hunt", "rule"])
     def test_a_rule_run_over_another_org_is_not_shown_to_a_held_caller(
-        self, app, api_settings, client, admin_headers, customers, answered
+        self, app, api_settings, client, admin_headers, customers, answered, named_by
     ):
+        """The hunt lists the rule, or the rule names the hunt as its own."""
+        search = _search(hunt_name="nightly" if named_by == "rule" else None)
         for org in ("acme", "globex"):
             app.state.org_registry.create(org, org_ids=[f"t-{org}"])
         define_role(app, "org_author", ["rule:*"], scoped=True)
         held = caller_in_group(app, api_settings, "author", roles=["org_author"], org_ids=["acme"])
-        self._create(client, _search(), admin_headers)
+        self._create(client, search, admin_headers)
         plant_hunt(
             get_hunt_config_registry(),
             "nightly",
-            ["slow-search"],
+            ["slow-search" if named_by == "hunt" else "another"],
             source="dfe.events",
             customers=customers,
         )
 
-        assert self._create(held, _search())["id"] == answered
+        assert self._create(held, search)["id"] == answered
+
+
+@pytest.mark.parametrize(
+    ("path", "field"),
+    [
+        ("/api/v1/rules/from-hyperdx", "saved_search_name"),
+        ("/api/v1/rules/from-hyperdx/validate", "saved_search_name"),
+        ("/api/v1/rules/from-hyperdx", "hunt_name"),
+        ("/api/v1/rules", "display_name"),
+        ("/api/v1/rules", "hunt_name"),
+    ],
+)
+def test_a_label_the_rule_file_cannot_hold_is_refused_by_name(client, admin_headers, path, field):
+    if path == "/api/v1/rules":
+        body = {"name": "labelled", "source": "events", "where_clause": "severity = 'high'"}
+    else:
+        body = _search()
+
+    resp = client.post(path, json={**body, field: "Slow\x85Search"}, headers=admin_headers)
+
+    assert resp.status_code == 422, resp.text
+    [error] = resp.json()["errors"]
+    assert error["field"] == field
+    assert "U+0085" in error["detail"]
 
 
 def _assert_refused(resp) -> list[dict]:

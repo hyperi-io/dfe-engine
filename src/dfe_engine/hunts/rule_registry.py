@@ -9,6 +9,7 @@ Each rule is stored as ``{name}.yaml``, in one of two interchangeable backends:
   volume the docker hunt runner reads.
 """
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -53,6 +54,21 @@ class RuleRegistryError(Exception):
 
 class RuleNotFoundError(RuleRegistryError):
     """Rule not found in the registry."""
+
+
+@dataclass(frozen=True, slots=True)
+class PendingRule:
+    """A rule a review branch not yet merged would add.
+
+    Attributes:
+        name: The rule's file stem.
+        branch: The review branch.
+        rule: None where the branch's file does not read as a rule, which still takes the name.
+    """
+
+    name: str
+    branch: str
+    rule: Rule | None
 
 
 class RuleRegistry:
@@ -117,6 +133,29 @@ class RuleRegistry:
         if self._deploy is not None:
             return self._deploy.names()
         return list(self._require_store().list_tables())
+
+    def pending_creates(self) -> list[PendingRule]:
+        """The rules waiting on review branches that main does not store, by branch.
+
+        Empty where the deployment writes straight to main.
+
+        Raises:
+            GitopsRemoteError: The deploy repo's review branches could not be fetched.
+        """
+        if self._deploy is None or not self._deploy.holds_for_review:
+            return []
+        pending = self._deploy.pending()
+        stored = {name.casefold() for name in self.names()}
+        waiting = []
+        for change in pending:
+            if change.name.casefold() in stored:
+                continue
+            try:
+                rule = _rule_from_stored(change.name, change.doc)
+            except ValueError:
+                rule = None
+            waiting.append(PendingRule(name=change.name, branch=change.branch, rule=rule))
+        return waiting
 
     def _get_raw(self, name: str) -> dict[str, Any] | None:
         """Raw stored doc for a rule, or None when absent."""

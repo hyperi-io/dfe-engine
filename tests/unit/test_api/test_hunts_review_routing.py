@@ -16,8 +16,9 @@ endpoints already use.
 from __future__ import annotations
 
 import pytest
+from dulwich import porcelain
 
-from dfe_engine.api.deps import _registries
+from dfe_engine.api.deps import _registries, get_rule_registry
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.gitcrud.log import read_log
@@ -262,3 +263,132 @@ class TestProductionTeamWritesReportReview:
         assert resp.headers["X-DFE-Review-Required"] == "true"
         assert "X-DFE-PR-Url" not in resp.headers
         assert deploy_repo.head_revision() == main_before
+
+
+_FROM_SEARCH = "/api/v1/rules/from-hyperdx"
+
+
+def _search(start: int = 1, where: str = "severity = 'high'") -> dict:
+    """The body a Search view sends, whose time window moves with every try."""
+    sql = (
+        f"SELECT _timestamp,_json FROM dfe.events WHERE (_timestamp >= "
+        f"fromUnixTimestamp64Milli({start}) AND _timestamp <= "
+        f"fromUnixTimestamp64Milli({start + 9})) AND ({where}) ORDER BY _timestamp DESC LIMIT 200"
+    )
+    return {"raw_sql": sql, "saved_search_name": "Slow Search"}
+
+
+@pytest.mark.usefixtures("rule_sources")
+class TestARepeatedCreateFromSearchUnderReview:
+    """In production+team the first create's rule waits on a review branch, never on main."""
+
+    @staticmethod
+    def _create(client, headers, body):
+        resp = client.post(_FROM_SEARCH, json=body, headers=headers)
+        assert resp.status_code == 201, resp.text
+        return resp
+
+    @pytest.mark.parametrize("forge", [None, _RecordingForge()], ids=["no_forge", "forge"])
+    def test_a_repeat_opens_no_second_review(self, client, admin_headers, deploy_repo, forge):
+        _rebind(deploy_repo, environment="production", mode="team", forge=forge)
+        first = self._create(client, admin_headers, _search())
+        [change] = deploy_repo.repo.review_branch_files("config/rules")
+
+        for start in (2, 3):
+            again = self._create(client, admin_headers, _search(start))
+            assert again.json()["id"] == first.json()["id"] == "slow-search"
+            assert again.headers["X-DFE-Review-Required"] == "true"
+            assert change.branch in again.json()["warnings"][-1]
+
+        assert deploy_repo.repo.review_branch_files("config/rules") == [change]
+        if forge is not None:
+            assert [call["head"] for call in forge.calls] == [change.branch]
+
+    def test_another_replica_finds_the_waiting_rule(
+        self, client, admin_headers, deploy_repo, tmp_path
+    ):
+        remote = tmp_path / "remote.git"
+        porcelain.init(str(remote), bare=True).close()
+        seed = str(deploy_repo.repo_path)
+        porcelain.push(seed, str(remote), porcelain.active_branch(seed) + b":refs/heads/main")
+        first, second = (
+            GitCrud(
+                GitopsRepo(local_path=str(tmp_path / name), repo_url=str(remote), push=True),
+                default_registry(),
+            )
+            for name in ("a", "b")
+        )
+        _rebind(first, environment="production", mode="team", forge=_RecordingForge())
+        self._create(client, admin_headers, _search())
+        forge = _RecordingForge()
+        _rebind(second, environment="production", mode="team", forge=forge)
+
+        again = self._create(client, admin_headers, _search(2))
+
+        assert again.json()["id"] == "slow-search"
+        assert forge.calls == []
+
+    def test_a_different_search_takes_the_next_id(self, client, admin_headers, deploy_repo):
+        _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
+        wheres = ("severity = 'high'", "severity = 'low'")
+
+        made, again = (
+            [
+                self._create(client, admin_headers, _search(start, where)).json()["id"]
+                for where in wheres
+            ]
+            for start in (1, 2)
+        )
+
+        assert made == again == ["slow-search", "slow-search-2"]
+
+    def test_a_branch_file_that_is_no_rule_still_takes_its_id(
+        self, client, admin_headers, deploy_repo
+    ):
+        _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
+        deploy_repo.put(
+            "rules", "slow-search", {"severity": "none"}, "seed", branch="dfe/rule/by-hand/1"
+        )
+
+        assert self._create(client, admin_headers, _search()).json()["id"] == "slow-search-2"
+
+    def test_a_merged_rule_answers_as_stored(self, client, admin_headers, deploy_repo):
+        """A squash merge puts the rule on main and leaves the review branch behind."""
+        _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
+        self._create(client, admin_headers, _search())
+        _rebind(deploy_repo, environment="dev", mode="solo")
+        self._create(client, admin_headers, _search())
+        _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
+
+        again = self._create(client, admin_headers, _search(2))
+
+        assert again.json()["id"] == "slow-search"
+        assert "X-DFE-Review-Required" not in again.headers
+        assert "already saved" in again.json()["warnings"][-1]
+
+        rules = get_rule_registry()
+        edited = rules.get("slow-search").model_copy(update={"severity": "low"})
+        _rebind(deploy_repo, environment="dev", mode="solo")
+        get_rule_registry().save(edited)
+        _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
+
+        # What the merged branch held is no longer the rule.
+        assert self._create(client, admin_headers, _search(3)).json()["id"] == "slow-search-2"
+
+    def test_an_edit_waiting_for_review_is_not_the_rule(self, client, admin_headers, deploy_repo):
+        _rebind(deploy_repo, environment="dev", mode="solo")
+        self._create(client, admin_headers, _search())
+        _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
+        edit = client.put(
+            "/api/v1/rules/slow-search",
+            json={
+                "severity": "medium",
+                "user_sql": "SELECT * FROM dfe.events WHERE (severity = 'low')",
+            },
+            headers=admin_headers,
+        )
+        assert edit.headers["X-DFE-Review-Required"] == "true"
+
+        made = self._create(client, admin_headers, _search(where="severity = 'low'"))
+
+        assert made.json()["id"] == "slow-search-2"

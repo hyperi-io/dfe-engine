@@ -87,6 +87,11 @@ class DeployRepoStore:
         """Working-tree path of the class's directory in the deploy repo."""
         return self._crud.repo_path / self._crud.resource_class(self._cls_name).directory
 
+    @property
+    def holds_for_review(self) -> bool:
+        """Whether a write goes to a review branch rather than main."""
+        return self._posture.holds_for_review
+
     def names(self) -> list[str]:
         """Stored resource names (file stems), which are the runner's identities."""
         return self._crud.list(self._cls_name)

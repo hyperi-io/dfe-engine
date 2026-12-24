@@ -256,11 +256,6 @@ class RuleReading:
     source_refusal: str | None = None
     sql_refusal: str | None = None
 
-    @property
-    def refused(self) -> bool:
-        """Whether the request can't become a rule, whatever its condition says."""
-        return self.source_refusal is not None or self.sql_refusal is not None
-
 
 class RuleCreateResult(BaseModel):
     """Complete result of the rule creation pipeline."""
@@ -604,6 +599,7 @@ class RuleCreationService:
         *,
         tenant_ids: list[str] | None = None,
         plan: bool = True,
+        ask_clickhouse: bool = True,
     ) -> RuleCreateResult:
         """Check a read request as a save does: validate -> Rule.from_create -> guards.
 
@@ -621,6 +617,8 @@ class RuleCreationService:
                 unmeasured.
             plan: Whether ClickHouse resolves the condition against the FROM table.
                 Off when that table is a stand-in for a source the hunt names later.
+            ask_clickhouse: Off runs the engine's own refusals alone, for SQL ClickHouse
+                has accepted before.
 
         Returns:
             RuleCreateResult with rule, validation errors, the match-everything
@@ -634,7 +632,11 @@ class RuleCreationService:
             sql_errors = [SqlValidationError(message=reading.sql_refusal)]
         elif request.user_sql:
             sql_errors = self._validate_sql_syntax(
-                reading.sql, reading.parsed, reading.where, plan=plan
+                reading.sql,
+                reading.parsed,
+                reading.where,
+                plan=plan,
+                ask_clickhouse=ask_clickhouse,
             )
 
         rule_create = RuleCreate(
@@ -705,7 +707,7 @@ class RuleCreationService:
         guard = self._hunts.detection_guard
         cost_estimate: CostEstimate | None = None
         volume_warnings: list[str] = []
-        measurable = not refused and matches_everything is None
+        measurable = ask_clickhouse and not refused and matches_everything is None
         if measurable and request.measure_volume and rule.source_db and rule.source_table:
             if guard.enabled or request.estimate_cost:
                 cost_estimate = self._preview_volume(rule, request.cost_window_minutes, tenant_ids)
@@ -1039,7 +1041,13 @@ class RuleCreationService:
     # -- Internal methods ----------------------------------
 
     def _validate_sql_syntax(
-        self, sql: str, parsed: ParsedRule, where: WhereText, *, plan: bool = True
+        self,
+        sql: str,
+        parsed: ParsedRule,
+        where: WhereText,
+        *,
+        plan: bool = True,
+        ask_clickhouse: bool = True,
     ) -> list[SqlValidationError]:
         """Structural validation of ``sql``, which reads as ``parsed`` with the condition ``where``.
 
@@ -1058,6 +1066,8 @@ class RuleCreationService:
            sends it to another service (the ``ai*`` functions)
         9. A condition that reads no other table: no subquery, no ``IN <table>``,
            except a lookup in one of ``hunts.lookup_databases``
+
+        ``ask_clickhouse`` off leaves out check 5 and the plan.
         """
         errors: list[SqlValidationError] = []
         trimmed = sql.strip()
@@ -1121,7 +1131,7 @@ class RuleCreationService:
             errors.append(SqlValidationError(message=offbox, suggestion=_OFFBOX_FIX))
 
         # The keyword checks above read like a lint. Only a parse says the SQL is SQL.
-        if not errors:
+        if not errors and ask_clickhouse:
             parse_error = self._parse_error(trimmed)
             if parse_error is not None:
                 errors.append(parse_error)
@@ -1156,7 +1166,7 @@ class RuleCreationService:
             )
             if escape is not None:
                 errors.append(SqlValidationError(message=escape, suggestion=_ESCAPE_FIX))
-            if not errors and plan:
+            if not errors and plan and ask_clickhouse:
                 plan_error = self._plan_error(
                     parsed.source_db or "", parsed.source_table or "", parsed.where_clause
                 )
