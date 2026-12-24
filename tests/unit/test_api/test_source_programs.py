@@ -102,6 +102,17 @@ def test_what_an_edit_does_to_the_stored_programs(
     assert (None if transform is None else _stored()) == kept
 
 
+@pytest.mark.parametrize("engine", ["external", "elastic", "vector"])
+def test_another_engine_starts_with_no_programs(client, app, admin_headers, tmp_path, engine):
+    _wire(app, tmp_path)
+    _create(client, admin_headers, [FIRST])
+
+    resp = _edit(client, admin_headers, _body() | {"transform": {"engine": engine}})
+
+    assert resp.status_code == 200, resp.text
+    assert _stored() == []
+
+
 def test_an_edit_naming_no_transform_keeps_the_programs(client, app, admin_headers, tmp_path):
     _wire(app, tmp_path)
     _create(client, admin_headers, [FIRST])
@@ -232,6 +243,17 @@ class TestWritingAProgramNeedsTheAppConfigPermission:
         _create(client, admin_headers, [FIRST])
 
         resp = feeds.request("PUT", f"{SOURCES}/{SOURCE}", json=_body(programs))
+
+        assert resp.status_code == 403, resp.text
+        assert _stored() == [FIRST]
+
+    def test_dropping_them_by_changing_engine(self, client, app, admin_headers, tmp_path, feeds):
+        _wire(app, tmp_path)
+        _create(client, admin_headers, [FIRST])
+
+        resp = feeds.request(
+            "PUT", f"{SOURCES}/{SOURCE}", json=_body() | {"transform": {"engine": "vector"}}
+        )
 
         assert resp.status_code == 403, resp.text
         assert _stored() == [FIRST]

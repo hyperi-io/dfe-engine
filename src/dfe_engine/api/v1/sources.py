@@ -166,6 +166,7 @@ from dfe_engine.source.models import (
     engine_registry,
     external_consumer_group,
     landing_topic,
+    programs_after_write,
     transformed_topic,
 )
 from dfe_engine.source.registry import (
@@ -498,17 +499,6 @@ def _gate_program_write(
 
 def _programs_of(transform: SourceTransform | None) -> list[TransformProgram]:
     return transform.programs if transform else []
-
-
-def _programs_written(
-    body: SourceWriteRequest, stored: list[TransformProgram]
-) -> list[TransformProgram]:
-    """What *body* leaves a source's programs as, where it replaces *stored*."""
-    if "transform" not in body.model_fields_set:
-        return stored
-    if body.transform is not None and "programs" not in body.transform.model_fields_set:
-        return stored
-    return _programs_of(body.transform)
 
 
 @yaml_parse_scope()
@@ -3633,10 +3623,11 @@ def update_source(
         raise ProblemError(404, f"Source {name!r} not found", code="not_found")
     _refuse_unknown_fetched_org(request, body)
     existing = registry.get_source(name)
-    held = existing.version(existing.current).transform
-    stored = _programs_of(held)
+    edited = existing.version(existing.current)
+    held = edited.transform
     engine = body.transform.engine if body.transform else held.engine if held else None
-    _gate_program_write(request, user, engine, _programs_written(body, stored), stored)
+    written = programs_after_write(body, edited)
+    _gate_program_write(request, user, engine, written, _programs_of(held))
 
     routing = ReviewRouting()
     try:

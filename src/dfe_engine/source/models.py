@@ -1827,20 +1827,34 @@ def _build_merged_version_snapshot(existing: Source, write: SourceWriteRequest) 
         for field in _INHERITED_ON_ABSENCE
         if field not in write.model_fields_set
     }
-    kept = _programs_left_out(write, edited)
-    if kept and write.transform is not None:
-        inherited["transform"] = SourceTransform.model_validate(
-            {**write.transform.model_dump(), "programs": kept}
-        )
+    given = write.transform
+    if given is not None and "programs" not in given.model_fields_set:
+        kept = [program.model_dump() for program in programs_after_write(write, edited)]
+        if kept:
+            inherited["transform"] = SourceTransform.model_validate(
+                {**given.model_dump(), "programs": kept}
+            )
     return snapshot.model_copy(update=inherited) if inherited else snapshot
 
 
-def _programs_left_out(write: SourceWriteRequest, edited: SourceVersion) -> list[dict[str, str]]:
-    """The stored programs a write keeps by naming a transform without ``programs``."""
+def programs_after_write(
+    write: SourceWriteRequest, edited: SourceVersion
+) -> list[TransformProgram]:
+    """The programs *write* leaves the version *edited* with.
+
+    Leaving ``programs`` out keeps the stored ones for the same engine. Another
+    engine cannot run them, so it starts with none.
+    """
+    held = edited.transform
+    stored = held.programs if held else []
+    if "transform" not in write.model_fields_set:
+        return stored
     given = write.transform
-    if given is None or "programs" in given.model_fields_set or edited.transform is None:
+    if given is None:
         return []
-    return [program.model_dump() for program in edited.transform.programs]
+    if "programs" in given.model_fields_set:
+        return given.programs
+    return stored if held and given.engine == held.engine else []
 
 
 def _schema_pin_for_bump(schema: SourceSchema) -> tuple[Any, ...]:
