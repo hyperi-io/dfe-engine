@@ -4,9 +4,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from scalo.logger import logger
+from scalo.secrets import SecretsError
+
 from dfe_engine.hunts.hunt_config_registry import (
     HuntConfigRegistry,
 )
+from dfe_engine.yaml_utils import YAMLError
 
 if TYPE_CHECKING:
     from dfe_engine.gitcrud.routing import WriteOutcome
@@ -43,15 +47,47 @@ def delete_destinations_owned_by_hunt(
     registry: AlertDestinationRegistry,
     hunt_registry: HuntConfigRegistry,
     hunt_name: str,
+    *,
+    named: list[str],
+    held: bool,
 ) -> list[str]:
-    """Delete the destinations a deleted hunt owned and no other hunt uses."""
-    deleted: list[str] = []
-    for dest in registry.list():
-        if dest.hunt_name != hunt_name:
-            continue
-        if hunt_registry.hunt_names_referencing_destination(dest.name):
-            registry.add(dest.model_copy(update={"hunt_name": None}))
-            continue
-        registry.remove(dest.name)
-        deleted.append(dest.name)
-    return deleted
+    """Delete the destinations a deleted hunt owned and no other hunt names.
+
+    A shared one loses its owner. While the delete is held for review the hunt
+    still alerts, so none is removed. A failure never fails the delete.
+
+    Args:
+        named: The destinations the hunt file names, reported if none can be listed.
+        held: The delete waits on a review branch.
+
+    Returns:
+        The names left for the operator to remove.
+    """
+    failures = (SecretsError, OSError, YAMLError)
+    left: list[str] = []
+    failed: list[str] = []
+    errors: set[str] = set()
+    try:
+        owned = [dest for dest in registry.list() if dest.hunt_name == hunt_name]
+    except failures as exc:
+        owned, failed, errors = [], list(named), {type(exc).__name__}
+    for dest in owned:
+        try:
+            users = hunt_registry.hunt_names_referencing_destination(dest.name)
+            if any(user != hunt_name for user in users):
+                registry.add(dest.model_copy(update={"hunt_name": None}))
+            elif held:
+                left.append(dest.name)
+            else:
+                registry.remove(dest.name)
+        except failures as exc:
+            failed.append(dest.name)
+            errors.add(type(exc).__name__)
+    if errors:
+        logger.warning(
+            "alert destinations left behind by a hunt delete",
+            hunt=hunt_name,
+            destinations=failed,
+            errors=sorted(errors),
+        )
+    return left + failed

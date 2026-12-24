@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 import pytest
 from common.hunt_files import plant_hunt
 from dulwich import graph, porcelain
+from scalo.secrets import SecretsError
 
 from dfe_engine import yaml_utils
 from dfe_engine.api.deps import _registries, get_hunt_config_registry, get_rule_registry
@@ -63,6 +64,16 @@ class _RecordingForge:
             raise ForgeError(f"A pull request already exists for acme:{head}.", status=422)
         self.calls.append({"head": head, "base": base, "title": title, "body": body})
         return PullRequest(number=11, url=self._url, branch=head)
+
+
+def _left_behind(events: list[dict]) -> list[list[str]]:
+    """The destinations each hunt delete's audit event reports it left behind."""
+    return [
+        sorted(left)
+        for event in events
+        if event.get("resource_type") == "hunt" and event.get("change") == "deleted"
+        if (left := (event.get("details") or {}).get("destinations_left"))
+    ]
 
 
 def _store(crud, cls_name, *, environment, mode, forge=None) -> DeployRepoStore:
@@ -274,16 +285,19 @@ class TestProductionTeamWritesReportReview:
 
     @pytest.mark.parametrize("held", [True, False], ids=["held-for-review", "refused"])
     def test_a_hunt_delete_that_has_not_landed_keeps_its_alert_destinations(
-        self, client, admin_headers, deploy_repo, monkeypatch, held
+        self, client, admin_headers, deploy_repo, monkeypatch, audit_events, held
     ):
         """The hunt still runs and alerts, and a removed destination's webhook is gone for good."""
         destinations = AlertDestinationRegistry()
         _registries["alert_destinations"] = destinations
-        destinations.add(
-            AlertDestination(name="oncall", url="slack://token", hunt_name="windows_hunt")
-        )
-        hunt = {**_HUNT, "alerts": {"destinations": ["oncall"]}}
+        for name in ("oncall", "shared"):
+            destinations.add(
+                AlertDestination(name=name, url="slack://token", hunt_name="windows_hunt")
+            )
+        hunt = {**_HUNT, "alerts": {"destinations": ["oncall", "shared"]}}
         deploy_repo.put("hunts", "windows_hunt", hunt, "seed")
+        other = {**_HUNT, "alerts": {"destinations": ["shared"]}}
+        deploy_repo.put("hunts", "other_hunt", other, "seed")
         _rebind(
             deploy_repo,
             environment="production" if held else "dev",
@@ -301,6 +315,52 @@ class TestProductionTeamWritesReportReview:
 
         assert resp.status_code == (204 if held else 503), resp.text
         assert destinations.resolve("oncall") == "slack://token"
+        assert destinations.get("oncall").hunt_name == "windows_hunt"
+        assert destinations.get("shared").hunt_name == (None if held else "windows_hunt")
+        assert _left_behind(audit_events) == ([["oncall"]] if held else [])
+
+    @pytest.mark.parametrize(
+        ("fault", "other", "left"),
+        [
+            pytest.param(SecretsError, None, ["b"], id="backend-refuses-one"),
+            pytest.param(OSError, None, ["b"], id="disk-refuses-one"),
+            pytest.param("list", None, ["a", "b", "c"], id="cannot-list"),
+            pytest.param(None, "alerts: [\n", ["a", "b", "c"], id="other-hunt-unparsable"),
+            pytest.param(None, "- a\n", [], id="other-hunt-a-list"),
+        ],
+    )
+    def test_a_clean_up_that_fails_does_not_fail_the_delete(
+        self, client, admin_headers, deploy_repo, audit_events, fault, other, left
+    ):
+        class Faulty(AlertDestinationRegistry):
+            def list(self):
+                if fault == "list":
+                    raise SecretsError("the secrets backend can't be reached")
+                return super().list()
+
+            def remove(self, name):
+                if name == "b" and isinstance(fault, type):
+                    raise fault("refused")
+                return super().remove(name)
+
+        destinations = Faulty()
+        _registries["alert_destinations"] = destinations
+        for name in ("a", "b", "c"):
+            destinations.add(AlertDestination(name=name, url="slack://t", hunt_name="gone"))
+        deploy_repo.put(
+            "hunts", "gone", {**_HUNT, "alerts": {"destinations": ["a", "b", "c"]}}, "x"
+        )
+        if other is not None:
+            (deploy_repo.repo_path / "config" / "hunts" / "other.yaml").write_text(
+                other, encoding="utf-8"
+            )
+        _rebind(deploy_repo, environment="dev", mode="team", forge=_RecordingForge())
+
+        resp = client.delete("/api/v1/hunts/gone", headers=admin_headers)
+
+        assert resp.status_code == 204, resp.text
+        assert sorted(d.name for d in AlertDestinationRegistry.list(destinations)) == left
+        assert _left_behind(audit_events) == ([left] if left else [])
 
     def test_no_forge_still_reports_review_rather_than_committing_to_main(
         self, client, admin_headers, deploy_repo
