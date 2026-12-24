@@ -5,6 +5,9 @@ break one input at a time and check that the generator names it, and that a
 consumer's path resolves to the route it calls.
 """
 
+import json
+import re
+from pathlib import Path
 from types import ModuleType
 
 import pytest
@@ -37,7 +40,7 @@ def route_map() -> ModuleType:
 def _row(route_map, old: str, status: str, new: str | None = None, note: str | None = None):
     method, path = old.split(" ", 1)
     new_method, new_path = new.split(" ", 1) if new else (method, path)
-    return route_map.Row(method, path, status, new_method, new_path, None, note, False)
+    return route_map.Row(method, path, status, new_method, new_path, None, note)
 
 
 def test_a_served_operation_with_no_row_is_refused(route_map):
@@ -132,3 +135,112 @@ def test_another_services_path_matches_no_route(route_map):
     found, unmatched = route_map.paths_named('"/api/v1/namespaces/dfe/pods"', templates)
 
     assert (found, unmatched) == (set(), {"/api/v1/namespaces/dfe/pods"})
+
+
+_SPEC_FILE = Path(__file__).resolve().parents[2] / "openapi" / "openapi.json"
+_NOTE_REF = re.compile(r"\[(\d+)\]$")
+
+
+def _cells(line: str) -> list[str]:
+    return [cell.strip() for cell in line.strip().strip("|").split(" | ")]
+
+
+def _read_page(page: str) -> dict[str, list]:
+    """The page's table rows by kind, and the note numbers each routing table cites and lists."""
+    found: dict[str, list] = {"routing": [], "names": [], "frozen": [], "open": [], "unlisted": []}
+    cited: list[set[str]] = []
+    listed: list[set[str]] = []
+    heading = ""
+    header: list[str] = []
+    lines = page.split("\n")
+    for index, line in enumerate(lines):
+        if line.startswith("#"):
+            heading = line.lstrip("# ")
+        if line.startswith("| ") and lines[index + 1].startswith("| ---"):
+            header = _cells(line)
+            if header[:2] == ["Old", "New"]:
+                cited.append(set())
+            continue
+        if line.startswith("| ---") or not line.startswith("| `"):
+            continue
+        row = _cells(line)
+        if header[:2] == ["Old", "New"]:
+            found["routing"].append(row)
+            if ref := _NOTE_REF.search(row[2]):
+                cited[-1].add(ref.group(1))
+        elif header[:2] == ["New", "Operation id"]:
+            found["names"].append(row)
+        elif header[:3] == ["Operation", "Operation id", "CLI"]:
+            found["frozen"].append(row)
+        elif heading == "Not in the schema":
+            found["unlisted"].append(row)
+        else:
+            found["open"].append(row)
+    for index, line in enumerate(lines):
+        if line == "Notes:":
+            numbers = set()
+            for item in lines[index + 2 :]:
+                if not item or not item[0].isdigit():
+                    break
+                numbers.add(item.split(".", 1)[0])
+            listed.append(numbers)
+    found["cited"] = cited
+    found["listed"] = listed
+    return found
+
+
+def test_the_rendered_page_holds_every_planned_operation_once(route_map):
+    """A render that drops or doubles a row changes a count the plan fixes."""
+    spec = json.loads(_SPEC_FILE.read_text(encoding="utf-8"))
+    rows, notes = route_map.load_plan()
+
+    page = route_map.build(spec)
+    shown = _read_page(page)
+
+    placed = [row for row in rows if row.status in route_map.PLACED]
+    frozen = [row for row in rows if row.status == "frozen"]
+    open_rows = [row for row in rows if row.status in {"decide", "removed"}]
+
+    def key(row):
+        return f"`{row.method} {row.path.removeprefix(route_map.API_PREFIX)}`"
+
+    assert sorted(row[0] for row in shown["routing"]) == sorted(key(row) for row in placed)
+    assert sorted(row[0] for row in shown["frozen"]) == sorted(key(row) for row in frozen)
+    assert sorted(row[0] for row in shown["open"]) == sorted(key(row) for row in open_rows)
+    assert len(shown["names"]) == len({(row.new_method, row.new_path) for row in placed})
+    assert [numbers for numbers in shown["cited"] if numbers] == shown["listed"]
+    assert [note for note in notes.values() if note not in page] == []
+
+
+def test_a_route_the_spec_leaves_out_is_listed_on_its_own(route_map):
+    spec = json.loads(_SPEC_FILE.read_text(encoding="utf-8"))
+
+    page = route_map.build(spec, ["GET /api/v1/operations/{operation}/stream"])
+
+    unlisted = _read_page(page)["unlisted"]
+    assert [row[0] for row in unlisted] == ["`GET /operations/{operation}/stream`"]
+    assert "## Not in the schema" in page
+    assert "## Not in the schema" not in route_map.build(spec)
+
+
+def test_the_operation_stream_is_served_but_not_in_the_schema(route_map, monkeypatch):
+    monkeypatch.setenv("DFE_ENGINE_ENV", "dev")
+    settings = load_settings().model_copy(
+        update={"e2e_server": False, "sigma": SigmaSettings(enabled=True)}
+    )
+    app = create_app(settings=settings)
+
+    unlisted = route_map.unlisted_operations(app, app.openapi())
+
+    assert "GET /api/v1/operations/{operation}/stream" in unlisted
+    assert all(key.split(" ", 1)[1].startswith("/api/v1/") for key in unlisted)
+
+
+def test_a_question_named_for_a_root_is_refused(route_map):
+    rows = [
+        _row(route_map, "GET /api/v1/kafka/topics", "moved", "GET /api/v1/deployment/topics"),
+        _row(route_map, "GET /api/v1/gone", "decide", note="deployment"),
+    ]
+
+    with pytest.raises(route_map.RouteMapError, match="takes the root's heading anchor"):
+        route_map.check_plan(rows, {"GET /api/v1/deployment/topics", "GET /api/v1/gone"})

@@ -37,14 +37,22 @@ from dfe_engine.api.conventions import PathTree
 from dfe_engine.clickhouse.function_guard import (
     CallNotPermittedError,
     refuse_calls_outside_the_row,
+    refuse_more_than_a_declaration,
+    refuse_more_than_a_value,
 )
 from dfe_engine.core_resources.yaml_resource_type import ResourceType
-from dfe_engine.masking import CREDENTIAL_MAP, credential_name, words
+from dfe_engine.masking import (
+    CREDENTIAL_MAP,
+    CREDENTIAL_REFERENCE_PREFIXES,
+    credential_name,
+    words,
+)
 from dfe_engine.orgs.models import ORG_NAME_PATTERN, TENANT_ID_PATTERN
 from dfe_engine.schema_cache import reseed_clears
 from dfe_engine.source.engine_registry import EngineRegistry, InvalidEngineError
 from dfe_engine.source.type_registry import (
     LOWCARDINALITY_ATTRIBUTE,
+    MAX_COLUMN_TEXT_LENGTH,
     Cardinality,
     current_use_case,
     fold_cardinality,
@@ -181,6 +189,7 @@ class SchemaColumn(BaseModel):
     )
     default: str | None = Field(
         default=None,
+        max_length=MAX_COLUMN_TEXT_LENGTH,
         description="DEFAULT expression",
     )
     order: int | None = Field(
@@ -189,10 +198,12 @@ class SchemaColumn(BaseModel):
     )
     expr: str | None = Field(
         default=None,
+        max_length=MAX_COLUMN_TEXT_LENGTH,
         description="DFE directive (@source, @computed, @generated)",
     )
     comment: str | None = Field(
         default=None,
+        max_length=MAX_COLUMN_TEXT_LENGTH,
         description="Human-readable column description",
     )
     field_type: str | None = Field(
@@ -203,11 +214,13 @@ class SchemaColumn(BaseModel):
     )
     ch_override: str | None = Field(
         default=None,
+        max_length=MAX_COLUMN_TEXT_LENGTH,
         description="Exact ClickHouse type -- bypasses primitive mapping",
     )
     codec: str | None = Field(
         default=None,
-        description="Explicit CODEC contents, emitted verbatim - required to set a codec with ch_override",
+        max_length=MAX_COLUMN_TEXT_LENGTH,
+        description="Explicit CODEC contents, such as Delta(8), ZSTD(1) - required to set a codec with ch_override",
     )
     max_dynamic_paths: int | None = Field(
         default=None,
@@ -220,6 +233,7 @@ class SchemaColumn(BaseModel):
     )
     index: str | None = Field(
         default=None,
+        max_length=MAX_COLUMN_TEXT_LENGTH,
         description=(
             "Exact index TYPE and GRANULARITY, emitted verbatim after the index "
             "name and column -- for a shape the use_case template cannot express. "
@@ -305,26 +319,40 @@ class SchemaColumn(BaseModel):
             except Exception as e:
                 errors.append(f"Column {self.name!r}: {e}")
 
-        errors.extend(self.offbox_default_errors())
+        errors.extend(self.ddl_text_errors())
 
         return errors
 
-    def offbox_default_errors(self) -> list[str]:
-        """Why this column's default expression may not be rendered into DDL.
+    def ddl_text_errors(self) -> list[str]:
+        """Why the text this column puts in its DDL as written may not be rendered.
 
+        A codec, an index and a ``ch_override`` are each names with literal arguments.
         A DEFAULT, MATERIALIZED or ALIAS expression is evaluated by ClickHouse on
         every insert or read of the column, so a call reading outside the row or
-        posting it to another service fires on the data path, not on one query.
+        posting it to another service fires on the data path, not on one query. An
+        enum with no ``ch_override`` holds its values there, so it may be a list.
         """
-        if not self.default:
-            return []
-        try:
-            refuse_calls_outside_the_row(
-                self.default, subject=f"The default for column {self.name!r}"
-            )
-        except CallNotPermittedError as exc:
-            return [str(exc)]
-        return []
+        errors: list[str] = []
+        for field in ("default", "ch_override", "codec", "index"):
+            text = getattr(self, field)
+            if not text:
+                continue
+            subject = f"The {field} for column {self.name!r}"
+            try:
+                if field == "default":
+                    values = self.type == "enum" and not self.ch_override
+                    refuse_calls_outside_the_row(text, subject=subject)
+                    refuse_more_than_a_value(text, subject=subject, a_list=values)
+                else:
+                    refuse_more_than_a_declaration(
+                        text,
+                        subject=subject,
+                        a_list=field == "codec",
+                        granularity=field == "index",
+                    )
+            except CallNotPermittedError as exc:
+                errors.append(str(exc))
+        return errors
 
 
 # ---------------------------------------------------------------------------
@@ -678,18 +706,13 @@ def _credential_reference(value: str | None) -> str | None:
     reference = value.strip()
     if not reference:
         return None
-    if not reference.startswith(_CREDENTIAL_REFERENCE_PREFIXES):
+    if not reference.startswith(CREDENTIAL_REFERENCE_PREFIXES):
         raise ValueError(
             "credential_ref names where the pipeline's Kafka credential is kept, never the "
-            f"credential itself: use one of {', '.join(_CREDENTIAL_REFERENCE_PREFIXES)}"
+            f"credential itself: use one of {', '.join(CREDENTIAL_REFERENCE_PREFIXES)}"
         )
     return reference
 
-
-# dfe-fetcher's RESOLVED_PREFIXES (crates/core/src/secret.rs:35), verbatim. Its
-# UNRESOLVED_PREFIXES entry ``aws:`` is deliberately absent: that build carries no
-# provider for it, so such a reference reaches its consumer as literal text.
-_CREDENTIAL_REFERENCE_PREFIXES = ("vault:", "bao:", "openbao:", "env:", "file:")
 
 _CREDENTIAL_REF_DESCRIPTION = (
     "Where the customer's pipeline keeps the Kafka principal it authenticates as, e.g. "
@@ -764,7 +787,7 @@ class ExternalPipeline(BaseModel):
     credential_ref: str | None = Field(
         default=None,
         description=_CREDENTIAL_REF_DESCRIPTION,
-        json_schema_extra={"x-dfe-reference-prefixes": list(_CREDENTIAL_REFERENCE_PREFIXES)},
+        json_schema_extra={"x-dfe-reference-prefixes": list(CREDENTIAL_REFERENCE_PREFIXES)},
     )
     org: str | None = Field(
         default=None,
@@ -1079,6 +1102,14 @@ def manifest_replication_factor() -> int:
     return int(_topic_policy().defaults["landing"]["replication_factor"])
 
 
+def manifest_topic_shape(name: str, *, tiered_storage: bool) -> tuple[int, dict[str, str]] | None:
+    """The partitions and configs the manifest declares for topic *name*, or None for any other."""
+    for declared in _topic_policy().bootstrap_specs(kafka_tiered_storage=tiered_storage):
+        if declared.name == name:
+            return declared.partitions, dict(declared.config)
+    return None
+
+
 SOURCE_LABEL_FIELD = "_source"
 """The field every producer stamps with the label a record belongs to.
 
@@ -1120,7 +1151,7 @@ def _is_credential_key(key: str, parent: str = "") -> bool:
 
 def _literal(value: Any) -> bool:
     """Whether ``value`` is text that is not a reference the fetcher resolves."""
-    return isinstance(value, str) and not value.startswith(_CREDENTIAL_REFERENCE_PREFIXES)
+    return isinstance(value, str) and not value.startswith(CREDENTIAL_REFERENCE_PREFIXES)
 
 
 def _find_plaintext_credential(value: Any, path: str = "", parent: str = "") -> str | None:
@@ -1261,7 +1292,7 @@ class SourceFetcher(BaseModel):
             raise ValueError(
                 f"fetcher.config.{plaintext} holds a literal credential; the source is "
                 "committed to git, so use one of "
-                f"{', '.join(_CREDENTIAL_REFERENCE_PREFIXES)}"
+                f"{', '.join(CREDENTIAL_REFERENCE_PREFIXES)}"
             )
         return v
 
@@ -1556,13 +1587,20 @@ def _derive_deployed_version(
     return version_id
 
 
+def semver_tuple(version_id: str) -> tuple[int, int, int] | None:
+    """The ``(major, minor, patch)`` of an ``x.y.z`` version id, or None for any other text."""
+    parts = str(version_id).strip().split(".")
+    if len(parts) != 3 or not all(part.isdigit() for part in parts):
+        return None
+    return int(parts[0]), int(parts[1]), int(parts[2])
+
+
 def _next_major_semver(current: str) -> str:
     """Bump semver major (``1.2.3`` -> ``2.0.0``)."""
-    parts = current.strip().split(".")
-    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+    parsed = semver_tuple(current)
+    if parsed is None:
         raise ValueError(f"Version {current!r} is not semver (expected x.x.x)")
-    major = int(parts[0])
-    return f"{major + 1}.0.0"
+    return f"{parsed[0] + 1}.0.0"
 
 
 def next_major_source_version(
@@ -1575,10 +1613,9 @@ def next_major_source_version(
     best = _DEFAULT_SOURCE_VERSION
     best_tuple = (1, 0, 0)
     for vid in existing_version_ids:
-        parts = str(vid).split(".")
-        if len(parts) != 3 or not all(p.isdigit() for p in parts):
+        tup = semver_tuple(vid)
+        if tup is None:
             raise ValueError(f"Existing source version id {vid!r} is not semver (expected x.x.x)")
-        tup = (int(parts[0]), int(parts[1]), int(parts[2]))
         if tup > best_tuple:
             best_tuple = tup
             best = str(vid)

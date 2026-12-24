@@ -23,34 +23,10 @@ non-committing consumer groups so sampling never disturbs real offsets.
 from collections import deque
 from typing import Any
 
-from scalo.crypto import TlsException
-from scalo.kafka.config import merge_config
-from scalo.kafka.openssl_floor import apply as apply_tls_floor
+from scalo.kafka.config import MergedConfig, merge_config
 from scalo.kafka.openssl_floor import build_client
 
-from dfe_engine.outbound_tls import kafka_tls_section
-
 from .models import SamplerError
-
-
-def librdkafka_config(
-    kafka_settings: Any, tls_exception: TlsException | None = None
-) -> dict[str, Any]:
-    """Base librdkafka config from KafkaSettings (bootstrap, optional SASL and TLS exception)."""
-    conf: dict[str, Any] = {"bootstrap.servers": kafka_settings.bootstrap_servers}
-    protocol = (kafka_settings.security_protocol or "").strip()
-    if protocol and protocol.upper() != "PLAINTEXT":
-        conf["security.protocol"] = protocol
-    if kafka_settings.sasl_mechanism:
-        conf["sasl.mechanism"] = kafka_settings.sasl_mechanism
-        conf["sasl.username"] = kafka_settings.sasl_username
-        conf["sasl.password"] = kafka_settings.sasl_password
-        # A SASL mechanism with a PLAINTEXT protocol is almost always a
-        # misconfig. Default to SASL_PLAINTEXT so a dev SCRAM broker still works.
-        conf.setdefault("security.protocol", "SASL_PLAINTEXT")
-    if tls := kafka_tls_section(tls_exception):
-        conf["tls"] = tls
-    return conf
 
 
 def read_recent(
@@ -179,14 +155,18 @@ def assignments_start_at_end(assignments: list[Any], partition: int, hi: int) ->
 
 def build_source(conf: dict[str, Any], topic: str, *, max_messages: int, group_suffix: str) -> Any:
     """A bounded logreducer ``KafkaSource`` over ``topic`` (earliest, no commit)."""
+    from confluent_kafka import Consumer
     from logreducer.kafka import KafkaSource
 
     merged = merge_config(conf, {})
-    # KafkaSource builds its own consumer, so the TLS floor is set before it does.
-    if merged.tls_floor is not None:
-        apply_tls_floor(merged.tls_floor)
+
+    def consumer(config: dict[str, Any]) -> Any:
+        # KafkaSource hands over a plain dict, which no longer names the TLS floor.
+        return build_client(Consumer, MergedConfig(config, merged.tls_floor))
+
     return KafkaSource(
         merged,
+        client_factory=consumer,
         group_id=f"dfe-sampler-{group_suffix}",
         topics=topic,
         max_messages=max_messages,

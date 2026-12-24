@@ -503,14 +503,6 @@ class LoginConfigResponse(BaseModel):
 # -- Helpers --------------------------------------------------
 
 
-_GROUP_ENV_FIELDS = (
-    "api_token_env",
-    "client_secret_env",
-    "service_account_json_env",
-    "tenant_id_env",
-)
-
-
 def _env_sources(
     *,
     client_id_env: str | None,

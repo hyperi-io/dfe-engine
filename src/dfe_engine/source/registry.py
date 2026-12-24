@@ -321,8 +321,6 @@ class SourceRegistry:
     conflicts) and change callbacks.
     """
 
-    _instance: SourceRegistry | None = None
-
     def __init__(
         self,
         sources_directory: str | Path | None = None,
@@ -367,33 +365,6 @@ class SourceRegistry:
         )
         self._store.start()
 
-    @classmethod
-    def get_instance(
-        cls,
-        sources_directory: str | Path | None = None,
-        writable: bool | None = None,
-        refresh_interval: int = 30,
-    ) -> SourceRegistry:
-        """Get singleton registry instance."""
-        if cls._instance is None:
-            if sources_directory is None:
-                raise SourceRegistryError(
-                    "sources_directory is required on first call to get_instance()"
-                )
-            cls._instance = SourceRegistry(
-                sources_directory=sources_directory,
-                writable=writable,
-                refresh_interval=refresh_interval,
-            )
-        return cls._instance
-
-    @classmethod
-    def reset_instance(cls) -> None:
-        """Reset singleton (for testing)."""
-        if cls._instance:
-            cls._instance.close()
-        cls._instance = None
-
     # -----------------------------------------------------------------
     # Backend primitives (gitcrud vs DirectoryConfigStore)
     #
@@ -414,6 +385,10 @@ class SourceRegistry:
         if self._crud is not None:
             return self._crud.list(_SOURCES_CLASS)
         return list(self._require_store().list_tables())
+
+    def stored_names(self) -> list[str]:
+        """Every source name main stores, including one whose definition does not parse."""
+        return self._names()
 
     def _get_raw(self, source_name: str) -> dict[str, Any] | None:
         """Raw stored doc for a source, or None when absent."""
@@ -1183,8 +1158,8 @@ class SourceRegistry:
     def _validate_fetcher_types(source: Source, version: SourceVersion | None) -> None:
         """A source is one connector type, however many connections it polls.
 
-        One schema per source is what keeps its table one shape, so the write is
-        refused here. dfe-fetcher takes any mix and is never asked to.
+        One schema per source is what keeps its table to one set of columns, so
+        the write is refused here. dfe-fetcher takes any mix and is never asked to.
         """
         from dfe_engine.settings import get_settings
 
@@ -1318,7 +1293,7 @@ class SourceRegistry:
             appconfig.shares_one_container(app.descriptor, settings) and appconfig.enabled(settings)
         ):
             return
-        tenancy = _tenancy_reader() if _tenancy_reader is not None else None
+        tenancy = current_tenancy()
         org = source.fetcher.org if source.fetcher is not None else None
         judged = source
         if tenancy is None and org and source.fetcher is not None:
@@ -1349,25 +1324,6 @@ class SourceRegistry:
         refusal = appconfig.shared_refusal(self._crud, app.descriptor, source.source, doc, settings)
         if refusal:
             raise SourceValidationError(refusal)
-
-    # -----------------------------------------------------------------
-    # Change Callbacks
-    # -----------------------------------------------------------------
-
-    def on_change(self, source_name: str, callback: Any) -> None:
-        """Register a callback for when a source config changes.
-
-        Args:
-            source_name: The _source label.
-            callback: Function called with (table_name, data) on change.
-
-        No-op on the gitcrud backend: the engine is the only writer there, so
-        there is no background poller to observe out-of-band edits.
-        """
-        if self._crud is not None:
-            logger.debug("on_change is a no-op on the gitcrud sources backend")
-            return
-        self._require_store().on_change(source_name, callback)
 
     # -----------------------------------------------------------------
     # Built-in Sources
@@ -1452,6 +1408,11 @@ def read_tenancy_from(reader: Callable[[], Any] | None) -> None:
     """Set where a source save reads the orgs from, or stop reading them with None."""
     global _tenancy_reader
     _tenancy_reader = reader
+
+
+def current_tenancy() -> Any | None:
+    """Return the orgs as they are now, or None where nothing reads them."""
+    return _tenancy_reader() if _tenancy_reader is not None else None
 
 
 class _WithCandidate:

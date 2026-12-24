@@ -73,7 +73,7 @@ A match is one test, or `all` or `any` of several, nested up to four groups deep
 
 The `any` branch rows are named `source.<name>.1` and `.2`.
 
-A match that compiles to more than 32 rows is refused at save. Move the `any` outward. A source may carry `when`, a [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) Fast condition, in place of `match`. It compiles to one row with that `when`, and the save checks it under the profile the receiver compiles with, so regex, iteration and time functions are refused with the span of the call.
+A match that compiles to more than 32 rows is refused at save. Move the `any` outward. A source may carry `when`, a [CEL](https://cel.dev/) ([spec](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md)) Fast condition, in place of `match`. It compiles to one row with that `when`, and the save checks it under the profile the receiver compiles with, so regex, iteration and time functions are refused with the span of the call. [Why DFE uses CEL](https://github.com/hyperi-io/dfe-infra/blob/main/docs/design-principles.md#cel-what-it-is-and-why-dfe-uses-it) says what it is.
 
 Every save compiles the source's rows and checks them with scalo.rules as the receiver will. A refusal is a 422 `invalid_rule`, each problem with its field and, for `when`, its UTF-16 span in `rule_errors`. A stored block that no longer compiles is left out of the rule set with a loud warning rather than failing the whole receiver config, and `GET /api/v1/ingest/rules` lists it with `compiled: false`.
 
@@ -124,10 +124,10 @@ with no lookup at all:
 
 1. The loader reads `_source` from the payload
 2. `_source` is the target table: `{default_db}.{_source}`
-3. `source_to_table` maps every active and dormant source to its table. A dormant source's rows still arrive through a parent source's transform, and a loader sent `table_schemas` routes only to the tables these blocks list, sending anything else to `main`
+3. `source_to_table` maps every active and dormant source to its table. A dormant source's rows still arrive through a parent source's transform, and a loader sent `table_schema_versions`, empty or not, routes only to the tables these blocks list, sending anything else to `main`
 4. The table's columns come from ClickHouse `system.columns`, which the engine created from the source definition ([schema-sync.md](schema-sync.md))
 5. `table_schema_versions` maps each deployed source's table to `<deployed version>+<meta-schema version>+<derived-schema version>`, so a deploy that adds columns changes the block and the loader re-reads that table. The last two parts are the versions the table was built from: the source's pin, else the schema's `current`, so a new version changes the string for a source that pins none. A part is left out when the source has no such schema
-6. `table_schemas` lists each deployed source's table columns as its DDL created them: `name` and `type`, plus `default_kind` (`MATERIALIZED`, `ALIAS` or `DEFAULT`) and `comment` where the column has one. The engine builds them from the same schema files as the DDL, with no ClickHouse read, so the loader takes a newly deployed table's first records without waiting on `system.columns`. ClickHouse's own read still replaces them
+6. The block holds table names and versions, never columns. It is rendered into one ConfigMap, which Kubernetes caps at 1 MiB
 
 ```yaml
 # The compiled loader block (dfe-loader RoutingConfig):
@@ -136,7 +136,6 @@ routing:
   default_org_id: acme-prod       # Tenant for a record with no _org_id
   source_to_table: {}             # Every active and dormant source: its table
   table_schema_versions: {}       # Each deployed source's table: <deployed version>+<meta version>+<derived version>
-  table_schemas: {}               # Each deployed source's table: [{name, type, default_kind, comment}]
 ```
 
 A fetched source's fetcher is compiled with `org_id`, the first tenant id of the org its `fetcher.org` names (`default_org_id` when unset), and `default_org_id`.

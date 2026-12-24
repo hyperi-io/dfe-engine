@@ -18,14 +18,12 @@ from dfe_engine.source.registry import SourceRegistry
 @pytest.fixture
 def registry(tmp_path) -> Iterator[SourceRegistry]:
     """A registry holding one valid source and one stored doc that no longer validates."""
-    SourceRegistry.reset_instance()
     broken = "source: broken\nexternal: {}\nversions: 7\n"
     (tmp_path / "broken.yaml").write_text(broken, encoding="utf-8")
     reg = SourceRegistry(sources_directory=tmp_path, writable=True, refresh_interval=0)
     reg.create_source_from_write({"source": "winlog", "external": {}})
     yield reg
     reg.close()
-    SourceRegistry.reset_instance()
 
 
 @pytest.mark.parametrize(

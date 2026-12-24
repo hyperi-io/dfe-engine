@@ -32,6 +32,8 @@ from pydantic import BaseModel, Field, model_validator
 from scalo.logger import logger
 from sigma.collection import SigmaCollection
 
+from dfe_engine.outbound_tls import OutboundTls
+
 if TYPE_CHECKING:
     from dfe_engine.secrets import DfeSecrets
 
@@ -246,16 +248,21 @@ def build_provider(
     *,
     secrets: DfeSecrets | None = None,
     work_dir: Any = None,
+    tls: OutboundTls = OutboundTls(),
 ) -> SigmaProvider:
-    """Construct the adapter for a provider config. `work_dir` is the git clone cache."""
+    """Construct the adapter for a provider config.
+
+    `work_dir` is the git clone cache. `tls` is the profile a git_repo or valhalla provider's HTTPS
+    handshakes on.
+    """
     from .git_repo import GitRepoProvider
     from .local_files import LocalFilesProvider
     from .valhalla import ValhallaProvider
 
     if config.kind == ProviderKind.GIT_REPO:
-        return GitRepoProvider(config, secrets=secrets, work_dir=work_dir)
+        return GitRepoProvider(config, secrets=secrets, work_dir=work_dir, tls=tls)
     if config.kind == ProviderKind.VALHALLA:
-        return ValhallaProvider(config, secrets=secrets)
+        return ValhallaProvider(config, secrets=secrets, tls=tls)
     if config.kind == ProviderKind.LOCAL_FILES:
         return LocalFilesProvider(config, secrets=secrets)
     raise ValueError(f"unknown sigma provider kind: {config.kind!r}")

@@ -53,7 +53,7 @@ is deliberately light:
 2. "Create rule from a Search" - the fork's button posts the search's SQL to its
    `/dfe/create-rule` route, which creates the rule through the engine, then opens
    it in dfe-ui at `<NEXT_PUBLIC_DFE_UI_BASE_URL>/rules/<id>` (dfe-hyperdx
-   `packages/app/src/dfe/components/CreateRuleFromSearch/`).
+   `packages/app/src/dfe/components/CreateRuleFromSearch/`). A search term such as `user:u1` matches part of a value, so it also matches `u10`, and the engine puts that warning on the rule. `user:"u1"` matches the whole value. Sending the same search again, after a timeout say, returns the rule the first try saved and adds no second copy. A rule still waiting on a review branch counts, and the answer's last warning names the branch.
 
 So the integration is **one environment variable** (`HYPERDX_URL`, or `HYPERDX_PORT`)
 on the dfe-ui side and one (`NEXT_PUBLIC_DFE_UI_BASE_URL`) on the fork's. The engine does NOT tell the UI where dfe-hyperdx is - the

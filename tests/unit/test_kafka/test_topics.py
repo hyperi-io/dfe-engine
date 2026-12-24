@@ -434,6 +434,30 @@ class TestSpecsForSources:
         }
         assert all(s.config == expected for s in specs)
 
+    @pytest.mark.parametrize(
+        ("dials", "partitions", "expected"),
+        [
+            ({}, 12, {"retention.ms": "86400000"}),
+            ({"tiered_storage": True}, 12, {"remote.storage.enable": "true"}),
+            ({"topic_partitions": 24}, 24, {}),
+            ({"topic_retention_ms": 3600000}, 12, {"retention.ms": "3600000"}),
+            ({"topic_max_message_bytes": 8388608}, 12, {"max.message.bytes": "8388608"}),
+        ],
+    )
+    def test_the_landing_topic_takes_the_manifests_shape_under_the_dials(
+        self, dials, partitions, expected
+    ):
+        specs, _ = specs_for_sources(
+            [_source("main", transform=False), _source("syslog", transform=False)],
+            _deployment(**dials),
+        )
+
+        landing, other = specs
+        assert (landing.name, landing.partitions) == ("main_land", partitions)
+        assert landing.config.items() >= expected.items()
+        assert ("remote.storage.enable" in landing.config) == ("tiered_storage" in dials)
+        assert (other.name, other.partitions) == ("syslog_land", dials.get("topic_partitions", 3))
+
 
 class TestEnsureAllSourceTopics:
     """The startup pass: every source's topics, not only the ones redeployed."""
@@ -926,7 +950,7 @@ class TestAdminConfig:
 
     def test_plaintext_carries_no_sasl_keys(self):
         conf = admin_config(bootstrap="b:9092", provider="plaintext", username="", password="")
-        assert conf == {"bootstrap.servers": "b:9092"}
+        assert conf == {"bootstrap.servers": "b:9092", "security.protocol": "PLAINTEXT"}
 
     def test_the_in_cluster_listener_keeps_scram_and_drops_the_tls(self):
         """dfe-engine#332: the :9092 listener the deploy charts stand up."""

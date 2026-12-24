@@ -50,8 +50,10 @@ ReconcileOutcome = Literal["ok", "partial", "failed"]
 - ``failed``: it raised -- ClickHouse unreachable, say -- and runs again after a back-off.
 """
 
-ReconcileKind = Literal["rbac", "service_roles", "retention", "merged_deploys"]
-"""Which reconcile a trigger runs: the full RBAC set, the service roles alone, the default TTL, or the source deploys main has merged."""
+ReconcileKind = Literal[
+    "rbac", "service_roles", "retention", "merged_deploys", "search_removals", "secret_mirrors"
+]
+"""Which reconcile a trigger runs: the full RBAC set, the service roles alone, the default TTL, the source deploys main has merged, the Search sources a delete left behind, or the mirror Secrets a refused write left stale."""
 
 # Long enough to fold the writes of one request and a UI saving several records
 # into one run, short beside the run itself.
@@ -69,6 +71,8 @@ _DESCRIBED: dict[str, str] = {
     "service_roles": "CH service-role",
     "retention": "default TTL",
     "merged_deploys": "merged source deploy",
+    "search_removals": "Search source removal",
+    "secret_mirrors": "mirror Secret",
 }
 
 

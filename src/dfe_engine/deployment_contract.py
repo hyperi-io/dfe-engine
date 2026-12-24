@@ -22,11 +22,9 @@ The :func:`engine_deployment_contract` factory is the single source of truth.
 import os
 
 from scalo.deployment import (
-    BaseDistro,
     DeploymentContract,
     HealthContract,
     ImageProfile,
-    NativeDepsContract,
     OciLabels,
     PortContract,
     ResourceList,
@@ -58,8 +56,7 @@ def engine_deployment_contract() -> DeploymentContract:
     """Build the deployment contract for dfe-engine.
 
     ``image_registry`` is ``DFE_ENGINE_DEPLOYMENT_IMAGE_REGISTRY`` when that env var is
-    set, else ``_DEFAULT_IMAGE_REGISTRY``. No config file sets it. The base image
-    is derived by scalo from ``python_version``.
+    set, else ``_DEFAULT_IMAGE_REGISTRY``. No config file sets it.
 
     Returns:
         The engine's contract at schema version 4.
@@ -91,16 +88,9 @@ def engine_deployment_contract() -> DeploymentContract:
         image_registry=os.environ.get("DFE_ENGINE_DEPLOYMENT_IMAGE_REGISTRY")
         or _DEFAULT_IMAGE_REGISTRY,
         python_version="3.15",
-        # Digest-pinned runtime base (#106). python:3.15-slim is already
-        # Debian 13 trixie. Pinned so the tag cannot float. The committed
-        # Dockerfile's runtime FROM must match this literal (validate_dockerfile
-        # substring check). Renovate bumps it with the Dockerfile through the
-        # custom manager in renovate.json, so keep it on one line in this shape.
-        base_image="python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e",
-        # A google-re2 built from source links these, and a manylinux wheel bundles its own.
-        native_deps=NativeDepsContract(
-            apt_packages=["libre2-11", "libabsl20240722"], distro=BaseDistro.TRIXIE
-        ),
+        # Digest-pinned, so the tag cannot float. The Dockerfile's BASE_IMAGE default must match this
+        # literal (validate_dockerfile), and Renovate bumps both, so keep it on one line in this shape.
+        base_image="ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd",
         entrypoint_args=["run"],
         # Env names are the ones dfe_engine.settings reads, single-underscore under the DFE_ENGINE_ prefix.
         secrets=[

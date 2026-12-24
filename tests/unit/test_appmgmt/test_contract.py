@@ -60,12 +60,12 @@ HOLDING_BLOCKS = [
 # What each app's contract flattens to. Asserted exactly: these move only when an
 # app changes its own config or the flattener changes what it counts as an option.
 LEAF_COUNTS = {
-    "dfe-receiver": 432,
-    "dfe-loader": 228,
-    "dfe-archiver": 133,
-    "dfe-fetcher": 367,
-    "dfe-transform-vrl": 117,
-    "dfe-transform-vector": 143,
+    "dfe-receiver": 411,
+    "dfe-loader": 212,
+    "dfe-archiver": 116,
+    "dfe-fetcher": 400,
+    "dfe-transform-vrl": 97,
+    "dfe-transform-vector": 123,
 }
 
 APPS = sorted(LEAF_COUNTS)
@@ -223,6 +223,36 @@ class TestFlattening:
         # is refused at startup.
         assert by_path["config.clickhouse.protocol"].enum == ["native", "http"]
 
+    @pytest.mark.parametrize(
+        ("held", "shown"),
+        [
+            ([{"type": "string", "enum": ["public-rest"]}, {"$ref": "#/$defs/Spelt"}], "object"),
+            ([{"type": "string"}, {"type": "array"}], "string"),
+        ],
+        ids=["a-name-or-a-mapping", "a-string-or-a-list"],
+    )
+    def test_an_optional_choice_of_types_shows_a_type(self, held, shown):
+        """The console renders an option with no type as one line of text."""
+        schema = {
+            "type": "object",
+            "properties": {"exception": {"anyOf": [{"$ref": "#/$defs/Held"}, {"type": "null"}]}},
+            "$defs": {
+                "Held": {"anyOf": held},
+                "Spelt": {"type": "object", "properties": {"name": {"type": "string"}}},
+            },
+        }
+        found = contract.AppContract(
+            service="dfe-loader",
+            available=True,
+            source=contract.ContractSource.MOUNT,
+            schema=schema,
+        )
+        (field,) = contract.resolve_config(found, {}).fields
+        (option,) = contract.declared_options(found).values()
+        assert (field.path, field.type) == ("config.exception", shown)
+        assert (option.type, option.nullable) == (shown, True)
+        assert contract.check_value(option, "public-rest") == ""
+
 
 class TestSecrets:
     @pytest.mark.parametrize("service", APPS)
@@ -341,6 +371,63 @@ class TestSecrets:
         with pytest.raises(contract.CredentialReentryError, match=r"primary changed url"):
             contract.restore_masked_at(stored, path, edited)
 
+    @pytest.mark.parametrize("name", ["credential_secret", "private_key_secret"])
+    @pytest.mark.parametrize(
+        ("written", "shown"),
+        [
+            ("vault:kv/data/gh:token", "vault:kv/data/gh:token"),
+            ("env:GH_TOKEN", "env:GH_TOKEN"),
+            ("file:/run/secrets/gh", "file:/run/secrets/gh"),
+            ("ghp-4471", contract.REDACTED),
+            ("aws:prod/gh", contract.REDACTED),
+            ("", ""),
+        ],
+    )
+    def test_a_marked_secret_source_shows_a_reference_and_hides_a_literal(
+        self, name, written, shown
+    ):
+        marked = {
+            "type": ["string", "null"],
+            "x-scalo-secret": True,
+            "writeOnly": True,
+            "default": None,
+        }
+        fields = {
+            name: marked,
+            "client_secret": marked,
+            "connections": {
+                "type": "array",
+                "items": {"type": "object", "properties": {"id": {"type": "string"}, name: marked}},
+            },
+        }
+        found = contract.AppContract(
+            service="dfe-fetcher",
+            available=True,
+            source=contract.ContractSource.MOUNT,
+            schema={
+                "type": "object",
+                "properties": {"github": {"type": "object", "properties": fields}},
+            },
+        )
+        block = {
+            name: written,
+            "client_secret": "env:CS",
+            "connections": [{"id": "a", name: written}],
+        }
+        overlay = {"config": {"github": block}}
+        read = {f.path: f for f in contract.resolve_config(found, overlay).fields}
+        assert (read[f"config.github.{name}"].value, read[f"config.github.{name}"].secret) == (
+            shown,
+            False,
+        )
+        assert read["config.github.connections"].value == [{"id": "a", name: shown}]
+        assert read["config.github.client_secret"].secret is True
+        assert contract.redact_overlay(found, overlay)["config"]["github"] == {
+            name: shown,
+            "client_secret": contract.REDACTED,
+            "connections": [{"id": "a", name: shown}],
+        }
+
     @pytest.mark.parametrize(("marked", "secret"), [(False, False), (True, True)])
     def test_a_definition_that_lists_itself_is_judged_and_ends(self, marked, secret):
         node: dict = {"type": "string"}
@@ -431,6 +518,9 @@ class TestProvenance:
         assert {
             "config.transport",
             "config.grpc.listen",
+            "config.grpc.listen_tls.profile",
+            "config.grpc.listen_tls.cert_file",
+            "config.grpc.listen_tls.key_file",
             "config.grpc.allow_insecure_transport",
             "config.kafka.brokers",
             "config.kafka.tls.enabled",
@@ -463,6 +553,8 @@ class TestProvenance:
             "config.kafka.sasl.password",
             "config.kafka.sasl.mechanism",
             "config.loader.transport",
+            "config.loader.grpc_tls.trust",
+            "config.loader.grpc_tls.ca_paths",
             "config.grpc.enabled",
             "config.grpc.bind_address",
             "config.buffer.memory_limit",
@@ -554,6 +646,8 @@ class TestProvenance:
         derived = {f.path for f in view.fields if f.provenance == contract.Provenance.CHART}
         assert {
             "config.kafka.tls.enabled",
+            "config.kafka.tls.trust",
+            "config.kafka.tls.ca_paths",
             "config.kafka.sasl.username",
             "config.kafka.sasl.password",
             "config.kafka.sasl.mechanism",
@@ -573,12 +667,16 @@ class TestProvenance:
         assert {
             "config.transport",
             "config.grpc.listen",
+            "config.grpc.listen_tls.profile",
+            "config.grpc.listen_tls.cert_file",
+            "config.grpc.listen_tls.key_file",
             "config.grpc.allow_insecure_transport",
             "config.archive.allow_insecure_transport",
             "config.kafka.brokers",
             "config.kafka.security_protocol",
             "config.kafka.sasl_username",
             "config.kafka.sasl_password",
+            "config.kafka.tls.ca_paths",
             "config.kafka.sasl_mechanism",
             "config.buffer.spool_dir",
             "config.dlq.enabled",
@@ -678,6 +776,15 @@ class TestProvenance:
             "config.sink.transport",
             "config.source.listen",
             "config.source.allow_insecure_transport",
+            "config.source.listen_tls.profile",
+            "config.source.listen_tls.cert_file",
+            "config.source.listen_tls.key_file",
+            "config.sink.endpoint_tls.trust",
+            "config.sink.endpoint_tls.ca_paths",
+            "config.source.tls.trust",
+            "config.source.tls.ca_paths",
+            "config.sink.tls.trust",
+            "config.sink.tls.ca_paths",
             "config.source.brokers",
             "config.sink.brokers",
             "config.source.group_id",

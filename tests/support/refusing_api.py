@@ -9,13 +9,14 @@
 """Local HTTP server that refuses every request with one status and JSON body."""
 
 import json
+import ssl
 import threading
 from collections.abc import Generator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-from tests.support.loopback import stop_server
+from tests.support.loopback import serve_tls, stop_server
 
 
 def _handler_for(*, api: LocalRefusingApi) -> type[BaseHTTPRequestHandler]:
@@ -37,6 +38,14 @@ def _handler_for(*, api: LocalRefusingApi) -> type[BaseHTTPRequestHandler]:
             self.rfile.read(int(self.headers.get("Content-Length", "0")))
             self.do_GET()
 
+        def do_PUT(self) -> None:
+            """Read the request body, then refuse as a GET does."""
+            self.do_POST()
+
+        def do_DELETE(self) -> None:
+            """Record and refuse as a GET does."""
+            self.do_GET()
+
         def log_message(self, format: str, *args: object) -> None:
             """Keep request logging out of the test output."""
 
@@ -44,24 +53,29 @@ def _handler_for(*, api: LocalRefusingApi) -> type[BaseHTTPRequestHandler]:
 
 
 class LocalRefusingApi:
-    """An identity provider API stand-in on 127.0.0.1 that answers every GET and POST with one refusal.
+    """An identity provider API stand-in on 127.0.0.1 that answers every GET, POST, PUT and DELETE with one refusal.
 
     ``status`` and ``body`` are the answer. ``paths`` records the path and query of
     each request as the client sent it.
     """
 
-    def __init__(self, *, body: dict[str, Any], status: int) -> None:
+    def __init__(
+        self, *, body: dict[str, Any], status: int, tls: ssl.SSLContext | None = None
+    ) -> None:
         self.body = body
         self.status = status
         self.paths: list[str] = []
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), _handler_for(api=self))
+        self._scheme = "https" if tls else "http"
+        if tls:
+            serve_tls(self._server, tls)
         self._thread = threading.Thread(daemon=True, target=self._server.serve_forever)
 
     @property
     def base_url(self) -> str:
         """The server origin, such as ``http://127.0.0.1:54321``."""
         host, port = self._server.server_address[:2]
-        return f"http://{host}:{port}"
+        return f"{self._scheme}://{host}:{port}"
 
     def start(self) -> None:
         """Serve requests on a background thread."""
@@ -73,9 +87,11 @@ class LocalRefusingApi:
 
 
 @contextmanager
-def refusing_api(status: int, body: dict[str, Any]) -> Generator[LocalRefusingApi]:
-    """A running stand-in that answers every request with ``status`` and ``body``."""
-    server = LocalRefusingApi(body=body, status=status)
+def refusing_api(
+    status: int, body: dict[str, Any], *, tls: ssl.SSLContext | None = None
+) -> Generator[LocalRefusingApi]:
+    """A running stand-in that answers every request with ``status`` and ``body``, over TLS with ``tls``."""
+    server = LocalRefusingApi(body=body, status=status, tls=tls)
     server.start()
     try:
         yield server

@@ -72,6 +72,7 @@ from dfe_engine.auth.accounts import (
     BCRYPT_MAX_PASSWORD_BYTES,
     Account,
     AccountExistsError,
+    AccountStore,
     delete_link_records,
     matches_digest,
     refuse_unhashable_password,
@@ -729,8 +730,6 @@ async def _reset_stored_password(
     That end goes to the deploy repo's main ahead of the password, which may wait on
     a review, so a restart before the review merges does not revive those sessions.
     """
-    from dfe_engine.auth.accounts import AccountStore
-
     store: AccountStore = request.app.state.account_store
     existing = store.get(username)
     if existing is None:
@@ -823,7 +822,6 @@ async def create_account(
     settings: Settings,
 ):
     """Create a new local user account: an admin of an org other than yours creates it in that org only."""
-    from dfe_engine.auth.accounts import AccountStore
     from dfe_engine.auth.membership import sync_group_members_for_account_groups_change
 
     store: AccountStore = request.app.state.account_store
@@ -917,8 +915,6 @@ async def list_accounts(
     ),
 ):
     """List the accounts the caller administers, paginated: every account across orgs, else its orgs' own. No password hashes returned."""
-    from dfe_engine.auth.accounts import AccountStore
-
     store: AccountStore = request.app.state.account_store
     action = scopes_dict["account_read"]
     accounts = [
@@ -1001,8 +997,6 @@ async def get_current_user_account(
     An account on an issued password reads back with no groups: its session holds
     no standing until the change, and a console copies this read into its session.
     """
-    from dfe_engine.auth.accounts import AccountStore
-
     store: AccountStore = request.app.state.account_store
     account = _require_own_account(store, user.user_id)
     response = _account_response(
@@ -1030,8 +1024,6 @@ async def update_current_user_account(
     Groups and enabled cannot be changed here: those stay on the admin
     ``PUT /{username}`` route, which requires ``account:write``.
     """
-    from dfe_engine.auth.accounts import AccountStore
-
     store: AccountStore = request.app.state.account_store
     existing = _require_own_account(store, user.user_id)
     fields = _contact_updates(body, existing, vouched=False)
@@ -1227,7 +1219,6 @@ async def update_account(
     (or stripping every system-scope admin group) would leave no usable
     system-admin account.
     """
-    from dfe_engine.auth.accounts import AccountStore
     from dfe_engine.auth.membership import sync_group_members_for_account_groups_change
 
     store: AccountStore = request.app.state.account_store
@@ -1467,8 +1458,6 @@ async def account_git_status(
     regular user is never git-persisted, so it reports not-git-backed (durable in
     its own store).
     """
-    from dfe_engine.auth.accounts import AccountStore
-
     store: AccountStore = request.app.state.account_store
     _require_account(store, username)
     gc = getattr(request.app.state, "gitcrud", None)
@@ -1527,7 +1516,6 @@ async def delete_account(
     store refuses a recovery credential.
     """
     from dfe_engine.auth import admin_retirement
-    from dfe_engine.auth.accounts import AccountStore
 
     store: AccountStore = request.app.state.account_store
     group_store = request.app.state.group_store
@@ -1661,8 +1649,6 @@ async def get_account_attributes(
     request: Request,
 ):
     """Read an account's non-sensitive attribute blob (404 if missing or soft-deleted)."""
-    from dfe_engine.auth.accounts import AccountStore
-
     store: AccountStore = request.app.state.account_store
     account = _require_account(store, username)
     return {"attributes": account.attributes}
@@ -1682,8 +1668,6 @@ async def put_account_attributes(
     request: Request,
 ):
     """Full-replace an account's non-sensitive attribute blob (404 if missing or soft-deleted)."""
-    from dfe_engine.auth.accounts import AccountStore
-
     store: AccountStore = request.app.state.account_store
     _require_account(store, username)
     account = store.set_attributes(username, body.attributes)
@@ -1708,8 +1692,6 @@ async def get_account_sensitive_attributes(
     used to probe for accounts that are not there. Soft-deleted accounts answer
     the same way.
     """
-    from dfe_engine.auth.accounts import AccountStore
-
     store: AccountStore = request.app.state.account_store
     _require_account(store, username)
     return {"attributes": request.app.state.account_sensitive_attributes.get(username)}
@@ -1729,8 +1711,6 @@ async def put_account_sensitive_attributes(
     request: Request,
 ):
     """Full-replace an account's SENSITIVE attribute blob (404 if missing or soft-deleted)."""
-    from dfe_engine.auth.accounts import AccountStore
-
     store: AccountStore = request.app.state.account_store
     _require_account(store, username)
     request.app.state.account_sensitive_attributes.put(username, body.attributes)

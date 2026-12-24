@@ -82,8 +82,8 @@ class _RetryStopped(Exception):
 class SchemaRetry:
     """Run the schema phase again, on a background thread, after a pass a later one can clear.
 
-    That is a transient ClickHouse failure, or a wait that ran out on another
-    applier's lease. Passes are spaced on ``clickhouse.resilience``'s back-off
+    That is a transient ClickHouse failure, a wait that ran out on another
+    applier's lease, or a bootstrap topic not on the broker yet. Passes are spaced on ``clickhouse.resilience``'s back-off
     steps, each jittered, with no budget: readiness stays false until a pass ends
     any other way, and the process never exits over it. A pass that converges calls
     ``on_converged``, and one that fails for any other reason ends the retry and

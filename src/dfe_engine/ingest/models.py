@@ -22,6 +22,9 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from scalo.expression import ProfileConfig
+from scalo.rules import CompileOptions
+from scalo.rules import RuleSet as ScaloRuleSet
 
 from dfe_engine.services.routing_models import RULE_TARGETS
 from dfe_engine.source.models import (
@@ -38,6 +41,11 @@ ALIASES_TABLE = "aliases"
 """The lookup table a profile ships empty, which the engine fills from each source's aliases."""
 
 _ID = re.compile(COMPAT_PROFILE_ID_PATTERN)
+
+_ANY_PROFILE = CompileOptions(
+    profile=ProfileConfig(allow_regex=True, allow_iteration=True, allow_time=True)
+)
+"""The widest CEL profile scalo.rules has, so a row only the receiver's profile refuses still loads."""
 
 
 def _named(value: str, what: str) -> str:
@@ -93,29 +101,15 @@ class CompatProfileVersion(BaseModel):
 
     @model_validator(mode="after")
     def _rows_well_formed(self) -> Self:
-        if len(set(self.targets)) != len(self.targets):
-            raise ValueError("targets lists a field twice")
-        for table, entries in self.lookups.items():
+        findings = ScaloRuleSet.check(
+            {"targets": self.targets, "lookups": self.lookups, "rules": self.rules}, _ANY_PROFILE
+        )
+        if errors := [str(finding) for finding in findings if finding.is_error]:
+            raise ValueError("; ".join(errors))
+        for table in self.lookups:
             _named(table, "lookup table")
-            if any(not value for value in entries.values()):
-                raise ValueError(f"lookups.{table} maps a key to empty text")
-        ids: list[str] = []
-        for index, row in enumerate(self.rules):
-            row_id = row.get("id")
-            if not isinstance(row_id, str):
-                raise ValueError(f"rules[{index}] has no id")
-            ids.append(_named(row_id, "row id"))
-            if "match" in row and "when" in row:
-                raise ValueError(f"row {row_id!r} has both match and when")
-            settings = row.get("set")
-            if not isinstance(settings, dict) or len(settings) != 1:
-                raise ValueError(f"row {row_id!r} sets exactly one header field")
-            target = next(iter(settings))
-            if target not in self.targets:
-                raise ValueError(f"row {row_id!r} sets {target!r}, which targets does not list")
-        if len(set(ids)) != len(ids):
-            raise ValueError("a row id is used twice")
-        unknown = sorted(set(self.opt_in) - set(ids))
+        row_ids = [_named(row["id"], "row id") for row in self.rules]
+        unknown = sorted(set(self.opt_in) - set(row_ids))
         if unknown or len(set(self.opt_in)) != len(self.opt_in):
             raise ValueError(f"opt_in names a row twice or one that is not listed: {unknown}")
         return self

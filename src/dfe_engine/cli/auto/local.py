@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import typer
+from scalo.logger import logger
 
 from dfe_engine.cli.auto.exit import fail
 from dfe_engine.cli.ch_cloud import ch_cloud_app
@@ -51,11 +52,12 @@ from dfe_engine.gitcrud import (
     ResourceNotFoundError,
     UnknownResourceClassError,
     VersionConflictError,
-    VersionedDoc,
     get_path,
+    list_versions,
     set_path,
 )
 from dfe_engine.gitcrud.commit_policy import (
+    SKIP_CI,
     CommitContext,
     CommitPolicyError,
     build_message,
@@ -64,7 +66,6 @@ from dfe_engine.gitcrud.commit_policy import (
 )
 from dfe_engine.gitcrud.engine import del_path
 from dfe_engine.gitcrud.log import read_log
-from dfe_engine.gitops.dulwich_auth import authed_https_url
 from dfe_engine.gitops.repo import GitopsDivergedError, GitopsRemoteError, GitopsRepo
 from dfe_engine.manifest import ManifestError
 from dfe_engine.settings import get_settings
@@ -111,12 +112,40 @@ def _build_crud(repo: str | None) -> GitCrud:
         author_email=gs.author_email,
         read=gs.read,
         pack=gs.pack,
+        tls=get_settings().outbound_tls("forge"),
     )
     from dfe_engine.appmgmt import appconfig
 
     # The deploy repo's own write check judges an overlay by this deployment.
     appconfig.judge_writes_by(get_settings)
-    return GitCrud(grepo)
+    crud = GitCrud(grepo)
+    _read_orgs(crud)
+    return crud
+
+
+def _read_orgs(crud: GitCrud) -> None:
+    """Give the write check the orgs, where the engine's config directory is on this host."""
+    from dfe_engine.orgs.home import HomeOrgStore
+    from dfe_engine.orgs.registry import OrgRegistry
+    from dfe_engine.orgs.tenancy import Tenancy
+    from dfe_engine.source.registry import read_tenancy_from
+
+    config_root = Path(get_settings().config_dir or "config")
+    # The orgs are not in the clone, and reading none as the truth would compile every org away.
+    if not (config_root / "orgs").is_dir():
+        read_tenancy_from(None)
+        return
+
+    def _tenancy() -> Tenancy | None:
+        try:
+            registry = OrgRegistry(config_root / "orgs")
+            registry.home = HomeOrgStore(config_dir=config_root, crud=crud)
+            return Tenancy.read(registry)
+        except Exception as exc:  # damaged org files must not block a break-glass write
+            logger.warning("orgs not read, overlays are compared as stored", error=str(exc))
+            return None
+
+    read_tenancy_from(_tenancy)
 
 
 # --- break-glass commit marking ---------------------------------------------
@@ -148,7 +177,7 @@ def _break_glass_message(ctype: str, scope: str, summary: str, actor: str, reaso
         f"DFE-Actor: {_oneline(actor)}",
         f"DFE-Reason: {_oneline(reason)}",
     ]
-    return f"{BREAK_GLASS_PREFIX}{subject}\n\n" + "\n".join(trailers) + "\n\n[skip ci]"
+    return f"{BREAK_GLASS_PREFIX}{subject}\n\n" + "\n".join(trailers) + f"\n\n{SKIP_CI}"
 
 
 def _bg_message_for_class(
@@ -272,6 +301,7 @@ def _do_push(repo_path: str) -> None:
         read=gs.read,
         write=gs.write,
         pack=gs.pack,
+        tls=get_settings().outbound_tls("forge"),
     )
     repo.ensure()
     try:
@@ -483,7 +513,7 @@ def log_cmd(
 @_friendly
 def versions_cmd(cls: str, name: str, repo: Repo = None) -> None:
     """List published versions of a versioned resource (e.g. ch_tiers)."""
-    versions = VersionedDoc(_build_crud(repo)).list_versions(cls, name)
+    versions = list_versions(_build_crud(repo), cls, name)
     if not versions:
         typer.echo("(no published versions)")
         return
@@ -526,13 +556,22 @@ def _count_unpushed(repo_path: str, gs) -> int | None:
     if not gs.repo_url:
         return None
     try:
-        from dulwich import porcelain
+        from dulwich.objects import ObjectID
         from dulwich.repo import Repo
 
-        result = porcelain.ls_remote(authed_https_url(gs.repo_url, gs.username, gs.token))
-        remote_sha = result.refs.get(f"refs/heads/{gs.branch}".encode())
-        if remote_sha is None:
+        remote = GitopsRepo(
+            local_path=repo_path,
+            repo_url=gs.repo_url,
+            branch=gs.branch,
+            username=gs.username,
+            token=gs.token,
+            read=gs.read,
+            tls=get_settings().outbound_tls("forge"),
+        )
+        remote_head = remote.remote_head()
+        if remote_head is None:
             return None
+        remote_sha = ObjectID(remote_head.encode())
         with Repo(str(repo_path)) as r:
             local = r.head()
             if remote_sha == local:
@@ -755,13 +794,12 @@ def restore_cmd(
 ) -> None:
     """Roll a versioned resource back to an earlier published version.
 
-    Mirrors VersionedDoc.rollback (point ``current`` at the version, keeping the
-    immutable version envelope intact) but writes a BREAK-GLASS-marked commit -
-    rollback itself would emit an ordinary conforming commit with no reason trailer.
+    Points ``current`` at the version and keeps the immutable version envelope intact,
+    in a BREAK-GLASS-marked commit that carries the reason trailer.
     """
     crud = _build_crud(repo)
     actor = _resolve_actor(actor)
-    versions = VersionedDoc(crud).list_versions(cls, name)  # ValueError if not versioned
+    versions = list_versions(crud, cls, name)  # ValueError if not versioned
     if version not in versions:
         fail(f"{cls}/{name}: no version {version} (have {versions})")
     before = crud.get(cls, name)

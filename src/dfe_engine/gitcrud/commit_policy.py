@@ -8,8 +8,9 @@
 """Build + validate Governed Ops commit messages, and resolve direct-vs-PR mode.
 
 Callers never hand-write commit messages. They pass a CommitContext and this module
-produces a conforming message (type(scope): summary <=50, ASCII, [skip ci], audit
-trailers). See docs/control-plane/gitops-commit-standard.md.
+produces a conforming message (type(scope): summary <=50, ASCII, audit trailers, and
+[skip ci], since the deploy repo's release workflow runs on every push to main). See
+docs/control-plane/gitops-commit-standard.md.
 """
 
 import copy
@@ -21,8 +22,8 @@ from scalo.logger import logger
 from dfe_engine.names import InvalidNameError
 from dfe_engine.settings import is_dev_posture
 
-# Gitops-operational commit types (NOT release fix/feat - deploy repo has no
-# semantic-release). See the standard.
+# Gitops-operational commit types (NOT release fix/feat - an engine commit never
+# releases the deploy repo). See the standard.
 ALLOWED_TYPES = frozenset({"cfg", "hunt", "rbac", "action", "ops", "schema", "seed", "lifecycle"})
 
 # Map a resource CLASS prefix -> its commit type.
@@ -35,6 +36,9 @@ _CLASS_TYPE = {
 }
 
 SUBJECT_MAX = 50
+
+# Ends the message of a commit made straight to main.
+SKIP_CI = "[skip ci]"
 
 # A resource name is BOTH a file-path component (values/<name>.yaml) and a commit
 # subject input (scope). Keep it boring: letters/digits/dot/underscore/dash only.
@@ -130,10 +134,6 @@ class CommitContext:
     trailers_extra: dict[str, str] = field(default_factory=dict)
 
 
-def _is_ascii(text: str) -> bool:
-    return all(ord(c) < 128 for c in text)
-
-
 def fit_subject(ctype: str, scope: str, summary: str) -> str:
     """A ``type(scope): summary`` subject trimmed to fit ``SUBJECT_MAX``.
 
@@ -176,7 +176,12 @@ def build_message(ctx: CommitContext) -> str:
         trailers.append(f"{k}: {v}")
 
     body = "\n".join(trailers)
-    return f"{subject}\n\n{body}\n\n[skip ci]"
+    return f"{subject}\n\n{body}\n\n{SKIP_CI}"
+
+
+def review_message(message: str) -> str:
+    """``message`` as a review branch's commit carries it, so the PR's checks run."""
+    return message.replace(SKIP_CI, "").rstrip()
 
 
 def with_actor(message: str, actor: str) -> str:
@@ -197,9 +202,16 @@ def with_actor(message: str, actor: str) -> str:
     return f"{message.rstrip()}\n\nDFE-Actor: {' '.join(actor.split())}"
 
 
+def message_actor(message: str) -> str | None:
+    """Who ``message``'s first ``DFE-Actor`` trailer names, or None when it has none."""
+    trailer = "DFE-Actor:"
+    lines = (line for line in message.splitlines()[1:] if line.startswith(trailer))
+    return next((line.removeprefix(trailer).strip() for line in lines), None)
+
+
 def validate_subject(subject: str) -> None:
     """ASCII-only, single-line, <=50 chars, an allowed type prefix."""
-    if not _is_ascii(subject):
+    if not subject.isascii():
         raise CommitPolicyError(f"non-ASCII subject: {subject!r}")
     # A newline in the subject would split into the commit body and could forge
     # DFE-* audit trailers -- reject CR/LF outright.

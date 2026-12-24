@@ -13,17 +13,24 @@ the stop must wake the ``accept()`` itself, and must fail rather than wait when 
 cannot.
 """
 
+import contextlib
 import socket
+import ssl
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from wsgiref.simple_server import WSGIServer, make_server
 
+import httpx
 import pytest
+from scalo.crypto import CryptoProfile, server_ssl_context
 
 from tests.support import loopback
 from tests.support.loopback import CountingListener, stop_server
+from tests.support.refusing_api import refusing_api
+from tests.support.tls import mint_pki
 
 _WAIT = 10.0
 _BOUND = 5.0
@@ -199,3 +206,18 @@ def test_closing_a_listener_does_not_wait_out_its_accept_thread() -> None:
     listener.close()
 
     assert time.monotonic() - started < _BOUND / 2
+
+
+def test_a_client_that_never_starts_tls_holds_up_neither_a_request_nor_the_stop(tmp_path: Path):
+    pki = mint_pki(tmp_path)
+    tls = server_ssl_context(
+        CryptoProfile.CNSA2, cert_file=str(pki.server_cert), key_file=str(pki.server_key)
+    )
+    trusted = ssl.create_default_context(cafile=str(pki.ca_file))
+
+    with contextlib.closing(socket.socket()) as silent, refusing_api(403, {}, tls=tls) as api:
+        url = httpx.URL(api.base_url)
+        silent.connect((url.host, url.port))
+        answer = httpx.get(url, timeout=_BOUND, trust_env=False, verify=trusted)
+
+    assert answer.status_code == 403

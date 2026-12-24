@@ -275,7 +275,7 @@ def apply_source_bundle(
         source_registry: Source registry to write through.
         schema_registry: Schema registry the definitions are written through.
         bundle: The bundle document.
-        created_by: Git author for the schema and source commits.
+        created_by: The actor the schema and source commits name.
         routing: Records each schema or source write that went to a review branch instead of main.
 
     Returns:

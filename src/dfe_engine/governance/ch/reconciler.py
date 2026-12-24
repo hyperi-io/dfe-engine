@@ -23,6 +23,7 @@ from scalo.logger import logger
 from scalo.secrets.exceptions import SecretAlreadyExistsError
 
 from dfe_engine.clickhouse.errors import is_connection_error
+from dfe_engine.clickhouse.quoting import quote_identifier
 from dfe_engine.orgs.tenant_scope import org_tenant_ids
 from dfe_engine.schema.require import missing_objects
 from dfe_engine.secrets import mint_value
@@ -44,7 +45,6 @@ from .models import (
 )
 from .render import (
     ReplacingGrant,
-    _bq,
     render_materialise,
     render_pinned_user,
     render_service_role,
@@ -120,7 +120,7 @@ def _tenant_granted_dbs(tiers: list[Any]) -> list[str]:
 
 def _drop_user(user: str) -> str:
     """The DDL that drops ``user``. Dropping a user takes its grants with it."""
-    return f"DROP USER IF EXISTS {_bq(user)}"
+    return f"DROP USER IF EXISTS {quote_identifier(user)}"
 
 
 def _stale_group_users(existing_group_users: set[str], bindings: list[Any]) -> list[str]:
@@ -167,10 +167,12 @@ def compute_drops(
     drops: list[str] = []
     for short_name, db, table in existing_policies:
         if short_name.startswith("dfe_rowpol_") and short_name not in desired_policies:
-            drops.append(f"DROP ROW POLICY IF EXISTS {_bq(short_name)} ON {_bq(db)}.{_bq(table)}")
+            drops.append(
+                f"DROP ROW POLICY IF EXISTS {quote_identifier(short_name)} ON {quote_identifier(db)}.{quote_identifier(table)}"
+            )
     for role in sorted(existing_org_roles):
         if role.startswith("dfe_org_") and role.endswith("_role"):
-            drops.append(f"DROP ROLE IF EXISTS {_bq(role)}")
+            drops.append(f"DROP ROLE IF EXISTS {quote_identifier(role)}")
     for user in sorted(existing_org_users):
         if user.startswith("dfe_org_") and user not in desired_users:
             drops.append(_drop_user(user))
@@ -641,19 +643,22 @@ def fence_tables(
     database: str = "",
     tables: Collection[str] | None = None,
     tiers: list[Any] | None = None,
+    with_unfenced: bool = False,
 ) -> int:
     """Re-apply the tenant row policies alone, and report how many statements ran.
 
     Sources create their table one-per-source at deploy time, and the tier grant is
     database-wide, so a new table is readable the instant it exists. Only its row
-    policy waits for a reconcile. Running this on deploy closes that window. Mints
-    nothing and touches no user, so it is cheap enough to run every time.
+    policy waits for a reconcile. Running this on deploy closes that window. It mints
+    nothing and touches no user, but it runs two statements a table, one after another.
 
     It reaches only the databases the tiers grant, since a table anywhere else is
     not one a tenant can read, so a server shared with other deployments keeps
     their tables' policies as they were. A full reconcile covers every database.
 
     ``tables`` limits the policies to those tables of the reconciler's database. None fences every table discovered. The tenant role and its system grants are applied either way, since a policy names the role.
+
+    ``with_unfenced`` adds to ``tables`` every table holding no tenant policy, so a fence that failed on one deploy is applied by the next.
     """
     reconciler = ChRbacReconciler(admin_client, database=database or None)
     resolved = resolve_grant_databases(list(tiers or DEFAULT_TIERS), reconciler._database)
@@ -665,6 +670,13 @@ def fence_tables(
     ]
     if tables is not None:
         wanted = {(reconciler._database, name) for name in tables}
+        if with_unfenced:
+            held = set(reconciler._existing_row_policies())
+            wanted |= {
+                (db, table)
+                for db, table in (*org_tables, *deny_tables)
+                if (tenant_policy_name(db, table), db, table) not in held
+            }
         org_tables = [t for t in org_tables if t in wanted]
         deny_tables = [t for t in deny_tables if t in wanted]
 

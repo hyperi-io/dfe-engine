@@ -12,7 +12,6 @@ from dfe_engine.settings import (
     AuthSettings,
     DFESettings,
     HuntsSettings,
-    load_clickhouse_settings,
     load_settings,
     parse_hosted_instances,
     reset_settings,
@@ -196,6 +195,12 @@ class TestEnvOverrides:
                 "hyperdx.base_url",
                 "http://hdx:8080",
             ),
+            (
+                "DFE_ENGINE_HYPERDX_CA_CERT",
+                "/etc/dfe-tls/ca.crt",
+                "hyperdx.ca_cert",
+                "/etc/dfe-tls/ca.crt",
+            ),
             ("DFE_ENGINE_API_TLS_PROFILE", "cnsa2", "api.tls.profile", CryptoProfile.CNSA2),
             (
                 "DFE_ENGINE_API_TLS_CA_FILES",
@@ -212,7 +217,7 @@ class TestEnvOverrides:
                 "fieldmap.fieldmaps_dir",
                 "/custom/fieldmaps",
             ),
-            ("DFE_ENGINE_PROFILE", " mesh ", "deployment.profile", "mesh"),
+            ("DFE_ENGINE_DEPLOYMENT_PROFILE", " mesh ", "deployment.profile", "mesh"),
             ("DFE_ENGINE_UI_VERSION", "v1.5.1", "ui_version", "v1.5.1"),
             ("DFE_ENGINE_STACK_RESOLVE", "false", "stack_resolve", False),
             (
@@ -698,7 +703,6 @@ class TestEnvOverrides:
         monkeypatch.setenv("DFE_ENGINE_SIGMA_ENABLED", value)
         assert load_settings().sigma.enabled is expected
 
-    @pytest.mark.parametrize("loader", [load_settings, load_clickhouse_settings])
     @pytest.mark.parametrize(
         ("name", "value", "replacement"),
         [
@@ -709,11 +713,11 @@ class TestEnvOverrides:
         ],
     )
     def test_a_removed_tls_variable_fails_the_load_naming_its_replacement(
-        self, monkeypatch, loader, name, value, replacement
+        self, monkeypatch, name, value, replacement
     ):
         monkeypatch.setenv(name, value)
         with pytest.raises(ValueError, match=name) as raised:
-            loader()
+            load_settings()
         assert replacement in str(raised.value)
 
     @pytest.mark.parametrize("value", [False, True, None])
@@ -726,7 +730,6 @@ class TestEnvOverrides:
         monkeypatch.setenv("DFE_ENGINE_CLICKHOUSE_VERIFY", "")
         assert load_settings().clickhouse.secure is True
 
-    @pytest.mark.parametrize("loader", [load_settings, load_clickhouse_settings])
     @pytest.mark.parametrize(
         ("posture", "operator", "app_env", "production"),
         [
@@ -743,7 +746,7 @@ class TestEnvOverrides:
         ],
     )
     def test_the_posture_reaches_scalo_as_app_env_unless_the_operator_named_one(
-        self, monkeypatch, loader, posture, operator, app_env, production
+        self, monkeypatch, posture, operator, app_env, production
     ):
         from scalo.config.config import is_production
 
@@ -760,7 +763,7 @@ class TestEnvOverrides:
             "DFE_ENGINE_API_JWT_SECRET", "a-production-secret-at-least-32-bytes-long"
         )
 
-        loader()
+        load_settings()
 
         assert os.environ.get("APP_ENV") == app_env
         assert is_production() is production
@@ -1619,7 +1622,9 @@ class TestEverySettingIsRead:
     KNOWN_UNREAD = {
         ("DFESettings", "e2e_server"),
         ("DFESettings", "tls_exceptions"),
+        # TlsExceptionSettings.to_scalo, inside settings.py, reads each axis.
         ("TlsExceptionSettings", "ciphers"),
+        ("TlsExceptionSettings", "signatures"),
     }
 
     # Names a ClickHouse SERVER setting also carries, where SQL naming the
@@ -1706,3 +1711,14 @@ class TestEverySettingIsRead:
                 assert isinstance(model, type), path
                 assert issubclass(model, BaseModel), path
             assert leaf in model.model_fields, path
+
+    def test_no_setting_shares_a_variable_with_the_dfe_command(self) -> None:
+        # `docker exec dfe-engine dfe ...` runs the command in the server's own environment.
+        from dfe_engine.settings import _ENV_FIELDS, _ENV_JSON_FIELDS
+
+        read_by_command = {
+            f"DFE_ENGINE_{name}"
+            for name in ("API_KEY", "API_TOKEN", "API_URL", "CONFIG_HOME", "OUTPUT", "PROFILE")
+        }
+        settings = {name for _, fields in _ENV_FIELDS for name in fields} | set(_ENV_JSON_FIELDS)
+        assert settings.isdisjoint(read_by_command)

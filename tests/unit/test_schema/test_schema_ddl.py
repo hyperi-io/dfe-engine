@@ -431,6 +431,19 @@ OFFBOX_DEFAULTS = {
     "nested in a permitted call": "toString(url('http://203.0.113.9/'))",
 }
 
+# A default is spliced into the column list as written, so it must be one value.
+DEFAULTS_BEYOND_ONE_VALUE = {
+    "a second column": ("1, extra String DEFAULT 'x'", "must be one expression, with no ,"),
+    "a second statement": ("1; SELECT 1", "must be one expression, with no ;"),
+    "a trailing separator": ("now();", "must be one expression, with no ;"),
+    "a bracket closed early": ("1) ENGINE = Memory", "has a bracket with no partner"),
+    "a bracket left open": ("(1", "has a bracket with no partner"),
+    "a table after IN": ("1 IN ref.items", "may not read another table"),
+    "a bracketed table after IN": ("1 IN (ref.items)", "may not read another table"),
+    "a subquery": ("(SELECT max(id) FROM ref.items)", "may not read another table"),
+    "a query without SELECT": ("(FROM ref.items)", "may not use FROM without a SELECT"),
+}
+
 
 class TestADefaultThatReadsOutsideTheRow:
     @pytest.mark.parametrize("expression", OFFBOX_DEFAULTS.values(), ids=list(OFFBOX_DEFAULTS))
@@ -454,6 +467,70 @@ class TestADefaultThatReadsOutsideTheRow:
 
         with pytest.raises(DDLGenerationError, match=re.escape("may not call url()")):
             gen.generate_alter_add_column("t", col)
+
+    @pytest.mark.parametrize(
+        ("expression", "refusal"),
+        DEFAULTS_BEYOND_ONE_VALUE.values(),
+        ids=list(DEFAULTS_BEYOND_ONE_VALUE),
+    )
+    def test_a_default_beyond_one_value_renders_nothing(
+        self, gen: DDLGenerator, expression, refusal
+    ):
+        col = _col(name="host", type="string", default=expression)
+
+        with pytest.raises(DDLGenerationError, match=re.escape(refusal)):
+            gen.generate_create_table("t", [col])
+        with pytest.raises(DDLGenerationError, match=re.escape(refusal)):
+            gen.generate_alter_add_column("t", col)
+
+    @pytest.mark.parametrize(
+        ("expression", "ch_override", "refusal"),
+        [
+            ("'a' = 1, 'b' = 2", "Enum8('a' = 1, 'b' = 2)", "with no ,"),
+            ("'a' = 1); SELECT (1", None, "has a bracket with no partner"),
+        ],
+        ids=["a list beside an override", "values that close the type"],
+    )
+    def test_an_enums_values_may_be_a_list_and_no_more(
+        self, gen: DDLGenerator, expression, ch_override, refusal
+    ):
+        col = _col(name="host", type="enum", default=expression, ch_override=ch_override)
+
+        with pytest.raises(DDLGenerationError, match=re.escape(refusal)):
+            gen.generate_create_table("t", [col])
+
+    @pytest.mark.parametrize(
+        "expression",
+        [
+            "0",
+            "'a;b'",
+            "host",
+            "`host`",
+            "_json.host",
+            "now64(3)",
+            "concat(host, ', ')",
+            "multiIf(a = 1, 'x', b IN ('y', 'z'), 'q', '')",
+            "tuple(1, 'a').2",
+            "attributes['k8s.pod.name']",
+        ],
+    )
+    def test_one_literal_name_or_call_renders_as_written(self, gen: DDLGenerator, expression):
+        col = _col(name="x", type="string", default=expression)
+
+        assert f"DEFAULT {expression} CODEC(" in gen.generate_create_table("t", [col])
+        assert f"DEFAULT {expression} CODEC(" in gen.generate_alter_add_column("t", col)
+
+    @pytest.mark.parametrize("kind", ["DEFAULT", "MATERIALIZED", "ALIAS"])
+    @pytest.mark.parametrize(
+        "expression",
+        ["a + 1", "-1", "[1, 2]", "a[1]", "a[b]", "a::String", "NOT a", "now() - INTERVAL 1 DAY"],
+    )
+    def test_any_other_expression_renders_in_brackets(self, gen: DDLGenerator, expression, kind):
+        attribute = [] if kind == "DEFAULT" else [kind.lower()]
+        col = _col(name="x", type="string", default=expression, attribute=attribute)
+
+        assert f"{kind} ({expression})" in gen.generate_create_table("t", [col])
+        assert f"{kind} ({expression})" in gen.generate_alter_add_column("t", col)
 
     def test_the_shipped_defaults_still_render(self, gen: DDLGenerator):
         cols = [
@@ -513,6 +590,7 @@ class TestEnum:
         cols = [_col(name="status", type="enum", default="'active'=1, 'inactive'=2")]
         ddl = gen.generate_create_table("t", cols)
         assert "Enum8('active'=1, 'inactive'=2)" in ddl
+        assert "DEFAULT" not in ddl
 
     def test_enum_with_ch_override(self, gen: DDLGenerator):
         cols = [_col(name="status", type="enum", ch_override="Enum16('a'=1, 'b'=2, 'c'=3)")]

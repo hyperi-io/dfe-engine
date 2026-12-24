@@ -38,7 +38,6 @@ def field_maps_dir(tmp_path):
 
 @pytest.fixture
 def registry(field_maps_dir):
-    FieldMapRegistry.reset_instance()
     reg = FieldMapRegistry(
         field_maps_directory=field_maps_dir,
         writable=True,
@@ -46,7 +45,6 @@ def registry(field_maps_dir):
     )
     yield reg
     reg.close()
-    FieldMapRegistry.reset_instance()
 
 
 @pytest.fixture
@@ -248,57 +246,3 @@ class TestDiscoverStandards:
             registry.save_map(_make_field_map(standard=std, mappings={"X": "x"}))
         result = gen._discover_standards("any")
         assert result == ["cim", "ecs", "sigma"]
-
-
-# ---------------------------------------------------------------
-# _resolve_map
-# ---------------------------------------------------------------
-
-
-class TestResolveMap:
-    def test_returns_empty_when_no_maps(self, gen: ViewGenerator):
-        result = gen._resolve_map("sigma", "windows-audit")
-        assert result == {}
-
-    def test_default_only(self, gen: ViewGenerator, registry: FieldMapRegistry):
-        registry.save_map(
-            _make_field_map(
-                standard="sigma",
-                mappings={"EventID": "event_id", "User": "user_name"},
-            )
-        )
-        result = gen._resolve_map("sigma", "windows-audit")
-        assert result == {"EventID": "event_id", "User": "user_name"}
-
-    def test_source_overrides_default(self, gen: ViewGenerator, registry: FieldMapRegistry):
-        registry.save_map(
-            _make_field_map(
-                standard="sigma",
-                mappings={"EventID": "event_id", "User": "user_name"},
-            )
-        )
-        registry.save_map(
-            _make_field_map(
-                standard="sigma",
-                source="crowdstrike",
-                mappings={"EventID": "cs_event_id"},
-            )
-        )
-        result = gen._resolve_map("sigma", "crowdstrike")
-        assert result == {"EventID": "cs_event_id", "User": "user_name"}
-
-    def test_source_map_only(self, gen: ViewGenerator, registry: FieldMapRegistry):
-        registry.save_map(
-            _make_field_map(
-                standard="ecs",
-                source="syslog",
-                mappings={"source.ip": "src_ip"},
-            )
-        )
-        result = gen._resolve_map("ecs", "syslog")
-        assert result == {"source.ip": "src_ip"}
-
-    def test_none_source_name(self, gen: ViewGenerator, registry: FieldMapRegistry):
-        registry.save_map(_make_field_map(standard="sigma", mappings={"X": "x"}))
-        result = gen._resolve_map("sigma", None)
-        assert result == {"X": "x"}

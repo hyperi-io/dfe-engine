@@ -18,9 +18,16 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import time
 
 import pytest
 from scalo.deployment.test_support.images import mirror_image
+from scalo.deployment.test_support.shared_service import (
+    Labelled,
+    host_id,
+    process_start,
+    sweep_removes,
+)
 
 from tests.integration.conftest import (
     _container_labels,
@@ -35,8 +42,8 @@ from tests.integration.conftest import (
 
 # The probe image, tag and digest apart so one Renovate regex covers them.
 # renovate: datasource=docker depName=busybox
-_BUSYBOX_TAG = "stable"
-_BUSYBOX_DIGEST = "sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+_BUSYBOX_TAG = "1.38.0"
+_BUSYBOX_DIGEST = "sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5"
 _BUSYBOX_IMAGE = f"busybox:{_BUSYBOX_TAG}@{_BUSYBOX_DIGEST}"
 
 
@@ -125,19 +132,51 @@ def test_names_share_one_greppable_prefix():
         assert name.startswith("dfe-engine-test-integration-"), f"{name} lacks the suite prefix"
 
 
-def test_labels_identify_the_suite_and_the_owning_process():
-    """The label is what makes a bulk sweep possible when names are unknown.
+def _labels(*, keep: bool) -> dict[str, str]:
+    """The labels ``docker run`` would set, without their common prefix."""
+    args = _container_labels("clickhouse", keep=keep)
+    assert args[::2] == ["--label"] * (len(args) // 2)
+    return dict(arg.removeprefix("io.hyperi.test.").split("=", 1) for arg in args[1::2])
 
-    ``owner-pid`` has to be THIS process, or it cannot answer whose run left a
-    container behind.
-    """
-    labels = _container_labels("clickhouse")
-    assert labels.count("--label") == 4
-    values = [v for v in labels if v != "--label"]
-    assert "io.hyperi.test.suite=dfe-engine-integration" in values
-    assert "io.hyperi.test.repo=dfe-engine" in values
-    assert "io.hyperi.test.service=clickhouse" in values
-    assert f"io.hyperi.test.owner-pid={os.getpid()}" in values
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_labels_identify_the_suite_the_repo_and_the_service(keep):
+    labels = _labels(keep=keep)
+
+    named = {key: labels[key] for key in ("suite", "repo", "service")}
+    assert named == {
+        "suite": "dfe-engine-integration",
+        "repo": "dfe-engine",
+        "service": "clickhouse",
+    }
+
+
+@pytest.mark.parametrize(
+    ("keep", "owner_alive", "swept"),
+    [(False, True, False), (False, False, True), (True, True, False), (True, False, False)],
+)
+def test_the_next_run_sweeps_a_container_once_its_owner_has_gone(keep, owner_alive, swept):
+    """scalo's own rule decides, on the labels this suite writes. A kept container is never swept."""
+    labels = _labels(keep=keep)
+    lease, pid = labels.get("lease-until"), labels.get("owner-pid")
+    container = Labelled(
+        name="any",
+        host=labels.get("owner-host", ""),
+        pid_ns=labels.get("owner-pidns", ""),
+        pid=int(pid) if pid else None,
+        start=labels.get("owner-start", ""),
+        lease_until=int(lease) if lease else None,
+    )
+
+    taken = sweep_removes(
+        container,
+        host_id(),
+        os.readlink("/proc/self/ns/pid") if os.path.exists("/proc/self/ns/pid") else "none",
+        int(time.time()),
+        process_start if owner_alive else lambda _pid: None,
+    )
+
+    assert taken is swept
 
 
 def _docker_available() -> bool:

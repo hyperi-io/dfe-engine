@@ -114,7 +114,7 @@ def apply_meta_schema_export(
         registry: Schema registry to write through.
         document: The exchange document.
         dry_run: Run every check and report the outcome, writing nothing.
-        created_by: Git author for the schema commit.
+        created_by: The actor the schema commit names.
         routing: Records the write when it went to a review branch instead of main.
 
     Returns:
@@ -125,6 +125,7 @@ def apply_meta_schema_export(
     """
     from dfe_engine.core_resources.policy import schema_registry_path_is_core
     from dfe_engine.schema.registry import SchemaValidationError, canonical_schema_path
+    from dfe_engine.schema.schema_manager import SchemaManager, SchemaVersionError
 
     require_known_format(document.format)
 
@@ -153,6 +154,10 @@ def apply_meta_schema_export(
         versions=document.versions,  # ty: ignore[invalid-argument-type]
         path=canonical,
     )
+    try:
+        SchemaManager.validate_meta_schema_columns(meta)
+    except SchemaVersionError as exc:
+        raise ExchangeError(str(exc)) from exc
     result = MetaSchemaImportResult(
         path=canonical,
         resource_type="custom",

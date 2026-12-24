@@ -17,6 +17,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -40,6 +42,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -51,25 +54,25 @@ config:
     .ui .label-icon{color:#D9480F}
     .ext .label-icon{color:#64748B}
 ---
-flowchart LR
+flowchart TB
   accTitle: L2 Services -- dfe-engine
   accDescr: dfe-ui and the dfe CLI call the engine, and KEDA polls it. The engine's API server, hunt runner and KEDA shim write to the deploy repo, ClickHouse and Kafka.
   subgraph CALLERS["Callers"]
-    direction TB
+    direction LR
     ui("<b>dfe-ui</b><br/><span>the DFE console</span>")
     cli("<b>dfe CLI</b><br/><span>every operation</span>")
     keda("<b>KEDA</b><br/><span>autoscaler</span>")
     ui ~~~ cli ~~~ keda
   end
   subgraph ENGINE["dfe-engine"]
-    direction TB
+    direction LR
     api("<b>API server</b><br/><span>config and schema</span>")
     runner("<b>Hunt runner</b><br/><span>scheduled hunts</span>")
     shim("<b>KEDA shim</b><br/><span>scaling metrics</span>")
     api ~~~ runner ~~~ shim
   end
   subgraph STATE["Deploy and store"]
-    direction TB
+    direction LR
     repo[("<b>Deploy repo</b><br/><span>git</span>")]
     ch[("<b>ClickHouse</b>")]
     kafka[("<b>Kafka</b><br/><span>optional</span>")]
@@ -106,44 +109,56 @@ flowchart LR
 
 1. dfe-ui and the dfe CLI call the API server on port 8000. The CLI is generated from the API's OpenAPI spec. Its `local` and `schema` groups work with no engine running, as the break-glass path.
 2. The API server writes each change as one attributed commit to the deploy repo, and Argo CD syncs the repo into the cluster. A commit is not a deployment: an organisation's approval gate can sit between the commit and the sync.
-3. The API server applies ClickHouse DDL itself, the dfe-schemas manifest at every start and a source's table when that source is deployed. On a tier with Kafka it creates the topics too.
+3. The API server applies ClickHouse DDL itself, the dfe-schemas manifest at every start unless `DFE_ENGINE_CLICKHOUSE_BOOTSTRAP_TABLES` is off, and a source's table when that source is deployed. On a tier with Kafka it creates the topics too.
 4. The hunt runner reads hunts and rules from the deploy repo through a git-sync sidecar. It runs them inside ClickHouse, writes the matches to a detection table and sends an alert for each fire that matched.
 5. KEDA polls the KEDA shim, which answers from ClickHouse. Scaling never waits on the API server.
 
 ## Components
 
+Four programs make up the engine.
+
 | Part | Role | Page |
-|---|---|---|
-| API server | The registries, compilers, GitOps writer and provisioners behind `/api/v1` | [API server](api-server.md) |
-| Hunt runner | Runs scheduled hunts in ClickHouse, coordinated through leases in ClickHouse | [Hunt runner](hunt-runner.md) |
-| KEDA shim | Answers KEDA's `metrics-api` scaler from ClickHouse, and holds its last good value when a query fails | none |
-| dfe CLI | Every API operation from a terminal, plus the offline `local` and `schema` groups | none |
+| --- | --- | --- |
+| API server | Registries, compilers and the GitOps writer behind `/api/v1` | [API server](api-server.md) |
+| Hunt runner | Runs scheduled hunts in ClickHouse | [Hunt runner](hunt-runner.md) |
+| KEDA shim | Answers KEDA's `metrics-api` scaler from ClickHouse | - |
+| dfe CLI | Every API operation bar the console's settings | - |
+
+The provisioners run in the API server. The hunt runner coordinates through leases in ClickHouse. On a failed query the KEDA shim returns its last good value, or `cold_hold` (default 0) when none is cached. The CLI adds the offline `local` and `schema` groups.
 
 All four ship in one image, `ghcr.io/hyperi-io/dfe-engine`, as the entry points `dfe-engine`, `dfe-hunt-runner`, `dfe-keda-shim` and `dfe` (`pyproject.toml`, `[project.scripts]`). The engine chart renders the API server. dfe-infra's `dfe-extras` chart renders the hunt runner and the shim as their own pods.
 
 ## External dependencies
 
+**Needed** says when a deployment uses it. The engine's Argo CD calls are best effort, so it runs without Argo CD.
+
 | Dependency | Needed | Choices |
-|---|---|---|
+| --- | --- | --- |
 | ClickHouse | Always | In-cluster single node or cluster, or an external server |
 | Git host for the deploy repo | On Kubernetes | GitHub, GitLab, or the in-cluster Forgejo |
 | Argo CD | On Kubernetes | Installed by dfe-infra, or an existing one adopted |
-| Secrets backend | Always | `file` (default), OpenBao or Vault, or AWS Secrets Manager (`DFE_ENGINE_SECRETS_PROVIDER`) |
+| Secrets backend | Always | `file` (default), OpenBao or Vault, or AWS Secrets Manager |
 | Kafka | single and scale tiers | In-cluster broker or cluster |
 | Identity provider | When OIDC sign-in is on | Any OIDC provider. Local accounts and API keys need none |
 | KEDA | When autoscaling is on | Installed by dfe-infra |
 | Alert destinations | When a hunt names one | Any Apprise URL: Slack, email, PagerDuty, Teams and others |
 
+`DFE_ENGINE_SECRETS_PROVIDER` picks the secrets backend.
+
 ## Deployment variants
 
-| Variant | What changes for the engine |
-|---|---|
-| Docker (dfe-docker) | No Argo CD and no KEDA shim. The engine commits to a local deploy repo in its config volume |
-| slim | No Kafka, so every source uses the direct gRPC transport. Saving a source that needs a fetcher or a transform is refused |
-| single | Kafka with one broker. The engine creates each source's topics |
-| scale | ClickHouse is a cluster, so the hunt coordination tables are replicated across its nodes |
+The deployment sets these differences. The engine reports its tier (`DFE_ENGINE_DEPLOYMENT_PROFILE`) and doesn't act on it.
 
-Each tier sets defaults, and a deployer overrides any one dial in the deploy repo's overlay. The hunt runner is one steady pod on every Kubernetes tier. [Deployment](deployment/README.md) has the full composition per tier.
+| Variant | Engine change |
+| --- | --- |
+| Docker (dfe-docker) | No Argo CD and no KEDA shim |
+| slim | No Kafka, every source on direct gRPC |
+| single | Kafka with one broker |
+| scale | ClickHouse is a cluster |
+
+On Docker the engine commits to a local deploy repo in its config volume. On slim it refuses to save a source that needs a fetcher or a transform. With a broker present, on single and scale, it creates each source's topics. `DFE_ENGINE_KAFKA_ENSURE_TOPICS` overrides that. On scale the hunt coordination tables are replicated across the ClickHouse nodes.
+
+Each tier sets defaults and a deployer overrides any one dial in the deploy repo's overlay. The hunt runner is one steady pod on every Kubernetes tier. The full composition per tier is in [Deployment](deployment/README.md).
 
 ## Design considerations
 

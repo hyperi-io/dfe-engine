@@ -287,9 +287,8 @@ class TestLoadProfile:
 
     def test_timeseries_order_fields(self):
         columns = SchemaLoader.load_profile("timeseries")
-        order_cols = SchemaLoader.get_order_by_columns(columns)
-        assert order_cols[0] == "_timestamp_load"
-        assert order_cols[1] == "_timestamp"
+        ordered = sorted((c for c in columns if c.order is not None), key=lambda c: c.order or 0)
+        assert [c.name for c in ordered][:2] == ["_timestamp_load", "_timestamp"]
 
 
 # -- resolve_schema_yaml_path ----------------------------------------
@@ -564,29 +563,6 @@ class TestValidateColumns:
         )
         named = [e for e in errors if e.startswith(f"Column {name!r}: not a usable ClickHouse")]
         assert bool(named) is refused
-
-
-# -- get_order_by_columns --------------------------------------------
-
-
-class TestGetOrderByColumns:
-    def test_sorted_by_order(self):
-        columns = [
-            SchemaColumn(name="c", type="string", order=2),
-            SchemaColumn(name="a", type="string", order=0),
-            SchemaColumn(name="b", type="string", order=1),
-            SchemaColumn(name="d", type="string"),  # no order
-        ]
-        result = SchemaLoader.get_order_by_columns(columns)
-        assert result == ["a", "b", "c"]
-
-    def test_empty_when_no_order_fields(self):
-        columns = [
-            SchemaColumn(name="x", type="string"),
-            SchemaColumn(name="y", type="integer"),
-        ]
-        result = SchemaLoader.get_order_by_columns(columns)
-        assert result == []
 
 
 # -- Package resolution --------------------------------------------

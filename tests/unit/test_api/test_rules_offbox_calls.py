@@ -16,6 +16,8 @@ range (RFC 5737) and nothing here opens a socket.
 
 import pytest
 
+from tests.support.caller_conditions import REFUSED
+
 pytestmark = pytest.mark.usefixtures("rule_sources")
 
 # One refused call per family, written as a rule author would.
@@ -30,6 +32,12 @@ OFFBOX_WHERE = {
     "in": "in(_source, dfe.main)",
     "in beside a real condition": ("severity = 'high' AND in(_source, dfe.main)"),
     "beside a real condition": ("severity = 'high' AND url('http://203.0.113.9/') = 1"),
+}
+
+# One of each kind the guard refuses for how ClickHouse reads it.
+READ_BY_CLICKHOUSE = {
+    kind: REFUSED[kind]
+    for kind in ("exists", "typographic quotes round a bracket", "array function")
 }
 
 _KEPT_WHERE = "severity = 'high'"
@@ -81,6 +89,29 @@ def test_update_refuses_it_and_keeps_the_stored_condition(client, admin_headers,
     _assert_refused(resp)
     stored = client.get("/api/v1/rules/kept_offbox", headers=admin_headers).json()
     assert stored["where_clause"] == "severity = 'high'"
+
+
+@pytest.mark.parametrize("where", READ_BY_CLICKHOUSE.values(), ids=list(READ_BY_CLICKHOUSE))
+def test_every_rule_route_refuses_what_clickhouse_would_read_differently(
+    client, admin_headers, where
+):
+    kept = client.post("/api/v1/rules", json=_payload("kept", _KEPT_WHERE), headers=admin_headers)
+    assert kept.status_code == 201, kept.text
+
+    created = client.post("/api/v1/rules", json=_payload("read", where), headers=admin_headers)
+    updated = client.put("/api/v1/rules/kept", json=_payload("kept", where), headers=admin_headers)
+    checked = client.post(
+        "/api/v1/rules/validate",
+        json={"sql": f"SELECT * FROM dfe.main WHERE {where}"},
+        headers=admin_headers,
+    )
+
+    assert (created.status_code, updated.status_code) == (422, 422)
+    assert created.json()["code"] == updated.json()["code"] == "invalid_sql"
+    assert checked.json()["valid"] is False
+    assert client.get("/api/v1/rules/read", headers=admin_headers).status_code == 404
+    stored = client.get("/api/v1/rules/kept", headers=admin_headers).json()
+    assert stored["where_clause"] == _KEPT_WHERE
 
 
 def test_validate_reports_the_call_without_creating_anything(client, admin_headers):

@@ -16,6 +16,7 @@ The namespace (``dfe_``) is applied by scalo's own manager, so the names seen he
 are the bare ones this package asks for.
 """
 
+import copy
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -65,6 +66,14 @@ class RecordingManager:
         self.registered: list[tuple[str, str]] = []
         self.observations: list[Observation] = []
         self.metric_prefix = ""
+
+    def scoped(self, prefix: str) -> RecordingManager:
+        """Return a view adding ``prefix_`` to the namespace, sharing the records."""
+        if not prefix:
+            return self
+        view = copy.copy(self)
+        view.metric_prefix = f"{self.metric_prefix}_{prefix}" if self.metric_prefix else prefix
+        return view
 
     def counter(self, name: str, description: str, labels: list[str] | None = None) -> _Instrument:
         return self._register("counter", name)

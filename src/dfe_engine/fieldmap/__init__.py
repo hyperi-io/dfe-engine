@@ -30,7 +30,6 @@ from dfe_engine.fieldmap.registry import (
     FieldMapValidationError,
 )
 from dfe_engine.fieldmap.resolver import (
-    resolve_field,
     resolve_field_map,
 )
 from dfe_engine.fieldmap.view_generator import ViewGenerator
@@ -46,7 +45,6 @@ __all__ = [
     "FieldMapRegistry",
     "FieldMapValidationError",
     # Resolver
-    "resolve_field",
     "resolve_field_map",
     # View generation
     "ViewGenerator",

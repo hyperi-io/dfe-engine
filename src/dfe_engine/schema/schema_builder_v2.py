@@ -13,6 +13,7 @@ Usage:
     print(result.create_table_ddl)
 """
 
+import hashlib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,7 +22,7 @@ from typing import TYPE_CHECKING, Any
 from dfe_schemas.clickhouse import Platform
 from scalo.logger import logger
 
-from dfe_engine.schema.schema_ddl import DDLConfig, DDLGenerator
+from dfe_engine.schema.schema_ddl import DDLConfig, DDLGenerationError, DDLGenerator
 from dfe_engine.schema.schema_loader import (
     SchemaLoader,
     SchemaLoadError,
@@ -44,6 +45,30 @@ if TYPE_CHECKING:
 
 class SchemaBuildError(Exception):
     """Error during schema build."""
+
+
+# Per schema file: a digest of the bytes read and the ``current`` they declare.
+_current_versions: dict[Path, tuple[bytes, str | None]] = {}
+
+
+def _current_version(path: Path) -> str | None:
+    """A schema file's ``current``, parsed again only once its bytes change.
+
+    Raises:
+        SchemaLoadError: The file does not load.
+    """
+    try:
+        digest = hashlib.sha256(path.read_bytes()).digest()
+    except OSError:
+        digest = None
+    kept = _current_versions.get(path)
+    if kept is not None and kept[0] == digest:
+        return kept[1]
+    current = SchemaLoader.load_version_metadata(path).get("current")
+    found = str(current) if current else None
+    if digest is not None:
+        _current_versions[path] = (digest, found)
+    return found
 
 
 def _authored_header_profile(
@@ -206,16 +231,19 @@ class SchemaBuilderV2:
                 logger.warning(f"Schema validation: {err}")
 
         ddl_config = self._build_ddl_config_for_snapshot(snap)
-        create_ddl = self._ddl_gen.generate_create_table(
-            source.table_name,
-            columns,
-            ddl_config,
-            generated_time=datetime.now(tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC"),
-        )
-
-        view_ddls = self._generate_view_ddls(
-            source, ddl_config, views=snap.views, columns=[c.name for c in columns]
-        )
+        # Callers answer SchemaBuildError with a 400: refused text is the source's fault.
+        try:
+            create_ddl = self._ddl_gen.generate_create_table(
+                source.table_name,
+                columns,
+                ddl_config,
+                generated_time=datetime.now(tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            )
+            view_ddls = self._generate_view_ddls(
+                source, ddl_config, views=snap.views, columns=[c.name for c in columns]
+            )
+        except DDLGenerationError as exc:
+            raise SchemaBuildError(f"Source {source.source!r}: {exc}") from exc
 
         return SchemaBuildResult(
             source_name=source.source,
@@ -246,21 +274,6 @@ class SchemaBuilderV2:
         profile_columns = self.load_profile_for_snapshot(source.source, snap)
         source_columns = self._load_source_columns_for_snapshot(source.source, snap)
         return SchemaLoader.compose(profile_columns, source_columns)
-
-    def table_columns_for_source_version(
-        self, source: Source, *, source_version: str
-    ) -> list[tuple[str, str, str | None, str | None]]:
-        """Each column a source version's CREATE TABLE declares, in DDL order.
-
-        ``(name, type, default kind, comment)`` per column, from the columns and the
-        DDL generator the build itself uses, so they match the table it creates.
-
-        Raises:
-            SchemaBuildError: The version is not defined, or its schemas do not load.
-            TypeRegistryError: A column's type is not in the registry.
-        """
-        columns = self.load_columns_for_source_version(source, source_version=source_version)
-        return [(col.name, *self._ddl_gen.column_shape(col)) for col in columns]
 
     @staticmethod
     def version_snapshot_has_schema_files(snap: SourceVersion) -> bool:
@@ -437,9 +450,7 @@ class SchemaBuilderV2:
             return None
         if schema_cfg.meta_schema_version:
             return schema_cfg.meta_schema_version
-        meta_path = self.resolve_meta_path(schema_cfg.meta_schema)
-        current = SchemaLoader.load_version_metadata(meta_path).get("current")
-        return str(current) if current else None
+        return _current_version(self.resolve_meta_path(schema_cfg.meta_schema))
 
     def effective_derived_schema_version(self, snap: SourceVersion) -> str | None:
         """The derived-schema version a snapshot's table is built from.
@@ -456,9 +467,7 @@ class SchemaBuilderV2:
             return None
         if schema_cfg.derived_schema_version:
             return schema_cfg.derived_schema_version
-        derived_path = self.resolve_derived_path(schema_cfg.derived_schema)
-        current = SchemaLoader.load_version_metadata(derived_path).get("current")
-        return str(current) if current else None
+        return _current_version(self.resolve_derived_path(schema_cfg.derived_schema))
 
     def _resolve_path(self, path_str: str) -> Path:
         """Resolve a schema file path (relative to schemas_base_dir or absolute)."""

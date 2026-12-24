@@ -207,7 +207,16 @@ class TestCatalogue:
         assert got["has_compiled_routing"] is catalogue.descriptor(VRL).has_compiled_routing
 
 
-ARGO_SYNCED = {
+HYPERDX_APPLICATION = {
+    "metadata": {"name": "dfe-hyperdx-default-dfe-aws"},
+    "spec": {
+        "sources": [
+            {"helm": {"valueFiles": ["$values/values/dfe-hyperdx-default-values.yaml"]}},
+            {"ref": "values"},
+        ]
+    },
+}
+ARGO_SYNCED = HYPERDX_APPLICATION | {
     "status": {
         "sync": {"status": "Synced", "revision": "3f2a9c1"},
         "health": {"status": "Healthy"},
@@ -217,7 +226,7 @@ ARGO_RELEASE_NAME_REFUSED = (
     'release name "dfe-transform-vector-umbrellavector-dfe-local-dfe-local": '
     "invalid release name ... the length must not be longer than 53"
 )
-ARGO_COMPARISON_ERROR = {
+ARGO_COMPARISON_ERROR = HYPERDX_APPLICATION | {
     "status": {
         "sync": {"status": "OutOfSync", "revision": "9b7e0d4"},
         "health": {"status": "Unknown"},
@@ -292,7 +301,9 @@ class TestArgoSync:
             if isinstance(answer, Exception):
                 raise answer
             code, body = answer
-            return httpx.Response(code, json=body)
+            return httpx.Response(code, json={"items": [body]} if code == 200 else body)
+
+        monkeypatch.setattr(argo_refresh, "_names", {})
 
         app.state.argo_transport = httpx.MockTransport(respond)
         app.state.argo_service_account = account
@@ -305,9 +316,7 @@ class TestArgoSync:
         assert len(seen) == sent
         if sent:
             assert seen[0].method == "GET"
-            assert seen[0].url.path == (
-                "/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/dfe-hyperdx-default"
-            )
+            assert seen[0].url.path == ("/apis/argoproj.io/v1alpha1/namespaces/argocd/applications")
             assert seen[0].headers["authorization"] == "Bearer tkn"
 
     def test_an_unreadable_ca_leaves_the_status_intact(
@@ -328,6 +337,52 @@ class TestArgoSync:
         resp = client.get("/api/v1/apps/dfe-hyperdx/default/status", headers=admin_headers)
 
         assert (resp.status_code, resp.json()["sync"], len(seen)) == (200, None, 0)
+
+    def test_telemetry_that_cannot_be_read_still_carries_argo_cds_verdict(
+        self, client, app, admin_headers, tmp_path, monkeypatch
+    ):
+        from dfe_engine.api.deps import get_clickhouse_client
+
+        _wire(app, tmp_path, target="kubernetes")
+        made = client.post(
+            "/api/v1/apps/dfe-loader/instances", json={"instance": "main"}, headers=admin_headers
+        )
+        assert made.status_code in (200, 201), made.text
+        account = tmp_path / "serviceaccount"
+        account.mkdir()
+        (account / "token").write_text("tkn\n", encoding="utf-8")
+        monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+        monkeypatch.setattr(argo_refresh, "_names", {})
+        loader = ARGO_SYNCED | {
+            "metadata": {"name": "dfe-loader-main-dfe-aws"},
+            "spec": {
+                "sources": [
+                    {"helm": {"valueFiles": ["$values/values/dfe-loader-main-values.yaml"]}},
+                    {"ref": "values"},
+                ]
+            },
+        }
+        app.state.argo_transport = httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"items": [loader]})
+        )
+        app.state.argo_service_account = account
+
+        class Down:
+            def execute(self, *args, **kwargs):
+                raise RuntimeError("clickhouse is down")
+
+        app.dependency_overrides[get_clickhouse_client] = Down
+        try:
+            resp = client.get("/api/v1/apps/dfe-loader/main/status", headers=admin_headers)
+        finally:
+            app.dependency_overrides.pop(get_clickhouse_client)
+
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["reporting"] is None
+        assert body["sync"]["status"] == "Synced"
+        assert "telemetry tables could not be read" in body["telemetry_unavailable"]
+        assert "clickhouse is down" not in resp.text
 
     def test_a_read_that_keeps_failing_logs_once(
         self, client, app, admin_headers, tmp_path, monkeypatch, audit_events

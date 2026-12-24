@@ -48,6 +48,7 @@ import typer
 from scalo.logger import logger
 
 from dfe_engine.api import init_scalo_logger
+from dfe_engine.clickhouse.client_settings import JSON_DATES_AS_TEXT
 from dfe_engine.clickhouse.tls import resolve_clickhouse_tls
 from dfe_engine.hunts import runner_metrics
 from dfe_engine.hunts.alert import AlertDestinationRegistry
@@ -78,12 +79,18 @@ def _ch_params(settings: DFESettings) -> dict[str, Any]:
     ca_cert the integration ``ch_client`` fixture builds a client from.
     """
     ch = settings.clickhouse
-    tls = resolve_clickhouse_tls(secure=ch.secure, ca_cert=ch.ca_cert)
+    tls = resolve_clickhouse_tls(
+        secure=ch.secure,
+        ca_cert=ch.ca_cert,
+        host=ch.host,
+        outbound=settings.outbound_tls("clickhouse"),
+    )
     return {
         "host": ch.host,
         "port": ch.port,
         "username": ch.username,
         "password": ch.password,
+        "settings": dict(JSON_DATES_AS_TEXT),
         **tls.connect_kwargs(),
     }
 

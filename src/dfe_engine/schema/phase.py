@@ -11,8 +11,7 @@
 It runs inside the API lifespan, ahead of readiness, and in one order: resolve
 the schema tree, take the lease, render the plan, compare it against the ledger
 and the live catalogue, apply what is additive, refuse what is not, record every
-object, release the lease, create the declared topics, and confirm the dead-letter
-topics are on the broker.
+object, release the lease, and create the declared topics, waiting for the broker.
 
 Two things make it a GATE rather than the best-effort pass it replaces. A failure
 leaves the engine UP and NotReady, with the stage that failed on the status route
@@ -23,13 +22,15 @@ retries for a bounded window first, which is what a stack whose datastore starts
 in the same wave needs.
 """
 
-import time
+import sys
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from dfe_schemas.clickhouse import ReplicationNotConfiguredError
 from scalo.logger import logger
+from scalo.resilience import ReconnectingResilience, ResilienceConfig, ServiceUnavailable
 
 from dfe_engine import __version__ as engine_version
 from dfe_engine.clickhouse.errors import is_retryable_error, parse_code
@@ -51,23 +52,21 @@ from dfe_engine.schema.plan import (
     LEDGER_ID,
     LOCK_ID,
     DatabaseEngineError,
+    RenderedObject,
     SchemaPlan,
     SchemaPlanError,
     build_plan,
 )
-from dfe_engine.startup_stop import stoppable_wait
+from dfe_engine.startup_stop import exit_if_stopped, stop_requested, stoppable_wait
 
 if TYPE_CHECKING:
     from dfe_engine.kafka.topics import TopicAdmin, TopicSpec
     from dfe_engine.schema.metrics import SchemaMetrics
     from dfe_engine.settings import DFESettings
 
-DEAD_LETTER_TOPIC_KIND = "dlq"
-"""The dfe-schemas topic kind every app's dead-letter topic is declared under."""
 
-
-class DeadLetterPathError(Exception):
-    """A declared dead-letter topic is not on the broker, so a dead letter would be lost."""
+class BootstrapTopicError(ServiceUnavailable):
+    """A declared topic is not on the broker, so the records or dead letters bound for it have no home."""
 
 
 # What the deployment is told about the schema. `running` is what the status
@@ -101,10 +100,10 @@ _SEE_LOG = "the engine log has the cause"
 def _failed_stage(exc: Exception) -> str:
     """The status route's account of a failed pass: the stage, never the backend's text.
 
-    A server refused for replication and a database on the wrong engine are the
-    exceptions: both messages are ours, and name what the operator has to change.
+    A server refused for replication, a database on the wrong engine and a topic not on
+    the broker are the exceptions: those messages are ours, and name what to fix.
     """
-    if isinstance(exc, ReplicationNotConfiguredError | DatabaseEngineError):
+    if isinstance(exc, ReplicationNotConfiguredError | DatabaseEngineError | BootstrapTopicError):
         return str(exc)
     for kind, stage in _FAILED_STAGES:
         if isinstance(exc, kind):
@@ -249,6 +248,32 @@ def _set_state(state: SchemaBootstrapState) -> None:
     _state = state
 
 
+def _retry_for(
+    wait_seconds: float,
+    name: str,
+    *,
+    transient: Callable[[Exception], bool],
+    unavailable: type[ServiceUnavailable] = ServiceUnavailable,
+) -> ReconnectingResilience:
+    """A retry that tries every step of a bounded window until *wait_seconds* is spent."""
+    step = min(5.0, max(wait_seconds / 10.0, 1.0))
+    return ReconnectingResilience(
+        ResilienceConfig(
+            wait_initial=step,
+            wait_max=step,
+            wait_multiplier=1.0,
+            budget_seconds=max(wait_seconds, 0.0),
+            waking_budget_seconds=max(wait_seconds, 0.0),
+        ),
+        name=name,
+        is_transient=transient,
+        # Each attempt builds its own client, so there is no pooled one to rebuild.
+        is_reconnectable=lambda _exc: False,
+        reconnect=lambda: None,
+        unavailable_exc=unavailable,
+    )
+
+
 def _connect(settings: DFESettings, *, wait_seconds: float) -> Any:
     """A live ClickHouse client, retrying for a bounded window.
 
@@ -258,20 +283,40 @@ def _connect(settings: DFESettings, *, wait_seconds: float) -> Any:
     from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
     from dfe_engine.settings import get_clickhouse_config
 
-    deadline = time.monotonic() + max(wait_seconds, 0.0)
+    def attempt() -> Any:
+        try:
+            manager = ClickHouseManager.get_instance(get_clickhouse_config(settings=settings))
+            client = manager.get_clickhouse_client()
+            client.command("SELECT 1")
+            return client
+        except Exception as exc:
+            logger.info("waiting for ClickHouse before the schema apply", error=str(exc))
+            raise
+
+    retrying = _retry_for(wait_seconds, "ClickHouse", transient=lambda _exc: True)
     # Nothing is written until this returns, so a stop may end it here.
     with stoppable_wait():
-        while True:
-            try:
-                manager = ClickHouseManager.get_instance(get_clickhouse_config(settings=settings))
-                client = manager.get_clickhouse_client()
-                client.command("SELECT 1")
-                return client
-            except Exception as exc:
-                if time.monotonic() >= deadline:
-                    raise SchemaApplyError(f"ClickHouse did not answer: {exc}") from exc
-                logger.info("waiting for ClickHouse before the schema apply", error=str(exc))
-                time.sleep(min(5.0, max(wait_seconds / 10.0, 1.0)))
+        try:
+            return retrying.run(attempt)
+        except ServiceUnavailable as exc:
+            raise SchemaApplyError(f"ClickHouse did not answer: {exc.__cause__}") from exc.__cause__
+
+
+class SchemaStoppedError(Exception):
+    """A stop signal landed, so the pass ended between two objects."""
+
+
+def _apply_each(applier: ManifestApplier, objects: Sequence[RenderedObject]) -> None:
+    """Apply *objects* in order, ending the pass before the next one once a stop has landed.
+
+    Raises:
+        SchemaStoppedError: A stop signal landed. What was applied is in the ledger.
+    """
+    for rendered in objects:
+        if stop_requested():
+            applier.flush()
+            raise SchemaStoppedError(f"stopped before {rendered.id}")
+        applier.apply(rendered)
 
 
 def apply_plan(
@@ -286,6 +331,9 @@ def apply_plan(
     The ledger and the lease table are ordinary manifest objects, and the
     manifest declares them first, so they are created by this same loop before
     anything is recorded into them.
+
+    Raises:
+        SchemaStoppedError: A stop signal landed before the last object.
     """
     applier = ManifestApplier(
         client,
@@ -303,8 +351,7 @@ def apply_plan(
     # Up to and including the ledger first, so the compare that follows has a
     # table to read. The ledger's own row is written by the same pass.
     head = next(i for i, obj in enumerate(objects) if obj.id == LEDGER_ID) + 1
-    for rendered in objects[:head]:
-        applier.apply(rendered)
+    _apply_each(applier, objects[:head])
 
     if not dry_run:
         try:
@@ -316,8 +363,7 @@ def apply_plan(
             )
 
     _flush_query_log(client, dry_run=dry_run)
-    for rendered in objects[head:]:
-        applier.apply(rendered)
+    _apply_each(applier, objects[head:])
 
     applier.flush()
     return applier.manifest
@@ -341,26 +387,8 @@ def _flush_query_log(client: Any, *, dry_run: bool) -> None:
         logger.debug("system.query_log could not be flushed", error=str(exc))
 
 
-def _broker_count(settings: DFESettings) -> int:
-    """Brokers to clamp the topic set's replication factor against.
-
-    Called only where the topic set is actually going to be created, so a
-    deployment with no bus gains no broker round trip.
-    """
-    if _topics_skipped(settings):
-        return 1
-    from dfe_engine.kafka.topics import broker_count
-
-    return broker_count(settings=settings)
-
-
 def _topics_skipped(settings: DFESettings) -> str:
-    """Why the bootstrap topic set will not be created, or "" when it will be.
-
-    One reader for the gate, because the plan is rendered for a broker count read
-    off the bus and that read must not happen on a deployment the apply is going
-    to skip -- a brokerless tier would spend the admin timeout on every boot.
-    """
+    """Why the bootstrap topic set will not be created, or "" when it will be."""
     if not settings.kafka.bootstrap_topics:
         return "the topic bootstrap is switched off"
     if not settings.transport.bus_present:
@@ -370,120 +398,126 @@ def _topics_skipped(settings: DFESettings) -> str:
     return ""
 
 
-def _bootstrap_specs(
-    plan: SchemaPlan, settings: DFESettings, *, kind: str | None = None
-) -> list[TopicSpec]:
-    """The declared bootstrap topics, of one kind or all, at the deployment's message size.
+def _bootstrap_specs(plan: SchemaPlan, settings: DFESettings, *, brokers: int) -> list[TopicSpec]:
+    """The declared bootstrap topics at the deployment's message size and replication factor.
 
     The manifest renders its own size, and a managed broker capped below it refuses
-    the create, which holds the engine NotReady on the dead-letter set.
+    the create, which holds the engine NotReady. ``kafka.topic_replication_factor`` is
+    used as given. Unset takes each declared factor, clamped to *brokers*.
     """
     from dfe_engine.kafka.topics import TopicSpec, topic_max_message_bytes
 
     size = str(topic_max_message_bytes(settings))
+    factor = settings.kafka.topic_replication_factor
     return [
         TopicSpec(
             name=rendered.topic["name"],
             partitions=int(rendered.topic["partitions"]),
-            replication_factor=int(rendered.topic["replication_factor"]),
+            replication_factor=factor or min(int(rendered.topic["replication_factor"]), brokers),
             config={**rendered.topic["config"], "max.message.bytes": size},
         )
         for rendered in plan.topics()
-        if rendered.topic and (kind is None or rendered.topic.get("kind") == kind)
+        if rendered.topic
     ]
 
 
-def _apply_topics(plan: SchemaPlan, settings: DFESettings) -> tuple[list[str], str, list[str]]:
-    """Create the declared bootstrap topics, and report any whose shape differs.
+def _topic_drift(
+    specs: list[TopicSpec], settings: DFESettings, admin: TopicAdmin | None
+) -> list[str]:
+    """How topics that already existed differ from *specs*, changing nothing."""
+    from dfe_engine.kafka.topics import update_topics
 
-    A deployment with no bus is not a failure: the brokerless tiers run the
-    receiver straight into the loader over gRPC, so an absent broker means the
-    topic set is skipped and the pass still converges.
-
-    ``ensure_topics`` leaves an existing topic untouched, so a topic created by
-    anything else keeps its own partitions, retention and replication factor. The
-    dry-run converge pass names that difference instead of adopting it silently.
-    Applying it stays a separate, deliberate operation.
-    """
-    from dfe_engine.kafka.topics import ensure_topics, update_topics
-
-    skipped = _topics_skipped(settings)
-    if skipped:
-        return [], skipped, []
-
-    specs = _bootstrap_specs(plan, settings)
-    result = ensure_topics(specs, settings=settings)
-    for name, error in result.failed:
-        logger.warning("bootstrap topic not created", topic=name, error=error)
-
-    drift: list[str] = []
-    if result.existing:
-        existing_specs = [s for s in specs if s.name in set(result.existing)]
-        try:
-            compared = update_topics(existing_specs, settings=settings, dry_run=True)
-        except Exception as exc:  # a describe fault must not fail the create pass
-            logger.warning("bootstrap topics not compared", error=str(exc))
-        else:
-            drift = [f"{name}: {reason}" for name, reason in compared.refused]
-            drift += [f"{n}: config differs from the manifest" for n in compared.altered]
-            drift += [f"{n}: fewer partitions than the manifest asks for" for n in compared.widened]
-            # A topic the broker would not describe is UNKNOWN, not clean: without
-            # this a principal missing DescribeConfigs reports a converged
-            # deployment with no drift, which is what #439 exists to surface.
-            drift += [
-                f"{n}: shape unreadable, so drift is unknown -- {r}" for n, r in compared.failed
-            ]
-            for entry in drift:
-                logger.warning("bootstrap topic differs from the manifest", detail=entry)
-    return result.created, "", drift
+    if not specs:
+        return []
+    try:
+        compared = update_topics(specs, admin=admin, settings=settings, dry_run=True)
+    except Exception as exc:  # a describe fault must not fail the create pass
+        logger.warning("bootstrap topics not compared", error=str(exc))
+        return []
+    drift = [f"{name}: {reason}" for name, reason in compared.refused]
+    drift += [f"{n}: config differs from the manifest" for n in compared.altered]
+    drift += [f"{n}: fewer partitions than the manifest asks for" for n in compared.widened]
+    # Unknown is not clean: a principal missing DescribeConfigs must not read as no drift.
+    drift += [f"{n}: shape unreadable, so drift is unknown -- {r}" for n, r in compared.failed]
+    for entry in drift:
+        logger.warning("bootstrap topic differs from the manifest", detail=entry)
+    return drift
 
 
-def require_dead_letter_topics(
+def apply_topics(
     plan: SchemaPlan,
     settings: DFESettings,
     *,
     wait_seconds: float,
     admin: TopicAdmin | None = None,
-) -> list[str]:
-    """Confirm every declared dead-letter topic is on the broker, or refuse the pass.
+) -> tuple[list[str], str, list[str]]:
+    """Create every declared bootstrap topic, or refuse the pass.
 
-    A deployment that cannot record a dead letter discards it silently, so it is
-    held NotReady instead of running. Retried for the same bounded window as the
-    ClickHouse connect, since the broker can start in the same wave. A deployment
-    with no bus, or whose topic bootstrap is off, records no dead letter on Kafka
-    through this set and is not held to it.
+    Retried for the same bounded window as the ClickHouse connect, since the broker can
+    start in the same wave. Each try reads the broker count again, so a broker that was
+    down does not leave its topics on one replica. Without the landing topic the receiver
+    answers 503, and without a dead-letter topic a dead letter is discarded.
 
-    Returns the dead-letter topics confirmed, which is empty where none apply.
+    ``ensure_topics`` leaves an existing topic untouched, so one created by anything else
+    keeps its shape and is reported as drift.
+
+    Returns:
+        The topics created, why the set was skipped or "", and the drift found. A
+        deployment with no bus skips the set and still converges.
 
     Raises:
-        DeadLetterPathError: A dead-letter topic is still not on the broker when
-            the window closes.
+        BootstrapTopicError: A declared topic is still not on the broker when the
+            window closes.
     """
-    from dfe_engine.kafka.topics import ensure_topics
+    from dfe_engine.kafka.topics import ensure_topics, read_broker_count
 
-    if _topics_skipped(settings):
-        return []
-    specs = _bootstrap_specs(plan, settings, kind=DEAD_LETTER_TOPIC_KIND)
-    if not specs:
-        return []
-    deadline = time.monotonic() + max(wait_seconds, 0.0)
+    skipped = _topics_skipped(settings)
+    if skipped:
+        return [], skipped, []
+
+    created: list[str] = []
+
+    def missing(topics: list[tuple[str, str]]) -> BootstrapTopicError:
+        names = [name for name, _ in topics]
+        logger.info("waiting for the broker to hold the bootstrap topics", missing=names)
+        listed = "; ".join(f"{name}: {reason}" for name, reason in topics)
+        return BootstrapTopicError(f"bootstrap topic(s) are not on the broker: {listed}")
+
+    def attempt() -> list[TopicSpec]:
+        brokers = 1
+        if settings.kafka.topic_replication_factor is None:
+            answered = read_broker_count(settings=settings, admin=admin)
+            if answered is None:
+                reason = f"the broker count could not be read; {_SEE_LOG}"
+                raise missing([(t.topic["name"], reason) for t in plan.topics() if t.topic])
+            brokers = answered
+        specs = _bootstrap_specs(plan, settings, brokers=brokers)
+        result = ensure_topics(specs, admin=admin, settings=settings)
+        created.extend(result.created)
+        if not result.ok:
+            raise missing(result.failed)
+        return [spec for spec in specs if spec.name not in created]
+
+    retrying = _retry_for(
+        wait_seconds,
+        "bootstrap topics",
+        transient=lambda exc: isinstance(exc, BootstrapTopicError),
+        unavailable=BootstrapTopicError,
+    )
     # A topic create is all-or-nothing and the next start repeats it, so a stop may end it here.
     with stoppable_wait():
-        while True:
-            result = ensure_topics(specs, admin=admin, settings=settings)
-            if result.ok:
-                return sorted(result.created + result.existing)
-            if time.monotonic() >= deadline:
-                missing = "; ".join(f"{name}: {error}" for name, error in result.failed)
-                raise DeadLetterPathError(
-                    f"dead-letter topic(s) are not on the broker, so a dead letter would be "
-                    f"lost: {missing}"
-                )
-            logger.info(
-                "waiting for the broker to hold the dead-letter topics",
-                missing=[name for name, _ in result.failed],
-            )
-            time.sleep(min(5.0, max(wait_seconds / 10.0, 1.0)))
+        existing = retrying.run(attempt)
+    return created, "", _topic_drift(existing, settings, admin)
+
+
+# The failures a pass names a stage for, so the log carries their text and not a traceback.
+_EXPECTED_FAILURES = (
+    SchemaApplyError,
+    SchemaPlanError,
+    SchemaLockError,
+    LedgerError,
+    ReplicationNotConfiguredError,
+)
 
 
 def run_bootstrap(
@@ -532,7 +566,8 @@ def run_bootstrap(
         plan = build_plan(
             settings=settings,
             client=client,
-            broker_count=_broker_count(settings),
+            # Every topic at its declared factor: apply_topics clamps it once the bus answers.
+            broker_count=sys.maxsize,
             kafka_tiered_storage=settings.kafka.tiered_storage,
         )
         state.schemas_version = plan.schemas_version
@@ -550,24 +585,24 @@ def run_bootstrap(
         report = _apply_under_lock(
             client, plan, lock, wait=wait, allow_drift=allow_drift, state=state
         )
-    except (
-        SchemaApplyError,
-        SchemaPlanError,
-        SchemaLockError,
-        LedgerError,
-        ReplicationNotConfiguredError,
-    ) as exc:
+    except SchemaStoppedError as exc:
+        logger.info("schema bootstrap ended by a stop signal", reason=str(exc))
+        exit_if_stopped()
         state.state = STATE_FAILED
-        state.error = _failed_stage(exc)
-        state.transient = is_transient_failure(exc)
-        logger.error("schema bootstrap failed; the engine stays up and NotReady", error=str(exc))
+        state.error = "the engine was stopped during the schema pass"
+        state.transient = True
         _finish(state, started, metrics)
         return state
     except Exception as exc:
         state.state = STATE_FAILED
         state.error = _failed_stage(exc)
         state.transient = is_transient_failure(exc)
-        logger.exception("schema bootstrap failed; the engine stays up and NotReady")
+        if isinstance(exc, _EXPECTED_FAILURES):
+            logger.error(
+                "schema bootstrap failed; the engine stays up and NotReady", error=str(exc)
+            )
+        else:
+            logger.exception("schema bootstrap failed; the engine stays up and NotReady")
         _finish(state, started, metrics)
         return state
 
@@ -595,20 +630,16 @@ def run_bootstrap(
         state.refused = [f"{o.qualified}: {'; '.join(o.drift) or o.reason}" for o in report.refused]
 
     try:
-        state.topics_created, state.topics_skipped, state.topics_drift = _apply_topics(
-            plan, settings
+        state.topics_created, state.topics_skipped, state.topics_drift = apply_topics(
+            plan, settings, wait_seconds=wait
         )
-    except Exception as exc:  # a broker fault must not take the ClickHouse apply with it
-        state.topics_skipped = f"topic bootstrap failed; {_SEE_LOG}"
-        logger.warning("bootstrap topics not created", error=str(exc))
-
-    try:
-        require_dead_letter_topics(plan, settings, wait_seconds=wait)
-    except DeadLetterPathError as exc:
+    except Exception as exc:
         state.state = STATE_FAILED
-        state.error = str(exc)
+        state.error = _failed_stage(exc)
+        # The broker or its CA can arrive after the engine starts, so a later pass may clear it.
+        state.transient = isinstance(exc, BootstrapTopicError)
         logger.error(
-            "dead letters cannot be recorded; the engine stays up and NotReady", error=str(exc)
+            "bootstrap topics are missing; the engine stays up and NotReady", error=str(exc)
         )
         _finish(state, started, metrics)
         return state

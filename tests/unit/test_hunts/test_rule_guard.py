@@ -19,6 +19,7 @@ from dfe_engine.hunts.rule_guard import (
 )
 from dfe_engine.hunts.rule_rewriter import RuleRewriter
 from dfe_engine.settings import DetectionGuardSettings, load_settings
+from tests.support.caller_conditions import ACCEPTED, REFUSED
 
 FIXTURE = Path(__file__).parents[2] / "fixtures" / "hdx_sanitizer" / "rendered_views.json"
 RENDERED = [c for c in json.loads(FIXTURE.read_text(encoding="utf-8"))["cases"] if "clean_sql" in c]
@@ -98,6 +99,7 @@ OFFBOX_CONDITIONS = {
     "in after NOT": "severity = 'high' AND NOT in(_source, dfe.main)",
     "nested in a permitted call": "length(aiEmbed(toString(_json))) > 0",
     "beside a real condition": "severity = 'high' AND url('http://203.0.113.9/') = 1",
+    "after a column named as a command": "system = 1 AND url('http://203.0.113.9/') = 1",
 }
 
 
@@ -144,8 +146,11 @@ READS_ANOTHER_TABLE = {
     "in bare table": "_source IN iocs",
     "in bracketed table": "_source IN (threat.iocs)",
     "in doubly bracketed table": "_source IN ((iocs))",
+    "in table whose name reads as a number": "_source IN (threat.1e5)",
+    "in table whose name reads as hex": "_source IN (threat.0x1f)",
     "in quoted table": "_source NOT IN (`threat`.`ioc-list`)",
     "in keyword-named table": "_source IN (default.iocs)",
+    "after a column named as a command": "show = 1 AND _source IN (SELECT ioc FROM threat.iocs)",
 }
 
 # Each of these reads only its own row.
@@ -157,6 +162,7 @@ STAYS_IN_THE_ROW = [
     "msg = 'IN threat.iocs' -- SELECT in a comment",
     "msg = 'select * from x'",
     "`select` = 1",
+    "system = 1 AND severity IN ('high')",
 ]
 
 
@@ -172,6 +178,21 @@ def test_a_condition_reading_another_table_is_refused(where):
 def test_a_condition_over_its_own_row_is_not_refused(where):
     assert refuse_condition_escape(where) is None
     assert refuse_rule_condition(where) is None
+
+
+@pytest.mark.parametrize("where", REFUSED.values(), ids=list(REFUSED))
+def test_a_condition_clickhouse_could_read_differently_is_refused(where):
+    message = refuse_rule_condition(where)
+
+    assert message is not None
+    assert message.startswith("A rule's detection condition ")
+    assert refuse_rule_condition(where, lookup_databases=("threat",)) == message
+
+
+@pytest.mark.parametrize("where", ACCEPTED.values(), ids=list(ACCEPTED))
+def test_a_condition_read_one_way_is_not_refused(where):
+    assert refuse_rule_condition(where) is None
+    assert refuse_rule_condition(where, lookup_databases=("ref",)) is None
 
 
 def test_the_rule_condition_check_refuses_an_offbox_call_first():
@@ -242,6 +263,13 @@ UNLISTED_LOOKUPS = {
     "string spelling the database": "_source IN ($$threat$$.iocs)",
     "a three-part name": "_source IN threat.iocs.ioc",
     "closes the bracket it runs in": "_source IN (SELECT ioc FROM threat.iocs WHERE 1) OR (1 = 1",
+    "a query without SELECT in the filter": (
+        "_source IN (SELECT ioc FROM threat.iocs WHERE EXISTS(FROM dfe.main WHERE severity = 'x'))"
+    ),
+    "a query without SELECT in the select list": (
+        "_source IN (SELECT (FROM dfe.main LIMIT 1) FROM threat.iocs)"
+    ),
+    "a query without SELECT on a listed database": "EXISTS(FROM threat.iocs WHERE ioc = 'x')",
 }
 
 
@@ -351,11 +379,11 @@ def test_each_band_says_how_many_alerts_a_day():
 
     assert guidance == [
         "Over the last 1440 minutes this rule matched 200 of 1,000,000 events in "
-        "dfe.main, about 200 alerts a day -- more than one analyst typically reviews."
+        "dfe.main, about 200 alerts a day, more than one analyst typically reviews."
     ]
-    assert warn[0].endswith("about 5,000 alerts a day -- consider narrowing it.")
+    assert warn[0].endswith("about 5,000 alerts a day. Consider narrowing it.")
     assert bad[0].endswith(
-        "about 20,000 alerts a day -- far more than a team can review. Narrow it before it runs."
+        "about 20,000 alerts a day, far more than a team can review. Narrow it before it runs."
     )
 
 

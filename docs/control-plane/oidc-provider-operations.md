@@ -28,7 +28,7 @@ A deployment provides these, dfe-infra owns them and the engine consumes them:
   (materialised by ESO from OpenBao or a cloud secrets manager), or sent to the API. The provider config gives the env var NAMES, and the chart mounts the values. The tofu modules define the per-provider secret keys (client-id, client-secret, and extras such as the Google service account JSON, the Entra tenant-id and the Okta api-token).
 - Cloud IAM provisioning in tofu: `tf-oidc-google` (the OAuth client is
   console-only, so the module creates the group-resolver service account), `tf-oidc-entra` (app
-  registration and admin-consented `GroupMember.Read.All`) and `tf-oidc-okta` (OIDC
+  registration requesting `User.Read.All` and `GroupMember.Read.All`, which an admin consents to) and `tf-oidc-okta` (OIDC
   app, groups claim and API token), under dfe-infra `terraform/modules/`. The engine reads the resulting credentials.
 - DNS and TLS for the callback host. The relying-party callback is
   `https://{dfe_host}/api/v1/auth/oidc/{provider}/callback` (plus localhost for dev).

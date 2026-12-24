@@ -26,12 +26,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, get_args
 
+from dfe_engine.clickhouse.function_guard import (
+    CallNotPermittedError,
+    holds_a_literal,
+    refuse_more_than_a_declaration,
+)
 from dfe_engine.yaml_utils import yaml_load
 
 ArgumentRule = Literal["none", "optional", "required"]
 
 # The whole engine string: a variant, then optionally one parenthesised argument list with no nested parentheses.
 _ENGINE_RE = re.compile(r"\s*(\w+)\s*(?:\(([^()]*)\))?\s*")
+
+# The one engine whose argument is a string. Any other string names a Keeper path or replica.
+_CONFIG_SECTION_ENGINE = "GraphiteMergeTree"
+_CONFIG_SECTION_RE = re.compile(r"'[\w.-]+'")
 
 
 class EngineRegistryError(Exception):
@@ -106,18 +115,30 @@ class EngineRegistry:
     # -----------------------------------------------------------------
 
     def validate(self, engine: str) -> None:
-        """Validate an engine's VARIANT against the permitted set.
+        """Validate an engine's VARIANT against the permitted set, and that its text is an engine.
 
-        The variant is the token before the first ``(``, what is inside the
-        parentheses is checked by :meth:`validate_arguments`, not here.
+        Whether the variant takes arguments is checked by :meth:`validate_arguments`.
 
         Raises:
-            InvalidEngineError: The variant is not in the registry.
+            InvalidEngineError: The variant is not in the registry, or the text is
+                more than a variant and its arguments.
         """
-        variant, _ = _split(engine)
+        variant, arguments = _split(engine)
         if variant not in self._options:
             raise InvalidEngineError(
                 f"Invalid engine {engine!r}. Valid variants: {', '.join(self.engines)}"
+            )
+        try:
+            refuse_more_than_a_declaration(engine, subject=f"The engine {engine!r}")
+        except CallNotPermittedError as exc:
+            raise InvalidEngineError(str(exc)) from exc
+        named = variant == _CONFIG_SECTION_ENGINE and _CONFIG_SECTION_RE.fullmatch(
+            arguments.strip()
+        )
+        if not named and holds_a_literal(engine, subject=f"The engine {engine!r}"):
+            raise InvalidEngineError(
+                f"The engine {engine!r} takes column names only. "
+                f"{_CONFIG_SECTION_ENGINE} takes one quoted config section"
             )
 
     def validate_arguments(self, engine: str) -> None:

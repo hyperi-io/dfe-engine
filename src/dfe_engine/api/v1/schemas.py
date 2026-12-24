@@ -27,6 +27,7 @@ from fastapi import (
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 from pydantic.json_schema import SkipJsonSchema
 from scalo.api import (
+    DryRun,
     ListParams,
     ListQuery,
     Page,
@@ -57,6 +58,7 @@ from dfe_engine.api.errors import (
 )
 from dfe_engine.api.review import routing_audit_detail, set_review_headers
 from dfe_engine.api.v1.sources import require_source_readable
+from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.core_resources.yaml_resource_type import (
@@ -69,7 +71,6 @@ from dfe_engine.exchange.schemas import (
     apply_meta_schema_export,
     build_meta_schema_export,
 )
-from dfe_engine.git_identity import git_author
 from dfe_engine.gitcrud.routing import ReviewRouting
 from dfe_engine.schema.applier import SchemaApplyError
 from dfe_engine.schema.column_query import filter_columns
@@ -105,7 +106,7 @@ from dfe_engine.source.models import (
 from dfe_engine.source.registry import SourceNotFoundError, SourceValidationError
 from dfe_engine.source.type_registry import TypeRegistry
 
-router = APIRouter(prefix="/schemas", tags=["schemas"])
+router = APIRouter(prefix="/schemas", tags=["schemas"], dependencies=[WRITE_TURN])
 
 
 async def _read_upload_capped(upload: UploadFile, *, max_bytes: int, read_chunk_size: int) -> bytes:
@@ -868,7 +869,7 @@ async def add_meta_schema_version(
                 set_current=True,
             ),
             message=f"schema: add {new_ver} to {canonical_path}",
-            created_by=git_author(user),
+            created_by=user.user_id,
             routing=routing,
         )
     except SchemaNotFoundError:
@@ -939,7 +940,7 @@ async def delete_meta_schema_version(
             canonical_path,
             lambda doc: delete_version_in(doc, version, origin=canonical_path),
             message=f"schema: delete {version} from {canonical_path}",
-            created_by=git_author(user),
+            created_by=user.user_id,
             routing=routing,
         )
     except SchemaNotFoundError:
@@ -1019,7 +1020,7 @@ async def create_meta_schema(
     try:
         saved = registry.save_schema(
             to_save,
-            created_by=git_author(user),
+            created_by=user.user_id,
             description=f"schema: create {canonical_path}",
             routing=routing,
         )
@@ -1101,7 +1102,7 @@ async def update_meta_schema(
             canonical_path,
             apply,
             message=f"schema: update {canonical_path}",
-            created_by=git_author(user),
+            created_by=user.user_id,
             routing=routing,
         )
     except SchemaNotFoundError:
@@ -1144,7 +1145,7 @@ async def delete_meta_schema(
         raise ProblemError(404, f"Schema {schema_path!r} not found", code="not_found")
     routing = ReviewRouting()
     try:
-        registry.delete_schema(schema_path, created_by=git_author(user), routing=routing)
+        registry.delete_schema(schema_path, created_by=user.user_id, routing=routing)
     except SchemaValidationError as exc:
         raise ProblemError(
             status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc), code="validation_error"
@@ -1233,9 +1234,7 @@ async def import_meta_schema(
     """
     routing = ReviewRouting()
     try:
-        result = apply_meta_schema_export(
-            registry, body, created_by=git_author(user), routing=routing
-        )
+        result = apply_meta_schema_export(registry, body, created_by=user.user_id, routing=routing)
     except ExchangeError as exc:
         raise_exchange_http(exc)
     if result.action == "created":
@@ -1399,6 +1398,7 @@ def build_schema(
     from dfe_engine.schema.schema_loader import SchemaLoadError
     from dfe_engine.source.type_registry import TypeRegistry
 
+    require_source_readable(request, user, registry, source_name)
     try:
         source = registry.get_source(source_name)
     except SourceNotFoundError:
@@ -2015,7 +2015,7 @@ async def promote_field(
     source_registry: SourceReg,
     schema_registry: SchemaReg,
     ch: ClickHouseClient,
-    dry_run: bool = Query(False, description="Return the proposed diff without committing"),
+    dry_run: DryRun,
 ) -> PromoteFieldResponse:
     """Promote JSON path(s) into dedicated typed columns.
 
@@ -2195,7 +2195,7 @@ async def promote_field(
                 canonical,
                 fork_doc,
                 message=f"schema: fork {canonical} for source {source_name}",
-                created_by=git_author(user),
+                created_by=user.user_id,
                 routing=review,
             )
         else:
@@ -2203,7 +2203,7 @@ async def promote_field(
                 canonical,
                 add_promoted_version,
                 message=f"schema: promote fields into {canonical} {new_ver}",
-                created_by=git_author(user),
+                created_by=user.user_id,
                 routing=review,
             )
     except (SchemaVersionError, SchemaValidationError) as exc:
@@ -2228,7 +2228,7 @@ async def promote_field(
                 meta_schema_version=new_ver,
                 had_meta_schema=had_meta_schema,
             ),
-            created_by=git_author(user),
+            created_by=user.user_id,
             description=f"source: attach {canonical} {new_ver} after field promote",
             routing=review,
         )

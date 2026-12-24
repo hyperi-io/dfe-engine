@@ -26,46 +26,19 @@ Usage::
 
 import asyncio
 import builtins
-import json
 import uuid
 from collections.abc import Iterable
-from datetime import UTC, date, datetime
-from enum import Enum
+from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Any
 
 from fastapi import Response
 from pydantic import BaseModel, Field
+from pydantic_core import to_jsonable_python
 from scalo.api import Operation, ProblemError, accept
 from scalo.logger import logger
 
 TASK_FAILED_MESSAGE = "The task failed; the engine log has the reason"
-
-
-def _json_safe(value: Any) -> Any:
-    """Coerce task results so TaskInfo always serializes for OpenAPI responses."""
-    if value is None:
-        return None
-    if isinstance(value, (str, int, bool)):
-        return value
-    if isinstance(value, float):
-        if value != value or value in (float("inf"), float("-inf")):  # nan/inf
-            return str(value)
-        return value
-    if isinstance(value, (datetime, date)):
-        return value.isoformat()
-    if isinstance(value, (bytes, bytearray)):
-        return value.decode("utf-8", errors="replace")
-    if isinstance(value, Enum):
-        return value.value
-    if isinstance(value, dict):
-        return {str(k): _json_safe(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(v) for v in value]
-    try:
-        json.dumps(value)
-        return value
-    except TypeError:
-        return str(value)
 
 
 def _held(org_ids: Iterable[str] | None) -> frozenset[str] | None:
@@ -73,7 +46,7 @@ def _held(org_ids: Iterable[str] | None) -> frozenset[str] | None:
     return None if org_ids is None else frozenset(org_ids)
 
 
-class TaskStatus(str, Enum):
+class TaskStatus(StrEnum):
     """Task lifecycle states."""
 
     PENDING = "pending"
@@ -150,21 +123,18 @@ class _Task:
         return self.held_to is not None and self.held_to <= reader_orgs
 
     def to_info(self) -> TaskInfo:
-        payload = {
-            "id": self.id,
-            "kind": self.kind,
-            "status": self.status,
-            "created_at": self.created_at,
-            "started_at": self.started_at,
-            "completed_at": self.completed_at,
-            "progress": max(0, min(100, int(self.progress))),
-            "message": self.message,
-            "result": _json_safe(self.result),
-            "error": self.error,
-        }
-        # Round-trip so FastAPI response validation never sees non-JSON types.
-        payload = json.loads(json.dumps(payload, default=str))
-        return TaskInfo.model_validate(payload)
+        return TaskInfo(
+            id=self.id,
+            kind=self.kind,
+            status=self.status,
+            created_at=self.created_at,
+            started_at=self.started_at,
+            completed_at=self.completed_at,
+            progress=max(0, min(100, int(self.progress))),
+            message=self.message,
+            result=to_jsonable_python(self.result, fallback=str),
+            error=self.error,
+        )
 
     def set_progress(self, progress: int, message: str = "") -> None:
         self.progress = min(progress, 100)

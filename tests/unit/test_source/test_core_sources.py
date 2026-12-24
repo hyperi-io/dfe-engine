@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from dfe_engine.schema.core_schema import landing_table_ddl, landing_table_name
-from dfe_engine.settings import load_clickhouse_settings
+from dfe_engine.settings import load_settings
 from dfe_engine.source.core_sources import (
     LANDING_SOURCE_FILE,
     SOURCES_SUBDIR,
@@ -64,13 +64,11 @@ def _store_stale_core_source(registry: SourceRegistry, settings, name: str) -> N
 
 @pytest.fixture
 def registry(tmp_path) -> Iterator[SourceRegistry]:
-    SourceRegistry.reset_instance()
     directory = tmp_path / "sources"
     directory.mkdir()
     reg = SourceRegistry(sources_directory=directory, writable=True, refresh_interval=0)
     yield reg
     reg.close()
-    SourceRegistry.reset_instance()
 
 
 class TestSeeding:
@@ -109,7 +107,7 @@ class TestSeeding:
         # A developer .env or an old deploy config that still sets the variable must not
         # point the source at a table the manifest never creates.
         monkeypatch.setenv("DFE_CLICKHOUSE_LANDING_TABLE", "default")
-        settings = _settings(root=tmp_path, clickhouse=load_clickhouse_settings())
+        settings = _settings(root=tmp_path, clickhouse=load_settings().clickhouse)
 
         changed = seed_core_sources(registry=registry, settings=settings)
 

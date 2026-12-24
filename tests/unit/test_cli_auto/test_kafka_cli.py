@@ -3,7 +3,6 @@
 These tests stub scalo.kafka.toolconfig to cover credential sourcing, file permissions, shell exports and a missing dependency.
 """
 
-import builtins
 import sys
 import types
 from dataclasses import dataclass
@@ -111,17 +110,3 @@ def test_eval_exports_kcat_config(stub_toolconfig, run):
     )
     assert r.exit_code == 0, r.output
     assert r.stdout.startswith("export KCAT_CONFIG=")
-
-
-def test_clean_error_when_scalo_emitter_absent(monkeypatch, run):
-    real_import = builtins.__import__
-
-    def fake_import(name, *a, **k):
-        if name == "scalo.kafka.toolconfig":
-            raise ImportError("no toolconfig in this scalo")
-        return real_import(name, *a, **k)
-
-    monkeypatch.setattr(builtins, "__import__", fake_import)
-    r = run("--provider", "redpanda", "--bootstrap", "b:9092")
-    assert r.exit_code != 0
-    assert "scalo.kafka.toolconfig" in r.output

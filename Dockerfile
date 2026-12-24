@@ -9,30 +9,35 @@
 # tests/unit/test_deployment/test_contract.py guards it.
 
 # --- Builder stage ---
-# Trixie in both stages, so the runtime glibc is never older than the builder's.
-ARG BUILDER_IMAGE=ghcr.io/astral-sh/uv:python3.15-trixie-slim@sha256:3ee10471b12b57f6f86d03f68c44fbd4bb8d5540efa25ab3b89159e1216b1a70
-FROM ${BUILDER_IMAGE} AS builder
+# One base for both stages, so the runtime glibc is the builder's. The contract's base_image names it too.
+ARG BASE_IMAGE=ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+FROM ${BASE_IMAGE} AS builder
 
-# Compilers and headers for the sdists uv builds when no wheel matches this Python.
 # hadolint ignore=DL3008
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc g++ libabsl-dev libre2-dev pybind11-dev \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+
+# This pin also picks the Python patch release and its OpenSSL.
+COPY --from=ghcr.io/astral-sh/uv:0.13.17@sha256:8378047194bd6f361220fb1a9af9cebb3f348ae967f2c7d5997d47fc3dd64fe9 /uv /usr/local/bin/
 
 WORKDIR /app
 
-# Compile .pyc once here rather than on every cold start.
-ENV UV_COMPILE_BYTECODE=1
+# uv's default Python directory is under root's home, which the runtime user can't read.
+# Bytecode is compiled once here rather than on every cold start.
+ENV UV_PYTHON_INSTALL_DIR=/opt/python \
+    UV_PYTHON_PREFERENCE=only-managed \
+    UV_LINK_MODE=copy \
+    UV_COMPILE_BYTECODE=1
 
 # Dependencies first, so a source edit does not reinstall them. UV_NO_BUILD=1 fails a
-# dependency with no wheel, and only here: uv builds the project itself. google-re2 and
-# lz4 then take a wheel when one matches this Python, else uv builds the sdist.
-COPY pyproject.toml uv.lock README.md ./
-RUN UV_NO_BUILD=1 uv sync --frozen --no-dev --no-install-project \
-        --no-install-package google-re2 --no-install-package lz4 \
-    && uv sync --frozen --no-dev --no-install-project
+# dependency with no wheel, and only here: uv builds the project itself.
+COPY .python-version pyproject.toml uv.lock README.md ./
+RUN uv python install --no-bin \
+    && UV_NO_BUILD=1 uv sync --frozen --no-dev --no-install-project
 
 COPY src/ src/
+# The dfe command builds its tree from it
+COPY openapi/openapi.json openapi/
 RUN uv sync --frozen --no-dev
 
 # The schema seed bootstrap.py copies on first run (README.md, Configuration), and
@@ -44,21 +49,24 @@ RUN /app/.venv/bin/python -c \
     && chown -R 1000:1000 /app/schemas /app/config /app/secrets /app/app-config
 
 # --- Runtime stage ---
-# A literal, not an ARG: test_contract.py matches `FROM <base>` as written.
-FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e AS runtime
+FROM ${BASE_IMAGE} AS runtime
 
 LABEL org.opencontainers.image.title="dfe-engine"
-LABEL org.opencontainers.image.description="DFE Engine -- REST API and config control plane"
+LABEL org.opencontainers.image.description="The DFE control plane: an API and CLI that turn operator changes into git commits a deployment runs from."
 LABEL org.opencontainers.image.vendor="HYPERI PTY LIMITED"
 LABEL org.opencontainers.image.licenses="BUSL-1.1"
 LABEL io.hyperi.profile="production"
 
-# Unpinned on purpose: trixie point releases drop superseded versions, so a pin breaks the next rebuild.
-# A source-built google-re2 links libre2-11 and libabsl20240722, the contract's native_deps.
+# Unpinned on purpose: point releases drop superseded versions, so a pin breaks the next rebuild.
+# The base has a user called ubuntu at UID 1000, which appuser takes.
+# uv's Python looks for /etc/ssl/cert.pem, which callers of ssl.get_default_verify_paths() read.
 # hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl netcat-openbsd iputils-ping libre2-11 libabsl20240722 \
-    && rm -rf /var/lib/apt/lists/*
+    ca-certificates curl netcat-openbsd iputils-ping netbase tzdata \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -s certs/ca-certificates.crt /etc/ssl/cert.pem \
+    && userdel --remove ubuntu \
+    && useradd --create-home --uid 1000 appuser
 ARG OCI_SOURCE=""
 ARG OCI_REVISION=""
 ARG OCI_VERSION=""
@@ -68,6 +76,8 @@ LABEL org.opencontainers.image.revision="${OCI_REVISION}"
 LABEL org.opencontainers.image.version="${OCI_VERSION}"
 LABEL org.opencontainers.image.created="${OCI_CREATED}"
 
+# The virtualenv's python is a link into /opt/python, so both stages hold it at one path.
+COPY --from=builder /opt/python /opt/python
 COPY --from=builder /app /app
 # The hyperi-ci container build adds /licenses/LICENSE and the Build's dist/THIRD-PARTY-NOTICES to this final stage.
 COPY LICENSE NOTICE /app/
@@ -78,12 +88,14 @@ WORKDIR /app
 
 # DFE_ENGINE_SECRETS_PATH holds a directory path, not a secret value, and the engine and chart read it by name.
 # hadolint ignore=DL3064
-ENV DFE_CONFIG_DIR=/app/config \
+ENV LANG=C.UTF-8 \
+    DFE_CONFIG_DIR=/app/config \
     DFE_ENGINE_SCHEMAS_DIR=/app/schemas \
     DFE_ENGINE_SECRETS_PATH=/app/secrets
 
-RUN useradd --create-home --uid 1000 appuser
 USER 1000
+# Fails the build, not the container, when the virtualenv links to a Python this image lacks.
+RUN python --version
 
 EXPOSE 9090 8000
 

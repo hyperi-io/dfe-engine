@@ -20,11 +20,13 @@ from typing import TYPE_CHECKING, Any, Literal
 from scalo.config import DirectoryConfigStore
 from scalo.logger import logger
 
+from dfe_engine.gitcrud.engine import ResourceExistsError
 from dfe_engine.hunts.customers import customer_tenant_ids, with_org_tenant_ids
+from dfe_engine.hunts.rule_names import rule_entries
 from dfe_engine.yaml_utils import contained_yaml_file, yaml_dump
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Sequence
 
     from dfe_engine.gitcrud.routing import WriteOutcome
     from dfe_engine.hunts.deploy_repo import DeployRepoStore
@@ -110,6 +112,18 @@ class HuntConfigRegistryError(Exception):
 
 class HuntConfigNotFoundError(HuntConfigRegistryError):
     """Hunt config not found in the registry."""
+
+
+class HuntExistsError(HuntConfigRegistryError):
+    """A new hunt's name is taken.
+
+    Attributes:
+        branch: The review branch that holds it, None when it is on main.
+    """
+
+    def __init__(self, name: str, branch: str | None = None) -> None:
+        super().__init__(f"Hunt '{name}' already exists")
+        self.branch = branch
 
 
 class HuntConfigRegistry:
@@ -198,7 +212,12 @@ class HuntConfigRegistry:
         return self._require_store().get(name)
 
     def _put_raw(
-        self, name: str, doc: dict[str, Any], *, created_by: str | None
+        self,
+        name: str,
+        doc: dict[str, Any],
+        *,
+        created_by: str | None,
+        create_only: bool = False,
     ) -> WriteOutcome | None:
         """Write one hunt doc and log where it landed. Returns the git outcome.
 
@@ -207,11 +226,18 @@ class HuntConfigRegistry:
         write, then a cache refresh, and no routing outcome to report.
         """
         if self._deploy is not None:
-            outcome = self._deploy.put(name, doc, actor=created_by or "engine")
+            try:
+                outcome = self._deploy.put(
+                    name, doc, actor=created_by or "engine", create_only=create_only
+                )
+            except ResourceExistsError as exc:
+                raise HuntExistsError(name, exc.branch) from exc
             logger.info(f"Saved hunt config '{name}' -> deploy repo config/hunts")
             return outcome
 
         store = self._require_store()
+        if create_only and self.name_exists(name):
+            raise HuntExistsError(name)
         yaml_path = contained_yaml_file(self._hunts_directory, name)
         if yaml_path is None:
             raise HuntConfigRegistryError(
@@ -270,14 +296,19 @@ class HuntConfigRegistry:
         config: dict[str, Any],
         *,
         created_by: str | None = None,
+        create_only: bool = False,
     ) -> WriteOutcome | None:
         """Persist one hunt config. Returns the git routing outcome, None off gitops.
 
         A production+team write lands on a review branch rather than the branch the
         runner git-syncs, so the caller has to be able to say so.
+
+        Raises:
+            HuntExistsError: ``create_only``, and the name is taken on main or on an open
+                review branch.
         """
         payload = strip_identity_fields_from_yaml(config)
-        outcome = self._put_raw(name, payload, created_by=created_by)
+        outcome = self._put_raw(name, payload, created_by=created_by, create_only=create_only)
         self._changed(outcome)
         return outcome
 
@@ -402,16 +433,13 @@ class HuntConfigRegistry:
                 cron_exprs = [cron]
             else:
                 cron_exprs = list(cron) if cron else []
-            rule_names = [
-                r.get("rule_name", "") for r in config.get("rules", []) if isinstance(r, dict)
-            ]
             results.append(
                 {
                     "name": name,
                     "display_name": resolve_display_name(config, name),
                     "customers": config.get("customers", []),
                     "cron": cron_exprs[0] if len(cron_exprs) == 1 else cron_exprs,
-                    "rules": rule_names,
+                    "rules": [entry["rule_name"] for entry in rule_entries(config.get("rules"))],
                     "source_table": config.get("global_source_table_name", ""),
                     "target_table": config.get("global_target_table_name", ""),
                     "enabled": config.get("enabled", True),
@@ -422,6 +450,29 @@ class HuntConfigRegistry:
     def hunt_names_referencing_rule(self, rule_name: str) -> list[str]:
         """Hunt config file stems whose ``rules`` list includes ``rule_name``."""
         return [row["name"] for row in self.list_hunts() if rule_name in (row.get("rules") or [])]
+
+    def rule_names_in_review(self, parts: Sequence[str]) -> set[str]:
+        """The rules that hunts waiting for review would run.
+
+        Args:
+            parts: Only a hunt whose file holds one of these, in any case, is looked at.
+
+        Raises:
+            GitopsRemoteError: The deploy repo's review branches could not be fetched.
+        """
+        deploy = self._deploy
+        if deploy is None or not deploy.holds_for_review:
+            return set()
+
+        def names_one(_hunt: str, read: Callable[[], str]) -> bool:
+            text = read().casefold()
+            return any(part in text for part in parts)
+
+        return {
+            entry["rule_name"]
+            for hunt in deploy.pending(holds=names_one)
+            for entry in rule_entries(hunt.doc.get("rules"))
+        }
 
     def hunt_names_referencing_destination(self, destination_name: str) -> list[str]:
         """Hunt configs whose ``alerts.destinations`` includes ``destination_name``."""

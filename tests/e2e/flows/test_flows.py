@@ -276,6 +276,21 @@ def flow_sources(engine: FlowEngine, e2e, ch_client):
             print(f"could not drop {e2e.ch_db}.{name}: {exc}")
 
 
+def test_argo_cds_state_reaches_the_receivers_status(engine: FlowEngine) -> None:
+    """The refresh after a push finds an Application the way this status read does.
+
+    An engine that finds none leaves a push to wait for Argo CD to notice it, and a
+    routing case only shows that by running its deadline out.
+    """
+    receiver = f"/apps/dfe-receiver/{_receiver_instance(engine)}"
+    if engine.json("GET", f"{receiver}/scaling")["deploy_target"] != "kubernetes":
+        pytest.skip(f"{shapes.EXPECTED_SKIP} Argo CD runs only on Kubernetes")
+
+    status = engine.json("GET", f"{receiver}/status")
+
+    assert status["sync"] is not None, "the engine found no Argo CD Application for the receiver"
+
+
 class TestFlows:
     """One shape, one transport, end to end."""
 
@@ -445,8 +460,15 @@ class TestFlows:
                 f"{shapes.EXPECTED_SKIP} the engine's installed catalogue holds no entry "
                 f"arriving by {intake!r}, so there is none to compile"
             )
-        # A variant the deployed transform's contract does not list is refused, so it is never picked.
-        usable = [row for row in items if row.get("availability") != "missing_variant"]
+        # This shape runs a transform, so an entry with none is never picked. Nor is a variant
+        # the deployed transform's contract does not list, which is refused.
+        usable = [
+            row
+            for row in items
+            if row.get("engine")
+            and row.get("runnable") is not False
+            and row.get("availability") != "missing_variant"
+        ]
         assert usable, (
             f"the deployed transform ships none of the {len(items)} catalogue entries "
             f"arriving by {intake!r}"

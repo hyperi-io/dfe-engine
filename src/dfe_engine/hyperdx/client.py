@@ -16,8 +16,6 @@ create/delete endpoints. The surface this client reaches is::
 
     GET  /team                    the caller's team (JIT-creates the default team)
     POST /team/invitation         invite an email to the caller's team
-    GET/POST /sources             telemetry sources on the caller's team
-    PUT/DELETE /sources/:id
 
 A team's ClickHouse CONNECTION is deliberately absent: the fork creates exactly
 one per team from the per-org material ``GET /api/v1/hyperdx/connection`` serves
@@ -91,9 +89,11 @@ class HyperDXClient:
         api_key: str = "",
         token_provider: Callable[[], str] | None = None,
         tls: OutboundTls = OutboundTls(),
+        ca_cert: str | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._tls = tls
+        self._ca_cert = ca_cert
         self._api_key = api_key
         # Engine-minted machine JWT supplier. Wins over any static api_key.
         self._token_provider = token_provider
@@ -142,25 +142,6 @@ class HyperDXClient:
     # Sources (fork SourceSchema: kind-discriminated union, passed through)
     # ------------------------------------------------------------------
 
-    async def list_sources(self) -> list[dict[str, Any]] | None:
-        """List the caller's team sources, or None on failure."""
-        data = await self._request("get", "/sources", op="list_sources")
-        return data if isinstance(data, list) else None
-
-    async def delete_source(self, source_id: str) -> bool:
-        """Delete a source from the caller's team.
-
-        Returns:
-            True on success, False on failure.
-        """
-        data = await self._request(
-            "delete",
-            f"/sources/{source_id}",
-            op="delete_source",
-            source_id=source_id,
-        )
-        return data is not None
-
     # ------------------------------------------------------------------
     # DFE sources (the fork's cross-team fan-out, not the team-scoped surface)
     # ------------------------------------------------------------------
@@ -188,12 +169,15 @@ class HyperDXClient:
         """Remove one DFE source from every team holding it.
 
         Returns:
-            ``{"name", "removed"}`` by team name, or None on failure.
+            ``{"name", "removed"}`` by team name, empty where the fork says for good
+            that it holds no engine source of that name, or None on failure.
         """
         data = await self._request(
             "delete",
             f"/dfe/sources/{name}",
             op="delete_dfe_source",
+            # 400 is a name its routes reject and 409 one that is not the engine's, so a repeat is refused too.
+            nothing_held_on=(400, 409),
             source=name,
         )
         return data if isinstance(data, dict) else None
@@ -214,13 +198,15 @@ class HyperDXClient:
         *,
         json_body: dict[str, Any] | None = None,
         op: str,
+        nothing_held_on: tuple[int, ...] = (),
         **log_fields: object,
     ) -> Any | None:
         """One non-fatal HTTP round trip, or None when it fails.
 
         Only a failure that says HyperDX is unreachable (see ``_is_unreachable``) counts
         against the breaker. A 4xx, an unreadable body or a token the engine could not
-        mint fails the one call and leaves the breaker closed.
+        mint fails the one call and leaves the breaker closed. A status in
+        ``nothing_held_on`` is logged and answered as an empty result, not None.
         """
         if not self._breaker.try_acquire_probe():
             logger.warning("HyperDX unreachable, skipping call", op=op, **log_fields)
@@ -234,6 +220,7 @@ class HyperDXClient:
                 base_url=self._base_url,
                 timeout=_TIMEOUT_SECONDS,
                 retries=_RETRIES,
+                cafile=self._ca_cert,
                 **self._tls.http_kwargs(self._base_url),
             ) as client:
                 verb = getattr(client, method)
@@ -253,6 +240,8 @@ class HyperDXClient:
             logger.warning(
                 "HyperDX call failed (non-fatal)", op=op, **describe_http_error(exc), **log_fields
             )
+            if isinstance(exc, httpx.HTTPStatusError):
+                return {} if exc.response.status_code in nothing_held_on else None
             return None
         except BaseException:
             # A cancelled probe never reports, and a HALF_OPEN breaker rejects every call

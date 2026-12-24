@@ -26,8 +26,13 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
-from dfe_engine.gitops.repo import GitopsHeadMovedError, GitopsRepo, PublishResult
-from dfe_engine.yaml_utils import yaml_dump_string, yaml_load, yaml_load_string
+from dfe_engine.gitops.repo import (
+    GitopsFileExistsError,
+    GitopsHeadMovedError,
+    GitopsRepo,
+    PublishResult,
+)
+from dfe_engine.yaml_utils import yaml_dump_string, yaml_load_scoped, yaml_load_string
 
 from .commit_policy import validate_name, validate_resource_path, with_actor
 from .registry import ResourceClass, ResourceClassRegistry, default_registry
@@ -46,6 +51,20 @@ class ResourceNotFoundError(FileNotFoundError):
 
 class UnsafePathError(ValueError):
     """Raised when a bundle payload path would escape the resource's directory."""
+
+
+class ResourceExistsError(Exception):
+    """A create-only write found the resource there.
+
+    Attributes:
+        name: The resource.
+        branch: The review branch that holds it, None when it is on main.
+    """
+
+    def __init__(self, cls_name: str, name: str, branch: str | None = None) -> None:
+        super().__init__(f"{cls_name}/{name} already exists")
+        self.name = name
+        self.branch = branch
 
 
 class ConcurrencyConflictError(Exception):
@@ -332,7 +351,7 @@ class GitCrud:
         f = self._file(cls, name)
         if not self._readable(f):
             raise ResourceNotFoundError(self._rel(cls, name))
-        return yaml_load(f) or {}
+        return yaml_load_scoped(f) or {}
 
     def get_remote(self, cls_name: str, name: str) -> dict:
         """Read a resource's YAML doc as the REMOTE deploy repo holds it right now.
@@ -416,6 +435,7 @@ class GitCrud:
         base_revision: str | None,
         branch: str,
         deletions: builtins.list[str] | None = None,
+        create_only: bool = False,
     ) -> PublishResult:
         """Publish one resource's write, conditional on base_revision through the push.
 
@@ -424,6 +444,7 @@ class GitCrud:
 
         Raises:
             ConcurrencyConflictError: The head moved off base_revision.
+            ResourceExistsError: ``create_only``, and the resource is there.
         """
         pending = _BATCH_CONDITIONAL.get()
         if base_revision is not None and pending is not None:
@@ -435,9 +456,12 @@ class GitCrud:
                 deletions=deletions,
                 branch=branch or None,
                 expected_head=base_revision,
+                create_only=create_only,
             )
         except GitopsHeadMovedError as exc:
             raise self._conflict(cls_name, name) from exc
+        except GitopsFileExistsError as exc:
+            raise ResourceExistsError(cls_name, name, exc.branch) from exc
 
     def put(
         self,
@@ -448,11 +472,18 @@ class GitCrud:
         message: str | None = None,
         base_revision: str | None = None,
         branch: str = "",
+        *,
+        create_only: bool = False,
     ) -> PublishResult:
         """Write a whole doc and commit. If base_revision is given, enforce it.
 
         ``branch`` (non-empty) routes the commit to a review branch instead of the
         tracked branch -- the PR path the routing layer uses for production+team.
+        ``create_only`` refuses to write over a resource (GitopsRepo.publish).
+
+        Raises:
+            ConcurrencyConflictError: The head moved off base_revision.
+            ResourceExistsError: ``create_only``, and the resource is there.
         """
         cls = self._cls(cls_name)
         msg = with_actor(message or f"{cls.name}({name}): update by {actor}", actor)
@@ -464,6 +495,7 @@ class GitCrud:
             msg,
             base_revision=base_revision,
             branch=branch,
+            create_only=create_only,
         )
 
     def put_many(

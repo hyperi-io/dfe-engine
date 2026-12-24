@@ -7,9 +7,8 @@ contract the server does not implement. The workflow triggers on CHANGES to the
 file, so a spec that is never regenerated never fires the sync either: the drift
 is silent at both ends.
 
-``dfe-api`` is NOT a consumer: it builds its command tree from
-``create_app().openapi()`` live, so it is immune to this file going stale
-(``dfe_engine/cli/auto/app.py``). dfe-ui is the one that inherits the drift.
+The ``dfe`` CLI builds its command tree from the same file
+(``dfe_engine/cli/auto/app.py``), so an operation missing here has no command.
 
 ``info.version`` is dropped from the STRUCTURAL comparison deliberately. It comes
 from package metadata, which is the release version in a built artefact and
@@ -66,15 +65,20 @@ def _drop_version(spec: dict) -> dict:
 
 
 @pytest.fixture
-def generated(monkeypatch) -> dict:
-    """The spec the app produces now, built exactly as generate.py builds it."""
+def generated_app(monkeypatch):
+    """The app the spec comes from, built exactly as generate.py builds it."""
     monkeypatch.setenv("DFE_ENGINE_ENV", "dev")
     settings = load_settings().model_copy(
         update={"e2e_server": False, "sigma": SigmaSettings(enabled=True)}
     )
-    app = create_app(settings=settings)
-    app.openapi_schema = None
-    return app.openapi()
+    return create_app(settings=settings)
+
+
+@pytest.fixture
+def generated(generated_app) -> dict:
+    """The spec the app produces now."""
+    generated_app.openapi_schema = None
+    return generated_app.openapi()
 
 
 @pytest.fixture
@@ -183,11 +187,14 @@ def test_source_writes_say_why_they_accept_a_pin_the_import_refuses(committed, p
     assert "an exported bundle brings every schema it pins" in " ".join(description.split())
 
 
-def test_committed_route_map_matches_the_app(generated, route_map):
+def test_committed_route_map_matches_the_app(generated_app, generated, route_map):
     """``docs/reference/api-route-map.md`` is generated: a route or plan change needs a regenerate."""
     on_disk = route_map.MAP_FILE.read_text(encoding="utf-8")
+    unlisted = route_map.unlisted_operations(generated_app, generated)
 
-    assert on_disk == route_map.build(generated), f"api-route-map.md is stale -- {REGENERATE}"
+    assert on_disk == route_map.build(generated, unlisted), (
+        f"api-route-map.md is stale -- {REGENERATE}"
+    )
 
 
 def test_committed_e2e_spec_matches_its_builder():

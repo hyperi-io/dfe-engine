@@ -46,6 +46,7 @@ from dfe_engine.gitcrud.engine import ConcurrencyConflictError, ResourceNotFound
 from dfe_engine.gitcrud.routing import (
     ReviewRequiredError,
     WriteOutcome,
+    landed_on,
     pr_branch_name,
     route_write,
 )
@@ -336,8 +337,9 @@ def _route(
             request_id=request_id,
         )
     except ReviewRequiredError:
-        branch = pr_branch_name(_RBAC_CLASS, resource, request_id)
-        res = write(branch)
+        asked = pr_branch_name(_RBAC_CLASS, resource, request_id)
+        res = write(asked)
+        branch = landed_on(res, asked)
         logger.warning(
             "REVIEW REQUIRED: account change committed to a branch; no forge to open a PR",
             actor=actor,

@@ -7,20 +7,34 @@ import types
 
 import pytest
 
+from dfe_engine.hunts import where_text
 from dfe_engine.hunts.rule_creation_service import (
-    AIAnalysisStub,
     CostEstimate,
     RuleCreateRequest,
     RuleCreationService,
     _mask_quoted,
 )
 from dfe_engine.hunts.rule_guard import VolumeBand
+from dfe_engine.hunts.rule_rewriter import RuleRewriter
 from dfe_engine.settings import DetectionGuardSettings, HuntsSettings
+from tests.support.caller_conditions import ACCEPTED, REFUSED
 
 
 @pytest.fixture
 def service():
     return RuleCreationService()
+
+
+@pytest.mark.parametrize("where", REFUSED.values(), ids=list(REFUSED))
+def test_a_stored_condition_clickhouse_could_read_differently_is_refused(service, where):
+    [error] = service.condition_errors(where)
+
+    assert error.message.startswith("A rule's detection condition ")
+
+
+@pytest.mark.parametrize("where", ACCEPTED.values(), ids=list(ACCEPTED))
+def test_a_stored_condition_read_one_way_passes(service, where):
+    assert service.condition_errors(where) == []
 
 
 # -- RuleCreateRequest model ---------------------------------
@@ -337,11 +351,17 @@ class TestSqlValidation:
         errors = service.validate_sql("SELECT count() FROM logs WHERE x = 1))")
         assert any("parenthesis" in e.message.lower() for e in errors)
 
-    def test_reject_garbage_that_passes_the_keyword_checks(self, service):
+    @pytest.mark.parametrize(
+        ("sql", "message"),
+        [
+            ("SELECT 1 SELECT 1 FROM dfe.main LIMIT 1", "parse"),
+            ("SELECT 1SELECT 1 FROM dfe.main LIMIT 1", "put a space after a number"),
+        ],
+    )
+    def test_reject_garbage_that_passes_the_keyword_checks(self, service, sql, message):
         # SELECT and FROM both present, still not SQL.
-        errors = service.validate_sql("SELECT 1SELECT 1 FROM dfe.main LIMIT 1")
-        assert errors, "a query that does not parse must not validate"
-        assert any("parse" in e.message.lower() for e in errors)
+        errors = service.validate_sql(sql)
+        assert any(message in e.message.lower() for e in errors)
 
     def test_reject_two_statements(self, service):
         errors = service.validate_sql("SELECT 1 FROM logs; SELECT 2 FROM logs")
@@ -572,51 +592,6 @@ class TestVolumePreview:
         assert ce.band == VolumeBand.UNMEASURED
 
 
-# -- AI analysis stub ----------------------------------------
-
-
-class TestAIAnalysisStub:
-    """Test AI context generation."""
-
-    def test_stub_populated(self, service):
-        result = service.create_rule(
-            RuleCreateRequest(
-                name="AI Test",
-                user_sql="SELECT * FROM db.tbl WHERE severity = 'high'",
-            ),
-            rule_id="ai1",
-        )
-        assert result.ai_context is not None
-        assert result.ai_context.rule_id == "ai1"
-        assert "severity" in result.ai_context.where_clause
-        assert result.ai_context.source_table == "tbl"
-        assert result.ai_context.source_db == "db"
-
-    def test_stub_without_sql(self, service):
-        result = service.create_rule(
-            RuleCreateRequest(
-                name="CEL Only",
-                cel_filter='x == "y"',
-            ),
-            rule_id="ai2",
-        )
-        assert result.ai_context is not None
-        assert result.ai_context.rule_id == "ai2"
-        assert result.ai_context.original_sql == ""
-
-    def test_stub_model_structure(self):
-        stub = AIAnalysisStub(
-            rule_id="test",
-            original_sql="SELECT 1",
-            clean_sql="SELECT 1",
-            where_clause="x = 1",
-            source_table="logs",
-            cost_estimate=CostEstimate(window_minutes=10),
-        )
-        assert stub.cost_estimate is not None
-        assert stub.cost_estimate.window_minutes == 10
-
-
 # -- Sanitize summary ---------------------------------------
 
 
@@ -746,15 +721,18 @@ class _PlanClient:
     def __init__(self, plan_error: Exception | None = None) -> None:
         self.plan_error = plan_error
         self.sent: list[str] = []
+        self.settings: list[dict | None] = []
 
-    def command(self, cmd: str, *args, **kwargs) -> str:
+    def command(self, cmd: str, *args, settings=None, **kwargs) -> str:
         self.sent.append(cmd)
+        self.settings.append(settings)
         if cmd.startswith("EXPLAIN PLAN") and self.plan_error is not None:
             raise self.plan_error
         return ""
 
-    def query(self, *args, **kwargs):
-        return types.SimpleNamespace(result_rows=[(2000, 5)])
+    def query(self, query: str, *args, **kwargs):
+        row = (["a"],) if "distinctJSONPaths" in query else (2000, 5)
+        return types.SimpleNamespace(result_rows=[row])
 
 
 _UNKNOWN_COLUMN = Exception(
@@ -807,3 +785,59 @@ class TestPlanCheck:
 
         [plan] = [c for c in client.sent if c.startswith("EXPLAIN PLAN")]
         assert plan == "EXPLAIN PLAN SELECT 1 FROM `dfe`.`events` WHERE host = 'a'"
+        assert client.settings == [None, {"use_skip_indexes": 0}]
+
+
+class TestOneReadOfTheCondition:
+    """A long condition costs a large share of a second to read, so a request reads it once."""
+
+    @pytest.mark.parametrize(
+        ("fields", "wheres"),
+        [
+            pytest.param({}, ["_json.a = 'x'"], id="search"),
+            pytest.param({"source_type": "raw"}, ["_json.a = 'x'"], id="raw"),
+            pytest.param(
+                {"cel_filter": "b == 'y'"},
+                ["_json.a = 'x'", "(_json.a = 'x') AND (b = 'y')"],
+                id="a CEL filter makes another condition",
+            ),
+        ],
+    )
+    def test_every_check_shares_it(self, monkeypatch, fields, wheres):
+        read: list[str] = []
+        tokenize = where_text.tokenize
+
+        def counted(sql, *, subject):
+            read.append(sql)
+            return tokenize(sql, subject=subject)
+
+        class Rewriter(RuleRewriter):
+            parses = 0
+
+            def parse_user_sql(self, sql):
+                Rewriter.parses += 1
+                return super().parse_user_sql(sql)
+
+        monkeypatch.setattr(where_text, "tokenize", counted)
+        sql = "SELECT * FROM dfe.events WHERE _json.a = 'x'"
+        request = RuleCreateRequest.model_validate(
+            {
+                "name": "Once",
+                "user_sql": sql,
+                "source": "events",
+                "source_type": "hyperdx",
+                **fields,
+            }
+        )
+        service = RuleCreationService(
+            ch_client=_PlanClient(),
+            rewriter=Rewriter(),
+            data_database="dfe",
+            is_source=lambda _name: True,
+        )
+
+        result = service.create_rule(request, "once")
+
+        assert result.sql_errors == []
+        assert Rewriter.parses == 1
+        assert read == [sql, *wheres]

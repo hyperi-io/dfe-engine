@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Any, assert_never
 from scalo.logger import logger
 from scalo.secrets import SecretsError, SecretsManager
 
+from dfe_engine.kube_health import kube_health
 from dfe_engine.orgs.ingest_credentials import (
     BEARER_LISTENERS,
     SYNTHETIC_DATA_CREDENTIAL,
@@ -219,11 +220,14 @@ def mirror_bearer_tokens(entries: dict[str, str], mirror: SecretsManager) -> lis
         SecretsError: The Secret does not exist, the engine may not read or update it,
             or the API server could not be reached.
     """
-    written = [
-        listener
-        for listener, content in entries.items()
-        if mirror_put(mirror, listener, content.encode("utf-8"))
-    ]
+    if not entries:
+        return []
+    with kube_health().calling("bearer_token_mirror"):
+        written = [
+            listener
+            for listener, content in entries.items()
+            if mirror_put(mirror, listener, content.encode("utf-8"))
+        ]
     if written:
         logger.info("receiver bearer tokens written to the mirror Secret", listeners=written)
     return written

@@ -114,7 +114,7 @@ except ImportError:
 # them. Integration tests hit a READY CH (first attempt succeeds, no retry), so
 # the budget is irrelevant there too.
 try:
-    from dfe_engine.settings import ClickHouseResilienceSettings
+    from dfe_engine.settings import ClickHouseResilienceSettings, ClickHouseSettings
 
     for _ch_field, _ch_val in (
         ("budget_seconds", 0.05),
@@ -124,6 +124,9 @@ try:
     ):
         ClickHouseResilienceSettings.model_fields[_ch_field].default = _ch_val
     ClickHouseResilienceSettings.model_rebuild(force=True)
+    # A hunt save waits this one out, and three saves outlast the schedule's 15 s retry.
+    ClickHouseSettings.model_fields["interactive_budget_seconds"].default = 0.05
+    ClickHouseSettings.model_rebuild(force=True)
 except Exception:  # never let a settings refactor break test collection
     pass
 

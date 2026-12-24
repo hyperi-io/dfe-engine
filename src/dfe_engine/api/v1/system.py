@@ -61,7 +61,6 @@ from dfe_engine.appmgmt import DeployTarget, appconfig, routing
 from dfe_engine.auth.audit import audit_org_change, audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.auth.reauth import grant_target
-from dfe_engine.git_identity import git_author
 from dfe_engine.gitcrud import GitCrud
 from dfe_engine.gitcrud.retention import (
     MAX_DEFAULT_TTL_DAYS,
@@ -79,6 +78,7 @@ from dfe_engine.gitcrud.table_defaults import (
 )
 from dfe_engine.gitcrud.table_defaults import resolve as resolve_defaults
 from dfe_engine.gitops.pins import UI_COMPONENT, component_overrides, load_pins, stack_version
+from dfe_engine.kube_health import kube_health
 from dfe_engine.orgs.home import HomeOrgStore
 from dfe_engine.schema.applier import LiveTable, SchemaApplyError, live_tables
 from dfe_engine.schema.core_schema import landing_table_name
@@ -256,7 +256,7 @@ class DeploymentResponse(BaseModel):
 
     profile: str = Field(
         description=(
-            "The tier this deployment was stood up as (DFE_ENGINE_PROFILE). Empty means "
+            "The tier this deployment was stood up as (DFE_ENGINE_DEPLOYMENT_PROFILE). Empty means "
             "the deployer named none, and every optional app is then reported as "
             "offered rather than hidden."
         )
@@ -305,23 +305,30 @@ class DeploymentResponse(BaseModel):
 
 
 class DegradedCondition(BaseModel):
-    """One condition the engine keeps serving through, with the old content in place."""
+    """One condition the engine keeps serving through."""
 
-    kind: Literal["yaml_write"] = Field(
-        description="yaml_write: a write was refused and its target kept the content it had."
-    )
-    target: str = Field(
-        description="The file path, or deploy-repo:<path> for a file in the deploy repo."
-    )
-    reason: Literal["dump", "verify"] = Field(
+    kind: Literal["yaml_write", "kubernetes_api"] = Field(
         description=(
-            "dump: turning the data into YAML failed. verify: the YAML produced does "
-            "not read back as the data."
+            "yaml_write: a write was refused and its target kept the content it had. "
+            "kubernetes_api: the last Kubernetes API call for the target failed."
         )
     )
-    error: str = Field(description="The exception type behind the refusal.")
+    target: str = Field(
+        description=(
+            "For yaml_write the file path, or deploy-repo:<path> for a file in the deploy "
+            "repo. For kubernetes_api what the call was for: bearer_token_mirror, "
+            "alert_destination_mirror or argo_applications."
+        )
+    )
+    reason: Literal["dump", "verify", "call_failed"] = Field(
+        description=(
+            "dump: turning the data into YAML failed. verify: the YAML produced does "
+            "not read back as the data. call_failed: the API did not answer, or refused."
+        )
+    )
+    error: str = Field(description="The exception type behind the condition.")
     since: str = Field(
-        description="RFC 3339 time of the first refusal since the target last wrote cleanly."
+        description="RFC 3339 time of the first failure since the target last succeeded."
     )
 
 
@@ -333,7 +340,7 @@ class SystemStatusResponse(BaseModel):
     )
     degraded: list[DegradedCondition] = Field(
         default_factory=list,
-        description="Each condition, cleared when its target next writes cleanly.",
+        description="Each condition, cleared when its target next succeeds.",
     )
 
 
@@ -486,7 +493,8 @@ async def get_system_status(user: CurrentUser) -> SystemStatusResponse:
     """Conditions that leave the engine degraded while it keeps serving.
 
     A refused YAML write keeps the old file or the old deploy-repo content, so reads
-    stay correct and readiness is not failed. This is where the refusal shows.
+    stay correct. A failed Kubernetes API call stops one feature, such as a revoked
+    ingest token reaching the receiver. Neither fails readiness, so both show here.
     """
     degraded = [
         DegradedCondition(
@@ -497,6 +505,16 @@ async def get_system_status(user: CurrentUser) -> SystemStatusResponse:
             since=entry.since,
         )
         for entry in write_health().degraded()
+    ]
+    degraded += [
+        DegradedCondition(
+            kind="kubernetes_api",
+            target=entry.use,
+            reason="call_failed",
+            error=entry.error,
+            since=entry.since,
+        )
+        for entry in kube_health().broken()
     ]
     return SystemStatusResponse(status="degraded" if degraded else "ok", degraded=degraded)
 
@@ -1139,7 +1157,6 @@ def apply_defaults(
     held: list[str] = []
     saved: list[Source] = []
     review = ReviewRouting()
-    author = git_author(user)
     for source in loaded:
         pin = ApplyDefaultsPin(source=source.source, version=source.current)
         pinned = pin_table_defaults(
@@ -1156,7 +1173,7 @@ def apply_defaults(
         one = ReviewRouting()
         stored = registry.save_source(
             pinned,
-            created_by=author,
+            created_by=user.user_id,
             description=f"source: apply table defaults to {source.source}",
             routing=one,
         )
@@ -1404,11 +1421,12 @@ def clickhouse_cloud_start(user: CurrentUser, settings: Settings):
     cloud = settings.clickhouse.cloud
     if not cloud.configured:
         raise ProblemError(503, "ClickHouse Cloud is not configured", code="not_configured")
-    logger.info("CH Cloud start requested via API", actor=getattr(user, "username", "?"))
+    logger.info("CH Cloud start requested via API", actor=user.user_id)
     try:
         st = CloudService(cloud).start()
     except CloudServiceError as exc:
         raise _cloud_error(exc) from exc
+    audit_resource_change(user.user_id, "clickhouse_cloud", st.name, "started", {"state": st.state})
     return CloudServiceStateResponse(
         configured=True, id=st.id, name=st.name, state=st.state, is_running=st.is_running
     )
@@ -1426,11 +1444,12 @@ def clickhouse_cloud_stop(user: CurrentUser, settings: Settings):
     cloud = settings.clickhouse.cloud
     if not cloud.configured:
         raise ProblemError(503, "ClickHouse Cloud is not configured", code="not_configured")
-    logger.info("CH Cloud stop requested via API", actor=getattr(user, "username", "?"))
+    logger.info("CH Cloud stop requested via API", actor=user.user_id)
     try:
         st = CloudService(cloud).stop()
     except CloudServiceError as exc:
         raise _cloud_error(exc) from exc
+    audit_resource_change(user.user_id, "clickhouse_cloud", st.name, "stopped", {"state": st.state})
     return CloudServiceStateResponse(
         configured=True, id=st.id, name=st.name, state=st.state, is_running=st.is_running
     )

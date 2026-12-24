@@ -186,7 +186,8 @@ def test_a_rule_made_from_a_long_saved_search_name_is_one_a_hunt_can_reference(
     }
 
     first = client.post("/api/v1/rules/from-hyperdx", json=body, headers=admin_headers)
-    second = client.post("/api/v1/rules/from-hyperdx", json=body, headers=admin_headers)
+    other = {**body, "severity": "low"}
+    second = client.post("/api/v1/rules/from-hyperdx", json=other, headers=admin_headers)
     ids = [first.json()["id"], second.json()["id"]]
     hunt = client.post(
         "/api/v1/hunts",

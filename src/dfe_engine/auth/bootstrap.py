@@ -61,7 +61,6 @@ from dfe_engine.auth.groups import (
 )
 from dfe_engine.auth.role_store import RoleStore
 from dfe_engine.auth.roles import RoleConfig
-from dfe_engine.git_identity import DEFAULT_FALLBACK_DOMAIN
 from dfe_engine.settings import is_dev_posture
 
 if TYPE_CHECKING:
@@ -76,6 +75,8 @@ _DEFAULT_PASSWORD = "changeme"  # noqa: S105, RUF100 - dev placeholder
 MIN_ADMIN_PASSWORD_LENGTH = 12
 # Group the local admin belongs to.
 _ADMIN_GROUP = "dfe-admins"
+# Email domain of a seeded account that has no address of its own.
+_FALLBACK_EMAIL_DOMAIN = "dfe.local"
 
 
 class DefaultCredentialsError(RuntimeError):
@@ -100,12 +101,12 @@ def seeded_account_email(username: str, recovery_email: str = "") -> str:
     """
     if recovery_email.strip():
         return recovery_email.strip()
-    return f"{username}@{DEFAULT_FALLBACK_DOMAIN}"
+    return f"{username}@{_FALLBACK_EMAIL_DOMAIN}"
 
 
 def _is_synthetic_fallback_email(email: str, username: str) -> bool:
     """True when *email* is the placeholder ``{username}@dfe.local``."""
-    return email == f"{username}@{DEFAULT_FALLBACK_DOMAIN}"
+    return email == f"{username}@{_FALLBACK_EMAIL_DOMAIN}"
 
 
 def admin_account_password(override: str = "") -> str:

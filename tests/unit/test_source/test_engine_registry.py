@@ -12,6 +12,7 @@ from dfe_engine.source.engine_registry import (
     EngineRegistryError,
     InvalidEngineError,
 )
+from dfe_engine.source.models import SourceSchema
 
 
 @pytest.fixture
@@ -30,6 +31,30 @@ class TestValidate:
 
     def test_whitespace_before_paren_ok(self, registry):
         registry.validate("ReplacingMergeTree (ver)")
+
+    @pytest.mark.parametrize(
+        "engine",
+        [
+            "ReplacingMergeTree(ver; SELECT 1)",
+            "ReplacingMergeTree(ver) ORDER BY tuple()",
+            "ReplacingMergeTree(ver -- )",
+            "ReplacingMergeTree(ver",
+            "MergeTree('/tables/a', 'one')",
+            "ReplacingMergeTree('/tables/a', 'one', ver)",
+            "ReplacingMergeTree('ver')",
+            "SummingMergeTree(1)",
+            "GraphiteMergeTree('/tables/a', 'one', 'graphite_rollup')",
+            "GraphiteMergeTree('/tables/{shard}')",
+        ],
+    )
+    def test_text_beyond_one_engine_is_refused_when_a_stored_source_loads(self, registry, engine):
+        with pytest.raises(InvalidEngineError, match="The engine"):
+            registry.validate(engine)
+        with pytest.raises(ValueError, match="The engine"):
+            SourceSchema(engine=engine)
+
+    def test_a_graphite_engine_names_its_config_section(self, registry):
+        registry.validate("GraphiteMergeTree('graphite_rollup')")
 
     def test_unknown_variant_rejected(self, registry):
         with pytest.raises(InvalidEngineError, match="Invalid engine"):

@@ -1,10 +1,16 @@
 """Tests for the rules router -- RuleCreationService create + validate + CRUD."""
 
-import pytest
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
-from dfe_engine.api.deps import get_rule_registry
+import pytest
+from common.hunt_files import plant_hunt
+
+from dfe_engine.api.deps import get_hunt_config_registry, get_rule_registry
 from dfe_engine.clickhouse.statements import CLICKHOUSE_DEFAULT_MAX_QUERY_SIZE
+from dfe_engine.hunts.rule_creation_service import RuleCreationService
 from dfe_engine.hunts.rule_model import Rule
+from tests.support.held_callers import caller_in_group, define_role
 
 pytestmark = pytest.mark.usefixtures("rule_sources")
 
@@ -635,7 +641,8 @@ class TestRulesFromHyperdx:
     def test_from_hyperdx_dedupes_id(self, client, admin_headers):
         body = {"raw_sql": self._RAW_SQL, "saved_search_name": "Repeat Search"}
         first = client.post("/api/v1/rules/from-hyperdx", json=body, headers=admin_headers)
-        second = client.post("/api/v1/rules/from-hyperdx", json=body, headers=admin_headers)
+        other = {**body, "severity": "low"}
+        second = client.post("/api/v1/rules/from-hyperdx", json=other, headers=admin_headers)
         assert first.status_code == 201
         assert second.status_code == 201
         assert first.json()["id"] == "repeat-search"
@@ -688,6 +695,274 @@ class TestRulesFromHyperdx:
         assert resp.json()["code"] == "validation_error"
 
 
+_SEARCH_WINDOW = (
+    "SELECT _timestamp,_json FROM {table} WHERE (_timestamp >= "
+    "fromUnixTimestamp64Milli({start}) AND _timestamp <= fromUnixTimestamp64Milli({end})) AND "
+    "({where}) ORDER BY _timestamp DESC LIMIT 200"
+)
+# Quotes, escapes and a long list, which the stored YAML has to give back character for character.
+_AWKWARD_WHERE = (
+    "match(toString(_json), '(^|[^0-9a-z])(10\\\\.0|\\\\t: #)') OR host = 'it''s  \"a\" ' OR ip IN ("
+    + ", ".join(f"'198.51.100.{n}'" for n in range(200))
+    + ")"
+)
+
+
+def _search(
+    start: int = 1, where: str = "severity = 'high'", table: str = "dfe.events", **fields
+) -> dict:
+    """The body a Search view sends, whose time window moves with every try."""
+    sql = _SEARCH_WINDOW.format(table=table, start=start, end=start + 900, where=where)
+    return {"raw_sql": sql, "saved_search_name": "Slow Search", **fields}
+
+
+class TestARepeatedCreateFromSearch:
+    """Sending a create again returns the rule the first one stored."""
+
+    _PATH = "/api/v1/rules/from-hyperdx"
+
+    def _create(self, caller, body, headers=None) -> dict:
+        resp = caller.post(self._PATH, json=body, headers=headers)
+        assert resp.status_code == 201, resp.text
+        return resp.json()
+
+    @staticmethod
+    def _files() -> list[str]:
+        return sorted(path.name for path in get_rule_registry().directory.glob("*.yaml"))
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            pytest.param({}, id="named"),
+            pytest.param({"saved_search_name": None}, id="no name"),
+            pytest.param({"saved_search_name": "  Padded name "}, id="name with outer spaces"),
+            pytest.param({"where": _AWKWARD_WHERE}, id="long list and escapes"),
+            pytest.param({"where": "user ILIKE '%u1%'"}, id="stored warning"),
+            pytest.param({"source": "events", "hunt_name": "nightly"}, id="source and hunt"),
+        ],
+    )
+    def test_the_same_rule_comes_back_and_one_file_is_left(self, client, admin_headers, fields):
+        first = self._create(client, _search(start=1, **fields), admin_headers)
+        files = self._files()
+        stored = client.get(f"/api/v1/rules/{first['id']}", headers=admin_headers).json()
+
+        again = self._create(client, _search(start=60_000, **fields), admin_headers)
+
+        assert again["id"] == first["id"]
+        assert again["warnings"][:-1] == stored["warnings"]
+        assert "already saved" in again["warnings"][-1]
+        assert "not measured again" in again["warnings"][-1]
+        assert self._files() == files == [f"{first['id']}.yaml"]
+        kept = client.get(f"/api/v1/rules/{first['id']}", headers=admin_headers).json()
+        assert kept == stored
+
+    def test_a_repeat_asks_clickhouse_nothing(self, client, admin_headers, monkeypatch):
+        self._create(client, _search(), admin_headers)
+
+        def unreachable(_self):
+            raise AssertionError("a repeat has nothing to check")
+
+        monkeypatch.setattr(RuleCreationService, "_query_client", unreachable)
+
+        assert self._create(client, _search(start=2), admin_headers)["id"] == "slow-search"
+
+    @pytest.mark.parametrize(
+        "other",
+        [
+            pytest.param({"saved_search_name": "slow search"}, id="name"),
+            pytest.param({"where": "severity = 'low'"}, id="condition"),
+            pytest.param({"severity": "low"}, id="severity"),
+            pytest.param({"hunt_name": "nightly"}, id="hunt"),
+            pytest.param({"table": "dfe.main"}, id="table"),
+            pytest.param({"table": "other.events"}, id="database"),
+        ],
+    )
+    def test_any_difference_makes_a_new_rule(self, client, admin_headers, other):
+        first = self._create(client, _search(), admin_headers)
+
+        second = self._create(client, _search(**other), admin_headers)
+        repeats = [self._create(client, _search(start=9, **f), admin_headers) for f in ({}, other)]
+
+        assert (first["id"], second["id"]) == ("slow-search", "slow-search-2")
+        assert [again["id"] for again in repeats] == ["slow-search", "slow-search-2"]
+        assert self._files() == ["slow-search-2.yaml", "slow-search.yaml"]
+
+    @pytest.mark.parametrize(
+        ("first", "again"), [({}, {"source": "events"}), ({"source": "events"}, {})]
+    )
+    def test_a_source_left_out_is_the_one_its_table_names(
+        self, client, admin_headers, first, again
+    ):
+        self._create(client, _search(**first), admin_headers)
+
+        assert self._create(client, _search(start=2, **again), admin_headers)["id"] == "slow-search"
+
+    def test_a_rule_stored_under_another_source_is_not_a_repeat(self, client, admin_headers):
+        self._create(client, _search(), admin_headers)
+        rules = get_rule_registry()
+        rules.save(rules.get("slow-search").model_copy(update={"source": "cisco-ios"}))
+
+        assert self._create(client, _search(), admin_headers)["id"] == "slow-search-2"
+
+    def test_a_rule_saved_unchanged_in_the_console_is_still_a_repeat(self, client, admin_headers):
+        """The save fills in the source the create left out."""
+        self._create(client, _search(), admin_headers)
+        shown = client.get("/api/v1/rules/slow-search", headers=admin_headers).json()
+        saved = client.put(
+            "/api/v1/rules/slow-search",
+            json={"severity": shown["severity"], "user_sql": shown["original_sql"]},
+            headers=admin_headers,
+        )
+        assert saved.status_code == 200, saved.text
+        assert get_rule_registry().get("slow-search").source == "events"
+
+        assert self._create(client, _search(start=2), admin_headers)["id"] == "slow-search"
+
+    @pytest.mark.parametrize("where", ["1 = 1", "url('http://203.0.113.9/') = 1"])
+    def test_a_stored_rule_refused_today_is_refused_as_validate_does(
+        self, client, admin_headers, where
+    ):
+        self._create(client, _search(), admin_headers)
+        rules = get_rule_registry()
+        rules.save(rules.get("slow-search").model_copy(update={"where_clause": f"({where})"}))
+
+        created, validated = (
+            client.post(path, json=_search(where=where), headers=admin_headers)
+            for path in (self._PATH, f"{self._PATH}/validate")
+        )
+
+        assert created.status_code == 422, created.text
+        assert created.json() == validated.json()
+
+    def test_the_numbered_copy_is_found_past_a_deleted_rule(self, client, admin_headers):
+        self._create(client, _search(), admin_headers)
+        self._create(client, _search(severity="low"), admin_headers)
+        deleted = client.delete("/api/v1/rules/slow-search", headers=admin_headers)
+        assert deleted.status_code == 204
+
+        again = self._create(client, _search(severity="low"), admin_headers)
+
+        assert again["id"] == "slow-search-2"
+
+    def test_a_rule_edited_since_is_not_a_repeat(self, client, admin_headers):
+        self._create(client, _search(), admin_headers)
+        edit = client.put(
+            "/api/v1/rules/slow-search",
+            json={
+                "severity": "medium",
+                "user_sql": "SELECT * FROM dfe.events WHERE severity = 'x'",
+            },
+            headers=admin_headers,
+        )
+        assert edit.status_code == 200, edit.text
+
+        assert self._create(client, _search(), admin_headers)["id"] == "slow-search-2"
+
+    def test_a_refused_search_is_still_refused(self, client, admin_headers):
+        self._create(client, _search(), admin_headers)
+
+        resp = client.post(
+            self._PATH, json=_search(source="never-registered"), headers=admin_headers
+        )
+
+        assert resp.status_code == 422, resp.text
+        assert self._files() == ["slow-search.yaml"]
+
+    def test_two_at_once_make_one_rule(self, client, admin_headers, audit_events):
+        together = threading.Barrier(2)
+
+        def create(start: int) -> dict:
+            together.wait(timeout=10)
+            return self._create(client, _search(start=start), admin_headers)
+
+        with ThreadPoolExecutor(2) as pool:
+            ids = {made["id"] for made in pool.map(create, (1, 2))}
+
+        assert ids == {"slow-search"}
+        assert self._files() == ["slow-search.yaml"]
+        assert len([e for e in audit_events if e.get("change") == "created"]) == 1
+
+    def test_a_caller_who_cannot_read_rules_makes_its_own(
+        self, app, api_settings, client, admin_headers
+    ):
+        self._create(client, _search(), admin_headers)
+        define_role(app, "rule_writer", ["rule:write"], scoped=False)
+        writer = caller_in_group(app, api_settings, "writer", roles=["rule_writer"], org_ids=[])
+        assert writer.get("/api/v1/rules/slow-search").status_code == 403
+
+        assert self._create(writer, _search())["id"] == "slow-search-2"
+
+    @pytest.mark.parametrize(
+        ("customers", "answered"),
+        [
+            pytest.param({"globex": ["t-globex"]}, "slow-search-2", id="another org"),
+            pytest.param(
+                {"acme": ["t-acme"], "globex": ["t-globex"]}, "slow-search-2", id="both orgs"
+            ),
+            pytest.param({"acme": []}, "slow-search-2", id="org ids not stored"),
+            pytest.param(
+                {"acme": ["t-acme"], "globex": []}, "slow-search-2", id="one org's ids not stored"
+            ),
+            pytest.param({"acme": ["t-acme"]}, "slow-search", id="its own org"),
+        ],
+    )
+    @pytest.mark.parametrize("named_by", ["hunt", "rule"])
+    def test_a_rule_run_over_another_org_is_not_shown_to_a_held_caller(
+        self, app, api_settings, client, admin_headers, customers, answered, named_by
+    ):
+        """The hunt lists the rule, or the rule names the hunt as its own."""
+        search = _search(hunt_name="nightly" if named_by == "rule" else None)
+        for org in ("acme", "globex"):
+            app.state.org_registry.create(org, org_ids=[f"t-{org}"])
+        define_role(app, "org_author", ["rule:*"], scoped=True)
+        held = caller_in_group(app, api_settings, "author", roles=["org_author"], org_ids=["acme"])
+        self._create(client, search, admin_headers)
+        plant_hunt(
+            get_hunt_config_registry(),
+            "nightly",
+            ["slow-search" if named_by == "hunt" else "another"],
+            source="dfe.events",
+            customers=customers,
+        )
+
+        assert self._create(held, search)["id"] == answered
+
+
+_NEL = "Slow\x85Search"
+_V1 = {"name": "labelled", "source": "events", "where_clause": "severity = 'high'"}
+_V2 = {"name": "labelled", "where_clause": "severity = 'high'"}
+_NEL_TEST = {"field": "host", "operator": "equals", "value": _NEL}
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "field", "value"),
+    [
+        ("rules/from-hyperdx", _search(), "saved_search_name", _NEL),
+        ("rules/from-hyperdx/validate", _search(), "saved_search_name", _NEL),
+        ("rules/from-hyperdx", _search(), "hunt_name", _NEL),
+        ("rules", _V1, "display_name", _NEL),
+        ("rules", _V1, "hunt_name", _NEL),
+        ("rules", _V1, "cel_filter", f'host == "{_NEL}"'),
+        ("rules", {**_V1, "where_clause": None}, "condition", _NEL_TEST),
+        ("rules", {**_V1, "where_clause": None}, "condition", {"any": [_NEL_TEST]}),
+        ("rules-v2", _V2, "display_name", _NEL),
+        ("rules-v2", _V2, "description", _NEL),
+        ("rules-v2", {**_V2, "where_clause": None}, "cel_filter", f'host == "{_NEL}"'),
+        ("rules-v2/from-hyperdx", _search(), "saved_search_name", _NEL),
+        ("rules-v2/from-hyperdx", _search(), "description", _NEL),
+    ],
+)
+def test_text_a_rule_file_cannot_hold_is_refused_by_field(
+    client, admin_headers, path, body, field, value
+):
+    resp = client.post(f"/api/v1/{path}", json={**body, field: value}, headers=admin_headers)
+
+    assert resp.status_code == 422, resp.text
+    [error] = resp.json()["errors"]
+    assert error["field"] == field
+    assert "U+0085" in error["detail"]
+
+
 def _assert_refused(resp) -> list[dict]:
     """The invalid_sql refusal, returning the SQL errors it carries."""
     assert resp.status_code == 422, resp.text
@@ -728,6 +1003,22 @@ class TestRulesRefuseUncompilable:
         assert "toString(_json.event_type) = 'login_failure'" in rule["where_clause"]
         assert "toString(_json.`user_name`) IN ('root')" in rule["where_clause"]
         assert rule["sql_errors"] == []
+
+    def test_a_substring_warning_stays_on_the_stored_rule(self, client, admin_headers):
+        body = {
+            "raw_sql": "SELECT * FROM default.events WHERE user ILIKE '%u1%'",
+            "saved_search_name": "Loose user",
+        }
+
+        checked = client.post(
+            "/api/v1/rules/from-hyperdx/validate", json=body, headers=admin_headers
+        )
+        created = client.post("/api/v1/rules/from-hyperdx", json=body, headers=admin_headers)
+
+        assert created.status_code == 201, created.text
+        rule = client.get("/api/v1/rules/loose-user", headers=admin_headers).json()
+        for found in (checked.json(), created.json(), rule):
+            assert any("'u1' also matches" in w for w in found["warnings"]), found
 
     @pytest.mark.parametrize(
         ("sql", "bounds"),

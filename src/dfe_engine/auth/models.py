@@ -150,7 +150,7 @@ class AuthContext(BaseModel):
     user_id: str = Field(..., description="User ID")
     email: str | None = Field(
         default=None,
-        description="User email (from OIDC/JWT claim) for git author attribution; "
+        description="User email (from OIDC/JWT claim); "
         "None for local accounts, API keys, and dev mode",
     )
     roles: list[str] = Field(default_factory=list)

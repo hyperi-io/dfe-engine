@@ -105,6 +105,32 @@ class TestWhatAnotherPassCanClear:
         assert (state.state, state.transient) == (STATE_FAILED, True)
         assert schema_ready() is False
 
+    def test_a_topic_the_broker_cannot_hold_yet_runs_again(self, monkeypatch):
+        """A Kafka CA or broker that arrives after startup clears on a later pass, not a restart."""
+
+        def unconfirmed(plan, settings, *, wait_seconds):
+            raise phase.BootstrapTopicError("main_land: broker unreachable")
+
+        real_plan = phase.build_plan
+        monkeypatch.setattr(phase, "_connect", lambda settings, *, wait_seconds: None)
+        monkeypatch.setattr(
+            phase,
+            "build_plan",
+            lambda *, settings, client, **kw: real_plan(settings=settings, client=None),
+        )
+        monkeypatch.setattr(
+            phase, "SchemaLock", lambda *args, **kwargs: type("Lock", (), {"holder": "test"})()
+        )
+        monkeypatch.setattr(phase, "_apply_under_lock", lambda *args, **kwargs: None)
+        monkeypatch.setattr(phase, "apply_topics", unconfirmed)
+        settings = DFESettings(env="dev", clickhouse=ClickHouseSettings(bootstrap_tables=True))
+
+        state = run_bootstrap(settings=settings, wait_seconds=0)
+
+        assert (state.state, state.transient) == (STATE_FAILED, True)
+        assert "main_land" in state.error
+        assert schema_ready() is False
+
     def test_the_pass_records_a_transient_failure(self, monkeypatch):
         def refused(settings, *, wait_seconds):
             raise SchemaApplyError("ClickHouse did not answer") from ConnectionRefusedError(
@@ -119,6 +145,61 @@ class TestWhatAnotherPassCanClear:
         assert (state.state, state.transient) == (STATE_FAILED, True)
         assert "transient" not in state.as_dict()
         assert schema_ready() is False
+
+
+class _Client:
+    def command(self, statement: str) -> str:
+        return "1"
+
+
+class _Manager:
+    def get_clickhouse_client(self) -> _Client:
+        return _Client()
+
+
+class TestConnectWaitsForClickHouse:
+    """The bootstrap rides out a ClickHouse that starts in the same wave, for a bounded window."""
+
+    @staticmethod
+    def _refusing(monkeypatch, *, refusals: int) -> list[int]:
+        from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
+
+        calls: list[int] = []
+
+        def get_instance(*_args, **_kwargs) -> _Manager:
+            calls.append(1)
+            if len(calls) <= refusals:
+                raise ConnectionRefusedError(111, "Connection refused")
+            return _Manager()
+
+        monkeypatch.setattr(ClickHouseManager, "get_instance", get_instance)
+        return calls
+
+    def test_a_clickhouse_that_answers_inside_the_window_is_used(self, monkeypatch):
+        calls = self._refusing(monkeypatch, refusals=1)
+
+        client = phase._connect(DFESettings(env="dev"), wait_seconds=5)
+
+        assert isinstance(client, _Client)
+        assert len(calls) == 2
+
+    def test_a_clickhouse_that_stays_down_fails_the_phase_naming_the_cause(self, monkeypatch):
+        calls = self._refusing(monkeypatch, refusals=99)
+
+        with pytest.raises(SchemaApplyError, match="ClickHouse did not answer") as raised:
+            phase._connect(DFESettings(env="dev"), wait_seconds=1.2)
+
+        assert len(calls) >= 2
+        assert isinstance(raised.value.__cause__, ConnectionRefusedError)
+        assert is_transient_failure(raised.value) is True
+
+    def test_no_window_means_one_try(self, monkeypatch):
+        calls = self._refusing(monkeypatch, refusals=99)
+
+        with pytest.raises(SchemaApplyError):
+            phase._connect(DFESettings(env="dev"), wait_seconds=0)
+
+        assert len(calls) == 1
 
 
 def _passes(outcomes: list[SchemaBootstrapState], ready_before: list[bool]):

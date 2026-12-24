@@ -34,7 +34,7 @@ def counted(monkeypatch):
 
     def _install(count: int) -> _Count:
         client = _Count(count)
-        monkeypatch.setattr(hunts, "_data_database_client", lambda: (client, "dfe"))
+        monkeypatch.setattr(hunts, "_data_database_client", lambda _settings: (client, "dfe"))
         return client
 
     return _install
@@ -59,7 +59,7 @@ def test_no_runner_beating_reads_as_not_running(client, admin_headers, counted):
 def test_clickhouse_being_down_is_no_runners_rather_than_an_error(
     client, admin_headers, monkeypatch
 ):
-    def _boom():
+    def _boom(_settings):
         raise RuntimeError("clickhouse is unreachable")
 
     monkeypatch.setattr(hunts, "_data_database_client", _boom)

@@ -21,6 +21,7 @@ import pytest
 from scalo.secrets import SecretsError
 
 from dfe_engine.hunts.alert import AlertDestination, AlertDestinationRegistry
+from dfe_engine.kube_health import kube_health
 from dfe_engine.secrets import build_secrets
 from dfe_engine.settings import HuntsSettings, SecretsSettings, _get_env_overrides
 from tests.support.local_kube_api import NAMESPACE, LocalKubeApi, local_kube_api, mirror_for
@@ -159,9 +160,11 @@ class TestDriftRepair:
         kube.granted.discard((NAMESPACE, SECRET))
         with pytest.raises(SecretsError):
             engine.add(AlertDestination(name="ops", url="slack://second", enabled=False))
+        assert [entry.use for entry in kube_health().broken()] == ["alert_destination_mirror"]
         kube.granted.add((NAMESPACE, SECRET))
 
         engine.add(AlertDestination(name="other", url="slack://other"))
+        assert kube_health().broken() == []
 
         mirrored = {key: json.loads(value) for key, value in kube.data(SECRET).items()}
         assert mirrored == {

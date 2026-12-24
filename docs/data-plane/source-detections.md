@@ -14,7 +14,7 @@ declared. The source itself is [source.md](source.md).
 
 ## Rules
 
-A rule is one detection condition on a source's table. `POST /api/v1/rules` takes it as a full `SELECT ... FROM <db>.<table> WHERE ...` in `user_sql` (the FROM names the source table), as a `where_clause` (the part after WHERE) on a `source`, or as a structured `condition` on a `source`, one of the three. A [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) filter may be ANDed in beside any of them. The engine stores the WHERE it extracts, the source table and the original SQL, which is the file the hunt runner reads.
+A rule is one detection condition on a source's table. `POST /api/v1/rules` takes it as a full `SELECT ... FROM <db>.<table> WHERE ...` in `user_sql` (the FROM names the source table), as a `where_clause` (the part after WHERE) on a `source`, or as a structured `condition` on a `source`, one of the three. A [CEL](https://cel.dev/) ([spec](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md)) filter may be ANDed in beside any of them. [Why DFE uses CEL](https://github.com/hyperi-io/dfe-infra/blob/main/docs/design-principles.md#cel-what-it-is-and-why-dfe-uses-it) says what it is. The engine stores the WHERE it extracts, the source table and the original SQL, which is the file the hunt runner reads.
 
 A save answers 422 `invalid_sql`, with each reason as `{message, position, suggestion}` in `sql_errors`, for any of these:
 
@@ -23,7 +23,9 @@ A save answers 422 `invalid_sql`, with each reason as `{message, position, sugge
 - a `{...}` placeholder in it (the time window comes from the hunt schedule)
 - a time bound the hunt window replaces
 - anything past a row filter
+- a condition over 240 KiB, which with the runner's own SQL would pass ClickHouse's 256 KiB query limit (about 1,000 pasted addresses fit)
 - a call outside the row
+- text the engine can't be sure ClickHouse reads the same way. Write strings in plain `'...'` quotes, comments as `-- ...` or `/* ... */`, and a name that is an SQL keyword or holds a symbol in backticks, as `` `from` ``
 - a condition ClickHouse cannot plan against the source's table
 
 A bare name that is not a column of the table is answered by name, as in ``test` is not a column of this source's table. A field that isn't promoted to a column is read as `_json.test`.``, with ClickHouse's `clickhouse_code` and `clickhouse_error` beside it. A `_json` path that recent rows of the source never carried comes back as a warning, never a refusal.

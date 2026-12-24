@@ -1,7 +1,7 @@
 {
   "version": "0.1.0",
   "name": "DFE Throughput",
-  "description": "Bytes are an estimate: the tiles sum the stored size of each event, which runs above the wire size on small events, because sizing the text of every row in the range timed out.",
+  "description": "Bytes are an estimate: the tiles sum the stored size of each event, which runs above the wire size on small events, because sizing the text of every row in the range timed out. A deleted source is not counted, though its table keeps its rows.",
   "tiles": [
     {
       "id": "events-total",

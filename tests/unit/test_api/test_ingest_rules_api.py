@@ -105,6 +105,16 @@ class TestListingTheBlocks:
         ]
         assert etag == order_etag(RuleOrder())
 
+    @pytest.mark.parametrize("query", ["filter=name=x", "order_by=name"])
+    @pytest.mark.parametrize("path", ["/rules", "/compat-profiles"])
+    def test_a_list_in_its_own_order_takes_no_filter_or_order_by(
+        self, client, admin_headers, wired, path, query
+    ):
+        resp = client.get(f"/api/v1/ingest{path}?{query}", headers=admin_headers)
+
+        assert resp.status_code == 400
+        assert resp.json()["code"] == "unsupported_parameter"
+
     def test_a_viewer_reads_and_cannot_reorder(self, client, viewer_headers, wired):
         assert client.get("/api/v1/ingest/rules", headers=viewer_headers).status_code == 200
         resp = client.post(
@@ -117,13 +127,19 @@ class TestListingTheBlocks:
     def test_without_a_deploy_repo_the_rules_are_not_configured(self, client, admin_headers):
         assert client.get("/api/v1/ingest/rules", headers=admin_headers).status_code == 503
 
-    def test_a_cross_origin_console_can_read_the_etag(self, api_settings):
+    def test_a_cross_origin_console_can_read_the_headers_it_acts_on(self, api_settings):
         origin = "https://console.example"
         with TestClient(create_app(settings=api_settings, cors_origins=[origin])) as c:
             resp = c.get("/api/v1/ingest/rules", headers={"Origin": origin})
 
         assert resp.headers["access-control-allow-origin"] == origin
-        assert "etag" in resp.headers["access-control-expose-headers"].lower()
+        exposed = resp.headers["access-control-expose-headers"].lower().split(", ")
+        assert set(exposed) == {
+            "etag",
+            "retry-after",
+            "x-dfe-review-required",
+            "x-dfe-pr-url",
+        }
 
 
 class TestReordering:

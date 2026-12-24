@@ -3,7 +3,7 @@
   "info": {
     "title": "DFE Engine API",
     "description": "Configuration, scheduling and query API for the Data Fusion Engine.\n\nEvery route sits under `/api/v1` on the engine URL your deployment publishes. Get a token with `POST /api/v1/auth/login` (JSON body `username` and `password`, the console's accounts work here), then send it as `Authorization: Bearer <token>` on every other call.",
-    "version": "1.22.94"
+    "version": "1.22.96"
   },
   "paths": {
     "/api/v1/auth/login": {
@@ -9706,11 +9706,11 @@
             "required": false,
             "schema": {
               "type": "boolean",
-              "description": "Plan only: generate + validate the DDL without applying it",
+              "description": "Validate and report the change without committing it",
               "default": false,
               "title": "Dry Run"
             },
-            "description": "Plan only: generate + validate the DDL without applying it"
+            "description": "Validate and report the change without committing it"
           }
         ],
         "responses": {
@@ -10116,7 +10116,7 @@
           "Sources"
         ],
         "summary": "Delete Source",
-        "description": "Delete a source by name. Its fetcher instance, receiver rule and topics go with it.\n\nAn engine-owned source -- the landing table's own -- is refused with 409\n``conflict``, the same answer PUT and PATCH give.\n\nThe answer reports the reconcile as a create or an update does: on a\ndeployment that renders the app config itself, ``restart_required`` names the\ncommand that takes away the containers the source's instances ran in.\n\nA delete production+team sends to review answers ``review_required`` and\ntouches nothing else: main still carries the source, so its topics, records and\nSearch source stay until the branch is merged.",
+        "description": "Delete a source by name. Its fetcher instance, receiver rule and topics go with it.\n\nEvents still on those topics, sent but not loaded yet, are lost. The ClickHouse\ntable and its rows stay, but the all-sources dashboards stop counting them.\n\nAn engine-owned source -- the landing table's own -- is refused with 409\n``conflict``, the same answer PUT and PATCH give.\n\nThe answer reports the reconcile as a create or an update does: on a\ndeployment that renders the app config itself, ``restart_required`` names the\ncommand that takes away the containers the source's instances ran in.\n\nA delete production+team sends to review answers ``review_required`` and\ntouches nothing else: main still carries the source, so its topics, records and\nSearch source stay until the branch is merged.",
         "operationId": "sources.delete",
         "parameters": [
           {
@@ -11851,11 +11851,11 @@
             "required": false,
             "schema": {
               "type": "boolean",
-              "description": "Report what would change without changing it",
+              "description": "Validate and report the change without committing it",
               "default": false,
               "title": "Dry Run"
             },
-            "description": "Report what would change without changing it"
+            "description": "Validate and report the change without committing it"
           }
         ],
         "responses": {
@@ -11966,11 +11966,11 @@
             "required": false,
             "schema": {
               "type": "boolean",
-              "description": "Report what would change without changing it",
+              "description": "Validate and report the change without committing it",
               "default": false,
               "title": "Dry Run"
             },
-            "description": "Report what would change without changing it"
+            "description": "Validate and report the change without committing it"
           }
         ],
         "responses": {
@@ -12086,11 +12086,11 @@
             "required": false,
             "schema": {
               "type": "boolean",
-              "description": "Report what would change without changing it",
+              "description": "Validate and report the change without committing it",
               "default": false,
               "title": "Dry Run"
             },
-            "description": "Report what would change without changing it"
+            "description": "Validate and report the change without committing it"
           }
         ],
         "responses": {
@@ -14104,7 +14104,7 @@
           "Rules"
         ],
         "summary": "Create Rule From Search",
-        "description": "Create a hunt rule from the SQL a Search view renders to.\n\nWraps the create pipeline with ``source_type='hyperdx'`` and auto-derives a\nunique rule id from the saved-search name, so the caller need not supply one.\nA view whose SQL the hunt runner could not compile, or that matches every\nevent, is refused with 422. RBAC: ``rule:write`` (data_analyst) --\n``org_viewer`` has neither this grant nor the UI button.\n``POST /rules/from-hyperdx/validate`` runs the same checks and writes nothing.",
+        "description": "Create a hunt rule from the SQL a Search view renders to.\n\nWraps the create pipeline with ``source_type='hyperdx'`` and auto-derives a\nunique rule id from the saved-search name, so the caller need not supply one.\nA view whose SQL the hunt runner could not compile, or that matches every\nevent, is refused with 422. RBAC: ``rule:write`` (data_analyst) --\n``org_viewer`` has neither this grant nor the UI button.\n``POST /rules/from-hyperdx/validate`` runs the same checks and writes nothing.\n\nA create is safe to send again. Where a rule the caller may read already has this\nsaved-search name, table, condition, severity, hunt and source, that rule comes back\nas it stands, with 201 and nothing written, and a warning that its alert volume was not\nmeasured again. A difference in any of them makes a new rule. In production+team a rule\nwaiting on a review branch counts too, and ``X-DFE-Review-Required`` is set for it.",
         "operationId": "rules.from-hyperdx",
         "requestBody": {
           "content": {
@@ -15064,7 +15064,7 @@
           "Rules V2"
         ],
         "summary": "Create Rule From Search",
-        "description": "Create a rule from the SQL a Search view renders to.\n\nThe pipeline keeps the detection WHERE and drops the query's FROM, so the\nstored rule names no source and no hunt. A view that does not compile, or\nthat matches every event, is refused with 422. RBAC: ``rule:write``\n(data_analyst) -- ``org_viewer`` has neither this grant nor the UI button.",
+        "description": "Create a rule from the SQL a Search view renders to.\n\nThe pipeline keeps the detection WHERE and drops the query's FROM, so the\nstored rule names no source and no hunt. A view that does not compile, or\nthat matches every event, is refused with 422. RBAC: ``rule:write``\n(data_analyst) -- ``org_viewer`` has neither this grant nor the UI button.\n\nA create sent again returns the rule the first one made, on main or in review,\nwith a warning that says so. No second rule is written.",
         "operationId": "rules-v2.from-hyperdx",
         "requestBody": {
           "content": {
@@ -16654,7 +16654,7 @@
           "System"
         ],
         "summary": "Get System Status",
-        "description": "Conditions that leave the engine degraded while it keeps serving.\n\nA refused YAML write keeps the old file or the old deploy-repo content, so reads\nstay correct and readiness is not failed. This is where the refusal shows.",
+        "description": "Conditions that leave the engine degraded while it keeps serving.\n\nA refused YAML write keeps the old file or the old deploy-repo content, so reads\nstay correct. A failed Kubernetes API call stops one feature, such as a revoked\ningest token reaching the receiver. Neither fails readiness, so both show here.",
         "operationId": "system.status",
         "responses": {
           "200": {
@@ -24205,11 +24205,11 @@
             "required": false,
             "schema": {
               "type": "boolean",
-              "description": "Return the proposed diff without committing",
+              "description": "Validate and report the change without committing it",
               "default": false,
               "title": "Dry Run"
             },
-            "description": "Return the proposed diff without committing"
+            "description": "Validate and report the change without committing it"
           }
         ],
         "requestBody": {
@@ -35909,9 +35909,11 @@
             "required": false,
             "schema": {
               "type": "boolean",
+              "description": "Validate and report the change without committing it",
               "default": false,
               "title": "Dry Run"
-            }
+            },
+            "description": "Validate and report the change without committing it"
           }
         ],
         "requestBody": {
@@ -43576,33 +43578,37 @@
         "properties": {
           "kind": {
             "type": "string",
-            "const": "yaml_write",
+            "enum": [
+              "yaml_write",
+              "kubernetes_api"
+            ],
             "title": "Kind",
-            "description": "yaml_write: a write was refused and its target kept the content it had."
+            "description": "yaml_write: a write was refused and its target kept the content it had. kubernetes_api: the last Kubernetes API call for the target failed."
           },
           "target": {
             "type": "string",
             "title": "Target",
-            "description": "The file path, or deploy-repo:<path> for a file in the deploy repo."
+            "description": "For yaml_write the file path, or deploy-repo:<path> for a file in the deploy repo. For kubernetes_api what the call was for: bearer_token_mirror, alert_destination_mirror or argo_applications."
           },
           "reason": {
             "type": "string",
             "enum": [
               "dump",
-              "verify"
+              "verify",
+              "call_failed"
             ],
             "title": "Reason",
-            "description": "dump: turning the data into YAML failed. verify: the YAML produced does not read back as the data."
+            "description": "dump: turning the data into YAML failed. verify: the YAML produced does not read back as the data. call_failed: the API did not answer, or refused."
           },
           "error": {
             "type": "string",
             "title": "Error",
-            "description": "The exception type behind the refusal."
+            "description": "The exception type behind the condition."
           },
           "since": {
             "type": "string",
             "title": "Since",
-            "description": "RFC 3339 time of the first refusal since the target last wrote cleanly."
+            "description": "RFC 3339 time of the first failure since the target last succeeded."
           }
         },
         "type": "object",
@@ -43614,14 +43620,14 @@
           "since"
         ],
         "title": "DegradedCondition",
-        "description": "One condition the engine keeps serving through, with the old content in place."
+        "description": "One condition the engine keeps serving through."
       },
       "DeploymentResponse": {
         "properties": {
           "profile": {
             "type": "string",
             "title": "Profile",
-            "description": "The tier this deployment was stood up as (DFE_ENGINE_PROFILE). Empty means the deployer named none, and every optional app is then reported as offered rather than hidden."
+            "description": "The tier this deployment was stood up as (DFE_ENGINE_DEPLOYMENT_PROFILE). Empty means the deployer named none, and every optional app is then reported as offered rather than hidden."
           },
           "transports": {
             "$ref": "#/components/schemas/TransportFacts"
@@ -48902,16 +48908,6 @@
             "title": "Enabled",
             "default": true
           },
-          "hyperdx_team_api_key_env": {
-            "type": "string",
-            "title": "Hyperdx Team Api Key Env",
-            "default": ""
-          },
-          "ch_password_env": {
-            "type": "string",
-            "title": "Ch Password Env",
-            "default": ""
-          },
           "created_at": {
             "type": "string",
             "title": "Created At",
@@ -48928,7 +48924,7 @@
           "name"
         ],
         "title": "Org",
-        "description": "A customer organisation.\n\nAttributes:\n    name: Primary identifier (filename stem).\n    display_name: Human-readable label for UI display.\n    org_ids: Tenant IDs used for ClickHouse row-level security filters.\n    enabled: Whether this org is active.\n    hyperdx_team_api_key_env: Environment variable name holding the org's dfe-hyperdx team API key.\n    ch_password_env: Environment variable name holding the ClickHouse password.\n    created_at: ISO 8601 timestamp of creation.\n    updated_at: ISO 8601 timestamp of last update."
+        "description": "A customer organisation.\n\nAttributes:\n    name: Primary identifier (filename stem).\n    display_name: Human-readable label for UI display.\n    org_ids: Tenant IDs used for ClickHouse row-level security filters.\n    enabled: Whether this org is active.\n    created_at: ISO 8601 timestamp of creation.\n    updated_at: ISO 8601 timestamp of last update."
       },
       "OrgResponse": {
         "properties": {
@@ -55810,7 +55806,8 @@
           "default": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 10000
               },
               {
                 "type": "null"
@@ -55834,7 +55831,8 @@
           "expr": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 10000
               },
               {
                 "type": "null"
@@ -55846,7 +55844,8 @@
           "comment": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 10000
               },
               {
                 "type": "null"
@@ -55870,7 +55869,8 @@
           "ch_override": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 10000
               },
               {
                 "type": "null"
@@ -55882,7 +55882,8 @@
           "codec": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 10000
               },
               {
                 "type": "null"
@@ -55967,7 +55968,8 @@
           "default": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 10000
               },
               {
                 "type": "null"
@@ -55991,7 +55993,8 @@
           "expr": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 10000
               },
               {
                 "type": "null"
@@ -56003,7 +56006,8 @@
           "comment": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 10000
               },
               {
                 "type": "null"
@@ -56020,7 +56024,8 @@
           "ch_override": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 10000
               },
               {
                 "type": "null"
@@ -56032,7 +56037,8 @@
           "codec": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 10000
               },
               {
                 "type": "null"
@@ -60149,7 +60155,19 @@
               }
             ],
             "title": "Reporting",
-            "description": "Whether the instance is reporting. Null for an app that emits no scalo telemetry (telemetry: none in the app manifest), whose state is unknown rather than not reporting."
+            "description": "Whether the instance is reporting. Null when its state is unknown rather than not reporting: the app emits no scalo telemetry (telemetry: none in the app manifest), or the telemetry tables could not be read (telemetry_unavailable)."
+          },
+          "telemetry_unavailable": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Telemetry Unavailable",
+            "description": "Why the telemetry tables could not be read, or null when they were not asked or answered."
           },
           "last_seen_epoch": {
             "anyOf": [
@@ -60587,7 +60605,7 @@
             },
             "type": "array",
             "title": "Degraded",
-            "description": "Each condition, cleared when its target next writes cleanly."
+            "description": "Each condition, cleared when its target next succeeds."
           }
         },
         "type": "object",
@@ -63547,7 +63565,8 @@
           "default": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 10000
               },
               {
                 "type": "null"
@@ -63571,7 +63590,8 @@
           "expr": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 10000
               },
               {
                 "type": "null"
@@ -63583,7 +63603,8 @@
           "comment": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 10000
               },
               {
                 "type": "null"
@@ -63607,7 +63628,8 @@
           "ch_override": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 10000
               },
               {
                 "type": "null"
@@ -63619,7 +63641,8 @@
           "codec": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 10000
               },
               {
                 "type": "null"

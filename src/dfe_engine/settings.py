@@ -125,6 +125,7 @@ TlsConnection = Literal[
     "admin-links",
     "storage",
     "kafka",
+    "clickhouse",
 ]
 
 
@@ -986,7 +987,7 @@ class KafkaSettings(BaseModel):
         ge=1,
         le=10,
         description=(
-            "Replication factor for each source's _land and _load topics "
+            "Replication factor for the bootstrap topics and each source's _land and _load "
             "(DFE_ENGINE_KAFKA_TOPIC_REPLICATION_FACTOR), used as given when set. Unset "
             "takes the dfe-schemas landing default clamped to the brokers the bus "
             "reports, so a managed broker that refuses fewer than 3 replicas gets 3 "
@@ -1047,16 +1048,13 @@ class KafkaSettings(BaseModel):
 class StorageSettings(BaseModel):
     """Storage backend settings for artifacts and templates.
 
-    Supports local filesystem, S3, and HTTP backends.
-    The 'type' field is auto-detected from 'path' if not explicitly set:
+    Supports local filesystem, S3, and HTTP backends, picked from the path:
     - Paths starting with 's3://' -> S3 backend
     - Paths starting with 'http://' or 'https://' -> HTTP backend
     - All other paths -> Local filesystem backend
     """
 
-    type: str = Field(default="auto", description="Storage type: auto, local, s3, http")
     path: str = Field(default="./artifacts", description="Storage path/URL")
-    s3_region: str = Field(default="", description="AWS region (for s3 type)")
 
 
 class QueryViewSettings(BaseModel):
@@ -1331,7 +1329,7 @@ class DeploymentSettings(BaseModel):
             "rather than interpreted: the engine judges an app's offer against it "
             "but never changes what it deploys. Empty means unknown, which a "
             "hand-run engine is; every deployer names one, dfe-docker included. "
-            "DFE_ENGINE_PROFILE."
+            "DFE_ENGINE_DEPLOYMENT_PROFILE."
         ),
     )
     admin_links: str | list[Any] = Field(
@@ -1586,8 +1584,8 @@ class SchemasSettings(BaseModel):
         default="",
         description=(
             "Where the e2e schema seeds write. Outside the schema tree, so a seed "
-            "cannot add files to the packaged schemas or a git worktree. Unset "
-            "means those seeds refuse. DFE_ENGINE_E2E_SCHEMA_FIXTURES_DIR."
+            "cannot add files to the packaged schemas. Unset means those seeds "
+            "refuse. DFE_ENGINE_E2E_SCHEMA_FIXTURES_DIR."
         ),
     )
 
@@ -1886,6 +1884,10 @@ class HyperDXSettings(BaseModel):
     """HyperDX integration settings."""
 
     base_url: str = Field(default="", description="HyperDX API base URL")
+    ca_cert: str | None = Field(
+        default=None,
+        description="PEM CA file trusted in place of the system store to verify the HyperDX API's certificate (DFE_ENGINE_HYPERDX_CA_CERT).",
+    )
     enabled: bool = Field(default=False, description="Enable HyperDX integration")
 
 
@@ -2024,7 +2026,9 @@ class GitopsSettings(BaseModel):
     branch: str = Field(default="main", description="Branch to commit/push")
     local_path: str = Field(default="", description="Working clone path")
     push: bool = Field(default=True, description="Push after commit")
-    username: str = Field(default="", description="HTTPS push username")
+    username: str = Field(
+        default="", description="HTTPS push username, x-access-token when empty and a token is set"
+    )
     token: str = Field(default="", description="HTTPS push token/password")
     author_name: str = Field(default="dfe-engine", description="Commit author name")
     author_email: str = Field(default="dfe-engine@hyperi.io", description="Commit author email")
@@ -2266,12 +2270,11 @@ class APISettings(BaseModel):
     @field_validator("jwt_secret")
     @classmethod
     def _jwt_secret_min_length(cls, v: str) -> str:
-        # HS256 best practice: signing key >= 32 bytes (RFC 7518 3.2). Fail fast at
-        # config load rather than let PyJWT warn on every encode/decode - so a
-        # too-short secret can never reach production silently.
+        # It keys the session cookie, so a short one fails at config load rather than
+        # signing cookies a guess can forge.
         if len(v.encode("utf-8")) < 32:
             raise ValueError(
-                "api.jwt_secret must be at least 32 bytes (HS256 minimum); "
+                "api.jwt_secret must be at least 32 bytes (it keys the session cookie); "
                 "set a strong DFE_ENGINE_API_JWT_SECRET"
             )
         return v
@@ -2608,8 +2611,8 @@ class DFESettings(BaseModel):
             "uses. A peer that can't do cnsa2 takes a named exception in tls_exceptions. "
             "The Google, Entra and Okta providers, Valhalla and ClickHouse Cloud run cnsa2 "
             "with the public-rest exception whatever this says, and so do GitHub's API and "
-            "registry unless tls_exceptions names one. Every profile verifies the peer "
-            "certificate. DFE_ENGINE_CRYPTO_PROFILE."
+            "registry and a ClickHouse Cloud SQL host unless tls_exceptions names one. Every "
+            "profile verifies the peer certificate. DFE_ENGINE_CRYPTO_PROFILE."
         ),
     )
     tls_exceptions: dict[TlsConnection, TlsExceptionSettings] = Field(
@@ -2617,8 +2620,9 @@ class DFESettings(BaseModel):
         description=(
             "What the peer of one outbound connection needs beyond crypto_profile, keyed by "
             "connection: oidc, kubernetes, forge, hyperdx, registry, synthetic-stream, "
-            "admin-links or storage. Each value is a name, a reason and the versions, ciphers, "
-            "groups and signatures it adds. DFE_ENGINE_TLS_EXCEPTIONS, a JSON object."
+            "admin-links, storage, kafka or clickhouse. Each value is a name, a reason and the "
+            "versions, ciphers, groups and signatures it adds. DFE_ENGINE_TLS_EXCEPTIONS, a JSON "
+            "object."
         ),
     )
     feature_flags: dict[str, bool] = Field(
@@ -2832,9 +2836,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_TRANSPORT_DEFAULT": "transport.default",
             "DFE_ENGINE_MESH_NAMESPACE": "transport.mesh_namespace",
             "DFE_ENGINE_DIRECT_TLS_CA": "transport.direct_tls_ca",
-            "DFE_ENGINE_STORAGE_TYPE": "storage.type",
             "DFE_ENGINE_STORAGE_PATH": "storage.path",
-            "DFE_ENGINE_S3_REGION": "storage.s3_region",
             "DFE_ENGINE_QUERY_VIEWS_RESTRICTED_USER": "query_views.restricted_user",
             "DFE_ENGINE_QUERY_VIEWS_RESTRICTED_PASSWORD": "query_views.restricted_password",
             "DFE_ENGINE_SAMPLER_DEFAULT_MODE": "sampler.default_mode",
@@ -2864,6 +2866,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_AUTH_LOCAL_ADMIN_SECRET_NAME": "auth.local.admin_secret_name",
             "DFE_ENGINE_AUTH_LOCAL_ADMIN_SECRET_KEY": "auth.local.admin_secret_key",
             "DFE_ENGINE_HYPERDX_BASE_URL": "hyperdx.base_url",
+            "DFE_ENGINE_HYPERDX_CA_CERT": "hyperdx.ca_cert",
             "DFE_ENGINE_GITOPS_REPO_URL": "gitops.repo_url",
             "DFE_ENGINE_GITOPS_BRANCH": "gitops.branch",
             "DFE_ENGINE_GITOPS_LOCAL_PATH": "gitops.local_path",
@@ -3038,7 +3041,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
     (
         str.strip,
         {
-            "DFE_ENGINE_PROFILE": "deployment.profile",
+            "DFE_ENGINE_DEPLOYMENT_PROFILE": "deployment.profile",
             "DFE_ENGINE_ADMIN_LINKS": "deployment.admin_links",
             "DFE_ENGINE_DEPLOYMENT_APP_CONFIG_DIR": "deployment.app_config_dir",
             "DFE_ENGINE_DEPLOYMENT_APP_CONFIG_BASE_DIR": "deployment.app_config_base_dir",
@@ -3202,37 +3205,6 @@ def load_settings(config_file: str | None = None) -> DFESettings:
     _export_app_env(config)
 
     return DFESettings(**config)
-
-
-def load_clickhouse_settings(config_file: str | None = None) -> ClickHouseSettings:
-    """Just the ClickHouse section, off the same cascade as ``load_settings``.
-
-    ``DFESettings`` carries cross-field validators for the API posture -- auth
-    must be on outside dev, and the dev jwt_secret placeholder is rejected. They
-    are correct for the service and fatal for a tool that never serves a
-    request: ``dfe-schema`` connects to ClickHouse and applies DDL, so loading
-    the whole model made an unset ``DFE_ENGINE_API_JWT_SECRET`` fail a schema job that
-    has no API surface to secure.
-
-    Narrowing the load is the fix rather than relaxing the validators, which
-    exist to refuse the insecure pairing outside dev. Anything that
-    only touches ClickHouse should come through here.
-    """
-    from dfe_engine.env_files import load_env_files
-    from dfe_engine.ssl_ca import ensure_platform_ssl_ca_bundle
-
-    load_env_files()
-    ensure_platform_ssl_ca_bundle()
-
-    config = _load_defaults()
-    if config_file:
-        config_path = Path(config_file)
-        if config_path.exists():
-            config = _deep_merge(config, yaml_load(config_path) or {})
-    config = _deep_merge(config, _get_env_overrides())
-    _export_app_env(config)
-
-    return ClickHouseSettings(**(config.get("clickhouse") or {}))
 
 
 # The variables scalo reads the app environment from, in its order.

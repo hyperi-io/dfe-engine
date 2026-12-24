@@ -14,6 +14,7 @@ class and reports whether the durable copy has caught up. These tests drive a RE
 direct commit vs review PR vs CLI fallback -- is exercised end to end.
 """
 
+import time
 from pathlib import Path
 
 import pytest
@@ -274,6 +275,16 @@ def test_steady_state_hands_back_the_merge_command_after_a_reload(tmp_path):
     assert f"git merge --no-ff {outcome.branch}" in (state.pending.command or "")
 
 
+def test_the_same_rotation_sent_again_hands_back_the_branch_it_is_on(tmp_path):
+    gc = _gc(tmp_path)
+    _publish_seed(gc, _account(password_hash=_HASH_A))
+
+    first = _rotate_to_review_branch(gc, _HASH_B)
+
+    assert _rotate_to_review_branch(gc, _HASH_B).branch == first.branch
+    assert _rotate_to_review_branch(gc, _HASH_C).branch != first.branch
+
+
 def test_steady_state_names_only_the_branch_where_a_forge_owns_the_pr(tmp_path):
     gc = _gc(tmp_path)
     store = AccountStore(tmp_path / "accounts")
@@ -286,6 +297,25 @@ def test_steady_state_names_only_the_branch_where_a_forge_owns_the_pr(tmp_path):
     assert state.pending is not None
     assert state.pending.branch == outcome.branch
     assert state.pending.command is None  # the operator merges the PR, not a CLI branch
+
+
+def test_steady_state_names_the_branch_after_main_went_back_to_the_old_password(
+    tmp_path, monkeypatch
+):
+    gc = _gc(tmp_path)
+    store = AccountStore(tmp_path / "accounts")
+    _publish_seed(gc, _account(password_hash=_HASH_A))
+    outcome = _rotate_to_review_branch(gc, _HASH_B)
+    later = time.time() + 60
+    monkeypatch.setattr(time, "time", lambda: later)
+    for password_hash in (_HASH_B, _HASH_A):
+        _publish_seed(gc, _account(password_hash=password_hash))
+    store.put(_account(password_hash=_HASH_B))
+
+    state = ad.steady_state(gc, store, "admin", environment=PROD, mode="team")
+
+    assert state.pending is not None
+    assert state.pending.branch == outcome.branch
 
 
 def test_steady_state_picks_the_branch_that_carries_the_live_hash(tmp_path):

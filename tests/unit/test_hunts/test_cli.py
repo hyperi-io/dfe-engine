@@ -24,15 +24,18 @@ The logger tests replace scalo's ``setup`` with a recorder and stop the command 
 its settings load, so they prove the init order without installing a sink.
 """
 
+import ssl
 from collections.abc import Mapping
 from types import SimpleNamespace
 
 import pytest
 import scalo._env_compat
 from scalo.cli.error import LoggerError
+from scalo.crypto import CryptoProfile, server_ssl_context
 from typer.testing import CliRunner
 
 from dfe_engine.api import _DfeEngineApp
+from dfe_engine.clickhouse.client_settings import JSON_DATES_AS_TEXT
 from dfe_engine.clickhouse.tls import ClickHouseCaCertUnreadable
 from dfe_engine.hunts import runner_cli as cli
 from dfe_engine.hunts import schedule
@@ -47,6 +50,7 @@ from dfe_engine.settings import (
     HuntsSettings,
     SecretsSettings,
 )
+from tests.support.tls import handshake, mint_pki
 
 runner = CliRunner()
 
@@ -134,24 +138,31 @@ def test_ch_params_maps_settings_fields():
     settings.clickhouse.password = "secret"
     settings.clickhouse.secure = True
 
-    assert cli._ch_params(settings) == {
+    params = cli._ch_params(settings)
+    pool = params.pop("pool_mgr")
+    assert params == {
         "host": "ch.internal",
         "port": 8123,
         "username": "dfe",
         "password": "secret",
+        "settings": JSON_DATES_AS_TEXT,
         "secure": True,
         "verify": True,
     }
+    assert pool.connection_pool_kw["ssl_context"].minimum_version is ssl.TLSVersion.TLSv1_3
 
 
-def test_ch_params_carries_a_readable_ca_cert(tmp_path):
-    ca = tmp_path / "internal-ca.pem"
-    ca.write_text("cert")
+def test_ch_params_trusts_the_ca_cert_on_the_profile(tmp_path):
+    pki = mint_pki(tmp_path)
     settings = DFESettings(env="test")
     settings.clickhouse.secure = True
-    settings.clickhouse.ca_cert = str(ca)
+    settings.clickhouse.ca_cert = str(pki.ca_file)
 
-    assert cli._ch_params(settings)["ca_cert"] == str(ca)
+    context = cli._ch_params(settings)["pool_mgr"].connection_pool_kw["ssl_context"]
+    server = server_ssl_context(
+        CryptoProfile.CNSA2, cert_file=str(pki.server_cert), key_file=str(pki.server_key)
+    )
+    assert handshake(context, server) == "TLSv1.3"
 
 
 def test_ch_params_refuses_an_unreadable_ca_cert(tmp_path):
@@ -173,6 +184,7 @@ def test_ch_params_omits_tls_kwargs_when_insecure():
         "port": settings.clickhouse.port,
         "username": settings.clickhouse.username,
         "password": settings.clickhouse.password,
+        "settings": JSON_DATES_AS_TEXT,
     }
 
 

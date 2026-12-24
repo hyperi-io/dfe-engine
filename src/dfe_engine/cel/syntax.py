@@ -23,9 +23,8 @@ field, the UI POSTs the string, and gets back a structured result with:
 This module layers THREE independent checks:
 
 1. **Syntax** -- delegated to ``scalo.expression.validate()`` which
-   wraps the real ``common-expression-language`` package (same Rust
-   ``cel-interpreter`` v0.10.0 that scalo-rs uses at runtime). Zero drift
-   between UI validation and runtime behaviour.
+   runs on grippo, the same CEL engine scalo-rs uses at runtime, so UI
+   validation and runtime behaviour don't drift.
 
 2. **DFE profile** -- also from ``scalo.expression`` -- rejects
    disallowed functions (regex, iteration, time) when the profile is

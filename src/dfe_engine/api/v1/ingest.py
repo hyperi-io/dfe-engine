@@ -337,12 +337,6 @@ def list_rule_blocks(
 
     Its ``ETag`` is the ``If-Match`` a reorder takes. Takes no filter or order_by.
     """
-    if query.filter or query.order_by:
-        raise ProblemError(
-            400,
-            "This list is in the order the rules run and takes no filter",
-            code="unsupported_query",
-        )
     store = _store(registry)
     ingest = store.read()
     compiled = _compiled(registry, ingest)
@@ -539,10 +533,6 @@ def apply_compat(
 @router.get("/compat-profiles", response_model=Page[CompatProfileSummary], dependencies=[_READ])
 def list_compat_profiles(registry: SourceReg, query: ListParams) -> Page[CompatProfileSummary]:
     """List the stored compatibility profiles by id, each at its current version. Takes no filter or order_by."""
-    if query.filter or query.order_by:
-        raise ProblemError(
-            400, "This list is ordered by id and takes no filter", code="unsupported_query"
-        )
     rows = []
     for profile_id, profile in sorted(_store(registry).profiles().items()):
         entry = profile.versions[profile.current]

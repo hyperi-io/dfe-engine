@@ -132,6 +132,8 @@ The table lists each field of a column definition and whether it is required.
 | `comment` | No | Human description. Never a directive |
 | `ch_override` | No | Exact ClickHouse type -- bypasses primitive mapping |
 
+Each field that reaches the table's SQL holds one thing: `default` one value, `ch_override` one type, `codec` one list of codecs, `index` one index, and a source's `engine` one engine with column names for its arguments. A text field holds up to 10,000 characters. A `default` that is more than a literal, a name or a call is written to the table in brackets. Saving or deploying anything else fails with a message naming the column and the field.
+
 ---
 
 ## Type Axis: Primitives
@@ -567,7 +569,7 @@ other word:
 | `@source: field` | Copy from source data, with an optional `\| fallback` | `@source: timestamp \| now()` |
 | `@source: first(a/b/c)` | First present field from a list | `@source: first(user_id/uid/id)` |
 | `@renamed: field` | Source field path(s), the hand-written form of `@source` | `@renamed: logoriginal` |
-| `@computed: expr` | A CEL expression producing the value | `@computed: risk_score > 80` |
+| `@computed: expr` | A [CEL](https://cel.dev/) expression producing the value | `@computed: risk_score > 80` |
 | `@default: value` | Substitute when the field is null or absent | `@default: unknown` |
 | `@skip` | Leave the column out of the insert | `@skip` |
 | `@coerce: category` | Override the type category for coercion | `@coerce: <category>` |

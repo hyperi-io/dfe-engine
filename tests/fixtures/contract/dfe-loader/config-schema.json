@@ -23,9 +23,7 @@
         "sasl": null,
         "tls": null,
         "allow_insecure_transport": false,
-        "librdkafka_overrides": {
-          "statistics.interval.ms": "5000"
-        },
+        "librdkafka_overrides": {},
         "acknowledgements": {
           "enabled": true
         }
@@ -57,7 +55,7 @@
         ],
         "database": "dfe",
         "username": "default",
-        "password": "***REDACTED***",
+        "password": "",
         "protocol": "http",
         "insert_format": "rowbinary",
         "tables": [],
@@ -219,8 +217,6 @@
         "org_routes": [],
         "external_topics": [],
         "source_to_table": {},
-        "table_schema_versions": {},
-        "table_schemas": {},
         "topic_suffixes": [
           "_land",
           "_load"
@@ -512,9 +508,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "default": {
-            "statistics.interval.ms": "5000"
-          }
+          "default": {}
         },
         "acknowledgements": {
           "description": "`enabled: true` (the default) commits an offset only once its row is in\n`ClickHouse` or the DLQ, so a crash re-delivers it. `enabled: false`\ncommits each batch as it is received: a crash or a failed insert loses\nwhat was committed.",
@@ -546,7 +540,7 @@
           "type": "string",
           "x-scalo-secret": true,
           "writeOnly": true,
-          "default": "***REDACTED***"
+          "default": ""
         },
         "oauth_token_endpoint": {
           "description": "OAuth token endpoint URL. Not wired — see the OAUTHBEARER note above.",
@@ -745,93 +739,122 @@
       ]
     },
     "TlsException": {
-      "description": "A [`TlsException`] as config writes it. Each axis takes a list, or one\nstring of comma-separated names, which is how an env var sets it.",
-      "type": "object",
-      "properties": {
-        "name": {
-          "description": "Labels the exception's handshakes on `tls_handshakes_total`: letters,\ndigits, `.`, `_` and `-`, at most 63, and not `none`.",
+      "description": "A built-in exception's name, or an exception spelt out with a name, a reason and the axes it widens.",
+      "anyOf": [
+        {
           "type": "string",
-          "default": ""
+          "enum": [
+            "public-rest"
+          ]
         },
-        "reason": {
-          "description": "Why this peer can't do the profile, logged once at startup.",
-          "type": "string",
-          "default": ""
-        },
-        "versions": {
-          "description": "Versions to add, such as `tls12`.",
-          "anyOf": [
-            {
-              "type": "string"
+        {
+          "description": "A [`TlsException`] as config writes it. Each axis takes a list, or one\nstring of comma-separated names, which is how an env var sets it.",
+          "type": "object",
+          "properties": {
+            "name": {
+              "description": "Labels the exception's handshakes on `tls_handshakes_total`: letters,\ndigits, `.`, `_` and `-`, at most 63, and not `none`.",
+              "type": "string",
+              "default": ""
             },
-            {
-              "type": "array",
-              "items": {
-                "type": [
-                  "string",
-                  "integer"
-                ]
-              }
-            }
-          ],
-          "default": []
-        },
-        "ciphers": {
-          "description": "Cipher suites to add.",
-          "anyOf": [
-            {
-              "type": "string"
+            "reason": {
+              "description": "Why this peer can't do the profile, logged once at startup.",
+              "type": "string",
+              "default": ""
             },
-            {
-              "type": "array",
-              "items": {
-                "type": [
-                  "string",
-                  "integer"
-                ]
-              }
-            }
-          ],
-          "default": []
-        },
-        "groups": {
-          "description": "Key-exchange groups to add.",
-          "anyOf": [
-            {
-              "type": "string"
+            "extends": {
+              "description": "Published configurations to add: `mozilla-modern`,\n`mozilla-intermediate` or `iana-recommended`.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
             },
-            {
-              "type": "array",
-              "items": {
-                "type": [
-                  "string",
-                  "integer"
-                ]
-              }
-            }
-          ],
-          "default": []
-        },
-        "signatures": {
-          "description": "Signature schemes to add, such as `public_pki`.",
-          "anyOf": [
-            {
-              "type": "string"
+            "versions": {
+              "description": "Versions to add, such as `tls12`.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
             },
-            {
-              "type": "array",
-              "items": {
-                "type": [
-                  "string",
-                  "integer"
-                ]
-              }
+            "ciphers": {
+              "description": "Cipher suites to add.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
+            },
+            "groups": {
+              "description": "Key-exchange groups to add.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
+            },
+            "signatures": {
+              "description": "Signature schemes to add, such as `public_pki`.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
             }
-          ],
-          "default": []
+          },
+          "additionalProperties": false
         }
-      },
-      "additionalProperties": false
+      ]
     },
     "TrustChoice": {
       "description": "Which certificates a client accepts a server's certificate from.\n\nEvery choice trusts the CA files given beside it, and `bundle` trusts\nnothing else.",
@@ -1097,15 +1120,15 @@
           "type": "string",
           "x-scalo-secret": true,
           "writeOnly": true,
-          "default": "***REDACTED***"
+          "default": ""
         },
         "protocol": {
           "type": "string",
-          "default": "http",
           "enum": [
             "http",
             "native"
-          ]
+          ],
+          "default": "http"
         },
         "insert_format": {
           "description": "Row encoding for INSERT: `rowbinary` (default) or `jsoneachrow`. The\ndocumented spellings `row_binary` and `json_each_row` parse as aliases.",
@@ -1232,14 +1255,14 @@
           "default": 60
         },
         "pending_max_per_table": {
-          "description": "Max messages buffered per table while waiting for schema resolution.\nOn Kafka, the cap starts once the table's first schema fetch answers,\nand past it messages route to DLQ with a security event. Until then\nthey use free space under `pending_max_total`. On gRPC, a table at this cap stops\nintake until its schema resolves.",
+          "description": "Max messages buffered per table while waiting for schema resolution.\nA table at this cap stops intake until its schema resolves: on Kafka by\npausing the assigned partitions, which needs `self_regulation.enabled`.\nWith self-regulation off, Kafka takes the cap once the table's first\nschema fetch answers, and past it messages route to DLQ with a security\nevent.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
           "default": 1000
         },
         "pending_max_total": {
-          "description": "Max messages buffered across all tables.\nOn Kafka, hitting this cap evicts the oldest entry FIFO across tables.\nOn gRPC it stops intake until the buffer drains.",
+          "description": "Max messages buffered across all tables. At this cap intake stops until\nthe buffer drains, except on Kafka with `self_regulation.enabled` off,\nwhere the oldest entry across tables is evicted to the DLQ.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
@@ -1342,7 +1365,7 @@
       ]
     },
     "AutoDownloadConfig": {
-      "description": "Auto-download settings for `GeoIP` databases: scalo's shape, with the loader's data directory.",
+      "description": "Auto-download settings for `GeoIP` databases: scalo's fields, with the loader's data directory.",
       "type": "object",
       "properties": {
         "enabled": {
@@ -1456,12 +1479,18 @@
       "type": "object",
       "properties": {
         "skip": {
-          "description": "Omit this column from inserts.",
-          "type": "boolean",
-          "default": false
+          "description": "Omit this column from inserts. Unset keeps the DDL `@skip`, `false` lifts it.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
-        "default": {
-          "description": "Default value when column is null or absent."
+        "coerce": {
+          "description": "Type category override for coercion.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "renamed": {
           "description": "Source field: `\"field\"` or `\"first(a/b/c)\"`.",
@@ -1477,12 +1506,8 @@
             "null"
           ]
         },
-        "coerce": {
-          "description": "Type category override for coercion.",
-          "type": [
-            "string",
-            "null"
-          ]
+        "default": {
+          "description": "Default value when column is null or absent."
         }
       }
     },
@@ -1516,12 +1541,12 @@
       "type": "object",
       "properties": {
         "enabled": {
-          "description": "Enable scaling pressure calculation.",
+          "description": "Enable scaling pressure calculation. scalo's scaling engine reads this\nfrom the `scaling` section itself.",
           "type": "boolean",
           "default": true
         },
         "memory_gate_threshold": {
-          "description": "Memory usage ratio (0.0-1.0) that forces `scaling_pressure` to 100.",
+          "description": "Memory usage ratio (0.0-1.0) that forces `scaling_pressure` to 100.\nscalo's scaling engine reads this from the `scaling` section itself.",
           "type": "number",
           "format": "double",
           "default": 0.8
@@ -1792,23 +1817,14 @@
           "default": {}
         },
         "table_schema_versions": {
-          "description": "Schema version of each table, keyed by table name. A reload that changes\na table's version re-reads its columns and column directives.",
-          "type": "object",
+          "description": "Schema version of each table, keyed by table name. A reload that changes\na table's version re-reads its columns and column directives.\n\nThe key being present, even as `{}`, says dfe-engine wrote the config:\na record then routes only to a table a deployed source owns, and each\nlisted table's columns are read before the first receive.",
+          "type": [
+            "object",
+            "null"
+          ],
           "additionalProperties": {
             "type": "string"
-          },
-          "default": {}
-        },
-        "table_schemas": {
-          "description": "Each deployed table's columns as its deploy created them, keyed by table\nname. A listed table in `default_db` takes records from the first one, with\nno wait on a schema read. `ClickHouse`'s own answer, read beside it,\nreplaces them.",
-          "type": "object",
-          "additionalProperties": {
-            "type": "array",
-            "items": {
-              "$ref": "#/$defs/TableColumn"
-            }
-          },
-          "default": {}
+          }
         },
         "topic_suffixes": {
           "description": "Topic suffixes to strip when deriving _source from Kafka topic name\nExample: topic \"`auth_land`\" with suffix \"_land\" → _source = \"auth\"",
@@ -1888,6 +1904,14 @@
             "type": "string"
           },
           "default": []
+        },
+        "autoparse": {
+          "description": "Detect each record's format and load a record a format takes as its\nfields, before the tenant policy and routing read it (off by default).\n`autowash` is the same key in a config file.",
+          "$ref": "#/$defs/AutoparseConfig",
+          "default": {
+            "enabled": false,
+            "candidates": null
+          }
         }
       },
       "required": [
@@ -1896,30 +1920,28 @@
         "source"
       ]
     },
-    "TableColumn": {
-      "description": "One column of a deployed table, as `system.columns` lists it.",
+    "AutoparseConfig": {
+      "description": "One external topic's `autoparse` block.",
       "type": "object",
       "properties": {
-        "name": {
-          "type": "string"
+        "enabled": {
+          "description": "Detect each record's format and load the fields it holds. Off by default.",
+          "type": "boolean",
+          "default": false
         },
-        "type": {
-          "description": "The `ClickHouse` type, for example `LowCardinality(String)`.",
-          "type": "string"
-        },
-        "default_kind": {
-          "description": "`DEFAULT`, `MATERIALIZED` or `ALIAS`, empty for a column with no default.",
-          "type": "string"
-        },
-        "comment": {
-          "description": "The column comment, which carries its directives.",
-          "type": "string"
+        "candidates": {
+          "description": "The grippo formats tried, in order. Unset takes `[syslog, cef, leef,\nxml, gelf]`. `ndjson` is never a default: it would re-write every JSON\nrecord with its nested keys flattened.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "default": null
         }
       },
-      "required": [
-        "name",
-        "type"
-      ]
+      "additionalProperties": false
     },
     "DlqConfig": {
       "type": "object",

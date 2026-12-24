@@ -16,9 +16,8 @@ from collections.abc import Collection
 
 from scalo.logger import logger
 
-from dfe_engine.fieldmap.models import FieldMap
-from dfe_engine.fieldmap.registry import FieldMapNotFoundError, FieldMapRegistry
-from dfe_engine.fieldmap.resolver import resolve_field_map, split_by_columns
+from dfe_engine.fieldmap.registry import FieldMapRegistry
+from dfe_engine.fieldmap.resolver import resolve_registry_mappings, split_by_columns
 from dfe_engine.schema.schema_ddl import DDLConfig, DDLGenerator
 from dfe_engine.source.type_registry import TypeRegistry
 
@@ -74,28 +73,6 @@ class ViewGenerator:
         self._fm_registry = field_map_registry
         self._ddl_gen = DDLGenerator(type_registry or TypeRegistry.default())
 
-    def _resolve_map(self, standard: str, source_name: str | None) -> dict[str, str]:
-        """Load and resolve a field map for a standard + source.
-
-        Returns the merged mappings dict (default + source-specific).
-        Returns empty dict if no maps exist for this standard.
-        """
-        default_map: FieldMap | None = None
-        source_map: FieldMap | None = None
-
-        try:
-            default_map = self._fm_registry.get_map(standard)
-        except FieldMapNotFoundError:
-            pass
-
-        if source_name:
-            try:
-                source_map = self._fm_registry.get_map(standard, source_name)
-            except FieldMapNotFoundError:
-                pass
-
-        return resolve_field_map(default_map, source_map)
-
     def generate_view(
         self,
         standard: str,
@@ -118,7 +95,7 @@ class ViewGenerator:
             CREATE VIEW DDL string, or None if no usable mappings resolved.
         """
         mappings = usable_view_mappings(
-            self._resolve_map(standard, source_name),
+            resolve_registry_mappings(self._fm_registry, standard, source_name),
             columns,
             view_name=f"{table_name}_{standard}",
         )

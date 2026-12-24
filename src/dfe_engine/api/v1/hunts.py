@@ -47,13 +47,14 @@ from dfe_engine.api.deps import (
     OptionalAlertDestRegistry,
     OptionalRuleReg,
     Settings,
+    get_clickhouse_client,
     refuse_unknown_orgs,
     registered_orgs,
     require_action,
     require_platform_action,
 )
-from dfe_engine.api.errors import ErrorCode
-from dfe_engine.api.review import apply_review_headers, review_audit_detail
+from dfe_engine.api.errors import ErrorCode, backend_failure
+from dfe_engine.api.review import apply_review_headers, name_taken, review_audit_detail
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
@@ -62,13 +63,14 @@ from dfe_engine.hunts.alert_hunt_link import delete_destinations_owned_by_hunt
 from dfe_engine.hunts.customers import CUSTOMER_TENANT_IDS, hunt_customers
 from dfe_engine.hunts.hunt_config_registry import (
     HuntConfigNotFoundError,
+    HuntExistsError,
     default_display_name,
     resolve_display_name,
 )
 from dfe_engine.hunts.hunt_target_check import DETECTION_TABLE
 from dfe_engine.hunts.rule_compiler import RuleTables, detection_clause, rule_tables
 from dfe_engine.hunts.rule_creation_service import CostEstimate, service_from_settings
-from dfe_engine.hunts.rule_names import RuleNameError, missing_rules, rule_file
+from dfe_engine.hunts.rule_names import RuleNameError, missing_rules, rule_entries, rule_file
 from dfe_engine.hunts.rule_registry import RuleNotFoundError
 from dfe_engine.hunts.rule_rewriter import RuleRewriter
 from dfe_engine.hunts.run_status import (
@@ -84,22 +86,8 @@ from dfe_engine.hunts.spec_loader import interval_seconds_for
 from dfe_engine.hunts.validator import HuntValidator, UnknownRuleError
 from dfe_engine.names import HuntName, InvalidNameError, validate_rule_name
 from dfe_engine.orgs.tenant_scope import tenant_ids_by_org
+from dfe_engine.settings import DFESettings
 from dfe_engine.yaml_utils import YAMLError, yaml_load
-
-
-def _rules_from_stored(rules: Any) -> list[dict[str, Any]]:
-    """Normalize on-disk hunt ``rules`` for ``HuntRuleEntry`` parsing."""
-    if not isinstance(rules, list):
-        return []
-    out: list[dict[str, Any]] = []
-    for entry in rules:
-        if isinstance(entry, str):
-            out.append({"rule_name": entry})
-        elif isinstance(entry, dict):
-            name = entry.get("rule_name")
-            if isinstance(name, str) and name:
-                out.append(dict(entry))
-    return out
 
 
 def _rules_to_yaml(rule_names: list[str]) -> list[dict[str, str]]:
@@ -112,13 +100,13 @@ def _rules_keeping_entries(rule_names: list[str], stored: dict[str, Any]) -> lis
     The API takes rules by name only, so an edit would otherwise drop a ``source_table_name``
     or ``target_table_name`` a hunt written straight to the deploy repo gives a rule.
     """
-    held = {entry["rule_name"]: entry for entry in _rules_from_stored(stored.get("rules"))}
+    held = {entry["rule_name"]: entry for entry in rule_entries(stored.get("rules"))}
     return [held.get(name, {"rule_name": name}) for name in rule_names]
 
 
 def _held_rules(stored: dict[str, Any]) -> set[str]:
     """The rule names a stored hunt already names."""
-    return {entry["rule_name"] for entry in _rules_from_stored(stored.get("rules"))}
+    return {entry["rule_name"] for entry in rule_entries(stored.get("rules"))}
 
 
 def _refuse_new_rule_names(rules: list[str], stored: dict[str, Any]) -> None:
@@ -500,7 +488,7 @@ class HuntDetailResponse(_HuntConfigFields):
     def from_stored_config(cls, name: str, config: dict[str, Any]) -> HuntDetailResponse:
         """Build the response from a stored hunt config."""
         payload = {k: v for k, v in config.items() if k not in ("hunt_id", "name")}
-        payload["rules"] = _rules_from_stored(config.get("rules"))
+        payload["rules"] = rule_entries(config.get("rules"))
         payload["display_name"] = resolve_display_name(config, name)
         stored_ids = config.get(CUSTOMER_TENANT_IDS)
         # A hand-written entry the runner would not read is shown as absent, not a 500.
@@ -562,15 +550,9 @@ class HuntRunQueued(BaseModel):
 # -- Dependencies --------------------------------------------
 
 
-def _data_database_client() -> tuple[Any, str]:
+def _data_database_client(settings: DFESettings) -> tuple[Any, str]:
     """The ClickHouse client and data database the coordination tables live in."""
-    from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
-    from dfe_engine.settings import get_settings
-
-    return (
-        ClickHouseManager.get_instance().get_clickhouse_client(),
-        get_settings().clickhouse.effective_data_database,
-    )
+    return get_clickhouse_client(settings), settings.clickhouse.effective_data_database
 
 
 def _clickhouse_unreachable(exc: BaseException) -> bool:
@@ -587,7 +569,7 @@ def _clickhouse_unreachable(exc: BaseException) -> bool:
     return isinstance(exc, ServiceUnavailable) or is_connection_error(exc)
 
 
-def _live_runners() -> int:
+def _live_runners(settings: DFESettings) -> int:
     """Best-effort count of hunt runners that have beaten within their last two polls.
 
     Hunt execution runs in the separate dfe-hunt-runner service and coordinates via
@@ -596,13 +578,13 @@ def _live_runners() -> int:
     table does not exist yet.
     """
     try:
-        client, db = _data_database_client()
+        client, db = _data_database_client(settings)
         return live_runner_count(client, db, int(time.time()))
     except Exception:
         return 0
 
 
-def _run_status_for(hunt_names: list[str], now: int) -> dict[str, RunStatus]:
+def _run_status_for(settings: DFESettings, hunt_names: list[str], now: int) -> dict[str, RunStatus]:
     """Per-hunt run state, or an empty map when ClickHouse cannot answer.
 
     Best-effort on purpose: the hunt list is configuration, and it has to keep
@@ -610,14 +592,16 @@ def _run_status_for(hunt_names: list[str], now: int) -> dict[str, RunStatus]:
     than the whole page failing.
     """
     try:
-        client, db = _data_database_client()
+        client, db = _data_database_client(settings)
         return read_run_status(client, db, hunt_names, now)
     except Exception as exc:
-        logger.warning(f"hunt run status unavailable: {exc}")
+        logger.warning("hunt run status unavailable", error=str(exc))
         return {}
 
 
-def _clear_auto_disable(name: str, *, enabled: bool | None, outcome: WriteOutcome | None) -> None:
+def _clear_auto_disable(
+    settings: DFESettings, name: str, *, enabled: bool | None, outcome: WriteOutcome | None
+) -> None:
     """Lift the runner's stop on a hunt when a direct save names ``enabled: true``.
 
     An edit that omits ``enabled`` leaves the stop where it is, and so does a save
@@ -631,17 +615,20 @@ def _clear_auto_disable(name: str, *, enabled: bool | None, outcome: WriteOutcom
     if enabled is not True or (outcome is not None and outcome.review_required):
         return
     try:
-        client, db = _data_database_client()
+        client, db = _data_database_client(settings)
         run = read_run_status(client, db, [name], int(time.time())).get(name)
         if run is None or run.auto_disabled_at is None:
             return
         clear_auto_disable(client, db, name)
     except Exception as exc:
-        raise ProblemError(
+        raise backend_failure(
             503,
-            f"Hunt '{name}' was saved, but the runner's stop on it could not be cleared: "
-            f"{exc}. Repeat the request once ClickHouse answers.",
-            code="auto_disable_not_cleared",
+            "auto_disable_not_cleared",
+            f"Hunt '{name}' was saved, but the runner's stop on it could not be cleared. "
+            "Repeat the request once ClickHouse answers.",
+            exc,
+            event="hunt auto-disable not cleared",
+            hunt=name,
         ) from exc
 
 
@@ -650,19 +637,19 @@ def _enabled_flag(value: Any) -> bool:
     return value is None or value is True
 
 
-def _learned_offsets(enabled: bool) -> dict[str, tuple[int, int]]:
+def _learned_offsets(settings: DFESettings) -> dict[str, tuple[int, int]]:
     """The offsets ``hunt_schedule`` holds, read once per listing when smoothing is on.
 
     Best-effort like the run state: an unreadable table leaves every next_due on
     its hash offset rather than failing the page.
     """
-    if not enabled:
+    if not settings.hunts.smoothing.enabled:
         return {}
     try:
-        client, db = _data_database_client()
+        client, db = _data_database_client(settings)
         return read_schedule(client, db)
     except Exception as exc:
-        logger.warning(f"hunt schedule offsets unavailable: {exc}")
+        logger.warning("hunt schedule offsets unavailable", error=str(exc))
         return {}
 
 
@@ -754,6 +741,7 @@ def _attach_rule_descriptions(detail: HuntDetailResponse, rules: Any) -> HuntDet
 def get_engine_status(
     user: CurrentUser,
     registry: HuntConfigReg,
+    settings: Settings,
 ) -> HuntEngineStatus:
     """Report hunt scheduling status.
 
@@ -763,7 +751,7 @@ def get_engine_status(
     hunt running", read the per-hunt ``running`` on the hunts list. ``hunt_count`` is
     the configured-hunt count.
     """
-    runners = _live_runners()
+    runners = _live_runners(settings)
     return HuntEngineStatus(
         running=runners > 0,
         runners=runners,
@@ -820,9 +808,9 @@ def list_hunts(
     )
     raw = sort_by_order(raw, query.order_by)
     now = int(time.time())
-    status = _run_status_for([row["name"] for row in raw], now)
+    status = _run_status_for(settings, [row["name"] for row in raw], now)
     fraction = settings.hunts.phase_spread_fraction
-    learned = _learned_offsets(settings.hunts.smoothing.enabled)
+    learned = _learned_offsets(settings)
     rules_dir = _rules_dir(settings, rules)
     summaries = [
         _hunt_row_to_summary(row, status.get(row["name"]), now, fraction, learned, rules_dir)
@@ -857,12 +845,15 @@ def create_hunt(
     ``unknown_org`` when a customer names no registered org.
     """
     if registry.name_exists(body.name):
-        raise ProblemError(409, f"Hunt '{body.name}' already exists", code="conflict")
+        raise name_taken("Hunt", body.name, None)
     config = body.to_config_dict(hunt_name=body.name)
     _validate_hunt_config(config, settings, rules)
     _check_hunt_will_run(config, settings, rules)
     _resolve_customers(request, config)
-    outcome = registry.save(body.name, config, created_by=user.user_id)
+    try:
+        outcome = registry.save(body.name, config, created_by=user.user_id, create_only=True)
+    except HuntExistsError as exc:
+        raise name_taken("Hunt", body.name, exc.branch) from None
     apply_review_headers(response, outcome)
     audit_resource_change(user.user_id, "hunt", body.name, "created", review_audit_detail(outcome))
     return _attach_rule_descriptions(
@@ -907,7 +898,7 @@ def _execution(name: str, row: HuntExecutionRow) -> HuntExecution:
     dependencies=[Depends(require_platform_action(scopes_dict["hunt_read"]))],
 )
 def list_hunt_executions(
-    name: str, registry: HuntConfigReg, query: ListParams
+    name: str, registry: HuntConfigReg, query: ListParams, settings: Settings
 ) -> Page[HuntExecution]:
     """List one hunt's finished fires, newest first.
 
@@ -926,18 +917,18 @@ def list_hunt_executions(
 
     start = decode_page_token(query) + query.skip
     try:
-        client, db = _data_database_client()
+        client, db = _data_database_client(settings)
         rows, total = read_hunt_executions(client, db, name, limit=query.page_size, offset=start)
     except Exception as exc:
         if not _clickhouse_unreachable(exc):
-            logger.exception(f"could not list executions for hunt '{name}': {exc}")
+            logger.exception("could not list hunt executions", hunt=name, error=str(exc))
             raise ProblemError(
                 500,
                 "The executions could not be listed and the cause was not a ClickHouse "
                 "connection failure; the error is in the engine log",
                 code="executions_unavailable",
             ) from exc
-        logger.error(f"could not list executions for hunt '{name}': {exc}")
+        logger.error("could not list hunt executions", hunt=name, error=str(exc))
         raise ProblemError(
             503,
             "The hunt coordination tables in ClickHouse are unreachable, so the "
@@ -982,7 +973,7 @@ def get_hunt(
         ),
         rules,
     )
-    run = _run_status_for([name], int(time.time())).get(name)
+    run = _run_status_for(settings, [name], int(time.time())).get(name)
     if run is not None:
         detail.auto_disabled_at = run.auto_disabled_at
         detail.auto_disabled_reason = run.auto_disabled_reason
@@ -1026,13 +1017,16 @@ def update_hunt(
     config["rules"] = _rules_keeping_entries(body.rules, stored)
     if body.enabled is None and "enabled" in stored:
         config["enabled"] = stored["enabled"]
+    # The alert destinations are linked through /alerts, so an edit keeps the stored ones.
+    if "alerts" in stored:
+        config["alerts"] = stored["alerts"]
     _validate_hunt_config(config, settings, rules, _held_rules(stored))
     # A disabled hunt runs nothing, so one whose rule or target broke can still be switched off.
     if config.get("enabled", True) is not False:
         _check_hunt_will_run(config, settings, rules)
     _resolve_customers(request, config)
     outcome = registry.save(name, config, created_by=user.user_id)
-    _clear_auto_disable(name, enabled=body.enabled, outcome=outcome)
+    _clear_auto_disable(settings, name, enabled=body.enabled, outcome=outcome)
     apply_review_headers(response, outcome)
     audit_resource_change(user.user_id, "hunt", name, "updated", review_audit_detail(outcome))
     return _attach_rule_descriptions(
@@ -1106,19 +1100,19 @@ def trigger_hunt(
 
     fire = int(time.time())
     try:
-        client, db = _data_database_client()
+        client, db = _data_database_client(settings)
         ChCoordinator(client, database=db).request_run(name, fire)
     except Exception as exc:
         if not _clickhouse_unreachable(exc):
             # A 503 here would claim ClickHouse is down when it is not.
-            logger.exception(f"could not queue a run for hunt '{name}': {exc}")
+            logger.exception("could not queue a hunt run", hunt=name, error=str(exc))
             raise ProblemError(
                 500,
                 "The run could not be queued and the cause was not a ClickHouse "
                 "connection failure; the error is in the engine log",
                 code="queue_failed",
             ) from exc
-        logger.error(f"could not queue a run for hunt '{name}': {exc}")
+        logger.error("could not queue a hunt run", hunt=name, error=str(exc))
         raise ProblemError(
             503,
             "The hunt coordination tables in ClickHouse are unreachable, "

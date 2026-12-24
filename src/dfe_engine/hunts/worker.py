@@ -189,7 +189,7 @@ class HuntWorker:
     def _execution_cost(self, spec: HuntSpec) -> tuple[int, str]:
         """The fire's cost window and estimate JSON, or zeros when it is not measured."""
         guard = self._guard
-        if guard is None or not hasattr(self._ch, "query"):
+        if guard is None:
             return 0, ""
         try:
             return measure_hunt_cost(self._ch, spec, guard)

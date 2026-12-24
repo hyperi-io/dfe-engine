@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 from dfe_schemas.clickhouse import Platform
 from pydantic import BaseModel, Field, model_validator
-from scalo.logger import logger
 
 from dfe_engine.clickhouse.statements import ddl_settings
 from dfe_engine.schema.applier import (
@@ -19,7 +18,7 @@ from dfe_engine.schema.applier import (
     ttl_move,
 )
 from dfe_engine.schema.schema_builder_v2 import SchemaBuilderV2, SchemaBuildResult
-from dfe_engine.source.models import Source, validate_source_name
+from dfe_engine.source.models import Source, semver_tuple, validate_source_name
 from dfe_engine.source.type_registry import TypeRegistry
 from dfe_engine.yaml_utils import yaml_dump, yaml_load
 
@@ -268,10 +267,7 @@ class SourceDeployDocument(BaseModel):
 
 
 def _semver_sort_key(version_id: str) -> tuple[int, int, int]:
-    parts = str(version_id).split(".")
-    if len(parts) != 3 or not all(p.isdigit() for p in parts):
-        return (0, 0, 0)
-    return (int(parts[0]), int(parts[1]), int(parts[2]))
+    return semver_tuple(version_id) or (0, 0, 0)
 
 
 def previous_deployed_version_ids(
@@ -557,24 +553,6 @@ def execute_ddl(client: Any, statement: str) -> Any:
     return client.execute(statement, settings=ddl_settings(statement))
 
 
-def execute_ddl_statements(
-    client: Any,
-    statements: list[str],
-) -> tuple[list[str], list[tuple[str, str]]]:
-    """Run DDL statements. Return (executed, failed)."""
-    executed: list[str] = []
-    failed: list[tuple[str, str]] = []
-    for stmt in statements:
-        try:
-            execute_ddl(client, stmt)
-            executed.append(stmt)
-            logger.info(f"Source deploy DDL executed: {stmt[:80]}...")
-        except Exception as exc:
-            failed.append((stmt, str(exc)))
-            logger.error(f"Source deploy DDL failed: {stmt[:80]} - {exc}")
-    return executed, failed
-
-
 def _build_record_from_artifact(artifact: SourceBuildArtifact) -> SourceBuildVersionRecord:
     return SourceBuildVersionRecord(
         built_at=artifact.built_at,
@@ -699,7 +677,7 @@ class SourceDeploymentStore:
             merged_versions[vid] = data
         if not merged_versions:
             return None
-        latest = max(merged_versions.keys())
+        latest = max(merged_versions, key=_semver_sort_key)
         out: dict[str, Any] = {
             "source": source_name,
             "current": latest,
@@ -768,7 +746,7 @@ class SourceDeploymentStore:
                 path.unlink()
             return True
         if doc.current not in doc.versions:
-            doc.current = sorted(doc.versions.keys())[-1]
+            doc.current = max(doc.versions, key=_semver_sort_key)
         yaml_dump(doc.model_dump(mode="json"), path)
         return True
 
@@ -786,6 +764,35 @@ class SourceDeploymentStore:
                 path.unlink()
                 removed.append(path)
         return removed
+
+    def retire_source_records(self, source_name: str) -> None:
+        """Empty a deleted source's records, leaving a deploy record that still names it.
+
+        The empty record keeps a held delete's cleanup due, and a source that later
+        takes the name reads no history from it.
+        """
+        path = self._source_file(self.deploys_dir, source_name)
+        yaml_dump(SourceDeployDocument(source=source_name).model_dump(mode="json"), path)
+        for root in (self.builds_dir, self.plans_dir):
+            self._source_file(root, source_name).unlink(missing_ok=True)
+
+    @property
+    def _search_removals_dir(self) -> Path:
+        # No source name holds a dot, so this is never a source's own record folder.
+        return self.deploys_dir / ".search-removals"
+
+    def mark_search_removal(self, source_name: str) -> None:
+        """Record that a deleted source's Search source still has to go."""
+        self._search_removals_dir.mkdir(exist_ok=True)
+        self._source_file(self._search_removals_dir, source_name).touch()
+
+    def clear_search_removal(self, source_name: str) -> None:
+        """Drop the mark for a source name, where there is one."""
+        self._source_file(self._search_removals_dir, source_name).unlink(missing_ok=True)
+
+    def pending_search_removals(self) -> list[str]:
+        """Every source name whose Search source is marked to go."""
+        return sorted(path.stem for path in self._search_removals_dir.glob("*.yaml"))
 
     def load_build(self, source_name: str, version: str) -> SourceBuildArtifact | None:
         """The stored build of a source version, or None."""
@@ -818,8 +825,14 @@ class SourceDeploymentStore:
             return None
         return _plan_artifact_from_record(source_name, version, doc.versions[version])
 
-    def save_deploy(self, result: SchemaDeployResult, source: Source) -> Path:
-        """Store a deploy result, recording its version as deployed when it applied."""
+    def save_deploy(
+        self, result: SchemaDeployResult, source: Source, *, deployed: bool | None = None
+    ) -> Path:
+        """Store a deploy result, recording its version as deployed when it applied.
+
+        ``deployed`` marks the version deployed in place of ``result.applied``, so a
+        record can be stored before its apps reconcile without reading as applied.
+        """
         _assert_version_on_source(source, result.version)
         doc = self._read_document(
             self.deploys_dir,
@@ -832,7 +845,7 @@ class SourceDeploymentStore:
             versions={},
         )
         doc.versions[result.version] = result
-        if result.applied:
+        if result.applied if deployed is None else deployed:
             doc.deployed_version = result.version
         doc.versions = _prune_versions_to_source(doc.versions, source)
         path = self._source_file(self.deploys_dir, source.source)

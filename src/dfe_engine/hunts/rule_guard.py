@@ -39,13 +39,14 @@ from sqlglot.tokens import Token, TokenType
 
 from ..clickhouse.function_guard import (
     CallNotPermittedError,
+    in_takes_a_table,
     refuse_calls_outside_the_row,
-    tokenize,
 )
 from ..clickhouse.quoting import quote_identifier
 from ..settings import LOOKUP_DATABASE_PATTERN, DetectionGuardSettings
 from .hunt_output import matching_rows, tenant_condition
 from .rule_model import Rule
+from .where_text import WhereText
 
 # Header columns every DFE event carries, so a presence check on one narrows nothing.
 ALWAYS_PRESENT_COLUMNS = frozenset({"_json", "_uuid", "_timestamp", "_timestamp_load"})
@@ -106,7 +107,7 @@ def source_label(rule: Rule) -> str:
 # -- A rule that matches every event --------------------------------------
 
 
-def match_everything(where: str, source: str) -> str | None:
+def match_everything(where: str | WhereText, source: str) -> str | None:
     """Say why a detection condition matches every event, or None when it narrows.
 
     A condition matches everything when it reduces to TRUE: a tautology such as
@@ -121,11 +122,8 @@ def match_everything(where: str, source: str) -> str | None:
     Returns:
         The refusal message, or None when the condition narrows or cannot be read.
     """
-    if not where.strip():
-        return None
-    try:
-        tree = sqlglot.parse_one(where, read="clickhouse")
-    except SqlglotError, RecursionError:
+    condition = WhereText.of(where)
+    if not condition.text.strip() or condition.tree is None:
         return None
 
     present: list[str] = []
@@ -144,7 +142,8 @@ def match_everything(where: str, source: str) -> str | None:
         return node
 
     try:
-        reduced = simplify(_as_condition(tree.transform(replace)), dialect="clickhouse")
+        # transform() copies the tree, which the request's other checks still read.
+        reduced = simplify(_as_condition(condition.tree.transform(replace)), dialect="clickhouse")
     except SqlglotError, RecursionError:
         return None
     if not (isinstance(reduced, exp.Boolean) and reduced.this is True):
@@ -159,6 +158,42 @@ def match_everything(where: str, source: str) -> str | None:
     else:
         why = "its condition is always true"
     return f"This rule matches every event in {source}: {why}. Add a condition that narrows it."
+
+
+# -- A rule that matches part of a value ----------------------------------
+
+# Literal text between two wildcards, which is how a Search view renders a field:value term.
+_SUBSTRING_PATTERN = re.compile(r"%((?:\\.|[^\\%_])+)%", re.DOTALL)
+
+
+def substring_warning(where: str | WhereText) -> str | None:
+    """Say which terms a condition matches inside longer values, or None when it has none.
+
+    Args:
+        where: The rule's detection WHERE.
+
+    Returns:
+        The warning naming each term of an ``ILIKE '%term%'``, or None when there is
+        no such predicate or the condition cannot be read.
+    """
+    tree = WhereText.of(where).tree
+    if tree is None:
+        return None
+    terms: dict[str, None] = {}
+    for node in tree.find_all(exp.ILike):
+        pattern = node.expression
+        if not isinstance(pattern, exp.Literal):
+            continue
+        found = _SUBSTRING_PATTERN.fullmatch(str(pattern.this))
+        if found:
+            terms[re.sub(r"\\(.)", r"\1", found[1])] = None
+    if not terms:
+        return None
+    named = ", ".join(repr(term) for term in terms)
+    return (
+        f"This rule matches part of a value: {named} also matches any longer value "
+        'containing it. To match the whole value, search with field:"value".'
+    )
 
 
 def _unwrap(node: exp.Expr) -> exp.Expr:
@@ -337,7 +372,9 @@ def preview_settings(guard: DetectionGuardSettings) -> dict[str, float | int | s
     }
 
 
-def refuse_offbox_calls(where: str, *, subject: str = "A rule's detection condition") -> str | None:
+def refuse_offbox_calls(
+    where: str | WhereText, *, subject: str = "A rule's detection condition"
+) -> str | None:
     """Say why a detection condition may not run, or None when every call is fine.
 
     The condition is spliced into the preview's count and into the hunt
@@ -354,17 +391,20 @@ def refuse_offbox_calls(where: str, *, subject: str = "A rule's detection condit
     Returns:
         The refusal message, or None when the condition calls nothing refused.
     """
-    if not where.strip():
+    condition = WhereText.of(where)
+    if not condition.text.strip():
         return None
     try:
-        refuse_calls_outside_the_row(where, subject=subject)
+        refuse_calls_outside_the_row(
+            condition.text, subject=subject, tokens=condition.tokens(subject)
+        )
     except CallNotPermittedError as exc:
         return str(exc)
     return None
 
 
 def refuse_condition_escape(
-    where: str,
+    where: str | WhereText,
     *,
     subject: str = "A rule's detection condition",
     lookup_databases: Collection[str] = (),
@@ -374,7 +414,7 @@ def refuse_condition_escape(
     The hunt runner wraps the condition in a bracket ANDed with the window and the
     hunt's orgs. A condition that closes it early, ``x = 1) OR (1 = 1``, would OR its
     way past both. One holding a SELECT, ``x IN (SELECT y FROM t)``, or naming a table
-    after IN (:func:`_in_takes_a_table`) answers from rows neither holds, and its user
+    after IN (:func:`in_takes_a_table`) answers from rows neither holds, and its user
     is not pinned to an org. Brackets and keywords inside a string or a comment are
     not read.
 
@@ -390,14 +430,16 @@ def refuse_condition_escape(
     Returns:
         The refusal message, or None when the condition stays inside its bracket.
     """
+    condition = WhereText.of(where)
+    text = condition.text
     try:
-        tokens = tokenize(where, subject=subject)
+        tokens = condition.tokens(subject)
     except CallNotPermittedError as exc:
         return str(exc)
     lookups = tuple(lookup_databases)
     for index, token in enumerate(tokens):
         if token.token_type is TokenType.SELECT:
-            refusal = _lookup_refusal(where, tokens, index, lookups, subject)
+            refusal = _lookup_refusal(text, tokens, index, lookups, subject)
             if refusal is not None:
                 return refusal
     depth = 0
@@ -405,9 +447,9 @@ def refuse_condition_escape(
         if (
             token.token_type is TokenType.IN
             and not _in_takes_a_select(tokens, index)
-            and _in_takes_a_table(tokens, index)
+            and in_takes_a_table(tokens, index)
         ):
-            table_db = _lookup_table_database(where, tokens, index)
+            table_db = _lookup_table_database(text, tokens, index)
             if table_db is None or table_db not in lookups:
                 return (
                     f"{subject} may not name a table after IN, which reads its rows: "
@@ -612,39 +654,8 @@ def _lookup_refusal(
     return shape
 
 
-_NAME_TOKENS = frozenset({TokenType.VAR, TokenType.IDENTIFIER, TokenType.DOT})
-_LITERAL_TOKENS = frozenset({TokenType.STRING, TokenType.NUMBER})
-
-
-def _names_something(token: Token) -> bool:
-    """Whether a token can be part of a table name: a word, a quoted name or a dot."""
-    if token.token_type in _NAME_TOKENS:
-        return True
-    return token.token_type not in _LITERAL_TOKENS and token.text.isidentifier()
-
-
-def _in_takes_a_table(tokens: list[Token], index: int) -> bool:
-    """Whether the IN at ``index`` takes a table: ``IN t``, ``IN db.t``, ``IN (t)``, ``IN ((t))``.
-
-    ClickHouse reads a lone name after IN, bracketed or not, as a table unless a
-    column of that name shadows it. Anything but a bracket after IN is refused, and
-    a bracket holding nothing but a name is too.
-    """
-    following = tokens[index + 1 :]
-    opened = 0
-    while opened < len(following) and following[opened].token_type is TokenType.L_PAREN:
-        opened += 1
-    if not opened:
-        return True
-    inside = following[opened:]
-    run = 0
-    while run < len(inside) and _names_something(inside[run]):
-        run += 1
-    return 0 < run < len(inside) and inside[run].token_type is TokenType.R_PAREN
-
-
 def refuse_rule_condition(
-    where: str,
+    where: str | WhereText,
     *,
     subject: str = "A rule's detection condition",
     lookup_databases: Collection[str] = (),
@@ -662,10 +673,11 @@ def refuse_rule_condition(
     Returns:
         The first refusal message, or None.
     """
-    if not where.strip():
+    condition = WhereText.of(where)
+    if not condition.text.strip():
         return None
-    return refuse_offbox_calls(where, subject=subject) or refuse_condition_escape(
-        where, subject=subject, lookup_databases=lookup_databases
+    return refuse_offbox_calls(condition, subject=subject) or refuse_condition_escape(
+        condition, subject=subject, lookup_databases=lookup_databases
     )
 
 
@@ -687,20 +699,21 @@ def refuse_direct_query(query: str) -> str | None:
     Returns:
         The refusal message, starting ``A hunt's query``, or None.
     """
-    offbox = refuse_offbox_calls(query, subject=_QUERY_SUBJECT)
-    if offbox is not None:
-        return offbox
     try:
         statements = [s for s in sqlglot.parse(query, read="clickhouse") if s is not None]
-    except (SqlglotError, RecursionError) as exc:
+    # sqlglot raises AttributeError and RecursionError too, on some input it cannot read.
+    except Exception as exc:
         detail = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
         return f"{_QUERY_SUBJECT} does not parse as ClickHouse SQL: {detail}"
     if len(statements) != 1:
         return f"{_QUERY_SUBJECT} must be one statement, not {len(statements)}"
     statement = statements[0]
-    if isinstance(statement, exp.Query) or _inserts_a_select(statement):
-        return None
-    keyword = statement.sql(dialect="clickhouse").split(None, 1)[0].upper()
+    permitted = isinstance(statement, exp.Query) or _inserts_a_select(statement)
+    if permitted or isinstance(statement, exp.Insert):
+        offbox = refuse_offbox_calls(query, subject=_QUERY_SUBJECT)
+        if permitted or offbox is not None:
+            return offbox
+    keyword = statement.sql(dialect="clickhouse").partition(" ")[0].upper() or "an empty statement"
     return (
         f"{_QUERY_SUBJECT} must be a SELECT, or an INSERT INTO a table from a SELECT, not {keyword}"
     )
@@ -745,13 +758,13 @@ def volume_verdict(
     broad = ratio is not None and ratio >= guard.block_match_ratio
     if per_day > guard.block_per_day or (broad and per_day > guard.ack_per_day):
         band = VolumeBand.PLAINLY_BAD
-        warnings = [f"{lead} -- far more than a team can review. Narrow it before it runs."]
+        warnings = [f"{lead}, far more than a team can review. Narrow it before it runs."]
     elif per_day > guard.ack_per_day:
         band = VolumeBand.WARN
-        warnings = [f"{lead} -- consider narrowing it."]
+        warnings = [f"{lead}. Consider narrowing it."]
     elif per_day > guard.warn_per_day:
         band = VolumeBand.GUIDANCE
-        warnings = [f"{lead} -- more than one analyst typically reviews."]
+        warnings = [f"{lead}, more than one analyst typically reviews."]
     else:
         band = VolumeBand.OK
         warnings = []

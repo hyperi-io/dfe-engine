@@ -105,7 +105,6 @@ def _log_rules_without_sources(source_registry: Any) -> None:
 
 def _bootstrap_orgs(app: FastAPI, settings: DFESettings) -> None:
     """Build the org registry and where your org is named, then seed the orgs the settings name."""
-    import os
     from pathlib import Path
 
     from dfe_engine.api.deps import get_hunt_config_registry_optional
@@ -113,7 +112,7 @@ def _bootstrap_orgs(app: FastAPI, settings: DFESettings) -> None:
     from dfe_engine.orgs.registry import OrgRegistry
     from dfe_engine.orgs.seed import seed_orgs
 
-    config_dir = settings.config_dir or os.environ.get("DFE_CONFIG_DIR", "")
+    config_dir = settings.config_dir
     config_root = Path(config_dir) if config_dir else Path("config")
     app.state.org_registry = OrgRegistry(config_root / "orgs")
     app.state.org_registry.home = HomeOrgStore(
@@ -164,7 +163,6 @@ def _keep_bearer_tokens_in_step(app: FastAPI) -> None:
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     """Application lifespan: bootstrap registries on startup, cleanup on shutdown."""
     import asyncio
-    import os
     from pathlib import Path
 
     settings: DFESettings = app.state.settings
@@ -200,7 +198,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     from dfe_engine.gitcrud.factory import build_gitcrud
 
     try:
-        gitcrud = build_gitcrud(settings.gitops, app.state.metrics_manager)
+        gitcrud = build_gitcrud(
+            settings.gitops, app.state.metrics_manager, tls=settings.outbound_tls("forge")
+        )
     except Exception as exc:  # never let gitops setup break app startup
         logger.warning("Governed Ops gitcrud unavailable", error=str(exc))
         gitcrud = None
@@ -429,7 +429,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
     auth_dir_str = settings.auth.auth_dir
     if not auth_dir_str:
-        config_dir = settings.config_dir or os.environ.get("DFE_CONFIG_DIR", "")
+        config_dir = settings.config_dir
         if config_dir:
             auth_dir_str = str(Path(config_dir) / "auth")
         else:
@@ -545,6 +545,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             base_url=settings.hyperdx.base_url,
             token_provider=token_source.token,
             tls=settings.outbound_tls("hyperdx"),
+            ca_cert=settings.hyperdx.ca_cert,
         )
         logger.info("HyperDX client initialized", base_url=settings.hyperdx.base_url)
 
@@ -773,32 +774,37 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     )
 
     # Production+team holds a source deploy until its review merges, and main is read
-    # here on a timer for the ones that have.
+    # here on a timer for the ones that have. Elsewhere no write is held, and the timer
+    # only retries the Search removals a delete left behind.
     from dfe_engine.gitcrud.auto_merge import gate
 
-    if gitcrud is not None and not gate(settings.env, settings.gitops.mode)[0]:
-        from dfe_engine.api.v1.sources import converge_merged_deploys
+    if gitcrud is not None:
+        from dfe_engine.api.v1.sources import converge_merged_deploys, retry_search_removals
         from dfe_engine.governance.ch.trigger import request_every
 
         loop = asyncio.get_running_loop()
+        held = not gate(settings.env, settings.gitops.mode)[0]
+        timed_pass = converge_merged_deploys if held else retry_search_removals
 
-        def converge_merged_now() -> Any:
-            # On the app's loop, which owns the HyperDX client the deploy writes through.
-            return asyncio.run_coroutine_threadsafe(converge_merged_deploys(app), loop).result()
+        def run_timed_pass() -> Any:
+            # On the app's loop, which owns the HyperDX client both passes write through.
+            return asyncio.run_coroutine_threadsafe(timed_pass(app), loop).result()
 
-        app.state.merged_deploy_converge = ReconcileTrigger(
-            converge_merged_now, reconcile="merged_deploys"
+        trigger = ReconcileTrigger(
+            run_timed_pass, reconcile="merged_deploys" if held else "search_removals"
         )
-        app.state.merged_deploy_ticker = asyncio.create_task(
-            request_every(
-                app.state.merged_deploy_converge, settings.gitops.converge_interval_seconds
-            ),
-            name="merged-deploy-ticker",
+        setattr(app.state, "merged_deploy_converge" if held else "search_removal_retry", trigger)
+        app.state.source_ticker = asyncio.create_task(
+            request_every(trigger, settings.gitops.converge_interval_seconds), name="source-ticker"
         )
+
+    from dfe_engine.api.mirror_retry import start_mirror_retry
+
+    app.state.mirror_retry = start_mirror_retry(app)
 
     health.set_started()
     health.set_ready()
-    logger.info(f"DFE Engine API started (port={settings.api.port})")
+    logger.info("DFE Engine API started", port=settings.api.port)
     yield
     health.set_ready(False)
     stack_resolution = getattr(app.state, "stack_resolution", None)
@@ -829,14 +835,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     if startup_topic_ensure is not None:
         startup_topic_ensure.cancel()
         await asyncio.gather(startup_topic_ensure, return_exceptions=True)
-    merged_deploy_ticker = getattr(app.state, "merged_deploy_ticker", None)
-    if merged_deploy_ticker is not None:
-        merged_deploy_ticker.cancel()
-        await asyncio.gather(merged_deploy_ticker, return_exceptions=True)
-    merged_deploy_converge = getattr(app.state, "merged_deploy_converge", None)
-    if merged_deploy_converge is not None:
-        # A run deploys through the registries and the deploy repo, so it ends before they close.
-        await asyncio.to_thread(merged_deploy_converge.close, 10.0)
+    source_ticker = getattr(app.state, "source_ticker", None)
+    if source_ticker is not None:
+        source_ticker.cancel()
+        await asyncio.gather(source_ticker, return_exceptions=True)
+    for attribute in ("merged_deploy_converge", "search_removal_retry"):
+        if (source_trigger := getattr(app.state, attribute, None)) is not None:
+            # A run reads the registries and the deploy repo, so it ends before they close.
+            await asyncio.to_thread(source_trigger.close, 10.0)
     from dfe_engine.governance.ch import TRIGGER_ATTRIBUTES
 
     for attribute in TRIGGER_ATTRIBUTES:
@@ -844,6 +850,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         if reconcile_trigger is not None:
             # A run reads the org and group stores, so it ends before the stores close.
             await asyncio.to_thread(reconcile_trigger.close, 10.0)
+    mirror_retry = getattr(app.state, "mirror_retry", None)
+    if mirror_retry is not None:
+        from dfe_engine.kube_health import kube_health
+
+        kube_health().on_failed(None)
+        # A sync reads the org and destination registries, so it ends before they close.
+        await asyncio.to_thread(mirror_retry.close, 10.0)
     schema_retry = getattr(app.state, "schema_retry", None)
     if schema_retry is not None:
         # A pass seeds the core sources through the registry, so it ends before the registries close.
@@ -933,6 +946,7 @@ def create_app(
     from dfe_engine.api.metrics import ApiMetrics
     from dfe_engine.auth.oidc.rp import LoginMetrics
     from dfe_engine.auth.oidc.sync import SyncMetrics
+    from dfe_engine.kube_health import KubeMetrics, kube_health
     from dfe_engine.schema.metrics import SchemaMetrics
     from dfe_engine.yaml_health import YamlWriteMetrics, write_health
 
@@ -961,6 +975,7 @@ def create_app(
     app.state.ch_projection_skips = ProjectionSkips(metrics_manager)
     # Every store writes YAML without the app in reach, so its refusals count process-wide.
     write_health().bind(YamlWriteMetrics(metrics_manager))
+    kube_health().bind(KubeMetrics(metrics_manager))
 
     # Parsed once here, so a bad entry is logged and counted once rather than per request.
     from dfe_engine.admin_links import AdminLinkMetrics, AdminLinks, parse_links
@@ -988,9 +1003,8 @@ def create_app(
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
-        # A browser hides every other response header from a cross-origin
-        # caller, and If-Match writes need the ETag the read returned.
-        expose_headers=["ETag"],
+        # A browser hides every other response header from a cross-origin caller.
+        expose_headers=["ETag", "Retry-After", "X-DFE-Review-Required", "X-DFE-PR-Url"],
     )
 
     # Session cookie for the OIDC relying-party flow: Authlib's starlette client

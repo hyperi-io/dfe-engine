@@ -20,6 +20,7 @@ import pytest
 
 from dfe_engine.hyperdx import client as client_module
 from dfe_engine.hyperdx.client import HyperDXClient
+from dfe_engine.hyperdx.sources import remove_source
 from tests.support.loopback import CountingListener
 from tests.support.refusing_api import refusing_api
 
@@ -48,12 +49,26 @@ async def test_a_refused_request_leaves_the_breaker_closed(status: int):
     with refusing_api(status, {"error": "refused"}) as server:
         client = HyperDXClient(base_url=server.base_url, api_key="k")
 
-        assert await client.list_sources() is None
+        assert await client.list_dfe_sources() is None
         server.status, server.body = 200, TEAM
         team = await client.get_team()
 
         assert team == TEAM
-        assert server.paths == ["/sources", "/team"]
+        assert server.paths == ["/dfe/sources", "/team"]
+
+
+@pytest.mark.parametrize(
+    ("status", "removed"),
+    [(400, True), (409, True), (401, False), (403, False), (404, False), (503, False)],
+)
+async def test_only_a_refusal_that_stands_for_good_ends_a_source_removal(
+    status: int, removed: bool
+):
+    with refusing_api(status, {"error": "refused"}) as server:
+        client = HyperDXClient(base_url=server.base_url, api_key="k")
+
+        assert await remove_source(client, name="filebeat") is removed
+        assert server.paths == ["/dfe/sources/filebeat"]
 
 
 @pytest.mark.parametrize("status", [500, 502, 503])
@@ -105,14 +120,12 @@ async def test_every_call_is_skipped_while_the_breaker_is_open(audit_events: lis
         seen = len(server.paths)
 
         assert await client.invite_member("user@corp.com") is False
-        assert await client.list_sources() is None
-        assert await client.delete_source("s1") is False
         assert await client.put_dfe_source("filebeat", {"kind": "log"}) is None
         assert await client.delete_dfe_source("filebeat") is None
         assert await client.list_dfe_sources() is None
 
         assert len(server.paths) == seen
-        assert _skips(audit_events) == 6
+        assert _skips(audit_events) == 4
 
 
 @pytest.mark.usefixtures("reprobe_at_once")

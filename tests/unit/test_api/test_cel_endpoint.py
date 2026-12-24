@@ -10,8 +10,8 @@
 
 These endpoints power the live CEL validation in the TS UI. The router
 wraps ``dfe_engine.cel.syntax.check_syntax`` which in turn classifies via
-``dfe_engine.cel.classify`` and validates parser correctness via the
-``cel-interpreter`` Rust crate (same engine scalo-rs uses at runtime).
+``dfe_engine.cel.classify`` and validates parser correctness on grippo,
+the CEL engine scalo-rs uses at runtime.
 
 Tests cover:
 * Authentication required

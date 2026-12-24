@@ -34,21 +34,6 @@ from .models import (
 )
 
 
-def _bq(identifier: str) -> str:
-    """Backtick-quote a CH identifier - delegates to the canonical quoting module."""
-    return quote_identifier(identifier)
-
-
-def _sq(value: str) -> str:
-    r"""Single-quote a CH string literal - delegates to the canonical quoting module.
-
-    Uses ``quote_literal`` so backslashes are escaped BEFORE single quotes: a
-    RESTRICTIVE row-policy predicate must not fail open via a crafted ``\' OR 1=1``
-    (F-ROWPOLICY-BACKSLASH). The old inline ``_sq`` doubled quotes only.
-    """
-    return quote_literal(value)
-
-
 def _settings_kv(settings: dict[str, int]) -> str:
     """``k1 = v1, k2 = v2`` for a quota's maxima, sorted for stable diffs."""
     return ", ".join(f"{k} = {v}" for k, v in sorted(settings.items()))
@@ -98,11 +83,11 @@ def render_tier(tier: ChTier) -> list[str]:
     ``ALTER ROLE`` that attaches them. Every statement is idempotent, and the
     grant replaces the role's privileges, so one dropped from the tier is revoked.
     """
-    role = _bq(tier.role())
+    role = quote_identifier(tier.role())
     stmts: list[str] = [f"CREATE ROLE IF NOT EXISTS {role}"]
 
     if tier.settings:
-        prof = _bq(tier.profile())
+        prof = quote_identifier(tier.profile())
         kv = _profile_settings(tier.settings)
         # Create-then-alter so edits to an existing profile converge. A bare
         # IF NOT EXISTS silently ignores changed settings forever.
@@ -110,7 +95,7 @@ def render_tier(tier: ChTier) -> list[str]:
         stmts.append(f"ALTER SETTINGS PROFILE {prof} SETTINGS {kv}")
 
     if tier.quota:
-        qn = _bq(tier.quota_name())
+        qn = quote_identifier(tier.quota_name())
         maxima = _settings_kv(tier.quota_maxima())
         stmts.append(f"CREATE QUOTA IF NOT EXISTS {qn} TO {role}")
         stmts.append(
@@ -119,7 +104,7 @@ def render_tier(tier: ChTier) -> list[str]:
 
     stmts.append(ReplacingGrant(role, list(tier.grants)))
     if tier.settings:
-        stmts.append(f"ALTER ROLE {role} SETTINGS PROFILE {_bq(tier.profile())}")
+        stmts.append(f"ALTER ROLE {role} SETTINGS PROFILE {quote_identifier(tier.profile())}")
     return stmts
 
 
@@ -130,11 +115,11 @@ def render_service_role(role_def: ChServiceRole) -> list[str]:
     which holds the freshly minted secret - kept out of this pure path. The grant
     replaces the role's privileges, as the schema phase's apply of the role does.
     """
-    role = _bq(role_def.role())
+    role = quote_identifier(role_def.role())
     stmts: list[str] = []
 
     if role_def.settings:
-        prof = _bq(role_def.profile())
+        prof = quote_identifier(role_def.profile())
         stmts.append(f"CREATE SETTINGS PROFILE IF NOT EXISTS {prof}")
         stmts.append(
             f"ALTER SETTINGS PROFILE {prof} SETTINGS {_profile_settings(role_def.settings)}"
@@ -143,7 +128,7 @@ def render_service_role(role_def: ChServiceRole) -> list[str]:
     stmts.append(f"CREATE ROLE IF NOT EXISTS {role}")
     stmts.append(ReplacingGrant(role, list(role_def.grants)))
     if role_def.settings:
-        stmts.append(f"ALTER ROLE {role} SETTINGS PROFILE {_bq(role_def.profile())}")
+        stmts.append(f"ALTER ROLE {role} SETTINGS PROFILE {quote_identifier(role_def.profile())}")
     return stmts
 
 
@@ -161,14 +146,14 @@ def render_service_user(role_def: ChServiceRole, pw_hash: str) -> list[str]:
     converges the user to the stored secret's hash on every run. It is a no-op
     when they already match.
     """
-    qu = _bq(role_def.user())
+    qu = quote_identifier(role_def.user())
     stmts = [
-        f"CREATE USER IF NOT EXISTS {qu} IDENTIFIED WITH sha256_hash BY {_sq(pw_hash)}",
-        f"ALTER USER {qu} IDENTIFIED WITH sha256_hash BY {_sq(pw_hash)}",
-        f"GRANT {_bq(role_def.role())} TO {qu}",
+        f"CREATE USER IF NOT EXISTS {qu} IDENTIFIED WITH sha256_hash BY {quote_literal(pw_hash)}",
+        f"ALTER USER {qu} IDENTIFIED WITH sha256_hash BY {quote_literal(pw_hash)}",
+        f"GRANT {quote_identifier(role_def.role())} TO {qu}",
     ]
     if role_def.settings:
-        stmts.append(f"ALTER USER {qu} SETTINGS PROFILE {_bq(role_def.profile())}")
+        stmts.append(f"ALTER USER {qu} SETTINGS PROFILE {quote_identifier(role_def.profile())}")
     return stmts
 
 
@@ -195,7 +180,7 @@ def render_tenant_axis(
     table to default-deny. ``getSetting`` on a holder with NO pin throws, so a
     misconfigured grant fails closed and loudly rather than leaking.
     """
-    role = _bq(TENANT_ROLE)
+    role = quote_identifier(TENANT_ROLE)
     predicate = f"has(splitByChar(',', getSetting('{TENANT_SETTING}')), _org_id)"
     stmts: list[str] = [f"CREATE ROLE IF NOT EXISTS {role}"]
     # Under select_from_system_db_requires_grant the system database is
@@ -218,8 +203,8 @@ def _tenant_policy(db: str, table: str, *, using: str, role: str) -> list[str]:
     filter forever. The ALTER changes the filter in one step, so the table is
     never left with no restrictive policy at all.
     """
-    policy = _bq(tenant_policy_name(db, table))
-    target = f"{_bq(db)}.{_bq(table)}"
+    policy = quote_identifier(tenant_policy_name(db, table))
+    target = f"{quote_identifier(db)}.{quote_identifier(table)}"
     body = f"AS RESTRICTIVE FOR SELECT USING {using} TO {role}"
     return [
         f"CREATE ROW POLICY IF NOT EXISTS {policy} ON {target} {body}",
@@ -263,7 +248,7 @@ def render_pinned_user(
     demoted tier, a dropped ``extra_roles`` entry or a lifted tenant pin is
     revoked rather than left granted beside the new set.
     """
-    qu = _bq(user)
+    qu = quote_identifier(user)
     roles = [tier_role, *(extra_roles or [])]
     if org_ids:
         # The pin is comma-joined, so a comma inside an id would silently split
@@ -275,14 +260,14 @@ def render_pinned_user(
         if "" in org_ids:
             raise ValueError(f"org ids must not be empty: {org_ids!r}")
         roles.append(TENANT_ROLE)
-    granted = ", ".join(_bq(role) for role in roles)
+    granted = ", ".join(quote_identifier(role) for role in roles)
     stmts = [
-        f"CREATE USER IF NOT EXISTS {qu} IDENTIFIED WITH sha256_hash BY {_sq(pw_hash)}",
-        f"ALTER USER {qu} IDENTIFIED WITH sha256_hash BY {_sq(pw_hash)}",
+        f"CREATE USER IF NOT EXISTS {qu} IDENTIFIED WITH sha256_hash BY {quote_literal(pw_hash)}",
+        f"ALTER USER {qu} IDENTIFIED WITH sha256_hash BY {quote_literal(pw_hash)}",
         f"GRANT {granted} TO {qu} WITH REPLACE OPTION",
     ]
     if org_ids:
-        pin = _sq(",".join(org_ids))
+        pin = quote_literal(",".join(org_ids))
         stmts.append(f"ALTER USER {qu} SETTINGS {TENANT_SETTING} = {pin} READONLY")
     return stmts
 
@@ -308,17 +293,17 @@ def render_materialise(orgs: list[Any], tiers: list[Any]) -> list[str]:
     tiers_table = f"{database}.{tiers_name}"
     stmts: list[str] = []
     for o in orgs:
-        ids = ", ".join(_sq(i) for i in (o.org_ids or []))
+        ids = ", ".join(quote_literal(i) for i in (o.org_ids or []))
         display = getattr(o, "display_name", "") or ""
         enabled = 1 if getattr(o, "enabled", True) else 0
         stmts.append(
             f"INSERT INTO {orgs_table} (name, org_ids, display_name, enabled) VALUES "  # noqa: S608 - manifest table, every value escaped by quote_literal
-            f"({_sq(o.name)}, [{ids}], {_sq(display)}, {enabled})"
+            f"({quote_literal(o.name)}, [{ids}], {quote_literal(display)}, {enabled})"
         )
     for t in tiers:
         stmts.append(
             f"INSERT INTO {tiers_table} (name, kind, is_default) VALUES "  # noqa: S608 - manifest table, every value escaped by quote_literal
-            f"({_sq(t.name)}, {_sq(t.kind)}, {1 if t.default else 0})"
+            f"({quote_literal(t.name)}, {quote_literal(t.kind)}, {1 if t.default else 0})"
         )
     stmts.append(_delete_unlisted(orgs_table, [o.name for o in orgs]))
     stmts.append(_delete_unlisted(tiers_table, [t.name for t in tiers]))
@@ -331,6 +316,6 @@ def _delete_unlisted(table: str, names: list[str]) -> str:
     A mutation rather than a lightweight DELETE, which waits on every replica and
     would hold the reconcile while one is down.
     """
-    keep = ", ".join(_sq(n) for n in names)
+    keep = ", ".join(quote_literal(n) for n in names)
     where = f"name NOT IN ({keep})" if names else "1"
     return f"ALTER TABLE {table} DELETE WHERE {where}"

@@ -34,6 +34,8 @@ DEFAULT_CARDINALITY = "unknown"
 LOW_CARDINALITY = "low"
 # The retired spelling: a column declaring it means `cardinality: low`.
 LOWCARDINALITY_ATTRIBUTE = "lowcardinality"
+# The longest text a column field may hold. The SQL checks take time in line with it.
+MAX_COLUMN_TEXT_LENGTH = 10_000
 
 
 def fold_cardinality(cardinality: str | None, attributes: Iterable[str] | None) -> str:

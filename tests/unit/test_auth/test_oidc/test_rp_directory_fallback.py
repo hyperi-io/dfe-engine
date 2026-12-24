@@ -19,12 +19,17 @@ directory that never answers, so they hold whatever the machine's speed.
 
 import asyncio
 import json
+import threading
+import time
 
+import pytest
 from prometheus_client.parser import text_string_to_metric_families
 from scalo.metrics import create_metrics
 
 from dfe_engine.auth.oidc.adapters.base import LookupFailure
+from dfe_engine.auth.oidc.adapters.entra import EntraAdapter
 from dfe_engine.auth.oidc.adapters.google import GoogleAdapter
+from dfe_engine.auth.oidc.adapters.okta import OktaAdapter
 from dfe_engine.auth.oidc.models import GroupInfo, GroupResolutionConfig, OIDCProvider
 from dfe_engine.auth.oidc.registry import OIDCProviderRegistry
 from dfe_engine.auth.oidc.rp import (
@@ -401,3 +406,46 @@ class TestTheLoginDeadline:
         assert (identity.groups, identity.groups_unresolved) == ([], False)
         assert _counted(manager, DIRECTORY_GROUPS_REFUSALS) == {"acme-okta": 1.0}
         assert _counted(manager, DIRECTORY_GROUPS_FALLBACKS) == {}
+
+    @pytest.mark.parametrize(
+        ("provider", "token", "stuck"),
+        [
+            (OKTA, {"userinfo": OKTA_TOKEN["userinfo"]}, {OktaAdapter: "_api_base_and_headers"}),
+            (
+                ENTRA,
+                {"userinfo": {"_claim_names": {"groups": "src1"}, "oid": OID, "sub": "pairwise"}},
+                {EntraAdapter: "_get_token"},
+            ),
+            (
+                GOOGLE,
+                {"userinfo": {"email": "jane@acme.test", "sub": "g1"}},
+                {GoogleAdapter: "_get_service"},
+            ),
+            (
+                GOOGLE,
+                {"userinfo": {"email": "jane@acme.test", "sub": "g1"}},
+                {GoogleAdapter: "_fetch_user_groups_sync"},
+            ),
+        ],
+        ids=["okta-credentials", "entra-token", "google-service", "google-directory-call"],
+    )
+    async def test_a_lookup_stuck_in_a_worker_thread_still_ends_at_it(
+        self, tmp_path, monkeypatch, audit_events, provider, token, stuck
+    ):
+        release = threading.Event()
+        ((adapter_class, method),) = stuck.items()
+        monkeypatch.setattr(adapter_class, method, lambda *_args, **_kwargs: release.wait(10))
+        if method == "_fetch_user_groups_sync":
+            monkeypatch.setattr(GoogleAdapter, "_get_service", lambda _self: object())
+        started = time.monotonic()
+        try:
+            await _rp_with_deadline(tmp_path, _manager(), 0.05)._identity_from_token(
+                client=None, provider=provider, provider_name="idp", token=token
+            )
+            elapsed = time.monotonic() - started
+        finally:
+            release.set()
+
+        assert elapsed < 5
+        (line,) = [event for event in audit_events if event["event"] == OUTAGE_EVENT]
+        assert line["deadline_seconds"] == 0.05

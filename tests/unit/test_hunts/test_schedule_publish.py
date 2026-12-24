@@ -12,6 +12,7 @@ The publish itself runs against real ClickHouse in
 reached stands in for an outage: the hunt change has to stand.
 """
 
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -20,7 +21,8 @@ import pytest
 
 from dfe_engine.hunts.hunt_config_registry import HuntConfigNotFoundError, HuntConfigRegistry
 from dfe_engine.hunts.schedule_publish import StoredHuntSchedule
-from dfe_engine.settings import DFESettings
+from dfe_engine.settings import ClickHouseSettings, DFESettings, HuntsSettings
+from dfe_engine.yaml_utils import yaml_dump_string
 
 HUNT = {"cron": "*/5 * * * *", "query": "SELECT 1 WHERE {window}"}
 
@@ -68,3 +70,70 @@ def test_an_unreachable_clickhouse_does_not_fail_the_hunt_change(tmp_path):
         assert not registry.exists("a")
     finally:
         registry.close()
+
+
+def test_close_waits_for_the_attempt_in_flight_and_starts_no_other(tmp_path):
+    retrying, release = threading.Event(), threading.Event()
+    attempts = []
+
+    def client():
+        attempts.append(threading.current_thread())
+        if len(attempts) > 1:
+            retrying.set()
+            release.wait(10)
+        raise ConnectionError("down")
+
+    hunts = tmp_path / "hunts"
+    hunts.mkdir()
+    schedule = StoredHuntSchedule(
+        DFESettings(
+            env="test",
+            clickhouse=ClickHouseSettings(interactive_budget_seconds=10),
+            hunts=HuntsSettings(runner_poll_seconds=0.01),
+        ),
+        client=client,
+        rules_dir=tmp_path / "rules",
+    )
+    schedule.publish(hunts)
+    assert retrying.wait(10)
+    queued = threading.Thread(target=schedule.publish, args=(hunts,))
+    closing = threading.Thread(target=schedule.close)
+    queued.start()
+    closing.start()
+    closing.join(0.2)
+    waited = closing.is_alive()
+    release.set()
+    closing.join(10)
+    queued.join(10)
+
+    assert waited
+    assert len(attempts) == 2
+
+
+def test_an_outage_is_logged_when_it_starts_and_when_it_ends(tmp_path, monkeypatch, audit_events):
+    hunts = tmp_path / "hunts"
+    hunts.mkdir()
+    (hunts / "a.yaml").write_text(yaml_dump_string(HUNT), encoding="utf-8")
+    down = [True]
+
+    class Client:
+        def query(self, _sql):
+            if down:
+                raise ConnectionError("down")
+
+    schedule = StoredHuntSchedule(DFESettings(env="test"), client=Client, rules_dir=tmp_path)
+    monkeypatch.setattr("dfe_engine.hunts.schedule_publish.publish_hunt_schedule", lambda *_args: 0)
+    for _ in range(3):
+        schedule.publish(hunts)
+    down.clear()
+    for _ in range(2):
+        schedule.publish(hunts)
+    schedule.close()
+
+    loaded = "hunt runs a direct query, so the per-run detection cap does not apply"
+    assert [e["event"] for e in audit_events] == [
+        "hunt_schedule not published, retrying every runner poll",
+        loaded,
+        "hunt_schedule published again",
+        loaded,
+    ]

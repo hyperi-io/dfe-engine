@@ -1,6 +1,6 @@
 #  Project:      dfe-engine
 #  File:         tests/unit/test_api/test_e2e_seed_schemas.py
-#  Purpose:      Searchable schema seeds stay outside the schema tree and any git worktree
+#  Purpose:      Searchable schema seeds stay outside the schema tree
 #  Language:     Python
 #
 #  License:      BUSL-1.1
@@ -14,8 +14,6 @@ from dfe_engine.api.conventions import apply_search
 from dfe_engine.auth.bootstrap import bootstrap_auth
 from dfe_engine.orgs.registry import OrgRegistry
 from dfe_engine.schema.registry import SchemaError, SchemaRegistry
-
-_REPO = Path(__file__).resolve().parents[3]
 
 
 def _seeder(tmp_path: Path, registry: SchemaRegistry):
@@ -103,18 +101,9 @@ def test_searchable_schemas_refuse_without_a_fixtures_directory(tmp_path, monkey
         registry.close()
 
 
-def test_searchable_schemas_refuse_the_schema_tree_and_the_worktree(tmp_path, monkeypatch):
+def test_searchable_schemas_refuse_the_schema_tree(tmp_path, monkeypatch):
     monkeypatch.setenv("DFE_ENGINE_ENV", "test")
     snapshot = tmp_path / "schemas"
     for overlapping in (snapshot, snapshot / "fixtures", tmp_path):
         with pytest.raises(SchemaError, match="schema tree"):
             SchemaRegistry(schemas_directory=snapshot, fixtures_directory=overlapping)
-    worktree = SchemaRegistry(schemas_directory=snapshot, fixtures_directory=_REPO / "src")
-    try:
-        seeder = _seeder(tmp_path, worktree)
-        with pytest.raises(SchemaError, match="worktree"):
-            seeder.seed_static("seed_searchable_hunt_schemas")
-        assert list(snapshot.rglob("searchable-*.yaml")) == []
-        assert list((_REPO / "src").rglob("searchable-*.yaml")) == []
-    finally:
-        worktree.close()
