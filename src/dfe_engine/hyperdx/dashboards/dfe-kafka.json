@@ -16,7 +16,7 @@
       "x": 0,
       "y": 0,
       "w": 6,
-      "h": 2,
+      "h": 3,
       "config": {
         "name": "Brokers",
         "configType": "sql",
@@ -32,7 +32,7 @@
       "x": 6,
       "y": 0,
       "w": 6,
-      "h": 2,
+      "h": 3,
       "config": {
         "name": "Topics",
         "configType": "sql",
@@ -48,7 +48,7 @@
       "x": 12,
       "y": 0,
       "w": 6,
-      "h": 2,
+      "h": 3,
       "config": {
         "name": "Total consumer lag",
         "configType": "sql",
@@ -65,7 +65,7 @@
       "x": 18,
       "y": 0,
       "w": 6,
-      "h": 2,
+      "h": 3,
       "config": {
         "name": "Under-replicated partitions",
         "configType": "sql",
@@ -79,7 +79,7 @@
       "id": "kafka-topic-table",
       "containerId": "health",
       "x": 0,
-      "y": 2,
+      "y": 3,
       "w": 24,
       "h": 5,
       "config": {
@@ -95,7 +95,7 @@
       "id": "kafka-lag-over-time",
       "containerId": "lag",
       "x": 0,
-      "y": 7,
+      "y": 8,
       "w": 12,
       "h": 4,
       "config": {
@@ -111,7 +111,7 @@
       "id": "kafka-lag-partition",
       "containerId": "lag",
       "x": 12,
-      "y": 7,
+      "y": 8,
       "w": 12,
       "h": 4,
       "config": {
@@ -127,7 +127,7 @@
       "id": "kafka-members",
       "containerId": "lag",
       "x": 0,
-      "y": 11,
+      "y": 12,
       "w": 12,
       "h": 4,
       "config": {
@@ -143,7 +143,7 @@
       "id": "kafka-group-table",
       "containerId": "lag",
       "x": 12,
-      "y": 11,
+      "y": 12,
       "w": 12,
       "h": 4,
       "config": {
@@ -159,7 +159,7 @@
       "id": "kafka-produce-rate",
       "containerId": "flow",
       "x": 0,
-      "y": 15,
+      "y": 16,
       "w": 12,
       "h": 4,
       "config": {
@@ -175,7 +175,7 @@
       "id": "kafka-consume-rate",
       "containerId": "flow",
       "x": 12,
-      "y": 15,
+      "y": 16,
       "w": 12,
       "h": 4,
       "config": {
@@ -191,7 +191,7 @@
       "id": "kafka-retention",
       "containerId": "flow",
       "x": 0,
-      "y": 19,
+      "y": 20,
       "w": 24,
       "h": 4,
       "config": {
@@ -207,7 +207,7 @@
       "id": "dlq-depth",
       "containerId": "dlq",
       "x": 0,
-      "y": 23,
+      "y": 24,
       "w": 12,
       "h": 4,
       "config": {
@@ -223,7 +223,7 @@
       "id": "dlq-table",
       "containerId": "dlq",
       "x": 12,
-      "y": 23,
+      "y": 24,
       "w": 12,
       "h": 4,
       "config": {

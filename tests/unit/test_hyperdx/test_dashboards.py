@@ -154,6 +154,17 @@ def test_tiles_are_well_formed(filename):
         assert config.get("name"), f"{filename}:{tile_id} has no title"
         # 24 columns is the dashboard grid width. A tile past it renders clipped.
         assert tile["x"] + tile["w"] <= 24, f"{filename}:{tile_id} overflows the grid"
+        # At 2 rows the tile's header leaves too little height for the figure, which is cut off.
+        if config.get("displayType") == "number":
+            assert tile["h"] >= 3, f"{filename}:{tile_id} is too short for its number"
+
+    cells = [
+        (x, y)
+        for tile in dashboard["tiles"]
+        for x in range(tile["x"], tile["x"] + tile["w"])
+        for y in range(tile["y"], tile["y"] + tile["h"])
+    ]
+    assert len(cells) == len(set(cells)), f"{filename}: two tiles overlap"
 
 
 @pytest.mark.parametrize("filename", sorted(dashboard_files()))

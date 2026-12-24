@@ -38,7 +38,7 @@
       "x": 0,
       "y": 0,
       "w": 4,
-      "h": 2,
+      "h": 3,
       "config": {
         "name": "Queries running",
         "configType": "sql",
@@ -54,7 +54,7 @@
       "x": 4,
       "y": 0,
       "w": 4,
-      "h": 2,
+      "h": 3,
       "config": {
         "name": "Failed queries",
         "configType": "sql",
@@ -70,7 +70,7 @@
       "x": 8,
       "y": 0,
       "w": 4,
-      "h": 2,
+      "h": 3,
       "config": {
         "name": "Max parts per partition",
         "configType": "sql",
@@ -86,7 +86,7 @@
       "x": 12,
       "y": 0,
       "w": 4,
-      "h": 2,
+      "h": 3,
       "config": {
         "name": "Merges running",
         "configType": "sql",
@@ -102,7 +102,7 @@
       "x": 16,
       "y": 0,
       "w": 4,
-      "h": 2,
+      "h": 3,
       "config": {
         "name": "Memory tracked",
         "configType": "sql",
@@ -119,7 +119,7 @@
       "x": 20,
       "y": 0,
       "w": 4,
-      "h": 2,
+      "h": 3,
       "config": {
         "name": "Fullest disk",
         "configType": "sql",
@@ -134,7 +134,7 @@
       "id": "queries-rate",
       "containerId": "queries",
       "x": 0,
-      "y": 2,
+      "y": 3,
       "w": 12,
       "h": 4,
       "config": {
@@ -150,7 +150,7 @@
       "id": "queries-duration",
       "containerId": "queries",
       "x": 12,
-      "y": 2,
+      "y": 3,
       "w": 12,
       "h": 4,
       "config": {
@@ -167,7 +167,7 @@
       "id": "queries-failures",
       "containerId": "queries",
       "x": 0,
-      "y": 6,
+      "y": 7,
       "w": 12,
       "h": 4,
       "config": {
@@ -183,7 +183,7 @@
       "id": "queries-rows",
       "containerId": "queries",
       "x": 12,
-      "y": 6,
+      "y": 7,
       "w": 12,
       "h": 4,
       "config": {
@@ -199,7 +199,7 @@
       "id": "queries-top",
       "containerId": "queries",
       "x": 0,
-      "y": 10,
+      "y": 11,
       "w": 24,
       "h": 6,
       "config": {
@@ -215,7 +215,7 @@
       "id": "ingest-rows",
       "containerId": "ingest",
       "x": 0,
-      "y": 16,
+      "y": 17,
       "w": 12,
       "h": 4,
       "config": {
@@ -231,7 +231,7 @@
       "id": "ingest-backpressure",
       "containerId": "ingest",
       "x": 12,
-      "y": 16,
+      "y": 17,
       "w": 12,
       "h": 4,
       "config": {
@@ -247,7 +247,7 @@
       "id": "ingest-parts",
       "containerId": "ingest",
       "x": 0,
-      "y": 20,
+      "y": 21,
       "w": 12,
       "h": 4,
       "config": {
@@ -263,7 +263,7 @@
       "id": "ingest-merges",
       "containerId": "ingest",
       "x": 12,
-      "y": 20,
+      "y": 21,
       "w": 12,
       "h": 4,
       "config": {
@@ -279,7 +279,7 @@
       "id": "host-cpu",
       "containerId": "host",
       "x": 0,
-      "y": 24,
+      "y": 25,
       "w": 12,
       "h": 4,
       "config": {
@@ -295,7 +295,7 @@
       "id": "host-memory",
       "containerId": "host",
       "x": 12,
-      "y": 24,
+      "y": 25,
       "w": 12,
       "h": 4,
       "config": {
@@ -312,7 +312,7 @@
       "id": "host-io",
       "containerId": "host",
       "x": 0,
-      "y": 28,
+      "y": 29,
       "w": 12,
       "h": 4,
       "config": {
@@ -329,7 +329,7 @@
       "id": "host-connections",
       "containerId": "host",
       "x": 12,
-      "y": 28,
+      "y": 29,
       "w": 12,
       "h": 4,
       "config": {
@@ -345,7 +345,7 @@
       "id": "errors-over-time",
       "containerId": "errors",
       "x": 0,
-      "y": 32,
+      "y": 33,
       "w": 12,
       "h": 4,
       "config": {
@@ -361,7 +361,7 @@
       "id": "errors-top",
       "containerId": "errors",
       "x": 12,
-      "y": 32,
+      "y": 33,
       "w": 12,
       "h": 4,
       "config": {
