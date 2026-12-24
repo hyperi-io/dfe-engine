@@ -19,6 +19,7 @@ from pathlib import Path
 import clickhouse_connect
 import pytest
 
+from dfe_engine.hunts import schedule_publish
 from dfe_engine.hunts.hunt_config_registry import HuntConfigNotFoundError, HuntConfigRegistry
 from dfe_engine.hunts.schedule_publish import StoredHuntSchedule
 from dfe_engine.settings import ClickHouseSettings, DFESettings, HuntsSettings
@@ -91,6 +92,9 @@ def held() -> Iterator[_HeldClickHouse]:
     clickhouse = _HeldClickHouse()
     yield clickhouse
     clickhouse.release.set()
+    for attempt in clickhouse.attempts:  # it logs its failure, which the next test could catch
+        if attempt is not threading.current_thread():
+            attempt.join(10)
 
 
 def _schedule(
@@ -175,30 +179,51 @@ def test_close_gives_an_attempt_and_the_change_behind_it_a_budget_each(tmp_path,
     assert len(held.attempts) == 2
 
 
-def test_the_hunts_load_with_the_tree_held_and_the_schedule_is_written_without_it(
-    tmp_path, monkeypatch
-):
-    tree, held_during = threading.Lock(), {}
+def test_the_tree_is_held_for_the_hunt_files_and_never_for_clickhouse(tmp_path, monkeypatch):
+    hunts, rules, tree = tmp_path / "hunts", tmp_path / "rules", threading.Lock()
+    hunt = {
+        "cron": "*/5 * * * *",
+        "customers": ["demo"],
+        "customer_tenant_ids": {"demo": ["t1"]},
+        "rules": ["failed"],
+    }
+    rule = {
+        "where_clause": "outcome = 'failure'",
+        "source_table": "okta",
+        "cel_filter": 'outcome == "failure"',
+    }
+    for path, document in ((hunts / "a.yaml", hunt), (rules / "failed.yaml", rule)):
+        path.parent.mkdir()
+        path.write_text(yaml_dump_string(document), encoding="utf-8")
+    held, published = {"load": [], "columns": [], "write": []}, {}
+    load = schedule_publish.load_specs
 
     class Client:
         def query(self, _sql):
             pass
 
-    monkeypatch.setattr(
-        "dfe_engine.hunts.schedule_publish.load_specs",
-        lambda *_args, **_kwargs: held_during.setdefault("load", tree.locked()) and {},
-    )
-    monkeypatch.setattr(
-        "dfe_engine.hunts.schedule_publish.publish_hunt_schedule",
-        lambda *_args: held_during.setdefault("write", tree.locked()),
-    )
-    schedule = StoredHuntSchedule(
-        DFESettings(env="test"), client=Client, rules_dir=tmp_path, reading=lambda: tree
-    )
+    def loaded(*args, **kwargs):
+        held["load"].append(tree.locked())
+        return load(*args, **kwargs)
 
-    schedule._run(tmp_path)
+    def columns(**_kwargs):
+        held["columns"].append(tree.locked())
+        return {"_json"}
 
-    assert held_during == {"load": True, "write": False}
+    def write(_client, _db, specs, _settings):
+        held["write"].append(tree.locked())
+        published.update(specs)
+
+    monkeypatch.setattr(schedule_publish, "load_specs", loaded)
+    monkeypatch.setattr(schedule_publish, "live_columns", columns)
+    monkeypatch.setattr(schedule_publish, "publish_hunt_schedule", write)
+
+    StoredHuntSchedule(
+        DFESettings(env="test"), client=Client, rules_dir=rules, reading=lambda: tree
+    )._run(hunts)
+
+    assert held == {"load": [True, True], "columns": [False], "write": [False]}
+    assert "_json" in published["a"].model_dump_json()
 
 
 def test_an_outage_is_logged_when_it_starts_and_when_it_ends(tmp_path, monkeypatch, audit_events):

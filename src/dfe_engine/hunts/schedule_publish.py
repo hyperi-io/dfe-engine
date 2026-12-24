@@ -168,10 +168,7 @@ class StoredHuntSchedule:
             client = self._client()
             # Loading asks ClickHouse again for each CEL rule, so a down server ends the try here.
             client.query("SELECT 1")
-            with self._reading():
-                specs = load_specs(
-                    hunt_dir, **spec_sources(self._settings, db, self._rules_dir, client)
-                )
+            specs = self._load(hunt_dir, spec_sources(self._settings, db, self._rules_dir, client))
             publish_hunt_schedule(client, db, specs, self._settings)
         except Exception as exc:  # the hunt change has already been saved, so this cannot fail it
             if not self._failing:
@@ -185,6 +182,30 @@ class StoredHuntSchedule:
             logger.info("hunt_schedule published again")
         self._failing = False
         return True
+
+    def _load(self, hunt_dir: Path, sources: dict[str, Any]) -> dict[str, HuntSpec]:
+        """The stored hunts, read with the tree held and ClickHouse asked without it.
+
+        A load that meets a table whose columns are unread runs again once they are read, so
+        a slow ClickHouse never holds up a write to the deploy repo.
+        """
+        read_columns = sources["columns_of"]
+        columns: dict[tuple[str, str], frozenset[str] | None] = {}
+        unread: set[tuple[str, str]] = set()
+
+        def known(database: str, table: str) -> frozenset[str] | None:
+            if (database, table) not in columns:
+                unread.add((database, table))
+            return columns.get((database, table))
+
+        inputs: dict[str, Any] = {**sources, "columns_of": known}
+        while True:
+            with self._reading():
+                specs = load_specs(hunt_dir, **inputs)
+            if not unread:
+                return specs
+            columns.update({table: read_columns(*table) for table in unread})
+            unread.clear()
 
     def _start(self, hunt_dir: Path, *, delay: float) -> None:
         """Run a publish after *delay* seconds, 0 for a hunt change and more for a retry."""
