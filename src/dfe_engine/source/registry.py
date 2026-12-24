@@ -30,7 +30,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
-from ruamel.yaml import YAMLError
 from scalo.config import DirectoryConfigStore
 from scalo.logger import logger
 
@@ -38,7 +37,9 @@ from dfe_engine.core_resources.yaml_resource_type import (
     CORE_RESOURCE_MUTATION_MESSAGE,
     config_is_core,
 )
+from dfe_engine.gitcrud.commit_policy import CommitPolicyError
 from dfe_engine.gitcrud.routing import ReviewRouting, WriteOutcome, WritePosture
+from dfe_engine.gitops.repo import GitopsPathEscapeError
 from dfe_engine.source.alignment import MixedConnectorTypesError, require_one_type
 from dfe_engine.source.engine_registry import InvalidEngineError
 from dfe_engine.source.models import (
@@ -53,7 +54,7 @@ from dfe_engine.source.models import (
     engine_registry,
     source_from_write,
 )
-from dfe_engine.yaml_utils import yaml_dump
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS, yaml_dump
 
 if TYPE_CHECKING:
     from scalo.rules import RuleDiagnostic
@@ -87,6 +88,10 @@ class SourceUnreadableError(SourceRegistryError, ValueError):
     def __init__(self, source: str, reason: str) -> None:
         self.source = source
         super().__init__(f"stored source {source!r} can't be read: {reason}")
+
+
+def _log_skipped(exc: SourceUnreadableError) -> None:
+    logger.warning("source skipped", source=exc.source, error=str(exc))
 
 
 def _parse_stored(name: str, stored: dict[str, Any]) -> Source:
@@ -431,7 +436,9 @@ class SourceRegistry:
                 raw = self._crud.get(_SOURCES_CLASS, source_name)
             except ResourceNotFoundError:
                 return None
-            except YAMLError as exc:
+            except CommitPolicyError, GitopsPathEscapeError:
+                raise  # a name gitcrud refuses, not a damaged file
+            except STORED_YAML_ERRORS as exc:
                 raise SourceUnreadableError(source_name, _NOT_YAML) from exc
         else:
             raw = self._require_store().get(source_name)
@@ -447,7 +454,7 @@ class SourceRegistry:
             except SourceNotFoundError:
                 continue
             except SourceUnreadableError as exc:
-                logger.warning("source skipped", source=name, error=str(exc))
+                _log_skipped(exc)
 
     @property
     def holds_writes_for_review(self) -> bool:
@@ -636,7 +643,14 @@ class SourceRegistry:
         source the model cannot parse -- a core one dropped there would be invisible
         to the seeder and still refused by the gates, so unreachable from both sides.
         """
-        return sorted(name for name in self._names() if self.is_core(name))
+        names = []
+        for name in self._names():
+            try:
+                if self.is_core(name):
+                    names.append(name)
+            except SourceUnreadableError as exc:
+                _log_skipped(exc)
+        return sorted(names)
 
     def is_core(self, source_name: str) -> bool:
         """Whether the STORED source is engine-owned, whatever an incoming body claims.

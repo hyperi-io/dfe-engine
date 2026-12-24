@@ -25,8 +25,10 @@ from dfe_engine.gitcrud.routing import WritePosture
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.schema.derived_registry import DerivedSchemaRegistry
 from dfe_engine.schema.registry import SchemaRegistry
+from dfe_engine.source.core_sources import seed_core_sources
 from dfe_engine.source.registry import SourceRegistry
 from dfe_engine.yaml_utils import yaml_dump
+from tests.support.held_callers import caller_in_group, define_role
 
 SOURCES = "/api/v1/sources"
 
@@ -91,15 +93,26 @@ def test_a_dev_create_is_saved_and_says_so(client, admin_headers, deploy_repo):
     assert _on_main(deploy_repo, "fw-logs")
 
 
-@pytest.mark.parametrize("text", ["source: [x\n", "- a\n"], ids=["bad-yaml", "list"])
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(b"source: [x\n", id="bad-yaml"),
+        pytest.param(b"- a\n", id="list"),
+        pytest.param(b"description: \xff\xfe\n", id="not-utf8"),
+        pytest.param(b"since: 2026-13-45\n", id="impossible-date"),
+        pytest.param(b"since: !!int x\n", id="bad-int-tag"),
+    ],
+)
 def test_a_source_file_that_is_not_a_mapping_is_named_and_blocks_no_other(
-    client, admin_headers, deploy_repo, text
+    client, admin_headers, deploy_repo, content
 ):
     _rebind(deploy_repo, environment="dev", mode="team")
     broken = deploy_repo.repo_path / "config" / "sources" / "broken.yaml"
-    broken.write_text(text, encoding="utf-8")
+    broken.write_bytes(content)
 
     assert _create(client, admin_headers).status_code == 201
+    patched = client.patch(f"{SOURCES}/fw-logs", json={"enabled": False}, headers=admin_headers)
+    assert patched.status_code == 200, patched.text
     listed = client.get(SOURCES, headers=admin_headers)
     assert listed.status_code == 200, listed.text
     assert "fw-logs" in listed.text
@@ -113,6 +126,48 @@ def test_a_source_file_that_is_not_a_mapping_is_named_and_blocks_no_other(
     failed = client.post(f"{SOURCES}/bulk", json=bulk, headers=admin_headers).json()["failed"]
     assert [entry["code"] for entry in failed] == ["conflict"]
     assert broken.exists()
+
+
+_FETCHER_SOURCE = (
+    "source: {name}\ncurrent: 1.0.0\nversions:\n  1.0.0:\n    date_time: '2026-01-01'\n"
+    "    fetcher: {{source_type: {kind}, org: org_a, config: {{}}}}\n"
+)
+
+
+@pytest.mark.parametrize("kind", ["aws", "secretive-type"], ids=["readable", "unreadable"])
+@pytest.mark.parametrize(
+    ("method", "route", "body"),
+    [
+        pytest.param("GET", "json-paths", None, id="json-paths"),
+        pytest.param("GET", "sample-rows", None, id="sample-rows"),
+        pytest.param("POST", "promote-field", {"json_path": "a.b"}, id="promote-field"),
+    ],
+)
+def test_another_orgs_source_is_fenced_from_its_schema_routes(
+    app, api_settings, deploy_repo, customer_orgs, method, route, body, kind
+):
+    _rebind(deploy_repo, environment="dev", mode="team")
+    stored = deploy_repo.repo_path / "config" / "sources" / "theirs.yaml"
+    stored.parent.mkdir(parents=True, exist_ok=True)
+    stored.write_text(_FETCHER_SOURCE.format(name="theirs", kind=kind), encoding="utf-8")
+    define_role(app, "schema_editor", ["schema:read", "schema:write"], scoped=True)
+    caller = caller_in_group(
+        app, api_settings, "schema-org-b", roles=["schema_editor"], org_ids=["org_b"]
+    )
+
+    resp = caller.request(method, f"/api/v1/schemas/theirs/{route}", json=body)
+
+    assert resp.status_code == 403, resp.text
+    assert kind not in resp.text
+
+
+def test_a_damaged_file_does_not_stop_core_source_seeding(client, api_settings, deploy_repo):
+    _rebind(deploy_repo, environment="dev", mode="team")
+    registry = _registries["source"]
+    seed_core_sources(registry, api_settings, tables_bootstrapped=True)
+    (deploy_repo.repo_path / "config" / "sources" / "broken.yaml").write_text("- a\n", "utf-8")
+
+    assert seed_core_sources(registry, api_settings, tables_bootstrapped=True) == []
 
 
 @pytest.mark.parametrize("write", ["create", "update", "enable"])

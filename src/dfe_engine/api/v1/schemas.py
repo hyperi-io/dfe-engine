@@ -1308,6 +1308,15 @@ async def elastic_converter(
         ) from exc
 
 
+def _readable_source(request: Request, user: CurrentUser, registry: SourceReg, name: str) -> Source:
+    """The named source, behind the source routes' org fence, or 404."""
+    require_source_readable(request, user, registry, name)
+    try:
+        return registry.get_source(name)
+    except SourceNotFoundError:
+        raise ProblemError(404, f"Source {name!r} not found", code="not_found") from None
+
+
 @router.get(
     "/{source_name}/columns",
     response_model=SourceSchemaColumnsResponse,
@@ -1334,12 +1343,7 @@ async def get_schema_columns(
     from dfe_engine.schema.schema_loader import SchemaLoadError
     from dfe_engine.source.type_registry import TypeRegistry
 
-    require_source_readable(request, user, registry, source_name)
-    try:
-        source = registry.get_source(source_name)
-    except SourceNotFoundError:
-        raise ProblemError(404, f"Source {source_name!r} not found", code="not_found")
-
+    source = _readable_source(request, user, registry, source_name)
     version_id = version or source.runtime_version_id()
     if version_id not in source.versions:
         raise ProblemError(
@@ -1398,11 +1402,7 @@ def build_schema(
     from dfe_engine.schema.schema_loader import SchemaLoadError
     from dfe_engine.source.type_registry import TypeRegistry
 
-    require_source_readable(request, user, registry, source_name)
-    try:
-        source = registry.get_source(source_name)
-    except SourceNotFoundError:
-        raise ProblemError(404, f"Source {source_name!r} not found", code="not_found")
+    source = _readable_source(request, user, registry, source_name)
 
     version_id = version or source.runtime_version_id()
     if version_id not in source.versions:
@@ -1833,11 +1833,7 @@ async def discover_json_paths(
         json_column_path,
     )
 
-    try:
-        source = source_registry.get_source(source_name)
-    except SourceNotFoundError:
-        raise ProblemError(404, f"Source '{source_name}' not found", code="not_found") from None
-
+    source = _readable_source(request, user, source_registry, source_name)
     _version_id, ver = _resolve_source_version(source, version, source_name)
     clickhouse = request.app.state.settings.clickhouse
     db = clickhouse.effective_data_database
@@ -1937,11 +1933,7 @@ async def sample_source_rows(
         sample_rows,
     )
 
-    try:
-        source = source_registry.get_source(source_name)
-    except SourceNotFoundError:
-        raise ProblemError(404, f"Source '{source_name}' not found", code="not_found") from None
-
+    source = _readable_source(request, user, source_registry, source_name)
     _version_id, ver = _resolve_source_version(source, version, source_name)
     clickhouse = request.app.state.settings.clickhouse
     db = clickhouse.effective_data_database
@@ -2045,11 +2037,7 @@ async def promote_field(
     )
     from dfe_engine.source.type_registry import TypeRegistry
 
-    try:
-        source = source_registry.get_source(source_name)
-    except SourceNotFoundError:
-        raise ProblemError(404, f"Source '{source_name}' not found", code="not_found") from None
-
+    source = _readable_source(request, user, source_registry, source_name)
     # Refused up front, not at the source write below: that write happens only after the
     # schema fork has been committed, so the registry's own refusal would leave the fork
     # behind and answer 500.
