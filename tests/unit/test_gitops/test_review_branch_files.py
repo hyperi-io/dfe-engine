@@ -14,6 +14,9 @@ and any other clone reads its own.
 from pathlib import Path
 
 from dulwich import porcelain
+from dulwich.objects import Blob, Commit, Tree
+from dulwich.refs import Ref
+from dulwich.repo import Repo
 from support.deploy_remote import seeded_remote
 
 from dfe_engine.gitops.repo import GitopsRepo, ReviewBranchFile
@@ -92,3 +95,39 @@ def test_deleting_a_review_on_the_remote_releases_it_from_every_clone(tmp_path):
     porcelain.push(str(writer.path), str(remote), b":refs/heads/dfe/hunt/x/1")
 
     assert writer.review_branch_files("config/hunts") == []
+
+
+def test_only_reads_the_branches_it_picks(tmp_path):
+    repo = _local(tmp_path)
+    for name in ("x", "y"):
+        repo.publish({f"config/hunts/{name}.yaml": "a: 2\n"}, "r", branch=f"dfe/hunt/{name}/1")
+
+    files = repo.review_branch_files("config/hunts", only=lambda branch: branch == "dfe/hunt/y/1")
+
+    assert [f.name for f in files] == ["y.yaml"]
+
+
+def test_names_that_are_not_utf8_are_read(tmp_path):
+    repo = _local(tmp_path)
+    file, hunts, config, root, commit = (
+        Blob.from_string(b"c: 1\n"),
+        Tree(),
+        Tree(),
+        Tree(),
+        Commit(),
+    )
+    hunts.add(b"caf\xe9.yaml", 0o100644, file.id)
+    config.add(b"hunts", 0o40000, hunts.id)
+    root.add(b"config", 0o40000, config.id)
+    commit.tree = root.id
+    commit.author = commit.committer = b"t <t@t>"
+    commit.author_time = commit.commit_time = commit.author_timezone = commit.commit_timezone = 0
+    commit.message = b"by hand"
+    with Repo(str(repo.path)) as git:
+        for made in (file, hunts, config, root, commit):
+            git.object_store.add_object(made)
+        git.refs[Ref(b"refs/heads/dfe/hunt/caf\xe9/1")] = commit.id
+
+    [change] = repo.review_branch_files("config/hunts")
+
+    assert (change.branch, change.name) == ("dfe/hunt/caf\ufffd/1", "caf\ufffd.yaml")

@@ -36,6 +36,7 @@ Usage::
 import re
 import time
 from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Protocol
 
 import sqlglot
@@ -49,6 +50,7 @@ from sqlglot.errors import ParseError
 from dfe_engine.hunts.rule_rewriter import (
     SELECT_STAR_WARNING,
     TIMESTAMP_COLUMNS,
+    ParsedRule,
     RuleRewriter,
     strip_time_placeholder,
 )
@@ -103,6 +105,7 @@ from .rule_json_paths import (
 )
 from .rule_model import Rule, RuleCreate
 from .validator import rule_source
+from .where_text import WhereText
 
 # -- Request / Response models ------------------------------
 
@@ -227,6 +230,31 @@ class ChQueryClient(Protocol):
     def command(self, cmd: str, *args: Any, **kwargs: Any) -> Any:  # noqa: V107
         """Run a statement as sent, with no FORMAT clause appended."""
         ...
+
+
+@dataclass(frozen=True, slots=True)
+class RuleReading:
+    """A create request read into the table and condition its rule would store.
+
+    Attributes:
+        request: The request, its ``user_sql`` set to the SELECT the detection compiles to.
+        sql: That SELECT without a Search view's own parts and the time placeholder.
+        parsed: ``sql`` split into its table and condition.
+        where: The condition, which every check of the request reads.
+        compiled: Whether the engine wrote ``user_sql`` from a condition, WHERE or CEL filter.
+        sanitize_summary: What was taken out of a Search view's SQL.
+        source_refusal: Why the source or detection can't be compiled, or None.
+        sql_refusal: Why a Search view's SQL can't become a rule, or None.
+    """
+
+    request: RuleCreateRequest
+    sql: str = ""
+    parsed: ParsedRule = field(default_factory=ParsedRule)
+    where: WhereText = field(default_factory=lambda: WhereText(""))
+    compiled: bool = False
+    sanitize_summary: dict[str, Any] = field(default_factory=dict)
+    source_refusal: str | None = None
+    sql_refusal: str | None = None
 
 
 class RuleCreateResult(BaseModel):
@@ -385,6 +413,10 @@ def _source_error(source_db: str, source_table: str) -> SqlValidationError | Non
 # since a rule may be saved ahead of its source.
 _SQL_REFUSALS = frozenset({36, 42, 43, 44, 46, 47, 53, 386})
 
+# ClickHouse builds a condition for every skip index from the whole filter, which takes seconds
+# for a long filter on hundreds of indexes. Names, types and functions resolve without them.
+_PLAN_SETTINGS = {"use_skip_indexes": 0}
+
 # ClickHouse error codes the preview names in its own words.
 _TOO_MANY_ROWS = 158
 _MEMORY_LIMIT_EXCEEDED = 241
@@ -500,7 +532,76 @@ class RuleCreationService:
         tenant_ids: list[str] | None = None,
         plan: bool = True,
     ) -> RuleCreateResult:
-        """Full pipeline: sanitize -> validate -> Rule.from_create -> guards -> AI stub.
+        """Read a request and check it: :meth:`read_request`, then :meth:`check_reading`.
+
+        Args:
+            request: Rule creation request with SQL and/or CEL filter.
+            rule_id: Unique rule identifier.
+            tenant_ids: As :meth:`check_reading` takes it.
+            plan: As :meth:`check_reading` takes it.
+
+        Returns:
+            As :meth:`check_reading`.
+        """
+        reading = self.read_request(request)
+        return self.check_reading(reading, rule_id, tenant_ids=tenant_ids, plan=plan)
+
+    def read_request(self, request: RuleCreateRequest) -> RuleReading:
+        """Read a request into its table and condition, before any check of either.
+
+        A request that can't be read comes back carrying the reason, which
+        :meth:`check_reading` reports as the rule's error.
+
+        Args:
+            request: Rule creation request with SQL and/or CEL filter.
+
+        Returns:
+            The reading.
+        """
+        compiled = not request.user_sql
+        try:
+            request = self._with_rule_sql(request)
+        except RuleConditionError as exc:
+            return RuleReading(request=request, compiled=compiled, source_refusal=str(exc))
+        sql = request.user_sql or ""
+        sanitize_summary: dict[str, Any] = {}
+        sql_refusal: str | None = None
+        if request.source_type == "hyperdx" and sql:
+            try:
+                hdx_result = self._hdx_sanitizer.sanitize(sql)
+            except HdxSanitizeError as exc:
+                sql_refusal = str(exc)
+            else:
+                sql = hdx_result.clean_sql
+                sanitize_summary = summarise_sanitized(hdx_result)
+                logger.debug(
+                    f"HdxSanitizer stripped {len(hdx_result.stripped_time_bounds)} "
+                    f"time bounds, had_time_bucket={hdx_result.had_time_bucket}"
+                )
+        sql = strip_time_placeholder(sql)
+        # SQL the sanitiser emptied is read as sent, so its errors have a rule to sit on.
+        parsed = self._rewriter.parse_user_sql(sql or request.user_sql or "")
+        reading = RuleReading(
+            request=request,
+            sql=sql,
+            parsed=parsed,
+            where=WhereText(parsed.where_clause),
+            compiled=compiled,
+            sanitize_summary=sanitize_summary,
+            sql_refusal=sql_refusal,
+        )
+        return reading if compiled else self._held_to_its_source(reading)
+
+    def check_reading(
+        self,
+        reading: RuleReading,
+        rule_id: str,
+        *,
+        tenant_ids: list[str] | None = None,
+        plan: bool = True,
+        ask_clickhouse: bool = True,
+    ) -> RuleCreateResult:
+        """Check a read request as a save does: validate -> Rule.from_create -> guards.
 
         The volume preview runs only on a rule that would be saved. With the
         detection guard enabled its warnings come back as ``volume_warnings``,
@@ -509,56 +610,39 @@ class RuleCreationService:
         comes back as ``cost_estimate``.
 
         Args:
-            request: Rule creation request with SQL and/or CEL filter.
+            reading: The request, from :meth:`read_request`.
             rule_id: Unique rule identifier.
             tenant_ids: The orgs the preview counts, by the tenant ids their rows
                 carry. None counts every org, and an empty list leaves the rule
                 unmeasured.
             plan: Whether ClickHouse resolves the condition against the FROM table.
                 Off when that table is a stand-in for a source the hunt names later.
+            ask_clickhouse: Off runs the engine's own refusals alone, so SQL that ClickHouse
+                would refuse comes back with no error.
 
         Returns:
             RuleCreateResult with rule, validation errors, the match-everything
             verdict, cost estimate, and AI context.
         """
-        compiled = not request.user_sql
-        try:
-            request = self._with_rule_sql(request)
-        except RuleConditionError as exc:
-            return self._refused_condition(request, rule_id, str(exc))
-        sanitize_summary: dict[str, Any] = {}
-        clean_sql = request.user_sql
-        refusal: SqlValidationError | None = None
-
-        # Phase 1: HyperDX sanitization (if source_type="hyperdx")
-        if request.source_type == "hyperdx" and request.user_sql:
-            try:
-                hdx_result = self._hdx_sanitizer.sanitize(request.user_sql)
-            except HdxSanitizeError as exc:
-                refusal = SqlValidationError(message=str(exc))
-            else:
-                clean_sql = hdx_result.clean_sql
-                sanitize_summary = summarise_sanitized(hdx_result)
-                logger.debug(
-                    f"HdxSanitizer stripped {len(hdx_result.stripped_time_bounds)} "
-                    f"time bounds, had_time_bucket={hdx_result.had_time_bucket}"
-                )
-
-        # Phase 2: SQL syntax validation, after the time placeholder the window replaces.
-        if clean_sql:
-            clean_sql = strip_time_placeholder(clean_sql)
+        request = reading.request
+        if reading.source_refusal is not None:
+            return self._refused_condition(request, rule_id, reading.source_refusal)
         sql_errors: list[SqlValidationError] = []
-        if refusal is not None:
-            sql_errors = [refusal]
+        if reading.sql_refusal is not None:
+            sql_errors = [SqlValidationError(message=reading.sql_refusal)]
         elif request.user_sql:
-            sql_errors = self._validate_sql_syntax(clean_sql or "", plan=plan)
+            sql_errors = self._validate_sql_syntax(
+                reading.sql,
+                reading.parsed,
+                reading.where,
+                plan=plan,
+                ask_clickhouse=ask_clickhouse,
+            )
 
-        # Phase 3: Create Rule via existing pipeline. SQL the sanitiser emptied keeps
-        # the caller's text so the result can carry the errors rather than raise.
         rule_create = RuleCreate(
             name=request.name,
             severity=request.severity,
-            user_sql=clean_sql or request.user_sql,
+            user_sql=reading.sql or request.user_sql,
             cel_filter=request.cel_filter,
             condition=request.condition,
             hunt_name=request.hunt_name,
@@ -570,6 +654,7 @@ class RuleCreationService:
                 rule_id=rule_id,
                 rewriter=self._rewriter,
                 columns_of=self._table_columns,
+                parsed=reading.parsed if request.user_sql else None,
             )
         except (ExpressionError, TranspileError, RuleConditionError) as exc:
             # The filter is the author's input, so its refusal is reported as refused SQL is.
@@ -583,20 +668,23 @@ class RuleCreationService:
                 severity=request.severity,
                 cel_filter=request.cel_filter,
                 condition=request.condition,
-                original_sql=clean_sql or request.user_sql or "",
+                original_sql=reading.sql or request.user_sql or "",
                 hunt_name=request.hunt_name,
                 source=request.source,
             )
 
-        if compiled:
+        if reading.compiled:
             # The engine wrote this SELECT *, so the author has nothing to change.
             rule.had_select_star = False
             rule.warnings = [w for w in rule.warnings if w != SELECT_STAR_WARNING]
 
         # The stored WHERE is what the preview and the hunt runner execute, which a
         # transpiled CEL filter reaches without passing through the SQL check above.
+        where = reading.where
+        if rule.where_clause != where.text:
+            where = WhereText(rule.where_clause)
         if not sql_errors:
-            sql_errors = self.condition_errors(rule.where_clause)
+            sql_errors = self.condition_errors(where)
         empty_filter = bool(not sql_errors and request.user_sql and not rule.where_clause.strip())
         dropped_bounds = (
             self._rewriter.parse_user_sql(
@@ -608,21 +696,18 @@ class RuleCreationService:
 
         # A Search view writes the SQL, so its author has not seen how loosely a term matches.
         if request.source_type == "hyperdx" and not sql_errors:
-            loose = substring_warning(rule.where_clause)
+            loose = substring_warning(where)
             if loose is not None:
                 rule.warnings.append(loose)
 
-        # Phase 4: a rule the API will refuse is neither judged nor measured further.
+        # A rule the API will refuse is neither judged nor measured further.
         refused = bool(sql_errors or rule.validate_rule())
-        matches_everything = (
-            None if refused else match_everything(rule.where_clause, source_label(rule))
-        )
+        matches_everything = None if refused else match_everything(where, source_label(rule))
 
-        # Phase 5: alert-volume preview
         guard = self._hunts.detection_guard
         cost_estimate: CostEstimate | None = None
         volume_warnings: list[str] = []
-        measurable = not refused and matches_everything is None
+        measurable = ask_clickhouse and not refused and matches_everything is None
         if measurable and request.measure_volume and rule.source_db and rule.source_table:
             if guard.enabled or request.estimate_cost:
                 cost_estimate = self._preview_volume(rule, request.cost_window_minutes, tenant_ids)
@@ -631,14 +716,14 @@ class RuleCreationService:
             if not request.estimate_cost:
                 cost_estimate = None
         json_path_warnings = (
-            self._json_path_warnings(rule, tenant_ids)
+            self._json_path_warnings(rule, where, tenant_ids)
             if measurable and rule.source_db and rule.source_table
             else []
         )
 
         return RuleCreateResult(
             rule=rule,
-            sanitize_summary=sanitize_summary,
+            sanitize_summary=reading.sanitize_summary,
             sql_errors=sql_errors,
             matches_everything=matches_everything,
             empty_filter=empty_filter,
@@ -654,9 +739,12 @@ class RuleCreationService:
         ``plan`` is off when the FROM table is a stand-in, so a column the landing
         table lacks is not a reason to refuse the SQL.
         """
-        return self._validate_sql_syntax(strip_time_placeholder(sql), plan=plan)
+        text = strip_time_placeholder(sql)
+        parsed = self._rewriter.parse_user_sql(text)
+        where = WhereText(parsed.where_clause)
+        return self._validate_sql_syntax(text, parsed, where, plan=plan)
 
-    def condition_errors(self, where: str) -> list[SqlValidationError]:
+    def condition_errors(self, where: str | WhereText) -> list[SqlValidationError]:
         """What a stored WHERE may not call or read, which the preview and the runner execute.
 
         Args:
@@ -666,7 +754,8 @@ class RuleCreationService:
             The refusal, or an empty list when the condition fits the runner's query,
             calls nothing outside the row and reads no other table.
         """
-        size = len(where.encode())
+        condition = WhereText.of(where)
+        size = len(condition.text.encode())
         if size > MAX_WHERE_BYTES:
             return [
                 SqlValidationError(
@@ -676,10 +765,10 @@ class RuleCreationService:
                     suggestion="Shorten the list, or split it across several rules in one hunt.",
                 )
             ]
-        offbox = refuse_offbox_calls(where)
+        offbox = refuse_offbox_calls(condition)
         if offbox is not None:
             return [SqlValidationError(message=offbox, suggestion=_OFFBOX_FIX)]
-        escape = refuse_condition_escape(where, lookup_databases=self._hunts.lookup_databases)
+        escape = refuse_condition_escape(condition, lookup_databases=self._hunts.lookup_databases)
         if escape is not None:
             return [SqlValidationError(message=escape, suggestion=_ESCAPE_FIX)]
         return []
@@ -737,18 +826,14 @@ class RuleCreationService:
     def _with_rule_sql(self, request: RuleCreateRequest) -> RuleCreateRequest:
         """The request with ``user_sql`` set to the SELECT its source and detection compile to.
 
-        A ``user_sql`` request is left as written. Where sources are checked, a source it
-        names must be registered and its FROM must read that source's table. A request
-        with no SQL of its own reads the table of its source.
+        A ``user_sql`` request is left as written, and :meth:`_held_to_its_source` checks
+        its FROM. A request with no SQL of its own reads the table of its source.
 
         Raises:
             RuleConditionError: The source is missing, unregistered or not a table label,
-                the SQL reads another table than its source, or the detection does not
-                compile to a plain row filter.
+                or the detection does not compile to a plain row filter.
         """
         if request.user_sql:
-            if request.source and self._is_source is not None:
-                self._refuse_another_table(request.user_sql, request.source)
             return request
         if request.condition is not None:
             sql = self.condition_sql(request.source, request.condition)
@@ -763,23 +848,31 @@ class RuleCreationService:
             return request
         return request.model_copy(update={"user_sql": sql})
 
-    def _refuse_another_table(self, user_sql: str, source: str) -> None:
-        """Refuse SQL whose FROM is not the registered table of the source it names.
+    def _held_to_its_source(self, reading: RuleReading) -> RuleReading:
+        """The reading, refused when the source it names isn't registered or isn't its FROM.
 
         SQL that does not parse, or names no ``<db>.<table>`` the runner can scan, is left
-        to the SQL check, which names the problem.
+        to the SQL check, which names the problem. A service that checks no sources
+        refuses nothing here.
         """
-        database, table = self._source_table(source)
-        parsed = self._rewriter.parse_user_sql(strip_time_placeholder(user_sql))
+        source, parsed = reading.request.source, reading.parsed
+        if not source or self._is_source is None:
+            return reading
+        try:
+            database, table = self._source_table(source)
+        except RuleConditionError as exc:
+            return replace(reading, source_refusal=str(exc))
         if not (parsed.source_db and parsed.source_table):
-            return
+            return reading
         if _source_error(parsed.source_db, parsed.source_table) is not None:
-            return
-        if (parsed.source_db, parsed.source_table) != (database, table):
-            raise RuleConditionError(
-                f"the SQL reads {parsed.source_db}.{parsed.source_table}, but source "
-                f"{source!r} is {database}.{table}"
-            )
+            return reading
+        if (parsed.source_db, parsed.source_table) == (database, table):
+            return reading
+        refusal = (
+            f"the SQL reads {parsed.source_db}.{parsed.source_table}, but source "
+            f"{source!r} is {database}.{table}"
+        )
+        return replace(reading, source_refusal=refusal)
 
     def _refuse_unregistered(self, source: str | None) -> None:
         if source and self._is_source is not None and not self._is_source(source):
@@ -947,8 +1040,16 @@ class RuleCreationService:
 
     # -- Internal methods ----------------------------------
 
-    def _validate_sql_syntax(self, sql: str, *, plan: bool = True) -> list[SqlValidationError]:
-        """Structural SQL validation with helpful error messages.
+    def _validate_sql_syntax(
+        self,
+        sql: str,
+        parsed: ParsedRule,
+        where: WhereText,
+        *,
+        plan: bool = True,
+        ask_clickhouse: bool = True,
+    ) -> list[SqlValidationError]:
+        """Structural validation of ``sql``, which reads as ``parsed`` with the condition ``where``.
 
         Checks:
         1. Must start with SELECT
@@ -965,6 +1066,8 @@ class RuleCreationService:
            sends it to another service (the ``ai*`` functions)
         9. A condition that reads no other table: no subquery, no ``IN <table>``,
            except a lookup in one of ``hunts.lookup_databases``
+
+        ``ask_clickhouse`` off leaves out check 5 and the plan.
         """
         errors: list[SqlValidationError] = []
         trimmed = sql.strip()
@@ -1028,7 +1131,7 @@ class RuleCreationService:
             errors.append(SqlValidationError(message=offbox, suggestion=_OFFBOX_FIX))
 
         # The keyword checks above read like a lint. Only a parse says the SQL is SQL.
-        if not errors:
+        if not errors and ask_clickhouse:
             parse_error = self._parse_error(trimmed)
             if parse_error is not None:
                 errors.append(parse_error)
@@ -1036,7 +1139,6 @@ class RuleCreationService:
         # The hunt runner scans the rule's own <db>.<table>, and an unqualified one
         # compiles to no source at all.
         if not errors:
-            parsed = self._rewriter.parse_user_sql(trimmed)
             if not (parsed.source_db and parsed.source_table):
                 errors.append(
                     SqlValidationError(
@@ -1058,13 +1160,13 @@ class RuleCreationService:
                 if clause in REFUSED_CLAUSES
             )
             escape = refuse_condition_escape(
-                parsed.where_clause,
+                where,
                 subject="A rule's condition",
                 lookup_databases=self._hunts.lookup_databases,
             )
             if escape is not None:
                 errors.append(SqlValidationError(message=escape, suggestion=_ESCAPE_FIX))
-            if not errors and plan:
+            if not errors and plan and ask_clickhouse:
                 plan_error = self._plan_error(
                     parsed.source_db or "", parsed.source_table or "", parsed.where_clause
                 )
@@ -1086,10 +1188,11 @@ class RuleCreationService:
             return None
         target = f"{quote_identifier(db)}.{quote_identifier(table)}"
         condition = f" WHERE {where_clause}" if where_clause.strip() else ""
+        sql = f"EXPLAIN PLAN SELECT 1 FROM {target}{condition}"  # noqa: S608 - quoted source, the condition has passed the sanitiser and EXPLAIN never runs it
         try:
             # command(), not query(), as in _parse_error. EXPLAIN PLAN analyses the SELECT and never reads rows.
             # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
-            client.command(f"EXPLAIN PLAN SELECT 1 FROM {target}{condition}")  # noqa: S608 - quoted source, the condition has passed the sanitiser and EXPLAIN never runs it
+            client.command(sql, settings=_PLAN_SETTINGS)
         except Exception as exc:
             if parse_code(exc) not in _SQL_REFUSALS:
                 logger.warning(f"EXPLAIN PLAN unavailable, rule not checked against {db}.{table}")
@@ -1155,14 +1258,16 @@ class RuleCreationService:
 
         return ClickHouseManager.get_instance().get_clickhouse_client()
 
-    def _json_path_warnings(self, rule: Rule, tenant_ids: list[str] | None) -> list[str]:
+    def _json_path_warnings(
+        self, rule: Rule, where: WhereText, tenant_ids: list[str] | None
+    ) -> list[str]:
         """Warn for each ``_json`` path the rule reads that recent rows of its source never carried.
 
         The read is bounded in rows, time and orgs, runs read-only, and breaks off rather than
         fails, since a partial read still names the paths it saw. An unreachable ClickHouse,
         an empty window or a read held to no org leaves the paths unchecked.
         """
-        referenced = referenced_json_paths(rule.where_clause)
+        referenced = referenced_json_paths(where)
         client = self._query_client()
         if not referenced or client is None or (tenant_ids is not None and not tenant_ids):
             return []

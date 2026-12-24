@@ -127,13 +127,19 @@ class TestListingTheBlocks:
     def test_without_a_deploy_repo_the_rules_are_not_configured(self, client, admin_headers):
         assert client.get("/api/v1/ingest/rules", headers=admin_headers).status_code == 503
 
-    def test_a_cross_origin_console_can_read_the_etag(self, api_settings):
+    def test_a_cross_origin_console_can_read_the_headers_it_acts_on(self, api_settings):
         origin = "https://console.example"
         with TestClient(create_app(settings=api_settings, cors_origins=[origin])) as c:
             resp = c.get("/api/v1/ingest/rules", headers={"Origin": origin})
 
         assert resp.headers["access-control-allow-origin"] == origin
-        assert "etag" in resp.headers["access-control-expose-headers"].lower()
+        exposed = resp.headers["access-control-expose-headers"].lower().split(", ")
+        assert set(exposed) == {
+            "etag",
+            "retry-after",
+            "x-dfe-review-required",
+            "x-dfe-pr-url",
+        }
 
 
 class TestReordering:

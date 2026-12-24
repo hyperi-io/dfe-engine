@@ -9,6 +9,7 @@ Each rule is stored as ``{name}.yaml``, in one of two interchangeable backends:
   volume the docker hunt runner reads.
 """
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -24,6 +25,8 @@ from dfe_engine.hunts.rule_names import RuleNameError, rule_file
 from dfe_engine.yaml_utils import yaml_dump
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from dfe_engine.gitcrud.routing import WriteOutcome
     from dfe_engine.hunts.deploy_repo import DeployRepoStore
 
@@ -47,12 +50,35 @@ def _rule_from_stored(name: str, config: dict[str, Any]) -> Rule:
     return Rule.model_validate(payload)
 
 
+def _readable(name: str, config: dict[str, Any] | None) -> Rule | None:
+    """The rule a stored doc holds, or None when there is no doc or it is no rule."""
+    try:
+        return _rule_from_stored(name, config) if config else None
+    except ValueError:
+        return None
+
+
 class RuleRegistryError(Exception):
     """Base exception for rule registry errors."""
 
 
 class RuleNotFoundError(RuleRegistryError):
     """Rule not found in the registry."""
+
+
+@dataclass(frozen=True, slots=True)
+class PendingRule:
+    """A rule name a review branch not yet merged is for, and the rule asked after if it holds it.
+
+    Attributes:
+        name: The rule's file stem.
+        branch: The review branch.
+        rule: None where the branch holds no rule of that name that was asked after.
+    """
+
+    name: str
+    branch: str
+    rule: Rule | None
 
 
 class RuleRegistry:
@@ -112,11 +138,48 @@ class RuleRegistry:
             raise RuleRegistryError("no DirectoryConfigStore backend (deploy repo is active)")
         return self._store
 
-    def _names(self) -> list[str]:
+    def names(self) -> list[str]:
         """All stored rule names (file stems), which the rule compiler resolves by."""
         if self._deploy is not None:
             return self._deploy.names()
         return list(self._require_store().list_tables())
+
+    def pending_creates(
+        self, could_be: Callable[[str], bool], wanted: Callable[[Rule], bool]
+    ) -> list[PendingRule]:
+        """The rules *could_be* picks by name that wait on review branches and not on main.
+
+        A branch's name gives its rule, so no other branch is read, and only the branch of a
+        *wanted* rule is compared with main. Empty where the deployment writes straight to main.
+
+        Raises:
+            GitopsRemoteError: The deploy repo's review branches could not be fetched.
+        """
+        deploy = self._deploy
+        if deploy is None or not deploy.holds_for_review:
+            return []
+        stored = {name.casefold() for name in self.names()}
+        waiting: dict[str, str] = {}
+
+        def reads(branch: str) -> bool:
+            name = deploy.branch_resource(branch)
+            if name is None or name.casefold() in stored or not could_be(name):
+                return False
+            waiting[branch] = name
+            return True
+
+        def holds(name: str, read: Callable[[], dict[str, Any]]) -> bool:
+            rule = _readable(name, read()) if name in waiting.values() else None
+            return rule is not None and wanted(rule)
+
+        docs = {
+            (change.branch, change.name): change.doc
+            for change in deploy.pending(only=reads, holds=holds)
+        }
+        return [
+            PendingRule(name=name, branch=branch, rule=_readable(name, docs.get((branch, name))))
+            for branch, name in waiting.items()
+        ]
 
     def _get_raw(self, name: str) -> dict[str, Any] | None:
         """Raw stored doc for a rule, or None when absent."""
@@ -177,7 +240,7 @@ class RuleRegistry:
         if self.exists(name):
             return True
         key = name.casefold()
-        return any(table.casefold() == key for table in self._names())
+        return any(table.casefold() == key for table in self.names())
 
     def get(self, name: str) -> Rule:
         """The named rule, raising RuleNotFoundError."""
@@ -205,7 +268,7 @@ class RuleRegistry:
     def list_rules(self) -> list[dict[str, Any]]:
         """Return metadata dicts for all stored rules."""
         results: list[dict[str, Any]] = []
-        for table in self._names():
+        for table in self.names():
             config_data = self._get_raw(table)
             if config_data is None:
                 continue

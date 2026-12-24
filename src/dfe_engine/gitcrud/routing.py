@@ -140,6 +140,16 @@ def pr_branch_name(rbac_class: str, resource: str, request_id: str) -> str:
     return f"dfe/{rbac_class}/{slug}/{rid}"
 
 
+def branch_resource(branch: str, rbac_class: str, cls_name: str) -> str | None:
+    """The resource of *cls_name* a :func:`pr_branch_name` branch was opened for, or None.
+
+    A slug drops what a branch name can't carry, so two resources may give one name and only
+    the branch's files tell them apart.
+    """
+    prefix = f"dfe/{rbac_class}/{cls_name}-"
+    return branch.removeprefix(prefix).rsplit("/", 1)[0] if branch.startswith(prefix) else None
+
+
 def route_write(
     *,
     gc: GitCrud,
