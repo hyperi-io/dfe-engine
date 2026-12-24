@@ -773,6 +773,10 @@ class TestLoaderRoutingAgainstRustContract:
         shared = {k: v for k, v in rust_routing.defaults.items() if k in ours}
         # Guards the assertion below against a parse that quietly found nothing.
         assert len(shared) >= 6, f"only parsed {sorted(shared)} out of the Rust defaults"
+        # The loader reads an absent map as a config no engine wrote and routes to
+        # unlisted tables, so the engine always writes one.
+        assert shared.pop("table_schema_versions") is None
+        assert ours["table_schema_versions"] == {}
         for name, expected in shared.items():
             assert ours[name] == expected, (
                 f"routing.{name} defaults to {ours[name]!r} here and {expected!r} in "
