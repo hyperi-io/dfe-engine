@@ -559,6 +559,8 @@ class TestProvenance:
         derived = {f.path for f in view.fields if f.provenance == contract.Provenance.CHART}
         assert {
             "config.kafka.tls.enabled",
+            "config.kafka.tls.trust",
+            "config.kafka.tls.ca_paths",
             "config.kafka.sasl.username",
             "config.kafka.sasl.password",
             "config.kafka.sasl.mechanism",
@@ -587,6 +589,7 @@ class TestProvenance:
             "config.kafka.security_protocol",
             "config.kafka.sasl_username",
             "config.kafka.sasl_password",
+            "config.kafka.tls.ca_paths",
             "config.kafka.sasl_mechanism",
             "config.buffer.spool_dir",
             "config.dlq.enabled",
@@ -691,6 +694,10 @@ class TestProvenance:
             "config.source.listen_tls.key_file",
             "config.sink.endpoint_tls.trust",
             "config.sink.endpoint_tls.ca_paths",
+            "config.source.tls.trust",
+            "config.source.tls.ca_paths",
+            "config.sink.tls.trust",
+            "config.sink.tls.ca_paths",
             "config.source.brokers",
             "config.sink.brokers",
             "config.source.group_id",
