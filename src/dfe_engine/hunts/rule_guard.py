@@ -39,6 +39,7 @@ from sqlglot.tokens import Token, TokenType
 
 from ..clickhouse.function_guard import (
     CallNotPermittedError,
+    in_takes_a_table,
     refuse_calls_outside_the_row,
     tokenize,
 )
@@ -411,7 +412,7 @@ def refuse_condition_escape(
     The hunt runner wraps the condition in a bracket ANDed with the window and the
     hunt's orgs. A condition that closes it early, ``x = 1) OR (1 = 1``, would OR its
     way past both. One holding a SELECT, ``x IN (SELECT y FROM t)``, or naming a table
-    after IN (:func:`_in_takes_a_table`) answers from rows neither holds, and its user
+    after IN (:func:`in_takes_a_table`) answers from rows neither holds, and its user
     is not pinned to an org. Brackets and keywords inside a string or a comment are
     not read.
 
@@ -442,7 +443,7 @@ def refuse_condition_escape(
         if (
             token.token_type is TokenType.IN
             and not _in_takes_a_select(tokens, index)
-            and _in_takes_a_table(tokens, index)
+            and in_takes_a_table(tokens, index)
         ):
             table_db = _lookup_table_database(where, tokens, index)
             if table_db is None or table_db not in lookups:
@@ -649,37 +650,6 @@ def _lookup_refusal(
     return shape
 
 
-_NAME_TOKENS = frozenset({TokenType.VAR, TokenType.IDENTIFIER, TokenType.DOT})
-_LITERAL_TOKENS = frozenset({TokenType.STRING, TokenType.NUMBER})
-
-
-def _names_something(token: Token) -> bool:
-    """Whether a token can be part of a table name: a word, a quoted name or a dot."""
-    if token.token_type in _NAME_TOKENS:
-        return True
-    return token.token_type not in _LITERAL_TOKENS and token.text.isidentifier()
-
-
-def _in_takes_a_table(tokens: list[Token], index: int) -> bool:
-    """Whether the IN at ``index`` takes a table: ``IN t``, ``IN db.t``, ``IN (t)``, ``IN ((t))``.
-
-    ClickHouse reads a lone name after IN, bracketed or not, as a table unless a
-    column of that name shadows it. Anything but a bracket after IN is refused, and
-    a bracket holding nothing but a name is too.
-    """
-    following = tokens[index + 1 :]
-    opened = 0
-    while opened < len(following) and following[opened].token_type is TokenType.L_PAREN:
-        opened += 1
-    if not opened:
-        return True
-    inside = following[opened:]
-    run = 0
-    while run < len(inside) and _names_something(inside[run]):
-        run += 1
-    return 0 < run < len(inside) and inside[run].token_type is TokenType.R_PAREN
-
-
 def refuse_rule_condition(
     where: str,
     *,
@@ -724,20 +694,21 @@ def refuse_direct_query(query: str) -> str | None:
     Returns:
         The refusal message, starting ``A hunt's query``, or None.
     """
-    offbox = refuse_offbox_calls(query, subject=_QUERY_SUBJECT)
-    if offbox is not None:
-        return offbox
     try:
         statements = [s for s in sqlglot.parse(query, read="clickhouse") if s is not None]
-    except (SqlglotError, RecursionError) as exc:
+    # sqlglot raises AttributeError and RecursionError too, on some input it cannot read.
+    except Exception as exc:
         detail = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
         return f"{_QUERY_SUBJECT} does not parse as ClickHouse SQL: {detail}"
     if len(statements) != 1:
         return f"{_QUERY_SUBJECT} must be one statement, not {len(statements)}"
     statement = statements[0]
-    if isinstance(statement, exp.Query) or _inserts_a_select(statement):
-        return None
-    keyword = statement.sql(dialect="clickhouse").split(None, 1)[0].upper()
+    permitted = isinstance(statement, exp.Query) or _inserts_a_select(statement)
+    if permitted or isinstance(statement, exp.Insert):
+        offbox = refuse_offbox_calls(query, subject=_QUERY_SUBJECT)
+        if permitted or offbox is not None:
+            return offbox
+    keyword = statement.sql(dialect="clickhouse").partition(" ")[0].upper() or "an empty statement"
     return (
         f"{_QUERY_SUBJECT} must be a SELECT, or an INSERT INTO a table from a SELECT, not {keyword}"
     )
