@@ -14,7 +14,9 @@ THIRD-PARTY-NOTICES):
     layer keys off);
   - :func:`wrap_ch_error` turns a raw driver error into a typed :class:`ChError`
     carrying the CH code + category + ``user_safe``, so callers branch meaningfully
-    and the raw driver text is never assumed safe to show a user.
+    and the raw driver text is never assumed safe to show a user;
+  - :func:`caller_message` is what an answer or a stored execution says of an error from a
+    statement that reads rows. A check that reads none may pass on :func:`server_message`.
 
 Retry SSoT (plan 13.1, verified against the driver docs): retry with backoff on
 202 TOO_MANY_SIMULTANEOUS_QUERIES and the connection codes 209 SOCKET_TIMEOUT /
@@ -77,38 +79,51 @@ class ErrorCategory(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class _Meta:
+    name: str
     category: ErrorCategory
     user_safe: bool = False
 
 
 # Curated subset of ClickHouse ErrorCodes.cpp - the codes we categorise/act on.
-# user_safe=True means the CH message is a user's own fault (safe to surface).
+# user_safe=True means ClickHouse raises the code from the statement's names or its limits,
+# so the message holds no value read from a row.
 _CODES: dict[int, _Meta] = {
-    36: _Meta(ErrorCategory.USER_ERROR, user_safe=True),  # BAD_ARGUMENTS
-    43: _Meta(ErrorCategory.USER_ERROR, user_safe=True),  # ILLEGAL_TYPE_OF_ARGUMENT
-    47: _Meta(ErrorCategory.USER_ERROR, user_safe=True),  # UNKNOWN_IDENTIFIER
-    53: _Meta(ErrorCategory.USER_ERROR, user_safe=True),  # TYPE_MISMATCH
-    57: _Meta(ErrorCategory.EXISTS, user_safe=True),  # TABLE_ALREADY_EXISTS
-    60: _Meta(ErrorCategory.NOT_FOUND, user_safe=True),  # UNKNOWN_TABLE
-    62: _Meta(ErrorCategory.USER_ERROR, user_safe=True),  # SYNTAX_ERROR
-    81: _Meta(ErrorCategory.NOT_FOUND, user_safe=True),  # UNKNOWN_DATABASE
-    82: _Meta(ErrorCategory.EXISTS, user_safe=True),  # DATABASE_ALREADY_EXISTS
-    158: _Meta(ErrorCategory.RESOURCE_LIMIT, user_safe=True),  # TOO_MANY_ROWS
-    159: _Meta(ErrorCategory.TIMEOUT, user_safe=True),  # TIMEOUT_EXCEEDED
-    160: _Meta(ErrorCategory.TIMEOUT, user_safe=True),  # TOO_SLOW
-    164: _Meta(ErrorCategory.ACCESS, user_safe=True),  # READONLY
-    192: _Meta(ErrorCategory.ACCESS, user_safe=True),  # UNKNOWN_USER
-    193: _Meta(ErrorCategory.ACCESS, user_safe=True),  # WRONG_PASSWORD
-    201: _Meta(ErrorCategory.RESOURCE_LIMIT, user_safe=True),  # QUOTA_EXCEEDED
-    202: _Meta(ErrorCategory.RATE_LIMITED, user_safe=True),  # TOO_MANY_SIMULTANEOUS_QUERIES
-    209: _Meta(ErrorCategory.CONNECTION),  # SOCKET_TIMEOUT
-    210: _Meta(ErrorCategory.CONNECTION),  # NETWORK_ERROR
-    241: _Meta(ErrorCategory.RESOURCE_LIMIT, user_safe=True),  # MEMORY_LIMIT_EXCEEDED
-    242: _Meta(ErrorCategory.ACCESS, user_safe=True),  # TABLE_IS_READ_ONLY
-    394: _Meta(ErrorCategory.CANCELLED, user_safe=True),  # QUERY_WAS_CANCELLED
-    439: _Meta(ErrorCategory.RATE_LIMITED),  # CANNOT_SCHEDULE_TASK
-    497: _Meta(ErrorCategory.ACCESS, user_safe=True),  # ACCESS_DENIED
-    516: _Meta(ErrorCategory.ACCESS, user_safe=True),  # AUTHENTICATION_FAILED
+    6: _Meta("CANNOT_PARSE_TEXT", ErrorCategory.USER_ERROR),
+    12: _Meta("PARAMETER_OUT_OF_BOUND", ErrorCategory.USER_ERROR),
+    27: _Meta("CANNOT_PARSE_INPUT_ASSERTION_FAILED", ErrorCategory.USER_ERROR),
+    36: _Meta("BAD_ARGUMENTS", ErrorCategory.USER_ERROR),
+    38: _Meta("CANNOT_PARSE_DATE", ErrorCategory.USER_ERROR),
+    41: _Meta("CANNOT_PARSE_DATETIME", ErrorCategory.USER_ERROR),
+    42: _Meta("NUMBER_OF_ARGUMENTS_DOESNT_MATCH", ErrorCategory.USER_ERROR),
+    43: _Meta("ILLEGAL_TYPE_OF_ARGUMENT", ErrorCategory.USER_ERROR),
+    46: _Meta("UNKNOWN_FUNCTION", ErrorCategory.USER_ERROR, user_safe=True),
+    47: _Meta("UNKNOWN_IDENTIFIER", ErrorCategory.USER_ERROR, user_safe=True),
+    53: _Meta("TYPE_MISMATCH", ErrorCategory.USER_ERROR),
+    57: _Meta("TABLE_ALREADY_EXISTS", ErrorCategory.EXISTS, user_safe=True),
+    60: _Meta("UNKNOWN_TABLE", ErrorCategory.NOT_FOUND, user_safe=True),
+    # A function that parses SQL text raises it on a row's value too.
+    62: _Meta("SYNTAX_ERROR", ErrorCategory.USER_ERROR),
+    69: _Meta("ARGUMENT_OUT_OF_BOUND", ErrorCategory.USER_ERROR),
+    70: _Meta("CANNOT_CONVERT_TYPE", ErrorCategory.USER_ERROR),
+    72: _Meta("CANNOT_PARSE_NUMBER", ErrorCategory.USER_ERROR),
+    81: _Meta("UNKNOWN_DATABASE", ErrorCategory.NOT_FOUND, user_safe=True),
+    82: _Meta("DATABASE_ALREADY_EXISTS", ErrorCategory.EXISTS, user_safe=True),
+    158: _Meta("TOO_MANY_ROWS", ErrorCategory.RESOURCE_LIMIT, user_safe=True),
+    159: _Meta("TIMEOUT_EXCEEDED", ErrorCategory.TIMEOUT, user_safe=True),
+    160: _Meta("TOO_SLOW", ErrorCategory.TIMEOUT, user_safe=True),
+    164: _Meta("READONLY", ErrorCategory.ACCESS, user_safe=True),
+    192: _Meta("UNKNOWN_USER", ErrorCategory.ACCESS, user_safe=True),
+    193: _Meta("WRONG_PASSWORD", ErrorCategory.ACCESS, user_safe=True),
+    201: _Meta("QUOTA_EXCEEDED", ErrorCategory.RESOURCE_LIMIT, user_safe=True),
+    202: _Meta("TOO_MANY_SIMULTANEOUS_QUERIES", ErrorCategory.RATE_LIMITED, user_safe=True),
+    209: _Meta("SOCKET_TIMEOUT", ErrorCategory.CONNECTION),
+    210: _Meta("NETWORK_ERROR", ErrorCategory.CONNECTION),
+    241: _Meta("MEMORY_LIMIT_EXCEEDED", ErrorCategory.RESOURCE_LIMIT, user_safe=True),
+    242: _Meta("TABLE_IS_READ_ONLY", ErrorCategory.ACCESS, user_safe=True),
+    394: _Meta("QUERY_WAS_CANCELLED", ErrorCategory.CANCELLED, user_safe=True),
+    439: _Meta("CANNOT_SCHEDULE_TASK", ErrorCategory.RATE_LIMITED),
+    497: _Meta("ACCESS_DENIED", ErrorCategory.ACCESS, user_safe=True),
+    516: _Meta("AUTHENTICATION_FAILED", ErrorCategory.ACCESS, user_safe=True),
 }
 
 # The retry SSoT - categories a backoff retry can help. CONNECTION also reconnects.
@@ -122,8 +137,9 @@ class ChError(Exception):
     """A typed ClickHouse error - carries the CH ``code``, category + ``user_safe``.
 
     ``user_safe`` marks a caller-fault error whose message is safe to surface. A
-    server/connection error is not (do not leak internals). Callers catch ChError
-    (or check ``.category``) instead of parsing driver text.
+    server/connection error is not (do not leak internals), and neither is one that may
+    quote a row's value. Callers catch ChError (or check ``.category``) instead of
+    parsing driver text.
     """
 
     def __init__(
@@ -155,6 +171,39 @@ def server_message(exc: BaseException) -> str:
     return _URL_SUFFIX_RE.sub("", text).strip()
 
 
+def caller_message(exc: BaseException) -> str:
+    """What *exc* may say outside the engine: in an answer, a stored execution or a warning.
+
+    ClickHouse's own text for a ``user_safe`` code. For any other its error name and code,
+    since that text may hold a value from a row the caller can't read. An error the engine
+    raised itself keeps its text. Whoever calls this logs the full text for the operator.
+    """
+    from clickhouse_connect.driver.exceptions import ClickHouseError
+
+    if classify(exc) is ErrorCategory.CONNECTION:
+        return "ClickHouse could not be reached"
+    text = server_message(exc)
+    code = parse_code(exc)
+    meta = _CODES.get(code) if code is not None else None
+    if code is None and not isinstance(exc, ClickHouseError):
+        return text
+    # A second one is another server's error, quoted under this code.
+    nested = text.count("DB::Exception") > 1
+    if meta is not None and meta.user_safe and not nested:
+        return text
+    if code is None:
+        return "ClickHouse failed without an error code; the engine log has the reason"
+    # The driver may cut the text short, but it reads ``name`` from all of it.
+    name = meta.name if meta else None if nested else getattr(exc, "name", None)
+    said = f"ClickHouse stopped with {f'{name} (code {code})' if name else f'code {code}'}"
+    if meta is None or meta.category is not ErrorCategory.USER_ERROR:
+        return f"{said}; the engine log has the reason"
+    said += " on a value it read from a row or was given"
+    if meta.name.startswith(("CANNOT_PARSE", "CANNOT_CONVERT")):
+        said += ", and the function's ...OrNull form reads such a value as NULL"
+    return f"{said}; the engine log has the reason"
+
+
 def parse_code(exc: BaseException) -> int | None:
     """Extract the ClickHouse ``Code: NNN`` from a driver error, or None."""
     match = _CODE_RE.search(str(exc))
@@ -165,10 +214,12 @@ UNKNOWN_IDENTIFIER_CODE = 47
 UNKNOWN_IDENTIFIER_NAME = "UNKNOWN_IDENTIFIER"
 
 # The analyzer says "Unknown expression or function identifier `x` in scope", the
-# older planner "Missing columns: 'x' while processing query". The name is quoted.
+# older planner "Missing columns: 'x' while processing query". A column read through
+# hunt_output.row_alias is "Identifier 'dfe row <digest>.x' cannot be resolved", and only
+# the column is read. The name is quoted.
 _UNKNOWN_IDENTIFIER_RE = re.compile(
-    r"(?:Unknown (?:expression or function |expression )?identifier:?|Missing columns:)"
-    r"\s*[`'\"]([^`'\"]+)[`'\"]"
+    r"(?:Unknown (?:expression or function |expression )?identifier:?|Missing columns:|Identifier)"
+    r"\s*[`'\"](?:dfe row [0-9a-f]+\.)?([^`'\"]+)[`'\"]"
 )
 
 

@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from scalo.config import DirectoryConfigStore
 from scalo.logger import logger
 
+from dfe_engine.gitcrud.engine import ResourceExistsError
 from dfe_engine.hunts.customers import customer_tenant_ids, with_org_tenant_ids
 from dfe_engine.hunts.rule_names import rule_entries
 from dfe_engine.yaml_utils import contained_yaml_file, yaml_dump
@@ -113,6 +114,18 @@ class HuntConfigNotFoundError(HuntConfigRegistryError):
     """Hunt config not found in the registry."""
 
 
+class HuntExistsError(HuntConfigRegistryError):
+    """A new hunt's name is taken.
+
+    Attributes:
+        branch: The review branch that holds it, None when it is on main.
+    """
+
+    def __init__(self, name: str, branch: str | None = None) -> None:
+        super().__init__(f"Hunt '{name}' already exists")
+        self.branch = branch
+
+
 class HuntConfigRegistry:
     """YAML-backed store for hunt scheduler configuration documents."""
 
@@ -199,7 +212,12 @@ class HuntConfigRegistry:
         return self._require_store().get(name)
 
     def _put_raw(
-        self, name: str, doc: dict[str, Any], *, created_by: str | None
+        self,
+        name: str,
+        doc: dict[str, Any],
+        *,
+        created_by: str | None,
+        create_only: bool = False,
     ) -> WriteOutcome | None:
         """Write one hunt doc and log where it landed. Returns the git outcome.
 
@@ -208,11 +226,18 @@ class HuntConfigRegistry:
         write, then a cache refresh, and no routing outcome to report.
         """
         if self._deploy is not None:
-            outcome = self._deploy.put(name, doc, actor=created_by or "engine")
+            try:
+                outcome = self._deploy.put(
+                    name, doc, actor=created_by or "engine", create_only=create_only
+                )
+            except ResourceExistsError as exc:
+                raise HuntExistsError(name, exc.branch) from exc
             logger.info(f"Saved hunt config '{name}' -> deploy repo config/hunts")
             return outcome
 
         store = self._require_store()
+        if create_only and self.name_exists(name):
+            raise HuntExistsError(name)
         yaml_path = contained_yaml_file(self._hunts_directory, name)
         if yaml_path is None:
             raise HuntConfigRegistryError(
@@ -271,14 +296,19 @@ class HuntConfigRegistry:
         config: dict[str, Any],
         *,
         created_by: str | None = None,
+        create_only: bool = False,
     ) -> WriteOutcome | None:
         """Persist one hunt config. Returns the git routing outcome, None off gitops.
 
         A production+team write lands on a review branch rather than the branch the
         runner git-syncs, so the caller has to be able to say so.
+
+        Raises:
+            HuntExistsError: ``create_only``, and the name is taken on main or on an open
+                review branch.
         """
         payload = strip_identity_fields_from_yaml(config)
-        outcome = self._put_raw(name, payload, created_by=created_by)
+        outcome = self._put_raw(name, payload, created_by=created_by, create_only=create_only)
         self._changed(outcome)
         return outcome
 

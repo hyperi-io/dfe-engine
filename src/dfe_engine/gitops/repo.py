@@ -254,6 +254,20 @@ class GitopsHeadMovedError(Exception):
         self.head = head
 
 
+class GitopsFileExistsError(Exception):
+    """A create-only write found its file on main, or on a review branch not yet merged.
+
+    Attributes:
+        path: The repo-relative path that is taken.
+        branch: The review branch that holds it, None when it is on main.
+    """
+
+    def __init__(self, path: str, branch: str | None = None) -> None:
+        super().__init__(f"{path} is already in the deploy repo")
+        self.path = path
+        self.branch = branch
+
+
 @dataclass
 class PublishResult:
     """Outcome of a publish: what changed and the resulting commit."""
@@ -276,7 +290,7 @@ class ReviewBranchFile:
     content: str
     base_content: str | None
     message: str = field(default="", compare=False)
-    """The branch's last commit message, whose trailers name who made the change."""
+    """The message of the branch's last commit that is no merge, which names who made it."""
     committed_at: int = field(default=0, compare=False)
     """When that commit was made, in seconds since the epoch."""
 
@@ -343,6 +357,74 @@ def _text(blob: Any) -> str:
     return blob.data.decode("utf-8", errors="replace")
 
 
+def _last_own_commit(repo: Any, head: bytes) -> Any:
+    """The review branch's last commit that is no merge.
+
+    A forge's "update branch" merges main in, under its own message, and keeps the branch
+    as the first parent.
+    """
+    commit = repo[head]
+    while len(commit.parents) > 1 and commit.parents[0] in repo:
+        commit = repo[commit.parents[0]]
+    return commit
+
+
+def _blob_changes(repo: Any, commit: Any) -> set[tuple[bytes, bytes | None, bytes | None]]:
+    """Each path *commit* changes, with the blob before it and the blob after."""
+    from dulwich.diff_tree import tree_changes
+
+    before = repo[commit.parents[0]].tree if commit.parents else None
+    changes = list(tree_changes(repo.object_store, before, commit.tree))
+    olds = {old.path: old.sha for old in (c.old for c in changes) if old and old.path}
+    news = {new.path: new.sha for new in (c.new for c in changes) if new and new.path}
+    return {(path, olds.get(path), news.get(path)) for path in olds | news}
+
+
+def _carries(repo: Any, head: bytes, commit: Any) -> bool:
+    """Whether the branch at *head* was made to carry *commit*'s change, and still does.
+
+    That is the same message, which names the actor, and the same files going from the same
+    contents to the same contents.
+    """
+    own = _last_own_commit(repo, head)
+    if own.message != commit.message:
+        return False
+    try:
+        changes = _blob_changes(repo, commit)
+        return _blob_changes(repo, own) == changes and all(
+            _directory_blobs(repo, head, directory.decode()).get(name) == new
+            for path, _, new in changes
+            for directory, _, name in (path.rpartition(b"/"),)
+        )
+    except KeyError:  # a shallow clone's edge
+        return False
+
+
+def _holds_any(repo: Any, head: bytes, paths: Iterable[str]) -> str | None:
+    """The first of *paths* in *head*'s tree, under any case of its name, or None."""
+    for path in paths:
+        directory, _, name = path.rpartition("/")
+        held = {_file_name(file).casefold() for file in _directory_blobs(repo, head, directory)}
+        if name.casefold() in held:
+            return path
+    return None
+
+
+def _is_ancestor(repo: Any, ancestor: bytes, head: bytes) -> bool:
+    """Whether *head*'s history holds *ancestor*, or is it, whatever times the commits carry.
+
+    dulwich's ``can_fast_forward`` looks at no commit older than *ancestor*, and so misses it
+    under one from a clock that runs behind. False where a commit is missing.
+    """
+    from dulwich.graph import find_merge_base
+    from dulwich.objects import ObjectID
+
+    try:
+        return ancestor in find_merge_base(repo, [ObjectID(ancestor), ObjectID(head)])
+    except KeyError:
+        return False
+
+
 def _in_history(repo: Any, tracked: bytes | None, heads: set[bytes]) -> set[bytes]:
     """Those of *heads* in *tracked*'s history, by one walk back to the oldest of them."""
     heads = {head for head in heads if head in repo}
@@ -395,7 +477,7 @@ def _branch_changes(
             bases = []
         base = bases[0] if bases else None
     before = _directory_blobs(repo, base, directory)
-    commit = repo[head]
+    commit = _last_own_commit(repo, head)
     changed = []
     for name, blob in sorted(files.items()):
         if before.get(name) == blob:
@@ -1128,15 +1210,10 @@ class GitopsRepo:
         False for a commit this clone has never fetched: it cannot prove the history,
         and every caller treats an unproven one as not held.
         """
-        from dulwich.graph import can_fast_forward
-        from dulwich.objects import ObjectID
         from dulwich.repo import Repo
 
         with Repo(str(self._path)) as repo:
-            try:
-                return can_fast_forward(repo, ObjectID(ancestor), ObjectID(head))
-            except KeyError:
-                return False
+            return _is_ancestor(repo, ancestor, head)
 
     def _take_head(self, remote: str) -> bool:
         """Reset onto ``remote`` and return whether this clone moved.
@@ -1190,6 +1267,10 @@ class GitopsRepo:
             GitopsUnavailableError: a write's fetch ran out of retry budget.
             GitopsRemoteError: the fetch failed.
         """
+        return self._fetch_refs(write=write).get(b"refs/heads/" + self._branch.encode())
+
+    def _fetch_refs(self, *, write: bool) -> dict[bytes, bytes]:
+        """Fetch as :meth:`_fetch_head` does, and return every ref the remote holds."""
         if write:
             result = self._write_op(
                 "fetch", lambda errstream, timeout: self._fetch(errstream, timeout=timeout)
@@ -1199,7 +1280,7 @@ class GitopsRepo:
                 lambda errstream: self._fetch(errstream, timeout=self._read.timeout_seconds)
             )
         self._scrub_remote()
-        return result.refs.get(b"refs/heads/" + self._branch.encode())
+        return {ref: sha for ref, sha in result.refs.items() if sha is not None}
 
     def _move_onto(self, remote_head: bytes | None, *, discard_local: bool) -> bool:
         """Fast-forward the tracked branch to a fetched remote head. Returns whether it moved.
@@ -1214,8 +1295,6 @@ class GitopsRepo:
         """
         if remote_head is None:
             return False
-        from dulwich.graph import can_fast_forward
-        from dulwich.objects import ObjectID
         from dulwich.repo import Repo
 
         local = self.head_revision()
@@ -1223,7 +1302,7 @@ class GitopsRepo:
             return False
         if local is not None and not discard_local:
             with Repo(str(self._path)) as repo:
-                if not can_fast_forward(repo, ObjectID(local.encode()), ObjectID(remote_head)):
+                if not _is_ancestor(repo, local.encode(), remote_head):
                     raise GitopsDivergedError(self._branch, local, remote_head.decode())
         repo_path = str(self._path)
         porcelain.update_ref(repo_path, b"refs/heads/" + self._branch.encode(), remote_head)
@@ -1410,6 +1489,8 @@ class GitopsRepo:
         deletions: list[str] | None = None,
         branch: str | None = None,
         expected_head: str | None = None,
+        *,
+        create_only: bool = False,
     ) -> PublishResult:
         """Write artifacts, optionally remove files, commit-if-changed, push-if-set.
 
@@ -1422,20 +1503,36 @@ class GitopsRepo:
         - a name: PR mode. Commit onto a short-lived ``branch`` OFF the current
           HEAD, push only that branch, and leave the tracked branch untouched
           locally and remotely -- a reviewer merges the PR. This is how a
-          production+team write is kept off main (see gitcrud/routing.py).
+          production+team write is kept off main (see gitcrud/routing.py). Where an
+          open branch for the same resource already carries this change, under the same
+          message, that branch is returned and nothing is pushed. Its commit carries no
+          skip marker, since a forge skips the checks of a PR whose head has one.
 
         ``expected_head`` makes the write conditional on that revision. A head that
         has moved off it, when the write fetches or after a refused push, raises
         instead of writing on top, and nothing of this write is left committed.
 
+        ``create_only`` refuses a write whose file is already there, in any case of its
+        name. It is checked after each fetch, so a create another replica pushed first
+        is never written over. On a review branch the file may also wait on another
+        branch for the resource. The push settles two that race, so both must name the
+        same ``branch``.
+
         Raises:
             GitopsHeadMovedError: The head moved off ``expected_head``.
+            GitopsFileExistsError: ``create_only``, and the file is there.
         """
+        from ..gitcrud.commit_policy import review_message
+
+        if branch:
+            message = review_message(message)
         # The tree lock is taken inside for the local work only, so a read waits for
         # the commit and never for the fetch or the push.
         with self._write_outcome():
             try:
-                return self._publish_locked(artifacts, message, deletions, branch, expected_head)
+                return self._publish_locked(
+                    artifacts, message, deletions, branch, expected_head, create_only=create_only
+                )
             finally:
                 # This clone just wrote, so the next read in this scope asks the
                 # remote again instead of reusing the head from before the write.
@@ -1483,19 +1580,26 @@ class GitopsRepo:
         deletions: list[str] | None,
         branch: str | None,
         expected_head: str | None,
+        *,
+        create_only: bool,
     ) -> PublishResult:
         """The publish body. Caller holds the writer lock."""
         if self._batch is not None:
+            if create_only:
+                raise ValueError("a create-only write commits on its own, never in a batch")
             if not branch:
                 with self._lock:
                     return self._stage_into_batch(artifacts, message, deletions, expected_head)
             self._split_batch()
 
         # The write goes on the remote's head, never on whatever this clone last saw.
-        remote_head = self._fetch_head(write=True) if self._pushes() else None
+        refs = self._fetch_refs(write=True) if self._pushes() else None
+        tracked = None if refs is None else refs.get(b"refs/heads/" + self._branch.encode())
         with self._lock:
-            self._settle_onto(remote_head)
+            self._settle_onto(tracked)
             self._require_head(expected_head)
+            if create_only:
+                self._require_absent(artifacts)
 
             # Capture the base BEFORE staging so PR mode can restore the tracked
             # branch to it after committing. An empty repo has no base to branch from.
@@ -1511,15 +1615,93 @@ class GitopsRepo:
             if branch:
                 # base_head is non-None here: the empty-repo case raised above. Moved
                 # under the tree lock, so no read sees the review commit on main.
-                self._move_to_review_branch(sha_str, branch, cast("str", base_head))
+                base = cast("str", base_head)
+                try:
+                    review = self._open_review(
+                        sha_str, branch, base, refs, artifacts if create_only else ()
+                    )
+                finally:
+                    self._take_off_tracked_branch(base)
+                if review is not None:
+                    return review
+                side_ref = f"refs/heads/{branch}".encode()
+                porcelain.update_ref(str(self._path), side_ref, sha_str.encode())
             else:
                 self._pushing = self._pushes()
 
         if branch:
+            if create_only:
+                return self._push_new_review_branch(sha_str, branch, written)
             return self._push_review_branch(sha_str, branch, written)
         return self._push_tracked(
-            sha_str, written, artifacts, deletions, message, expected_head=expected_head
+            sha_str,
+            written,
+            artifacts,
+            deletions,
+            message,
+            expected_head=expected_head,
+            create_only=create_only,
         )
+
+    def _require_absent(self, paths: Iterable[str]) -> None:
+        """Refuse a create-only write whose file is there, under any case of its name.
+
+        Caller holds the tree lock.
+
+        Raises:
+            GitopsFileExistsError: One of *paths* is taken.
+        """
+        for path in paths:
+            target = self._path / path
+            if not target.parent.is_dir():
+                continue
+            wanted = target.name.casefold()
+            if any(entry.name.casefold() == wanted for entry in target.parent.iterdir()):
+                raise GitopsFileExistsError(path)
+
+    def _open_review(
+        self,
+        sha: str,
+        branch: str,
+        base: str,
+        refs: Mapping[bytes, bytes] | None,
+        created: Iterable[str],
+    ) -> PublishResult | None:
+        """The open review that already carries commit *sha*'s change, or None.
+
+        It is the same change when an unmerged branch for the same resource made it to the
+        same file contents, under the same message, which names the actor. A branch is
+        for the same resource when only the last segment of its name differs.
+
+        Args:
+            sha: The commit just made on *base*.
+            branch: The review branch it is bound for.
+            base: The tracked branch's head.
+            refs: The remote's refs, None where this clone does not push.
+            created: The files no open branch for the resource may hold.
+
+        Raises:
+            GitopsFileExistsError: Another change on such a branch holds one of *created*.
+        """
+        from dulwich.repo import Repo
+
+        resource = f"refs/heads/{branch}".rpartition("/")[0].casefold() + "/"
+        with Repo(str(self._path)) as repo:
+            commit = repo[sha.encode()]
+            for ref, head in sorted((repo.get_refs() if refs is None else refs).items()):
+                name = ref.decode("utf-8", errors="replace").casefold()
+                if not name.startswith(resource) or head not in repo:
+                    continue
+                same, taken = _carries(repo, head, commit), _holds_any(repo, head, created)
+                if not (same or taken) or self._descends(base.encode(), head):
+                    continue
+                if not same:
+                    raise GitopsFileExistsError(cast("str", taken), _branch_name(ref))
+                logger.info("This change is already in review", branch=_branch_name(ref))
+                return PublishResult(
+                    changed=True, commit_sha=head.decode(), branch=_branch_name(ref)
+                )
+        return None
 
     def _require_head(self, expected: str | None) -> None:
         """Refuse a conditional write once this clone's head is not the one it was made against.
@@ -1545,6 +1727,7 @@ class GitopsRepo:
         message: str,
         *,
         expected_head: str | None = None,
+        create_only: bool = False,
     ) -> PublishResult:
         """Push a tracked-branch commit, re-applying the write once if the remote moved.
 
@@ -1559,6 +1742,8 @@ class GitopsRepo:
 
         Raises:
             GitopsHeadMovedError: The push was refused and the write is conditional.
+            GitopsFileExistsError: The push was refused, and the commit that beat it holds
+                the file a ``create_only`` write was to make.
         """
         if not self._pushes():
             logger.info(
@@ -1589,6 +1774,8 @@ class GitopsRepo:
                         # commit, so it is orphaned: a conditional write is a conflict
                         # now, and any other is re-applied on the new head.
                         self._require_head(expected_head)
+                        if create_only:
+                            self._require_absent(artifacts)
                         logger.warning(
                             "Gitops push rejected; re-applying the write on the remote head",
                             error=str(exc),
@@ -1854,20 +2041,39 @@ class GitopsRepo:
                 redact_credentials("the remote refused the push -- " + "; ".join(refused))
             )
 
-    def _move_to_review_branch(self, sha_str: str, branch: str, base_head: str) -> None:
-        """Move the just-made commit onto a side branch, restore + reset the base.
+    def _take_off_tracked_branch(self, base_head: str) -> None:
+        """Take the review commit just made off the tracked branch, so main is untouched.
 
-        ``porcelain.commit`` advanced the CURRENT branch (HEAD) to ``sha_str``. We
-        re-point that commit at ``refs/heads/<branch>``, wind the tracked branch
-        back to ``base_head`` and hard-reset the work tree, so the change sits on a
-        review branch and main is untouched. Caller holds the tree lock.
+        ``porcelain.commit`` advanced the CURRENT branch (HEAD) to it. We wind the
+        tracked branch back to ``base_head`` and hard-reset the work tree. Caller holds
+        the tree lock, and points a side branch at the commit.
         """
         repo_path = str(self._path)
         tracked_ref = b"refs/heads/" + porcelain.active_branch(repo_path)
-        side_ref = f"refs/heads/{branch}".encode()
-        porcelain.update_ref(repo_path, side_ref, sha_str.encode())
         porcelain.update_ref(repo_path, tracked_ref, base_head.encode())
         porcelain.reset(repo_path, "hard", base_head.encode())
+
+    def _push_new_review_branch(
+        self, sha_str: str, branch: str, written: list[str]
+    ) -> PublishResult:
+        """Push a create's review branch, which one replica alone can make.
+
+        Raises:
+            GitopsFileExistsError: Another replica pushed the branch first.
+        """
+        try:
+            return self._push_review_branch(sha_str, branch, written)
+        except GitopsUnavailableError:
+            raise
+        except GitopsRemoteError:
+            side_ref = f"refs/heads/{branch}".encode()
+            there = self._fetch_refs(write=True).get(side_ref)
+            with self._lock:
+                porcelain.branch_delete(str(self._path), branch)
+                beaten = there is not None and not self._descends(sha_str.encode(), there)
+            if beaten:
+                raise GitopsFileExistsError(written[0], branch) from None
+            raise
 
     def _push_review_branch(self, sha_str: str, branch: str, written: list[str]) -> PublishResult:
         """Push only the side branch a review commit was moved onto."""

@@ -349,20 +349,29 @@ class TestThePreviewFailureReason:
 
         assert got == reason
 
-    def test_another_refusal_keeps_clickhouses_first_line(self):
+    @pytest.mark.parametrize(
+        ("server", "reason"),
+        [
+            pytest.param(
+                "Code: 46. DB::Exception: Unknown function lowr. (UNKNOWN_FUNCTION)\nmore",
+                "ClickHouse refused it (Code: 46. DB::Exception: Unknown function lowr. "
+                "(UNKNOWN_FUNCTION))",
+                id="names-only",
+            ),
+            pytest.param(
+                "Code: 43. DB::Exception: Invalid 'held back'. (ILLEGAL_TYPE_OF_ARGUMENT)",
+                "ClickHouse stopped with ILLEGAL_TYPE_OF_ARGUMENT (code 43) on a value it read "
+                "from a row or was given; the engine log has the reason",
+                id="may-quote-a-row",
+            ),
+        ],
+    )
+    def test_another_refusal_says_only_what_a_caller_may_read(self, server, reason):
         from clickhouse_connect.driver.exceptions import ClickHouseError
 
-        exc = ClickHouseError(
-            "Received ClickHouse exception, code: 43, server response: Code: 43. "
-            "DB::Exception: Illegal type of argument. (ILLEGAL_TYPE_OF_ARGUMENT)"
-        )
+        exc = ClickHouseError(f"Received ClickHouse exception, server response: {server}")
 
-        got = preview_failure_reason(exc, DetectionGuardSettings(), 60, "dfe.events")
-
-        assert got == (
-            "ClickHouse refused it (Code: 43. DB::Exception: Illegal type of argument. "
-            "(ILLEGAL_TYPE_OF_ARGUMENT))"
-        )
+        assert preview_failure_reason(exc, DetectionGuardSettings(), 60, "dfe.events") == reason
 
 
 class TestTheTargetCheck:

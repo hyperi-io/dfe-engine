@@ -234,6 +234,8 @@ class InvokeResult:
     For a caller that guards a class on the end state, as a write to it directly
     is guarded. Credentials are not masked here, so it never reaches a response.
     """
+    branch: str | None = None
+    """The review branch the write is on, None when it went to main."""
 
 
 class ActionStore:
@@ -664,4 +666,5 @@ class ActionStore:
             commit_sha=res.commit_sha,
             diff=diff,
             documents=docs,
+            branch=res.branch,
         )

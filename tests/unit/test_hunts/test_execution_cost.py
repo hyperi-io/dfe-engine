@@ -101,7 +101,7 @@ _DRIVER_ERROR = DatabaseError(
     ("tenant_ids", "rows", "queried", "warning"),
     [
         pytest.param([], [], 0, "the hunt reads no org", id="no-fence-counts-nothing"),
-        pytest.param(["acme"], [_DRIVER_ERROR], 1, "ClickHouse refused it", id="refused"),
+        pytest.param(["acme"], [_DRIVER_ERROR], 1, "ClickHouse stopped with", id="refused"),
     ],
 )
 def test_an_unmeasured_fire_says_why_without_the_server_url(tenant_ids, rows, queried, warning):
