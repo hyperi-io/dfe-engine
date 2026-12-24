@@ -5,7 +5,7 @@
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
-"""Every config the engine seeds is one its app reads whole, at any depth.
+"""Every config the engine seeds or compiles is one its app reads whole, at any depth.
 
 serde drops an unknown key without a word, so a key spelt the engine's way rather
 than the app's reads as set while the app runs on its own default: a CA file
@@ -24,7 +24,7 @@ from typing import Any
 
 import pytest
 
-from dfe_engine.appmgmt import contract
+from dfe_engine.appmgmt import catalogue, contract, routing
 from dfe_engine.services.registry import (
     ServiceConfigRegistry,
     default_configs,
@@ -32,6 +32,7 @@ from dfe_engine.services.registry import (
     service_apps,
 )
 from dfe_engine.settings import DFESettings, SecretsSettings
+from dfe_engine.source.models import Source
 from dfe_engine.yaml_utils import deep_merge, yaml_load_string
 from tests.support.config_schema import definitions, type_mismatches, unread_keys
 from tests.support.producer_contract import (
@@ -41,6 +42,8 @@ from tests.support.producer_contract import (
     DFE_TRANSFORM_VRL,
     producer_file,
 )
+from tests.unit.test_appmgmt.test_routing import TENANCY
+from tests.unit.test_services.test_source_routing import FakeSourceRegistry
 
 EMITTED = Path(__file__).parents[2] / "fixtures" / "contract"
 _SCHEMA = "docs/config-schema.json"
@@ -133,3 +136,42 @@ def test_no_loader_config_the_engine_writes_sets_capture_json():
 def test_the_fixture_is_the_schema_the_pinned_release_ships(producer):
     shipped = json.loads(producer_file(producer, _SCHEMA).text)
     assert _schema(producer.repo) == shipped
+
+
+def _source(name: str, **data: Any) -> Source:
+    return Source.model_validate({"source": name, **data})
+
+
+_MATCH = {"field": "tags.type", "operator": "equals", "value": "fw"}
+_COMPILED_FOR = FakeSourceRegistry(
+    [
+        _source("plain", match=_MATCH),
+        _source("parsed-vrl", match=_MATCH, transform={"engine": "vrl"}),
+        _source("parsed-vector", match=_MATCH, transform={"engine": "vector"}),
+        _source("parsed-elastic", match=_MATCH, transform={"engine": "elastic"}),
+        _source("audit", fetcher={"source_type": "okta", "topic": "own", "config": {}}),
+    ]
+)
+# The source an app deployed once per source is compiled for.
+_BOUND = {
+    "dfe-transform-vrl": "parsed-vrl",
+    "dfe-transform-vector": "parsed-vector",
+    "dfe-transform-elastic": "parsed-elastic",
+    "dfe-fetcher": "audit",
+}
+_COMPILED_APPS = [app for app in catalogue.load_catalogue().values() if app.routing_compiler]
+
+
+@pytest.mark.parametrize("app", _COMPILED_APPS, ids=[app.service for app in _COMPILED_APPS])
+def test_every_compiled_key_is_one_its_app_reads(app):
+    compiled = routing.compile_for(
+        app, _COMPILED_FOR, _ENGINE, instance=_BOUND.get(app.service), tenancy=TENANCY
+    )
+    assert compiled, f"{app.service} compiled nothing, so nothing was checked"
+    overlay: dict[str, Any] = {}
+    routing.apply(app, overlay, compiled)
+    config = overlay["config"]
+    schema = _schema(app.service)
+
+    assert unread_keys(config, schema, definitions(schema)) == []
+    assert type_mismatches(config, schema, definitions(schema)) == []
