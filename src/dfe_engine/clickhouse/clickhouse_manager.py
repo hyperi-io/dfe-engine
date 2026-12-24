@@ -48,12 +48,25 @@ if TYPE_CHECKING:
 T = TypeVar("T")
 
 
+def _why(exc: Exception) -> tuple[Any, ...]:
+    """Return what tells one cause of a failed connect from another.
+
+    The driver raises one type for a refused port, a failed DNS lookup and a failed TLS
+    handshake, so the urllib3 error beneath it is part of the answer.
+    """
+    beneath = getattr(exc.__cause__, "reason", None) or exc.__cause__
+    return classify(exc), parse_code(exc), type(exc), type(beneath)
+
+
 def _not_one_failed_try(record: logging.LogRecord) -> bool:
     """Drop the lines urllib3 and the driver write for each try, which raises as well."""
     if record.msg == "Unexpected Http Driver Exception":
         return False
-    # Only a ClickHouse request's URL has a query_id, so urllib3's other callers keep theirs.
-    return not (str(record.msg).startswith("Retrying (") and "query_id=" in str(record.args))
+    if not str(record.msg).startswith("Retrying ("):
+        return True
+    # Only ClickHouse's URLs have a query_id or are /ping, so urllib3's other callers keep theirs.
+    url = str(record.args[-1]) if isinstance(record.args, tuple) and record.args else ""
+    return "query_id=" not in url and not url.endswith("/ping")
 
 
 for _library in ("clickhouse_connect.driver._backend.http_sync", "urllib3.connectionpool"):
@@ -280,8 +293,9 @@ class ClickHouseManager:
         self.connections_max = self._settings.clickhouse.connections_max
         self._client: Client | None = None
         self._pool_manager = None
-        # Why the last connect failed, None after one that worked. A repeat is a debug line.
-        self._connect_failure: tuple[Any, int | None] | None = None
+        # The causes this outage has logged, so each is one error. A connect that works
+        # starts a new set, so a slower thread's failure is not held against the next outage.
+        self._connect_failures: set[tuple[Any, ...]] = set()
         # Reconnect-and-retry engine (scalo), built lazily on first op so the
         # classifiers + config are read once the settings are in place.
         self._resilience: ReconnectingResilience | None = None
@@ -472,22 +486,24 @@ class ClickHouseManager:
 
     def _log_connecting(self, message: str, **fields: Any) -> None:
         """Log a step of connecting, at debug while connecting keeps failing."""
-        level = "INFO" if self._connect_failure is None else "DEBUG"
+        level = "DEBUG" if self._connect_failures else "INFO"
         logger.log(level, message, **fields)
 
-    def _connect_failed(self, exc: Exception) -> bool:
-        """Record why a connect failed, and return True when the last one did not fail so."""
-        failure = (classify(exc), parse_code(exc))
+    def _is_new_cause(self, exc: Exception, outage: set[tuple[Any, ...]]) -> bool:
+        """Record why a connect failed in *outage*, and return True the first time."""
+        why = _why(exc)
         with self.lock:
-            changed, self._connect_failure = failure != self._connect_failure, failure
-        return changed
+            new = why not in outage
+            outage.add(why)
+        return new
 
     def _initialize_client(self):
         """Initialize the ClickHouse client with connection pooling.
 
-        A caller may retry through a long outage, so a failure is logged as an error when
-        it starts or its cause changes, and at debug while it repeats.
+        A caller may retry through a long outage, so each cause is logged as an error once
+        an outage, and at debug while it repeats.
         """
+        outage = self._connect_failures
         try:
             host = self.target_config_data.get("ch_host", "localhost")
             port = self.target_config_data.get("ch_port", 8123)
@@ -552,7 +568,7 @@ class ClickHouseManager:
                 connect_params["verify"] = True
 
             authenticated = user is not None or password is not None
-            if host == "localhost" and authenticated and self._connect_failure is None:
+            if host == "localhost" and authenticated and not self._connect_failures:
                 logger.warning(
                     "Connecting to localhost with authentication. "
                     "Ensure your local cluster has proper auth configured."
@@ -564,13 +580,14 @@ class ClickHouseManager:
             self._log_connecting(f"Creating clickhouse-connect client with: {log_params}")
 
             with self.lock:
+                outage = self._connect_failures
                 self._client = clickhouse_connect.get_client(**connect_params)
-                self._connect_failure = None
+                self._connect_failures = set()
 
             logger.info("ClickHouse client initialized successfully")
 
         except Exception as e:
-            if not self._connect_failed(e):
+            if not self._is_new_cause(e, outage):
                 logger.debug(f"ClickHouse client still not initialized: {e}")
                 raise
             logger.error(f"Failed to initialize ClickHouse client: {e}")
