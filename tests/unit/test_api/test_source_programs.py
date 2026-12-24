@@ -22,6 +22,7 @@ from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.source import catalogue as source_catalogue
 from dfe_engine.source.catalogue import load_source_catalogue
 from dfe_engine.source.registry import SourceRegistry
+from dfe_engine.yaml_utils import literal_block
 from tests.support.held_callers import caller_in_group
 from tests.unit.test_api.test_app_contracts import _wire
 from tests.unit.test_api.test_governed_ops import _scoped_headers
@@ -504,6 +505,18 @@ class TestAProtectedProgramSet:
 
         assert resp.status_code == 200, resp.text
 
+    def test_block_style_alone_changes_no_protected_value(
+        self, client, app, admin_headers, tmp_path
+    ):
+        app.state.policy_store = PolicyStore(_wire(app, tmp_path))
+        self._lock(client, admin_headers)
+        plain, block = (
+            {"fileSets": {"transforms": {"files": {"a": text}}}}
+            for text in (".a = 1\n", literal_block(".a = 1\n"))
+        )
+
+        assert not app.state.policy_store.enforce_document("helmvars", OVERLAY, plain, block)
+
     @pytest.mark.parametrize(
         ("write", "override", "status", "stored"),
         [
@@ -561,7 +574,7 @@ def _overlays(gc) -> set[str]:
     [pytest.param("vrl", "vector", id="to-vector"), pytest.param("vector", "vrl", id="to-vrl")],
 )
 def test_an_engine_change_lands_whole_or_not_at_all(
-    client, app, admin_headers, tmp_path, monkeypatch, old, new, through
+    client, app, admin_headers, tmp_path, monkeypatch, audit_events, old, new, through
 ):
     gc = _wire(app, tmp_path)
     client.post(SOURCES, json=_body() | {"transform": {"engine": old}}, headers=admin_headers)
@@ -580,6 +593,14 @@ def test_an_engine_change_lands_whole_or_not_at_all(
 
         return write
 
+    def _audited() -> list[tuple[str, str]]:
+        return sorted(
+            (event["resource_name"], event["change"])
+            for event in audit_events
+            if event.get("resource_type") == "helmvars"
+        )
+
+    audit_events.clear()
     with monkeypatch.context() as fault:
         fault.setattr(gc, "put", _failing(gc.put))
         fault.setattr(gc, "delete", _failing(gc.delete))
@@ -598,11 +619,18 @@ def test_an_engine_change_lands_whole_or_not_at_all(
 
     assert gc.head_revision() == head
     assert _overlays(gc) == {f"dfe-transform-{old}-{SOURCE}-values"}
+    assert _audited() == []
 
     retried = client.post(f"{SOURCES}/reconcile-apps", headers=admin_headers)
 
     assert retried.status_code == 200, retried.text
     assert _overlays(gc) == {f"dfe-transform-{new}-{SOURCE}-values"}
+    assert _audited() == sorted(
+        [
+            (f"dfe-transform-{old}-{SOURCE}-values", "deleted"),
+            (f"dfe-transform-{new}-{SOURCE}-values", "updated"),
+        ]
+    )
 
 
 @pytest.mark.parametrize("through", ["route", "startup"])

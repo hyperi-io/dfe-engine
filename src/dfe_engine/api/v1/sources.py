@@ -567,6 +567,7 @@ def _write_derived(
     change: derived.DerivedChange,
     follows_review: MergedReview | None,
     pushed: list[str],
+    held: list[tuple] | None,
 ) -> None:
     """Write one change of the plan on the governed path, noting what it pushed in *pushed*."""
     gc = request.app.state.gitcrud
@@ -575,7 +576,9 @@ def _write_derived(
         return
     if change.action == "remove":
         derived.keep_parked(gc, change, user.user_id)
-        remove_overlay(request, user, change.app, render=False, follows_review=follows_review)
+        remove_overlay(
+            request, user, change.app, render=False, follows_review=follows_review, held=held
+        )
         return
     # No _enforce: compiled from the sources on main, so it commits to main.
     written = commit_overlay(
@@ -586,6 +589,7 @@ def _write_derived(
         summary=change.summary,
         render=False,
         follows_review=follows_review,
+        held=held,
     )
     if written.changed and not written.review_required:
         pushed.append(change.app.overlay_name)
@@ -644,10 +648,11 @@ def reconcile_derived_apps(
             # A move is one commit, so what it pushes counts only once all of it is in.
             sent: list[str] = [] if atomic else pushed
             landed: list[str] = []
+            held: list[tuple] | None = [] if atomic else None
             try:
                 with derived.one_commit(gc, group, user.user_id, cited):
                     for change in group:
-                        _write_derived(request, user, change, follows_review, sent)
+                        _write_derived(request, user, change, follows_review, sent, held)
                         landed.append(change.describe())
             except (ProblemError, SharedInstanceConflictError) as exc:
                 if not atomic:
@@ -662,6 +667,8 @@ def reconcile_derived_apps(
             done.extend(landed)
             if atomic:
                 pushed.extend(sent)
+                for event in held or []:
+                    audit_resource_change(*event)
     except (ProblemError, SharedInstanceConflictError) as exc:
         logger.warning("apps not reconciled with the sources", error=str(exc))
         # A write that did land still needs its refresh and its config rendered.

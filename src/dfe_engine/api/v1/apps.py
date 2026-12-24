@@ -982,6 +982,14 @@ def refresh_pushed(settings: Any, overlays: list[str]) -> None:
     argo_refresh.refresh_in_background(overlays, tls=settings.outbound_tls("kubernetes"))
 
 
+def _audit_overlay(held: list[tuple] | None, *event: Any) -> None:
+    """Audit an overlay write now, or keep it in *held* until its batch has committed."""
+    if held is None:
+        audit_resource_change(*event)
+    else:
+        held.append(event)
+
+
 def commit_overlay(
     request: Request,
     user: Any,
@@ -993,13 +1001,15 @@ def commit_overlay(
     if_match: str | None = None,
     render: bool = True,
     follows_review: MergedReview | None = None,
+    held: list[tuple] | None = None,
 ) -> WriteResult:
     """Write the whole overlay through the governed routing path.
 
     ``render=False`` leaves the app config render and the Argo CD refresh to a caller
     that writes several overlays and does each once after them. ``follows_review`` names the merged review
     an overlay the engine compiled follows, which commits it to main in
-    production+team. No route takes it from a request.
+    production+team. No route takes it from a request. A batched caller passes
+    ``held`` and audits what it collects once the batch has committed.
     """
     gc = _gitcrud(request)
     settings = request.app.state.settings
@@ -1045,9 +1055,8 @@ def commit_overlay(
     except ReviewRequiredError as exc:
         raise ProblemError(409, str(exc), code="review_required") from exc
 
-    audit_resource_change(
-        user.user_id, "helmvars", name, "updated", {"summary": summary, **_followed(follows_review)}
-    )
+    details = {"summary": summary, **_followed(follows_review)}
+    _audit_overlay(held, user.user_id, "helmvars", name, "updated", details)
     # A write held for review is not on the branch Argo CD reads.
     if render and outcome.changed and not outcome.review_required:
         refresh_pushed(settings, [name])
@@ -1234,8 +1243,9 @@ def remove_overlay(
     if_match: str | None = None,
     render: bool = True,
     follows_review: MergedReview | None = None,
+    held: list[tuple] | None = None,
 ) -> WriteResult:
-    """Delete the whole overlay through the governed routing path (``render`` and ``follows_review`` as in commit_overlay)."""
+    """Delete the whole overlay through the governed routing path (``render``, ``follows_review`` and ``held`` as in commit_overlay)."""
     gc = _gitcrud(request)
     settings = request.app.state.settings
     service, instance = app.service, app.instance
@@ -1275,7 +1285,7 @@ def remove_overlay(
         raise conflict_error(exc) from exc
     except ReviewRequiredError as exc:
         raise ProblemError(409, str(exc), code="review_required") from exc
-    audit_resource_change(user.user_id, "helmvars", name, "deleted", _followed(follows_review))
+    _audit_overlay(held, user.user_id, "helmvars", name, "deleted", _followed(follows_review))
     return WriteResult(
         changed=outcome.changed,
         commit_sha=outcome.commit_sha,

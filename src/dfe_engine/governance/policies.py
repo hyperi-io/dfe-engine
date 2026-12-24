@@ -116,12 +116,14 @@ def _changed_leaves(before: dict, after: dict) -> list[str]:
     """Every leaf a write from ``before`` to ``after`` adds, removes or gives a new value, sorted.
 
     ``True`` and ``1`` compare equal and write differently, so a new type is a new value.
+    Text is compared as text, whatever block style the YAML gives it.
     """
     old = flatten(before)
     new = flatten(after)
     changed = old.keys() ^ new.keys()
     for path in old.keys() & new.keys():
-        if type(old[path]) is not type(new[path]) or old[path] != new[path]:
+        text = isinstance(old[path], str) and isinstance(new[path], str)
+        if (not text and type(old[path]) is not type(new[path])) or old[path] != new[path]:
             changed.add(path)
     return sorted(changed)
 
