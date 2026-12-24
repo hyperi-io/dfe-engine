@@ -21,7 +21,7 @@ from sqlglot.tokens import TokenType
 from dfe_engine.clickhouse.errors import unknown_identifier
 from dfe_engine.clickhouse.function_guard import tokenize
 from dfe_engine.hunts import rule_creation_service
-from dfe_engine.hunts.hunt_output import matching_rows, tenant_condition
+from dfe_engine.hunts.hunt_output import matching_rows
 from dfe_engine.hunts.rule_creation_service import RuleCreationService, unknown_field_error
 from dfe_engine.hunts.rule_guard import refuse_rule_condition
 from dfe_engine.sampling.clickhouse_reader import filter_predicate
@@ -105,7 +105,7 @@ def events_table(ch_client):
     database = f"dfe_rule_plan_{uuid.uuid4().hex[:8]}"
     ch_client.command(f"CREATE DATABASE `{database}`")
     ch_client.command(
-        f"CREATE TABLE `{database}`.`events` (host String, _json JSON) ENGINE = MergeTree ORDER BY host"
+        f"CREATE TABLE `{database}`.`events` (_org_id String, host String, _json JSON) ENGINE = MergeTree ORDER BY host"
     )
     yield database
     ch_client.command(f"DROP DATABASE IF EXISTS `{database}` SYNC")
@@ -195,9 +195,7 @@ def two_org_table(ch_client):
 
 def _orgs_and_tables(client, database: str, where: str) -> tuple[list[str], list[str]]:
     """The orgs of the rows a hunt held to ``own`` matches, and the tables ClickHouse reads."""
-    matched = matching_rows(
-        database, "main", ["_org_id"], where, "1", tenant_condition=tenant_condition(["own"])
-    )
+    matched = matching_rows(database, "main", ["_org_id"], where, "1", tenant_ids=["own"])
     orgs = client.query(f"SELECT _org_id FROM {matched}").result_rows
     tree = client.query(f"EXPLAIN QUERY TREE SELECT _org_id FROM {matched}").result_rows
     tables = re.findall(rf"table_name: {database}\.(\w+)", str(tree))

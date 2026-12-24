@@ -63,6 +63,7 @@ from ..clickhouse.errors import (
     wrap_ch_error,
 )
 from ..clickhouse.quoting import plain_source_name, quote_identifier
+from ..orgs.available_ids import ORG_ID_COLUMN
 from ..schema.applier import SchemaApplyError, live_columns
 from ..settings import DetectionGuardSettings, HuntsSettings
 from .hdx_sanitizer import (
@@ -341,8 +342,8 @@ _CH_POSITION_RE = re.compile(r"failed at position (\d+)")
 
 _OFFBOX_FIX = "A rule matches rows of its own source table; take the call out of the SQL."
 _ESCAPE_FIX = (
-    "A rule matches rows of its own source table; compare against a list of values, "
-    "not another table."
+    "A rule is one condition over the rows of its own source table; compare against a list "
+    "of values, not another table."
 )
 _CEL_FIX = (
     "Check the expression's syntax and that it calls only functions the hunt profile "
@@ -396,6 +397,8 @@ def _not_a_column(name: str, table: str = "this source's table") -> str:
     A name starting with ``_`` is a column or nothing, and any other is a path inside ``_json``.
     """
     text = f"`{name}` is not a column of {table}."
+    if name == ORG_ID_COLUMN:
+        return f"{text} A hunt reads only its own orgs' rows, so its source needs that column."
     if name.startswith("_"):
         return text
     return f"{text} A field that isn't promoted to a column is read as `_json.{name}`."
@@ -1078,8 +1081,9 @@ class RuleCreationService:
 
         ``EXPLAIN PLAN`` resolves every identifier against the table, which the parse
         check does not, so a misspelt column or function fails here and not at the
-        first hunt run. Only a refusal about the SQL blocks: an unreachable or busy
-        ClickHouse leaves the rule to the parse check alone.
+        first hunt run. So does a table with no ``_org_id``, which no hunt can read. Only
+        a refusal about the SQL blocks: an unreachable or busy ClickHouse leaves the rule
+        to the parse check alone.
         """
         client = self._query_client()
         if client is None:
@@ -1089,7 +1093,7 @@ class RuleCreationService:
         try:
             # command(), not query(), as in _parse_error. EXPLAIN PLAN analyses the SELECT and never reads rows.
             # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
-            client.command(f"EXPLAIN PLAN SELECT 1 FROM {target}{condition}")  # noqa: S608 - quoted source, the condition has passed the sanitiser and EXPLAIN never runs it
+            client.command(f"EXPLAIN PLAN SELECT {ORG_ID_COLUMN} FROM {target}{condition}")  # noqa: S608 - quoted source, the condition has passed the sanitiser and EXPLAIN never runs it
         except Exception as exc:
             if parse_code(exc) not in _SQL_REFUSALS:
                 logger.warning(f"EXPLAIN PLAN unavailable, rule not checked against {db}.{table}")

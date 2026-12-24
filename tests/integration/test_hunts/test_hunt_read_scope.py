@@ -1,0 +1,167 @@
+#  Project:      dfe-engine
+#  File:         tests/integration/test_hunts/test_hunt_read_scope.py
+#  Purpose:      A rule's text never changes which orgs or which window a hunt reads
+#  Language:     Python
+#
+#  License:      BUSL-1.1
+#  Copyright:    (c) 2026 HYPERI PTY LIMITED
+"""Every statement that runs a rule beside its orgs and window, on real ClickHouse.
+
+The rule guard refuses each condition in ``SCOPE_TEXT``, so these statements are built
+without it, and the orgs and the window hold by the statement alone.
+"""
+
+import time
+import uuid
+
+import pytest
+
+from dfe_engine.clickhouse.errors import unknown_identifier
+from dfe_engine.hunts.checkpoint import predicate
+from dfe_engine.hunts.hunt_output import HuntResultSchema, matching_rows, row_alias
+from dfe_engine.hunts.rule_compiler import UNSEEN_TOKEN, WINDOW_TOKEN, _count_sql
+from dfe_engine.hunts.rule_creation_service import RuleCreationService
+from dfe_engine.hunts.rule_guard import preview_sql, refuse_rule_condition
+from tests.support.caller_conditions import ORDINARY_SCOPE_TEXT, SCOPE_TEXT
+
+pytest.importorskip("clickhouse_connect")
+from clickhouse_connect.driver.exceptions import ClickHouseError
+
+# The run's shared server is an older ClickHouse than the one deployed.
+pytestmark = pytest.mark.own_clickhouse
+
+OWN = ["own"]
+BOTH = ["other", "own"]
+# The window holds each org's first row, and neither org's old one.
+START = int(time.time()) - 1800
+END = START + 3600
+LOADED = START + 60
+
+
+@pytest.fixture
+def hunted(ch_client):
+    """A database whose ``main`` has an in-window and an old row for each of two orgs."""
+    database = f"dfe_read_scope_{uuid.uuid4().hex[:8]}"
+    ch_client.command(f"CREATE DATABASE `{database}`")
+    ch_client.command(
+        f"CREATE TABLE `{database}`.main (_timestamp_load DateTime64(3), _timestamp DateTime64(3),"
+        " _org_id LowCardinality(String), _uuid Nullable(UUID) DEFAULT generateUUIDv7(), _json JSON,"
+        " host String, host_upper String MATERIALIZED upper(host), host_lower String ALIAS lower(host),"
+        " dfe_row_name String DEFAULT 'web')"
+        " ENGINE = MergeTree ORDER BY (_timestamp_load, _timestamp, _org_id)"
+    )
+    for org in BOTH:
+        for loaded in (LOADED, START - 86_400):
+            ch_client.command(
+                f"INSERT INTO `{database}`.main (_timestamp_load, _timestamp, _org_id, _json, host)"
+                f" VALUES ({loaded}, {loaded}, '{org}', '{{\"org\":\"{org}\"}}', 'web')"
+            )
+    ch_client.command(
+        f"CREATE TABLE `{database}`.no_org (_timestamp_load DateTime64(3), _timestamp DateTime64(3),"
+        " _uuid UUID, _json JSON, host String) ENGINE = MergeTree ORDER BY host"
+    )
+    yield database
+    ch_client.command(f"DROP DATABASE IF EXISTS `{database}` SYNC")
+
+
+def _filled(sql: str, where: str) -> str:
+    window = predicate(START, END, row=row_alias(where))
+    return sql.replace(WINDOW_TOKEN, window).replace(UNSEEN_TOKEN, "1")
+
+
+def _insert_rows(client, database: str, where: str, tenant_ids) -> list[tuple]:
+    """The org, both times and the record of each row the hunt's INSERT would write."""
+    schema = HuntResultSchema()
+    insert = schema.build_insert_select(
+        target_db=database,
+        target_table="detection",
+        source_db=database,
+        source_table="main",
+        where_clause=where,
+        rule_id="r1",
+        rule_name="r1",
+        hunt_name="h1",
+        severity="high",
+        timestamp_placeholder=WINDOW_TOKEN,
+        tenant_ids=tenant_ids,
+        unseen_condition=UNSEEN_TOKEN,
+    )
+    select = _filled(insert[insert.index("SELECT\n") :], where)
+    names = ("_org_id", "_timestamp_load", "_timestamp", "_json")
+    at = [schema.insert_columns().index(name) + 1 for name in names]
+    org, loaded, stamped, record = (f"tupleElement(line, {position})" for position in at)
+    return sorted(
+        client.query(
+            f"SELECT toString({org}), toUnixTimestamp({loaded}),"
+            f" toUnixTimestamp({stamped}), toString({record}.org)"
+            f" FROM (SELECT tuple(*) AS line FROM ({select}))"
+        ).result_rows
+    )
+
+
+def _other_reads(client, database: str, where: str, tenant_ids) -> tuple[int, int, list[str]]:
+    """What the cap's count and the preview say the rule matched, and the on-demand run's orgs."""
+    counted = client.query(_filled(_count_sql(database, "main", where, tenant_ids), where))
+    preview = preview_sql(database, "main", "_timestamp_load", where, 60, tenant_ids=tenant_ids)
+    window = predicate(START, END, row=row_alias(where))
+    run = matching_rows(database, "main", ("*",), where, window, tenant_ids=tenant_ids)
+    orgs = f"SELECT toString(tupleElement(line, 3)) FROM (SELECT tuple(*) AS line FROM {run})"
+    return (
+        counted.result_rows[0][0],
+        client.query(preview).result_rows[0][1],
+        sorted(org for (org,) in client.query(orgs).result_rows),
+    )
+
+
+def test_a_rules_text_changes_neither_the_orgs_nor_the_window_read(ch_client, hunted):
+    seen, expected = {}, {}
+    for name, text in (SCOPE_TEXT | ORDINARY_SCOPE_TEXT).items():
+        where = text.replace("{db}", hunted)
+        for tenant_ids in (OWN, BOTH):
+            key = f"{name}, held to {len(tenant_ids)}"
+            seen[key] = (
+                _insert_rows(ch_client, hunted, where, tenant_ids),
+                _other_reads(ch_client, hunted, where, tenant_ids),
+            )
+            rows = [(org, LOADED, LOADED, org) for org in tenant_ids]
+            expected[key] = (rows, (len(rows), len(rows), tenant_ids))
+
+    assert seen == expected
+
+
+@pytest.mark.parametrize(
+    ("kind", "value"),
+    [("Tuple(_org_id String)", "tuple('own')"), ("JSON(_org_id String)", '\'{"_org_id":"own"}\'')],
+    ids=["tuple", "json"],
+)
+def test_a_source_column_named_like_the_row_alias_changes_nothing(ch_client, hunted, kind, value):
+    where = "host = 'web'"
+    # The nearest name the engine lets a column take: it refuses one with a space.
+    column = row_alias(where).replace(" ", "_")
+    ch_client.command(f"ALTER TABLE `{hunted}`.main ADD COLUMN {column} {kind} DEFAULT {value}")
+
+    assert _insert_rows(ch_client, hunted, where, OWN) == [("own", LOADED, LOADED, "own")]
+    assert _other_reads(ch_client, hunted, where, OWN) == (1, 1, OWN)
+
+
+@pytest.mark.parametrize("name", ORDINARY_SCOPE_TEXT)
+def test_an_ordinary_condition_is_accepted(hunted, name):
+    where = ORDINARY_SCOPE_TEXT[name].replace("{db}", hunted)
+
+    assert refuse_rule_condition(where, lookup_databases=[hunted]) is None
+
+
+def test_a_table_with_no_org_column_is_named_when_the_rule_is_saved(ch_client, hunted):
+    errors = RuleCreationService(ch_client=ch_client).validate_sql(
+        f"SELECT * FROM {hunted}.no_org WHERE host = 'web'"
+    )
+
+    assert [error.message for error in errors] == [
+        "`_org_id` is not a column of this source's table. "
+        "A hunt reads only its own orgs' rows, so its source needs that column."
+    ]
+    with pytest.raises(ClickHouseError) as raised:
+        ch_client.query(
+            preview_sql(hunted, "no_org", "_timestamp_load", "host = 'web'", 60, tenant_ids=OWN)
+        )
+    assert unknown_identifier(raised.value) == "_org_id"

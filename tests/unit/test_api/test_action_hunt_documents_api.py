@@ -87,8 +87,10 @@ def _define_rule(client, headers, path: str, value) -> None:
     [
         ("global_source_table_name", "url('http://203.0.113.9/x', 'CSV')", "is not a table name"),
         ("query", "ALTER TABLE dfe.main DELETE WHERE 1", "must be a SELECT"),
+        ("checkpoint_timestamp_field", "lower(host)", "is not a column name"),
+        ("timestamp_field", "lower(host)", "is not a column name"),
     ],
-    ids=["source", "query"],
+    ids=["source", "query", "timestamp field", "timestamp field, by its other name"],
 )
 def test_an_action_that_breaks_a_hunt_is_422(
     client, app, admin_headers, tmp_path, path, value, message, dry_run

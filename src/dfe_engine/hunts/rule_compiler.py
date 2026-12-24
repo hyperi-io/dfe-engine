@@ -12,7 +12,7 @@ the missing half of that path: each named rule's detection WHERE clause, plus th
 hunt's source and target, become one
 
     INSERT INTO <target> (...) SELECT ... FROM (
-        SELECT <columns> FROM <source> WHERE {window} AND (<rule>)
+        SELECT <columns> FROM <source> AS <row> WHERE {window} AND (<rule>)
     ) LIMIT <cap>
 
 composed by :class:`~dfe_engine.hunts.hunt_output.HuntResultSchema`, so hunt output
@@ -48,17 +48,17 @@ holds the watermark until every rule compiles.
 Every statement reads only the rows whose ``_org_id`` is one of the tenant ids
 the hunt's ``customers`` resolved to (:mod:`~dfe_engine.hunts.customers`), as its
 own conjunct beside the window and the rule, so a hunt for one tenant never writes
-another's matches. A further conjunct, filled by the runner, leaves out the source
-rows the rule has already detected, so a window re-read in the overlap writes no
-detection twice. A hunt naming no customer, or one the engine did not resolve,
-compiles to nothing. A rule whose brackets do not balance, or that reads another
+another's matches. Both name their column through a source alias the rule can't name.
+A further conjunct, filled by the runner, leaves out the source rows the rule has
+already detected, so a window re-read in the overlap writes no detection twice. A hunt
+naming no customer, or one the engine did not resolve, compiles to nothing. A rule whose brackets do not balance, or that reads another
 table, is dropped, since either would reach rows past that conjunct. The one table
 a rule may read is a lookup database's, which ``hunts.lookup_databases`` lists as
 holding no org's rows.
 """
 
 from collections import Counter
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -72,7 +72,13 @@ from dfe_engine.clickhouse.quoting import (
     quote_identifier,
 )
 from dfe_engine.hunts.customers import hunt_tenant_ids
-from dfe_engine.hunts.hunt_output import HuntResultSchema, matching_rows, tenant_condition
+from dfe_engine.hunts.hunt_output import (
+    UNSEEN_TOKEN,
+    WINDOW_TOKEN,
+    HuntResultSchema,
+    matching_rows,
+    row_alias,
+)
 from dfe_engine.hunts.hunt_spec import HuntStatement
 from dfe_engine.hunts.rule_guard import refuse_rule_condition
 from dfe_engine.hunts.rule_model import ColumnLookup, transpile_cel
@@ -81,10 +87,6 @@ from dfe_engine.hunts.rule_rewriter import RuleRewriter, strip_time_placeholder
 from dfe_engine.hunts.validator import rule_source
 from dfe_engine.settings import MAX_DETECTIONS_PER_RUN
 from dfe_engine.yaml_utils import yaml_load
-
-WINDOW_TOKEN = "{window}"  # noqa: S105, RUF100 - a SQL template placeholder
-# The runner fills it with the conjunct leaving out source rows this rule already detected.
-UNSEEN_TOKEN = "{unseen}"  # noqa: S105, RUF100 - a SQL template placeholder
 
 # The summary row's matched_uuid: no source record, so it can never be taken for a match.
 NIL_UUID = "00000000-0000-0000-0000-000000000000"
@@ -227,7 +229,7 @@ def detection_clause(payload: dict[str, Any], rewriter: RuleRewriter) -> tuple[s
     return where, source_db, source_table
 
 
-def _count_sql(source_db: str, source_table: str, where: str, tenant_condition: str) -> str:
+def _count_sql(source_db: str, source_table: str, where: str, tenant_ids: Sequence[str]) -> str:
     """Every match in the window, plus what the summary row is stamped with.
 
     The rule runs in the same subquery the INSERT reads, so none of the count's
@@ -240,7 +242,7 @@ def _count_sql(source_db: str, source_table: str, where: str, tenant_condition: 
         _COUNT_COLUMNS,
         where,
         WINDOW_TOKEN,
-        tenant_condition=tenant_condition,
+        tenant_ids=tenant_ids,
         unseen_condition=UNSEEN_TOKEN,
     )
     return (
@@ -315,7 +317,6 @@ def compile_hunt_queries(
             "hunt names no customers, so it reads no org and runs nothing", hunt_id=hunt_id
         )
         return []
-    fence = tenant_condition(tenant_ids)
     directory = Path(rules_dir)
     schema = HuntResultSchema()
     rewriter = RuleRewriter()
@@ -392,15 +393,22 @@ def compile_hunt_queries(
             hunt_name=hunt_id,
             severity=severity,
             timestamp_placeholder=WINDOW_TOKEN,
-            tenant_condition=fence,
+            tenant_ids=tenant_ids,
             unseen_condition=UNSEEN_TOKEN,
         )
+        # The runner fills each token wherever it sits, so one in the rule's own text would be filled too.
+        if any(insert.count(token) != 1 for token in (WINDOW_TOKEN, UNSEEN_TOKEN)):
+            logger.error(
+                f"hunt {hunt_id}: rule '{rule_name}' refused: its text, name or severity holds "
+                f"{WINDOW_TOKEN} or {UNSEEN_TOKEN}, which the hunt fills in"
+            )
+            continue
         statements.append(
             HuntStatement(
                 sql=f"{insert}\nLIMIT {max_detections}",
                 rule_id=rule_name,
                 cap=max_detections,
-                count_sql=_count_sql(source_db, source_table, where, fence),
+                count_sql=_count_sql(source_db, source_table, where, tenant_ids),
                 summary_sql=_summary_sql(schema, target_db, target_table),
                 summary_params={
                     "dfe_rule_id": rule_name,
@@ -412,6 +420,7 @@ def compile_hunt_queries(
                 source=(source_db, source_table),
                 target=(target_db, target_table),
                 where_clause=where,
+                row=row_alias(where),
             )
         )
     refused = Counter(str(entry["rule_name"]) for entry in entries)

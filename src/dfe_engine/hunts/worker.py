@@ -312,7 +312,8 @@ class HuntWorker:
         seen = self._seen(spec, statement, start, end)
         if before_ms is not None:
             seen += f" AND UUIDv7ToDateTime(_uuid) < fromUnixTimestamp64Milli({int(before_ms)})"
-        return f"_uuid NOT IN (SELECT matched_uuid FROM {_quoted(statement.target)} WHERE {seen})"  # noqa: S608 - quoted target, literals
+        source_uuid = f"{statement.row}._uuid" if statement.row else "_uuid"
+        return f"{source_uuid} NOT IN (SELECT matched_uuid FROM {_quoted(statement.target)} WHERE {seen})"  # noqa: S608 - quoted target, literals
 
     def _overlap_read(
         self,
@@ -446,7 +447,7 @@ class HuntWorker:
         for statement in statements:
             # To be sure, to be sure. -- Derek
             read_start = overlap_start if statement.target is not None else start
-            pred = predicate(read_start, end, spec.timestamp_field)
+            pred = predicate(read_start, end, spec.timestamp_field, row=statement.row)
             unseen = self._unseen(spec, statement, read_start, end)
             self._overlap_read(spec, statement, start, read_start, end, settings)
             # INSERT INTO <target> SELECT ... WHERE {window}. log_comment attributes

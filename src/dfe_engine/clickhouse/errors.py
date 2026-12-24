@@ -165,10 +165,12 @@ UNKNOWN_IDENTIFIER_CODE = 47
 UNKNOWN_IDENTIFIER_NAME = "UNKNOWN_IDENTIFIER"
 
 # The analyzer says "Unknown expression or function identifier `x` in scope", the
-# older planner "Missing columns: 'x' while processing query". The name is quoted.
+# older planner "Missing columns: 'x' while processing query". A column read through
+# hunt_output.row_alias is "Identifier 'dfe row <digest>.x' cannot be resolved", and only
+# the column is read. The name is quoted.
 _UNKNOWN_IDENTIFIER_RE = re.compile(
-    r"(?:Unknown (?:expression or function |expression )?identifier:?|Missing columns:)"
-    r"\s*[`'\"]([^`'\"]+)[`'\"]"
+    r"(?:Unknown (?:expression or function |expression )?identifier:?|Missing columns:|Identifier)"
+    r"\s*[`'\"](?:dfe row [0-9a-f]+\.)?([^`'\"]+)[`'\"]"
 )
 
 

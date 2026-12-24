@@ -779,4 +779,4 @@ class TestPlanCheck:
         )
 
         [plan] = [c for c in client.sent if c.startswith("EXPLAIN PLAN")]
-        assert plan == "EXPLAIN PLAN SELECT 1 FROM `dfe`.`events` WHERE host = 'a'"
+        assert plan == "EXPLAIN PLAN SELECT _org_id FROM `dfe`.`events` WHERE host = 'a'"

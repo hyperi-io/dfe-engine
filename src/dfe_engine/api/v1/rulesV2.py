@@ -1526,7 +1526,7 @@ def _run_stored_rule(
     from scalo.resilience import ServiceUnavailable
 
     from dfe_engine.clickhouse.quoting import quote_identifier
-    from dfe_engine.hunts.hunt_output import matching_rows, tenant_condition
+    from dfe_engine.hunts.hunt_output import matching_rows, row_alias
     from dfe_engine.hunts.rule_guard import preview_settings
 
     if rule is None:
@@ -1589,11 +1589,10 @@ def _run_stored_rule(
             ],
         )
 
-    fence = tenant_condition(tenant_ids) if tenant_ids is not None else ""
     time_column = quote_identifier(service._hunts.checkpoint_timestamp_field)
-    window_sql = f"{time_column} >= now() - INTERVAL {int(window)} MINUTE"
+    window_sql = f"{row_alias(where)}.{time_column} >= now() - INTERVAL {int(window)} MINUTE"
     limit = int(service._hunts.max_detections_per_run)
-    inner = matching_rows(database, table, ("*",), where, window_sql, tenant_condition=fence)
+    inner = matching_rows(database, table, ("*",), where, window_sql, tenant_ids=tenant_ids)
     # One row past the limit tells a capped result from one that fits exactly.
     sql = f"SELECT * FROM {inner} LIMIT {limit + 1}"  # noqa: S608 - quoted names, integer limit, the condition is the rule
     started = time.perf_counter()

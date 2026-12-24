@@ -39,13 +39,20 @@ from sqlglot.tokens import Token, TokenType
 
 from ..clickhouse.function_guard import (
     CallNotPermittedError,
+    first_alias,
     in_takes_a_table,
     refuse_calls_outside_the_row,
     tokenize,
 )
 from ..clickhouse.quoting import quote_identifier
 from ..settings import LOOKUP_DATABASE_PATTERN, DetectionGuardSettings
-from .hunt_output import matching_rows, tenant_condition
+from .hunt_output import (
+    UNSEEN_TOKEN,
+    WINDOW_TOKEN,
+    matching_rows,
+    row_alias,
+    tenant_condition,
+)
 from .rule_model import Rule
 
 # Header columns every DFE event carries, so a presence check on one narrows nothing.
@@ -342,11 +349,17 @@ def preview_sql(
     """
     column = quote_identifier(time_column)
     window = f"{column} >= now() - INTERVAL {int(window_minutes)} MINUTE"
-    fence = tenant_condition(tenant_ids) if tenant_ids is not None else ""
-    in_window = f"{window} AND {fence}" if fence else window
+    in_window = window
+    if tenant_ids is not None:
+        in_window = f"{window} AND {tenant_condition(tenant_ids)}"
     source = f"{quote_identifier(source_db)}.{quote_identifier(source_table)}"
     matched = matching_rows(
-        source_db, source_table, (column,), where, window, tenant_condition=fence
+        source_db,
+        source_table,
+        (time_column,),
+        where,
+        f"{row_alias(where)}.{window}",
+        tenant_ids=tenant_ids,
     )
     return (
         f"SELECT\n"  # noqa: S608 - quoted source and column, an integer window, quoted tenant ids, the rule itself
@@ -416,6 +429,9 @@ def refuse_condition_escape(
     is not pinned to an org. Brackets and keywords inside a string or a comment are
     not read.
 
+    An alias is refused too, since the statement around the condition names its own values.
+    So is the text of a placeholder the runner fills in.
+
     A database in ``lookup_databases`` carries no org's rows, so a rule may read one
     of its tables after IN: ``x IN db.t``, ``x IN (db.t)``, or
     ``x IN (SELECT <columns> FROM db.t [WHERE <condition>])`` (:func:`_lookup_refusal`).
@@ -432,6 +448,9 @@ def refuse_condition_escape(
         tokens = tokenize(where, subject=subject)
     except CallNotPermittedError as exc:
         return str(exc)
+    for placeholder in (WINDOW_TOKEN, UNSEEN_TOKEN):
+        if placeholder in where:
+            return f"{subject} may not hold {placeholder}, which the hunt fills in: take it out"
     lookups = tuple(lookup_databases)
     for index, token in enumerate(tokens):
         if token.token_type is TokenType.SELECT:
@@ -459,6 +478,12 @@ def refuse_condition_escape(
                 return f"{subject} closes a bracket it never opened"
     if depth:
         return f"{subject} leaves {depth} bracket(s) open"
+    alias = first_alias(tokens)
+    if alias is not None:
+        return (
+            f"{subject} may not name a value with an alias ({alias}): "
+            "write the value out wherever the condition uses it"
+        )
     return None
 
 

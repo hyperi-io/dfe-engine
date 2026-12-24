@@ -19,7 +19,8 @@ from dfe_engine.hunts.rule_guard import (
 )
 from dfe_engine.hunts.rule_rewriter import RuleRewriter
 from dfe_engine.settings import DetectionGuardSettings, load_settings
-from tests.support.caller_conditions import ACCEPTED, REFUSED
+from tests.support.caller_conditions import ACCEPTED, ALIASED, REFUSED, SCOPE_TEXT, UNALIASED
+from tests.support.hunt_sql import matched_rows
 
 FIXTURE = Path(__file__).parents[2] / "fixtures" / "hdx_sanitizer" / "rendered_views.json"
 RENDERED = [c for c in json.loads(FIXTURE.read_text(encoding="utf-8"))["cases"] if "clean_sql" in c]
@@ -188,6 +189,29 @@ def test_a_condition_clickhouse_could_read_differently_is_refused(where):
 def test_a_condition_read_one_way_is_not_refused(where):
     assert refuse_rule_condition(where) is None
     assert refuse_rule_condition(where, lookup_databases=("ref",)) is None
+
+
+@pytest.mark.parametrize("where", (SCOPE_TEXT | ALIASED).values(), ids=list(SCOPE_TEXT | ALIASED))
+def test_a_condition_that_names_a_value_is_refused(where):
+    message = refuse_rule_condition(where, lookup_databases=("ref",))
+
+    assert message is not None
+    assert "may not name a value with an alias (" in message
+    assert message.endswith("write the value out wherever the condition uses it")
+
+
+@pytest.mark.parametrize("where", UNALIASED.values(), ids=list(UNALIASED))
+def test_a_word_after_a_value_that_is_no_alias_is_not_refused(where):
+    assert refuse_rule_condition(where, lookup_databases=("ref",)) is None
+
+
+@pytest.mark.parametrize("placeholder", ["{window}", "{unseen}"])
+@pytest.mark.parametrize("where", ["host = '%s'", "%s AND host = 'web'", "host = 'web' -- %s"])
+def test_a_condition_holding_a_placeholder_the_hunt_fills_in_is_refused(where, placeholder):
+    message = refuse_rule_condition(where % placeholder)
+
+    assert message is not None
+    assert f"may not hold {placeholder}, which the hunt fills in" in message
 
 
 def test_the_rule_condition_check_refuses_an_offbox_call_first():
@@ -438,43 +462,22 @@ def test_an_empty_window_is_unmeasured_not_quiet():
 # -- the preview query ----------------------------------------------------------
 
 
-def test_the_preview_counts_the_window_and_the_matches_under_its_own_names():
-    sql = preview_sql("dfe", "main", "_timestamp_load", "severity = 'high'", 60)
+@pytest.mark.parametrize("tenant_ids", [None, ["acme-1", "o'b"]], ids=["every org", "two orgs"])
+def test_the_preview_counts_the_window_and_the_matches_under_its_own_names(tenant_ids):
+    where = "severity = 'high'"
 
-    # The matches come from the subquery the hunt runner reads, outside both aliases' scope.
-    window = "`_timestamp_load` >= now() - INTERVAL 60 MINUTE"
-    assert sql == (
-        "SELECT\n"
-        f"    (SELECT count() FROM `dfe`.`main` WHERE {window}) AS dfe_total,\n"
-        "    count() AS dfe_matched\n"
-        "FROM (\n"
-        "    SELECT `_timestamp_load`\n"
-        "    FROM `dfe`.`main`\n"
-        f"    WHERE {window} AND (\n"
-        "severity = 'high'\n"
-        "    )\n"
-        ")"
-    )
-
-
-def test_a_fenced_preview_counts_only_the_orgs_it_is_held_to():
-    sql = preview_sql(
-        "dfe", "main", "_timestamp_load", "severity = 'high'", 60, tenant_ids=["acme-1", "o'b"]
-    )
+    sql = preview_sql("dfe", "main", "_timestamp_load", where, 60, tenant_ids=tenant_ids)
 
     window = "`_timestamp_load` >= now() - INTERVAL 60 MINUTE"
     fence = "_org_id IN ('acme-1', 'o''b')"
+    total = f"{window} AND {fence}" if tenant_ids else window
+    held = [f".{window}", f".{fence}"] if tenant_ids else [f".{window}"]
+    # The matches come from the subquery the hunt runner reads, outside both aliases' scope.
     assert sql == (
         "SELECT\n"
-        f"    (SELECT count() FROM `dfe`.`main` WHERE {window} AND {fence}) AS dfe_total,\n"
+        f"    (SELECT count() FROM `dfe`.`main` WHERE {total}) AS dfe_total,\n"
         "    count() AS dfe_matched\n"
-        "FROM (\n"
-        "    SELECT `_timestamp_load`\n"
-        "    FROM `dfe`.`main`\n"
-        f"    WHERE {window} AND {fence} AND (\n"
-        "severity = 'high'\n"
-        "    )\n"
-        ")"
+        f"FROM (\n{matched_rows('`dfe`.`main`', ['_timestamp_load'], held, where)}"
     )
 
 
