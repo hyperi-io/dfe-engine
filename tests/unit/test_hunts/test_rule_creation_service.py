@@ -784,8 +784,16 @@ class TestPlanCheck:
         )
 
         [plan] = [c for c in client.sent if c.startswith("EXPLAIN PLAN")]
-        assert plan == "EXPLAIN PLAN SELECT 1 FROM `dfe`.`events` WHERE host = 'a'"
-        assert client.settings == [None, {"use_skip_indexes": 0}]
+        assert plan == "EXPLAIN PLAN SELECT _org_id FROM `dfe`.`events` WHERE host = 'a'"
+        assert client.settings == [
+            None,
+            {
+                "use_skip_indexes": 0,
+                "use_primary_key": 0,
+                "use_partition_pruning": 0,
+                "use_statistics": 0,
+            },
+        ]
 
 
 class TestOneReadOfTheCondition:

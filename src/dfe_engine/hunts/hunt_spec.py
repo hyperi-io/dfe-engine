@@ -38,6 +38,8 @@ class HuntStatement(BaseModel):
             overlap and skips what it already detected. None for a direct query.
         where_clause: The rule's detection condition, so a fire can estimate its
             volume. Empty for a direct query.
+        row: The name ``sql`` and ``count_sql`` give the source table, which the window
+            and the overlap test are written with. Empty for a direct query.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -51,6 +53,7 @@ class HuntStatement(BaseModel):
     source: tuple[str, str] | None = None
     target: tuple[str, str] | None = None
     where_clause: str = ""
+    row: str = ""
 
 
 class HuntSpec(BaseModel):

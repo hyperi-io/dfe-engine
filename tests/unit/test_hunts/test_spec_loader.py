@@ -15,6 +15,7 @@ and malformed hunts are skipped per-file without sinking the rest of the load.
 
 from pathlib import Path
 
+import pytest
 from common.hunt_files import resolved_customers, write_hunt, write_rule
 from scalo.logger import logger
 
@@ -136,6 +137,17 @@ def test_timestamp_field_defaults_to_the_common_header_load_column(tmp_path: Pat
     assert spec.timestamp_field == "_timestamp_load"
     assert spec.queries == []
     assert spec.target_table == ""
+
+
+@pytest.mark.parametrize("key", ["timestamp_field", "checkpoint_timestamp_field"])
+def test_a_hunt_whose_timestamp_field_is_not_a_column_is_not_loaded(tmp_path: Path, key):
+    _write(
+        tmp_path,
+        "expression",
+        f'schedule:\n  mode: rate\n  interval: "1m"\nquery: "SELECT 1"\n{key}: "lower(host)"\n',
+    )
+
+    assert load_specs(tmp_path) == {}
 
 
 def test_checkpoint_timestamp_field_is_read_as_the_watermark_column(tmp_path: Path):

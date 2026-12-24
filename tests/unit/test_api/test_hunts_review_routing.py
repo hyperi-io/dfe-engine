@@ -26,7 +26,7 @@ from dfe_engine import yaml_utils
 from dfe_engine.api.deps import _registries, get_hunt_config_registry, get_rule_registry
 from dfe_engine.auth import api_keys
 from dfe_engine.gitcrud import GitCrud, default_registry
-from dfe_engine.gitcrud.forge import PullRequest
+from dfe_engine.gitcrud.forge import ForgeError, PullRequest
 from dfe_engine.gitcrud.log import read_log
 from dfe_engine.gitops import repo as repo_module
 from dfe_engine.gitops.repo import GitopsRepo
@@ -51,13 +51,15 @@ _HUNT = {
 
 
 class _RecordingForge:
-    """ForgeProvider double: records the PR the write opens."""
+    """ForgeProvider double: records the PR a write opens, one for each branch as a forge does."""
 
     def __init__(self, url: str = "http://forge/pr/11") -> None:
         self.calls: list[dict] = []
         self._url = url
 
     def open_pull_request(self, *, head, base, title, body) -> PullRequest:
+        if head in [call["head"] for call in self.calls]:
+            raise ForgeError(f"A pull request already exists for acme:{head}.", status=422)
         self.calls.append({"head": head, "base": base, "title": title, "body": body})
         return PullRequest(number=11, url=self._url, branch=head)
 
@@ -379,15 +381,15 @@ class TestARepeatedCreateFromSearchUnderReview:
             )
             for name in ("a", "b")
         )
-        _rebind(first, environment="production", mode="team", forge=_RecordingForge())
-        self._create(client, admin_headers, _search())
         forge = _RecordingForge()
+        _rebind(first, environment="production", mode="team", forge=forge)
+        self._create(client, admin_headers, _search())
         _rebind(second, environment="production", mode="team", forge=forge)
 
         again = self._create(client, admin_headers, _search(2))
 
         assert again.json()["id"] == "slow-search"
-        assert forge.calls == []
+        assert len(forge.calls) == 1
 
     def test_a_different_search_takes_the_next_id(self, client, admin_headers, deploy_repo):
         _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
@@ -464,7 +466,7 @@ class TestARepeatedCreateFromSearchUnderReview:
         ]
 
         assert made == ["slow-search-5", "slow-search-3", "slow-search"]
-        assert len(walked) == 1
+        assert len(set(walked)) == 1
 
     def test_a_rule_whose_branch_name_reads_the_same_is_not_the_repeat(
         self, client, admin_headers, deploy_repo

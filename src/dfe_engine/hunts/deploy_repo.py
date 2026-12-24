@@ -32,7 +32,7 @@ from dfe_engine.gitcrud.commit_policy import (
     message_actor,
 )
 from dfe_engine.gitcrud.engine import ResourceNotFoundError
-from dfe_engine.gitcrud.routing import WriteOutcome, WritePosture, branch_resource
+from dfe_engine.gitcrud.routing import WriteOutcome, WritePosture, branch_resource, pr_branch_name
 from dfe_engine.yaml_utils import yaml_load_string
 
 if TYPE_CHECKING:
@@ -127,6 +127,12 @@ class DeployRepoStore:
         """The resource of this class a review branch was opened for, by its name, or None."""
         return branch_resource(branch, self._rbac_class, self._cls_name)
 
+    def branch_name_of(self, name: str) -> str | None:
+        """What :meth:`branch_resource` gives for a branch opened for *name*."""
+        return self.branch_resource(
+            pr_branch_name(self._rbac_class, f"{self._cls_name}/{name}", "any")
+        )
+
     def pending(
         self,
         *,
@@ -167,20 +173,28 @@ class DeployRepoStore:
             )
         ]
 
-    def put(self, name: str, doc: dict[str, Any], *, actor: str) -> WriteOutcome:
+    def put(
+        self, name: str, doc: dict[str, Any], *, actor: str, create_only: bool = False
+    ) -> WriteOutcome:
         """Write one doc verbatim and commit it, routed by posture.
 
         The outcome says where the change actually landed: a production+team write
         sits on a review branch, so a caller that reports it as applied is telling
         the operator the runner has it when it does not.
+
+        Raises:
+            ResourceExistsError: ``create_only``, and the name is taken on main or on an
+                open review branch.
         """
-        summary = "update" if self.get(name) is not None else "create"
+        summary = "create" if create_only or self.get(name) is None else "update"
         message = self._message(name, summary, actor)
 
         def _write(branch: str):
-            return self._crud.put(self._cls_name, name, doc, actor, message, branch=branch)
+            return self._crud.put(
+                self._cls_name, name, doc, actor, message, branch=branch, create_only=create_only
+            )
 
-        return self._route(name, summary, actor, _write)
+        return self._route(name, summary, actor, _write, create_only=create_only)
 
     def put_many(
         self, docs: dict[str, dict[str, Any]], *, actor: str, scope: str, summary: str
@@ -240,6 +254,8 @@ class DeployRepoStore:
         summary: str,
         actor: str,
         write: Callable[[str], Any],
+        *,
+        create_only: bool = False,
     ) -> WriteOutcome:
         return self._posture.route(
             gc=self._crud,
@@ -248,6 +264,7 @@ class DeployRepoStore:
             actor=actor,
             title=f"{_COMMIT_TYPE}({name}): {summary}",
             write=write,
+            create_only=create_only,
         )
 
 

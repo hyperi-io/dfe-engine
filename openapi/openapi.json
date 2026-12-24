@@ -14677,7 +14677,7 @@
           "Rules V2"
         ],
         "summary": "Create Rule From Search",
-        "description": "Create a rule from the SQL a Search view renders to.\n\nThe pipeline keeps the detection WHERE and drops the query's FROM, so the\nstored rule names no source and no hunt. A view that does not compile, or\nthat matches every event, is refused with 422. RBAC: ``rule:write``\n(data_analyst) -- ``org_viewer`` has neither this grant nor the UI button.",
+        "description": "Create a rule from the SQL a Search view renders to.\n\nThe pipeline keeps the detection WHERE and drops the query's FROM, so the\nstored rule names no source and no hunt. A view that does not compile, or\nthat matches every event, is refused with 422. RBAC: ``rule:write``\n(data_analyst) -- ``org_viewer`` has neither this grant nor the UI button.\n\nA create sent again returns the rule the first one made, on main or in review,\nwith a warning that says so. No second rule is written.",
         "operationId": "rules-v2.from-hyperdx",
         "requestBody": {
           "content": {

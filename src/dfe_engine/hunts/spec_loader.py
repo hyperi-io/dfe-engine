@@ -41,6 +41,7 @@ from typing import Any
 
 from scalo.logger import logger
 
+from dfe_engine.clickhouse.quoting import plain_column_name
 from dfe_engine.gitcrud.commit_policy import CommitPolicyError, validate_name
 from dfe_engine.hunts.checkpoint import TIMESTAMP_FIELD
 from dfe_engine.hunts.customers import hunt_customers, hunt_tenant_ids
@@ -99,11 +100,15 @@ def interval_seconds_for(definition: dict[str, Any], stem: str = "") -> int | No
 
 
 def _timestamp_field(definition: dict[str, Any]) -> str:
-    """The hunt's watermark column. `checkpoint_timestamp_field` is the API's name for it."""
+    """The hunt's watermark column. `checkpoint_timestamp_field` is the API's name for it.
+
+    Raises:
+        ValueError: The definition names something other than one column.
+    """
     for key in ("timestamp_field", "checkpoint_timestamp_field"):
         value = definition.get(key)
         if isinstance(value, str) and value.strip():
-            return value.strip()
+            return plain_column_name(value.strip())
     return TIMESTAMP_FIELD
 
 

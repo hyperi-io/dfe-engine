@@ -8,7 +8,7 @@ from scalo.logger import logger
 
 from dfe_engine.hunts.schedule import parse_interval
 
-from ..clickhouse.quoting import plain_source_name, plain_table_name
+from ..clickhouse.quoting import plain_column_name, plain_source_name, plain_table_name
 from ..yaml_utils import YAMLError, yaml_dump_string, yaml_load, yaml_load_string
 from .rule_guard import refuse_direct_query
 from .rule_names import missing_rules, rule_file
@@ -142,6 +142,10 @@ class HuntValidator:
             raise ValueError(
                 "Invalid 'checkpoint_timestamp_field'. It should be a non-empty string."
             )
+        # The runner reads 'timestamp_field' first, so a document carrying one is held to the same.
+        for field in (checkpoint_timestamp_field, hunt_data.get("timestamp_field")):
+            if field:
+                plain_column_name(str(field).strip())
 
         # A string such as "false" would read as enabled, so only a YAML bool is taken.
         enabled = hunt_data.get("enabled", True)

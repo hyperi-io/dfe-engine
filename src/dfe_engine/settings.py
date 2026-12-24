@@ -776,6 +776,14 @@ class HuntsSettings(BaseModel):
     def _alert_destinations_secret_is_a_secret_name(cls, value: str) -> str:
         return _kubernetes_secret_name(value, "DFE_ENGINE_HUNTS_ALERT_DESTINATIONS_SECRET")
 
+    @field_validator("checkpoint_timestamp_field")
+    @classmethod
+    def _checkpoint_timestamp_field_is_a_column_name(cls, value: str) -> str:
+        # The clickhouse package imports this module, so its helper can't load beside it.
+        from .clickhouse.quoting import plain_column_name
+
+        return plain_column_name(value.strip())
+
     @field_validator("lookup_databases")
     @classmethod
     def _lookup_databases_are_plain_names(cls, value: list[str]) -> list[str]:
