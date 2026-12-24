@@ -353,9 +353,7 @@ class Rule(BaseModel):
             errors.append("Rule has empty detection logic (WHERE clause).")
 
         if not self.source_table and not self.source:
-            errors.append(
-                "Rule has no source table or source name -- cannot determine what to scan."
-            )
+            errors.append("Rule has no source table or source name, so there is nothing to scan.")
 
         if self.cel_filter:
             from scalo.expression import validate as validate_cel

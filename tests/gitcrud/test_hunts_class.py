@@ -27,7 +27,7 @@ from dulwich.repo import Repo
 from dfe_engine.gitcrud import GitCrud
 from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.gitops.repo import GitopsRepo
-from dfe_engine.hunts.deploy_repo import DeployRepoStore, _mapping
+from dfe_engine.hunts.deploy_repo import DeployRepoStore, read_mapping
 from dfe_engine.hunts.hunt_config_registry import HuntConfigNotFoundError, HuntConfigRegistry
 from dfe_engine.hunts.rule_compiler import compile_hunt_queries
 from dfe_engine.hunts.rule_model import Rule
@@ -431,4 +431,4 @@ class TestDirectoryBackendUnchanged:
     ],
 )
 def test_a_branch_file_the_runner_cant_load_reads_as_empty(raw, expected):
-    assert _mapping(raw) == expected
+    assert read_mapping(raw) == expected

@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any
 from dfe_schemas.clickhouse import Platform
 from scalo.logger import logger
 
-from dfe_engine.schema.schema_ddl import DDLConfig, DDLGenerator
+from dfe_engine.schema.schema_ddl import DDLConfig, DDLGenerationError, DDLGenerator
 from dfe_engine.schema.schema_loader import (
     SchemaLoader,
     SchemaLoadError,
@@ -231,16 +231,19 @@ class SchemaBuilderV2:
                 logger.warning(f"Schema validation: {err}")
 
         ddl_config = self._build_ddl_config_for_snapshot(snap)
-        create_ddl = self._ddl_gen.generate_create_table(
-            source.table_name,
-            columns,
-            ddl_config,
-            generated_time=datetime.now(tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC"),
-        )
-
-        view_ddls = self._generate_view_ddls(
-            source, ddl_config, views=snap.views, columns=[c.name for c in columns]
-        )
+        # Callers answer SchemaBuildError with a 400: refused text is the source's fault.
+        try:
+            create_ddl = self._ddl_gen.generate_create_table(
+                source.table_name,
+                columns,
+                ddl_config,
+                generated_time=datetime.now(tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            )
+            view_ddls = self._generate_view_ddls(
+                source, ddl_config, views=snap.views, columns=[c.name for c in columns]
+            )
+        except DDLGenerationError as exc:
+            raise SchemaBuildError(f"Source {source.source!r}: {exc}") from exc
 
         return SchemaBuildResult(
             source_name=source.source,

@@ -783,13 +783,13 @@ def volume_verdict(
     broad = ratio is not None and ratio >= guard.block_match_ratio
     if per_day > guard.block_per_day or (broad and per_day > guard.ack_per_day):
         band = VolumeBand.PLAINLY_BAD
-        warnings = [f"{lead} -- far more than a team can review. Narrow it before it runs."]
+        warnings = [f"{lead}, far more than a team can review. Narrow it before it runs."]
     elif per_day > guard.ack_per_day:
         band = VolumeBand.WARN
-        warnings = [f"{lead} -- consider narrowing it."]
+        warnings = [f"{lead}. Consider narrowing it."]
     elif per_day > guard.warn_per_day:
         band = VolumeBand.GUIDANCE
-        warnings = [f"{lead} -- more than one analyst typically reviews."]
+        warnings = [f"{lead}, more than one analyst typically reviews."]
     else:
         band = VolumeBand.OK
         warnings = []

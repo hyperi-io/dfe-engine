@@ -149,7 +149,7 @@ def test_a_broad_rule_is_called_plainly_bad_with_its_measured_numbers(ch_params,
     source = f"{seeded}.main"
     assert result.volume_warnings == [
         f"Over the last 60 minutes this rule matched 600 of 2,000 events in {source}, "
-        "about 14,400 alerts a day -- far more than a team can review. Narrow it before it runs.",
+        "about 14,400 alerts a day, far more than a team can review. Narrow it before it runs.",
         f"That is 30% of all events in {source}. Check the condition narrows it to what you meant.",
     ]
 
@@ -157,8 +157,8 @@ def test_a_broad_rule_is_called_plainly_bad_with_its_measured_numbers(ch_params,
 @pytest.mark.parametrize(
     ("kind", "matched", "per_day", "band", "tail"),
     [
-        ("alert", 100, 2_400, VolumeBand.WARN, "consider narrowing it."),
-        ("warnish", 10, 240, VolumeBand.GUIDANCE, "more than one analyst typically reviews."),
+        ("alert", 100, 2_400, VolumeBand.WARN, ". Consider narrowing it."),
+        ("warnish", 10, 240, VolumeBand.GUIDANCE, ", more than one analyst typically reviews."),
     ],
 )
 def test_each_band_carries_the_projected_number(
@@ -172,7 +172,7 @@ def test_each_band_carries_the_projected_number(
     assert result.cost_estimate.band is band
     assert result.volume_warnings == [
         f"Over the last 60 minutes this rule matched {matched:,} of 2,000 events in "
-        f"{seeded}.main, about {per_day:,} alerts a day -- {tail}"
+        f"{seeded}.main, about {per_day:,} alerts a day{tail}"
     ]
 
 

@@ -15,11 +15,16 @@ endpoints already use.
 
 from __future__ import annotations
 
+import time
+from datetime import datetime, timedelta
+
 import pytest
 from common.hunt_files import plant_hunt
 from dulwich import graph, porcelain
 
+from dfe_engine import yaml_utils
 from dfe_engine.api.deps import _registries, get_hunt_config_registry, get_rule_registry
+from dfe_engine.auth import api_keys
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.gitcrud.log import read_log
@@ -27,7 +32,9 @@ from dfe_engine.gitops import repo as repo_module
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.hunts.deploy_repo import DeployRepoStore
 from dfe_engine.hunts.hunt_config_registry import HuntConfigRegistry
-from dfe_engine.hunts.rule_registry import RuleRegistry
+from dfe_engine.hunts.rule_model import Rule
+from dfe_engine.hunts.rule_registry import RuleRegistry, _rule_to_yaml_dict
+from tests.support.accounts import session_token
 from tests.support.held_callers import caller_in_group, define_role
 from tests.support.unreadable_yaml import UNREADABLE
 
@@ -153,7 +160,9 @@ class TestProductionTeamWritesReportReview:
                 "config/hunts/windows_hunt.yaml",
                 id="hunt",
             ),
-            pytest.param("/api/v1/rules", _rule_payload(), "config/rules/certutil.yaml", id="rule"),
+            pytest.param(
+                "/api/v1/rules", _rule_payload("unused"), "config/rules/unused.yaml", id="rule"
+            ),
         ],
     )
     @pytest.mark.parametrize("team", [False, True], ids=["dev_solo", "production_team"])
@@ -183,6 +192,17 @@ class TestProductionTeamWritesReportReview:
         newest = read_log(deploy_repo, limit=1)[0][0]
         assert (newest.ctype, newest.scope, newest.summary) == ("hunt", body["name"], "delete")
         assert newest.conforming is True
+
+    def test_a_rule_a_hunt_gives_by_its_name_alone_is_not_deleted(
+        self, client, admin_headers, deploy_repo
+    ):
+        _store_certutil(deploy_repo)
+        _rebind(deploy_repo, **_DIRECT)
+
+        resp = client.delete("/api/v1/rules/certutil", headers=admin_headers)
+
+        assert resp.status_code == 409
+        assert "seed" in resp.text
 
     @pytest.mark.parametrize(
         ("environment", "mode", "published"),
@@ -282,6 +302,40 @@ def _search(start: int = 1, where: str = "severity = 'high'") -> dict:
     return {"raw_sql": sql, "saved_search_name": "Slow Search"}
 
 
+_REVIEWED = {"environment": "production", "mode": "team"}
+_DIRECT = {"environment": "dev", "mode": "solo"}
+
+
+def _stored(rule_id: str, label: str = "Slow Search", where: str = "(severity = 'high')") -> Rule:
+    """The rule a create from ``_search()`` stores, under any id."""
+    return Rule(
+        rule_id=rule_id,
+        name=label,
+        source="events",
+        source_db="dfe",
+        source_table="events",
+        where_clause=where,
+    )
+
+
+class _InAMinute(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return datetime.now(tz) + timedelta(minutes=1)
+
+
+def _caller_of(app, settings, name: str, org: str, *, days_old: int = 1):
+    """A client for a new account held to *org*, made *days_old* days ago."""
+    client = caller_in_group(app, settings, name, roles=["org_author"], org_ids=[org])
+    accounts = app.state.account_store
+    account = accounts.get(name)
+    made = datetime.fromisoformat(account.created_at) - timedelta(days=days_old)
+    accounts.put(account.model_copy(update={"created_at": made.isoformat()}))
+    token = session_token(app, settings, {"sub": name})
+    client.headers.update({"Authorization": f"Bearer {token}"})
+    return client
+
+
 @pytest.mark.usefixtures("rule_sources")
 class TestARepeatedCreateFromSearchUnderReview:
     """In production+team the first create's rule waits on a review branch, never on main."""
@@ -363,6 +417,15 @@ class TestARepeatedCreateFromSearchUnderReview:
 
         assert self._create(client, admin_headers, _search()).json()["id"] == made
 
+    @pytest.mark.parametrize("text", [*UNREADABLE.values(), "where_clause: [1]\n", ""])
+    def test_a_file_on_main_that_is_no_rule_only_takes_its_id(
+        self, client, admin_headers, deploy_repo, text
+    ):
+        _rebind(deploy_repo, **_REVIEWED)
+        deploy_repo.repo.publish({"config/rules/slow-search.yaml": text}, "by hand")
+
+        assert self._create(client, admin_headers, _search()).json()["id"] == "slow-search-2"
+
     def test_only_a_branch_named_for_this_search_is_read(
         self, client, admin_headers, deploy_repo, monkeypatch
     ):
@@ -384,6 +447,8 @@ class TestARepeatedCreateFromSearchUnderReview:
         self, client, admin_headers, deploy_repo, monkeypatch
     ):
         """The walk is the slow part, and rules made from unnamed searches all share one name."""
+        _rebind(deploy_repo, **_DIRECT)
+        self._create(client, admin_headers, _search())
         _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
         for number in range(3):
             self._create(client, admin_headers, _search(where=f"a = {number}"))
@@ -394,11 +459,11 @@ class TestARepeatedCreateFromSearchUnderReview:
         )
 
         made = [
-            self._create(client, admin_headers, _search(2, f"a = {number}")).json()["id"]
-            for number in (3, 1)
+            self._create(client, admin_headers, _search(2, where)).json()["id"]
+            for where in ("a = 3", "a = 1", "severity = 'high'")
         ]
 
-        assert made == ["slow-search-4", "slow-search-2"]
+        assert made == ["slow-search-5", "slow-search-3", "slow-search"]
         assert len(walked) == 1
 
     def test_a_rule_whose_branch_name_reads_the_same_is_not_the_repeat(
@@ -451,6 +516,202 @@ class TestARepeatedCreateFromSearchUnderReview:
 
         assert answer.json()["id"] == made
         assert (change.branch in answer.text) is (made == "slow-search")
+
+    def test_a_held_caller_is_told_of_its_own_waiting_rule_under_a_hunt_in_review(
+        self, app, api_settings, client, deploy_repo
+    ):
+        """Main can't say whose orgs the hunt reads, so another caller is still told nothing."""
+        define_role(app, "org_author", ["rule:*"], scoped=True)
+        for org in ("ours", "theirs"):
+            app.state.org_registry.create(org, org_ids=[f"t-{org}"])
+        author, other = (
+            _caller_of(app, api_settings, name, org)
+            for name, org in (("author", "ours"), ("other", "theirs"))
+        )
+        forge = _RecordingForge()
+        _rebind(deploy_repo, **_REVIEWED, forge=forge)
+        bodies = [{**_search(start), "hunt_name": "nightly"} for start in range(1, 5)]
+
+        own = [self._create(author, None, body).json()["id"] for body in bodies[:3]]
+        theirs = self._create(other, None, bodies[3])
+
+        assert own == ["slow-search"] * 3
+        assert theirs.json()["id"] == "slow-search-2"
+        assert forge.calls[0]["head"] not in theirs.text
+        assert len(forge.calls) == 2
+
+    def test_an_api_key_is_told_of_its_own_waiting_rule_and_a_later_key_is_not(
+        self, app, client, deploy_repo, monkeypatch
+    ):
+        define_role(app, "org_author", ["rule:*"], scoped=True)
+        app.state.org_registry.create("ours", org_ids=["t-ours"])
+        app.state.group_store.create("authors", roles=["org_author"])
+        app.state.group_store.update("authors", org_ids=["ours"])
+        _rebind(deploy_repo, **_REVIEWED)
+        keys = app.state.api_key_store
+        body = {**_search(), "hunt_name": "nightly"}
+        made, first = keys.create("console", groups=["authors"])
+        # A commit's time is in whole seconds, so the rule is made well after its key.
+        now = time.time
+        monkeypatch.setattr(time, "time", lambda: now() + 5)
+
+        own = [self._create(client, {"X-API-Key": first}, body).json()["id"] for _ in range(2)]
+        keys.revoke(made.short_token)
+        monkeypatch.setattr(api_keys, "datetime", _InAMinute)
+        _, second = keys.create("console", groups=["authors"])
+        later = self._create(client, {"X-API-Key": second}, body).json()["id"]
+
+        assert own == ["slow-search"] * 2
+        assert later == "slow-search-2"
+
+    def test_a_waiting_rule_is_not_told_to_a_later_account_of_its_authors_name(
+        self, app, api_settings, client, deploy_repo
+    ):
+        define_role(app, "org_author", ["rule:*"], scoped=True)
+        for org in ("ours", "theirs"):
+            app.state.org_registry.create(org, org_ids=[f"t-{org}"])
+        author = _caller_of(app, api_settings, "author", "ours")
+        forge = _RecordingForge()
+        _rebind(deploy_repo, **_REVIEWED, forge=forge)
+        body = {**_search(), "hunt_name": "nightly"}
+        assert self._create(author, None, body).json()["id"] == "slow-search"
+        app.state.account_store.delete("author")
+        app.state.group_store.remove_member("author-group", "author")
+        app.state.group_store.delete("author-group")
+
+        later = _caller_of(app, api_settings, "author", "theirs", days_old=0)
+        answer = self._create(later, None, body)
+
+        assert answer.json()["id"] == "slow-search-2"
+        assert forge.calls[0]["head"] not in answer.text
+
+    @pytest.mark.parametrize("posture", [_REVIEWED, _DIRECT], ids=["waiting", "on main"])
+    def test_a_rule_with_another_condition_is_not_parsed(
+        self, client, admin_headers, deploy_repo, monkeypatch, posture
+    ):
+        """Parsing is the slow part of a large rule, and unnamed searches all share one name."""
+        _rebind(deploy_repo, **posture)
+        for number in range(3):
+            self._create(client, admin_headers, _search(where=f"a = {number}"))
+        _rebind(deploy_repo, **_REVIEWED)
+        parsed = []
+        load = yaml_utils._safe_load
+        monkeypatch.setattr(
+            yaml_utils, "_safe_load", lambda text, name: parsed.append(text) or load(text, name)
+        )
+
+        def conditions_parsed(where: str) -> set[str]:
+            parsed.clear()
+            self._create(client, admin_headers, _search(2, where))
+            rules = [load(text, "") for text in parsed if "\nwhere_clause: " in text]
+            return {rule["where_clause"] for rule in rules}
+
+        assert conditions_parsed("a = 1") == {"(a = 1)"}
+        assert conditions_parsed("a = 9") <= {"(a = 9)"}
+
+    @pytest.mark.parametrize("posture", [_REVIEWED, _DIRECT], ids=["waiting", "on main"])
+    @pytest.mark.parametrize(
+        ("label", "older"),
+        [("x" * 127 + " tail", "x" * 127 + "-"), ("y" * 125 + "--- tail", "y" * 125 + "--2")],
+        ids=["first", "numbered"],
+    )
+    def test_a_rule_an_older_engine_named_with_the_cut_dash_is_the_repeat(
+        self, client, admin_headers, deploy_repo, label, older, posture
+    ):
+        _rebind(deploy_repo, **posture)
+        get_rule_registry().save(_stored(older, label))
+        forge = _RecordingForge()
+        _rebind(deploy_repo, **_REVIEWED, forge=forge)
+
+        again = self._create(client, admin_headers, {**_search(), "saved_search_name": label})
+
+        assert again.json()["id"] == older
+        assert forge.calls == []
+
+    def test_a_long_name_cut_at_a_dash_is_found_again(self, client, admin_headers, deploy_repo):
+        _rebind(deploy_repo, **_REVIEWED)
+        named = {"saved_search_name": "x" * 127 + " tail"}
+
+        made = [
+            self._create(client, admin_headers, {**_search(start), **named}).json()["id"]
+            for start in (1, 2)
+        ]
+
+        assert made == ["x" * 127] * 2
+
+    def test_a_rule_on_a_branch_named_for_another_is_not_the_repeat(
+        self, client, admin_headers, deploy_repo
+    ):
+        _rebind(deploy_repo, **_REVIEWED)
+        name = "slow-search-7"
+        get_rule_registry().save(_stored(name, where="(severity = 'low')"))
+        deploy_repo.put(
+            "rules",
+            name,
+            _rule_to_yaml_dict(_stored(name)),
+            "by hand",
+            branch="dfe/rule/rules-slow-search/1",
+        )
+
+        assert self._create(client, admin_headers, _search()).json()["id"] == "slow-search-2"
+
+    def test_an_edit_to_a_rule_stored_in_another_case_is_not_the_repeat(
+        self, client, admin_headers, deploy_repo
+    ):
+        _rebind(deploy_repo, **_DIRECT)
+        get_rule_registry().save(_stored("Slow-Search", where="(severity = 'low')"))
+        _rebind(deploy_repo, **_REVIEWED)
+        get_rule_registry().save(_stored("Slow-Search"))
+
+        assert self._create(client, admin_headers, _search()).json()["id"] == "slow-search-2"
+
+    def test_the_lowest_number_of_two_equal_waiting_rules_is_the_repeat(
+        self, client, admin_headers, deploy_repo
+    ):
+        _rebind(deploy_repo, **_REVIEWED)
+        for name in ("slow-search-10", "slow-search-9"):
+            get_rule_registry().save(_stored(name))
+
+        assert self._create(client, admin_headers, _search()).json()["id"] == "slow-search-9"
+
+    def test_a_merged_branch_left_behind_frees_the_id_of_a_deleted_rule(
+        self, client, admin_headers, deploy_repo
+    ):
+        _rebind(deploy_repo, **_REVIEWED)
+        self._create(client, admin_headers, _search())
+        [change] = deploy_repo.repo.review_branch_files("config/rules")
+        porcelain.merge(
+            str(deploy_repo.repo_path),
+            change.branch.encode(),
+            author=b"t <t@t>",
+            committer=b"t <t@t>",
+        )
+        _rebind(deploy_repo, **_DIRECT)
+        get_rule_registry().delete("slow-search")
+        forge = _RecordingForge()
+        _rebind(deploy_repo, **_REVIEWED, forge=forge)
+
+        made = self._create(client, admin_headers, _search(where="severity = 'low'"))
+
+        assert made.json()["id"] == "slow-search"
+        assert len(forge.calls) == 1
+
+    def test_an_id_a_hunt_in_review_names_is_not_used_again(
+        self, client, admin_headers, deploy_repo
+    ):
+        """The hunt would run the new rule once it merged."""
+        _rebind(deploy_repo, **_DIRECT)
+        self._create(client, admin_headers, _search())
+        _rebind(deploy_repo, **_REVIEWED)
+        hunt = {"name": "nightly", **_HUNT, "rules": ["slow-search"]}
+        assert client.post("/api/v1/hunts", json=hunt, headers=admin_headers).status_code == 201
+        _rebind(deploy_repo, **_DIRECT)
+        get_rule_registry().delete("slow-search")
+        _rebind(deploy_repo, **_REVIEWED)
+
+        made = self._create(client, admin_headers, _search(where="severity = 'low'"))
+
+        assert made.json()["id"] == "slow-search-2"
 
     def test_a_merged_rule_answers_as_stored(self, client, admin_headers, deploy_repo):
         """A squash merge puts the rule on main and leaves the review branch behind."""

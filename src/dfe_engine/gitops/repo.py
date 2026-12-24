@@ -275,6 +275,10 @@ class ReviewBranchFile:
     name: str
     content: str
     base_content: str | None
+    message: str = field(default="", compare=False)
+    """The branch's last commit message, whose trailers name who made the change."""
+    committed_at: int = field(default=0, compare=False)
+    """When that commit was made, in seconds since the epoch."""
 
 
 # Every review branch gitcrud opens is named under this (gitcrud/routing.pr_branch_name).
@@ -339,39 +343,59 @@ def _text(blob: Any) -> str:
     return blob.data.decode("utf-8", errors="replace")
 
 
+def _in_history(repo: Any, tracked: bytes | None, heads: set[bytes]) -> set[bytes]:
+    """Those of *heads* in *tracked*'s history, by one walk back to the oldest of them."""
+    heads = {head for head in heads if head in repo}
+    if tracked is None or not heads:
+        return set()
+    oldest = min(repo[head].commit_time for head in heads)
+    seen, queue = {tracked}, [tracked]
+    while queue and not heads <= seen:
+        try:
+            commit = repo[queue.pop()]
+        except KeyError:  # a shallow clone's edge
+            continue
+        if commit.commit_time >= oldest:
+            queue += (parent for parent in commit.parents if parent not in seen)
+            seen.update(commit.parents)
+    return heads & seen
+
+
 def _branch_changes(
     repo: Any,
     ref: bytes,
     head: bytes,
     tracked: bytes | None,
+    held: dict[bytes, bytes],
     directory: str,
     holds: Callable[[str, Callable[[], str]], bool] | None = None,
 ) -> list[ReviewBranchFile]:
-    """The files in ``directory`` review branch ``ref`` changes, empty once it is merged.
+    """The files in ``directory`` that merging review branch ``ref`` would change.
 
     Of those, only the ones *holds* picks. It is asked first, since the walk that finds the
-    merge base costs far more than one file.
+    merge base costs far more than one file. A file the tracked branch has *held* as the
+    review branch does is left out before either.
     """
-    from dulwich.graph import can_fast_forward, find_merge_base
+    from dulwich.graph import find_merge_base
     from dulwich.objects import ObjectID
 
     files = {
         name: blob
         for name, blob in _directory_blobs(repo, head, directory).items()
-        if holds is None or holds(_file_name(name), lambda blob=blob: _text(repo[blob]))
+        if held.get(name) != blob
+        and (holds is None or holds(_file_name(name), lambda blob=blob: _text(repo[blob])))
     }
     if not files:
         return []
     base: bytes | None = None
     if tracked is not None:
         try:
-            if can_fast_forward(repo, ObjectID(head), ObjectID(tracked)):
-                return []
             bases = find_merge_base(repo, [ObjectID(head), ObjectID(tracked)])
         except KeyError:
             bases = []
         base = bases[0] if bases else None
     before = _directory_blobs(repo, base, directory)
+    commit = repo[head]
     changed = []
     for name, blob in sorted(files.items()):
         if before.get(name) == blob:
@@ -383,6 +407,8 @@ def _branch_changes(
                 name=_file_name(name),
                 content=_text(repo[blob]),
                 base_content=None if prior is None else _text(repo[prior]),
+                message=commit.message.decode("utf-8", errors="replace"),
+                committed_at=commit.commit_time,
             )
         )
     return changed
@@ -560,13 +586,19 @@ class GitopsRepo:
         fetch: bool = True,
         only: Callable[[str], bool] | None = None,
         holds: Callable[[str, Callable[[], str]], bool] | None = None,
+        unmerged: Callable[[str], None] | None = None,
     ) -> list[ReviewBranchFile]:
-        """Each file directly in ``directory`` that a review branch not yet merged changes.
+        """Each file directly in ``directory`` that merging a review branch would change.
 
         A pushing clone reads the remote's review branches, so deleting a merged or
-        abandoned one there releases what it carried. Any other clone reads its own. A
-        branch the tracked branch already holds is merged and skipped, and each file is
-        compared with the branch's merge base with the tracked branch.
+        abandoned one there releases what it carried. Any other clone reads its own. Each
+        file is compared with the branch's merge base with the tracked branch.
+
+        A branch in the tracked branch's history lists nothing, and neither does a file the
+        tracked branch holds byte for byte, as it does after a squash or a rebase. Once the
+        tracked branch edits or deletes a squashed file, the branch counts as waiting again.
+        A review closed without merging counts until its branch is deleted, since git records
+        no close.
 
         Args:
             directory: The repo-relative directory, such as ``config/hunts``.
@@ -579,6 +611,8 @@ class GitopsRepo:
             only: Picks the branches to read by name. None reads every one.
             holds: Picks the files to list by name and a call that reads one. A branch with
                 none is never compared with the tracked branch, which walks their history.
+            unmerged: Told the name of each picked branch that the tracked branch's
+                history does not hold.
 
         Returns:
             The changed files, by branch and then name.
@@ -608,10 +642,22 @@ class GitopsRepo:
                 refs = repo.get_refs()
             tracked = refs.get(b"HEAD")
         found: list[ReviewBranchFile] = []
+        picked = {
+            ref: head
+            for ref, head in sorted(refs.items())
+            if ref.startswith(_REVIEW_REF_PREFIX) and (only is None or only(_branch_name(ref)))
+        }
         with Repo(str(self._path)) as repo:
-            for ref, head in sorted(refs.items()):
-                if ref.startswith(_REVIEW_REF_PREFIX) and (only is None or only(_branch_name(ref))):
-                    found += _branch_changes(repo, ref, head, tracked, directory, holds)
+            held = _directory_blobs(repo, tracked, directory)
+            merged: set[bytes] = set()
+            if unmerged is not None:
+                merged = _in_history(repo, tracked, set(picked.values()))
+            for ref, head in picked.items():
+                if head in merged:
+                    continue
+                if unmerged is not None:
+                    unmerged(_branch_name(ref))
+                found += _branch_changes(repo, ref, head, tracked, held, directory, holds)
         return found
 
     def _authed_url(self) -> str:

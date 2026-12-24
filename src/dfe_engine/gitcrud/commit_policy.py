@@ -193,6 +193,13 @@ def with_actor(message: str, actor: str) -> str:
     return f"{message.rstrip()}\n\nDFE-Actor: {' '.join(actor.split())}"
 
 
+def message_actor(message: str) -> str | None:
+    """Who ``message``'s first ``DFE-Actor`` trailer names, or None when it has none."""
+    trailer = "DFE-Actor:"
+    lines = (line for line in message.splitlines()[1:] if line.startswith(trailer))
+    return next((line.removeprefix(trailer).strip() for line in lines), None)
+
+
 def validate_subject(subject: str) -> None:
     """ASCII-only, single-line, <=50 chars, an allowed type prefix."""
     if not subject.isascii():
