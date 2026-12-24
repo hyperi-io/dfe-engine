@@ -8,6 +8,7 @@ name keeps running. Every path built from a name must resolve inside the rules d
 
 from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
 
 from dfe_engine.gitcrud.commit_policy import CommitPolicyError, validate_name
 
@@ -42,6 +43,22 @@ def rule_file(directory: str | Path, name: str, suffix: str) -> Path:
     if not path.resolve().is_relative_to(base.resolve()):
         raise RuleNameError(f"rule name {name!r} resolves outside the rules directory")
     return path
+
+
+def rule_entries(rules: Any) -> list[dict[str, Any]]:
+    """A stored hunt's ``rules`` as the runner reads them, each a mapping with a ``rule_name``.
+
+    A hunt written straight to the deploy repo may give a rule by its name alone. An entry
+    that names no rule is left out.
+    """
+    if not isinstance(rules, list):
+        return []
+    entries = ({"rule_name": e.strip()} if isinstance(e, str) else e for e in rules)
+    return [
+        {**entry, "rule_name": str(entry["rule_name"])}
+        for entry in entries
+        if isinstance(entry, dict) and entry.get("rule_name")
+    ]
 
 
 def missing_rules(directory: str | Path, names: Iterable[str]) -> list[str]:

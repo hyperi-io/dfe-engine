@@ -21,10 +21,11 @@ from scalo.config import DirectoryConfigStore
 from scalo.logger import logger
 
 from dfe_engine.hunts.customers import customer_tenant_ids, with_org_tenant_ids
+from dfe_engine.hunts.rule_names import rule_entries
 from dfe_engine.yaml_utils import contained_yaml_file, yaml_dump
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Sequence
 
     from dfe_engine.gitcrud.routing import WriteOutcome
     from dfe_engine.hunts.deploy_repo import DeployRepoStore
@@ -402,16 +403,13 @@ class HuntConfigRegistry:
                 cron_exprs = [cron]
             else:
                 cron_exprs = list(cron) if cron else []
-            rule_names = [
-                r.get("rule_name", "") for r in config.get("rules", []) if isinstance(r, dict)
-            ]
             results.append(
                 {
                     "name": name,
                     "display_name": resolve_display_name(config, name),
                     "customers": config.get("customers", []),
                     "cron": cron_exprs[0] if len(cron_exprs) == 1 else cron_exprs,
-                    "rules": rule_names,
+                    "rules": [entry["rule_name"] for entry in rule_entries(config.get("rules"))],
                     "source_table": config.get("global_source_table_name", ""),
                     "target_table": config.get("global_target_table_name", ""),
                     "enabled": config.get("enabled", True),
@@ -422,6 +420,29 @@ class HuntConfigRegistry:
     def hunt_names_referencing_rule(self, rule_name: str) -> list[str]:
         """Hunt config file stems whose ``rules`` list includes ``rule_name``."""
         return [row["name"] for row in self.list_hunts() if rule_name in (row.get("rules") or [])]
+
+    def rule_names_in_review(self, parts: Sequence[str]) -> set[str]:
+        """The rules that hunts waiting for review would run.
+
+        Args:
+            parts: Only a hunt whose file holds one of these, in any case, is looked at.
+
+        Raises:
+            GitopsRemoteError: The deploy repo's review branches could not be fetched.
+        """
+        deploy = self._deploy
+        if deploy is None or not deploy.holds_for_review:
+            return set()
+
+        def names_one(_hunt: str, read: Callable[[], str]) -> bool:
+            text = read().casefold()
+            return any(part in text for part in parts)
+
+        return {
+            entry["rule_name"]
+            for hunt in deploy.pending(holds=names_one)
+            for entry in rule_entries(hunt.doc.get("rules"))
+        }
 
     def hunt_names_referencing_destination(self, destination_name: str) -> list[str]:
         """Hunt configs whose ``alerts.destinations`` includes ``destination_name``."""

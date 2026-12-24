@@ -61,8 +61,9 @@ def _readable(name: str, config: dict[str, Any] | None) -> Rule | None:
         return None
 
 
-# A condition stored as the registry writes it. One in double quotes escapes characters.
-_UNESCAPED_WHERE = re.compile(r"^where_clause: [^\"&*!\s]", re.MULTILINE)
+# A condition stored as plain text, not one in double quotes, which escapes characters, or
+# one that an anchor, a tag or a comment comes before.
+_UNESCAPED_WHERE = re.compile(r"^where_clause: [\w('|>]", re.MULTILINE)
 _FOLDS_AND_QUOTES = re.compile(r"[\s']+")
 
 
@@ -72,7 +73,7 @@ def may_store(text: str, where: str) -> bool:
     Parsing takes about 50 ms at 80 KB. A YAML scalar may fold at a space and doubles its
     single quotes, so the two are compared with neither.
     """
-    if not _UNESCAPED_WHERE.search(text):
+    if text.count("where_clause") != 1 or not _UNESCAPED_WHERE.search(text):
         return True
     return _FOLDS_AND_QUOTES.sub("", where) in _FOLDS_AND_QUOTES.sub("", text)
 
@@ -94,12 +95,14 @@ class PendingRule:
         branch: The review branch.
         rule: None where the branch holds no rule of that name that was asked after.
         actor: Who committed that rule.
+        committed_at: When, in seconds since the epoch.
     """
 
     name: str
     branch: str
     rule: Rule | None = None
     actor: str | None = None
+    committed_at: int = 0
 
 
 class RuleRegistry:
@@ -211,6 +214,7 @@ class RuleRegistry:
                 branch=change.branch,
                 rule=_readable(change.name, change.doc),
                 actor=change.actor,
+                committed_at=change.committed_at,
             )
             for change in deploy.pending(only=reads, holds=holds, unmerged=waiting.append)
             if branch_slug(change.name) == named[change.branch]

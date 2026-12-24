@@ -14,6 +14,8 @@ past every row tagged with a new one. The hunts are written before the org, so a
 hunt write that fails leaves the org as it was and the request can be sent again.
 """
 
+import time
+
 import pytest
 
 from dfe_engine.api.deps import _registries
@@ -406,6 +408,21 @@ class TestATenantIdAHuntStillReadsForAnotherOrg:
             (["acme-1"], True),
             (["acme-2"], False),
         ]
+
+    def test_a_review_counts_after_main_took_the_id_and_gave_it_up(
+        self, client, admin_headers, deploy_repo, orgs, monkeypatch
+    ):
+        _under_review(client, admin_headers, deploy_repo)
+        client.put(f"{ORGS}/acme", json={"org_ids": ["acme-1", "acme-2"]}, headers=admin_headers)
+        later = time.time() + 60
+        monkeypatch.setattr(time, "time", lambda: later)
+        [change] = deploy_repo.repo.review_branch_files("config/hunts")
+        for content in (change.content, change.base_content):
+            deploy_repo.repo.publish({f"config/hunts/{change.name}": content}, "by hand")
+
+        held = _registries["hunt_configs"].tenant_id_holders("newcorp", ["acme-2"])
+
+        assert [h.branch for h in held] == [change.branch]
 
     @pytest.mark.parametrize("text", UNREADABLE.values(), ids=UNREADABLE)
     def test_a_review_file_no_runner_could_load_holds_no_id(

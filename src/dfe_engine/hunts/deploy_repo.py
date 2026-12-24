@@ -58,6 +58,8 @@ class PendingDoc:
     base: dict[str, Any]
     actor: str | None
     """Who made the branch's last commit, None when the commit names nobody."""
+    committed_at: int
+    """When that commit was made, in seconds since the epoch."""
 
 
 def read_mapping(raw: str | None) -> dict[str, Any]:
@@ -133,14 +135,14 @@ class DeployRepoStore:
         holds: Callable[[str, Callable[[], str]], bool] = lambda _name, _read: True,
         unmerged: Callable[[str], None] | None = None,
     ) -> list[PendingDoc]:
-        """Each doc a review branch not yet merged changes, beside its merge-base doc.
+        """Each doc merging a review branch would change, beside its merge-base doc.
 
         Args:
             bound: How the fetch waits on the forge (``GitopsRepo.review_branch_files``).
             only: Picks the branches to read by name. None reads every one.
             holds: Picks the docs to list by name and a call that reads one's text, before
                 their branch's history is walked.
-            unmerged: Told the name of each picked branch that is not merged.
+            unmerged: Told the name of each picked branch that main's history does not hold.
 
         Raises:
             GitopsRemoteError: The deploy repo's review branches could not be fetched.
@@ -158,6 +160,7 @@ class DeployRepoStore:
                 doc=read_mapping(change.content),
                 base=read_mapping(change.base_content),
                 actor=message_actor(change.message),
+                committed_at=change.committed_at,
             )
             for change in self._crud.repo.review_branch_files(
                 cls.directory, bound=bound, only=only, holds=listed, unmerged=unmerged

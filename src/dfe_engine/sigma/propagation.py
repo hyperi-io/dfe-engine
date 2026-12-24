@@ -60,6 +60,7 @@ from dfe_engine.hunts.hunt_config_registry import (
     default_display_name,
 )
 from dfe_engine.hunts.rule_model import Rule
+from dfe_engine.hunts.rule_names import rule_entries
 from dfe_engine.hunts.rule_registry import RuleNotFoundError, RuleRegistry
 from dfe_engine.orgs.tenant_scope import tenant_ids_by_org
 from dfe_engine.sigma.catalog import SigmaCatalogStore, SigmaSelectionStore, as_text
@@ -603,7 +604,7 @@ class SigmaPropagator:
             return None
         remaining = [
             entry
-            for entry in _rule_entries(config.get("rules"))
+            for entry in rule_entries(config.get("rules"))
             if entry.get("rule_name") != rule_id
         ]
         if not remaining:
@@ -617,22 +618,9 @@ class SigmaPropagator:
 # -- hunt rule-list helpers (mirror the PUT /hunts merge contract) --
 
 
-def _rule_entries(rules: Any) -> list[dict[str, Any]]:
-    """Normalise a stored hunt ``rules`` list to dict entries (string -> dict)."""
-    if not isinstance(rules, list):
-        return []
-    out: list[dict[str, Any]] = []
-    for entry in rules:
-        if isinstance(entry, str):
-            out.append({"rule_name": entry})
-        elif isinstance(entry, dict) and isinstance(entry.get("rule_name"), str):
-            out.append(dict(entry))
-    return out
-
-
 def _merged_rule_entries(stored: Any, add_rule_ids: list[str]) -> list[dict[str, Any]]:
     """Existing entries (overrides preserved) plus any missing binding names."""
-    entries = _rule_entries(stored)
+    entries = rule_entries(stored)
     present = {entry["rule_name"] for entry in entries}
     for rid in add_rule_ids:
         if rid not in present:

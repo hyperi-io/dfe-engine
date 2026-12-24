@@ -13,9 +13,11 @@ POST   /api/v1/rules/from-hyperdx -> Create a rule from the SQL a Search view ru
 
 import functools
 import itertools
+import math
 import re
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import replace
+from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request, Response
@@ -33,6 +35,7 @@ from dfe_engine.api.deps import (
     RuleReg,
     Settings,
     SourceReg,
+    bound_account,
     held_tenant_ids,
     is_action_allowed,
     require_action,
@@ -45,6 +48,7 @@ from dfe_engine.api.review import (
 )
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
+from dfe_engine.auth.jit import API_KEY_SUBJECT_PREFIX
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.clickhouse.statements import CLICKHOUSE_DEFAULT_MAX_QUERY_SIZE
 from dfe_engine.hunts.customers import hunt_tenant_ids
@@ -719,7 +723,11 @@ def _create_rule_from_sql(
             sanitize_summary=reading.sanitize_summary,
             warnings=[*rule.warnings, _repeat_warning(branch)],
         )
-    rule_id = _unique_rule_id(registry, body.saved_search_name, pending)
+    waiting = {held.name for held in pending}
+    if hunts is not None:
+        # A hunt in review would run whichever rule holds the name once it merged.
+        waiting |= hunts.rule_names_in_review(bases)
+    rule_id = _unique_rule_id(registry, body.saved_search_name, waiting)
     result = _check_search_rule(service, reading, rule_id, user, request, hunts)
     outcome = registry.save(result.rule, created_by=user.user_id)
     apply_review_headers(response, outcome)
@@ -1032,6 +1040,7 @@ def _repeat_test(
     Only a caller ``GET /rules/{name}`` answers is told of one. A caller held to some orgs
     is not told of a rule a hunt runs over any other org. Whose orgs a waiting rule's own
     hunt reads is unknown until main holds the hunt, so only the rule's author is told of it.
+    An account made after the rule is not its author, whatever its name.
 
     Returns:
         A test of a rule, and a test of a rule and what it waits on, None when it is on main.
@@ -1050,6 +1059,7 @@ def _repeat_test(
     label = (body.saved_search_name or "").strip()
     readable = is_action_allowed(request, user, scopes_dict["rule_read"])
     held = held_tenant_ids(request, user, scopes_dict["rule_read"]) if readable else None
+    made = _caller_made_at(request, user.user_id)
 
     def repeats(rule: Rule) -> bool:
         stored = (
@@ -1069,11 +1079,22 @@ def _repeat_test(
         if held is None:
             return True
         unseen = pending is not None and own and (hunts is None or not hunts.exists(own))
-        if unseen and pending.actor != user.user_id:
+        if unseen and (pending.actor != user.user_id or pending.committed_at < made):
             return False
         return _runs_within(_hunts_of_rule(hunts, rule.rule_id, own), held)
 
     return repeats, may_tell
+
+
+def _caller_made_at(request: Request, user_id: str) -> float:
+    """When the account or API key *user_id* names was made, infinity when that is unknown."""
+    if user_id.startswith(API_KEY_SUBJECT_PREFIX):
+        holder = request.app.state.api_key_store.get(user_id.removeprefix(API_KEY_SUBJECT_PREFIX))
+    else:
+        holder = bound_account(request, user_id)
+    if holder is None or not holder.created_at:
+        return math.inf
+    return datetime.fromisoformat(holder.created_at).timestamp()
 
 
 def _repeated_rule(
@@ -1263,15 +1284,15 @@ def _rule_id_bases(text: str | None) -> tuple[str, ...]:
     return (base, cut) if cut and cut != base else (base,)
 
 
-def _unique_rule_id(registry, saved_search_name: str | None, pending: Sequence[PendingRule]) -> str:
-    """Derive a rule id from the saved-search name that no stored or *pending* rule has.
+def _unique_rule_id(registry, saved_search_name: str | None, waiting: Iterable[str]) -> str:
+    """Derive a rule id from the saved-search name that is not stored and not in *waiting*.
 
     The base is cut short to fit each ``-N`` suffix, so every candidate is a name a
     hunt can reference.
     """
     base = _rule_id_bases(saved_search_name)[0]
     candidates = (_numbered_rule_id(base, n) for n in itertools.count(1))
-    taken = {name.casefold() for name in (*registry.names(), *(rule.name for rule in pending))}
+    taken = {name.casefold() for name in (*registry.names(), *waiting)}
     return next(name for name in candidates if name.casefold() not in taken)
 
 

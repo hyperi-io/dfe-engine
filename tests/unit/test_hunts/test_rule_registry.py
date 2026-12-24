@@ -86,8 +86,21 @@ def test_a_rule_file_may_store_the_condition_it_was_written_with(where):
         "where_clause:\n  (host = 'web 1') AND match(msg, 'a\\.b')\n",
         "x: &w (host = 'web 1') AND match(msg, 'a\\.b')\nwhere_clause: *w\n",
         "{where_clause: \"(host = 'web\\x201') AND match(msg, 'a\\\\.b')\"}\n",
+        "where_clause: # why\n  \"(host = 'web\\x201') AND match(msg, 'a\\\\.b')\"\n",
+        'description: "a\nwhere_clause: b"\n'
+        "where_clause: \"(host = 'web\\x201') AND match(msg, 'a\\\\.b')\"\n",
     ],
-    ids=["folded", "folded block", "block", "double-quoted", "next line", "alias", "flow"],
+    ids=[
+        "folded",
+        "folded block",
+        "block",
+        "double-quoted",
+        "next line",
+        "alias",
+        "flow",
+        "comment first",
+        "named in a description",
+    ],
 )
 def test_a_rule_file_written_by_hand_may_store_it_too(text):
     where = "(host = 'web 1') AND match(msg, 'a\\.b')"

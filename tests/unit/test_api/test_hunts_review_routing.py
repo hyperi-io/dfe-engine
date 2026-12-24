@@ -15,12 +15,16 @@ endpoints already use.
 
 from __future__ import annotations
 
+import time
+from datetime import datetime, timedelta
+
 import pytest
 from common.hunt_files import plant_hunt
 from dulwich import graph, porcelain
 
 from dfe_engine import yaml_utils
 from dfe_engine.api.deps import _registries, get_hunt_config_registry, get_rule_registry
+from dfe_engine.auth import api_keys
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.gitcrud.log import read_log
@@ -30,6 +34,7 @@ from dfe_engine.hunts.deploy_repo import DeployRepoStore
 from dfe_engine.hunts.hunt_config_registry import HuntConfigRegistry
 from dfe_engine.hunts.rule_model import Rule
 from dfe_engine.hunts.rule_registry import RuleRegistry, _rule_to_yaml_dict
+from tests.support.accounts import session_token
 from tests.support.held_callers import caller_in_group, define_role
 from tests.support.unreadable_yaml import UNREADABLE
 
@@ -155,7 +160,9 @@ class TestProductionTeamWritesReportReview:
                 "config/hunts/windows_hunt.yaml",
                 id="hunt",
             ),
-            pytest.param("/api/v1/rules", _rule_payload(), "config/rules/certutil.yaml", id="rule"),
+            pytest.param(
+                "/api/v1/rules", _rule_payload("unused"), "config/rules/unused.yaml", id="rule"
+            ),
         ],
     )
     @pytest.mark.parametrize("team", [False, True], ids=["dev_solo", "production_team"])
@@ -185,6 +192,17 @@ class TestProductionTeamWritesReportReview:
         newest = read_log(deploy_repo, limit=1)[0][0]
         assert (newest.ctype, newest.scope, newest.summary) == ("hunt", body["name"], "delete")
         assert newest.conforming is True
+
+    def test_a_rule_a_hunt_gives_by_its_name_alone_is_not_deleted(
+        self, client, admin_headers, deploy_repo
+    ):
+        _store_certutil(deploy_repo)
+        _rebind(deploy_repo, **_DIRECT)
+
+        resp = client.delete("/api/v1/rules/certutil", headers=admin_headers)
+
+        assert resp.status_code == 409
+        assert "seed" in resp.text
 
     @pytest.mark.parametrize(
         ("environment", "mode", "published"),
@@ -298,6 +316,24 @@ def _stored(rule_id: str, label: str = "Slow Search", where: str = "(severity = 
         source_table="events",
         where_clause=where,
     )
+
+
+class _InAMinute(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return datetime.now(tz) + timedelta(minutes=1)
+
+
+def _caller_of(app, settings, name: str, org: str, *, days_old: int = 1):
+    """A client for a new account held to *org*, made *days_old* days ago."""
+    client = caller_in_group(app, settings, name, roles=["org_author"], org_ids=[org])
+    accounts = app.state.account_store
+    account = accounts.get(name)
+    made = datetime.fromisoformat(account.created_at) - timedelta(days=days_old)
+    accounts.put(account.model_copy(update={"created_at": made.isoformat()}))
+    token = session_token(app, settings, {"sub": name})
+    client.headers.update({"Authorization": f"Bearer {token}"})
+    return client
 
 
 @pytest.mark.usefixtures("rule_sources")
@@ -489,7 +525,7 @@ class TestARepeatedCreateFromSearchUnderReview:
         for org in ("ours", "theirs"):
             app.state.org_registry.create(org, org_ids=[f"t-{org}"])
         author, other = (
-            caller_in_group(app, api_settings, name, roles=["org_author"], org_ids=[org])
+            _caller_of(app, api_settings, name, org)
             for name, org in (("author", "ours"), ("other", "theirs"))
         )
         forge = _RecordingForge()
@@ -503,6 +539,51 @@ class TestARepeatedCreateFromSearchUnderReview:
         assert theirs.json()["id"] == "slow-search-2"
         assert forge.calls[0]["head"] not in theirs.text
         assert len(forge.calls) == 2
+
+    def test_an_api_key_is_told_of_its_own_waiting_rule_and_a_later_key_is_not(
+        self, app, client, deploy_repo, monkeypatch
+    ):
+        define_role(app, "org_author", ["rule:*"], scoped=True)
+        app.state.org_registry.create("ours", org_ids=["t-ours"])
+        app.state.group_store.create("authors", roles=["org_author"])
+        app.state.group_store.update("authors", org_ids=["ours"])
+        _rebind(deploy_repo, **_REVIEWED)
+        keys = app.state.api_key_store
+        body = {**_search(), "hunt_name": "nightly"}
+        made, first = keys.create("console", groups=["authors"])
+        # A commit's time is in whole seconds, so the rule is made well after its key.
+        now = time.time
+        monkeypatch.setattr(time, "time", lambda: now() + 5)
+
+        own = [self._create(client, {"X-API-Key": first}, body).json()["id"] for _ in range(2)]
+        keys.revoke(made.short_token)
+        monkeypatch.setattr(api_keys, "datetime", _InAMinute)
+        _, second = keys.create("console", groups=["authors"])
+        later = self._create(client, {"X-API-Key": second}, body).json()["id"]
+
+        assert own == ["slow-search"] * 2
+        assert later == "slow-search-2"
+
+    def test_a_waiting_rule_is_not_told_to_a_later_account_of_its_authors_name(
+        self, app, api_settings, client, deploy_repo
+    ):
+        define_role(app, "org_author", ["rule:*"], scoped=True)
+        for org in ("ours", "theirs"):
+            app.state.org_registry.create(org, org_ids=[f"t-{org}"])
+        author = _caller_of(app, api_settings, "author", "ours")
+        forge = _RecordingForge()
+        _rebind(deploy_repo, **_REVIEWED, forge=forge)
+        body = {**_search(), "hunt_name": "nightly"}
+        assert self._create(author, None, body).json()["id"] == "slow-search"
+        app.state.account_store.delete("author")
+        app.state.group_store.remove_member("author-group", "author")
+        app.state.group_store.delete("author-group")
+
+        later = _caller_of(app, api_settings, "author", "theirs", days_old=0)
+        answer = self._create(later, None, body)
+
+        assert answer.json()["id"] == "slow-search-2"
+        assert forge.calls[0]["head"] not in answer.text
 
     @pytest.mark.parametrize("posture", [_REVIEWED, _DIRECT], ids=["waiting", "on main"])
     def test_a_rule_with_another_condition_is_not_parsed(
@@ -614,6 +695,23 @@ class TestARepeatedCreateFromSearchUnderReview:
 
         assert made.json()["id"] == "slow-search"
         assert len(forge.calls) == 1
+
+    def test_an_id_a_hunt_in_review_names_is_not_used_again(
+        self, client, admin_headers, deploy_repo
+    ):
+        """The hunt would run the new rule once it merged."""
+        _rebind(deploy_repo, **_DIRECT)
+        self._create(client, admin_headers, _search())
+        _rebind(deploy_repo, **_REVIEWED)
+        hunt = {"name": "nightly", **_HUNT, "rules": ["slow-search"]}
+        assert client.post("/api/v1/hunts", json=hunt, headers=admin_headers).status_code == 201
+        _rebind(deploy_repo, **_DIRECT)
+        get_rule_registry().delete("slow-search")
+        _rebind(deploy_repo, **_REVIEWED)
+
+        made = self._create(client, admin_headers, _search(where="severity = 'low'"))
+
+        assert made.json()["id"] == "slow-search-2"
 
     def test_a_merged_rule_answers_as_stored(self, client, admin_headers, deploy_repo):
         """A squash merge puts the rule on main and leaves the review branch behind."""
