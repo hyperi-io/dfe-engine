@@ -54,7 +54,7 @@ from dfe_engine.api.deps import (
     require_platform_action,
 )
 from dfe_engine.api.errors import ErrorCode, backend_failure
-from dfe_engine.api.review import apply_review_headers, review_audit_detail
+from dfe_engine.api.review import apply_review_headers, name_taken, review_audit_detail
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
@@ -63,6 +63,7 @@ from dfe_engine.hunts.alert_hunt_link import delete_destinations_owned_by_hunt
 from dfe_engine.hunts.customers import CUSTOMER_TENANT_IDS, hunt_customers
 from dfe_engine.hunts.hunt_config_registry import (
     HuntConfigNotFoundError,
+    HuntExistsError,
     default_display_name,
     resolve_display_name,
 )
@@ -844,12 +845,15 @@ def create_hunt(
     ``unknown_org`` when a customer names no registered org.
     """
     if registry.name_exists(body.name):
-        raise ProblemError(409, f"Hunt '{body.name}' already exists", code="conflict")
+        raise name_taken("Hunt", body.name, None)
     config = body.to_config_dict(hunt_name=body.name)
     _validate_hunt_config(config, settings, rules)
     _check_hunt_will_run(config, settings, rules)
     _resolve_customers(request, config)
-    outcome = registry.save(body.name, config, created_by=user.user_id)
+    try:
+        outcome = registry.save(body.name, config, created_by=user.user_id, create_only=True)
+    except HuntExistsError as exc:
+        raise name_taken("Hunt", body.name, exc.branch) from None
     apply_review_headers(response, outcome)
     audit_resource_change(user.user_id, "hunt", body.name, "created", review_audit_detail(outcome))
     return _attach_rule_descriptions(

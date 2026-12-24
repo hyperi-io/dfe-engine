@@ -103,7 +103,7 @@ def test_an_if_match_write_the_remote_moved_under_before_its_commit_conflicts(
     _race_before(
         monkeypatch,
         crud_b.repo,
-        "_fetch_head",
+        "_fetch_refs",
         _theirs_lands(crud_a),
         when=lambda kwargs: kwargs.get("write") is True,
     )

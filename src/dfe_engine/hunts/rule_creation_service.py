@@ -59,12 +59,14 @@ from ..clickhouse.errors import (
     UNKNOWN_IDENTIFIER_CODE,
     UNKNOWN_IDENTIFIER_NAME,
     ErrorCategory,
+    caller_message,
     parse_code,
     server_message,
     unknown_identifier,
     wrap_ch_error,
 )
 from ..clickhouse.quoting import plain_source_name, quote_identifier
+from ..orgs.available_ids import ORG_ID_COLUMN
 from ..schema.applier import SchemaApplyError, live_columns
 from ..settings import DetectionGuardSettings, HuntsSettings
 from .hdx_sanitizer import (
@@ -369,8 +371,8 @@ _CH_POSITION_RE = re.compile(r"failed at position (\d+)")
 
 _OFFBOX_FIX = "A rule matches rows of its own source table; take the call out of the SQL."
 _ESCAPE_FIX = (
-    "A rule matches rows of its own source table; compare against a list of values, "
-    "not another table."
+    "A rule is one condition over the rows of its own source table; compare against a list "
+    "of values, not another table."
 )
 _CEL_FIX = (
     "Check the expression's syntax and that it calls only functions the hunt profile "
@@ -415,7 +417,16 @@ _SQL_REFUSALS = frozenset({36, 42, 43, 44, 46, 47, 53, 386})
 
 # ClickHouse builds a condition for every skip index from the whole filter, which takes seconds
 # for a long filter on hundreds of indexes. Names, types and functions resolve without them.
-_PLAN_SETTINGS = {"use_skip_indexes": 0}
+# The other three plan from the table's key and partition values, which an error may quote.
+_PLAN_SETTINGS = {
+    "use_skip_indexes": 0,
+    "use_primary_key": 0,
+    "use_partition_pruning": 0,
+    "use_statistics": 0,
+}
+# ClickHouse always plans with a part's own columns, such as _part and _partition_value. A
+# backslash in a quoted name can spell one.
+_NAMES_A_PART = re.compile(r"_part|[`\"][^`\"]*\\")
 
 # ClickHouse error codes the preview names in its own words.
 _TOO_MANY_ROWS = 158
@@ -428,6 +439,8 @@ def _not_a_column(name: str, table: str = "this source's table") -> str:
     A name starting with ``_`` is a column or nothing, and any other is a path inside ``_json``.
     """
     text = f"`{name}` is not a column of {table}."
+    if name == ORG_ID_COLUMN:
+        return f"{text} A hunt reads only its own orgs' rows, so its source needs that column."
     if name.startswith("_"):
         return text
     return f"{text} A field that isn't promoted to a column is read as `_json.{name}`."
@@ -477,9 +490,9 @@ def preview_failure_reason(
         return "it needed more memory than ClickHouse allows it"
     if error.category is ErrorCategory.CONNECTION:
         return "ClickHouse could not be reached"
-    message = server_message(exc)
-    detail = message.splitlines()[0] if error.user_safe and message else ""
-    return f"ClickHouse refused it ({detail})" if detail else "ClickHouse refused it"
+    logger.warning("rule volume preview refused", source=source, error=str(exc))
+    told = caller_message(exc).splitlines()[0]
+    return f"ClickHouse refused it ({told})" if error.user_safe else told
 
 
 # -- Service ------------------------------------------------
@@ -1180,15 +1193,16 @@ class RuleCreationService:
 
         ``EXPLAIN PLAN`` resolves every identifier against the table, which the parse
         check does not, so a misspelt column or function fails here and not at the
-        first hunt run. Only a refusal about the SQL blocks: an unreachable or busy
-        ClickHouse leaves the rule to the parse check alone.
+        first hunt run. So does a table with no ``_org_id``, which no hunt can read. Only
+        a refusal about the SQL blocks: an unreachable or busy ClickHouse leaves the rule
+        to the parse check alone.
         """
         client = self._query_client()
         if client is None:
             return None
         target = f"{quote_identifier(db)}.{quote_identifier(table)}"
         condition = f" WHERE {where_clause}" if where_clause.strip() else ""
-        sql = f"EXPLAIN PLAN SELECT 1 FROM {target}{condition}"  # noqa: S608 - quoted source, the condition has passed the sanitiser and EXPLAIN never runs it
+        sql = f"EXPLAIN PLAN SELECT {ORG_ID_COLUMN} FROM {target}{condition}"  # noqa: S608 - quoted source, the condition has passed the sanitiser and EXPLAIN never runs it
         try:
             # command(), not query(), as in _parse_error. EXPLAIN PLAN analyses the SELECT and never reads rows.
             # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
@@ -1200,7 +1214,9 @@ class RuleCreationService:
             unknown = unknown_field_error(exc)
             if unknown is not None:
                 return unknown
-            detail = server_message(exc).splitlines()[0]
+            told = caller_message if _NAMES_A_PART.search(where_clause) else server_message
+            logger.warning("rule refused by its plan", table=f"{db}.{table}", error=str(exc))
+            detail = told(exc).splitlines()[0]
             return SqlValidationError(
                 message=f"ClickHouse cannot plan this rule against {db}.{table}: {detail}",
                 suggestion="Check the column, function and table names against the source.",

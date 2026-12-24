@@ -275,6 +275,16 @@ def test_steady_state_hands_back_the_merge_command_after_a_reload(tmp_path):
     assert f"git merge --no-ff {outcome.branch}" in (state.pending.command or "")
 
 
+def test_the_same_rotation_sent_again_hands_back_the_branch_it_is_on(tmp_path):
+    gc = _gc(tmp_path)
+    _publish_seed(gc, _account(password_hash=_HASH_A))
+
+    first = _rotate_to_review_branch(gc, _HASH_B)
+
+    assert _rotate_to_review_branch(gc, _HASH_B).branch == first.branch
+    assert _rotate_to_review_branch(gc, _HASH_C).branch != first.branch
+
+
 def test_steady_state_names_only_the_branch_where_a_forge_owns_the_pr(tmp_path):
     gc = _gc(tmp_path)
     store = AccountStore(tmp_path / "accounts")

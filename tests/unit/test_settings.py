@@ -1136,6 +1136,13 @@ class TestListsAcrossLayers:
         assert load_settings().api.cors_origins == ["https://a.example", "https://b.example"]
 
 
+def test_the_hunt_timestamp_field_is_one_column_name():
+    assert HuntsSettings(checkpoint_timestamp_field="_timestamp").checkpoint_timestamp_field
+
+    with pytest.raises(ValidationError, match="is not a column name"):
+        HuntsSettings(checkpoint_timestamp_field="lower(host)")
+
+
 class TestLookupDatabases:
     """The shared reference databases a rule may look values up in: none unless listed."""
 
