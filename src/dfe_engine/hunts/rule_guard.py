@@ -42,7 +42,6 @@ from ..clickhouse.function_guard import (
     first_alias,
     in_takes_a_table,
     refuse_calls_outside_the_row,
-    tokenize,
 )
 from ..clickhouse.quoting import quote_identifier
 from ..settings import LOOKUP_DATABASE_PATTERN, DetectionGuardSettings
@@ -54,6 +53,7 @@ from .hunt_output import (
     tenant_condition,
 )
 from .rule_model import Rule
+from .where_text import WhereText
 
 # Header columns every DFE event carries, so a presence check on one narrows nothing.
 ALWAYS_PRESENT_COLUMNS = frozenset({"_json", "_uuid", "_timestamp", "_timestamp_load"})
@@ -114,7 +114,7 @@ def source_label(rule: Rule) -> str:
 # -- A rule that matches every event --------------------------------------
 
 
-def match_everything(where: str, source: str) -> str | None:
+def match_everything(where: str | WhereText, source: str) -> str | None:
     """Say why a detection condition matches every event, or None when it narrows.
 
     A condition matches everything when it reduces to TRUE: a tautology such as
@@ -129,11 +129,8 @@ def match_everything(where: str, source: str) -> str | None:
     Returns:
         The refusal message, or None when the condition narrows or cannot be read.
     """
-    if not where.strip():
-        return None
-    try:
-        tree = sqlglot.parse_one(where, read="clickhouse")
-    except SqlglotError, RecursionError:
+    condition = WhereText.of(where)
+    if not condition.text.strip() or condition.tree is None:
         return None
 
     present: list[str] = []
@@ -152,7 +149,8 @@ def match_everything(where: str, source: str) -> str | None:
         return node
 
     try:
-        reduced = simplify(_as_condition(tree.transform(replace)), dialect="clickhouse")
+        # transform() copies the tree, which the request's other checks still read.
+        reduced = simplify(_as_condition(condition.tree.transform(replace)), dialect="clickhouse")
     except SqlglotError, RecursionError:
         return None
     if not (isinstance(reduced, exp.Boolean) and reduced.this is True):
@@ -175,7 +173,7 @@ def match_everything(where: str, source: str) -> str | None:
 _SUBSTRING_PATTERN = re.compile(r"%((?:\\.|[^\\%_])+)%", re.DOTALL)
 
 
-def substring_warning(where: str) -> str | None:
+def substring_warning(where: str | WhereText) -> str | None:
     """Say which terms a condition matches inside longer values, or None when it has none.
 
     Args:
@@ -185,9 +183,8 @@ def substring_warning(where: str) -> str | None:
         The warning naming each term of an ``ILIKE '%term%'``, or None when there is
         no such predicate or the condition cannot be read.
     """
-    try:
-        tree = sqlglot.parse_one(where, read="clickhouse")
-    except SqlglotError, RecursionError:
+    tree = WhereText.of(where).tree
+    if tree is None:
         return None
     terms: dict[str, None] = {}
     for node in tree.find_all(exp.ILike):
@@ -388,7 +385,9 @@ def preview_settings(guard: DetectionGuardSettings) -> dict[str, float | int | s
     }
 
 
-def refuse_offbox_calls(where: str, *, subject: str = "A rule's detection condition") -> str | None:
+def refuse_offbox_calls(
+    where: str | WhereText, *, subject: str = "A rule's detection condition"
+) -> str | None:
     """Say why a detection condition may not run, or None when every call is fine.
 
     The condition is spliced into the preview's count and into the hunt
@@ -405,17 +404,20 @@ def refuse_offbox_calls(where: str, *, subject: str = "A rule's detection condit
     Returns:
         The refusal message, or None when the condition calls nothing refused.
     """
-    if not where.strip():
+    condition = WhereText.of(where)
+    if not condition.text.strip():
         return None
     try:
-        refuse_calls_outside_the_row(where, subject=subject)
+        refuse_calls_outside_the_row(
+            condition.text, subject=subject, tokens=condition.tokens(subject)
+        )
     except CallNotPermittedError as exc:
         return str(exc)
     return None
 
 
 def refuse_condition_escape(
-    where: str,
+    where: str | WhereText,
     *,
     subject: str = "A rule's detection condition",
     lookup_databases: Collection[str] = (),
@@ -444,17 +446,19 @@ def refuse_condition_escape(
     Returns:
         The refusal message, or None when the condition stays inside its bracket.
     """
+    condition = WhereText.of(where)
+    text = condition.text
     try:
-        tokens = tokenize(where, subject=subject)
+        tokens = condition.tokens(subject)
     except CallNotPermittedError as exc:
         return str(exc)
     for placeholder in (WINDOW_TOKEN, UNSEEN_TOKEN):
-        if placeholder in where:
+        if placeholder in text:
             return f"{subject} may not hold {placeholder}, which the hunt fills in: take it out"
     lookups = tuple(lookup_databases)
     for index, token in enumerate(tokens):
         if token.token_type is TokenType.SELECT:
-            refusal = _lookup_refusal(where, tokens, index, lookups, subject)
+            refusal = _lookup_refusal(text, tokens, index, lookups, subject)
             if refusal is not None:
                 return refusal
     depth = 0
@@ -464,7 +468,7 @@ def refuse_condition_escape(
             and not _in_takes_a_select(tokens, index)
             and in_takes_a_table(tokens, index)
         ):
-            table_db = _lookup_table_database(where, tokens, index)
+            table_db = _lookup_table_database(text, tokens, index)
             if table_db is None or table_db not in lookups:
                 return (
                     f"{subject} may not name a table after IN, which reads its rows: "
@@ -676,7 +680,7 @@ def _lookup_refusal(
 
 
 def refuse_rule_condition(
-    where: str,
+    where: str | WhereText,
     *,
     subject: str = "A rule's detection condition",
     lookup_databases: Collection[str] = (),
@@ -694,10 +698,11 @@ def refuse_rule_condition(
     Returns:
         The first refusal message, or None.
     """
-    if not where.strip():
+    condition = WhereText.of(where)
+    if not condition.text.strip():
         return None
-    return refuse_offbox_calls(where, subject=subject) or refuse_condition_escape(
-        where, subject=subject, lookup_databases=lookup_databases
+    return refuse_offbox_calls(condition, subject=subject) or refuse_condition_escape(
+        condition, subject=subject, lookup_databases=lookup_databases
     )
 
 

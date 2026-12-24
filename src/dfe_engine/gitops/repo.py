@@ -327,13 +327,41 @@ def _directory_blobs(repo: Any, commit: bytes | None, directory: str) -> dict[by
     return {entry.path: entry.sha for entry in tree.items() if stat.S_ISREG(entry.mode)}
 
 
+def _branch_name(ref: bytes) -> str:
+    return ref.removeprefix(b"refs/heads/").decode("utf-8", errors="replace")
+
+
+def _file_name(name: bytes) -> str:
+    return name.decode("utf-8", errors="replace")
+
+
+def _text(blob: Any) -> str:
+    return blob.data.decode("utf-8", errors="replace")
+
+
 def _branch_changes(
-    repo: Any, ref: bytes, head: bytes, tracked: bytes | None, directory: str
+    repo: Any,
+    ref: bytes,
+    head: bytes,
+    tracked: bytes | None,
+    directory: str,
+    holds: Callable[[str, Callable[[], str]], bool] | None = None,
 ) -> list[ReviewBranchFile]:
-    """The files in ``directory`` review branch ``ref`` changes, empty once it is merged."""
+    """The files in ``directory`` review branch ``ref`` changes, empty once it is merged.
+
+    Of those, only the ones *holds* picks. It is asked first, since the walk that finds the
+    merge base costs far more than one file.
+    """
     from dulwich.graph import can_fast_forward, find_merge_base
     from dulwich.objects import ObjectID
 
+    files = {
+        name: blob
+        for name, blob in _directory_blobs(repo, head, directory).items()
+        if holds is None or holds(_file_name(name), lambda blob=blob: _text(repo[blob]))
+    }
+    if not files:
+        return []
     base: bytes | None = None
     if tracked is not None:
         try:
@@ -343,21 +371,18 @@ def _branch_changes(
         except KeyError:
             bases = []
         base = bases[0] if bases else None
-    branch = ref.removeprefix(b"refs/heads/").decode()
     before = _directory_blobs(repo, base, directory)
     changed = []
-    for name, blob in sorted(_directory_blobs(repo, head, directory).items()):
+    for name, blob in sorted(files.items()):
         if before.get(name) == blob:
             continue
         prior = before.get(name)
         changed.append(
             ReviewBranchFile(
-                branch=branch,
-                name=name.decode(),
-                content=repo[blob].data.decode("utf-8", errors="replace"),
-                base_content=None
-                if prior is None
-                else repo[prior].data.decode("utf-8", errors="replace"),
+                branch=_branch_name(ref),
+                name=_file_name(name),
+                content=_text(repo[blob]),
+                base_content=None if prior is None else _text(repo[prior]),
             )
         )
     return changed
@@ -533,6 +558,8 @@ class GitopsRepo:
         *,
         bound: Literal["read", "write"] = "write",
         fetch: bool = True,
+        only: Callable[[str], bool] | None = None,
+        holds: Callable[[str, Callable[[], str]], bool] | None = None,
     ) -> list[ReviewBranchFile]:
         """Each file directly in ``directory`` that a review branch not yet merged changes.
 
@@ -549,6 +576,9 @@ class GitopsRepo:
                 carries on without the answer.
             fetch: False reads the branches this clone already holds and never
                 reaches the forge, for a caller an anonymous request can drive.
+            only: Picks the branches to read by name. None reads every one.
+            holds: Picks the files to list by name and a call that reads one. A branch with
+                none is never compared with the tracked branch, which walks their history.
 
         Returns:
             The changed files, by branch and then name.
@@ -580,8 +610,8 @@ class GitopsRepo:
         found: list[ReviewBranchFile] = []
         with Repo(str(self._path)) as repo:
             for ref, head in sorted(refs.items()):
-                if ref.startswith(_REVIEW_REF_PREFIX):
-                    found += _branch_changes(repo, ref, head, tracked, directory)
+                if ref.startswith(_REVIEW_REF_PREFIX) and (only is None or only(_branch_name(ref))):
+                    found += _branch_changes(repo, ref, head, tracked, directory, holds)
         return found
 
     def _authed_url(self) -> str:

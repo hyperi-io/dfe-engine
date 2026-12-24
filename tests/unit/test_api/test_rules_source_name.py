@@ -285,6 +285,12 @@ def test_a_where_on_a_hyphenated_label_reads_that_table(client, admin_headers):
     [
         pytest.param("never-registered", _EVENTS_SQL, "not a registered source", id="unregistered"),
         pytest.param("events", _KEPT_SQL, "the SQL reads dfe.main", id="FROM reads another table"),
+        pytest.param(
+            "events",
+            f"SELECT * FROM ({_KEPT_SQL}) LIMIT 10",
+            "the SQL reads dfe.main",
+            id="a wrapped search reads another table",
+        ),
     ],
 )
 def test_a_search_naming_a_source_is_checked_as_a_create_is(

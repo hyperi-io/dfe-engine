@@ -16,15 +16,20 @@ endpoints already use.
 from __future__ import annotations
 
 import pytest
+from common.hunt_files import plant_hunt
+from dulwich import graph, porcelain
 
-from dfe_engine.api.deps import _registries
+from dfe_engine.api.deps import _registries, get_hunt_config_registry, get_rule_registry
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.gitcrud.log import read_log
+from dfe_engine.gitops import repo as repo_module
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.hunts.deploy_repo import DeployRepoStore
 from dfe_engine.hunts.hunt_config_registry import HuntConfigRegistry
 from dfe_engine.hunts.rule_registry import RuleRegistry
+from tests.support.held_callers import caller_in_group, define_role
+from tests.support.unreadable_yaml import UNREADABLE
 
 pytestmark = pytest.mark.usefixtures("customer_orgs")
 
@@ -262,3 +267,228 @@ class TestProductionTeamWritesReportReview:
         assert resp.headers["X-DFE-Review-Required"] == "true"
         assert "X-DFE-PR-Url" not in resp.headers
         assert deploy_repo.head_revision() == main_before
+
+
+_FROM_SEARCH = "/api/v1/rules/from-hyperdx"
+
+
+def _search(start: int = 1, where: str = "severity = 'high'") -> dict:
+    """The body a Search view sends, whose time window moves with every try."""
+    sql = (
+        f"SELECT _timestamp,_json FROM dfe.events WHERE (_timestamp >= "
+        f"fromUnixTimestamp64Milli({start}) AND _timestamp <= "
+        f"fromUnixTimestamp64Milli({start + 9})) AND ({where}) ORDER BY _timestamp DESC LIMIT 200"
+    )
+    return {"raw_sql": sql, "saved_search_name": "Slow Search"}
+
+
+@pytest.mark.usefixtures("rule_sources")
+class TestARepeatedCreateFromSearchUnderReview:
+    """In production+team the first create's rule waits on a review branch, never on main."""
+
+    @staticmethod
+    def _create(client, headers, body):
+        resp = client.post(_FROM_SEARCH, json=body, headers=headers)
+        assert resp.status_code == 201, resp.text
+        return resp
+
+    @pytest.mark.parametrize("forge", [None, _RecordingForge()], ids=["no_forge", "forge"])
+    def test_a_repeat_opens_no_second_review(self, client, admin_headers, deploy_repo, forge):
+        _rebind(deploy_repo, environment="production", mode="team", forge=forge)
+        first = self._create(client, admin_headers, _search())
+        [change] = deploy_repo.repo.review_branch_files("config/rules")
+
+        for start in (2, 3):
+            again = self._create(client, admin_headers, _search(start))
+            assert again.json()["id"] == first.json()["id"] == "slow-search"
+            assert again.headers["X-DFE-Review-Required"] == "true"
+            assert again.json()["warnings"][-1] == (
+                f"A rule for this search is already waiting for review (branch {change.branch}), "
+                "so no new one was made. Its alert volume was not measured again."
+            )
+
+        assert deploy_repo.repo.review_branch_files("config/rules") == [change]
+        if forge is not None:
+            assert [call["head"] for call in forge.calls] == [change.branch]
+
+    def test_another_replica_finds_the_waiting_rule(
+        self, client, admin_headers, deploy_repo, tmp_path
+    ):
+        remote = tmp_path / "remote.git"
+        porcelain.init(str(remote), bare=True).close()
+        seed = str(deploy_repo.repo_path)
+        porcelain.push(seed, str(remote), porcelain.active_branch(seed) + b":refs/heads/main")
+        first, second = (
+            GitCrud(
+                GitopsRepo(local_path=str(tmp_path / name), repo_url=str(remote), push=True),
+                default_registry(),
+            )
+            for name in ("a", "b")
+        )
+        _rebind(first, environment="production", mode="team", forge=_RecordingForge())
+        self._create(client, admin_headers, _search())
+        forge = _RecordingForge()
+        _rebind(second, environment="production", mode="team", forge=forge)
+
+        again = self._create(client, admin_headers, _search(2))
+
+        assert again.json()["id"] == "slow-search"
+        assert forge.calls == []
+
+    def test_a_different_search_takes_the_next_id(self, client, admin_headers, deploy_repo):
+        _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
+        wheres = ("severity = 'high'", "severity = 'low'")
+
+        made, again = (
+            [
+                self._create(client, admin_headers, _search(start, where)).json()["id"]
+                for where in wheres
+            ]
+            for start in (1, 2)
+        )
+
+        assert made == again == ["slow-search", "slow-search-2"]
+
+    @pytest.mark.parametrize("text", [*UNREADABLE.values(), "where_clause: [1]\n", ""])
+    @pytest.mark.parametrize(
+        ("of", "made"), [("slow-search", "slow-search-2"), ("other", "slow-search")]
+    )
+    def test_a_branch_file_that_is_no_rule_only_takes_its_id(
+        self, client, admin_headers, deploy_repo, text, of, made
+    ):
+        _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
+        deploy_repo.repo.publish(
+            {f"config/rules/{of}.yaml": text}, "r", branch=f"dfe/rule/rules-{of}/1"
+        )
+
+        assert self._create(client, admin_headers, _search()).json()["id"] == made
+
+    def test_only_a_branch_named_for_this_search_is_read(
+        self, client, admin_headers, deploy_repo, monkeypatch
+    ):
+        _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
+        for name in ("Slow Search", "Slow Search 7", "Slow", "Slow Searches"):
+            self._create(client, admin_headers, {**_search(), "saved_search_name": name})
+        read = []
+        compare = repo_module._branch_changes
+        monkeypatch.setattr(
+            repo_module,
+            "_branch_changes",
+            lambda repo, ref, *rest: read.append(ref.split(b"/")[4]) or compare(repo, ref, *rest),
+        )
+
+        assert self._create(client, admin_headers, _search(2)).json()["id"] == "slow-search"
+        assert sorted(read) == [b"rules-slow-search", b"rules-slow-search-7"]
+
+    def test_only_the_branch_that_holds_this_search_has_its_history_walked(
+        self, client, admin_headers, deploy_repo, monkeypatch
+    ):
+        """The walk is the slow part, and rules made from unnamed searches all share one name."""
+        _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
+        for number in range(3):
+            self._create(client, admin_headers, _search(where=f"a = {number}"))
+        walked = []
+        find = graph.find_merge_base
+        monkeypatch.setattr(
+            graph, "find_merge_base", lambda repo, ids: walked.append(ids[0]) or find(repo, ids)
+        )
+
+        made = [
+            self._create(client, admin_headers, _search(2, f"a = {number}")).json()["id"]
+            for number in (3, 1)
+        ]
+
+        assert made == ["slow-search-4", "slow-search-2"]
+        assert len(walked) == 1
+
+    def test_a_rule_whose_branch_name_reads_the_same_is_not_the_repeat(
+        self, client, admin_headers, deploy_repo
+    ):
+        """A branch name drops a trailing dash, so both rules' branches are named alike."""
+        _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
+        named = {
+            "name": "slow-search-",
+            "display_name": "Slow Search",
+            "source": "events",
+            "where_clause": "(severity = 'high')",
+        }
+        assert client.post("/api/v1/rules", json=named, headers=admin_headers).status_code == 201
+        [change] = deploy_repo.repo.review_branch_files("config/rules")
+        assert change.branch.startswith("dfe/rule/rules-slow-search/")
+
+        assert self._create(client, admin_headers, _search(2)).json()["id"] == "slow-search-2"
+
+    @pytest.mark.parametrize(
+        ("hunt_name", "hunt_on_main", "made"),
+        [
+            pytest.param(None, None, "slow-search", id="no hunt"),
+            pytest.param("nightly", None, "slow-search-2", id="hunt not on main"),
+            pytest.param("nightly", {"theirs": ["t-theirs"]}, "slow-search-2", id="another org's"),
+            pytest.param("nightly", {"ours": ["t-ours"]}, "slow-search", id="its own"),
+        ],
+    )
+    def test_a_held_caller_is_told_of_a_waiting_rule_only_under_a_hunt_it_sees(
+        self, app, api_settings, client, admin_headers, deploy_repo, hunt_name, hunt_on_main, made
+    ):
+        for org in ("ours", "theirs"):
+            app.state.org_registry.create(org, org_ids=[f"t-{org}"])
+        define_role(app, "org_author", ["rule:*"], scoped=True)
+        held = caller_in_group(app, api_settings, "author", roles=["org_author"], org_ids=["ours"])
+        if hunt_on_main:
+            _rebind(deploy_repo, environment="dev", mode="solo")
+            plant_hunt(
+                get_hunt_config_registry(),
+                "nightly",
+                ["another"],
+                source="dfe.events",
+                customers=hunt_on_main,
+            )
+        _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
+        self._create(client, admin_headers, {**_search(), "hunt_name": hunt_name})
+        [change] = deploy_repo.repo.review_branch_files("config/rules")
+
+        answer = self._create(held, None, {**_search(2), "hunt_name": hunt_name})
+
+        assert answer.json()["id"] == made
+        assert (change.branch in answer.text) is (made == "slow-search")
+
+    def test_a_merged_rule_answers_as_stored(self, client, admin_headers, deploy_repo):
+        """A squash merge puts the rule on main and leaves the review branch behind."""
+        _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
+        self._create(client, admin_headers, _search())
+        _rebind(deploy_repo, environment="dev", mode="solo")
+        self._create(client, admin_headers, _search())
+        _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
+
+        again = self._create(client, admin_headers, _search(2))
+
+        assert again.json()["id"] == "slow-search"
+        assert "X-DFE-Review-Required" not in again.headers
+        assert "already saved" in again.json()["warnings"][-1]
+
+        rules = get_rule_registry()
+        edited = rules.get("slow-search").model_copy(update={"severity": "low"})
+        _rebind(deploy_repo, environment="dev", mode="solo")
+        get_rule_registry().save(edited)
+        _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
+
+        # What the merged branch held is no longer the rule.
+        assert self._create(client, admin_headers, _search(3)).json()["id"] == "slow-search-2"
+
+    def test_an_edit_waiting_for_review_is_not_the_rule(self, client, admin_headers, deploy_repo):
+        _rebind(deploy_repo, environment="dev", mode="solo")
+        self._create(client, admin_headers, _search())
+        _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
+        edit = client.put(
+            "/api/v1/rules/slow-search",
+            json={
+                "severity": "medium",
+                "user_sql": "SELECT * FROM dfe.events WHERE (severity = 'low')",
+            },
+            headers=admin_headers,
+        )
+        assert edit.headers["X-DFE-Review-Required"] == "true"
+
+        made = self._create(client, admin_headers, _search(where="severity = 'low'"))
+
+        assert made.json()["id"] == "slow-search-2"

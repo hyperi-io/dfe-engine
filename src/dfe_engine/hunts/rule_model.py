@@ -85,6 +85,19 @@ Severity = Annotated[str, AfterValidator(validate_severity)]
 """A severity on a request model, so a bad one is a 422 on the field and not a failure deeper in."""
 
 
+class RuleText(BaseModel):
+    """A request whose fields a rule file stores."""
+
+    @field_validator("*")
+    @classmethod
+    def _yaml_holds_it(cls, value: Any) -> Any:
+        """Refuse U+0085 in any field, nested ones too. The YAML writer reads it back as a line break."""
+        text = value.model_dump_json() if isinstance(value, BaseModel) else value
+        if isinstance(text, str) and "\x85" in text:
+            raise ValueError("may not hold the character U+0085 (next line)")
+        return value
+
+
 def _hunt_profile() -> ProfileConfig:
     """The CEL profile a rule's filter is held to: regex allowed, iteration and time refused.
 
@@ -267,6 +280,7 @@ class Rule(BaseModel):
         rule_id: str,
         rewriter: RuleRewriter | None = None,
         columns_of: ColumnLookup | None = None,
+        parsed: ParsedRule | None = None,
     ) -> Rule:
         """Create a Rule from a RuleCreate input.
 
@@ -282,6 +296,8 @@ class Rule(BaseModel):
             columns_of: Reads the source table's columns, so a CEL name the table
                 has no column for reads from ``_json``. Without it, or with no
                 qualified source table, every CEL name is read as a column.
+            parsed: ``create.user_sql`` as the rewriter read it, where the caller
+                already has it.
 
         Returns:
             Rule instance ready for storage.
@@ -290,7 +306,8 @@ class Rule(BaseModel):
             ExpressionError: If cel_filter is invalid CEL or violates DFE profile.
             TranspileError: If cel_filter cannot be transpiled to SQL.
         """
-        parsed = create.parse(rewriter)
+        if parsed is None:
+            parsed = create.parse(rewriter)
         where_clause = parsed.where_clause
         warnings = list(parsed.warnings)
 
