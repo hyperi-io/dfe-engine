@@ -37,11 +37,7 @@ from scalo.rules import RuleSet as ScaloRuleSet
 
 from dfe_engine.ingest.models import ALIASES_TABLE, IngestRules
 from dfe_engine.orgs.tenancy import Tenancy, UnknownOrgError, default_tenant_id
-from dfe_engine.schema.schema_builder_v2 import (
-    SchemaBuildError,
-    SchemaBuilderV2,
-    forget_column_builds,
-)
+from dfe_engine.schema.schema_builder_v2 import SchemaBuilderV2
 from dfe_engine.schema.schema_loader import SchemaLoadError
 from dfe_engine.services.routing_models import (
     BUS_DESTINATION,
@@ -52,7 +48,6 @@ from dfe_engine.services.routing_models import (
     DestinationsConfig,
     LoaderExternalTopic,
     LoaderRoutingConfig,
-    LoaderTableColumn,
     MatchOp,
     ReceiverRoutingConfig,
     Rule,
@@ -807,8 +802,8 @@ def compile_loader_routing(
 
     Dormant sources are listed too: their table is deployed, and a parent
     source's transform still writes their rows. A loader that is sent
-    ``table_schemas`` routes only to listed tables, so leaving one out sends its
-    rows to the default table. Disabled sources are left out.
+    ``table_schema_versions``, empty or not, routes only to listed tables, so leaving
+    one out sends its rows to the default table. Disabled sources are left out.
 
     ``default_org_id`` is the tenant a record naming no org takes, the same value
     the receiver and fetcher are compiled with, so a record no first hop stamped
@@ -825,10 +820,8 @@ def compile_loader_routing(
     change, and its reload re-reads the table, so the new columns fill from the next
     record rather than once the cached schema expires.
 
-    ``table_schemas`` maps each deployed source's table to the columns its deployed
-    version's CREATE TABLE declares, built the way the deploy builds them and with no
-    ClickHouse read. The loader writes to the table from the first record instead of
-    waiting on its own read of it, and ClickHouse's answer replaces these columns.
+    The loader reads each listed table's columns from ClickHouse. Only names go in the
+    overlay, which is rendered into one ConfigMap with a 1 MiB cap.
 
     Args:
         registry: Where the Source definitions are read from.
@@ -848,7 +841,6 @@ def compile_loader_routing(
     )
     source_to_table: dict[str, str] = {}
     schema_versions: dict[str, str] = {}
-    table_schemas: dict[str, list[LoaderTableColumn]] = {}
     external: list[LoaderExternalTopic] = []
     for source in registry.get_all_sources(states=("active", "dormant")):
         source_to_table[source.source] = source.table_name
@@ -856,26 +848,19 @@ def compile_loader_routing(
             schema_versions[source.table_name] = _loader_schema_version(
                 source, source.deployed_version, builder
             )
-            columns = _loader_table_columns(source, source.deployed_version, builder)
-            if columns:
-                table_schemas[source.table_name] = columns
         if source.state != "active":
             continue
         entry = _external_topic(source, tenancy)
         if entry is not None:
             external.append(entry)
 
-    forget_column_builds(keep=source_to_table)
     config = LoaderRoutingConfig(
         default_db=db,
         default_org_id=default_tenant_id(tenancy),
         source_to_table=source_to_table,
+        # Present even when empty: the loader reads an absent key as a hand-written config.
+        table_schema_versions=schema_versions,
     )
-    # Each is set only when non-empty, so a block with nothing to carry is unchanged.
-    if schema_versions:
-        config.table_schema_versions = schema_versions
-    if table_schemas:
-        config.table_schemas = table_schemas
     if external:
         config.external_topics = external
     return config
@@ -902,37 +887,6 @@ def _loader_schema_version(source: Source, deployed: str, builder: SchemaBuilder
         )
         return deployed
     return "+".join(part for part in parts if part)
-
-
-def _loader_table_columns(
-    source: Source, deployed: str, builder: SchemaBuilderV2
-) -> list[LoaderTableColumn]:
-    """The columns a deployed source's table was created with, empty when they cannot be built.
-
-    A version with no schema files builds no table. One whose schemas do not build is
-    left out with a warning, and the loader reads that table from ClickHouse instead.
-    """
-    from dfe_engine.source.type_registry import TypeRegistryError
-
-    if not SchemaBuilderV2.version_snapshot_has_schema_files(source.versions[deployed]):
-        return []
-    try:
-        shapes = builder.table_columns_for_source_version(source, source_version=deployed)
-    except (SchemaBuildError, SchemaLoadError, TypeRegistryError) as exc:
-        logger.warning(
-            f"Source {source.source!r} does not build its columns ({exc}) - the loader "
-            f"reads its table from ClickHouse"
-        )
-        return []
-    # Set only when present, so an emitted column carries no null.
-    return [
-        LoaderTableColumn(
-            name=name,
-            type=ch_type,
-            **{key: value for key, value in (("default_kind", kind), ("comment", note)) if value},
-        )
-        for name, ch_type, kind, note in shapes
-    ]
 
 
 def _external_topic(source: Source, tenancy: Tenancy | None) -> LoaderExternalTopic | None:

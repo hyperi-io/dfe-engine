@@ -330,15 +330,6 @@ def _resolve_profile_yaml_path(
     return _profile_yaml_path(_resolve_profiles_dir(), stem, profile_name)
 
 
-def profile_schema_path(profile_name: str) -> Path:
-    """The file :meth:`SchemaLoader.load_profile` reads for *profile_name*.
-
-    Raises:
-        SchemaLoadError: The ref is empty or resolves outside the schemas tree.
-    """
-    return _resolve_profile_yaml_path(profile_name, None)
-
-
 def current_profile_version(profile_name: str) -> str:
     """The ``current`` marker of a common-header profile, from the dfe-schemas tree the engine loads.
 
