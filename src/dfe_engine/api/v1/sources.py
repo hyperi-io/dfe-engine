@@ -482,10 +482,12 @@ def _gate_program_write(
     user: Any,
     source: str,
     engine: str | None,
-    held: SourceTransform | None,
+    edited: SourceVersion | None,
     written: list[TransformProgram],
 ) -> bool:
     """Hold a write that changes a source's programs to what the app file endpoint asks.
+
+    *edited* is the working version the write replaces, None for a new source.
 
     Returns:
         Whether a protected var changes, on the caller's override.
@@ -495,6 +497,7 @@ def _gate_program_write(
         ProblemError: 400 ``invalid_transform``, 403 ``protected_var`` or
             ``policy_violation``, or 413 for a file over the object cap.
     """
+    held = edited.transform if edited else None
     stored = _programs_of(held)
     same_engine = held is None or held.engine == engine
     if written == stored and (same_engine or not written):
@@ -506,10 +509,11 @@ def _gate_program_write(
             continue
         if app and app.program_set:
             checked_program(request, app.program_set, program.content)
-    protected = enforce_programs(request, user, engine, source, written)
+    working = None if edited is None else stored if same_engine else []
+    protected = enforce_programs(request, user, engine, source, written, working=working)
     if held and not same_engine and stored:
         # The old engine's instance loses its programs, which is a write to it too.
-        protected |= enforce_programs(request, user, held.engine, source, [])
+        protected |= enforce_programs(request, user, held.engine, source, [], working=stored)
     return protected
 
 
@@ -554,42 +558,52 @@ def reconcile_derived_apps(
     done: list[str] = []
     hints: list[str] = []
     pushed: list[str] = []
+    changes: list[derived.DerivedChange] = []
     try:
         changes = derived.plan(gc, registry, settings, tenancy=request_tenancy(request))
         if follows_review is None and changes:
             head = gc.head_revision()
             follows_review = MergedReview("main", head[:12] if head else "unborn")
         transforms = transform_instances(gc)
-        for change in changes:
-            if change.action == "forget":
-                derived.drop_parked(gc, change.app, user.user_id)
-                done.append(change.describe())
-                continue
-            if change.action == "remove":
-                derived.keep_parked(gc, change, user.user_id)
-                written = remove_overlay(
-                    request, user, change.app, render=False, follows_review=follows_review
-                )
-            else:
-                # No _enforce: compiled from the sources on main, so it commits to main.
-                written = commit_overlay(
-                    request,
-                    user,
-                    change.app,
-                    change.doc or {},
-                    summary=change.summary,
-                    render=False,
-                    follows_review=follows_review,
-                )
-                if written.changed and not written.review_required:
-                    pushed.append(change.app.overlay_name)
-                # A restore held for review keeps its parked copy until the overlay lands.
-                if change.unpark and not written.review_required:
+        cited = follows_review.trailer if follows_review else None
+        with derived.one_commit(gc, changes, user.user_id, cited):
+            for change in changes:
+                if change.action == "forget":
                     derived.drop_parked(gc, change.app, user.user_id)
-            done.append(change.describe())
+                    done.append(change.describe())
+                    continue
+                if change.action == "remove":
+                    derived.keep_parked(gc, change, user.user_id)
+                    written = remove_overlay(
+                        request,
+                        user,
+                        change.app,
+                        render=False,
+                        follows_review=follows_review,
+                    )
+                else:
+                    # No _enforce: compiled from the sources on main, so it commits to main.
+                    written = commit_overlay(
+                        request,
+                        user,
+                        change.app,
+                        change.doc or {},
+                        summary=change.summary,
+                        render=False,
+                        follows_review=follows_review,
+                    )
+                    if written.changed and not written.review_required:
+                        pushed.append(change.app.overlay_name)
+                    # A restore held for review keeps its parked copy until the overlay lands.
+                    if change.unpark and not written.review_required:
+                        derived.drop_parked(gc, change.app, user.user_id)
+                done.append(change.describe())
     except (ProblemError, SharedInstanceConflictError) as exc:
         logger.warning("apps not reconciled with the sources", error=str(exc))
-        # The writes that did land still need their refresh and their config rendered.
+        if derived.moves_an_instance(changes):
+            # One commit, so none of them landed.
+            done, pushed = [], []
+        # A write that did land still needs its refresh and its config rendered.
         refresh_pushed(settings, pushed)
         hints += appconfig.render_and_report(gc, settings)
         return AppsSync(changes=done, error=str(exc), restart_required=_one_per_app(hints))
@@ -600,6 +614,8 @@ def reconcile_derived_apps(
             exc,
             event="apps not reconciled with the sources",
         )
+        if derived.moves_an_instance(changes):
+            done, pushed = [], []
         refresh_pushed(settings, pushed)
         hints += appconfig.render_and_report(gc, settings)
         return AppsSync(changes=done, error=error, restart_required=_one_per_app(hints))
@@ -3679,7 +3695,7 @@ def update_source(
     held = edited.transform
     engine = body.transform.engine if body.transform else held.engine if held else None
     written = programs_after_write(body, edited)
-    protected = _gate_program_write(request, user, name, engine, held, written)
+    protected = _gate_program_write(request, user, name, engine, edited, written)
 
     routing = ReviewRouting()
     try:

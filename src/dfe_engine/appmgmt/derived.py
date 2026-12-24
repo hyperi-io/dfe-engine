@@ -33,6 +33,9 @@ instance for a source that still exists keeps them in a parked copy the next
 deploy of that instance restores. A deleted source takes its parked copy with it.
 """
 
+import contextlib
+from collections.abc import Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -83,6 +86,38 @@ class DerivedChange:
     def describe(self) -> str:
         """One line for a report: ``dfe-fetcher/okta-audit: deploy instance``."""
         return f"{self.app.service}/{self.app.instance}: {self.summary}"
+
+
+def moves_an_instance(changes: Sequence[DerivedChange]) -> bool:
+    """Whether the plan takes a source off one app and puts it on another."""
+    removed = {change.app.instance for change in changes if change.action == "remove"}
+    return any(
+        change.action in ("deploy", "sync") and change.app.instance in removed for change in changes
+    )
+
+
+def one_commit(
+    gc: GitCrud,
+    changes: Sequence[DerivedChange],
+    actor: str,
+    trailers: Mapping[str, str] | None = None,
+) -> AbstractContextManager[None]:
+    """Land a move's writes together, so a failure part way leaves every overlay as it was.
+
+    Half a move leaves both apps running a source, or neither. Any other plan keeps one
+    commit per write.
+    """
+    if not moves_an_instance(changes):
+        return contextlib.nullcontext()
+    context = CommitContext(
+        ctype="cfg",
+        scope="apps",
+        summary="sync apps with the sources",
+        actor=actor,
+        role="helmvars:write",
+        trailers_extra=dict(trailers or {}),
+    )
+    return gc.batch(build_message(context))
 
 
 def plan(
@@ -165,24 +200,27 @@ def reconcile(
     same commit shape the API makes, signed by the engine rather than a user.
     """
     done: list[str] = []
-    for change in plan(gc, registry, settings, tenancy=tenancy):
-        message = _message(change.app, change.summary, actor)
-        name = change.app.overlay_name
-        if change.action == "forget":
-            drop_parked(gc, change.app, actor)
-        elif change.action == "remove":
-            keep_parked(gc, change, actor)
-            gc.delete(instances.HELMVARS_CLASS, name, actor, message=message)
-        else:
-            try:
-                gc.put(instances.HELMVARS_CLASS, name, change.doc or {}, actor, message=message)
-            except appconfig.SharedInstanceConflictError as exc:
-                # The deploy repo kept the overlay, so the shared container runs as it did.
-                logger.warning("an app overlay was not written", app=name, reason=str(exc))
-                continue
-            if change.unpark:
+    changes = plan(gc, registry, settings, tenancy=tenancy)
+    with one_commit(gc, changes, actor):
+        for change in changes:
+            message = _message(change.app, change.summary, actor)
+            name = change.app.overlay_name
+            if change.action == "forget":
                 drop_parked(gc, change.app, actor)
-        done.append(change.describe())
+            elif change.action == "remove":
+                keep_parked(gc, change, actor)
+                gc.delete(instances.HELMVARS_CLASS, name, actor, message=message)
+            else:
+                doc = change.doc or {}
+                try:
+                    gc.put(instances.HELMVARS_CLASS, name, doc, actor, message=message)
+                except appconfig.SharedInstanceConflictError as exc:
+                    # The deploy repo kept the overlay, so the shared container runs as it did.
+                    logger.warning("an app overlay was not written", app=name, reason=str(exc))
+                    continue
+                if change.unpark:
+                    drop_parked(gc, change.app, actor)
+            done.append(change.describe())
     return done
 
 

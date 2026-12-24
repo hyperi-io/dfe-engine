@@ -925,7 +925,9 @@ def _overlay(gc: GitCrud, app: AppInstance) -> dict:
         ) from None
 
 
-def _enforce(request: Request, user: Any, name: str, doc: dict) -> bool:
+def _enforce(
+    request: Request, user: Any, name: str, doc: dict, *, stored: dict | None = None
+) -> bool:
     """Gate every leaf the write adds, changes or drops, and say if any is protected.
 
     This layer writes whole documents rather than one dot-path at a time, so the
@@ -937,11 +939,14 @@ def _enforce(request: Request, user: Any, name: str, doc: dict) -> bool:
     overlay already carrying one still takes the write that repairs it. The
     protected-var gate compares against the stored overlay the same way: a locked
     leaf the write keeps needs no override, and one a smaller parent map drops does.
+    *stored* replaces the overlay as what the write is compared with, for programs a
+    source's working version holds and no deploy has rendered.
     """
-    try:
-        stored = _gitcrud(request).get(_CLASS, name)
-    except ResourceNotFoundError:
-        stored = {}
+    if stored is None:
+        try:
+            stored = _gitcrud(request).get(_CLASS, name)
+        except ResourceNotFoundError:
+            stored = {}
     try:
         validate_result(stored, doc, keda_by_default=scaling.keda_by_default(_CLASS, name))
     except CommitPolicyError as exc:
@@ -1829,8 +1834,13 @@ def enforce_programs(
     engine: str | None,
     source: str,
     programs: Sequence[TransformProgram],
+    *,
+    working: Sequence[TransformProgram] | None,
 ) -> bool:
     """Hold a source write's programs to the protected vars of the instance that would run them.
+
+    The write changes what differs from *working*, the programs the source's working
+    version holds for this instance. None, for a new source, compares with the overlay.
 
     Returns:
         Whether a protected var changes, on the caller's override.
@@ -1850,8 +1860,12 @@ def enforce_programs(
         doc = instances.read_overlay(gc, instance)
     except ResourceNotFoundError:
         doc = {}
+    stored = None
+    if working is not None:
+        stored = copy.deepcopy(doc)
+        _put_programs(stored, app.program_set, working)
     _put_programs(doc, app.program_set, programs)
-    return _enforce(request, user, instance.overlay_name, doc)
+    return _enforce(request, user, instance.overlay_name, doc, stored=stored)
 
 
 def checked_program(request: Request, fs, content: str) -> ValidationResult:
@@ -1892,7 +1906,9 @@ def _commit_files(
     if_match: str | None,
 ) -> WriteResult:
     """Write a changed file set where it is kept: the overlay, or the source for programs."""
-    protected = _enforce(request, user, app.overlay_name, doc)
+    # Programs are compared with the working version they replace, not the deployed overlay.
+    working = _file_doc(request, app, fs) if _carries_programs(app, fs) else None
+    protected = _enforce(request, user, app.overlay_name, doc, stored=working)
     if not _carries_programs(app, fs):
         return commit_overlay(
             request, user, app, doc, summary=summary, protected=protected, if_match=if_match

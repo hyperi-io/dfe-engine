@@ -15,8 +15,10 @@ import json
 import pytest
 
 from dfe_engine.api.deps import _registries
+from dfe_engine.appmgmt import derived
 from dfe_engine.gitcrud.engine import get_path
 from dfe_engine.governance.policies import PolicyStore
+from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.source import catalogue as source_catalogue
 from dfe_engine.source.catalogue import load_source_catalogue
 from tests.support.held_callers import caller_in_group
@@ -30,6 +32,9 @@ FILES = f"{APP}/files/transforms"
 OVERLAY = f"dfe-transform-vrl-{SOURCE}-values"
 FIRST = {"name": "000_parse.vrl", "content": ".a = 1\n"}
 SECOND = {"name": "000_parse.vrl", "content": ".a = 2\n"}
+# A trailing space keeps a body out of block style, so it compares as it was stored.
+PLAIN_A = {"name": "000_parse.vrl", "content": ".a = 1 \n"}
+PLAIN_B = {"name": "000_parse.vrl", "content": ".a = 2 \n"}
 
 
 def _body(programs: list[dict] | None = None, **extra) -> dict:
@@ -488,6 +493,106 @@ class TestAProtectedProgramSet:
         resp = _edit(client, writer, _body(description="x"))
 
         assert resp.status_code == 200, resp.text
+
+    @pytest.mark.parametrize(
+        ("write", "override", "status", "stored"),
+        [
+            pytest.param("source", False, 403, [PLAIN_B], id="source-put-back"),
+            pytest.param("source", True, 200, [PLAIN_A], id="source-put-back-override"),
+            pytest.param("file", False, 403, [PLAIN_B], id="file-put-back"),
+            pytest.param("file", True, 200, [PLAIN_A], id="file-put-back-override"),
+            pytest.param("engine", False, 403, [PLAIN_B], id="engine-change"),
+            pytest.param("engine", True, 200, [], id="engine-change-override"),
+        ],
+    )
+    def test_a_write_is_compared_with_the_working_version(
+        self,
+        client,
+        app,
+        admin_headers,
+        tmp_path,
+        writer,
+        write,
+        override,
+        status,
+        stored,
+    ):
+        """Deployed holds one program, the working version another an override stored."""
+        app.state.policy_store = PolicyStore(_wire(app, tmp_path))
+        _create(client, admin_headers, [PLAIN_A])
+        _deploy(client, admin_headers, "1.0.0")
+        self._lock(client, admin_headers)
+        assert _edit(client, admin_headers, _body([PLAIN_B])).status_code == 200
+        headers = admin_headers if override else writer
+
+        if write == "file":
+            resp = client.put(
+                f"{FILES}/{PLAIN_A['name']}",
+                json={"content": PLAIN_A["content"]},
+                headers=headers,
+            )
+        elif write == "source":
+            resp = _edit(client, headers, _body([PLAIN_A]))
+        else:
+            resp = _edit(client, headers, _body() | {"transform": {"engine": "vector"}})
+
+        assert resp.status_code == status, resp.text
+        assert override or resp.json()["code"] == "protected_var"
+        assert _stored() == stored
+
+
+def _overlays(gc) -> set[str]:
+    return {name for name in gc.list("helmvars") if name.startswith("dfe-transform-")}
+
+
+@pytest.mark.parametrize("through", ["route", "startup"])
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [pytest.param("vrl", "vector", id="to-vector"), pytest.param("vector", "vrl", id="to-vrl")],
+)
+def test_an_engine_change_lands_whole_or_not_at_all(
+    client, app, admin_headers, tmp_path, monkeypatch, old, new, through
+):
+    gc = _wire(app, tmp_path)
+    client.post(SOURCES, json=_body() | {"transform": {"engine": old}}, headers=admin_headers)
+    _deploy(client, admin_headers, "1.0.0")
+    _edit(client, admin_headers, _body() | {"transform": {"engine": new}})
+    _registries["source"].set_deployed_version(SOURCE, "2.0.0")
+    head = gc.head_revision()
+    # The vector overlay is the second one written in either direction.
+    broken = f"dfe-transform-vector-{SOURCE}-values"
+
+    def _failing(real):
+        def write(cls_name, name, *args, **kwargs):
+            if name == broken:
+                raise OSError("disk full")
+            return real(cls_name, name, *args, **kwargs)
+
+        return write
+
+    with monkeypatch.context() as fault:
+        fault.setattr(gc, "put", _failing(gc.put))
+        fault.setattr(gc, "delete", _failing(gc.delete))
+        if through == "route":
+            failed = client.post(f"{SOURCES}/reconcile-apps", headers=admin_headers)
+            assert failed.status_code == 502, failed.text
+            assert failed.json()["changes"] == [], failed.text
+        else:
+            with pytest.raises(OSError, match="disk full"):
+                derived.reconcile(
+                    gc,
+                    _registries["source"],
+                    app.state.settings,
+                    tenancy=Tenancy.read(app.state.org_registry),
+                )
+
+    assert gc.head_revision() == head
+    assert _overlays(gc) == {f"dfe-transform-{old}-{SOURCE}-values"}
+
+    retried = client.post(f"{SOURCES}/reconcile-apps", headers=admin_headers)
+
+    assert retried.status_code == 200, retried.text
+    assert _overlays(gc) == {f"dfe-transform-{new}-{SOURCE}-values"}
 
 
 @pytest.mark.parametrize(
