@@ -325,8 +325,12 @@ class TestProductionTeamWritesReportReview:
             pytest.param(SecretsError, None, ["b"], id="backend-refuses-one"),
             pytest.param(OSError, None, ["b"], id="disk-refuses-one"),
             pytest.param("list", None, ["a", "b", "c"], id="cannot-list"),
-            pytest.param(None, "alerts: [\n", ["a", "b", "c"], id="other-hunt-unparsable"),
-            pytest.param(None, "- a\n", [], id="other-hunt-a-list"),
+            pytest.param(None, b"alerts: [\n", ["a", "b", "c"], id="other-hunt-unparsable"),
+            pytest.param(None, b"- a\n", ["a", "b", "c"], id="other-hunt-a-list"),
+            pytest.param(None, b"just text\n", ["a", "b", "c"], id="other-hunt-a-string"),
+            pytest.param(None, b"a: \xff\xfe\n", ["a", "b", "c"], id="other-hunt-not-utf8"),
+            pytest.param(None, b"a: 2026-13-45\n", ["a", "b", "c"], id="other-hunt-bad-date"),
+            pytest.param(None, b"a: !!int x\n", ["a", "b", "c"], id="other-hunt-bad-int"),
         ],
     )
     def test_a_clean_up_that_fails_does_not_fail_the_delete(
@@ -351,9 +355,7 @@ class TestProductionTeamWritesReportReview:
             "hunts", "gone", {**_HUNT, "alerts": {"destinations": ["a", "b", "c"]}}, "x"
         )
         if other is not None:
-            (deploy_repo.repo_path / "config" / "hunts" / "other.yaml").write_text(
-                other, encoding="utf-8"
-            )
+            (deploy_repo.repo_path / "config" / "hunts" / "other.yaml").write_bytes(other)
         _rebind(deploy_repo, environment="dev", mode="team", forge=_RecordingForge())
 
         resp = client.delete("/api/v1/hunts/gone", headers=admin_headers)

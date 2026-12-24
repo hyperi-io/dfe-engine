@@ -96,9 +96,14 @@ def strip_identity_fields_from_yaml(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def alert_destination_names_from_config(config: dict[str, Any]) -> list[str]:
-    """Named alert destinations referenced in hunt YAML ``alerts.destinations``."""
-    # A hand-edited file can hold a list, which the runner refuses to load.
-    alerts = config.get("alerts") if isinstance(config, dict) else None
+    """Named alert destinations referenced in hunt YAML ``alerts.destinations``.
+
+    Raises:
+        ValueError: The file is not a mapping, so what it names is unknown.
+    """
+    if not isinstance(config, dict):
+        raise ValueError("the hunt file is not a YAML mapping")
+    alerts = config.get("alerts")
     if not isinstance(alerts, dict):
         return []
     destinations = alerts.get("destinations", [])

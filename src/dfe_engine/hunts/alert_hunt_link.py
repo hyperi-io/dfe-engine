@@ -10,7 +10,7 @@ from scalo.secrets import SecretsError
 from dfe_engine.hunts.hunt_config_registry import (
     HuntConfigRegistry,
 )
-from dfe_engine.yaml_utils import YAMLError
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS
 
 if TYPE_CHECKING:
     from dfe_engine.gitcrud.routing import WriteOutcome
@@ -66,7 +66,7 @@ def delete_destinations_owned_by_hunt(
     Returns:
         The names left for the operator to remove.
     """
-    failures = (SecretsError, OSError, YAMLError)
+    failures = (SecretsError, OSError, *STORED_YAML_ERRORS)
     left: list[str] = []
     failed: list[str] = []
     errors: set[str] = set()

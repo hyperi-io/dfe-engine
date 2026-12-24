@@ -76,6 +76,9 @@ def _rt() -> YAML:
     return inst
 
 
+STORED_YAML_ERRORS = (YAMLError, ValueError, TypeError)
+"""What loading a hand-edited file raises: a value ruamel can't build raises its own error."""
+
 _MAX_ALIAS_NODES = 100_000
 """Nodes aliases may add to a document beyond the ones it spells out."""
 
