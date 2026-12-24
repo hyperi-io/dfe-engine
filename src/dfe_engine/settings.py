@@ -987,7 +987,7 @@ class KafkaSettings(BaseModel):
         ge=1,
         le=10,
         description=(
-            "Replication factor for each source's _land and _load topics "
+            "Replication factor for the bootstrap topics and each source's _land and _load "
             "(DFE_ENGINE_KAFKA_TOPIC_REPLICATION_FACTOR), used as given when set. Unset "
             "takes the dfe-schemas landing default clamped to the brokers the bus "
             "reports, so a managed broker that refuses fewer than 3 replicas gets 3 "

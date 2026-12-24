@@ -1079,6 +1079,14 @@ def manifest_replication_factor() -> int:
     return int(_topic_policy().defaults["landing"]["replication_factor"])
 
 
+def manifest_topic_shape(name: str, *, tiered_storage: bool) -> tuple[int, dict[str, str]] | None:
+    """The partitions and configs the manifest declares for topic *name*, or None for any other."""
+    for declared in _topic_policy().bootstrap_specs(kafka_tiered_storage=tiered_storage):
+        if declared.name == name:
+            return declared.partitions, dict(declared.config)
+    return None
+
+
 SOURCE_LABEL_FIELD = "_source"
 """The field every producer stamps with the label a record belongs to.
 
