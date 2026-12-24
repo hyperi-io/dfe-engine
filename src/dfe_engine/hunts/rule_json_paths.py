@@ -15,12 +15,11 @@ never a refusal.
 
 from collections.abc import Collection, Sequence
 
-import sqlglot
 from sqlglot import exp
-from sqlglot.errors import SqlglotError
 
 from dfe_engine.clickhouse.quoting import quote_identifier
 from dfe_engine.hunts.hunt_output import tenant_condition
+from dfe_engine.hunts.where_text import WhereText
 from dfe_engine.services.schema.json_promotion_service import JSON_COLUMN
 
 # Rows the path read looks at, so the read is bounded however busy the source is.
@@ -30,7 +29,7 @@ PATH_SAMPLE_ROWS = 10_000
 _NAMED_PATHS = 5
 
 
-def referenced_json_paths(where: str) -> list[str]:
+def referenced_json_paths(where: str | WhereText) -> list[str]:
     """Each distinct ``_json`` path the WHERE reads, in the order it first reads it.
 
     Args:
@@ -39,9 +38,8 @@ def referenced_json_paths(where: str) -> list[str]:
     Returns:
         Dotted paths without the ``_json`` prefix. Empty when the text does not parse.
     """
-    try:
-        tree = sqlglot.parse_one(f"SELECT 1 WHERE {where}", read="clickhouse")
-    except SqlglotError, RecursionError:
+    tree = WhereText.of(where).tree
+    if tree is None:
         return []
     paths: dict[str, None] = {}
     for column in tree.find_all(exp.Column):

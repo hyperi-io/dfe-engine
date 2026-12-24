@@ -267,6 +267,7 @@ class Rule(BaseModel):
         rule_id: str,
         rewriter: RuleRewriter | None = None,
         columns_of: ColumnLookup | None = None,
+        parsed: ParsedRule | None = None,
     ) -> Rule:
         """Create a Rule from a RuleCreate input.
 
@@ -282,6 +283,8 @@ class Rule(BaseModel):
             columns_of: Reads the source table's columns, so a CEL name the table
                 has no column for reads from ``_json``. Without it, or with no
                 qualified source table, every CEL name is read as a column.
+            parsed: ``create.user_sql`` as the rewriter read it, where the caller
+                already has it.
 
         Returns:
             Rule instance ready for storage.
@@ -290,7 +293,8 @@ class Rule(BaseModel):
             ExpressionError: If cel_filter is invalid CEL or violates DFE profile.
             TranspileError: If cel_filter cannot be transpiled to SQL.
         """
-        parsed = create.parse(rewriter)
+        if parsed is None:
+            parsed = create.parse(rewriter)
         where_clause = parsed.where_clause
         warnings = list(parsed.warnings)
 

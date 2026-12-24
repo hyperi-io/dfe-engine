@@ -7,6 +7,7 @@ import types
 
 import pytest
 
+from dfe_engine.hunts import where_text
 from dfe_engine.hunts.rule_creation_service import (
     CostEstimate,
     RuleCreateRequest,
@@ -14,6 +15,7 @@ from dfe_engine.hunts.rule_creation_service import (
     _mask_quoted,
 )
 from dfe_engine.hunts.rule_guard import VolumeBand
+from dfe_engine.hunts.rule_rewriter import RuleRewriter
 from dfe_engine.settings import DetectionGuardSettings, HuntsSettings
 
 
@@ -700,15 +702,18 @@ class _PlanClient:
     def __init__(self, plan_error: Exception | None = None) -> None:
         self.plan_error = plan_error
         self.sent: list[str] = []
+        self.settings: list[dict | None] = []
 
-    def command(self, cmd: str, *args, **kwargs) -> str:
+    def command(self, cmd: str, *args, settings=None, **kwargs) -> str:
         self.sent.append(cmd)
+        self.settings.append(settings)
         if cmd.startswith("EXPLAIN PLAN") and self.plan_error is not None:
             raise self.plan_error
         return ""
 
-    def query(self, *args, **kwargs):
-        return types.SimpleNamespace(result_rows=[(2000, 5)])
+    def query(self, query: str, *args, **kwargs):
+        row = (["a"],) if "distinctJSONPaths" in query else (2000, 5)
+        return types.SimpleNamespace(result_rows=[row])
 
 
 _UNKNOWN_COLUMN = Exception(
@@ -761,3 +766,59 @@ class TestPlanCheck:
 
         [plan] = [c for c in client.sent if c.startswith("EXPLAIN PLAN")]
         assert plan == "EXPLAIN PLAN SELECT 1 FROM `dfe`.`events` WHERE host = 'a'"
+        assert client.settings == [None, {"use_skip_indexes": 0}]
+
+
+class TestOneReadOfTheCondition:
+    """A long condition costs a large share of a second to read, so a request reads it once."""
+
+    @pytest.mark.parametrize(
+        ("fields", "wheres"),
+        [
+            pytest.param({}, ["_json.a = 'x'"], id="search"),
+            pytest.param({"source_type": "raw"}, ["_json.a = 'x'"], id="raw"),
+            pytest.param(
+                {"cel_filter": "b == 'y'"},
+                ["_json.a = 'x'", "(_json.a = 'x') AND (b = 'y')"],
+                id="a CEL filter makes another condition",
+            ),
+        ],
+    )
+    def test_every_check_shares_it(self, monkeypatch, fields, wheres):
+        read: list[str] = []
+        tokenize = where_text.tokenize
+
+        def counted(sql, *, subject):
+            read.append(sql)
+            return tokenize(sql, subject=subject)
+
+        class Rewriter(RuleRewriter):
+            parses = 0
+
+            def parse_user_sql(self, sql):
+                Rewriter.parses += 1
+                return super().parse_user_sql(sql)
+
+        monkeypatch.setattr(where_text, "tokenize", counted)
+        sql = "SELECT * FROM dfe.events WHERE _json.a = 'x'"
+        request = RuleCreateRequest.model_validate(
+            {
+                "name": "Once",
+                "user_sql": sql,
+                "source": "events",
+                "source_type": "hyperdx",
+                **fields,
+            }
+        )
+        service = RuleCreationService(
+            ch_client=_PlanClient(),
+            rewriter=Rewriter(),
+            data_database="dfe",
+            is_source=lambda _name: True,
+        )
+
+        result = service.create_rule(request, "once")
+
+        assert result.sql_errors == []
+        assert Rewriter.parses == 1
+        assert read == [sql, *wheres]

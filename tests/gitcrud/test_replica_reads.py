@@ -22,6 +22,9 @@ from dulwich import porcelain
 from dfe_engine.gitcrud import GitCrud
 from dfe_engine.gitcrud.retention import RetentionUnreadable, desired_days, set_stored, stored_days
 from dfe_engine.gitops.repo import GitopsRepo, read_scope
+from dfe_engine.hunts.deploy_repo import DeployRepoStore
+from dfe_engine.hunts.rule_model import Rule
+from dfe_engine.hunts.rule_registry import RuleRegistry
 from dfe_engine.source.models import Source, SourceMatch, SourceView
 from dfe_engine.source.registry import SourceNotFoundError, SourceRegistry
 
@@ -60,6 +63,26 @@ def _source(name: str = "filebeat") -> Source:
         match=SourceMatch(field="tags.collector.type", value=name),
         views=[SourceView(standard="sigma", taxonomy="linux")],
     )
+
+
+class TestRulesAcrossReplicas:
+    def test_two_replicas_saving_one_rule_id_at_once_leave_one_rule(self, replicas) -> None:
+        """Neither saw the other's rule before it wrote, so both took the same id."""
+        registries = [
+            RuleRegistry(deploy_repo=DeployRepoStore(crud, "rules", environment="dev", mode="solo"))
+            for crud in replicas
+        ]
+        made = [
+            Rule(rule_id="slow-search", name="Slow Search", where_clause="x = 1", created_at=at)
+            for at in ("2026-12-24T00:00:00+00:00", "2026-12-24T00:00:01+00:00")
+        ]
+
+        assert [registry.name_exists("slow-search") for registry in registries] == [False, False]
+        for registry, rule in zip(registries, made, strict=True):
+            registry.save(rule)
+
+        assert [registry.names() for registry in registries] == [["slow-search"]] * 2
+        assert [registry.get("slow-search") for registry in registries] == [made[1]] * 2
 
 
 class TestSourcesAcrossReplicas:

@@ -112,7 +112,7 @@ class RuleRegistry:
             raise RuleRegistryError("no DirectoryConfigStore backend (deploy repo is active)")
         return self._store
 
-    def _names(self) -> list[str]:
+    def names(self) -> list[str]:
         """All stored rule names (file stems), which the rule compiler resolves by."""
         if self._deploy is not None:
             return self._deploy.names()
@@ -177,7 +177,7 @@ class RuleRegistry:
         if self.exists(name):
             return True
         key = name.casefold()
-        return any(table.casefold() == key for table in self._names())
+        return any(table.casefold() == key for table in self.names())
 
     def get(self, name: str) -> Rule:
         """The named rule, raising RuleNotFoundError."""
@@ -205,7 +205,7 @@ class RuleRegistry:
     def list_rules(self) -> list[dict[str, Any]]:
         """Return metadata dicts for all stored rules."""
         results: list[dict[str, Any]] = []
-        for table in self._names():
+        for table in self.names():
             config_data = self._get_raw(table)
             if config_data is None:
                 continue
