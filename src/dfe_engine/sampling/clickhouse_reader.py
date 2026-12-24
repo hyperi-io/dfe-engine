@@ -25,7 +25,7 @@ from sqlglot.dialects.dialect import Dialect
 from sqlglot.errors import SqlglotError
 from sqlglot.tokens import Token, TokenType
 
-from dfe_engine.clickhouse.function_guard import refuse_calls_outside_the_row
+from dfe_engine.clickhouse.function_guard import refuse_calls_outside_the_row, tokenize
 from dfe_engine.clickhouse.quoting import column_reference
 from dfe_engine.orgs.tenant_scope import org_condition
 
@@ -104,8 +104,8 @@ def filter_predicate(filter_sql: str) -> str | None:
 
 def _parse(sql: str) -> tuple[list[Token], list[exp.Expr | None]]:
     """Tokenize and parse ``sql`` as ClickHouse, turning a parse failure into ValueError."""
+    tokens = tokenize(sql, subject="filter")
     try:
-        tokens = _CLICKHOUSE.tokenize(sql)
         statements = _CLICKHOUSE.parser().parse(tokens, sql)
     except SqlglotError as exc:
         detail = str(exc).splitlines()[0] if str(exc) else type(exc).__name__

@@ -22,6 +22,7 @@ from dfe_engine.clickhouse.function_guard import (
 )
 from dfe_engine.sampling import clickhouse_reader
 from dfe_engine.sigma.sigma_backend_clickhouse import SqlBackend
+from tests.support.caller_conditions import ACCEPTED, REFUSED
 
 # One call per family that leaves the row, and what the refusal has to say about it.
 REFUSED_CALLS = {
@@ -200,3 +201,59 @@ def test_the_sampler_runs_this_checker_rather_than_its_own_copy():
         clickhouse_reader.filter_predicate("url('http://203.0.113.9/', 'LineAsString') = 1")
 
     assert str(caught.value) == "filter may not call url(), which reads outside the table"
+
+
+@pytest.mark.parametrize("sql", REFUSED.values(), ids=list(REFUSED))
+def test_sql_clickhouse_could_read_differently_is_refused(sql):
+    with pytest.raises(CallNotPermittedError) as caught:
+        refuse_calls_outside_the_row(sql, subject="filter")
+
+    assert str(caught.value).startswith("filter ")
+
+
+@pytest.mark.parametrize("sql", ACCEPTED.values(), ids=list(ACCEPTED))
+def test_sql_read_one_way_passes(sql):
+    refuse_calls_outside_the_row(sql, subject="filter")
+
+
+@pytest.mark.parametrize(
+    ("sql", "message"),
+    [
+        (
+            "host = \u2018web\u2019",
+            "filter may not use U+2018 outside quotes (character 8): use plain quotes and spaces",
+        ),
+        (
+            "host = $$web$$",
+            "filter may not use $ outside quotes (character 8): "
+            "put a name or text holding it in plain quotes",
+        ),
+        (
+            "port = 22 // ssh",
+            "filter may not use / outside quotes (character 11): "
+            "write a comment as -- to the end of the line, or as /* */ with no comment inside it",
+        ),
+        (
+            "(from ref.items) = 22",
+            "filter may not use FROM without a SELECT: "
+            "a column named from must be backtick-quoted, as `from`",
+        ),
+        (
+            "arrayMap(file, [host]) = ['a']",
+            "filter may not pass file where ClickHouse calls it as a function",
+        ),
+    ],
+)
+def test_the_refusal_says_what_to_write_instead(sql, message):
+    with pytest.raises(CallNotPermittedError) as caught:
+        refuse_calls_outside_the_row(sql, subject="filter")
+
+    assert str(caught.value) == message
+
+
+def test_a_whole_query_may_use_from_wherever_it_selects():
+    refuse_calls_outside_the_row(
+        "WITH recent AS (FROM dfe.main SELECT host) SELECT host FROM recent "
+        "WHERE host IN (SELECT host FROM ref.items)",
+        subject="A hunt's query",
+    )

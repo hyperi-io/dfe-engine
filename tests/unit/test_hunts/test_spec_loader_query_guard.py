@@ -60,6 +60,8 @@ REFUSED_SHAPES = {
     "create": ("CREATE TABLE dfe.copy ENGINE = Memory AS SELECT * FROM dfe.main", "not CREATE"),
     "optimize": ("OPTIMIZE TABLE dfe.main FINAL", "not OPTIMIZE"),
     "set": ("SET max_threads = 1", "not SET"),
+    "nothing but a comment": ("; --", "not an empty statement"),
+    "text the parser fails on": ("VALUES { : } */ GRANT {% FROM", "does not parse"),
     "insert values": ("INSERT INTO dfe.detection VALUES (1)", "may not call VALUES()"),
     "select then drop": (
         "SELECT * FROM dfe.main WHERE {window}; DROP TABLE dfe.main",

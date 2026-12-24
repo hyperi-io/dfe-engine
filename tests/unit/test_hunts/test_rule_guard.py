@@ -19,6 +19,7 @@ from dfe_engine.hunts.rule_guard import (
 )
 from dfe_engine.hunts.rule_rewriter import RuleRewriter
 from dfe_engine.settings import DetectionGuardSettings, load_settings
+from tests.support.caller_conditions import ACCEPTED, REFUSED
 
 FIXTURE = Path(__file__).parents[2] / "fixtures" / "hdx_sanitizer" / "rendered_views.json"
 RENDERED = [c for c in json.loads(FIXTURE.read_text(encoding="utf-8"))["cases"] if "clean_sql" in c]
@@ -174,6 +175,21 @@ def test_a_condition_over_its_own_row_is_not_refused(where):
     assert refuse_rule_condition(where) is None
 
 
+@pytest.mark.parametrize("where", REFUSED.values(), ids=list(REFUSED))
+def test_a_condition_clickhouse_could_read_differently_is_refused(where):
+    message = refuse_rule_condition(where)
+
+    assert message is not None
+    assert message.startswith("A rule's detection condition ")
+    assert refuse_rule_condition(where, lookup_databases=("threat",)) == message
+
+
+@pytest.mark.parametrize("where", ACCEPTED.values(), ids=list(ACCEPTED))
+def test_a_condition_read_one_way_is_not_refused(where):
+    assert refuse_rule_condition(where) is None
+    assert refuse_rule_condition(where, lookup_databases=("ref",)) is None
+
+
 def test_the_rule_condition_check_refuses_an_offbox_call_first():
     message = refuse_rule_condition("in(_source, dfe.main)")
 
@@ -242,6 +258,13 @@ UNLISTED_LOOKUPS = {
     "string spelling the database": "_source IN ($$threat$$.iocs)",
     "a three-part name": "_source IN threat.iocs.ioc",
     "closes the bracket it runs in": "_source IN (SELECT ioc FROM threat.iocs WHERE 1) OR (1 = 1",
+    "a query without SELECT in the filter": (
+        "_source IN (SELECT ioc FROM threat.iocs WHERE EXISTS(FROM dfe.main WHERE severity = 'x'))"
+    ),
+    "a query without SELECT in the select list": (
+        "_source IN (SELECT (FROM dfe.main LIMIT 1) FROM threat.iocs)"
+    ),
+    "a query without SELECT on a listed database": "EXISTS(FROM threat.iocs WHERE ioc = 'x')",
 }
 
 
