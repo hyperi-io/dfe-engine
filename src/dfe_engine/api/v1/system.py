@@ -256,7 +256,7 @@ class DeploymentResponse(BaseModel):
 
     profile: str = Field(
         description=(
-            "The tier this deployment was stood up as (DFE_ENGINE_PROFILE). Empty means "
+            "The tier this deployment was stood up as (DFE_ENGINE_DEPLOYMENT_PROFILE). Empty means "
             "the deployer named none, and every optional app is then reported as "
             "offered rather than hidden."
         )

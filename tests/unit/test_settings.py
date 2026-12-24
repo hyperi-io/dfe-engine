@@ -217,7 +217,7 @@ class TestEnvOverrides:
                 "fieldmap.fieldmaps_dir",
                 "/custom/fieldmaps",
             ),
-            ("DFE_ENGINE_PROFILE", " mesh ", "deployment.profile", "mesh"),
+            ("DFE_ENGINE_DEPLOYMENT_PROFILE", " mesh ", "deployment.profile", "mesh"),
             ("DFE_ENGINE_UI_VERSION", "v1.5.1", "ui_version", "v1.5.1"),
             ("DFE_ENGINE_STACK_RESOLVE", "false", "stack_resolve", False),
             (
@@ -1711,3 +1711,14 @@ class TestEverySettingIsRead:
                 assert isinstance(model, type), path
                 assert issubclass(model, BaseModel), path
             assert leaf in model.model_fields, path
+
+    def test_no_setting_shares_a_variable_with_the_dfe_command(self) -> None:
+        # `docker exec dfe-engine dfe ...` runs the command in the server's own environment.
+        from dfe_engine.settings import _ENV_FIELDS, _ENV_JSON_FIELDS
+
+        read_by_command = {
+            f"DFE_ENGINE_{name}"
+            for name in ("API_KEY", "API_TOKEN", "API_URL", "CONFIG_HOME", "OUTPUT", "PROFILE")
+        }
+        settings = {name for _, fields in _ENV_FIELDS for name in fields} | set(_ENV_JSON_FIELDS)
+        assert settings.isdisjoint(read_by_command)
