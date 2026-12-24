@@ -23,6 +23,10 @@ in place of the old one. Every mutation takes ``dry_run``. A mutation another wr
 gets to first changes nothing. It answers 412 where its precondition no longer holds,
 else 409 ``conflict``, and may be sent again as it is.
 
+A listener stays closed after its last credential goes. A delete names the listeners it
+leaves like that in ``closed_listeners``, and ``POST /ingest/listeners/{listener}/open``
+opens one.
+
 Reads need ``org:read`` at the owning org's scope. Writes need
 ``org:ingest_credentials:write`` there, and at the scope of every other org the
 credential binds, because a credential writes into each of them. ``org:*`` grants
@@ -63,6 +67,7 @@ from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth import Scope
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
+from dfe_engine.gitcrud import ConcurrencyConflictError
 from dfe_engine.orgs.ingest_credentials import (
     BEARER_LISTENERS,
     CREDENTIAL_ID_PATTERN,
@@ -75,12 +80,15 @@ from dfe_engine.orgs.ingest_credentials import (
 from dfe_engine.orgs.ingest_tokens import (
     credential_secret_path,
     drop_token,
+    listeners_left_closed,
     mint_token,
     new_token_id,
     store_token,
     sync_bearer_tokens,
 )
 from dfe_engine.orgs.registry import OrgRegistry
+from dfe_engine.orgs.tenancy import Tenancy
+from dfe_engine.orgs.token_listeners import ENGINE_ACTOR, UnreadableListenersError
 from dfe_engine.secrets import DfeSecrets
 
 router = APIRouter(
@@ -146,6 +154,22 @@ class IngestCredentialWriteResponse(IngestCredentialResponse):
     dry_run: bool = Field(description="Nothing was written: this is what the write would do")
     apps_synced: list[str] = Field(
         default_factory=list, description="The app overlays the binding change rewrote"
+    )
+    apps_sync_error: str | None = Field(
+        default=None, description="Why the app overlays were not brought into step, if not"
+    )
+
+
+class IngestCredentialDeleteResponse(BaseModel):
+    """What deleting a credential leaves behind."""
+
+    closed_listeners: list[IngestListener] = Field(
+        description="The deleted credential's listeners that no accepted credential lists "
+        "now. Each stays closed, refusing every request, until an operator opens it"
+    )
+    dry_run: bool = Field(description="Nothing was written: this is what the delete would do")
+    apps_synced: list[str] = Field(
+        default_factory=list, description="The app overlays the delete rewrote"
     )
     apps_sync_error: str | None = Field(
         default=None, description="Why the app overlays were not brought into step, if not"
@@ -272,6 +296,16 @@ def _check_bound_orgs(request: Request, user: Any, credential: IngestCredential)
             check_action(request, user, action, scope=Scope(type="org", id=bound))
 
 
+def unreadable_listeners(exc: UnreadableListenersError) -> ProblemError:
+    """409 ``ingest_listeners_unreadable``, naming the doc to fix."""
+    return ProblemError(
+        409,
+        "The stored list of closed listeners cannot be read, fix "
+        f"governance/settings/ingest_listeners.yaml: {exc}",
+        code="ingest_listeners_unreadable",
+    )
+
+
 def _secrets_failure(exc: Exception) -> ProblemError:
     return backend_failure(
         503,
@@ -329,8 +363,8 @@ def _store(
     *,
     new: bool = False,
     current: IngestCredential | None = None,
-) -> None:
-    """Store *credential*.
+) -> frozenset[IngestListener]:
+    """Store *credential*, returning the listeners it newly closed.
 
     ``new`` stores it only where no credential has its id, and ``current`` only where
     the stored one is still that credential.
@@ -338,14 +372,23 @@ def _store(
     Raises:
         ProblemError: 409 ``credential_id_taken`` when another org took the id first.
         ProblemError: 412 or 409 ``conflict`` when another write created, changed or
-            removed it since, as :func:`_changed_since_read` judges.
+            removed it since, as :func:`_changed_since_read` judges, and 409
+            ``conflict`` when the deploy repo kept moving under the listener list.
     """
     try:
-        _registry(request).ingest_credentials.put(credential, new=new, current=current)
+        return _registry(request).ingest_credentials.put(credential, new=new, current=current)
     except CredentialIdTakenError as exc:
         raise ProblemError(409, str(exc), code="credential_id_taken") from exc
     except CredentialChangedError as exc:
         raise _changed_since_read(request, credential, preconditions) from exc
+    except UnreadableListenersError as exc:
+        raise unreadable_listeners(exc) from exc
+    except ConcurrencyConflictError as exc:
+        raise ProblemError(
+            409,
+            "The deploy repo changed while the closed listeners were being stored, retry",
+            code=ErrorCode.CONFLICT,
+        ) from exc
 
 
 def _put(
@@ -400,18 +443,23 @@ def _drop_unless_named(request: Request, credential: IngestCredential) -> None:
 
 
 def _put_back_record(
-    request: Request, credential: IngestCredential, previous: IngestCredential | None
+    request: Request,
+    credential: IngestCredential,
+    previous: IngestCredential | None,
+    closed: frozenset[IngestListener],
 ) -> None:
     """Restore *previous*, or remove the record a create stored, while it is still *credential*.
 
     Either write fires the org listeners, so the bearer secrets are rewritten from what
-    stood before. A record another write removed, changed or took since is left as that
+    stood before. A removed create also reopens the listeners in *closed* that it alone
+    closed. A record another write removed, changed or took since is left as that
     write made it, and logged. Any other failure raises.
     """
     credentials = _registry(request).ingest_credentials
     try:
         if previous is None:
             credentials.delete(credential.name, current=credential)
+            _registry(request).reopen_unlisted(sorted(closed), actor=ENGINE_ACTOR)
         else:
             credentials.put(previous, current=credential)
     except (KeyError, CredentialChangedError, CredentialIdTakenError) as exc:
@@ -455,7 +503,7 @@ def _mint(
     except SecretsError as exc:
         raise _secrets_failure(exc) from exc
     try:
-        _store(request, credential, preconditions, new=previous is None, current=previous)
+        closed = _store(request, credential, preconditions, new=previous is None, current=previous)
     except BaseException:
         _drop_quietly(secrets, credential)
         raise
@@ -463,7 +511,7 @@ def _mint(
         _sync_tokens(request)
     except ProblemError:
         try:
-            _put_back_record(request, credential, previous)
+            _put_back_record(request, credential, previous, closed)
         finally:
             _drop_unless_named(request, credential)
         raise
@@ -594,7 +642,16 @@ async def apply_ingest_credential(
     return _written(minted, dry_run=False, token=token, synced=synced)
 
 
-@router.delete("/{credential}", status_code=204, dependencies=[_WRITE, _REAUTH])
+def _left_closed(request: Request, credential: IngestCredential) -> list[IngestListener]:
+    """The listeners deleting *credential* leaves closed with no credential."""
+    return listeners_left_closed(Tenancy.read(_registry(request)), credential)
+
+
+@router.delete(
+    "/{credential}",
+    response_model=IngestCredentialDeleteResponse,
+    dependencies=[_WRITE, _REAUTH],
+)
 async def delete_ingest_credential(
     org: str,
     credential: str,
@@ -602,19 +659,27 @@ async def delete_ingest_credential(
     request: Request,
     preconditions: PreconditionHeaders,
     dry_run: DryRun,
-) -> None:
+) -> IngestCredentialDeleteResponse:
     """Delete an ingest credential. Its token stops working once the receiver rereads its secret.
 
-    One another write got to first answers 412 where its ``If-Match`` no longer holds,
+    Its listeners stay closed. ``closed_listeners`` names those no credential lists now,
+    and ``dry_run`` answers it without deleting. One another write got to first answers 412 where its ``If-Match`` no longer holds,
     else 409 ``conflict``, and changes nothing.
     """
     held = _require_owned(_registry(request), org, credential)
     preconditions.check(credential_etag(held))
+    closed = await run_blocking(functools.partial(_left_closed, request, held))
     if dry_run:
-        return
+        return IngestCredentialDeleteResponse(closed_listeners=closed, dry_run=True)
     await run_blocking(functools.partial(_delete, request, held, preconditions))
     audit_resource_change(user.user_id, _RESOURCE, credential, "deleted", {"org": org})
-    await run_blocking(functools.partial(reconcile_tenancy, request, user))
+    synced = await run_blocking(functools.partial(reconcile_tenancy, request, user))
+    return IngestCredentialDeleteResponse(
+        closed_listeners=closed,
+        dry_run=False,
+        apps_synced=list(synced.changes) if synced is not None else [],
+        apps_sync_error=synced.error if synced is not None else None,
+    )
 
 
 @router.post(

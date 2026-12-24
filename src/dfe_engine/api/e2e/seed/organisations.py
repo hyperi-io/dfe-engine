@@ -17,6 +17,7 @@ from __future__ import annotations
 from dfe_engine.api.e2e.seed.base import Seed
 from dfe_engine.api.e2e.seed.sources import SEED_ACTOR
 from dfe_engine.api.v1.orgs import refuse_held_tenant_ids, store_hunt_tenant_ids
+from dfe_engine.orgs.ingest_credentials import BEARER_LISTENERS
 
 _DEFAULT_ORGANISATION_NAME = "organisation"
 _SEARCHABLE_COUNT = 50
@@ -61,11 +62,13 @@ class Organisations(Seed):
     def delete_all(self) -> None:
         """Clear every org but yours, and the hunts' ids for each.
 
-        The ingest credentials go first, so no org is left bound by another's.
+        The ingest credentials go first, so no org is left bound by another's, and every
+        ingest listener is opened again.
         """
         home_name = self._org_registry.home_name()
         for credential in self._org_registry.ingest_credentials.list():
             self._org_registry.ingest_credentials.delete(credential.name)
+        self._org_registry.token_listeners.release(BEARER_LISTENERS, actor=SEED_ACTOR)
         for org in self._org_registry.list():
             if org.name == home_name:
                 continue

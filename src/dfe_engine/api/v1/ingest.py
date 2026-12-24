@@ -6,7 +6,7 @@
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-"""The ingest rule set's order and compatibility profiles.
+"""The ingest rule set's order and compatibility profiles, and the receiver's listeners.
 
 GET  /api/v1/ingest/rules                       -> every rule block, in the order it runs
 POST /api/v1/ingest/rules/order                 -> reorder one field's blocks
@@ -14,6 +14,8 @@ GET  /api/v1/ingest/compat                      -> the deployment's profile bind
 PUT  /api/v1/ingest/compat                      -> apply them
 GET  /api/v1/ingest/compat-profiles             -> list the stored profiles
 GET  /api/v1/ingest/compat-profiles/{profile}   -> get one
+GET  /api/v1/ingest/listeners                   -> which listeners need a token
+POST /api/v1/ingest/listeners/{listener}/open   -> open a closed one
 
 The receiver's rules are compiled from the sources and the profiles they bind,
 one block per source and per bound profile, in the order the deployment stores.
@@ -27,8 +29,14 @@ Reads need ``source:read`` at system scope or in one of the caller's orgs, write
 ``source:write``. The rule blocks of a fetcher source bound to an org the caller does
 not hold are left out of the list. The bindings and profiles are the deployment's
 own and shared by every source, so any reader sees them.
+
+A listener needs a bearer token from the first ingest credential that lists it, and
+stays that way after the last one goes, until it is opened here. Reads need
+``org:read`` and ``open`` needs ``org:ingest_credentials:write``, both at system
+scope, because a listener is the whole deployment's.
 """
 
+import functools
 from collections.abc import Callable
 from typing import Any, Literal
 
@@ -43,10 +51,19 @@ from scalo.api import (
     ProblemError,
     paginate,
 )
+from scalo.concurrency import run_blocking
 
-from dfe_engine.api.deps import CurrentUser, SourceReg, require_action, require_own_org_action
+from dfe_engine.api.deps import (
+    CurrentUser,
+    SourceReg,
+    require_action,
+    require_ingest_listeners_reauth,
+    require_own_org_action,
+)
 from dfe_engine.api.errors import ErrorCode
 from dfe_engine.api.review import ReviewFields, apply_routing_headers, review_fields
+from dfe_engine.api.v1.ingest_credentials import unreadable_listeners
+from dfe_engine.api.v1.orgs import reconcile_tenancy
 from dfe_engine.api.v1.sources import (
     AppsSync,
     held_source_orgs,
@@ -72,6 +89,10 @@ from dfe_engine.ingest.store import (
     order_etag,
     profile_etag,
 )
+from dfe_engine.orgs.ingest_credentials import BEARER_LISTENERS, IngestListener
+from dfe_engine.orgs.ingest_tokens import listeners_needing_token, listing_credentials
+from dfe_engine.orgs.tenancy import Tenancy
+from dfe_engine.orgs.token_listeners import UnreadableListenersError
 from dfe_engine.services.source_routing import (
     BlockKind,
     CompiledRules,
@@ -568,3 +589,118 @@ def get_compat_profile(profile: str, registry: SourceReg, response: Response) ->
         ) from None
     response.headers["ETag"] = profile_etag(held)
     return held
+
+
+# -- Listeners ---------------------------------------------------------------
+
+
+class IngestListenerResponse(BaseModel):
+    """A receiver listener that authenticates a bearer token."""
+
+    name: IngestListener = Field(description="The listener, by its transport label")
+    token_required: bool = Field(
+        description="A request without a valid token is refused with 401. True with a "
+        "credential_count of 0 is a closed listener that refuses every request"
+    )
+    credential_count: int = Field(
+        description="Accepted ingest credentials that list it, the engine's own not counted"
+    )
+
+
+class IngestListenerWriteResponse(IngestListenerResponse):
+    """The listener as opening it leaves it."""
+
+    dry_run: bool = Field(description="Nothing was written: this is what the write would do")
+    apps_synced: list[str] = Field(
+        default_factory=list, description="The app overlays the change rewrote"
+    )
+    apps_sync_error: str | None = Field(
+        default=None, description="Why the app overlays were not brought into step, if not"
+    )
+
+
+def _listener(tenancy: Tenancy, listener: IngestListener) -> IngestListenerResponse:
+    return IngestListenerResponse(
+        name=listener,
+        token_required=listener in listeners_needing_token(tenancy),
+        credential_count=len(listing_credentials(tenancy, listener)),
+    )
+
+
+@router.get(
+    "/listeners",
+    response_model=Page[IngestListenerResponse],
+    dependencies=[Depends(require_action(scopes_dict["org_read"]))],
+)
+def list_ingest_listeners(request: Request, query: ListParams) -> Page[IngestListenerResponse]:
+    """List the receiver's token listeners and which need one. Takes no filter or order_by."""
+    tenancy = Tenancy.read(request.app.state.org_registry)
+    return paginate([_listener(tenancy, name) for name in BEARER_LISTENERS], query)
+
+
+def _open(
+    request: Request, listener: IngestListener, *, actor: str, dry_run: bool
+) -> IngestListenerResponse:
+    """Drop *listener* from the closed list.
+
+    Raises:
+        ProblemError: 409 ``listener_in_use`` while an accepted credential lists it,
+            ``ingest_listeners_unreadable`` while the stored list cannot be read, or
+            ``conflict`` when the deploy repo kept moving under the write.
+    """
+    registry = request.app.state.org_registry
+    tenancy = Tenancy.read(registry)
+    holders = listing_credentials(tenancy, listener)
+    if holders:
+        named = ", ".join(f"'{c.name}' of org '{c.org}'" for c in holders)
+        raise ProblemError(
+            409,
+            f"Listener '{listener}' is listed by ingest credential {named}. Delete it or take "
+            "the listener out of its listeners first",
+            code="listener_in_use",
+        )
+    if dry_run:
+        return IngestListenerResponse(name=listener, token_required=False, credential_count=0)
+    try:
+        registry.token_listeners.release([listener], actor=actor)
+    except UnreadableListenersError as exc:
+        raise unreadable_listeners(exc) from exc
+    except ConcurrencyConflictError as exc:
+        raise ProblemError(
+            409,
+            "The deploy repo changed while the listener was being opened, retry",
+            code=ErrorCode.CONFLICT,
+        ) from exc
+    return _listener(Tenancy.read(registry), listener)
+
+
+@router.post(
+    "/listeners/{listener}/open",
+    response_model=IngestListenerWriteResponse,
+    dependencies=[
+        Depends(require_action(scopes_dict["org_ingest_credentials_write"])),
+        Depends(require_ingest_listeners_reauth),
+    ],
+    responses={409: {"description": "listener_in_use: an ingest credential still lists it"}},
+)
+async def open_ingest_listener(
+    listener: IngestListener, user: CurrentUser, request: Request, dry_run: DryRun
+) -> IngestListenerWriteResponse:
+    """Let a listener take requests without a token again.
+
+    Only a listener no accepted ingest credential lists can be opened. A record it then
+    takes lands under the default tenant id. Opening an open listener changes nothing.
+    """
+    opened = await run_blocking(
+        functools.partial(_open, request, listener, actor=user.user_id, dry_run=dry_run)
+    )
+    if dry_run:
+        return IngestListenerWriteResponse(**opened.model_dump(), dry_run=True)
+    audit_resource_change(user.user_id, "ingest_listener", listener, "opened")
+    synced = await run_blocking(functools.partial(reconcile_tenancy, request, user))
+    return IngestListenerWriteResponse(
+        **opened.model_dump(),
+        dry_run=False,
+        apps_synced=list(synced.changes) if synced is not None else [],
+        apps_sync_error=synced.error if synced is not None else None,
+    )

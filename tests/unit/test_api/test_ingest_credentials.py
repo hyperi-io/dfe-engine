@@ -9,7 +9,8 @@
 
 A credential's token is minted once and comes back once. Its binding reaches the
 receiver's overlay as tenant ids, and its ``<id>:<token>`` line reaches the bearer
-secret of every listener it is scoped to.
+secret of every listener it is scoped to. A listener stays closed after its last
+credential goes, until an operator opens it.
 """
 
 import functools
@@ -38,6 +39,8 @@ from dfe_engine.orgs.ingest_tokens import (
     credential_secret_path,
     store_token,
 )
+from dfe_engine.orgs.token_listeners import PLAIN_FILE as LISTENERS_FILE
+from dfe_engine.orgs.token_listeners import TokenListenerStore
 from dfe_engine.settings import IngestSettings
 from tests.support.accounts import session_token
 from tests.support.held_callers import caller_in_group, define_role
@@ -266,7 +269,8 @@ class TestDeleteAndRotate:
             f"{BASE}/agents", headers={**admin_headers, "If-Match": created.headers["ETag"]}
         )
 
-        assert resp.status_code == 204
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["dry_run"] is False
         assert client.get(f"{BASE}/agents", headers=admin_headers).status_code == 404
         assert _stored_tokens(app, "agents") == []
         assert token not in _bearer(app, "http")
@@ -284,7 +288,8 @@ class TestDeleteAndRotate:
             headers={**admin_headers, "If-Match": created.headers["ETag"]},
         )
 
-        assert resp.status_code == 204
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["dry_run"] is True
         assert client.get(f"{BASE}/agents", headers=admin_headers).status_code == 200
 
     def test_a_rotate_replaces_the_token_and_keeps_the_binding(
@@ -507,6 +512,9 @@ def _wire(app, tmp_path) -> GitCrud:
     repo = GitopsRepo(local_path=str(tmp_path / "deploy"), push=False)
     gc = GitCrud(repo, default_registry())
     app.state.gitcrud = gc
+    app.state.org_registry.token_listeners = TokenListenerStore(
+        config_dir=Path(app.state.settings.config_dir), crud=gc
+    )
     app.state.policy_store = PolicyStore(gc)
     gc.put(
         "helmvars",
@@ -579,6 +587,150 @@ class TestTheReceiverFollows:
         assert resp.status_code == 200, resp.text
         bound = gc.get("helmvars", RECEIVER_OVERLAY)["config"]["ingest_bindings"]
         assert bound == {"credentials": {"agents": {"orgs": ["acme-eu"], "default_org": "acme-eu"}}}
+
+
+LISTENERS = "/api/v1/ingest/listeners"
+
+
+def _delete(client, headers, name="agents", etag="", query=""):
+    etag = etag or client.get(f"{BASE}/{name}", headers=headers).headers["ETag"]
+    return client.delete(f"{BASE}/{name}{query}", headers={**headers, "If-Match": etag})
+
+
+def _listeners(client, headers) -> dict[str, tuple[bool, int]]:
+    """Each listener's ``(token_required, credential_count)``."""
+    resp = client.get(LISTENERS, headers=headers)
+    assert resp.status_code == 200, resp.text
+    return {
+        item["name"]: (item["token_required"], item["credential_count"])
+        for item in resp.json()["items"]
+    }
+
+
+def _mode(gc: GitCrud, section: str) -> str:
+    return gc.get("helmvars", RECEIVER_OVERLAY)["config"][section]["auth"]["mode"]
+
+
+class TestAListenerStaysClosed:
+    """Closed after its last credential goes, and open again only when an operator says."""
+
+    def test_the_last_delete_says_so_and_the_receiver_keeps_asking_for_a_token(
+        self, client, app, admin_headers, orgs, tmp_path
+    ):
+        gc = _wire(app, tmp_path)
+        created = _create(client, admin_headers, listeners=["otlp", "http"])
+
+        previewed = _delete(client, admin_headers, query="?dry_run=true")
+        deleted = _delete(client, admin_headers, etag=created.headers["ETag"])
+
+        assert previewed.json()["closed_listeners"] == ["http", "otlp"]
+        assert deleted.json()["closed_listeners"] == ["http", "otlp"]
+        assert deleted.json()["apps_sync_error"] is None
+        assert (_mode(gc, "server"), _mode(gc, "otlp"), _mode(gc, "grpc")) == (
+            "bearer",
+            "bearer",
+            "none",
+        )
+        assert _bearer(app, "http") == "\n"
+        assert gc.get("gov_settings", "ingest_listeners") == {"token_required": ["http", "otlp"]}
+
+    def test_a_listener_another_credential_lists_is_not_named(self, client, admin_headers, orgs):
+        _create(client, admin_headers, listeners=["http", "otlp"])
+        _create(client, admin_headers, name="spare", listeners=["http"])
+
+        assert _delete(client, admin_headers).json()["closed_listeners"] == ["otlp"]
+
+    def test_the_list_says_which_need_a_token_and_how_many_credentials_hold_one(
+        self, client, admin_headers, orgs
+    ):
+        _create(client, admin_headers, listeners=["http", "otlp"])
+        _create(client, admin_headers, name="spare", listeners=["http"])
+        _delete(client, admin_headers)
+
+        assert _listeners(client, admin_headers) == {
+            "http": (True, 1),
+            "grpc": (False, 0),
+            "otlp": (True, 0),
+            "splunk_hec": (False, 0),
+            "prometheus_rw": (False, 0),
+        }
+
+    def test_an_operator_opens_it(self, client, app, admin_headers, orgs, tmp_path):
+        gc = _wire(app, tmp_path)
+        _create(client, admin_headers, listeners=["http"])
+        _delete(client, admin_headers)
+
+        previewed = client.post(f"{LISTENERS}/http/open?dry_run=true", headers=admin_headers)
+
+        assert previewed.status_code == 200, previewed.text
+        assert (previewed.json()["token_required"], previewed.json()["dry_run"]) == (False, True)
+        assert _mode(gc, "server") == "bearer"
+
+        opened = client.post(f"{LISTENERS}/http/open", headers=admin_headers)
+
+        assert opened.status_code == 200, opened.text
+        body = opened.json()
+        assert (body["name"], body["token_required"], body["dry_run"]) == ("http", False, False)
+        assert body["apps_synced"] == ["dfe-receiver/main: sync routing"]
+        assert _mode(gc, "server") == "none"
+        assert gc.get("gov_settings", "ingest_listeners") == {"token_required": []}
+
+    @pytest.mark.parametrize("query", ["", "?dry_run=true"])
+    def test_it_cannot_be_opened_while_a_credential_lists_it(
+        self, client, admin_headers, orgs, query
+    ):
+        _create(client, admin_headers, listeners=["http"])
+
+        resp = client.post(f"{LISTENERS}/http/open{query}", headers=admin_headers)
+
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["code"] == "listener_in_use"
+        assert "agents" in resp.json()["detail"]
+        assert _listeners(client, admin_headers)["http"] == (True, 1)
+
+    def test_disabling_the_org_keeps_it_closed_and_lets_it_be_opened(
+        self, client, app, admin_headers, orgs, tmp_path
+    ):
+        gc = _wire(app, tmp_path)
+        _create(client, admin_headers, listeners=["http"])
+
+        client.put("/api/v1/orgs/acme", json={"enabled": False}, headers=admin_headers)
+
+        assert _mode(gc, "server") == "bearer"
+        assert _listeners(client, admin_headers)["http"] == (True, 0)
+        assert client.post(f"{LISTENERS}/http/open", headers=admin_headers).status_code == 200
+        assert _mode(gc, "server") == "none"
+
+    def test_an_unreadable_list_refuses_a_create_and_an_open(
+        self, client, app, admin_headers, orgs
+    ):
+        doc = Path(app.state.settings.config_dir) / LISTENERS_FILE
+        doc.parent.mkdir(exist_ok=True, parents=True)
+        doc.write_text("token_required: http\n", encoding="utf-8")
+
+        created = _create(client, admin_headers)
+        opened = client.post(f"{LISTENERS}/http/open", headers=admin_headers)
+
+        for resp in (created, opened):
+            assert resp.status_code == 409, resp.text
+            assert resp.json()["code"] == "ingest_listeners_unreadable"
+        assert client.get(f"{BASE}/agents", headers=admin_headers).status_code == 404
+        assert _stored_tokens(app, "agents") == []
+
+    def test_an_unknown_listener_is_422(self, client, admin_headers):
+        resp = client.post(f"{LISTENERS}/syslog/open", headers=admin_headers)
+
+        assert resp.status_code == 422
+
+    def test_a_viewer_cannot_open_one(self, client, viewer_headers, orgs):
+        resp = client.post(f"{LISTENERS}/http/open", headers=viewer_headers)
+
+        assert resp.status_code == 403
+
+    def test_an_org_s_admin_cannot_open_a_deployment_s_listener(self, client, acme_admin):
+        resp = client.post(f"{LISTENERS}/http/open", headers=acme_admin)
+
+        assert resp.status_code == 403
 
 
 class TestYourOrg:
@@ -788,6 +940,7 @@ class TestTheMirrorSecret:
             assert client.get(f"{BASE}/agents", headers=admin_headers).status_code == 404
             assert _stored_tokens(app, "agents") == []
             assert "agents:" not in _bearer(app, "http")
+            assert app.state.org_registry.token_listeners.get() == frozenset()
 
             kube.create_empty()
             retried = _create(client, admin_headers, listeners=["http"])
@@ -1020,7 +1173,7 @@ class TestTwoReplicasWritingOneCredential:
 
         lost = client.delete(f"{BASE}/agents", headers={**admin_headers, "If-Match": etag})
 
-        assert won["resp"].status_code == 204, won["resp"].text
+        assert won["resp"].status_code == 200, won["resp"].text
         assert lost.status_code == 412, lost.text
         assert lost.json()["code"] == "resource_missing"
         assert _stored_tokens(app, "agents") == []
@@ -1045,7 +1198,7 @@ class TestTwoReplicasWritingOneCredential:
             f"{BASE}/agents", headers={**admin_headers, "If-Match": created.headers["ETag"]}
         )
 
-        assert resp.status_code == 204, resp.text
+        assert resp.status_code == 200, resp.text
         assert won["resp"].status_code == 201, won["resp"].text
         assert _bearer(app, "http") == f"agents:{won['resp'].json()['token']}\n"
         assert _stored_tokens(app, "agents") == [won["resp"].json()["token"]]

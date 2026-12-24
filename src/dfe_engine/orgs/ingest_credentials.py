@@ -107,6 +107,8 @@ class IngestCredentialRegistry:
     Built by :class:`~dfe_engine.orgs.registry.OrgRegistry`, whose change listeners
     it calls after every write, so a listener sees credential and org writes alike.
     ``removed`` is called with each deleted credential as it was stored, after ``changed``.
+    ``listing`` is called with a credential before it is stored, and returns the
+    listeners it newly closed.
     """
 
     def __init__(
@@ -114,11 +116,13 @@ class IngestCredentialRegistry:
         directory: Path,
         changed: Callable[[str], None],
         removed: Callable[[IngestCredential], None],
+        listing: Callable[[IngestCredential], frozenset[IngestListener]],
     ) -> None:
         self._dir = directory
         self._dir.mkdir(parents=True, exist_ok=True)
         self._changed = changed
         self._removed = removed
+        self._listing = listing
 
     def get(self, name: str) -> IngestCredential | None:
         """The credential named *name*, or None when there is none."""
@@ -147,13 +151,16 @@ class IngestCredentialRegistry:
         *,
         new: bool = False,
         current: IngestCredential | None = None,
-    ) -> None:
-        """Create or replace *credential*.
+    ) -> frozenset[IngestListener]:
+        """Create or replace *credential*, closing the listeners it lists first.
 
         Args:
             credential: The credential to store.
             new: Store it only where no credential has its id.
             current: Store it only where the stored credential is still this one.
+
+        Returns:
+            The listeners that needed no token until this write.
 
         Raises:
             CredentialIdTakenError: Another org owns a credential with this id.
@@ -166,8 +173,11 @@ class IngestCredentialRegistry:
             raise CredentialIdTakenError(_ID_TAKEN.format(name=credential.name))
         if (new and held is not None) or (current is not None and held != current):
             raise CredentialChangedError(f"Ingest credential '{credential.name}' changed")
+        # Before the record, so a crash between the two leaves the listener closed.
+        closed = self._listing(credential)
         yaml_dump(credential.model_dump(mode="json", exclude={"name"}), self._path(credential))
         self._changed(credential.org)
+        return closed
 
     def delete(self, name: str, *, current: IngestCredential | None = None) -> None:
         """Remove the credential named *name*.

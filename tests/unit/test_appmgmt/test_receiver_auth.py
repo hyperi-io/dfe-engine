@@ -7,8 +7,8 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """Each bearer listener's receiver auth, compiled from the credentials and the secrets backend.
 
-A listener runs ``mode: none`` until an accepted credential lists it, then reads its tokens
-from the secret the engine writes for it. The blocks are asserted as exact dicts per
+A listener runs ``mode: none`` until a credential lists it, then reads its tokens from the
+secret the engine writes for it until an operator opens it. The blocks are asserted as exact dicts per
 backend, because a wrong one either leaves the listener open or refuses every sender.
 """
 
@@ -18,11 +18,18 @@ from pathlib import Path
 import pytest
 
 from dfe_engine.appmgmt import appconfig, catalogue, instances, routing
+from dfe_engine.gitcrud import GitCrud, default_registry
+from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.orgs.ingest_credentials import SYNTHETIC_DATA_CREDENTIAL, IngestCredential
 from dfe_engine.orgs.ingest_tokens import store_token, sync_bearer_tokens
 from dfe_engine.orgs.models import Org
 from dfe_engine.orgs.registry import OrgRegistry
 from dfe_engine.orgs.tenancy import Tenancy
+from dfe_engine.orgs.token_listeners import (
+    PLAIN_FILE,
+    TokenListenerStore,
+    UnreadableListenersError,
+)
 from dfe_engine.secrets import build_secrets
 from dfe_engine.services.registry import default_configs
 from dfe_engine.settings import DFESettings, SecretsSettings
@@ -161,7 +168,7 @@ class TestGolden:
 
 
 class TestLiveCredentials:
-    def test_disabling_the_only_credential_s_org_turns_its_listeners_back_to_none(self, settings):
+    def test_a_disabled_org_s_credential_closes_no_listener_by_itself(self, settings):
         acme_off = ORGS[1].model_copy(update={"enabled": False})
         disabled = Tenancy(orgs=(ORGS[0], acme_off, ORGS[2]), credentials=TENANCY.credentials)
 
@@ -193,9 +200,9 @@ class TestLiveCredentials:
         assert doc["config"]["server"]["auth"] == _bearer("file", "http")
 
         registry.update("acme", enabled=False)
-        assert routing.sync(app, doc, _sources(), settings, tenancy=Tenancy.read(registry)) is True
-        assert doc["config"]["server"]["auth"] == NONE
-        assert doc["config"]["otlp"]["auth"] == NONE
+        routing.sync(app, doc, _sources(), settings, tenancy=Tenancy.read(registry))
+        assert doc["config"]["server"]["auth"] == _bearer("file", "http")
+        assert doc["config"]["otlp"]["auth"] == _bearer("file", "otlp")
 
     def test_a_listener_opened_by_hand_is_drift_and_is_shut_again(self, settings):
         app = catalogue.descriptor(RECEIVER)
@@ -206,6 +213,166 @@ class TestLiveCredentials:
         assert routing.status(app, doc, _sources(), settings, tenancy=TENANCY).drift is True
         assert routing.sync(app, doc, _sources(), settings, tenancy=TENANCY) is True
         assert doc["config"]["server"]["auth"] == _bearer("file", "http")
+
+
+def _stored_orgs(tmp_path) -> OrgRegistry:
+    """A registry holding the three orgs and no credential."""
+    registry = OrgRegistry(tmp_path / "orgs")
+    registry.create("default", display_name="Default", org_ids=["default"])
+    registry.create("acme")
+    registry.create("beta")
+    return registry
+
+
+def _modes(settings, registry: OrgRegistry) -> dict[str, str]:
+    """Each bearer listener's compiled mode, by config section."""
+    auth = _auth(settings, Tenancy.read(registry))
+    return {BLOCKS[name]: block["mode"] for name, block in auth.items()}
+
+
+# server and otlp are what AGENTS lists.
+CLOSED = {
+    "server": "bearer",
+    "grpc": "none",
+    "otlp": "bearer",
+    "splunk_hec": "none",
+    "prometheus_rw": "none",
+}
+OPEN = dict.fromkeys(CLOSED, "none")
+
+
+def _delete_it(registry: OrgRegistry) -> None:
+    registry.ingest_credentials.delete(AGENTS.name)
+
+
+def _disable_its_org(registry: OrgRegistry) -> None:
+    registry.update("acme", enabled=False)
+
+
+def _delete_its_org(registry: OrgRegistry) -> None:
+    registry.delete("acme")
+
+
+def _move_it_to_grpc(registry: OrgRegistry) -> None:
+    moved = AGENTS.model_copy(update={"listeners": ["grpc"]})
+    registry.ingest_credentials.put(moved, current=AGENTS)
+
+
+class TestAClosedListener:
+    """A listener a credential listed needs a token until an operator opens it."""
+
+    @pytest.mark.parametrize(
+        ("last_goes", "modes"),
+        [
+            (_delete_it, CLOSED),
+            (_disable_its_org, CLOSED),
+            (_delete_its_org, CLOSED),
+            (_move_it_to_grpc, {**CLOSED, "grpc": "bearer"}),
+        ],
+        ids=["deleted", "org-disabled", "org-deleted", "edited-off"],
+    )
+    def test_it_stays_closed_after_its_last_credential_goes(
+        self, tmp_path, settings, last_goes, modes
+    ):
+        registry = _stored_orgs(tmp_path)
+        registry.ingest_credentials.put(AGENTS)
+
+        last_goes(registry)
+
+        assert _modes(settings, registry) == modes
+
+    def test_a_recreated_credential_leaves_it_closed_when_it_goes_again(self, tmp_path, settings):
+        registry = _stored_orgs(tmp_path)
+        for _ in range(2):
+            registry.ingest_credentials.put(AGENTS)
+            registry.ingest_credentials.delete(AGENTS.name)
+
+        assert _modes(settings, registry) == CLOSED
+
+    def test_one_never_listed_or_listed_by_the_engine_s_credential_alone_stays_open(
+        self, tmp_path, settings
+    ):
+        registry = _stored_orgs(tmp_path)
+        assert _modes(settings, registry) == OPEN
+
+        registry.ingest_credentials.put(SYNTHETIC)
+        registry.ingest_credentials.delete(SYNTHETIC.name)
+
+        assert _modes(settings, registry) == OPEN
+        assert registry.token_listeners.get() == frozenset()
+
+    def test_opening_it_reopens_it(self, tmp_path, settings):
+        registry = _stored_orgs(tmp_path)
+        registry.ingest_credentials.put(AGENTS)
+        registry.ingest_credentials.delete(AGENTS.name)
+
+        opened = registry.token_listeners.release(["http", "grpc"], actor="op")
+
+        assert opened == {"http"}
+        assert _modes(settings, registry) == {**CLOSED, "server": "none"}
+
+    def test_it_is_stored_before_the_credential_is(self, tmp_path, settings, monkeypatch):
+        registry = _stored_orgs(tmp_path)
+
+        def died(*_args, **_kwargs):
+            raise RuntimeError("the replica died mid-write")
+
+        monkeypatch.setattr("dfe_engine.orgs.ingest_credentials.yaml_dump", died)
+        with pytest.raises(RuntimeError):
+            registry.ingest_credentials.put(AGENTS)
+
+        assert registry.ingest_credentials.get(AGENTS.name) is None
+        assert _modes(settings, registry) == CLOSED
+
+    def test_an_org_enabled_again_closes_what_was_opened_while_it_was_off(self, tmp_path, settings):
+        registry = _stored_orgs(tmp_path)
+        registry.ingest_credentials.put(AGENTS)
+        registry.update("acme", enabled=False)
+        registry.token_listeners.release(["http", "otlp"], actor="op")
+        assert _modes(settings, registry) == OPEN
+
+        registry.update("acme", enabled=True)
+        sync_bearer_tokens(registry, build_secrets(SecretsSettings(path=str(tmp_path / "s"))))
+        registry.update("acme", enabled=False)
+
+        assert _modes(settings, registry) == CLOSED
+
+    @pytest.mark.parametrize(
+        "content",
+        ["token_required: [http", "token_required: http\n", "token_required: [htp]\n", "- http\n"],
+        ids=["not-yaml", "not-a-list", "unknown-listener", "not-a-mapping"],
+    )
+    def test_a_doc_that_cannot_be_read_closes_every_listener(self, tmp_path, settings, content):
+        registry = _stored_orgs(tmp_path)
+        doc = tmp_path / PLAIN_FILE
+        doc.parent.mkdir(parents=True)
+        doc.write_text(content, encoding="utf-8")
+
+        assert _modes(settings, registry) == dict.fromkeys(CLOSED, "bearer")
+        with pytest.raises(UnreadableListenersError, match="ingest-listeners doc"):
+            registry.token_listeners.release(["http"], actor="op")
+        assert doc.read_text(encoding="utf-8") == content
+
+    def test_a_write_another_commit_beats_is_read_again(self, tmp_path, monkeypatch):
+        crud = GitCrud(
+            GitopsRepo(local_path=str(tmp_path / "deploy"), push=False), default_registry()
+        )
+        store = TokenListenerStore(config_dir=tmp_path, crud=crud)
+        store.require(["grpc"])
+        real = crud.put
+
+        def beaten_once(*args, **kwargs):
+            monkeypatch.setattr(crud, "put", real)
+            TokenListenerStore(config_dir=tmp_path, crud=crud).require(["otlp"])
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(crud, "put", beaten_once)
+
+        assert store.require(["http"]) == {"http"}
+        assert store.get() == {"http", "grpc", "otlp"}
+        assert crud.get("gov_settings", "ingest_listeners") == {
+            "token_required": ["grpc", "http", "otlp"]
+        }
 
 
 class TestFileMount:

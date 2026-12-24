@@ -42,7 +42,7 @@ ingest_bindings:                  # Compiled from the ingest credentials, as ten
     acme-agents: {orgs: [acme-prod, acme-dev], default_org: acme-prod}
 server:                           # Likewise grpc, otlp, splunk_hec and prometheus_rw
   auth:
-    mode: bearer                  # none while no accepted credential lists the listener
+    mode: bearer                  # none until a credential lists the listener
     bearer:
       secret_source: "aws:<DFE_ENGINE_SECRETS_NAME_PREFIX>/ingest/bearer-tokens/http"
       refresh_interval_secs: 60
@@ -107,7 +107,7 @@ A compatibility profile is versioned data in the dfe-schemas wheel, copied into 
 
 `ingest_bindings` holds each ingest credential's orgs as the tenant ids they own, and its default as its default org's first tenant id. Every record's `_org_id` is held to the binding of the credential that sent it, and a credential with no entry may land records under `default_org_id` alone. A credential naming an org that is no longer registered is left out for that reason.
 
-Each bearer listener runs `mode: bearer` while a credential whose owning org is registered and enabled lists it, other than the engine's own `dfe-engine-synthetic-data` (see `docs/control-plane/synthetic-data.md`). It reads the `<id>:<token>` lines the engine writes to `ingest/bearer-tokens/<listener>`. With none it runs `mode: none`, and every record it takes lands under `default_org_id`.
+Each bearer listener runs `mode: none` until an ingest credential lists it, and every record it takes then lands under `default_org_id`. From the first such credential it runs `mode: bearer`, reading the `<id>:<token>` lines the engine writes to `ingest/bearer-tokens/<listener>`. It stays that way after the last one goes, so every request then gets 401, until an operator calls `POST /api/v1/ingest/listeners/<listener>/open`. The engine's own `dfe-engine-synthetic-data` closes no listener (see `docs/control-plane/synthetic-data.md`), and the closed ones are listed in the deploy repo's `governance/settings/ingest_listeners.yaml`.
 
 - `secret_source` follows `DFE_ENGINE_SECRETS_PROVIDER`: `vault:<mount>/...:value` for openbao, `aws:<DFE_ENGINE_SECRETS_NAME_PREFIX>/...` for aws and `file:/var/run/secrets/dfe/ingest-bearer-tokens/<listener>` for file.
 - For file, the deployment mounts that one directory read-only into the receiver. On Kubernetes that directory is the Secret `DFE_ENGINE_INGEST_BEARER_SECRET` names, which the engine writes one key per listener into.

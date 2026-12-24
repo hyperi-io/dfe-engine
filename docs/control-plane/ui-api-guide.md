@@ -258,6 +258,8 @@ There is no progress stream: poll the operation, and read `metadata` for progres
 | `/system/organisation` | get, apply | Your org, named by the setup wizard |
 | `/orgs/{org}/ingest-credentials[/{credential}]` | list, get, apply, delete | An org's ingest credentials |
 | `/orgs/{org}/ingest-credentials/{credential}/rotate` | POST | Mint a new token in place of the old one |
+| `/ingest/listeners` | list | Which receiver listeners need a token, and how many credentials hold one |
+| `/ingest/listeners/{listener}/open` | POST | Open a closed listener no credential lists |
 | `/rules` | POST | Create hunt rule |
 | `/rules/validate` | POST | Validate rule |
 | `/rules/import` | POST | Read a SELECT into a source and WHERE clause |
@@ -273,6 +275,8 @@ There is no progress stream: poll the operation, and read `metadata` for progres
 - A `PUT` to `/system/organisation` names a registered, enabled org (`422 unknown_org` otherwise) with `If-None-Match: *` the first time and `If-Match` after. `GET` answers `409 home_org_unreadable` for a doc it cannot read, which a `PUT` with `If-None-Match: *` replaces, as it does a doc naming an org no longer registered.
 - An ingest credential `PUT` with `If-None-Match: *` mints the bearer token and returns it once. `If-Match` changes `orgs`, `default_org` and `listeners`. A binding the receiver could not hold answers `422 invalid_binding`.
 - An ingest credential update or delete that loses a race changes nothing and answers `412` when its own `If-Match` no longer matches, else `409 conflict` because another write won.
+- A listener stays closed after its last credential goes. A delete answers `closed_listeners`, and `dry_run` returns them without deleting.
+- `open` needs `org:ingest_credentials:write` at system scope and a re-auth grant of kind `setting`, target `ingest_listeners`. It answers `409 listener_in_use` while a credential lists the listener.
 - A rotate returns the new token once. A rotate that loses a race answers the same: `412` on an `If-Match` it sent, else `409 conflict`.
 
 `/rules/import` writes nothing and `/rules/preview` checks the condition as a save would and writes nothing. `/system/version` feeds the console footer. `/system/deployment` also says whether compiled routing reaches the running apps. It is what a pane must not guess. `/deployment/admin-links` returns each admin UI's name, purpose, URL and `up`, `down` or `unknown`. It is for `admin` and `infra_admin` only (`deployment:admin_links:read`).

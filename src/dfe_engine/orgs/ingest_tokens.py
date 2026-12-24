@@ -18,10 +18,12 @@ per-listener secrets are derived: :func:`sync_bearer_tokens` rewrites them from 
 credentials after every change, so a deleted credential's token, or a disabled org's,
 stops working whichever writer made the change.
 
-The receiver authenticates a listener only while an accepted credential lists it.
-:func:`compile_listener_auth` compiles ``mode: bearer`` on that listener's secret then,
-and ``mode: none`` otherwise, under which a record takes ``default_org_id``: your org's
-first tenant id, ``unassigned`` with none named.
+A listener authenticates from the first credential that lists it until an operator opens
+it (:mod:`dfe_engine.orgs.token_listeners`). :func:`compile_listener_auth` compiles
+``mode: bearer`` on that listener's secret then, so with no token left the receiver
+refuses every request. A listener no credential ever listed runs ``mode: none``, under
+which a record takes ``default_org_id``: your org's first tenant id, ``unassigned`` with
+none named.
 
 On Kubernetes the ``file`` backend writes under the engine's own volume, which no
 receiver pod can mount. With ``DFE_ENGINE_INGEST_BEARER_SECRET`` set, :func:`sync_bearer_tokens`
@@ -122,11 +124,11 @@ def compile_listener_auth(
 ) -> dict[IngestListener, dict[str, Any]]:
     """Each bearer listener's dfe-receiver ``auth`` block.
 
-    ``mode: bearer`` on the listener's secret while an accepted credential other than
-    :data:`SYNTHETIC_DATA_CREDENTIAL` lists the listener, else ``mode: none``, under which the receiver lands a record under
-    ``default_org_id``. :func:`sync_bearer_tokens` writes the secret from the same accepted
-    credentials, so the mode and the secret agree on which ones a listener takes. The
-    receiver re-reads it every :data:`BEARER_REFRESH_SECONDS`.
+    ``mode: bearer`` on the listener's secret while the listener needs a token
+    (:func:`listeners_needing_token`), else ``mode: none``, under which the receiver lands
+    a record under ``default_org_id``. :func:`sync_bearer_tokens` writes the secret from
+    the accepted credentials, so a listener with none left holds no token and refuses every
+    request. The receiver re-reads it every :data:`BEARER_REFRESH_SECONDS`.
 
     Args:
         tenancy: The orgs and credentials to compile.
@@ -135,14 +137,38 @@ def compile_listener_auth(
     Returns:
         The block by listener, every listener present.
     """
-    listed: set[str] = set()
-    for credential in accepted_credentials(tenancy):
-        if credential.name != SYNTHETIC_DATA_CREDENTIAL:
-            listed.update(credential.listeners)
+    closed = listeners_needing_token(tenancy)
     return {
-        listener: bearer_auth(listener, backend) if listener in listed else {"mode": "none"}
+        listener: bearer_auth(listener, backend) if listener in closed else {"mode": "none"}
         for listener in BEARER_LISTENERS
     }
+
+
+def listing_credentials(tenancy: Tenancy, listener: IngestListener) -> list[IngestCredential]:
+    """The accepted credentials that list *listener*, the engine's own left out."""
+    return [
+        credential
+        for credential in accepted_credentials(tenancy)
+        if credential.name != SYNTHETIC_DATA_CREDENTIAL and listener in credential.listeners
+    ]
+
+
+def listeners_needing_token(tenancy: Tenancy) -> frozenset[IngestListener]:
+    """The listeners stored as closed, and those an accepted credential lists."""
+    listed = (listener for listener in BEARER_LISTENERS if listing_credentials(tenancy, listener))
+    return tenancy.token_listeners.union(listed)
+
+
+def listeners_left_closed(tenancy: Tenancy, credential: IngestCredential) -> list[IngestListener]:
+    """The listeners of *credential* that need a token and that, without it, none lists."""
+    closed = listeners_needing_token(tenancy)
+    return [
+        listener
+        for listener in BEARER_LISTENERS
+        if listener in credential.listeners
+        and listener in closed
+        and all(c.name == credential.name for c in listing_credentials(tenancy, listener))
+    ]
 
 
 def mint_token() -> str:
@@ -233,6 +259,25 @@ def mirror_bearer_tokens(entries: dict[str, str], mirror: SecretsManager) -> lis
     return written
 
 
+def _record_listed(registry: OrgRegistry, tenancy: Tenancy) -> None:
+    """Store any listener an accepted credential lists and the stored list lacks. Never raises.
+
+    A credential write stores them itself. This catches an org enabled since, and a
+    credential written while the deploy repo could not be.
+    """
+    missing = listeners_needing_token(tenancy) - tenancy.token_listeners
+    if not missing:
+        return
+    try:
+        registry.token_listeners.require(missing)
+    except Exception as exc:  # the bearer secrets must still be rewritten
+        logger.warning(
+            "ingest listeners not stored as needing a token",
+            listeners=sorted(missing),
+            error=str(exc),
+        )
+
+
 def sync_bearer_tokens(
     registry: OrgRegistry, secrets: DfeSecrets, mirror: SecretsManager | None = None
 ) -> list[str]:
@@ -251,8 +296,9 @@ def sync_bearer_tokens(
             first, so a refused mirror leaves it current and the next sync retries the mirror.
     """
     rewritten: set[str] = set()
-    accepted = accepted_credentials(Tenancy.read(registry))
-    entries = bearer_entries(accepted, secrets)
+    tenancy = Tenancy.read(registry)
+    _record_listed(registry, tenancy)
+    entries = bearer_entries(accepted_credentials(tenancy), secrets)
     for listener, content in entries.items():
         path = bearer_secret_path(listener)
         if secrets.get_or_none(path) == content:

@@ -32,7 +32,12 @@ from typing import TYPE_CHECKING
 
 from scalo.logger import logger
 
-from dfe_engine.orgs.ingest_credentials import IngestCredential, IngestCredentialRegistry
+from dfe_engine.orgs.ingest_credentials import (
+    SYNTHETIC_DATA_CREDENTIAL,
+    IngestCredential,
+    IngestCredentialRegistry,
+    IngestListener,
+)
 from dfe_engine.orgs.models import (
     ORG_NAME_PATTERN,
     UNASSIGNED_ORG_ID,
@@ -41,6 +46,7 @@ from dfe_engine.orgs.models import (
     Org,
 )
 from dfe_engine.orgs.tenant_scope import colliding_org, collision_refusal
+from dfe_engine.orgs.token_listeners import TokenListenerStore
 from dfe_engine.yaml_utils import contained_yaml_file, yaml_dump, yaml_load_cached
 
 if TYPE_CHECKING:
@@ -73,8 +79,13 @@ class OrgRegistry:
         self._listeners: list[Callable[[], None]] = []
         self._removal_listeners: list[Callable[[IngestCredential], None]] = []
         self.ingest_credentials = IngestCredentialRegistry(
-            self._dir / "ingest-credentials", self._changed, self._credential_removed
+            self._dir / "ingest-credentials",
+            self._changed,
+            self._credential_removed,
+            self._credential_listing,
         )
+        # The listeners that need a token. The app gives it the deploy repo.
+        self.token_listeners = TokenListenerStore(config_dir=self._dir.parent, crud=None)
         # Where your org is named. None leaves the registry with no org of its own.
         self.home: HomeOrgStore | None = None
 
@@ -117,6 +128,22 @@ class OrgRegistry:
                     ingest_id=credential.name,
                     error=str(exc),
                 )
+
+    def _credential_listing(self, credential: IngestCredential) -> frozenset[IngestListener]:
+        """Close the listeners *credential* lists, the engine's own credential closing none."""
+        if credential.name == SYNTHETIC_DATA_CREDENTIAL:
+            return frozenset()
+        return self.token_listeners.require(credential.listeners)
+
+    def reopen_unlisted(self, listeners: builtins.list[IngestListener], *, actor: str) -> None:
+        """Open those of *listeners* that no stored credential lists, for a create being undone."""
+        listed = {
+            listener
+            for credential in self.ingest_credentials.list()
+            if credential.name != SYNTHETIC_DATA_CREDENTIAL
+            for listener in credential.listeners
+        }
+        self.token_listeners.release(set(listeners) - listed, actor=actor)
 
     def create(
         self,
