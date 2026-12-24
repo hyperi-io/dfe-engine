@@ -46,7 +46,3 @@ loader:  # address is the receiver's own default
 buffer:
   memory_limit: 0  # auto-detect
   pressure_threshold: 0.8
-
-metrics:
-  enabled: true
-  address: "0.0.0.0:9090"

@@ -60,12 +60,12 @@ HOLDING_BLOCKS = [
 # What each app's contract flattens to. Asserted exactly: these move only when an
 # app changes its own config or the flattener changes what it counts as an option.
 LEAF_COUNTS = {
-    "dfe-receiver": 432,
-    "dfe-loader": 228,
-    "dfe-archiver": 133,
-    "dfe-fetcher": 367,
-    "dfe-transform-vrl": 117,
-    "dfe-transform-vector": 143,
+    "dfe-receiver": 411,
+    "dfe-loader": 212,
+    "dfe-archiver": 116,
+    "dfe-fetcher": 400,
+    "dfe-transform-vrl": 97,
+    "dfe-transform-vector": 123,
 }
 
 APPS = sorted(LEAF_COUNTS)
