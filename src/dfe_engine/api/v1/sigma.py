@@ -214,7 +214,7 @@ def _source_not_found(source_name: str) -> ProblemError:
     response_model=SourceMappingSummary,
     dependencies=[Depends(require_action(scopes_dict["sigma_read"]))],
 )
-async def get_field_mappings(
+def get_field_mappings(
     source_name: str,
     request: Request,
     user: CurrentUser,
@@ -247,7 +247,7 @@ async def get_field_mappings(
 
 
 @router.get("/views", response_model=Page[SigmaViewSummary], dependencies=[_READ])
-async def list_sigma_view_definitions(
+def list_sigma_view_definitions(
     request: Request,
     user: CurrentUser,
     query: ListParams,
@@ -259,7 +259,7 @@ async def list_sigma_view_definitions(
 
 
 @router.get("/views/{source_name}", response_model=SigmaViewDefinition, dependencies=[_READ])
-async def get_sigma_view_definition(
+def get_sigma_view_definition(
     source_name: str, request: Request, user: CurrentUser
 ) -> SigmaViewDefinition:
     """Get a source's stored Sigma view definition."""
@@ -310,7 +310,7 @@ async def delete_sigma_view_definition(
 
 
 @router.post("/views/{source_name}", response_model=SigmaViewResult, dependencies=[_WRITE])
-async def generate_sigma_view(
+def generate_sigma_view(
     source_name: str,
     request: Request,
     user: CurrentUser,
@@ -350,7 +350,7 @@ async def generate_sigma_view(
 
 
 @router.post("/views", response_model=list[SigmaViewResult], dependencies=[_WRITE])
-async def generate_all_sigma_views(
+def generate_all_sigma_views(
     request: Request,
     user: CurrentUser,
     database: str | None = Query(
@@ -377,7 +377,7 @@ async def generate_all_sigma_views(
     response_model=Page[LogsourceMatch],
     dependencies=[Depends(require_action(scopes_dict["sigma_read"]))],
 )
-async def find_sources_for_logsource(
+def find_sources_for_logsource(
     query: ListParams,
     request: Request,
     user: CurrentUser,
@@ -628,9 +628,7 @@ async def _run_sync(provider, catalog, actor, since, *, task) -> dict[str, Any]:
 
 
 @router.get("/providers", response_model=Page[ProviderConfig], dependencies=[_READ])
-async def list_providers(
-    query: ListParams, request: Request, user: CurrentUser
-) -> Page[ProviderConfig]:
+def list_providers(query: ListParams, request: Request, user: CurrentUser) -> Page[ProviderConfig]:
     """List provider configs (the built-in SigmaHQ default is present OOTB)."""
     return paginate(_provider_store(request).list_configs(), query)
 
@@ -649,7 +647,7 @@ async def register_provider(
 
 
 @router.get("/providers/{name}", response_model=ProviderConfig, dependencies=[_READ])
-async def get_provider(name: str, request: Request, user: CurrentUser) -> ProviderConfig:
+def get_provider(name: str, request: Request, user: CurrentUser) -> ProviderConfig:
     """Get one provider config."""
     try:
         return _provider_store(request).get_config(name)
@@ -751,7 +749,7 @@ async def sync_provider_endpoint(
 
 
 @router.get("/syncs/{task_id}", response_model=SyncResponse, dependencies=[_READ])
-async def get_sync(task_id: str, request: Request, user: CurrentUser) -> SyncResponse:
+def get_sync(task_id: str, request: Request, user: CurrentUser) -> SyncResponse:
     """Poll a provider-sync task."""
     info = _task_manager(request).get(task_id)
     # Match the EXACT kind (mirroring GET /sigma/propagations). A startswith
@@ -766,7 +764,7 @@ async def get_sync(task_id: str, request: Request, user: CurrentUser) -> SyncRes
 
 
 @router.get("/catalogue", response_model=Page[CatalogRuleSummary], dependencies=[_READ])
-async def list_catalogue(
+def list_catalogue(
     request: Request,
     user: CurrentUser,
     query: ListParams,
@@ -791,9 +789,7 @@ async def list_catalogue(
 
 
 @router.get("/catalogue/{rule_id}", response_model=CatalogRuleDetail, dependencies=[_READ])
-async def get_catalogue_rule(
-    rule_id: str, request: Request, user: CurrentUser
-) -> CatalogRuleDetail:
+def get_catalogue_rule(rule_id: str, request: Request, user: CurrentUser) -> CatalogRuleDetail:
     """Get one stored rule (full content + provenance)."""
     try:
         doc = _catalog(request).get_rule(rule_id)
@@ -852,7 +848,7 @@ async def delete_catalogue_rule(
 
 
 @router.get("/selected", response_model=SelectionResponse, dependencies=[_READ])
-async def list_selected(request: Request, user: CurrentUser) -> SelectionResponse:
+def list_selected(request: Request, user: CurrentUser) -> SelectionResponse:
     """List the ids of rules selected to implement."""
     return SelectionResponse(rules=_selection_store(request).list_selected())
 
@@ -1102,7 +1098,7 @@ async def propagate(
 
 
 @router.get("/propagations/{task_id}", response_model=PropagateResponse, dependencies=[_READ])
-async def get_propagation(
+def get_propagation(
     task_id: str, request: Request, user: CurrentUser, response: Response
 ) -> PropagateResponse:
     """Poll a propagate task."""

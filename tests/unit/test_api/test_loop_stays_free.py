@@ -37,6 +37,7 @@ from dfe_engine.api.v1 import (
     auth,
     backing_services,
     derived_schemas,
+    fieldmaps,
     gitops,
     governance,
     helm,
@@ -450,6 +451,10 @@ _THREADED_ROUTERS = [
     helm.router,
     governance.router,
     lifecycle.router,
+    schemas.router,
+    derived_schemas.router,
+    fieldmaps.router,
+    sigma.router,
 ]
 
 
@@ -474,14 +479,8 @@ def test_no_handler_on_a_deploy_repo_router_runs_its_body_on_the_loop(router):
     assert on_the_loop == []
 
 
-# Routers whose writes span several documents or reach the bus, though their handlers stay on the loop.
-_WRITING_ROUTERS = [
-    *_THREADED_ROUTERS,
-    schemas.router,
-    derived_schemas.router,
-    sigma.router,
-    kafka_topics.router,
-]
+# kafka_topics reaches the bus, though its handlers stay on the loop.
+_WRITING_ROUTERS = [*_THREADED_ROUTERS, kafka_topics.router]
 
 
 @pytest.mark.parametrize("router", _WRITING_ROUTERS, ids=lambda r: r.prefix)
