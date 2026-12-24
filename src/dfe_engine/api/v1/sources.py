@@ -3695,7 +3695,8 @@ async def delete_source(
     """Delete a source by name. Its fetcher instance, receiver rule and topics go with it.
 
     Events still on those topics, sent but not loaded yet, are lost. The ClickHouse
-    table and its rows stay, but the all-sources dashboards stop counting them.
+    table and its rows stay. The all-sources dashboards stop counting them when the
+    source had its own table, and still count its rows in a shared one.
 
     An engine-owned source -- the landing table's own -- is refused with 409
     ``conflict``, the same answer PUT and PATCH give.
