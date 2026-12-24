@@ -48,7 +48,7 @@ from dataclasses import dataclass
 from scalo.logger import logger
 
 from dfe_engine.backoff import jittered
-from dfe_engine.clickhouse.errors import ErrorCategory, classify, parse_code, server_message
+from dfe_engine.clickhouse.errors import ErrorCategory, caller_message, classify, parse_code
 from dfe_engine.hunts.ch_coordinator import ChCoordinator
 from dfe_engine.hunts.hunt_spec import HuntSpec
 from dfe_engine.hunts.runner_metrics import HuntRunnerMetrics
@@ -378,8 +378,8 @@ class HuntRunner:
         """
         if self._worker.fire_recorded(hunt_id, fire):
             return
-        # The driver's text ends with the server's internal URL, which the executions list must not show.
-        text = server_message(exc) or type(exc).__name__
+        # The executions list shows this. HuntFailures.failed logs the error's own text.
+        text = caller_message(exc) or type(exc).__name__
         try:
             self._coord.record_run(
                 hunt_id,

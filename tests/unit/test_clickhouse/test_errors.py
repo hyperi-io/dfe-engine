@@ -16,10 +16,12 @@ These classifiers are the SSoT the CH manager injects into scalo's
 from __future__ import annotations
 
 import pytest
+from clickhouse_connect.driver.exceptions import DatabaseError
 
 from dfe_engine.clickhouse.errors import (
     ChError,
     ErrorCategory,
+    caller_message,
     classify,
     is_connection_error,
     is_identity_error,
@@ -57,6 +59,79 @@ _SERVER_TEXT = "Code: 47. DB::Exception: Unknown identifier `x`. (UNKNOWN_IDENTI
 )
 def test_the_server_message_carries_no_driver_wrapper_or_url(raw, shown):
     assert server_message(Exception(raw)) == shown
+
+
+def _served(code: int, tail: str) -> DatabaseError:
+    return DatabaseError(f"Received ClickHouse exception, server response: Code: {code}. {tail}")
+
+
+_STOPPED = "ClickHouse stopped with {} on a value it read from a row or was given{}; the engine log has the reason"
+_OR_NULL = ", and the function's ...OrNull form reads such a value as NULL"
+
+
+@pytest.mark.parametrize(
+    ("exc", "told"),
+    [
+        *(
+            pytest.param(
+                _served(code, f"DB::Exception: Named. ({name}) (for url http://ch:8123)"),
+                f"Code: {code}. DB::Exception: Named. ({name})",
+                id=name,
+            )
+            for code, name in (
+                (46, "UNKNOWN_FUNCTION"),
+                (47, "UNKNOWN_IDENTIFIER"),
+                (60, "UNKNOWN_TABLE"),
+                (81, "UNKNOWN_DATABASE"),
+                (158, "TOO_MANY_ROWS"),
+                (159, "TIMEOUT_EXCEEDED"),
+                (201, "QUOTA_EXCEEDED"),
+                (241, "MEMORY_LIMIT_EXCEEDED"),
+                (497, "ACCESS_DENIED"),
+            )
+        ),
+        *(
+            pytest.param(
+                _served(code, f"DB::Exception: 'held (BACK)' ({name}) (version 26.8 (official))"),
+                _STOPPED.format(f"{name} (code {code})", hint),
+                id=name,
+            )
+            for code, name, hint in (
+                (6, "CANNOT_PARSE_TEXT", _OR_NULL),
+                (36, "BAD_ARGUMENTS", ""),
+                (41, "CANNOT_PARSE_DATETIME", _OR_NULL),
+                (42, "NUMBER_OF_ARGUMENTS_DOESNT_MATCH", ""),
+                (43, "ILLEGAL_TYPE_OF_ARGUMENT", ""),
+                (53, "TYPE_MISMATCH", ""),
+                (62, "SYNTAX_ERROR", ""),
+                (72, "CANNOT_PARSE_NUMBER", _OR_NULL),
+            )
+        ),
+        pytest.param(
+            _served(252, "DB::Exception: 'held back' (TOO_MANY_PARTS)"),
+            "ClickHouse stopped with TOO_MANY_PARTS (code 252); the engine log has the reason",
+            id="a-code-the-engine-does-not-list",
+        ),
+        pytest.param(
+            _served(60, "DB::Exception: x: Code: 36. DB::Exception: 'held back' (BAD_ARGUMENTS)"),
+            "ClickHouse stopped with an error (code 60); the engine log has the reason",
+            id="another-servers-error-inside",
+        ),
+        pytest.param(
+            DatabaseError("'held back'"),
+            "ClickHouse failed without an error code; the engine log has the reason",
+            id="a-driver-error-with-no-code",
+        ),
+        pytest.param(
+            _served(210, "DB::NetException: http://ch.internal (NETWORK_ERROR)"),
+            "ClickHouse could not be reached",
+            id="connection",
+        ),
+        pytest.param(ValueError("no customers"), "no customers", id="the-engines-own"),
+    ],
+)
+def test_a_caller_is_told_clickhouses_text_only_for_a_code_that_quotes_no_row(exc, told):
+    assert caller_message(exc) == told
 
 
 @pytest.mark.parametrize(

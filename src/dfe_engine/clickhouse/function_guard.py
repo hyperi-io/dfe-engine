@@ -505,6 +505,7 @@ def first_alias(tokens: Sequence[Token]) -> str | None:
         elif not in_type and _follows_an_operand(tokens, index):
             if not (in_interval and token.text.lower().removesuffix("s") in _INTERVAL_UNITS):
                 return token.text
+            in_interval = False
     return None
 
 
@@ -517,7 +518,11 @@ def _follows_an_operand(tokens: Sequence[Token], index: int) -> bool:
         and names_a_table(token)
         and before.token_type in _OPERAND_ENDS
         and not _is_word(token, _FOLLOW_AN_OPERAND)
-        and not _is_word(before, _BEFORE_AN_OPERAND)
+        # A path's last part, as in _json.zone, is a name whatever it spells.
+        and (
+            tokens[index - 2].token_type is TokenType.DOT
+            or not _is_word(before, _BEFORE_AN_OPERAND)
+        )
     )
 
 

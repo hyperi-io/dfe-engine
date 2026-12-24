@@ -64,7 +64,7 @@ from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth import AuthorizationError
 from dfe_engine.auth.audit import audit_permission_denied, audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
-from dfe_engine.clickhouse.errors import server_message
+from dfe_engine.clickhouse.errors import caller_message
 from dfe_engine.hunts.customers import hunt_tenant_ids
 from dfe_engine.hunts.hunt_config_registry import HuntConfigNotFoundError, default_display_name
 from dfe_engine.hunts.rule_condition import RuleCondition, RuleConditionError, compile_condition
@@ -1609,11 +1609,12 @@ def _run_stored_rule(
         # refusal. The SQL error says it once.
         if estimate.estimated_rows is None:
             estimate = _unmeasured_cost(window, "Not measured: the run failed, see the SQL error")
+        logger.warning("on-demand rule run failed", rule_id=rule.rule_id, error=str(exc))
         unknown = unknown_field_error(exc)
         error = (
             _map_sql_errors([unknown])[0]
             if unknown is not None
-            else SqlValidationError(message=server_message(exc))
+            else SqlValidationError(message=caller_message(exc))
         )
         return answer(
             estimate=estimate,

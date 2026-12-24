@@ -157,7 +157,7 @@ def indexed_table(ch_client, events_table):
 def _plan_codes(ch_client, table, condition) -> tuple[int | None, int | None]:
     """ClickHouse's error code for a plan with every index, and for one without skip indexes."""
     codes = []
-    for settings in ({}, {"use_skip_indexes": 0}):
+    for settings in ({}, rule_creation_service._PLAN_SETTINGS):
         try:
             ch_client.command(
                 f"EXPLAIN PLAN SELECT 1 FROM {table} WHERE {condition}", settings=settings

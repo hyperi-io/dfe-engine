@@ -13,15 +13,25 @@ without it, and the orgs and the window hold by the statement alone.
 
 import time
 import uuid
+from types import SimpleNamespace
 
 import pytest
 
-from dfe_engine.clickhouse.errors import unknown_identifier
+from dfe_engine.api.v1 import rulesV2
+from dfe_engine.clickhouse.errors import parse_code, unknown_identifier
+from dfe_engine.hunts.ch_coordinator import ChCoordinator
 from dfe_engine.hunts.checkpoint import predicate
 from dfe_engine.hunts.hunt_output import HuntResultSchema, matching_rows, row_alias
+from dfe_engine.hunts.hunt_spec import HuntSpec, HuntStatement
 from dfe_engine.hunts.rule_compiler import UNSEEN_TOKEN, WINDOW_TOKEN, _count_sql
 from dfe_engine.hunts.rule_creation_service import RuleCreationService
 from dfe_engine.hunts.rule_guard import preview_sql, refuse_rule_condition
+from dfe_engine.hunts.rule_model import Rule
+from dfe_engine.hunts.run_status import read_hunt_executions
+from dfe_engine.hunts.runner import HuntRunner
+from dfe_engine.hunts.schedule import current_fire
+from dfe_engine.hunts.worker import HuntWorker
+from dfe_engine.settings import HuntsSettings
 from tests.support.caller_conditions import ORDINARY_SCOPE_TEXT, SCOPE_TEXT
 
 pytest.importorskip("clickhouse_connect")
@@ -165,3 +175,112 @@ def test_a_table_with_no_org_column_is_named_when_the_rule_is_saved(ch_client, h
             preview_sql(hunted, "no_org", "_timestamp_load", "host = 'web'", 60, tenant_ids=OWN)
         )
     assert unknown_identifier(raised.value) == "_org_id"
+
+
+# A condition ClickHouse fails on the other org's record, the code it fails with, and a
+# record of the caller's own that it reads.
+UNREADABLE = {
+    "text": ("toUInt8(_raw) = 1", 6, "1"),
+    "argument": ("parseTimeDelta(_raw) = 1", 36, "1s"),
+    "date": ("parseDateTime(_raw, '%Y') = now()", 41, "2026"),
+    "format": ("printf(_raw, 'x') = 'x'", 42, "%s"),
+    "type": ("stringToH3(_raw) = 1", 43, "89184926cc3ffff"),
+    "syntax": ("formatQuery(_raw) = 'x'", 62, "SELECT 1"),
+    "number": ("parseReadableSize(_raw) = 1", 72, "1 B"),
+    "pattern": ("match('x', _raw)", 427, "x"),
+}
+HELD_BACK = "(held-back"
+
+
+def _hunt_error(client, database: str, where: str, hunt: str, now: int) -> str:
+    """What the executions list shows for a hunt whose rule ClickHouse fails."""
+    insert = HuntResultSchema().build_insert_select(
+        target_db=database,
+        target_table="detection",
+        source_db=database,
+        source_table="main",
+        where_clause=where,
+        rule_id="r1",
+        rule_name="r1",
+        hunt_name=hunt,
+        severity="high",
+        timestamp_placeholder=WINDOW_TOKEN,
+        tenant_ids=OWN,
+        unseen_condition=UNSEEN_TOKEN,
+    )
+    statement = HuntStatement(
+        sql=insert,
+        rule_id="r1",
+        source=(database, "main"),
+        target=(database, "detection"),
+        where_clause=where,
+        row=row_alias(where),
+    )
+    spec = HuntSpec(hunt_id=hunt, interval_seconds=600, tenant_ids=OWN, queries=[statement])
+    coord = ChCoordinator(client, database=database, sleep=lambda _s: None, monotonic=lambda: 0.0)
+    coord.ensure_schema()
+    assert HuntRunner(coord, HuntWorker(client, coord), {hunt: spec}, cap=4).tick(now) == 0
+    [execution] = read_hunt_executions(client, database, hunt, limit=10, offset=0)[0]
+    return execution.error
+
+
+@pytest.mark.parametrize("name", UNREADABLE)
+def test_an_error_holds_no_value_from_another_orgs_row(ch_client, dfe_db, monkeypatch, name):
+    where, code, own = UNREADABLE[name]
+    now, hunt = int(time.time()), f"h_{uuid.uuid4().hex[:8]}"
+    loaded = current_fire(hunt, 600, now) - 60
+    ch_client.insert(
+        f"{dfe_db}.main",
+        [[loaded, loaded, "own", own], [loaded, loaded, "other", HELD_BACK]],
+        column_names=["_timestamp_load", "_timestamp", "_org_id", "_raw"],
+    )
+    rule = Rule(rule_id="r1", where_clause=where, source_db=dfe_db, source_table="main")
+    service = RuleCreationService(ch_client=ch_client)
+    monkeypatch.setattr(rulesV2, "_rule_service", lambda _settings: service)
+    monkeypatch.setattr(rulesV2, "_source_read", lambda *_args: (dfe_db, "main", ""))
+
+    # ClickHouse's own text does hold it, so its absence below is the engine's doing.
+    with pytest.raises(ClickHouseError, match="held-back") as raised:
+        ch_client.query(preview_sql(dfe_db, "main", "_timestamp_load", where, 60, tenant_ids=OWN))
+    assert parse_code(raised.value) == code
+
+    ran = rulesV2._run_stored_rule(
+        name="r1",
+        source_name="main",
+        cost_window_minutes=60,
+        tenant_ids=OWN,
+        settings=SimpleNamespace(hunts=HuntsSettings()),
+        registry=None,
+        sources=None,
+        schemas=None,
+        rule=rule,
+    )
+    told = {
+        "run": ran.model_dump_json(),
+        "preview": service._preview_volume(rule, 60, OWN).model_dump_json(),
+        "execution": _hunt_error(ch_client, dfe_db, where, hunt, now),
+    }
+
+    assert {place: f"(code {code})" in text for place, text in told.items()} == dict.fromkeys(
+        told, True
+    )
+    assert {place: "held-back" in text for place, text in told.items()} == dict.fromkeys(
+        told, False
+    )
+
+
+@pytest.mark.parametrize(
+    "where", ["parseTimeDelta(_org_id) = 1", "stringToH3(_org_id) = 1", "toUInt8(_org_id) = 1"]
+)
+def test_a_save_holds_no_value_from_the_tables_keys(ch_client, dfe_db, where):
+    ch_client.insert(
+        f"{dfe_db}.main",
+        [[START, START, "held-back", "{}"]],
+        column_names=["_timestamp_load", "_timestamp", "_org_id", "_raw"],
+    )
+
+    errors = RuleCreationService(ch_client=ch_client).validate_sql(
+        f"SELECT * FROM {dfe_db}.main WHERE {where}"
+    )
+
+    assert "held-back" not in str(errors)

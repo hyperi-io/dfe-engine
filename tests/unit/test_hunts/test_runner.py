@@ -944,18 +944,32 @@ class _RunRecordingCoordinator(_RecordingCoordinator):
         self.runs.append({"hunt_id": hunt_id, "rows_written": rows_written, **extra})
 
 
-def test_a_failed_fire_stores_the_server_message_without_its_url():
+@pytest.mark.parametrize(
+    ("server", "stored"),
+    [
+        pytest.param(
+            "Code: 60. DB::Exception: Unknown table. (UNKNOWN_TABLE)",
+            "Code: 60. DB::Exception: Unknown table. (UNKNOWN_TABLE)",
+            id="names-only",
+        ),
+        pytest.param(
+            "Code: 36. DB::Exception: Invalid text 'held back'. (BAD_ARGUMENTS)",
+            "ClickHouse stopped with BAD_ARGUMENTS (code 36) on a value it read from a row or "
+            "was given; the engine log has the reason",
+            id="may-quote-a-row",
+        ),
+    ],
+)
+def test_a_failed_fire_stores_only_what_a_caller_may_read(server, stored):
     coord = _RunRecordingCoordinator()
     worker = _TableWorker(
         error=(
-            "Received ClickHouse exception, code: 62, server response: Code: 62. "
-            "DB::Exception: Syntax error. (SYNTAX_ERROR) (for url http://clickhouse.internal:8123)"
+            f"Received ClickHouse exception, code: 1, server response: {server} "
+            "(for url http://clickhouse.internal:8123)"
         )
     )
     runner, now = _due_runner(coord, worker, failures=HuntFailures(jitter=_exact))
 
     runner.tick(now)
 
-    assert [(run["status"], run["error"]) for run in coord.runs] == [
-        ("failed", "Code: 62. DB::Exception: Syntax error. (SYNTAX_ERROR)")
-    ]
+    assert [(run["status"], run["error"]) for run in coord.runs] == [("failed", stored)]

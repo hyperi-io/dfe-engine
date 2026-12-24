@@ -59,6 +59,7 @@ from ..clickhouse.errors import (
     UNKNOWN_IDENTIFIER_CODE,
     UNKNOWN_IDENTIFIER_NAME,
     ErrorCategory,
+    caller_message,
     parse_code,
     server_message,
     unknown_identifier,
@@ -416,7 +417,13 @@ _SQL_REFUSALS = frozenset({36, 42, 43, 44, 46, 47, 53, 386})
 
 # ClickHouse builds a condition for every skip index from the whole filter, which takes seconds
 # for a long filter on hundreds of indexes. Names, types and functions resolve without them.
-_PLAN_SETTINGS = {"use_skip_indexes": 0}
+# The other three plan from the table's key and partition values, which an error may quote.
+_PLAN_SETTINGS = {
+    "use_skip_indexes": 0,
+    "use_primary_key": 0,
+    "use_partition_pruning": 0,
+    "use_statistics": 0,
+}
 
 # ClickHouse error codes the preview names in its own words.
 _TOO_MANY_ROWS = 158
@@ -480,9 +487,9 @@ def preview_failure_reason(
         return "it needed more memory than ClickHouse allows it"
     if error.category is ErrorCategory.CONNECTION:
         return "ClickHouse could not be reached"
-    message = server_message(exc)
-    detail = message.splitlines()[0] if error.user_safe and message else ""
-    return f"ClickHouse refused it ({detail})" if detail else "ClickHouse refused it"
+    logger.warning("rule volume preview refused", source=source, error=str(exc))
+    told = caller_message(exc).splitlines()[0]
+    return f"ClickHouse refused it ({told})" if error.user_safe else told
 
 
 # -- Service ------------------------------------------------

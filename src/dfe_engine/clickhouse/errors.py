@@ -14,7 +14,9 @@ THIRD-PARTY-NOTICES):
     layer keys off);
   - :func:`wrap_ch_error` turns a raw driver error into a typed :class:`ChError`
     carrying the CH code + category + ``user_safe``, so callers branch meaningfully
-    and the raw driver text is never assumed safe to show a user.
+    and the raw driver text is never assumed safe to show a user;
+  - :func:`caller_message` is the one text of an error that may leave the engine, in an
+    answer or a stored execution.
 
 Retry SSoT (plan 13.1, verified against the driver docs): retry with backoff on
 202 TOO_MANY_SIMULTANEOUS_QUERIES and the connection codes 209 SOCKET_TIMEOUT /
@@ -82,15 +84,27 @@ class _Meta:
 
 
 # Curated subset of ClickHouse ErrorCodes.cpp - the codes we categorise/act on.
-# user_safe=True means the CH message is a user's own fault (safe to surface).
+# user_safe=True means ClickHouse raises the code from the statement's names or its limits,
+# so the message holds no value read from a row.
 _CODES: dict[int, _Meta] = {
-    36: _Meta(ErrorCategory.USER_ERROR, user_safe=True),  # BAD_ARGUMENTS
-    43: _Meta(ErrorCategory.USER_ERROR, user_safe=True),  # ILLEGAL_TYPE_OF_ARGUMENT
+    6: _Meta(ErrorCategory.USER_ERROR),  # CANNOT_PARSE_TEXT
+    12: _Meta(ErrorCategory.USER_ERROR),  # PARAMETER_OUT_OF_BOUND
+    27: _Meta(ErrorCategory.USER_ERROR),  # CANNOT_PARSE_INPUT_ASSERTION_FAILED
+    36: _Meta(ErrorCategory.USER_ERROR),  # BAD_ARGUMENTS
+    38: _Meta(ErrorCategory.USER_ERROR),  # CANNOT_PARSE_DATE
+    41: _Meta(ErrorCategory.USER_ERROR),  # CANNOT_PARSE_DATETIME
+    42: _Meta(ErrorCategory.USER_ERROR),  # NUMBER_OF_ARGUMENTS_DOESNT_MATCH
+    43: _Meta(ErrorCategory.USER_ERROR),  # ILLEGAL_TYPE_OF_ARGUMENT
+    46: _Meta(ErrorCategory.USER_ERROR, user_safe=True),  # UNKNOWN_FUNCTION
     47: _Meta(ErrorCategory.USER_ERROR, user_safe=True),  # UNKNOWN_IDENTIFIER
-    53: _Meta(ErrorCategory.USER_ERROR, user_safe=True),  # TYPE_MISMATCH
+    53: _Meta(ErrorCategory.USER_ERROR),  # TYPE_MISMATCH
     57: _Meta(ErrorCategory.EXISTS, user_safe=True),  # TABLE_ALREADY_EXISTS
     60: _Meta(ErrorCategory.NOT_FOUND, user_safe=True),  # UNKNOWN_TABLE
-    62: _Meta(ErrorCategory.USER_ERROR, user_safe=True),  # SYNTAX_ERROR
+    # A function that parses SQL text raises it on a row's value too.
+    62: _Meta(ErrorCategory.USER_ERROR),  # SYNTAX_ERROR
+    69: _Meta(ErrorCategory.USER_ERROR),  # ARGUMENT_OUT_OF_BOUND
+    70: _Meta(ErrorCategory.USER_ERROR),  # CANNOT_CONVERT_TYPE
+    72: _Meta(ErrorCategory.USER_ERROR),  # CANNOT_PARSE_NUMBER
     81: _Meta(ErrorCategory.NOT_FOUND, user_safe=True),  # UNKNOWN_DATABASE
     82: _Meta(ErrorCategory.EXISTS, user_safe=True),  # DATABASE_ALREADY_EXISTS
     158: _Meta(ErrorCategory.RESOURCE_LIMIT, user_safe=True),  # TOO_MANY_ROWS
@@ -122,8 +136,9 @@ class ChError(Exception):
     """A typed ClickHouse error - carries the CH ``code``, category + ``user_safe``.
 
     ``user_safe`` marks a caller-fault error whose message is safe to surface. A
-    server/connection error is not (do not leak internals). Callers catch ChError
-    (or check ``.category``) instead of parsing driver text.
+    server/connection error is not (do not leak internals), and neither is one that may
+    quote a row's value. Callers catch ChError (or check ``.category``) instead of
+    parsing driver text.
     """
 
     def __init__(
@@ -142,6 +157,8 @@ class ChError(Exception):
 
 _DRIVER_PREFIX_RE = re.compile(r"^.*?server response:\s*", re.DOTALL)
 _URL_SUFFIX_RE = re.compile(r"\s*\(for url [^)]*\)\s*$")
+# ClickHouse ends its text with the error's name, then on some paths its version.
+_ERROR_NAME_RE = re.compile(r"\(([A-Z][A-Z0-9_]+)\)(?:\s*\(version [^()]*(?:\([^()]*\))?\))?\s*$")
 
 
 def server_message(exc: BaseException) -> str:
@@ -153,6 +170,39 @@ def server_message(exc: BaseException) -> str:
     """
     text = _DRIVER_PREFIX_RE.sub("", str(exc).strip(), count=1)
     return _URL_SUFFIX_RE.sub("", text).strip()
+
+
+def caller_message(exc: BaseException) -> str:
+    """What *exc* may say outside the engine: in an answer, a stored execution or a warning.
+
+    ClickHouse's own text for a ``user_safe`` code. For any other its error name and code,
+    since that text may hold a value from a row the caller can't read. An error the engine
+    raised itself keeps its text. Whoever calls this logs the full text for the operator.
+    """
+    from clickhouse_connect.driver.exceptions import ClickHouseError
+
+    if classify(exc) is ErrorCategory.CONNECTION:
+        return "ClickHouse could not be reached"
+    text = server_message(exc)
+    code = parse_code(exc)
+    meta = _CODES.get(code) if code is not None else None
+    if code is None and not isinstance(exc, ClickHouseError):
+        return text
+    # A second one is another server's error, quoted under this code.
+    nested = text.count("DB::Exception") > 1
+    if meta is not None and meta.user_safe and not nested:
+        return text
+    if code is None:
+        return "ClickHouse failed without an error code; the engine log has the reason"
+    named = None if nested else _ERROR_NAME_RE.search(text)
+    name = named.group(1) if named else "an error"
+    said = f"ClickHouse stopped with {name} (code {code})"
+    if meta is None or meta.category is not ErrorCategory.USER_ERROR:
+        return f"{said}; the engine log has the reason"
+    said += " on a value it read from a row or was given"
+    if name.startswith(("CANNOT_PARSE", "CANNOT_CONVERT")):
+        said += ", and the function's ...OrNull form reads such a value as NULL"
+    return f"{said}; the engine log has the reason"
 
 
 def parse_code(exc: BaseException) -> int | None:
