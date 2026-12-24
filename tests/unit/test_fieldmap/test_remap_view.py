@@ -113,7 +113,7 @@ _P = "assumeNotNull(_json).`p`"
         ),
         pytest.param(
             "Enum8('a', 'b')",
-            f"accurateCastOrNull(toString({_P}), 'Enum8(\\'a\\', \\'b\\')')",
+            f"accurateCastOrNull(toString({_P}), 'Enum8(''a'', ''b'')')",
             id="quoted-type",
         ),
     ],
@@ -189,3 +189,14 @@ def test_safe_type_allows_real_types_rejects_breakout():
         _safe_type("String) OR (1=1")
     with pytest.raises(RemapViewError):
         _safe_type("Decimal(10, 2")
+    for more_than_a_type in ("String'", "String, String", "String -- ", "Array((SELECT 1))"):
+        with pytest.raises(RemapViewError):
+            _safe_type(more_than_a_type)
+
+
+def test_a_backslash_in_a_json_path_stays_in_its_name():
+    d = RemapViewDefinition(
+        standard="ecs", source_name="win", columns=[RemapColumn(field="X", json_path="a\\")]
+    )
+
+    assert ".`a\\\\` AS Nullable(String)) AS `X`" in build_remap_view_ddl(d, db="default")

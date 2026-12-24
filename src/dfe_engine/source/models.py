@@ -37,6 +37,7 @@ from dfe_engine.api.conventions import PathTree
 from dfe_engine.clickhouse.function_guard import (
     CallNotPermittedError,
     refuse_calls_outside_the_row,
+    refuse_more_than_a_declaration,
     refuse_more_than_a_value,
 )
 from dfe_engine.core_resources.yaml_resource_type import ResourceType
@@ -51,6 +52,7 @@ from dfe_engine.schema_cache import reseed_clears
 from dfe_engine.source.engine_registry import EngineRegistry, InvalidEngineError
 from dfe_engine.source.type_registry import (
     LOWCARDINALITY_ATTRIBUTE,
+    MAX_COLUMN_TEXT_LENGTH,
     Cardinality,
     current_use_case,
     fold_cardinality,
@@ -187,6 +189,7 @@ class SchemaColumn(BaseModel):
     )
     default: str | None = Field(
         default=None,
+        max_length=MAX_COLUMN_TEXT_LENGTH,
         description="DEFAULT expression",
     )
     order: int | None = Field(
@@ -195,10 +198,12 @@ class SchemaColumn(BaseModel):
     )
     expr: str | None = Field(
         default=None,
+        max_length=MAX_COLUMN_TEXT_LENGTH,
         description="DFE directive (@source, @computed, @generated)",
     )
     comment: str | None = Field(
         default=None,
+        max_length=MAX_COLUMN_TEXT_LENGTH,
         description="Human-readable column description",
     )
     field_type: str | None = Field(
@@ -209,11 +214,13 @@ class SchemaColumn(BaseModel):
     )
     ch_override: str | None = Field(
         default=None,
+        max_length=MAX_COLUMN_TEXT_LENGTH,
         description="Exact ClickHouse type -- bypasses primitive mapping",
     )
     codec: str | None = Field(
         default=None,
-        description="Explicit CODEC contents, emitted verbatim - required to set a codec with ch_override",
+        max_length=MAX_COLUMN_TEXT_LENGTH,
+        description="Explicit CODEC contents, such as Delta(8), ZSTD(1) - required to set a codec with ch_override",
     )
     max_dynamic_paths: int | None = Field(
         default=None,
@@ -226,6 +233,7 @@ class SchemaColumn(BaseModel):
     )
     index: str | None = Field(
         default=None,
+        max_length=MAX_COLUMN_TEXT_LENGTH,
         description=(
             "Exact index TYPE and GRANULARITY, emitted verbatim after the index "
             "name and column -- for a shape the use_case template cannot express. "
@@ -311,28 +319,40 @@ class SchemaColumn(BaseModel):
             except Exception as e:
                 errors.append(f"Column {self.name!r}: {e}")
 
-        errors.extend(self.offbox_default_errors())
+        errors.extend(self.ddl_text_errors())
 
         return errors
 
-    def offbox_default_errors(self) -> list[str]:
-        """Why this column's default expression may not be rendered into DDL.
+    def ddl_text_errors(self) -> list[str]:
+        """Why the text this column puts in its DDL as written may not be rendered.
 
+        A codec, an index and a ``ch_override`` are each names with literal arguments.
         A DEFAULT, MATERIALIZED or ALIAS expression is evaluated by ClickHouse on
         every insert or read of the column, so a call reading outside the row or
         posting it to another service fires on the data path, not on one query. An
         enum with no ``ch_override`` holds its values there, so it may be a list.
         """
-        if not self.default:
-            return []
-        subject = f"The default for column {self.name!r}"
-        values = self.type == "enum" and not self.ch_override
-        try:
-            refuse_calls_outside_the_row(self.default, subject=subject)
-            refuse_more_than_a_value(self.default, subject=subject, a_list=values)
-        except CallNotPermittedError as exc:
-            return [str(exc)]
-        return []
+        errors: list[str] = []
+        for field in ("default", "ch_override", "codec", "index"):
+            text = getattr(self, field)
+            if not text:
+                continue
+            subject = f"The {field} for column {self.name!r}"
+            try:
+                if field == "default":
+                    values = self.type == "enum" and not self.ch_override
+                    refuse_calls_outside_the_row(text, subject=subject)
+                    refuse_more_than_a_value(text, subject=subject, a_list=values)
+                else:
+                    refuse_more_than_a_declaration(
+                        text,
+                        subject=subject,
+                        a_list=field == "codec",
+                        granularity=field == "index",
+                    )
+            except CallNotPermittedError as exc:
+                errors.append(str(exc))
+        return errors
 
 
 # ---------------------------------------------------------------------------

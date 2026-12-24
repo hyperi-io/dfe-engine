@@ -29,6 +29,7 @@ from dfe_engine.api.conventions import PathTree
 from dfe_engine.core_resources.yaml_resource_type import ResourceType
 from dfe_engine.source.type_registry import (
     LOWCARDINALITY_ATTRIBUTE,
+    MAX_COLUMN_TEXT_LENGTH,
     Cardinality,
     current_use_case,
     fold_cardinality,
@@ -88,10 +89,16 @@ class SchemaColumn(BaseModel):
         ),
     )
     use_case: str | None = Field(default=None, description="Use case of the column")
-    default: str | None = Field(default=None, description="DEFAULT expression")
+    default: str | None = Field(
+        default=None, max_length=MAX_COLUMN_TEXT_LENGTH, description="DEFAULT expression"
+    )
     order: int | None = Field(default=None, description="Position in ORDER BY / PRIMARY KEY")
-    expr: str | None = Field(default=None, description="Expression for the column")
-    comment: str | None = Field(default=None, description="Comment for the column")
+    expr: str | None = Field(
+        default=None, max_length=MAX_COLUMN_TEXT_LENGTH, description="Expression for the column"
+    )
+    comment: str | None = Field(
+        default=None, max_length=MAX_COLUMN_TEXT_LENGTH, description="Comment for the column"
+    )
     field_type: str | None = Field(
         default=None,
         validation_alias=AliasChoices("_field_type", "field_type"),
@@ -100,10 +107,12 @@ class SchemaColumn(BaseModel):
     )
     ch_override: str | None = Field(
         default=None,
+        max_length=MAX_COLUMN_TEXT_LENGTH,
         description="Exact ClickHouse type -- bypasses primitive mapping",
     )
     codec: str | None = Field(
         default=None,
+        max_length=MAX_COLUMN_TEXT_LENGTH,
         description="Explicit CODEC contents -- required to set a codec with ch_override",
     )
     matched_searchable: list[str] = Field(
