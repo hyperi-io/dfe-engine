@@ -371,6 +371,63 @@ class TestSecrets:
         with pytest.raises(contract.CredentialReentryError, match=r"primary changed url"):
             contract.restore_masked_at(stored, path, edited)
 
+    @pytest.mark.parametrize("name", ["credential_secret", "private_key_secret"])
+    @pytest.mark.parametrize(
+        ("written", "shown"),
+        [
+            ("vault:kv/data/gh:token", "vault:kv/data/gh:token"),
+            ("env:GH_TOKEN", "env:GH_TOKEN"),
+            ("file:/run/secrets/gh", "file:/run/secrets/gh"),
+            ("ghp-4471", contract.REDACTED),
+            ("aws:prod/gh", contract.REDACTED),
+            ("", ""),
+        ],
+    )
+    def test_a_marked_secret_source_shows_a_reference_and_hides_a_literal(
+        self, name, written, shown
+    ):
+        marked = {
+            "type": ["string", "null"],
+            "x-scalo-secret": True,
+            "writeOnly": True,
+            "default": None,
+        }
+        fields = {
+            name: marked,
+            "client_secret": marked,
+            "connections": {
+                "type": "array",
+                "items": {"type": "object", "properties": {"id": {"type": "string"}, name: marked}},
+            },
+        }
+        found = contract.AppContract(
+            service="dfe-fetcher",
+            available=True,
+            source=contract.ContractSource.MOUNT,
+            schema={
+                "type": "object",
+                "properties": {"github": {"type": "object", "properties": fields}},
+            },
+        )
+        block = {
+            name: written,
+            "client_secret": "env:CS",
+            "connections": [{"id": "a", name: written}],
+        }
+        overlay = {"config": {"github": block}}
+        read = {f.path: f for f in contract.resolve_config(found, overlay).fields}
+        assert (read[f"config.github.{name}"].value, read[f"config.github.{name}"].secret) == (
+            shown,
+            False,
+        )
+        assert read["config.github.connections"].value == [{"id": "a", name: shown}]
+        assert read["config.github.client_secret"].secret is True
+        assert contract.redact_overlay(found, overlay)["config"]["github"] == {
+            name: shown,
+            "client_secret": contract.REDACTED,
+            "connections": [{"id": "a", name: shown}],
+        }
+
     @pytest.mark.parametrize(("marked", "secret"), [(False, False), (True, True)])
     def test_a_definition_that_lists_itself_is_judged_and_ends(self, marked, secret):
         node: dict = {"type": "string"}

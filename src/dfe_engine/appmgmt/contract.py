@@ -39,6 +39,7 @@ from dfe_engine.gitcrud.engine import del_path, flatten, get_path, set_path
 from dfe_engine.manifest import ManifestError, manifest_path
 from dfe_engine.masking import (
     CREDENTIAL_MAP,
+    CREDENTIAL_REFERENCE_PREFIXES,
     SECRET_GROUPS,
     credential_name,
     hides_a_host,
@@ -531,9 +532,17 @@ def secret_name(name: str, section: str = "", *, mapping: bool = False) -> bool:
         return credential_name("_".join(parts[:-1]), section)
     if not credential_name(name, section):
         return False
-    if len(parts) > 1 and parts[-1] in ("secret", "secrets") and parts[-2] in SECRET_SOURCE_WORDS:
+    if _names_secret_source(name):
         return False
     return not (mapping and parts[-1] in SECTION_TERMS)
+
+
+def _names_secret_source(name: str) -> bool:
+    """Whether a name ends in ``secret`` after a word in :data:`SECRET_SOURCE_WORDS`."""
+    parts = words(name)
+    return (
+        len(parts) > 1 and parts[-1] in ("secret", "secrets") and parts[-2] in SECRET_SOURCE_WORDS
+    )
 
 
 def _object_branch(branch: dict) -> bool:
@@ -566,12 +575,15 @@ def _wholly_secret(path: str, node: dict, root: dict) -> bool:
 
     Its name says so, its schema marks it, or it lists values each marked secret, as
     bearer tokens are. A map or list of objects with credential fields is not: its
-    other fields are settings an operator needs to see.
+    other fields are settings an operator needs to see. Nor is a secret source, marked
+    or not: :func:`_redact` shows the reference it holds.
     """
     parts = path.split(".")
     section = parts[-2] if len(parts) > 1 else ""
     if secret_name(parts[-1], section, mapping=_takes_fields(node, root)):
         return True
+    if _names_secret_source(parts[-1]):
+        return False
     for branch in _branches(node, root):
         if _marked_secret(branch):
             return True
@@ -597,6 +609,19 @@ def _masked(value: Any) -> Any:
     if isinstance(value, list):
         return [_masked(item) for item in value]
     return REDACTED
+
+
+def _holds_reference(name: str, value: Any) -> bool:
+    """Whether ``value``, held under ``name``, says where a secret is kept.
+
+    dfe-fetcher marks ``credential_secret`` as a secret in case an operator pastes the
+    credential there, so only text naming a provider is shown.
+    """
+    return (
+        _names_secret_source(name)
+        and isinstance(value, str)
+        and value.startswith(CREDENTIAL_REFERENCE_PREFIXES)
+    )
 
 
 def _shown_text(text: str) -> str:
@@ -653,9 +678,8 @@ def _redact(
     if not entry and isinstance(value, dict) and words(name) == SECRET_GROUPS:
         return _shown_toggles(value)
     branches = _branches(node, root) if node is not None else []
-    if any(_marked_secret(b) for b in branches) or secret_name(
-        name, section, mapping=_has_fields(value)
-    ):
+    marked = any(_marked_secret(b) for b in branches) and not _holds_reference(name, value)
+    if marked or secret_name(name, section, mapping=_has_fields(value)):
         return _masked(value)
     if isinstance(value, str):
         return _shown_text(value)
