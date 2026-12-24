@@ -296,6 +296,8 @@ _LITERAL_TOKENS = frozenset(
     {TokenType.STRING, TokenType.NUMBER, TokenType.HEX_STRING, TokenType.BIT_STRING}
 )
 
+_ARGUMENT_TOKENS = _LITERAL_TOKENS | {TokenType.COMMA, TokenType.EQ, TokenType.DASH}
+
 _OPENING = frozenset({TokenType.L_PAREN, TokenType.L_BRACKET, TokenType.L_BRACE})
 _CLOSING = frozenset({TokenType.R_PAREN, TokenType.R_BRACKET, TokenType.R_BRACE})
 
@@ -459,11 +461,15 @@ def refuse_more_than_a_value(sql: str, *, subject: str, a_list: bool = False) ->
         a_list: Whether commas separate its parts, as in an enum's values.
 
     Raises:
-        CallNotPermittedError: It ends the expression it stands for, leaves a bracket
-            open, holds a SELECT, or names a table after IN.
+        CallNotPermittedError: It holds nothing or a comment, ends the expression it
+            stands for, leaves a bracket open, holds a SELECT, or names a table after IN.
     """
     depth = 0
     tokens = tokenize(sql, subject=subject)
+    if not tokens:
+        raise CallNotPermittedError(f"{subject} holds no SQL")
+    if any(token.comments for token in tokens):
+        raise CallNotPermittedError(f"{subject} may not hold a comment")
     for index, token in enumerate(tokens):
         kind = token.token_type
         depth += (kind in _OPENING) - (kind in _CLOSING)
@@ -475,6 +481,61 @@ def refuse_more_than_a_value(sql: str, *, subject: str, a_list: bool = False) ->
             raise CallNotPermittedError(f"{subject} may not read another table")
     if depth:
         raise CallNotPermittedError(f"{subject} has a bracket with no partner")
+
+
+# A name with its arguments in brackets, or a list of them. Each letter is one token.
+_ONE_DECLARATION = re.compile(r"n(?:\(\))?")
+_DECLARATIONS = re.compile(r"n(?:\(\))?(?:,n(?:\(\))?)*")
+
+
+def refuse_more_than_a_declaration(
+    sql: str, *, subject: str, a_list: bool = False, granularity: bool = False
+) -> None:
+    """Raise unless ``sql`` is a name with arguments: a type, codec, index or engine.
+
+    The arguments are names and literals, with commas, ``=``, ``-`` and brackets
+    between them, as in ``Enum8('a' = 1)`` or ``text(tokenizer = ngrams(3))``.
+
+    Args:
+        sql: SQL spliced into a CREATE or ALTER as written.
+        subject: What the caller supplied, named in the message.
+        a_list: Whether it may be several, comma-separated, as in ``Delta, ZSTD(1)``.
+        granularity: Whether ``GRANULARITY <n>`` may follow, as on an index.
+
+    Raises:
+        CallNotPermittedError: It is anything else, or calls out of the row.
+    """
+    refuse_more_than_a_value(sql, subject=subject, a_list=True)
+    tokens = tokenize(sql, subject=subject)
+    refuse_calls_outside_the_row(sql, subject=subject, tokens=tokens)
+    if (
+        granularity
+        and len(tokens) > 2
+        and tokens[-2].text.upper() == "GRANULARITY"
+        and tokens[-1].token_type is TokenType.NUMBER
+        and tokens[-1].text.isdecimal()
+    ):
+        tokens = tokens[:-2]
+    depth = 0
+    shape = []
+    for token in tokens:
+        kind = token.token_type
+        depth -= kind in _CLOSING
+        if depth == 0:
+            if kind in _OPENING | _CLOSING | {TokenType.COMMA}:
+                shape.append(token.text)
+            else:
+                quoted = kind in _LITERAL_TOKENS | _NAME_TOKENS - {TokenType.VAR}
+                shape.append("?" if quoted or not token.text.isidentifier() else "n")
+        elif not (kind in _OPENING | _CLOSING | _ARGUMENT_TOKENS or names_a_table(token)):
+            raise CallNotPermittedError(f"{subject} may not hold {token.text}")
+        depth += kind in _OPENING
+    if not (_DECLARATIONS if a_list else _ONE_DECLARATION).fullmatch("".join(shape)):
+        form = "a comma-separated list of names" if a_list else "one name"
+        tail = ", then GRANULARITY <n>" if granularity else ""
+        raise CallNotPermittedError(
+            f"{subject} must be {form}, each with any arguments in brackets{tail}"
+        )
 
 
 def refuse_calls_outside_the_row(

@@ -132,6 +132,8 @@ The table lists each field of a column definition and whether it is required.
 | `comment` | No | Human description. Never a directive |
 | `ch_override` | No | Exact ClickHouse type -- bypasses primitive mapping |
 
+Each field that reaches the table's SQL holds one thing: `default` one value, `ch_override` one type, `codec` one list of codecs, `index` one index, and a source's `engine` one engine. Saving or deploying anything else fails with a message naming the column and the field.
+
 ---
 
 ## Type Axis: Primitives

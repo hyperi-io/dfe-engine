@@ -26,6 +26,11 @@ import re
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from dfe_engine.clickhouse.function_guard import (
+    CallNotPermittedError,
+    refuse_more_than_a_declaration,
+)
+from dfe_engine.clickhouse.quoting import quote_identifier, quote_literal
 from dfe_engine.schema.schema_ddl import unsafe_ident_reason
 
 # Standard JSON column name across all schema profiles. The canonical constant
@@ -36,14 +41,6 @@ JSON_COLUMN = "_json"
 
 # ``\Z``, not ``$``: ``$`` also matches before a trailing newline.
 _STANDARD_RE = re.compile(r"^[a-z][a-z0-9_]*\Z")
-
-# A conservative allow-list for an operator-declared ClickHouse type used verbatim
-# in a CAST. Letters/digits/underscore plus the punctuation real CH types need -
-# parentheses (parametrised types), commas + spaces (Enum/DateTime args) and single
-# quotes (Enum member literals). It deliberately rejects anything that could break
-# out of the CAST expression (backticks, semicolons, ...). ``\Z``, not ``$``: ``$`` also
-# matches before a trailing newline.
-_CH_TYPE_RE = re.compile(r"^[A-Za-z0-9_(), ']+\Z")
 
 # Declared types a JSON-derived column reads with ClickHouse's to<T>OrNull, bare or Nullable.
 _NUMERIC = r"U?Int(?:8|16|32|64|128|256)|Float32|Float64"
@@ -163,33 +160,12 @@ def _quoted_ident(name: str, *, what: str) -> str:
     return f"`{_safe_ident(name, what=what)}`"
 
 
-def _parens_balanced(s: str) -> bool:
-    """Check parentheses are properly nested (open-count never negative, ends at zero).
-
-    This is what blocks a CAST breakout - a premature ``)`` (e.g.
-    ``String) OR (1=1``) closes the CAST early and injects the trailer, yet has
-    an equal ()-count, so a bare count check misses it.
-    """
-    depth = 0
-    for ch in s:
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth < 0:
-                return False
-    return depth == 0
-
-
 def _safe_type(ch_type: str) -> str:
-    """Validate an operator-declared ClickHouse type for a CAST (allow-list).
-
-    The charset already blocks the obvious injectors (=, ;, backtick, ...). The
-    remaining break-out is an unbalanced/premature ``)`` that ends the CAST early,
-    so parentheses must be properly nested too.
-    """
-    if not _CH_TYPE_RE.match(ch_type) or not _parens_balanced(ch_type):
-        raise RemapViewError(f"illegal ClickHouse type: {ch_type!r}")
+    """An operator-declared ClickHouse type, refused unless it is one type and no more."""
+    try:
+        refuse_more_than_a_declaration(ch_type, subject=f"The type {ch_type!r}")
+    except CallNotPermittedError as exc:
+        raise RemapViewError(f"illegal ClickHouse type: {exc}") from exc
     return ch_type
 
 
@@ -206,7 +182,7 @@ def _json_accessor(json_path: str) -> str:
         raise RemapViewError(f"illegal json_path (backtick): {json_path!r}")
     if not json_path:
         raise RemapViewError("empty json_path")
-    return f"assumeNotNull({JSON_COLUMN}).`{json_path}`"
+    return f"assumeNotNull({JSON_COLUMN}).{quote_identifier(json_path)}"
 
 
 def _json_typed(accessor: str, ch_type: str | None) -> str:
@@ -225,8 +201,7 @@ def _json_typed(accessor: str, ch_type: str | None) -> str:
         return f"to{numeric.group(1) or numeric.group(2)}OrNull(toString({accessor}))"
     if _STRING_TYPE_RE.match(safe):
         return f"CAST({accessor} AS {safe})"
-    quoted = safe.replace("'", "\\'")
-    return f"accurateCastOrNull(toString({accessor}), '{quoted}')"
+    return f"accurateCastOrNull(toString({accessor}), {quote_literal(safe)})"
 
 
 def _column_select_expr(col: RemapColumn) -> str:

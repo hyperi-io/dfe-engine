@@ -125,6 +125,7 @@ def apply_meta_schema_export(
     """
     from dfe_engine.core_resources.policy import schema_registry_path_is_core
     from dfe_engine.schema.registry import SchemaValidationError, canonical_schema_path
+    from dfe_engine.schema.schema_manager import SchemaManager, SchemaVersionError
 
     require_known_format(document.format)
 
@@ -153,6 +154,10 @@ def apply_meta_schema_export(
         versions=document.versions,  # ty: ignore[invalid-argument-type]
         path=canonical,
     )
+    try:
+        SchemaManager.validate_meta_schema_columns(meta)
+    except SchemaVersionError as exc:
+        raise ExchangeError(str(exc)) from exc
     result = MetaSchemaImportResult(
         path=canonical,
         resource_type="custom",

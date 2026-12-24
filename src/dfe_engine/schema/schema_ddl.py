@@ -426,13 +426,13 @@ class DDLGenerator:
         enum primitive's codec, which an explicit ``ch_override`` would drop.
 
         Raises:
-            DDLGenerationError: The column's name is unsafe in DDL, or its DEFAULT
-                reads outside the row.
+            DDLGenerationError: The column's name is unsafe in DDL, or
+                :meth:`SchemaColumn.ddl_text_errors` refuses its text.
             TypeRegistryError: The column's type, attribute or override is not
                 in the registry.
         """
         quote_ident(col.name, what="column name")
-        refusals = col.offbox_default_errors()
+        refusals = col.ddl_text_errors()
         if refusals:
             raise DDLGenerationError(refusals[0])
         self._registry.resolve(

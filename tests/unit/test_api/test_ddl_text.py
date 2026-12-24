@@ -1,0 +1,71 @@
+#  Project:      dfe-engine
+#  File:         tests/unit/test_api/test_ddl_text.py
+#  Purpose:      The API refuses schema and engine text that is more than one codec, type or engine
+#  Language:     Python
+#
+#  License:      BUSL-1.1
+#  Copyright:    (c) 2026 HYPERI PTY LIMITED
+"""Nothing refused is written, so no later deploy can read it back."""
+
+import pytest
+
+from tests.support.ddl_text import REFUSED_TEXT
+
+SCHEMAS = "/api/v1/schemas"
+
+# A schema write takes no ``index``: the API's column model has no such field.
+WRITABLE = {name: text for name, text in REFUSED_TEXT.items() if text[0] != "index"}
+
+REFUSED_ENGINES = {
+    "a second statement": "ReplacingMergeTree(seen; SELECT 1)",
+    "a second clause": "ReplacingMergeTree(seen) ORDER BY tuple()",
+    "a comment": "ReplacingMergeTree(seen -- )",
+    "an expression": "ReplacingMergeTree(seen + 1)",
+    "an open bracket": "ReplacingMergeTree(seen",
+}
+
+
+def _version(field: str, value: str) -> dict:
+    column = {"name": "extra", "type": "string", "_field_type": "base", field: value}
+    return {"date": "2026-01-01", "type": "model", "summary": "probe", "columns": [column]}
+
+
+@pytest.mark.parametrize("name", WRITABLE)
+def test_no_schema_route_writes_refused_text(client, admin_headers, name):
+    field, value = WRITABLE[name]
+    bad = {"current": "1.0.0", "versions": {"1.0.0": _version(field, value)}}
+    good = {"current": "1.0.0", "versions": {"1.0.0": _version("codec", "ZSTD(1)")}}
+    kept = client.post(f"{SCHEMAS}/definitions/meta/kept", json=good, headers=admin_headers)
+    assert kept.status_code == 201, kept.text
+
+    answers = {
+        "create": client.post(f"{SCHEMAS}/definitions/meta/probe", json=bad, headers=admin_headers),
+        "add version": client.post(
+            f"{SCHEMAS}/definitions/meta/kept/versions",
+            json={"type": "addition", "columns": bad["versions"]["1.0.0"]["columns"]},
+            headers=admin_headers,
+        ),
+        "import": client.post(
+            f"{SCHEMAS}/import", json={"path": "meta/probe", **bad}, headers=admin_headers
+        ),
+    }
+
+    assert {way: answer.status_code for way, answer in answers.items()} == dict.fromkeys(
+        answers, 422
+    )
+    for answer in answers.values():
+        assert f"The {field} for column 'extra' " in answer.json()["detail"]
+    listed = client.get(SCHEMAS, headers=admin_headers).text
+    assert "meta/kept" in listed
+    assert "meta/probe" not in listed
+
+
+@pytest.mark.parametrize("engine", REFUSED_ENGINES.values(), ids=list(REFUSED_ENGINES))
+def test_no_source_is_written_with_a_refused_engine(client, admin_headers, sample_source, engine):
+    body = {**sample_source, "schema_config": {"engine": engine}}
+
+    answer = client.post("/api/v1/sources", json=body, headers=admin_headers)
+
+    assert answer.status_code == 422, answer.text
+    listed = client.get(f"/api/v1/sources/{sample_source['source']}", headers=admin_headers)
+    assert listed.status_code == 404
