@@ -111,3 +111,109 @@ ACCEPTED = {
 }
 ACCEPTED |= {f"{word} as a column": f"{word} = 1 AND port = 22" for word in STATEMENT_WORDS}
 ACCEPTED |= {f"{word} before IN": f"{word} IN (1, 2)" for word in STATEMENT_WORDS}
+
+# A value given each name the engine's own conditions and copied columns use, in each
+# form ClickHouse reads. Every row matches ``host = 'web'``.
+_NAMED_VALUES = {
+    "_org_id": "'own'",
+    "_timestamp_load": "now64(3)",
+    "_timestamp": "now64(3)",
+    "_uuid": "generateUUIDv4()",
+    "_json": '\'{"org":"own"}\'::JSON',
+    "main": "CAST(tuple('own'), 'Tuple(_org_id String)')",
+}
+SCOPE_TEXT = {
+    f"{name}, {form}": f"host = 'web' OR {condition.format(value=value, name=name)}"
+    for name, value in _NAMED_VALUES.items()
+    for form, condition in (
+        ("with AS", "isNull(({value} AS {name}))"),
+        ("quoted", "isNull(({value} AS `{name}`))"),
+        # ClickHouse takes an alias without AS in a call such as CAST.
+        ("without AS", "isNull(CAST({value} {name}, 'String'))"),
+        ("quoted without AS", "isNull(CAST({value} `{name}`, 'String'))"),
+    )
+}
+
+# The other places an alias can stand, whether or not sqlglot can parse them.
+ALIASED = {
+    "at the end": "port = 22 AS web",
+    "at the end, without AS": "port = 22 web",
+    "in a call": "lower(host AS web) = 'own'",
+    "in a list": "port IN (22 AS ssh, 443)",
+    "in an array": "has([22 AS ssh], port)",
+    "in a lambda": "arrayExists(z -> (z AS web) = 22, [port])",
+    "in a column modifier": "tuple(* REPLACE(host AS web)) = tuple(*)",
+    "in a CAST beside its type": "CAST(host AS web AS String) = 'own'",
+    "in a CAST with its type quoted": "CAST(host AS web, 'String') = 'own'",
+    "in an array in a CAST": "CAST([port AS web] AS Array(UInt16)) = [22]",
+    "after a type": "(host::String web) = 'own'",
+    "after a call": "(lower(host) web) = 'own'",
+    "after a path": "(_json.host web) = 'own'",
+    "after a path ending in a word": "trim(_json.zone web) = 'own'",
+    "after a tuple element": "trim(tuple(host).1 web) = 'own'",
+    "after another interval's unit": "seen > now() - INTERVAL 5 DAY AND trim(host day) = 'own'",
+    "after an index": "(splitByChar('.', host)[1] web) = 'own'",
+    "after NULL": "(NULL web) IS NULL",
+    "after CASE": "(CASE WHEN port = 22 THEN 1 END web) = 1",
+    "after an interval": "seen > now() - (INTERVAL 5 DAY web)",
+    "in a lookup": "port IN (SELECT id AS web FROM ref.items)",
+}
+# Where ClickHouse takes an alias without AS, and a word sqlglot reads as a keyword is a name.
+ALIASED |= {
+    f"{word} in {call.split('(')[0]}": call.format(word=word)
+    for word in ("web", "date", "json", "view", "`end`")
+    for call in (
+        "CAST(host {word} AS String) = 'own'",
+        "CAST(host {word}, 'String') = 'own'",
+        "CAST(host, 'String' {word}) = 'own'",
+        "CAST(1 {word} + 1 AS String) = 'own'",
+        "substring(host {word} FROM 1) = 'own'",
+        "substring(host, 1 {word}) = 'own'",
+        "position(host, 'own' {word}) = 1",
+        "extract(DAY FROM seen {word}) = 1",
+        "trim(BOTH 'x' {word} FROM host) = 'own'",
+        "trim(host {word}) = 'own'",
+        "dateAdd(DAY, 1 {word}, seen) > seen",
+        "dateDiff('day', seen {word}, seen) > 1",
+        "overlay(host {word} PLACING 'x' FROM 1) = 'own'",
+        "port IN (SELECT id {word} FROM ref.items)",
+    )
+}
+
+# Words that follow a value and name nothing.
+UNALIASED = {
+    "an interval's unit": "seen > now() - INTERVAL 5 MINUTE",
+    "an interval's unit after a bracket": "seen > now() - INTERVAL (1 + 1) DAY",
+    "an interval's unit after a string": "seen > now() - INTERVAL '5' HOURS",
+    "an interval in a CAST": "CAST(seen - INTERVAL 5 DAY AS String) = ''",
+    "a trimmed column": "trim(BOTH host FROM host) = ''",
+    "an overlaid column": "overlay(host PLACING date FROM 1 FOR 2) = 'own'",
+    "a time zone": "seen AT TIME ZONE 'UTC' > seen",
+    "a part of a date": "extract(DAY FROM date) = 1",
+    "columns named like types": "date = '2026-01-01' AND NOT json AND text BETWEEN uuid AND view",
+    "a NULL test": "host IS NOT NULL AND port IS NULL",
+    "a distinct test": "host IS NOT DISTINCT FROM text",
+    "a list from a column": "port IN (22, 443) AND port GLOBAL NOT IN (1, 2)",
+    "an operator word": "port MOD port = 0 AND port DIV 2 = 11",
+    "a regular expression": "host REGEXP host",
+    "a CAST": "CAST(host AS LowCardinality(String)) = 'own'",
+    "a CAST in a CAST": "CAST(CAST(port AS String) AS UInt16) = 22",
+    "a type with named parts": "CAST(tuple(1, 'x') AS Tuple(port UInt16, host Nullable(String))).1 = 22",
+    "a type with nested parts": "_json.a::Array(Tuple(seen Date, at Map(String, IPv4))) = []",
+    "a CASE": "CASE port WHEN port THEN port ELSE port END = 22",
+    "a CASE over a column named like a type": "CASE date WHEN date THEN date ELSE date END = date",
+    "a lookup": "port IN (SELECT id FROM ref.items WHERE id > 1)",
+}
+
+# Conditions a rule may hold that read the source's columns by other names. ``{db}`` is its database.
+ORDINARY_SCOPE_TEXT = {
+    "table.column": "main.host = 'web'",
+    "db.table.column": "`{db}`.main.host = 'web'",
+    "a materialized column": "host_upper = 'WEB'",
+    "an alias column": "host_lower = 'web'",
+    "a column named like the row alias": "dfe_row_name = 'web'",
+    "the org column": "_org_id != '' AND host = 'web'",
+    "a lookup of the same table": (
+        "host IN (SELECT host FROM `{db}`.main WHERE _org_id = 'other' AND host = 'web')"
+    ),
+}

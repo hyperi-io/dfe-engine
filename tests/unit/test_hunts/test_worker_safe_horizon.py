@@ -155,7 +155,7 @@ def test_a_fire_the_cap_let_go_leaves_the_next_fire_reading_from_its_horizon():
     worker.run(RULES_HUNT, 1600)
 
     [sql] = ch.commands
-    assert "_timestamp_load >= toDateTime64(680, 3)" in sql
+    assert "`_timestamp_load` >= toDateTime64(680, 3)" in sql
     assert coord.marks["safe_from"] == 0
 
 
@@ -209,7 +209,7 @@ def test_an_unreadable_safe_horizon_holds_the_fire_as_unknown_lag(
     assert not worker.hold_for_safe_horizon(RULES_HUNT, 1600)
     worker.run(RULES_HUNT, 1600)
     [sql] = ch.commands
-    assert f"_timestamp_load >= toDateTime64({next_read_start}, 3)" in sql
+    assert f"`_timestamp_load` >= toDateTime64({next_read_start}, 3)" in sql
 
 
 def test_deferrals_are_counted_per_poll_and_per_fire(manager):
@@ -254,8 +254,8 @@ def test_a_rule_reads_the_overlap_and_skips_what_it_detected_over_the_same_windo
 
     [sql] = ch.commands
     window = (
-        f"(_timestamp_load >= toDateTime64({read_start}, 3) "
-        "AND _timestamp_load < toDateTime64(1000, 3))"
+        f"(`_timestamp_load` >= toDateTime64({read_start}, 3) "
+        "AND `_timestamp_load` < toDateTime64(1000, 3))"
     )
     assert sql == (
         f"INSERT INTO `d`.`det` SELECT _uuid FROM `d`.`src` WHERE {window} AND "
@@ -270,7 +270,7 @@ def test_a_direct_query_cannot_skip_what_it_saw_so_it_reads_no_overlap():
 
     assert ch.commands == [
         "INSERT INTO d.det SELECT * FROM d.src WHERE "
-        "(_timestamp_load >= toDateTime64(950, 3) AND _timestamp_load < toDateTime64(1000, 3))"
+        "(`_timestamp_load` >= toDateTime64(950, 3) AND `_timestamp_load` < toDateTime64(1000, 3))"
     ]
 
 
@@ -309,7 +309,7 @@ def test_a_failed_write_after_a_capped_fire_keeps_the_re_read_range(fail_on):
     worker.run(RULES_HUNT, 1600)
     [sql] = ch.commands
     # 820 (fire - 180) is inside the read, and the dedupe skips what an attempt already wrote.
-    assert "_timestamp_load >= toDateTime64(680, 3)" in sql
+    assert "`_timestamp_load` >= toDateTime64(680, 3)" in sql
     assert "_uuid NOT IN (SELECT matched_uuid FROM `d`.`det`" in sql
 
 

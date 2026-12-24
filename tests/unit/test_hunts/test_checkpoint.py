@@ -35,7 +35,7 @@ def test_predicate_casts_its_bounds_to_the_columns_type():
     # integer bound compares a count of seconds against a timestamp.
     p = predicate(950, 1000)
     assert p == (
-        "(_timestamp_load >= toDateTime64(950, 3) AND _timestamp_load < toDateTime64(1000, 3))"
+        "(`_timestamp_load` >= toDateTime64(950, 3) AND `_timestamp_load` < toDateTime64(1000, 3))"
     )
 
 

@@ -232,7 +232,9 @@ def test_a_query_clickhouse_refuses_is_named_not_passed(seeded, manager):
     assert result.cost_estimate is not None
     assert result.cost_estimate.band is VolumeBand.UNMEASURED
     assert result.volume_warnings == [
-        "The alert-volume preview could not finish: ClickHouse refused it. "
+        "The alert-volume preview could not finish: ClickHouse stopped with CANNOT_PARSE_TEXT "
+        "(code 6) on a value it read from a row or was given, and the function's ...OrNull form "
+        "reads such a value as NULL; the engine log has the reason. "
         "This rule's alert volume is unknown until it runs."
     ]
 
