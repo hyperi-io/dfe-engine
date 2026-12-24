@@ -429,7 +429,7 @@ class TestTheStartupReconcileParksAuthoredFiles:
         written = instances.read_overlay(crud, app)
         assert get_path(written, "fileSets.transforms.files") == [program]
 
-        dormant = _receiver_source(state="dormant", transform=source.transform.model_dump())
+        dormant = source.model_copy(update={"state": "dormant"})
         _reconcile(crud, _Registry([dormant]), settings)
 
         assert app.parked_name not in crud.list(instances.HELMVARS_CLASS)
