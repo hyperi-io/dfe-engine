@@ -162,6 +162,8 @@ def _quoted_ident(name: str, *, what: str) -> str:
 
 def _safe_type(ch_type: str) -> str:
     """An operator-declared ClickHouse type, refused unless it is one type and no more."""
+    if ch_type != ch_type.strip():
+        raise RemapViewError(f"illegal ClickHouse type: {ch_type!r}")
     try:
         refuse_more_than_a_declaration(ch_type, subject=f"The type {ch_type!r}")
     except CallNotPermittedError as exc:

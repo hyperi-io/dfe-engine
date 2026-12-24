@@ -7,8 +7,11 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """Nothing refused is written, so no later deploy can read it back."""
 
+from pathlib import Path
+
 import pytest
 
+from dfe_engine.yaml_utils import yaml_dump
 from tests.support.ddl_text import REFUSED_TEXT
 
 SCHEMAS = "/api/v1/schemas"
@@ -69,3 +72,24 @@ def test_no_source_is_written_with_a_refused_engine(client, admin_headers, sampl
     assert answer.status_code == 422, answer.text
     listed = client.get(f"/api/v1/sources/{sample_source['source']}", headers=admin_headers)
     assert listed.status_code == 404
+
+
+@pytest.mark.parametrize("route", ["build", "deploy"])
+def test_a_schema_file_edited_by_hand_is_refused_as_the_callers_fault(
+    client, admin_headers, sample_source, api_settings, route
+):
+    column = {"name": "extra", "type": "string", "codec": "ZSTD(1); SELECT 1"}
+    schemas = Path(api_settings.schemas.schemas_dir)
+    (schemas / "meta").mkdir(parents=True, exist_ok=True)
+    versions = {"1.0.0": {"columns": [column]}}
+    yaml_dump({"current": "1.0.0", "versions": versions}, schemas / "meta" / "edited.yaml")
+    body = {**sample_source, "schema_config": {"meta_schema": "meta/edited"}}
+    created = client.post("/api/v1/sources", json=body, headers=admin_headers)
+    assert created.status_code == 201, created.text
+
+    answer = client.post(
+        f"/api/v1/sources/{sample_source['source']}/{route}", json={}, headers=admin_headers
+    )
+
+    assert answer.status_code == 400, answer.text
+    assert "The codec for column 'extra' " in answer.json()["detail"]

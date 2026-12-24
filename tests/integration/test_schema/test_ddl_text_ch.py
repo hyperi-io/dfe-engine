@@ -18,42 +18,59 @@ from tests.support.ddl_text import ACCEPTED_TEXT, REFUSED_TEXT
 pytestmark = [pytest.mark.integration, pytest.mark.own_clickhouse]
 
 
-def _columns(field: str, value: str) -> list[SchemaColumn]:
+KEY = SchemaColumn.model_validate(
+    {"name": "id", "type": "integer", "attribute": ["not_null"], "order": 0}
+)
+
+
+def _extra(field: str, value: str) -> SchemaColumn:
     kind = "integer" if "Delta" in value else "string"
-    extra = {"name": "extra", "type": kind, "attribute": ["not_null"], field: value}
-    key = {"name": "id", "type": "integer", "attribute": ["not_null"], "order": 0}
-    return [SchemaColumn.model_validate(column) for column in (key, extra)]
+    column = {"name": "extra", "type": kind, "attribute": ["not_null"], field: value}
+    return SchemaColumn.model_validate(column)
 
 
-def test_accepted_text_makes_its_table_and_refused_text_is_never_sent(
+def test_accepted_text_makes_its_column_and_refused_text_is_never_sent(
     manager_client, clickhouse_test_database
 ):
+    db = clickhouse_test_database
     generator = DDLGenerator(TypeRegistry.default())
-    config = DDLConfig(db=clickhouse_test_database)
+    config = DDLConfig(db=db)
 
-    def deploy(table: str, field: str, value: str) -> None:
-        ddl = generator.generate_create_table(table, _columns(field, value), config)
-        manager_client.execute(ddl)
+    def create(table: str, *columns: SchemaColumn) -> None:
+        manager_client.execute(generator.generate_create_table(table, list(columns), config))
+
+    def add_to(table: str, column: SchemaColumn) -> None:
+        manager_client.execute(generator.generate_alter_add_column(table, column, config))
+        for statement in generator.generate_alter_add_indexes(table, column, config):
+            manager_client.execute(statement)
+
+    def changes_sent() -> int:
+        manager_client.execute("SYSTEM FLUSH LOGS")
+        return manager_client.query(
+            "SELECT count() FROM system.query_log WHERE position(query, {db:String}) > 0"
+            " AND query_kind IN ('Create', 'Alter', 'Delete', 'Drop')",
+            parameters={"db": db},
+        ).result_rows[0][0]
 
     for number, text in enumerate(ACCEPTED_TEXT.values()):
-        deploy(f"accepted_{number}", *text)
-    for number, text in enumerate(REFUSED_TEXT.values()):
-        with pytest.raises(DDLGenerationError):
-            deploy(f"refused_{number}", *text)
-
-    manager_client.command("SYSTEM FLUSH LOGS")
-    sent = "SELECT count() FROM system.query_log WHERE query ILIKE {text:String}"
-    counts = {
-        table: manager_client.query(
-            sent + " AND query_kind = 'Create'",
-            parameters={"text": f"%{clickhouse_test_database}%{table}\\_%"},
-        ).result_rows[0][0]
-        for table in ("accepted", "refused")
-    }
-    assert counts["accepted"] >= len(ACCEPTED_TEXT)
-    assert counts["refused"] == 0
-    tables = manager_client.query(
-        "SELECT count() FROM system.tables WHERE database = {db:String}",
-        parameters={"db": clickhouse_test_database},
+        create(f"made_{number}", KEY, _extra(*text))
+        create(f"grown_{number}", KEY)
+        add_to(f"grown_{number}", _extra(*text))
+    with_extra = manager_client.query(
+        "SELECT count() FROM system.columns WHERE database = {db:String} AND name = 'extra'",
+        parameters={"db": db},
     ).result_rows
-    assert tables[0][0] == len(ACCEPTED_TEXT)
+    assert with_extra == [(2 * len(ACCEPTED_TEXT),)]
+
+    create("kept", KEY)
+    manager_client.execute(f"INSERT INTO {db}.kept (id) VALUES (1)")
+    before = changes_sent()
+    assert before > 0
+    for text in REFUSED_TEXT.values():
+        with pytest.raises(DDLGenerationError):
+            create("refused", KEY, _extra(*text))
+        with pytest.raises(DDLGenerationError):
+            add_to("kept", _extra(*text))
+
+    assert changes_sent() == before
+    assert manager_client.query(f"SELECT id FROM {db}.kept").result_rows == [(1,)]

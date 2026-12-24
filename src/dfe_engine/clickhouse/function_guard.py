@@ -50,6 +50,8 @@ import re
 from collections.abc import Sequence
 from typing import ClassVar
 
+import sqlglot
+from sqlglot import exp
 from sqlglot.dialects.clickhouse import ClickHouse
 from sqlglot.dialects.dialect import Dialect
 from sqlglot.errors import SqlglotError
@@ -370,12 +372,15 @@ def _refuse_text_read_two_ways(sql: str, subject: str) -> None:
 
 def _refuse_from_without_select(tokens: Sequence[Token], subject: str) -> None:
     """Raise for a query written without SELECT, which ClickHouse reads as ``SELECT *``."""
+    groups, selecting = _bracket_groups(tokens)
     for index, token in enumerate(tokens):
         if token.token_type is not TokenType.FROM or not _may_start_a_from_clause(tokens, index):
             continue
-        opener, selects = _own_brackets(tokens, index)
-        argument = opener is not None and 0 < opener < index - 1
-        if selects or (argument and tokens[opener - 1].text.lower() in _CALLS_TAKING_FROM):
+        opener = groups[index]
+        argument = 0 < opener < index - 1
+        if opener in selecting or (
+            argument and tokens[opener - 1].text.lower() in _CALLS_TAKING_FROM
+        ):
             continue
         raise CallNotPermittedError(
             f"{subject} may not use FROM without a SELECT: "
@@ -401,23 +406,28 @@ def _may_start_a_from_clause(tokens: Sequence[Token], index: int) -> bool:
     return following.token_type in _OPENING | {TokenType.STRING} or names_a_table(following)
 
 
-def _own_brackets(tokens: Sequence[Token], index: int) -> tuple[int | None, bool]:
-    """The bracket open around ``index``, None at the top, and whether it holds a SELECT."""
-    selects = False
-    opener = None
-    for step, ends in ((-1, TokenType.L_PAREN), (1, TokenType.R_PAREN)):
-        depth = 0
-        at = index + step
-        while 0 <= at < len(tokens):
-            kind = tokens[at].token_type
-            if kind is ends and depth == 0:
-                opener = at if step < 0 else opener
-                break
-            if kind in (TokenType.L_PAREN, TokenType.R_PAREN):
-                depth += -1 if kind is ends else 1
-            selects = selects or (kind is TokenType.SELECT and depth == 0)
-            at += step
-    return opener, selects
+def _bracket_groups(tokens: Sequence[Token]) -> tuple[list[int], set[int]]:
+    """The opening bracket each token sits in, and those brackets holding a SELECT.
+
+    Outside every bracket the number is below zero, and a closing bracket with no
+    partner starts another such group.
+    """
+    groups: list[int] = []
+    selecting: set[int] = set()
+    opened: list[int] = []
+    top = -1
+    for index, token in enumerate(tokens):
+        if token.token_type is TokenType.R_PAREN:
+            if opened:
+                opened.pop()
+            else:
+                top -= 1
+        groups.append(opened[-1] if opened else top)
+        if token.token_type is TokenType.SELECT:
+            selecting.add(groups[-1])
+        elif token.token_type is TokenType.L_PAREN:
+            opened.append(index)
+    return groups, selecting
 
 
 def names_a_table(token: Token) -> bool:
@@ -437,19 +447,24 @@ def in_takes_a_table(tokens: Sequence[Token], index: int) -> bool:
 
     ClickHouse reads a lone name after IN, bracketed or not, as a table unless a
     column of that name shadows it. Anything but a bracket after IN is refused, and
-    a bracket holding nothing but a name is too.
+    a bracket holding nothing but a name is too. After a dot ``1e5`` and ``0x1f`` are names.
     """
-    following = tokens[index + 1 :]
-    opened = 0
-    while opened < len(following) and following[opened].token_type is TokenType.L_PAREN:
-        opened += 1
-    if not opened:
+    first = index + 1
+    while first < len(tokens) and tokens[first].token_type is TokenType.L_PAREN:
+        first += 1
+    if first == index + 1:
         return True
-    inside = following[opened:]
-    run = 0
-    while run < len(inside) and names_a_table(inside[run]):
-        run += 1
-    return 0 < run < len(inside) and inside[run].token_type is TokenType.R_PAREN
+    end = first
+    while end < len(tokens) and (
+        names_a_table(tokens[end])
+        or (end > first and tokens[end - 1].token_type is TokenType.DOT and _is_number(tokens[end]))
+    ):
+        end += 1
+    return first < end < len(tokens) and tokens[end].token_type is TokenType.R_PAREN
+
+
+def _is_number(token: Token) -> bool:
+    return token.token_type in _LITERAL_TOKENS - {TokenType.STRING}
 
 
 def refuse_more_than_a_value(sql: str, *, subject: str, a_list: bool = False) -> None:
@@ -462,7 +477,8 @@ def refuse_more_than_a_value(sql: str, *, subject: str, a_list: bool = False) ->
 
     Raises:
         CallNotPermittedError: It holds nothing or a comment, ends the expression it
-            stands for, leaves a bracket open, holds a SELECT, or names a table after IN.
+            stands for or adds a clause after it, leaves a bracket open, holds a SELECT,
+            or names a table after IN.
     """
     depth = 0
     tokens = tokenize(sql, subject=subject)
@@ -481,6 +497,25 @@ def refuse_more_than_a_value(sql: str, *, subject: str, a_list: bool = False) ->
             raise CallNotPermittedError(f"{subject} may not read another table")
     if depth:
         raise CallNotPermittedError(f"{subject} has a bracket with no partner")
+    if not a_list and not _is_one_expression(sql, tokens):
+        raise CallNotPermittedError(f"{subject} must be one expression, with nothing after it")
+
+
+def _is_one_expression(sql: str, tokens: Sequence[Token]) -> bool:
+    """Whether ``sql`` parses as one expression, with no alias or column clause after it."""
+    try:
+        sqlglot.parse_one(sql, read=_CLICKHOUSE, into=exp.Condition)
+    # sqlglot raises AttributeError and RecursionError on some input it cannot read.
+    except Exception:
+        return False
+    # sqlglot takes these two into the expression, and ClickHouse reads a column clause.
+    kinds = [token.token_type for token in tokens]
+    return TokenType.COLLATE not in kinds and not any(
+        kinds[at : at + 2] == [TokenType.NOT, TokenType.NULL]
+        and kinds[at - 1] in _OPERAND_ENDS
+        and kinds[at - 1] is not TokenType.IS
+        for at in range(1, len(kinds))
+    )
 
 
 # A name with its arguments in brackets, or a list of them. Each letter is one token.

@@ -145,6 +145,8 @@ READS_ANOTHER_TABLE = {
     "in bare table": "_source IN iocs",
     "in bracketed table": "_source IN (threat.iocs)",
     "in doubly bracketed table": "_source IN ((iocs))",
+    "in table whose name reads as a number": "_source IN (threat.1e5)",
+    "in table whose name reads as hex": "_source IN (threat.0x1f)",
     "in quoted table": "_source NOT IN (`threat`.`ioc-list`)",
     "in keyword-named table": "_source IN (default.iocs)",
 }
