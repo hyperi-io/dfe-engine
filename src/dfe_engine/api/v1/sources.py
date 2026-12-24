@@ -284,7 +284,7 @@ def _failure_code(exc: Exception) -> str:
     Ordered narrowest first: the two conflict errors both subclass
     ``SourceValidationError``.
     """
-    if isinstance(exc, (SourceCoreResourceError, SourceReservedTableError)):
+    if isinstance(exc, (SourceCoreResourceError, SourceReservedTableError, SourceUnreadableError)):
         return "conflict"
     if isinstance(exc, SourceMatchConflictError):
         return "match_conflict"
@@ -1413,23 +1413,26 @@ def require_source_readable(
     """Refuse a read of the fetcher source ``name`` when it is bound to an org the caller lacks.
 
     The rule :func:`_readable_by_caller` lists by. A name no source holds passes, so
-    the handler answers it with its own 404.
+    the handler answers it with its own 404. A stored source that can't be read is
+    refused, because its org is unknown and the error quotes stored values.
 
     Raises:
-        ProblemError: 403 ``org_not_granted`` for a fetcher source bound to an org the
-            caller is not held to.
+        ProblemError: 403 ``org_not_granted`` for a fetcher source the caller is not
+            known to hold the org of.
     """
     held = held_source_orgs(request, user)
     if held is None:
         return
     try:
-        source = registry.get_source(name)
+        readable = source_model_is_readable(registry.get_source(name), held)
     except SourceNotFoundError:
         return
-    if not source_model_is_readable(source, held):
+    except SourceUnreadableError:
+        readable = False
+    if not readable:
         raise ProblemError(
             403,
-            f"Source {name!r} is bound to an org the caller does not hold",
+            f"Source {name!r} is not bound to an org the caller holds",
             code="org_not_granted",
         )
 
@@ -3709,8 +3712,10 @@ async def delete_source(
     touches nothing else: main still carries the source, so its topics, records and
     Search source stay until the branch is merged.
 
-    A stored source that no longer parses is deleted too. Its topics stay, because
-    only the definition says which are its own, and ``message`` says so.
+    A stored source with a definition that no longer validates is deleted too. Its
+    topics stay, because only the definition says which are its own, and ``message``
+    says so. A file that is not a YAML mapping answers 409, because it could be an
+    engine-owned source.
     """
     routing = ReviewRouting()
     source = await run_blocking(

@@ -1244,6 +1244,30 @@ class TestDeleteSource:
         )
         assert removed == ["test-source_land"]
 
+    @pytest.mark.parametrize("source_type", ["aws", "org-a-private-type"])
+    def test_a_caller_held_to_another_org_reads_none_of_a_fetcher_source(
+        self, app, admin_headers: dict, sample_source: dict, monkeypatch, source_type: str
+    ):
+        client = TestClient(app)
+        client.post("/api/v1/sources", json=sample_source, headers=admin_headers)
+        stored = Path(app.state.settings.source.sources_dir) / "test-source.yaml"
+        stored.write_text(
+            "source: test-source\ncurrent: 1.0.0\nversions:\n  1.0.0:\n"
+            "    date_time: '2026-01-01'\n"
+            f"    fetcher: {{source_type: {source_type}, org: org-a, config: {{}}}}\n",
+            encoding="utf-8",
+        )
+        _registries["source"]._require_store()._refresh_all()
+        monkeypatch.setattr(
+            "dfe_engine.api.v1.sources.held_source_orgs", lambda *_args, **_kwargs: {"org-b"}
+        )
+
+        resp = client.get("/api/v1/sources/test-source", headers=admin_headers)
+
+        assert resp.status_code == 403, resp.text
+        assert resp.json()["code"] == "org_not_granted"
+        assert "org-a" not in resp.text
+
     @pytest.mark.parametrize("bulk", [False, True])
     def test_a_stored_source_that_no_longer_parses_is_named_and_deletes(
         self,

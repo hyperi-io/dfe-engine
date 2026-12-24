@@ -91,6 +91,30 @@ def test_a_dev_create_is_saved_and_says_so(client, admin_headers, deploy_repo):
     assert _on_main(deploy_repo, "fw-logs")
 
 
+@pytest.mark.parametrize("text", ["source: [x\n", "- a\n"], ids=["bad-yaml", "list"])
+def test_a_source_file_that_is_not_a_mapping_is_named_and_blocks_no_other(
+    client, admin_headers, deploy_repo, text
+):
+    _rebind(deploy_repo, environment="dev", mode="team")
+    broken = deploy_repo.repo_path / "config" / "sources" / "broken.yaml"
+    broken.write_text(text, encoding="utf-8")
+
+    assert _create(client, admin_headers).status_code == 201
+    listed = client.get(SOURCES, headers=admin_headers)
+    assert listed.status_code == 200, listed.text
+    assert "fw-logs" in listed.text
+    assert "broken" not in listed.text
+
+    for method in ("GET", "DELETE"):
+        resp = client.request(method, f"{SOURCES}/broken", headers=admin_headers)
+        assert resp.status_code == 409, resp.text
+        assert "stored source 'broken' can't be read: the file is not a YAML" in resp.text
+    bulk = {"action": "disable", "sources": ["broken"]}
+    failed = client.post(f"{SOURCES}/bulk", json=bulk, headers=admin_headers).json()["failed"]
+    assert [entry["code"] for entry in failed] == ["conflict"]
+    assert broken.exists()
+
+
 @pytest.mark.parametrize("write", ["create", "update", "enable"])
 def test_the_same_change_sent_again_answers_with_its_open_review(
     client, admin_headers, deploy_repo, write
