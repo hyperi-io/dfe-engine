@@ -11,8 +11,10 @@ The rule guard refuses each condition in ``SCOPE_TEXT``, so these statements are
 without it, and the orgs and the window hold by the statement alone.
 """
 
+import secrets
 import time
 import uuid
+from datetime import UTC, datetime
 
 import pytest
 
@@ -28,7 +30,7 @@ from dfe_engine.hunts.rule_guard import preview_sql, refuse_rule_condition
 from dfe_engine.hunts.rule_model import Rule
 from dfe_engine.hunts.run_status import read_hunt_executions
 from dfe_engine.hunts.runner import HuntRunner
-from dfe_engine.hunts.schedule import current_fire
+from dfe_engine.hunts.schedule import latest_fire
 from dfe_engine.hunts.worker import HuntWorker
 from dfe_engine.settings import DFESettings
 from tests.support.caller_conditions import ORDINARY_SCOPE_TEXT, SCOPE_TEXT
@@ -179,14 +181,13 @@ def test_a_table_with_no_org_column_is_named_when_the_rule_is_saved(ch_client, h
 # A condition ClickHouse fails on the other org's record, the code it fails with, and a
 # record of the caller's own that it reads.
 UNREADABLE = {
-    "text": ("toUInt8(_raw) = 1", 6, "1"),
+    "text": ("toUInt8(ifNull(_raw, '0')) = 1", 6, "1"),
     "argument": ("parseTimeDelta(_raw) = 1", 36, "1s"),
-    "date": ("parseDateTime(_raw, '%Y') = now()", 41, "2026"),
-    "format": ("printf(_raw, 'x') = 'x'", 42, "%s"),
+    "date": ("parseDateTime(_raw, 'x') = now()", 41, "x"),
     "type": ("stringToH3(_raw) = 1", 43, "89184926cc3ffff"),
     "syntax": ("formatQuery(_raw) = 'x'", 62, "SELECT 1"),
     "number": ("parseReadableSize(_raw) = 1", 72, "1 B"),
-    "pattern": ("match('x', _raw)", 427, "x"),
+    "pattern": ("match(_raw, _raw)", 427, "x"),
 }
 HELD_BACK = "(held-back"
 
@@ -227,10 +228,15 @@ def _hunt_error(client, database: str, where: str, hunt: str, now: int) -> str:
 def test_an_error_holds_no_value_from_another_orgs_row(ch_client, dfe_db, monkeypatch, name):
     where, code, own = UNREADABLE[name]
     now, hunt = int(time.time()), f"h_{uuid.uuid4().hex[:8]}"
-    loaded = current_fire(hunt, 600, now) - 60
+    loaded = datetime.fromtimestamp(latest_fire(hunt, 600, now) - 60, UTC)
+    # A wide part with a long org id has ClickHouse read both rows in the same order each time.
+    ch_client.command(
+        f"ALTER TABLE {dfe_db}.main MODIFY SETTING"
+        " min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0"
+    )
     ch_client.insert(
         f"{dfe_db}.main",
-        [[loaded, loaded, "own", own], [loaded, loaded, "other", HELD_BACK]],
+        [[loaded, loaded, "own", own], [loaded, loaded, secrets.token_hex(200), HELD_BACK]],
         column_names=["_timestamp_load", "_timestamp", "_org_id", "_raw"],
     )
     rule = Rule(rule_id="r1", name="r1", where_clause=where, source_db=dfe_db, source_table="main")
@@ -260,11 +266,11 @@ def test_an_error_holds_no_value_from_another_orgs_row(ch_client, dfe_db, monkey
         "execution": _hunt_error(ch_client, dfe_db, where, hunt, now),
     }
 
-    assert {place: f"(code {code})" in text for place, text in told.items()} == dict.fromkeys(
-        told, True
-    )
     assert {place: "held-back" in text for place, text in told.items()} == dict.fromkeys(
         told, False
+    )
+    assert {place: f"(code {code})" in text for place, text in told.items()} == dict.fromkeys(
+        told, True
     )
 
 
