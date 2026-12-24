@@ -14,8 +14,8 @@ POST   /api/v1/rules/from-hyperdx -> Create a rule from the SQL a Search view ru
 import functools
 import itertools
 import re
-from collections.abc import Iterable, Iterator, Sequence
-from typing import Annotated, Any, Literal, NamedTuple
+from collections.abc import Iterator, Sequence
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, Field, model_validator
@@ -61,10 +61,10 @@ from dfe_engine.hunts.rule_import import (
     RuleImport,
     import_select,
 )
-from dfe_engine.hunts.rule_model import Rule, Severity, SeverityName
+from dfe_engine.hunts.rule_model import Rule, RuleText, Severity, SeverityName
 from dfe_engine.hunts.rule_registry import PendingRule, RuleNotFoundError
 from dfe_engine.hunts.rule_sources import resolved_source, source_check
-from dfe_engine.names import MAX_NAME_LENGTH, Label, RuleName
+from dfe_engine.names import MAX_NAME_LENGTH, RuleName
 
 router = APIRouter(prefix="/rules", tags=["Rules"], dependencies=[WRITE_TURN])
 
@@ -107,8 +107,8 @@ _IMPORT_REFUSED_RESPONSES: dict[int | str, dict] = {
 # -- Request/response models -----------------------------------
 
 
-class _RuleWriteFields(BaseModel):
-    display_name: Label | None = Field(
+class _RuleWriteFields(RuleText):
+    display_name: str | None = Field(
         default=None,
         description="Human-readable label (defaults from ``name`` when omitted on create)",
     )
@@ -139,7 +139,7 @@ class _RuleWriteFields(BaseModel):
         ),
     )
     cel_filter: str | None = Field(default=None, description="CEL expression filter")
-    hunt_name: Label | None = Field(default=None, description="Parent hunt name")
+    hunt_name: str | None = Field(default=None, description="Parent hunt name")
     source: str | None = Field(
         default=None,
         description=(
@@ -229,7 +229,7 @@ class SqlValidationResponse(BaseModel):
     errors: list[SqlValidationError] = Field(default_factory=list)
 
 
-class RulePreviewRequest(BaseModel):
+class RulePreviewRequest(RuleText):
     """A condition to compile and check as a save would, without saving it."""
 
     source: str = Field(description="Source label whose table the condition reads")
@@ -368,7 +368,7 @@ class RuleImportResponse(BaseModel):
     )
 
 
-class RuleFromHyperdxRequest(BaseModel):
+class RuleFromHyperdxRequest(RuleText):
     """Create a hunt rule from the SQL a Search view runs.
 
     Search renders the view to ``raw_sql`` and sends it here. The create
@@ -384,11 +384,11 @@ class RuleFromHyperdxRequest(BaseModel):
         min_length=1,
         description="The ClickHouse SELECT the Search view renders to",
     )
-    saved_search_name: Label | None = Field(
+    saved_search_name: str | None = Field(
         default=None, description="Search saved-search name; seeds the rule id and label"
     )
     severity: Severity = Field(default="medium", description="low|medium|high|critical")
-    hunt_name: Label | None = Field(default=None, description="Parent hunt name")
+    hunt_name: str | None = Field(default=None, description="Parent hunt name")
     source: str | None = Field(default=None, description="Source label (e.g. windows_audit)")
 
 
@@ -702,7 +702,8 @@ def _create_rule_from_sql(
     sources: Any,
 ) -> RuleFromHyperdxResponse:
     """The deploy-repo and ClickHouse half of ``create_rule_from_hyperdx``, on a worker thread."""
-    pending = registry.pending_creates()
+    base = _slugify_rule_id(body.saved_search_name)
+    pending = registry.pending_creates(lambda name: _id_number(name, base) is not None)
     rule_id, service, reading = _read_search_rule(
         body, settings, registry, sources, measure_volume=True, pending=pending
     )
@@ -1007,24 +1008,17 @@ def _hunts_of_rule(hunts: Any, rule: str, hunt_name: str | None) -> list[dict[st
     return definitions
 
 
-class _Repeat(NamedTuple):
-    """The rule a create would write again, and the review branch it waits on."""
-
-    rule: Rule
-    branch: str | None = None
-
-
 def _repeat_warning(branch: str | None) -> str:
     """What a repeated create tells the author it left undone."""
     if branch is None:
         return (
             "This rule was already saved, so no new one was made. Its alert volume was not "
-            "measured again. Open the rule and save it to measure it."
+            "measured again."
         )
     return (
-        f"This rule is already waiting for review on branch {branch}, so no new one was made. "
-        "Its alert volume was not measured again. Merge the branch to use the rule, or delete "
-        "the branch to start again."
+        f"This rule is already on review branch {branch}, which isn't merged, so no new one was "
+        "made. Merge its pull request, or delete the branch to start again. Its alert volume was "
+        "not measured again."
     )
 
 
@@ -1037,11 +1031,12 @@ def _repeated_rule(
     sources: Any,
     request: Request,
     user: CurrentUser,
-) -> _Repeat | None:
-    """The rule on main, else on a review branch, that this create would write again, or None.
+) -> tuple[Rule, str | None] | None:
+    """The rule this create would write again and the review branch it waits on, or None.
 
     Only a caller ``GET /rules/{name}`` answers is told of one. A caller held to some orgs
-    is not told of a rule a hunt runs over any other org.
+    is not told of a rule a hunt runs over any other org, nor of a waiting rule whose own
+    hunt main does not hold.
     """
     parsed = reading.parsed
     if not (parsed.source_table and parsed.where_clause):
@@ -1060,8 +1055,7 @@ def _repeated_rule(
     # A stored label is read back without its outer spaces.
     label = (body.saved_search_name or "").strip()
     held = held_tenant_ids(request, user, scopes_dict["rule_read"])
-    for repeat in _rules_named(registry, pending, body.saved_search_name):
-        rule = repeat.rule
+    for rule, branch in _rules_named(registry, pending, body.saved_search_name):
         stored = (
             rule.source_db,
             rule.source_table,
@@ -1072,25 +1066,33 @@ def _repeated_rule(
         )
         if stored != asked or rule.name != (label or default_display_name(rule.rule_id)):
             continue
-        running = _hunts_of_rule(hunts, rule.rule_id, rule.hunt_name)
-        if held is None or _runs_within(running, held):
-            return repeat
+        if held is not None:
+            own = rule.hunt_name
+            if branch and own and (hunts is None or not hunts.exists(own)):
+                continue
+            if not _runs_within(_hunts_of_rule(hunts, rule.rule_id, own), held):
+                continue
+        return rule, branch
     return None
 
 
 def _rules_named(
     registry: RuleReg, pending: Sequence[PendingRule], saved_search_name: str | None
-) -> Iterator[_Repeat]:
-    """The rules whose id derives from a saved-search name, those on main first."""
-    for name in _rule_ids_from(registry.names(), saved_search_name):
+) -> Iterator[tuple[Rule, str | None]]:
+    """The rules of a saved-search name, lowest number first, those on main before *pending*.
+
+    Every stored name is looked at, since a deleted rule leaves a gap in the numbering.
+    """
+    base = _slugify_rule_id(saved_search_name)
+    numbered = [(_id_number(name, base), name) for name in registry.names()]
+    for _, name in sorted((number, name) for number, name in numbered if number is not None):
         try:
-            yield _Repeat(registry.get(name))
+            yield registry.get(name), None
         except RuleNotFoundError, ValueError:
             continue
-    for name in _rule_ids_from([waiting.name for waiting in pending], saved_search_name):
-        for waiting in pending:
-            if waiting.name == name and waiting.rule is not None:
-                yield _Repeat(waiting.rule, waiting.branch)
+    for waiting in sorted(pending, key=lambda rule: _id_number(rule.name, base) or 0):
+        if waiting.rule is not None:
+            yield waiting.rule, waiting.branch
 
 
 def _runs_within(hunts: list[dict[str, Any]], tenant_ids: list[str]) -> bool:
@@ -1238,7 +1240,8 @@ def _refuse_matches_everything(result) -> None:
 def _slugify_rule_id(text: str | None) -> str:
     """Slug free text into a rule name (``DETECTION_NAME``), falling back to a default."""
     base = re.sub(r"[^a-zA-Z0-9_-]+", "-", (text or "").strip()).strip("-").lower()
-    return base[:MAX_NAME_LENGTH] or "hyperdx-rule"
+    # A review branch's name drops a trailing dash, so no id ends in one.
+    return base[:MAX_NAME_LENGTH].rstrip("-") or "hyperdx-rule"
 
 
 def _unique_rule_id(registry, saved_search_name: str | None, pending: Sequence[PendingRule]) -> str:
@@ -1263,20 +1266,12 @@ def _numbered_rule_id(base: str, number: int) -> str:
     return f"{base[: MAX_NAME_LENGTH - len(suffix)]}{suffix}"
 
 
-def _rule_ids_from(names: Iterable[str], saved_search_name: str | None) -> list[str]:
-    """The ids in *names* that :func:`_unique_rule_id` derives from a saved-search name, lowest first.
-
-    Every one is looked at, since a deleted rule leaves a gap in the numbering.
-    """
-    base = _slugify_rule_id(saved_search_name)
-    found: dict[int, str] = {}
-    for name in names:
-        key = name.casefold()
-        suffix = _ID_NUMBER.search(key)
-        number = int(suffix[1]) if suffix and key != base else 1
-        if key == _numbered_rule_id(base, number):
-            found[number] = name
-    return [found[number] for number in sorted(found)]
+def _id_number(name: str, base: str) -> int | None:
+    """Which rule of the saved-search slug *base* an id names, or None when it names none."""
+    key = name.casefold()
+    suffix = _ID_NUMBER.search(key)
+    number = int(suffix[1]) if suffix and key != base else 1
+    return number if key == _numbered_rule_id(base, number) else None
 
 
 def _build_create_response(result) -> RuleCreateResponse:

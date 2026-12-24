@@ -25,6 +25,8 @@ from dfe_engine.hunts.rule_names import RuleNameError, rule_file
 from dfe_engine.yaml_utils import yaml_dump
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from dfe_engine.gitcrud.routing import WriteOutcome
     from dfe_engine.hunts.deploy_repo import DeployRepoStore
 
@@ -48,6 +50,14 @@ def _rule_from_stored(name: str, config: dict[str, Any]) -> Rule:
     return Rule.model_validate(payload)
 
 
+def _readable(name: str, config: dict[str, Any] | None) -> Rule | None:
+    """The rule a stored doc holds, or None when there is no doc or it is no rule."""
+    try:
+        return _rule_from_stored(name, config) if config else None
+    except ValueError:
+        return None
+
+
 class RuleRegistryError(Exception):
     """Base exception for rule registry errors."""
 
@@ -58,12 +68,12 @@ class RuleNotFoundError(RuleRegistryError):
 
 @dataclass(frozen=True, slots=True)
 class PendingRule:
-    """A rule a review branch not yet merged would add.
+    """A rule name a review branch not yet merged is for, and the rule it holds.
 
     Attributes:
         name: The rule's file stem.
         branch: The review branch.
-        rule: None where the branch's file does not read as a rule, which still takes the name.
+        rule: None where the branch holds no readable rule of that name.
     """
 
     name: str
@@ -134,28 +144,33 @@ class RuleRegistry:
             return self._deploy.names()
         return list(self._require_store().list_tables())
 
-    def pending_creates(self) -> list[PendingRule]:
-        """The rules waiting on review branches that main does not store, by branch.
+    def pending_creates(self, could_be: Callable[[str], bool]) -> list[PendingRule]:
+        """The rules *could_be* picks by name that wait on review branches and not on main.
 
-        Empty where the deployment writes straight to main.
+        A branch's name gives its rule, so no other branch is read. Empty where the
+        deployment writes straight to main.
 
         Raises:
             GitopsRemoteError: The deploy repo's review branches could not be fetched.
         """
-        if self._deploy is None or not self._deploy.holds_for_review:
+        deploy = self._deploy
+        if deploy is None or not deploy.holds_for_review:
             return []
-        pending = self._deploy.pending()
         stored = {name.casefold() for name in self.names()}
-        waiting = []
-        for change in pending:
-            if change.name.casefold() in stored:
-                continue
-            try:
-                rule = _rule_from_stored(change.name, change.doc)
-            except ValueError:
-                rule = None
-            waiting.append(PendingRule(name=change.name, branch=change.branch, rule=rule))
-        return waiting
+        waiting: dict[str, str] = {}
+
+        def reads(branch: str) -> bool:
+            name = deploy.branch_resource(branch)
+            if name is None or name.casefold() in stored or not could_be(name):
+                return False
+            waiting[branch] = name
+            return True
+
+        docs = {(change.branch, change.name): change.doc for change in deploy.pending(only=reads)}
+        return [
+            PendingRule(name=name, branch=branch, rule=_readable(name, docs.get((branch, name))))
+            for branch, name in waiting.items()
+        ]
 
     def _get_raw(self, name: str) -> dict[str, Any] | None:
         """Raw stored doc for a rule, or None when absent."""

@@ -928,23 +928,34 @@ class TestARepeatedCreateFromSearch:
         assert self._create(held, search)["id"] == answered
 
 
+_NEL = "Slow\x85Search"
+_V1 = {"name": "labelled", "source": "events", "where_clause": "severity = 'high'"}
+_V2 = {"name": "labelled", "where_clause": "severity = 'high'"}
+_NEL_TEST = {"field": "host", "operator": "equals", "value": _NEL}
+
+
 @pytest.mark.parametrize(
-    ("path", "field"),
+    ("path", "body", "field", "value"),
     [
-        ("/api/v1/rules/from-hyperdx", "saved_search_name"),
-        ("/api/v1/rules/from-hyperdx/validate", "saved_search_name"),
-        ("/api/v1/rules/from-hyperdx", "hunt_name"),
-        ("/api/v1/rules", "display_name"),
-        ("/api/v1/rules", "hunt_name"),
+        ("rules/from-hyperdx", _search(), "saved_search_name", _NEL),
+        ("rules/from-hyperdx/validate", _search(), "saved_search_name", _NEL),
+        ("rules/from-hyperdx", _search(), "hunt_name", _NEL),
+        ("rules", _V1, "display_name", _NEL),
+        ("rules", _V1, "hunt_name", _NEL),
+        ("rules", _V1, "cel_filter", f'host == "{_NEL}"'),
+        ("rules", {**_V1, "where_clause": None}, "condition", _NEL_TEST),
+        ("rules", {**_V1, "where_clause": None}, "condition", {"any": [_NEL_TEST]}),
+        ("rules-v2", _V2, "display_name", _NEL),
+        ("rules-v2", _V2, "description", _NEL),
+        ("rules-v2", {**_V2, "where_clause": None}, "cel_filter", f'host == "{_NEL}"'),
+        ("rules-v2/from-hyperdx", _search(), "saved_search_name", _NEL),
+        ("rules-v2/from-hyperdx", _search(), "description", _NEL),
     ],
 )
-def test_a_label_the_rule_file_cannot_hold_is_refused_by_name(client, admin_headers, path, field):
-    if path == "/api/v1/rules":
-        body = {"name": "labelled", "source": "events", "where_clause": "severity = 'high'"}
-    else:
-        body = _search()
-
-    resp = client.post(path, json={**body, field: "Slow\x85Search"}, headers=admin_headers)
+def test_text_a_rule_file_cannot_hold_is_refused_by_field(
+    client, admin_headers, path, body, field, value
+):
+    resp = client.post(f"/api/v1/{path}", json={**body, field: value}, headers=admin_headers)
 
     assert resp.status_code == 422, resp.text
     [error] = resp.json()["errors"]

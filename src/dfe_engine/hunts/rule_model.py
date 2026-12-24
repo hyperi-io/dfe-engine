@@ -85,6 +85,19 @@ Severity = Annotated[str, AfterValidator(validate_severity)]
 """A severity on a request model, so a bad one is a 422 on the field and not a failure deeper in."""
 
 
+class RuleText(BaseModel):
+    """A request whose fields a rule file stores."""
+
+    @field_validator("*")
+    @classmethod
+    def _yaml_holds_it(cls, value: Any) -> Any:
+        """Refuse U+0085 in any field, nested ones too. The YAML writer reads it back as a line break."""
+        text = value.model_dump_json() if isinstance(value, BaseModel) else value
+        if isinstance(text, str) and "\x85" in text:
+            raise ValueError("may not hold the character U+0085 (next line)")
+        return value
+
+
 def _hunt_profile() -> ProfileConfig:
     """The CEL profile a rule's filter is held to: regex allowed, iteration and time refused.
 

@@ -617,8 +617,8 @@ class RuleCreationService:
                 unmeasured.
             plan: Whether ClickHouse resolves the condition against the FROM table.
                 Off when that table is a stand-in for a source the hunt names later.
-            ask_clickhouse: Off runs the engine's own refusals alone, for SQL ClickHouse
-                has accepted before.
+            ask_clickhouse: Off runs the engine's own refusals alone, so SQL that ClickHouse
+                would refuse comes back with no error.
 
         Returns:
             RuleCreateResult with rule, validation errors, the match-everything

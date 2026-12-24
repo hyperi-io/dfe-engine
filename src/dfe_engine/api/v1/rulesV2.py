@@ -75,7 +75,7 @@ from dfe_engine.hunts.rule_guard import (
     refuse_offbox_calls,
     source_label,
 )
-from dfe_engine.hunts.rule_model import Rule, Severity, SeverityName
+from dfe_engine.hunts.rule_model import Rule, RuleText, Severity, SeverityName
 from dfe_engine.hunts.rule_model import RuleCreate as StoredRuleCreate
 from dfe_engine.hunts.rule_registry import RuleNotFoundError
 from dfe_engine.hunts.run_status import RuleExecutionRow, read_rule_executions
@@ -140,7 +140,7 @@ Description = Annotated[str | None, BeforeValidator(_empty_text)]
 # -- Request/response models -----------------------------------
 
 
-class _RuleWriteFields(BaseModel):
+class _RuleWriteFields(RuleText):
     """Fields a create or update sets.
 
     One detection: a WHERE fragment, a CEL filter, a full ``user_sql`` query, or a
@@ -252,7 +252,7 @@ class SqlValidationResponse(BaseModel):
     errors: list[SqlValidationError] = Field(default_factory=list)
 
 
-class RulePreviewRequest(BaseModel):
+class RulePreviewRequest(RuleText):
     """A condition to compile and check as a save would, without saving it."""
 
     source: str = Field(description="Source label whose table the condition reads")
@@ -502,7 +502,7 @@ class RuleV2CreateResponse(BaseModel):
     sql_errors: list[SqlValidationError] = Field(default_factory=list)
 
 
-class RuleV2FromHyperdxRequest(BaseModel):
+class RuleV2FromHyperdxRequest(RuleText):
     """Create a hunt rule from the SQL a Search view runs.
 
     Search renders the view to ``raw_sql`` (or ``user_sql``, the name the rule

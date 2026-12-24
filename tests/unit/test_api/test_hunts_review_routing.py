@@ -16,16 +16,20 @@ endpoints already use.
 from __future__ import annotations
 
 import pytest
+from common.hunt_files import plant_hunt
 from dulwich import porcelain
 
-from dfe_engine.api.deps import _registries, get_rule_registry
+from dfe_engine.api.deps import _registries, get_hunt_config_registry, get_rule_registry
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.gitcrud.log import read_log
+from dfe_engine.gitops import repo as repo_module
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.hunts.deploy_repo import DeployRepoStore
 from dfe_engine.hunts.hunt_config_registry import HuntConfigRegistry
 from dfe_engine.hunts.rule_registry import RuleRegistry
+from tests.support.held_callers import caller_in_group, define_role
+from tests.support.unreadable_yaml import UNREADABLE
 
 pytestmark = pytest.mark.usefixtures("customer_orgs")
 
@@ -298,7 +302,7 @@ class TestARepeatedCreateFromSearchUnderReview:
             again = self._create(client, admin_headers, _search(start))
             assert again.json()["id"] == first.json()["id"] == "slow-search"
             assert again.headers["X-DFE-Review-Required"] == "true"
-            assert change.branch in again.json()["warnings"][-1]
+            assert f"{change.branch}, which isn't merged" in again.json()["warnings"][-1]
 
         assert deploy_repo.repo.review_branch_files("config/rules") == [change]
         if forge is not None:
@@ -342,15 +346,87 @@ class TestARepeatedCreateFromSearchUnderReview:
 
         assert made == again == ["slow-search", "slow-search-2"]
 
-    def test_a_branch_file_that_is_no_rule_still_takes_its_id(
-        self, client, admin_headers, deploy_repo
+    @pytest.mark.parametrize("text", [*UNREADABLE.values(), "where_clause: [1]\n", ""])
+    @pytest.mark.parametrize(
+        ("of", "made"), [("slow-search", "slow-search-2"), ("other", "slow-search")]
+    )
+    def test_a_branch_file_that_is_no_rule_only_takes_its_id(
+        self, client, admin_headers, deploy_repo, text, of, made
     ):
         _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
-        deploy_repo.put(
-            "rules", "slow-search", {"severity": "none"}, "seed", branch="dfe/rule/by-hand/1"
+        deploy_repo.repo.publish(
+            {f"config/rules/{of}.yaml": text}, "r", branch=f"dfe/rule/rules-{of}/1"
         )
 
-        assert self._create(client, admin_headers, _search()).json()["id"] == "slow-search-2"
+        assert self._create(client, admin_headers, _search()).json()["id"] == made
+
+    def test_only_a_branch_named_for_this_search_is_read(
+        self, client, admin_headers, deploy_repo, monkeypatch
+    ):
+        _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
+        for name in ("Slow Search", "Slow Search 7", "Slow", "Slow Searches"):
+            self._create(client, admin_headers, {**_search(), "saved_search_name": name})
+        read = []
+        compare = repo_module._branch_changes
+        monkeypatch.setattr(
+            repo_module,
+            "_branch_changes",
+            lambda repo, ref, *rest: read.append(ref.split(b"/")[4]) or compare(repo, ref, *rest),
+        )
+
+        assert self._create(client, admin_headers, _search(2)).json()["id"] == "slow-search"
+        assert sorted(read) == [b"rules-slow-search", b"rules-slow-search-7"]
+
+    def test_a_rule_whose_branch_name_reads_the_same_is_not_the_repeat(
+        self, client, admin_headers, deploy_repo
+    ):
+        """A branch name drops a trailing dash, so both rules' branches are named alike."""
+        _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
+        named = {
+            "name": "slow-search-",
+            "display_name": "Slow Search",
+            "source": "events",
+            "where_clause": "(severity = 'high')",
+        }
+        assert client.post("/api/v1/rules", json=named, headers=admin_headers).status_code == 201
+        [change] = deploy_repo.repo.review_branch_files("config/rules")
+        assert change.branch.startswith("dfe/rule/rules-slow-search/")
+
+        assert self._create(client, admin_headers, _search(2)).json()["id"] == "slow-search-2"
+
+    @pytest.mark.parametrize(
+        ("hunt_name", "hunt_on_main", "made"),
+        [
+            pytest.param(None, None, "slow-search", id="no hunt"),
+            pytest.param("nightly", None, "slow-search-2", id="hunt not on main"),
+            pytest.param("nightly", {"theirs": ["t-theirs"]}, "slow-search-2", id="another org's"),
+            pytest.param("nightly", {"ours": ["t-ours"]}, "slow-search", id="its own"),
+        ],
+    )
+    def test_a_held_caller_is_told_of_a_waiting_rule_only_under_a_hunt_it_sees(
+        self, app, api_settings, client, admin_headers, deploy_repo, hunt_name, hunt_on_main, made
+    ):
+        for org in ("ours", "theirs"):
+            app.state.org_registry.create(org, org_ids=[f"t-{org}"])
+        define_role(app, "org_author", ["rule:*"], scoped=True)
+        held = caller_in_group(app, api_settings, "author", roles=["org_author"], org_ids=["ours"])
+        if hunt_on_main:
+            _rebind(deploy_repo, environment="dev", mode="solo")
+            plant_hunt(
+                get_hunt_config_registry(),
+                "nightly",
+                ["another"],
+                source="dfe.events",
+                customers=hunt_on_main,
+            )
+        _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
+        self._create(client, admin_headers, {**_search(), "hunt_name": hunt_name})
+        [change] = deploy_repo.repo.review_branch_files("config/rules")
+
+        answer = self._create(held, None, {**_search(2), "hunt_name": hunt_name})
+
+        assert answer.json()["id"] == made
+        assert (change.branch in answer.text) is (made == "slow-search")
 
     def test_a_merged_rule_answers_as_stored(self, client, admin_headers, deploy_repo):
         """A squash merge puts the rule on main and leaves the review branch behind."""

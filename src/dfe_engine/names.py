@@ -102,23 +102,6 @@ def validate_hunt_name(name: str) -> str:
     return _detection_name(name, "hunt")
 
 
-def validate_label(label: str) -> str:
-    """Return *label* when a rule file can hold it.
-
-    Args:
-        label: Free text stored beside a rule, such as its display name.
-
-    Returns:
-        *label*, unchanged.
-
-    Raises:
-        InvalidNameError: *label* holds U+0085, which YAML reads back as a line break.
-    """
-    if "\x85" in label:
-        raise InvalidNameError("may not hold the character U+0085 (next line)")
-    return label
-
-
 def _published(rule: re.Pattern[str]) -> WithJsonSchema:
     r"""The OpenAPI schema for *rule*, which validates nothing itself.
 
@@ -135,9 +118,6 @@ def _published(rule: re.Pattern[str]) -> WithJsonSchema:
 
 StoreName = Annotated[str, AfterValidator(validate_store_name), _published(VALID_NAME)]
 """A request field holding an account, group, API key or role name."""
-
-Label = Annotated[str, AfterValidator(validate_label)]
-"""A request field holding free text a rule file stores as sent."""
 
 RuleName = Annotated[str, AfterValidator(validate_rule_name), _published(DETECTION_NAME)]
 """A request field holding the name a rule is created under."""
