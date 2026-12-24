@@ -47,6 +47,8 @@ from dfe_engine.source.models import (
     Source,
     SourceVersion,
     SourceWriteRequest,
+    TransformProgram,
+    apply_program_update,
     apply_source_write_update,
     draft_build_version_to_invalidate,
     engine_registry,
@@ -725,6 +727,29 @@ class SourceRegistry:
 
         return self.save_source(
             updated, created_by=created_by, description=description, routing=routing
+        )
+
+    def set_programs(
+        self,
+        source_name: str,
+        programs: list[TransformProgram],
+        *,
+        created_by: str | None = None,
+        routing: ReviewRouting | None = None,
+    ) -> Source:
+        """Replace the programs of a source's working version, versioned like any edit."""
+        existing = self.get_source(source_name)
+        if self.is_core(source_name):
+            raise SourceCoreResourceError(action="modify", source=source_name)
+        try:
+            updated = apply_program_update(existing, programs)
+        except ValueError as e:
+            raise SourceValidationError(str(e)) from e
+        return self.save_source(
+            updated,
+            created_by=created_by,
+            description=f"source: set programs {source_name}",
+            routing=routing,
         )
 
     def set_deployed_version(

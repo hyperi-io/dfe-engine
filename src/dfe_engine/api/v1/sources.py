@@ -68,6 +68,7 @@ from dfe_engine.api.deps import (
     SchemaReg,
     Settings,
     SourceReg,
+    check_action,
     get_field_map_registry_optional,
     get_interactive_clickhouse_client,
     get_source_registry_optional,
@@ -94,6 +95,7 @@ from dfe_engine.api.review import (
     set_review_headers,
 )
 from dfe_engine.api.v1.apps import (
+    checked_program,
     commit_overlay,
     metrics_unavailable,
     refresh_pushed,
@@ -156,9 +158,11 @@ from dfe_engine.source.models import (
     SourceState,
     SourceSummaryObject,
     SourceSummaryPage,
+    SourceTransform,
     SourceVersion,
     SourceVersionGetResponse,
     SourceWriteRequest,
+    TransformProgram,
     engine_registry,
     external_consumer_group,
     landing_topic,
@@ -468,6 +472,43 @@ def _refuse_unknown_fetched_org(request: Request, body: SourceWriteRequest) -> N
         pipeline.org if pipeline is not None else None,
     ]
     refuse_unknown_orgs(request, [org for org in named if org])
+
+
+def _gate_program_write(
+    request: Request,
+    user: Any,
+    engine: str | None,
+    written: list[TransformProgram],
+    stored: list[TransformProgram],
+) -> None:
+    """Hold a write that changes a source's programs to what the app file endpoint asks.
+
+    Raises:
+        AuthorizationError: The caller may not write app config.
+        ProblemError: 400 ``invalid_transform``, or 413 for a file over the object cap.
+    """
+    if written == stored:
+        return
+    check_action(request, user, scopes_dict["helmvars_write"])
+    app = app_catalogue.APP_CATALOGUE.get(app_catalogue.transform_service(engine or ""))
+    for program in written:
+        if program not in stored and app and app.program_set:
+            checked_program(request, app.program_set, program.content)
+
+
+def _programs_of(transform: SourceTransform | None) -> list[TransformProgram]:
+    return transform.programs if transform else []
+
+
+def _programs_written(
+    body: SourceWriteRequest, stored: list[TransformProgram]
+) -> list[TransformProgram]:
+    """What *body* leaves a source's programs as, where it replaces *stored*."""
+    if "transform" not in body.model_fields_set:
+        return stored
+    if body.transform is not None and "programs" not in body.transform.model_fields_set:
+        return stored
+    return _programs_of(body.transform)
 
 
 @yaml_parse_scope()
@@ -1497,6 +1538,8 @@ def create_source(
     if registry.source_exists(name):
         raise ProblemError(409, f"Source {name!r} already exists", code="conflict")
     _refuse_unknown_fetched_org(request, body)
+    engine = body.transform.engine if body.transform else None
+    _gate_program_write(request, user, engine, _programs_of(body.transform), [])
 
     routing = ReviewRouting()
     try:
@@ -3589,6 +3632,11 @@ def update_source(
     if not registry.source_exists(name):
         raise ProblemError(404, f"Source {name!r} not found", code="not_found")
     _refuse_unknown_fetched_org(request, body)
+    existing = registry.get_source(name)
+    held = existing.version(existing.current).transform
+    stored = _programs_of(held)
+    engine = body.transform.engine if body.transform else held.engine if held else None
+    _gate_program_write(request, user, engine, _programs_written(body, stored), stored)
 
     routing = ReviewRouting()
     try:
@@ -4047,6 +4095,9 @@ def import_source(
     version it pins, that neither the bundle nor this deployment defines is a 422
     ``unresolved_reference``.
     """
+    engine = body.transform.engine if body.transform else None
+    _gate_program_write(request, user, engine, _programs_of(body.transform), [])
+
     review = ReviewRouting()
     try:
         result = apply_source_bundle(

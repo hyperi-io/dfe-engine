@@ -24,7 +24,6 @@ from dfe_engine.api.e2e.seed.sources import (
 from dfe_engine.appmgmt import (
     catalogue,
     derived,
-    files,
     instances,
     routing,
     scaling,
@@ -94,11 +93,6 @@ node counts, storage and CPU rather than state a spec wrote -- on Kubernetes it
 predates any e2e run. A per-chart name under the same class is still cleared.
 """
 
-_TRANSFORM_FILENAME = f"{SEED_SOURCE_NAME}.vrl"
-_TRANSFORM_PROGRAM = (
-    f'# Seeded transform program.\n.dfe_seeded = true\n.dfe_source = "{SEED_SOURCE_NAME}"\n'
-)
-
 
 def searchable_instance_names() -> list[str]:
     """Instance names ``seed_searchable_apps`` deploys, one per source."""
@@ -127,7 +121,7 @@ class Apps(Seed):
         written, False when it was all already there.
         """
         changed = self._ensure_instance(TRANSFORM_SERVICE, source)
-        changed |= self._ensure_transform_program(source)
+        changed |= self._ensure_routing(TRANSFORM_SERVICE, source)
         changed |= self._ensure_fetcher_instance(fetched)
         return changed
 
@@ -306,16 +300,6 @@ class Apps(Seed):
             return False
         return self._put(app, instances.initial_overlay(app), "deploy instance")
 
-    def _ensure_transform_program(self, source: str) -> bool:
-        """Write the seeded program into the transform's file set."""
-        gc = self._require_gitcrud()
-        app = instances.instance_of(TRANSFORM_SERVICE, source)
-        file_set = catalogue.file_set(TRANSFORM_SERVICE, TRANSFORM_FILE_SET)
-        doc = instances.read_overlay(gc, app)
-        if not files.upsert_file(doc, file_set, _TRANSFORM_FILENAME, _TRANSFORM_PROGRAM):
-            return False
-        return self._put(app, doc, f"set {_TRANSFORM_FILENAME}")
-
     def _ensure_routing(self, service: str, instance: str) -> bool:
         """Rewrite the overlay's routing to what the sources currently compile to."""
         gc = self._require_gitcrud()
@@ -326,6 +310,7 @@ class Apps(Seed):
             doc,
             self._require_source_registry(),
             self._require_settings(),
+            instance=instance,
             tenancy=Tenancy.read(self._org_registry),
         ):
             return False

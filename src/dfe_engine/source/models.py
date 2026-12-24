@@ -871,6 +871,19 @@ def _check_conf_value(value: Any, path: str, level: int) -> None:
             _check_conf_value(item, f"{path}[{at}]", level + 1)
 
 
+PROGRAM_SET_MAX_BYTES = 512 * 1024
+"""The most one source's programs may total: half the 1 MiB a ConfigMap holds, shared with routing."""
+
+
+class TransformProgram(BaseModel):
+    """One program file a transform runs for a source."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., description="File name, e.g. 000_parse.vrl")
+    content: str = Field(..., description="The program text")
+
+
 class SourceTransform(ExternalPipeline):
     """Transform stage configuration: a catalogued transform app, or the customer's own pipeline.
 
@@ -922,6 +935,41 @@ class SourceTransform(ExternalPipeline):
     config_file: str | None = Field(default=None, description="Path to engine-specific config")
     env: dict[str, str] = Field(default_factory=dict, description="Per-transform ENV overrides")
     files: list[str] = Field(default_factory=list, description="Enrichment files (CSV, MMDB)")
+    programs: list[TransformProgram] = Field(
+        default_factory=list,
+        description=(
+            "The programs this version's transform runs, at most 512 KiB together. A write "
+            "that leaves programs out keeps what is stored, and an empty list clears it. "
+            "Writing them also needs helmvars:write. Only an app that reads authored "
+            "programs takes them."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_programs(self) -> SourceTransform:
+        if not self.programs or self.is_external:
+            return self
+        # Imported at call time for the cycle _validate_engine describes.
+        from dfe_engine.appmgmt import files
+        from dfe_engine.appmgmt.catalogue import APP_CATALOGUE, transform_service
+
+        app = APP_CATALOGUE.get(transform_service(self.engine))
+        file_set = app.program_set if app else None
+        if file_set is None:
+            raise ValueError(f"transform engine {self.engine!r} takes no programs")
+        _listed_once([program.name for program in self.programs], "programs")
+        total = 0
+        for program in self.programs:
+            files.validate_filename(file_set, program.name)
+            files.validate_content(program.content)
+            size = len(program.content.encode("utf-8"))
+            total += size
+            if total > PROGRAM_SET_MAX_BYTES:
+                raise ValueError(
+                    f"program {program.name!r} of {size} bytes takes the source's programs "
+                    f"past {PROGRAM_SET_MAX_BYTES} bytes"
+                )
+        return self
 
     @field_validator("engine")
     @classmethod
@@ -964,6 +1012,7 @@ class SourceTransform(ExternalPipeline):
                 ("config_file", self.config_file),
                 ("env", self.env),
                 ("files", self.files),
+                ("programs", self.programs),
             )
             if value
         ]
@@ -1350,6 +1399,18 @@ _VERSIONED_KEYS = (
     "aliases",
     "compat_profiles",
 )
+
+# The top-level fields a source keeps besides its versions.
+_STORED_SOURCE_KEYS = {
+    "source",
+    "resource_type",
+    "display_name",
+    "description",
+    "from_catalogue_item",
+    "from_catalogue_intake",
+    "state",
+    "deployed_version",
+}
 
 # ``variant``, ``mode`` and ``detect`` select which compiled-in program the
 # transform runs on a record, and the external pipeline fields say where its
@@ -1766,7 +1827,20 @@ def _build_merged_version_snapshot(existing: Source, write: SourceWriteRequest) 
         for field in _INHERITED_ON_ABSENCE
         if field not in write.model_fields_set
     }
+    kept = _programs_left_out(write, edited)
+    if kept and write.transform is not None:
+        inherited["transform"] = SourceTransform.model_validate(
+            {**write.transform.model_dump(), "programs": kept}
+        )
     return snapshot.model_copy(update=inherited) if inherited else snapshot
+
+
+def _programs_left_out(write: SourceWriteRequest, edited: SourceVersion) -> list[dict[str, str]]:
+    """The stored programs a write keeps by naming a transform without ``programs``."""
+    given = write.transform
+    if given is None or "programs" in given.model_fields_set or edited.transform is None:
+        return []
+    return [program.model_dump() for program in edited.transform.programs]
 
 
 def _schema_pin_for_bump(schema: SourceSchema) -> tuple[Any, ...]:
@@ -1879,29 +1953,54 @@ def _reject_origin_or_table_paradigm_change(
         )
 
 
-def apply_source_write_update(existing: Source, write: SourceWriteRequest) -> Source:
-    """Persist a write: bump major version only when ``current`` is deployed and pins/mappings change."""
-    snapshot = _build_merged_version_snapshot(existing, write)
-    current_id = existing.current
-    previous = existing.versions[current_id]
-    _reject_origin_or_table_paradigm_change(previous, snapshot)
+def _with_snapshot(
+    existing: Source, snapshot: SourceVersion
+) -> tuple[dict[str, SourceVersion], str]:
+    """The versions and ``current`` id once *snapshot* replaces the working version.
 
+    Raises:
+        ValueError: The next version id is already taken.
+    """
+    current_id = existing.current
     append_version = (
         existing.deployed_version is not None
         and existing.deployed_version == current_id
-        and source_version_bump_required(previous, snapshot)
+        and source_version_bump_required(existing.versions[current_id], snapshot)
     )
+    target = next_major_source_version(existing.versions) if append_version else current_id
+    if append_version and target in existing.versions:
+        raise ValueError(f"Refusing to overwrite existing version {target!r}")
+    return {**existing.versions, target: snapshot}, target
 
-    merged_versions = dict(existing.versions)
-    if append_version:
-        new_version_id = next_major_source_version(existing.versions)
-        if new_version_id in existing.versions:
-            raise ValueError(f"Refusing to overwrite existing version {new_version_id!r}")
-        merged_versions[new_version_id] = snapshot
-        target_current = new_version_id
-    else:
-        merged_versions[current_id] = snapshot
-        target_current = current_id
+
+def apply_program_update(existing: Source, programs: list[TransformProgram]) -> Source:
+    """The source with *programs* as its working version's, versioned as any other edit is.
+
+    Raises:
+        ValueError: The working version has no transform, or its transform takes none.
+    """
+    previous = existing.versions[existing.current]
+    if previous.transform is None or previous.transform.is_external:
+        raise ValueError(f"source {existing.source!r} has no DFE transform to carry programs")
+    transform = SourceTransform.model_validate(
+        {**previous.transform.model_dump(), "programs": [p.model_dump() for p in programs]}
+    )
+    snapshot = previous.model_copy(update={"transform": transform})
+    versions, current = _with_snapshot(existing, snapshot)
+    data = existing.model_dump(mode="json", by_alias=True, include=_STORED_SOURCE_KEYS)
+    data["current"] = current
+    data["versions"] = {
+        vid: version.model_dump(mode="json", by_alias=True) for vid, version in versions.items()
+    }
+    return Source.model_validate(data)
+
+
+def apply_source_write_update(existing: Source, write: SourceWriteRequest) -> Source:
+    """Persist a write: bump major version only when ``current`` is deployed and pins/mappings change."""
+    snapshot = _build_merged_version_snapshot(existing, write)
+    previous = existing.versions[existing.current]
+    _reject_origin_or_table_paradigm_change(previous, snapshot)
+    merged_versions, target_current = _with_snapshot(existing, snapshot)
 
     payload: dict[str, Any] = {
         "source": existing.source,

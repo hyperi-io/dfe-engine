@@ -387,42 +387,55 @@ class TestTransformInstances:
 
 
 class TestTheStartupReconcileParksAuthoredFiles:
-    """The engine's own reconcile keeps and restores a program as the API's does."""
+    """The engine's own reconcile keeps and restores a lookup table as the API's does."""
 
-    PROGRAM = {"name": "010_probe.vrl", "content": ".a = 1\n"}
+    TABLE = {"name": "geo.csv", "content": "ip,country\n"}
 
-    def _deploy_with_a_program(self, crud, settings):
+    def _deploy_with_a_table(self, crud, settings):
         source = _receiver_source(transform={"engine": "vrl"})
         _reconcile(crud, _Registry([source]), settings)
         app = instances.instance_of(VRL, "filebeat")
         doc = instances.read_overlay(crud, app)
-        doc["fileSets"] = {"transforms": {"files": [dict(self.PROGRAM)]}}
+        doc["fileSets"] = {"enrichment": {"files": [dict(self.TABLE)]}}
         _put(crud, app, doc)
         return app
 
-    def test_a_dormant_source_parks_its_program(self, crud, settings):
-        app = self._deploy_with_a_program(crud, settings)
+    def test_a_dormant_source_parks_its_table(self, crud, settings):
+        app = self._deploy_with_a_table(crud, settings)
         dormant = _receiver_source(state="dormant", transform={"engine": "vrl"})
 
         done = _reconcile(crud, _Registry([dormant]), settings)
 
         assert done == [f"{VRL}/filebeat: undeploy instance"]
         parked = crud.get(instances.HELMVARS_CLASS, app.parked_name)
-        assert parked == {"fileSets": {"transforms": {"files": [self.PROGRAM]}}}
+        assert parked == {"fileSets": {"enrichment": {"files": [self.TABLE]}}}
 
     def test_the_next_deploy_restores_it_and_drops_the_copy(self, crud, settings):
-        app = self._deploy_with_a_program(crud, settings)
+        app = self._deploy_with_a_table(crud, settings)
         dormant = _receiver_source(state="dormant", transform={"engine": "vrl"})
         _reconcile(crud, _Registry([dormant]), settings)
 
         _reconcile(crud, _Registry([_receiver_source(transform={"engine": "vrl"})]), settings)
 
         restored = instances.read_overlay(crud, app)
-        assert get_path(restored, "fileSets.transforms.files") == [self.PROGRAM]
+        assert get_path(restored, "fileSets.enrichment.files") == [self.TABLE]
+        assert app.parked_name not in crud.list(instances.HELMVARS_CLASS)
+
+    def test_the_sources_programs_are_never_parked(self, crud, settings):
+        program = {"name": "010_probe.vrl", "content": ".a = 1\n"}
+        source = _receiver_source(transform={"engine": "vrl", "programs": [program]})
+        _reconcile(crud, _Registry([source]), settings)
+        app = instances.instance_of(VRL, "filebeat")
+        written = instances.read_overlay(crud, app)
+        assert get_path(written, "fileSets.transforms.files") == [program]
+
+        dormant = _receiver_source(state="dormant", transform=source.transform.model_dump())
+        _reconcile(crud, _Registry([dormant]), settings)
+
         assert app.parked_name not in crud.list(instances.HELMVARS_CLASS)
 
     def test_a_parked_copy_whose_source_is_gone_is_forgotten(self, crud, settings):
-        app = self._deploy_with_a_program(crud, settings)
+        app = self._deploy_with_a_table(crud, settings)
         dormant = _receiver_source(state="dormant", transform={"engine": "vrl"})
         _reconcile(crud, _Registry([dormant]), settings)
 

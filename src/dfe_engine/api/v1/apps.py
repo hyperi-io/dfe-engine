@@ -80,6 +80,7 @@ from dfe_engine.api.deps import (
     require_action,
 )
 from dfe_engine.api.errors import backend_failure
+from dfe_engine.api.review import review_fields, routing_audit_detail
 from dfe_engine.api.v1.app_contracts import read_contract
 from dfe_engine.api.v1.helm import conflict_error, has_override
 from dfe_engine.api.v1.sampler import check_sample_scope, sample_org_scope
@@ -120,13 +121,19 @@ from dfe_engine.gitcrud.commit_policy import (
     validate_result,
 )
 from dfe_engine.gitcrud.engine import ResourceNotFoundError, del_path, get_path, set_path
-from dfe_engine.gitcrud.routing import MergedReview, ReviewRequiredError, route_write
+from dfe_engine.gitcrud.routing import (
+    MergedReview,
+    ReviewRequiredError,
+    ReviewRouting,
+    route_write,
+)
 from dfe_engine.governance import PolicyStore, ProtectedVarError
 from dfe_engine.hunts import runner_metrics
 from dfe_engine.sampling import SampleMode, SampleRequest, SamplerError
 from dfe_engine.settings import DFESettings
 from dfe_engine.source.flow import hosting_refusal, stage_instance_ceiling
-from dfe_engine.source.registry import SourceNotFoundError
+from dfe_engine.source.models import Source, TransformProgram
+from dfe_engine.source.registry import SourceNotFoundError, SourceValidationError
 
 router = APIRouter(prefix="/apps", tags=["App Management"], dependencies=[WRITE_TURN])
 
@@ -168,6 +175,20 @@ class WriteResult(BaseModel):
     review_required: bool = False
     pr_url: str | None = None
     validation: ValidationModel | None = None
+    review_branch: str | None = Field(
+        default=None, description="The branch carrying a source write, while it awaits review"
+    )
+    source_version: str | None = Field(
+        default=None,
+        description=(
+            "For a program write, the source version holding it. The instance runs it "
+            "once that version is deployed."
+        ),
+    )
+    apps_sync_error: str | None = Field(
+        default=None,
+        description="Why the apps could not be brought into step; reconcile-apps retries it",
+    )
     reload: str | None = Field(
         default=None,
         description=(
@@ -1765,6 +1786,125 @@ def set_scaling(
 # --- consumed files ---
 
 
+def _carries_programs(app: AppInstance, fs) -> bool:
+    """Whether *fs* holds the programs the instance's source carries."""
+    program_set = app.descriptor.program_set
+    return program_set is not None and fs.name == program_set.name
+
+
+def _program_source(app: AppInstance) -> Source:
+    """The source whose programs this instance runs."""
+    try:
+        return get_source_registry().get_source(app.instance)
+    except SourceNotFoundError as exc:
+        raise ProblemError(
+            404,
+            f"{app.service} programs belong to a source, and no source {app.instance!r} is defined",
+            code="unknown_source",
+        ) from exc
+
+
+def _file_doc(request: Request, app: AppInstance, fs) -> dict:
+    """The overlay, with a program set read from the source's working version."""
+    doc = _overlay(_gitcrud(request), app)
+    if not _carries_programs(app, fs):
+        return doc
+    source = _program_source(app)
+    transform = source.version(source.current).transform
+    set_path(doc, fs.values_path, [])
+    for program in transform.programs if transform else []:
+        files.upsert_file(doc, fs, program.name, program.content)
+    return doc
+
+
+def checked_program(request: Request, fs, content: str) -> ValidationResult:
+    """Size and compile-check one authored file against this deployment's posture.
+
+    Raises:
+        ProblemError: 400 ``invalid_transform``, or 413 ``payload_too_large``.
+    """
+    limit = request.app.state.settings.repository.max_object_bytes
+    size = len(content.encode("utf-8"))
+    if size > limit:
+        raise body_limits.too_large(
+            "payload_too_large",
+            f"file is {size} bytes, over repository.max_object_bytes ({limit} bytes)",
+        )
+    checked = _validate(request, fs, content)
+    if checked.refused or (
+        checked.blocks_write and request.app.state.settings.transform_validation.blocking
+    ):
+        raise ProblemError(
+            400,
+            checked.message,
+            code="invalid_transform",
+            errors=[FieldError(field="content", location="body", detail=e) for e in checked.errors],
+            backend=checked.backend,
+        )
+    return checked
+
+
+def _commit_files(
+    request: Request,
+    user: Any,
+    app: AppInstance,
+    fs,
+    doc: dict,
+    *,
+    summary: str,
+    if_match: str | None,
+) -> WriteResult:
+    """Write a changed file set where it is kept: the overlay, or the source for programs."""
+    protected = _enforce(request, user, app.overlay_name, doc)
+    if not _carries_programs(app, fs):
+        return commit_overlay(
+            request, user, app, doc, summary=summary, protected=protected, if_match=if_match
+        )
+
+    # Imported at call time: the sources router imports this module.
+    from dfe_engine.api.v1.sources import reconcile_derived_apps
+
+    gc = _gitcrud(request)
+    head = _etag(gc)
+    if if_match is not None and if_match != head:
+        stale = ConcurrencyConflictError(_CLASS, app.overlay_name, _overlay(gc, app), head)
+        raise conflict_error(stale)
+    _program_source(app)
+    registry = get_source_registry()
+    review = ReviewRouting()
+    try:
+        programs = [
+            TransformProgram(name=f.name, content=f.content) for f in files.list_files(doc, fs)
+        ]
+        source = registry.set_programs(
+            app.instance, programs, created_by=user.user_id, routing=review
+        )
+    except SourceValidationError as exc:
+        raise ProblemError(400, str(exc), code="invalid_programs") from exc
+    audit_resource_change(
+        user.user_id, "source", app.instance, "updated", routing_audit_detail(review)
+    )
+
+    # Library provenance stays on the instance.
+    overlay = _overlay(gc, app)
+    links_now = get_path(doc, fs.links_path, default=None) if fs.links_path else None
+    written = WriteResult(changed=True)
+    if fs.links_path and links_now != get_path(overlay, fs.links_path, default=None):
+        set_path(overlay, fs.links_path, links_now or [])
+        written = commit_overlay(request, user, app, overlay, summary=summary, protected=protected)
+    if review.review_required:
+        return WriteResult(changed=True, source_version=source.current, **review_fields(review))
+    apps = reconcile_derived_apps(request, user, registry)
+    return written.model_copy(
+        update={
+            "changed": True,
+            "source_version": source.current,
+            "apps_sync_error": apps.error,
+            "restart_required": apps.restart_required,
+        }
+    )
+
+
 def _file_set(service: str, set_name: str):
     try:
         return catalogue.file_set(service, set_name)
@@ -1789,7 +1929,7 @@ def list_app_files(
     """Every file in the set, without their contents."""
     app = _resolve(service, instance)
     fs = _file_set(service, set_name)
-    doc = _overlay(_gitcrud(request), app)
+    doc = _file_doc(request, app, fs)
     return paginate(
         [
             FileSummary(name=f.name, language=f.language, size_bytes=f.size_bytes)
@@ -1837,7 +1977,7 @@ def list_app_links(
     _require_library_read(request, user)
     fs = _file_set(service, set_name)
     gc = _gitcrud(request)
-    doc = _overlay(gc, app)
+    doc = _file_doc(request, app, fs)
     try:
         checked = links.status(doc, fs, links.crud_source(gc))
     except ValueError as exc:
@@ -1882,7 +2022,7 @@ def link_app_file(
     _require_library_read(request, user)
     fs = _file_set(service, set_name)
     gc = _gitcrud(request)
-    doc = _overlay(gc, app)
+    doc = _file_doc(request, app, fs)
     source = links.crud_source(gc)
     env = source.envelope(body.artifact)
     if env is None:
@@ -1910,15 +2050,8 @@ def link_app_file(
     link = _link_model(links.read_link(doc, fs, body.name))
     if not changed:
         return LinkResult(changed=False, reload=str(fs.reload), link=link)
-    protected = _enforce(request, user, app.overlay_name, doc)
-    result = commit_overlay(
-        request,
-        user,
-        app,
-        doc,
-        summary=f"link {body.name}",
-        protected=protected,
-        if_match=if_match,
+    result = _commit_files(
+        request, user, app, fs, doc, summary=f"link {body.name}", if_match=if_match
     )
     return LinkResult(
         **result.model_dump(exclude={"reload", "validation"}),
@@ -1949,22 +2082,15 @@ def relink_app_files(
     _require_library_read(request, user)
     fs = _file_set(service, set_name)
     gc = _gitcrud(request)
-    doc = _overlay(gc, app)
+    doc = _file_doc(request, app, fs)
     try:
         moved = links.relink(doc, fs, links.crud_source(gc))
     except ValueError as exc:
         raise ProblemError(400, str(exc), code="invalid_links") from exc
     if not moved:
         return RelinkResult(changed=False, reload=str(fs.reload))
-    protected = _enforce(request, user, app.overlay_name, doc)
-    result = commit_overlay(
-        request,
-        user,
-        app,
-        doc,
-        summary=f"relink {set_name}",
-        protected=protected,
-        if_match=if_match,
+    result = _commit_files(
+        request, user, app, fs, doc, summary=f"relink {set_name}", if_match=if_match
     )
     return RelinkResult(
         **result.model_dump(exclude={"reload", "validation"}),
@@ -1998,9 +2124,8 @@ def copy_app_files(
     if source_app == target_app:
         raise ProblemError(400, "source and target are the same", code="same_instance")
     fs = _file_set(service, set_name)
-    gc = _gitcrud(request)
-    source_doc = _overlay(gc, source_app)
-    target_doc = _overlay(gc, target_app)
+    source_doc = _file_doc(request, source_app, fs)
+    target_doc = _file_doc(request, target_app, fs)
 
     existing = {f.name for f in files.list_files(target_doc, fs)}
     copied: list[str] = []
@@ -2018,14 +2143,13 @@ def copy_app_files(
     if not copied:
         return CopyFilesResult(changed=False, reload=str(fs.reload), copied=[], skipped=skipped)
 
-    protected = _enforce(request, user, target_app.overlay_name, target_doc)
-    result = commit_overlay(
+    result = _commit_files(
         request,
         user,
         target_app,
+        fs,
         target_doc,
         summary=f"copy {set_name} from {instance}",
-        protected=protected,
         if_match=if_match,
     )
     return CopyFilesResult(
@@ -2049,7 +2173,7 @@ def read_app_file(
     app = _resolve(service, instance)
     fs = _file_set(service, set_name)
     gc = _gitcrud(request)
-    doc = _overlay(gc, app)
+    doc = _file_doc(request, app, fs)
     try:
         found = files.read_file(doc, fs, filename)
     except FileNotInSetError:
@@ -2134,6 +2258,11 @@ async def write_app_file(
 ) -> WriteResult:
     """Add or replace a file the app consumes, up to ``repository.max_object_bytes``.
 
+    A transform's programs belong to its source: writing, deleting, linking or
+    copying one changes the source's working version, and the instance runs it once
+    that version is deployed. A source write that leaves ``transform.programs`` out
+    keeps what is stored, and an empty list clears it.
+
     The file lands in the deploy repo's history for good, so an oversized one is
     refused before it is buffered rather than after it is committed.
     """
@@ -2155,22 +2284,11 @@ def _write_app_file(
     if_match: str | None,
     body: FileWriteRequest,
 ) -> WriteResult:
-    """The deploy-repo half of ``write_app_file``, run on a worker thread."""
+    """The blocking half of ``write_app_file``, run on a worker thread."""
     app = _resolve(service, instance)
     fs = _file_set(service, set_name)
-    doc = _overlay(_gitcrud(request), app)
-
-    checked = _validate(request, fs, body.content)
-    if checked.refused or (
-        checked.blocks_write and request.app.state.settings.transform_validation.blocking
-    ):
-        raise ProblemError(
-            400,
-            checked.message,
-            code="invalid_transform",
-            errors=[FieldError(field="content", location="body", detail=e) for e in checked.errors],
-            backend=checked.backend,
-        )
+    doc = _file_doc(request, app, fs)
+    checked = checked_program(request, fs, body.content)
 
     try:
         changed = files.upsert_file(doc, fs, filename, body.content)
@@ -2183,15 +2301,8 @@ def _write_app_file(
     reported = _validation_model(checked)
     if not changed:
         return WriteResult(changed=False, reload=str(fs.reload), validation=reported)
-    protected = _enforce(request, user, app.overlay_name, doc)
-    result = commit_overlay(
-        request,
-        user,
-        app,
-        doc,
-        summary=f"set {filename}",
-        protected=protected,
-        if_match=if_match,
+    result = _commit_files(
+        request, user, app, fs, doc, summary=f"set {filename}", if_match=if_match
     )
     return result.model_copy(update={"reload": str(fs.reload), "validation": reported})
 
@@ -2213,7 +2324,7 @@ def delete_app_file(
     """Remove a file the app consumes, and any link that produced it."""
     app = _resolve(service, instance)
     fs = _file_set(service, set_name)
-    doc = _overlay(_gitcrud(request), app)
+    doc = _file_doc(request, app, fs)
     try:
         files.delete_file(doc, fs, filename)
     except FileNotInSetError:
@@ -2224,15 +2335,8 @@ def delete_app_file(
         links.remove_link(doc, fs, filename)
     except links.LinkNotFoundError:
         pass
-    protected = _enforce(request, user, app.overlay_name, doc)
-    result = commit_overlay(
-        request,
-        user,
-        app,
-        doc,
-        summary=f"remove {filename}",
-        protected=protected,
-        if_match=if_match,
+    result = _commit_files(
+        request, user, app, fs, doc, summary=f"remove {filename}", if_match=if_match
     )
     return result.model_copy(update={"reload": str(fs.reload)})
 
@@ -2411,7 +2515,7 @@ async def dry_run_app_file(
 
     content = body.content
     if content is None:
-        doc = await run_blocking(functools.partial(_overlay, _gitcrud(request), app))
+        doc = await run_blocking(functools.partial(_file_doc, request, app, fs))
         try:
             content = files.read_file(doc, fs, body.name).content
         except FileNotInSetError:

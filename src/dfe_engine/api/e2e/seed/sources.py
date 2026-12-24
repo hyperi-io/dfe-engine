@@ -22,6 +22,7 @@ from dfe_engine.source.models import (
     SourceSchema,
     SourceTransform,
     SourceWriteRequest,
+    TransformProgram,
 )
 from dfe_engine.source.registry import SourceNotFoundError
 
@@ -91,7 +92,13 @@ class Sources(Seed):
 
         Returns True when created, False when it was already defined.
         """
-        return self._ensure_deployed_source(name, transform=SourceTransform(engine="vrl"))
+        program = TransformProgram(
+            name=f"{name}.vrl",
+            content=f'# Seeded transform program.\n.dfe_seeded = true\n.dfe_source = "{name}"\n',
+        )
+        return self._ensure_deployed_source(
+            name, transform=SourceTransform(engine="vrl", programs=[program])
+        )
 
     def seed_fetcher_source(self, name: str = SEED_FETCHER_SOURCE_NAME) -> bool:
         """Seed a deployed fetcher-based source, so its fetcher instance is due.

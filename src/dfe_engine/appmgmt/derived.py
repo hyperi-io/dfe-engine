@@ -27,10 +27,10 @@ the governed write path so review routing and audit stay where they are.
 seeds every default app with no routing at all, and until the main flow is
 compiled in, a receiver with no destination refuses to start.
 
-The files an operator authored into an instance's file sets are not derived, so
-removing an instance for a source that still exists keeps them in a parked copy
-the next deploy of that instance restores. A deleted source takes its parked copy
-with it.
+A transform's programs are derived too: the source's version carries them. The
+other files an operator put into an instance's file sets are not, so removing an
+instance for a source that still exists keeps them in a parked copy the next
+deploy of that instance restores. A deleted source takes its parked copy with it.
 """
 
 from dataclasses import dataclass
@@ -139,7 +139,7 @@ def plan(
             if name in wanted:
                 continue
             # A deleted source takes its authored files with it.
-            authored = files.authored_content(desc.files, docs[app]) if name in known else {}
+            authored = files.parkable_content(desc, docs[app]) if name in known else {}
             changes.append(
                 DerivedChange(app, "remove", None, park=authored or None, unpark=app in parked)
             )

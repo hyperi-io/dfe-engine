@@ -367,6 +367,25 @@ class AppDescriptor:
         """
         return self.default_in is not None and not self.default_in
 
+    @property
+    def program_set(self) -> ConsumedFileSet | None:
+        """The file set whose programs the bound source carries, where the app has one.
+
+        A per-source transform's authored programs. A lookup table is data, and stays
+        on the instance.
+        """
+        if not (self.has_compiled_routing and self.routing_scope is RoutingScope.INSTANCE):
+            return None
+        return next((s for s in self.files if s.language != "data"), None)
+
+    @property
+    def derived_paths(self) -> dict[str, str]:
+        """Every block the engine writes from the sources, by name."""
+        program_set = self.program_set
+        if program_set is None:
+            return self.routing_paths
+        return {**self.routing_paths, program_set.name: program_set.values_path}
+
     def block_for(self, path: str) -> tuple[str, str]:
         """The derived block a compiled dot-path belongs to, and the path within it.
 
