@@ -74,7 +74,7 @@ from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth import AuthorizationError
 from dfe_engine.auth.audit import audit_permission_denied, audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
-from dfe_engine.clickhouse.errors import server_message
+from dfe_engine.clickhouse.errors import caller_message
 from dfe_engine.hunts.customers import hunt_tenant_ids
 from dfe_engine.hunts.hunt_config_registry import HuntConfigNotFoundError, default_display_name
 from dfe_engine.hunts.rule_condition import RuleCondition, RuleConditionError, compile_condition
@@ -1569,7 +1569,7 @@ def _run_stored_rule(
     from scalo.resilience import ServiceUnavailable
 
     from dfe_engine.clickhouse.quoting import quote_identifier
-    from dfe_engine.hunts.hunt_output import matching_rows, tenant_condition
+    from dfe_engine.hunts.hunt_output import matching_rows, row_alias
     from dfe_engine.hunts.rule_guard import preview_settings
 
     if rule is None:
@@ -1632,11 +1632,10 @@ def _run_stored_rule(
             ],
         )
 
-    fence = tenant_condition(tenant_ids) if tenant_ids is not None else ""
     time_column = quote_identifier(service._hunts.checkpoint_timestamp_field)
-    window_sql = f"{time_column} >= now() - INTERVAL {int(window)} MINUTE"
+    window_sql = f"{row_alias(where)}.{time_column} >= now() - INTERVAL {int(window)} MINUTE"
     limit = int(service._hunts.max_detections_per_run)
-    inner = matching_rows(database, table, ("*",), where, window_sql, tenant_condition=fence)
+    inner = matching_rows(database, table, ("*",), where, window_sql, tenant_ids=tenant_ids)
     # One row past the limit tells a capped result from one that fits exactly.
     sql = f"SELECT * FROM {inner} LIMIT {limit + 1}"  # noqa: S608 - quoted names, integer limit, the condition is the rule
     started = time.perf_counter()
@@ -1653,11 +1652,12 @@ def _run_stored_rule(
         # refusal. The SQL error says it once.
         if estimate.estimated_rows is None:
             estimate = _unmeasured_cost(window, "Not measured: the run failed, see the SQL error")
+        logger.warning("on-demand rule run failed", rule_id=rule.rule_id, error=str(exc))
         unknown = unknown_field_error(exc)
         error = (
             _map_sql_errors([unknown])[0]
             if unknown is not None
-            else SqlValidationError(message=server_message(exc))
+            else SqlValidationError(message=caller_message(exc))
         )
         return answer(
             estimate=estimate,

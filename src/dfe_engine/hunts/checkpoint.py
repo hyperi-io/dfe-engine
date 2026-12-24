@@ -23,6 +23,8 @@ so the cast also leaves a hunt over an Int64 timestamp column selecting the same
 rows.
 """
 
+from dfe_engine.clickhouse.quoting import plain_column_name, quote_identifier
+
 # The always-present common-header column - the FIXED watermark field.
 TIMESTAMP_FIELD = "_timestamp_load"
 
@@ -58,6 +60,13 @@ def read_from(start: int, last_watermark: int | None, overlap_seconds: int) -> i
     return start - overlap_seconds
 
 
-def predicate(start: int, end: int, field: str = TIMESTAMP_FIELD) -> str:
-    """The SQL predicate for the window, epoch-second bounds cast to DateTime64(3)."""
-    return f"({field} >= toDateTime64({start}, 3) AND {field} < toDateTime64({end}, 3))"
+def predicate(start: int, end: int, field: str = TIMESTAMP_FIELD, *, row: str = "") -> str:
+    """The SQL predicate for the window, epoch-second bounds cast to DateTime64(3).
+
+    ``row`` is the name the statement gives its source table, empty for a table read
+    under its own.
+    """
+    column = quote_identifier(plain_column_name(field))
+    if row:
+        column = f"{row}.{column}"
+    return f"({column} >= toDateTime64({start}, 3) AND {column} < toDateTime64({end}, 3))"

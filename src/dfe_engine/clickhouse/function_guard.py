@@ -282,6 +282,33 @@ _OPERAND_ENDS = (
 # Words between an operand and the IN operator: x NOT IN (...), x GLOBAL IN (...).
 _IN_MODIFIERS = frozenset({TokenType.GLOBAL, TokenType.NOT})
 
+# Words that follow an operand and don't name it: operators, and the words inside a CASE,
+# a lookup, a column modifier, or a call such as overlay(x PLACING y FROM 1).
+_FOLLOW_AN_OPERAND = frozenset(
+    {
+        *("and", "at", "between", "div", "global", "ilike", "in", "is", "like", "mod", "not"),
+        *("or", "regexp", "else", "end", "then", "when", "apply", "except", "replace"),
+        *("for", "from", "placing", "where", "zone"),
+    }
+)
+_BEFORE_AN_OPERAND = _FOLLOW_AN_OPERAND - {"end"} | {"both", "leading", "trailing"}
+
+_INTERVAL_UNITS = frozenset(
+    {
+        "NANOSECOND",
+        "MICROSECOND",
+        "MILLISECOND",
+        "SECOND",
+        "MINUTE",
+        "HOUR",
+        "DAY",
+        "WEEK",
+        "MONTH",
+        "QUARTER",
+        "YEAR",
+    }
+)
+
 # Calls written with FROM between their arguments, as in extract(day FROM ts).
 _CALLS_TAKING_FROM = frozenset({"extract", "overlay", "substring", "trim"})
 
@@ -476,6 +503,77 @@ def _is_number(token: Token) -> bool:
     return token.token_type in _LITERAL_TOKENS - {TokenType.STRING}
 
 
+def first_alias(tokens: Sequence[Token]) -> str | None:
+    """The first alias ``tokens`` give an expression, or None.
+
+    ``x AS y``, or ``x y`` where a word follows the end of an operand. ClickHouse takes
+    the second in a lookup's columns and in calls such as CAST and trim, and there it
+    reads nearly any word as a name. One pass, since a condition may be 240 KiB long.
+    """
+    # Each open bracket's index, and whether it holds a type's parts, as in x::Tuple(a String).
+    brackets: list[tuple[int, bool]] = []
+    in_interval = False
+    for index, token in enumerate(tokens):
+        kind = token.token_type
+        opener, in_type = brackets[-1] if brackets else (0, False)
+        if kind in _OPENING:
+            before_name = tokens[index - 2].token_type if index > 1 else None
+            starts_type = before_name in (TokenType.ALIAS, TokenType.DCOLON)
+            brackets.append((index, in_type or starts_type))
+        elif kind in _CLOSING:
+            if brackets:
+                brackets.pop()
+        elif kind is TokenType.ALIAS:
+            if in_type or not _names_a_cast_type(tokens, opener, index):
+                return tokens[index + 1].text if index + 1 < len(tokens) else ""
+        elif kind is TokenType.INTERVAL:
+            in_interval = True
+        elif not in_type and _follows_an_operand(tokens, index):
+            if not (in_interval and token.text.upper().removesuffix("S") in _INTERVAL_UNITS):
+                return token.text
+            in_interval = False
+    return None
+
+
+def _follows_an_operand(tokens: Sequence[Token], index: int) -> bool:
+    """Whether the token at ``index`` is a name straight after an operand, not an operator."""
+    token, before = tokens[index], tokens[index - 1]
+    return (
+        index > 0
+        and token.token_type is not TokenType.DOT
+        and names_a_table(token)
+        and before.token_type in _OPERAND_ENDS
+        and not _is_word(token, _FOLLOW_AN_OPERAND)
+        # A path's last part, as in _json.zone, is a name whatever it spells.
+        and (
+            tokens[index - 2].token_type is TokenType.DOT
+            or not _is_word(before, _BEFORE_AN_OPERAND)
+        )
+    )
+
+
+def _is_word(token: Token, words: frozenset[str]) -> bool:
+    return token.token_type is not TokenType.IDENTIFIER and token.text.lower() in words
+
+
+def _names_a_cast_type(tokens: Sequence[Token], opener: int, index: int) -> bool:
+    """Whether the AS at ``index`` gives the type of a CAST whose bracket is at ``opener``."""
+    if not opener or tokens[opener].token_type is not TokenType.L_PAREN:
+        return False
+    if tokens[opener - 1].text.lower() != "cast":
+        return False
+    depth = 0
+    for at in range(index + 1, len(tokens)):
+        kind = tokens[at].token_type
+        depth += (kind in _OPENING) - (kind in _CLOSING)
+        if depth < 0:
+            return kind is TokenType.R_PAREN
+        # CAST(x AS y AS String) and CAST(x AS y, 'String') give x an alias.
+        if depth == 0 and kind in (TokenType.ALIAS, TokenType.COMMA):
+            return False
+    return False
+
+
 def refuse_more_than_a_value(sql: str, *, subject: str, a_list: bool = False) -> None:
     """Raise unless ``sql`` is one expression over the row, or a list of them.
 
@@ -508,23 +606,6 @@ def refuse_more_than_a_value(sql: str, *, subject: str, a_list: bool = False) ->
         raise CallNotPermittedError(f"{subject} has a bracket with no partner")
     if not a_list and not _is_one_expression(sql, tokens):
         raise CallNotPermittedError(f"{subject} must be one expression, with nothing after it")
-
-
-_INTERVAL_UNITS = frozenset(
-    {
-        "NANOSECOND",
-        "MICROSECOND",
-        "MILLISECOND",
-        "SECOND",
-        "MINUTE",
-        "HOUR",
-        "DAY",
-        "WEEK",
-        "MONTH",
-        "QUARTER",
-        "YEAR",
-    }
-)
 
 
 def _is_one_expression(sql: str, tokens: Sequence[Token]) -> bool:

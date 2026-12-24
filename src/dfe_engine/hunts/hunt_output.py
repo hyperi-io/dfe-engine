@@ -11,7 +11,8 @@ UUID + rule metadata + _json copy of the matched record.
 The rule's WHERE runs in a subquery over the source, and the rule metadata is
 projected outside it. ClickHouse resolves a name in WHERE to a SELECT alias
 before a column, so a ``'high' AS severity`` beside the rule would stand in for
-a source's own ``severity`` column.
+a source's own ``severity`` column. The engine's own conditions name each column
+through :func:`row_alias`.
 
 Usage:
     from dfe_engine.hunts.hunt_output import HuntResultSchema
@@ -27,6 +28,7 @@ Usage:
     )
 """
 
+import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import cache
@@ -38,6 +40,10 @@ from dfe_engine.schema_cache import reseed_clears
 from ..clickhouse.quoting import quote_identifier, quote_literal
 from ..orgs.available_ids import ORG_ID_COLUMN
 from ..schema.schema_loader import SchemaLoader, hunt_schema_path
+
+WINDOW_TOKEN = "{window}"  # noqa: S105, RUF100 - a SQL template placeholder
+# The runner fills it with the conjunct leaving out source rows this rule already detected.
+UNSEEN_TOKEN = "{unseen}"  # noqa: S105, RUF100 - a SQL template placeholder
 
 # Common header columns to copy from source -> hunt results.
 # These are the columns we SELECT from the source table.
@@ -102,17 +108,43 @@ def results_table_columns() -> frozenset[str]:
     )
 
 
-def tenant_condition(tenant_ids: Sequence[str]) -> str:
+def row_alias(where_clause: str) -> str:
+    """The name a statement gives its source table, so a condition can say which column it means.
+
+    It is a digest of the caller's own text, so that text can't hold the name. It has
+    spaces, which :func:`~dfe_engine.schema.schema_ddl.unsafe_ident_reason` refuses in
+    a column name, so no column of the source shadows it. The same text always gives
+    the same name.
+
+    Args:
+        where_clause: Every condition of the caller's that runs beside the engine's.
+
+    Returns:
+        The name, backtick-quoted.
+    """
+    return quote_identifier(_row_name(where_clause))
+
+
+def _row_name(where_clause: str) -> str:
+    return f"dfe row {hashlib.sha384(where_clause.encode()).hexdigest()[:40]}"
+
+
+def tenant_condition(tenant_ids: Sequence[str], row: str = "") -> str:
     """The conjunct holding a read to ``tenant_ids``, as quoted literals.
 
     Literals, not a bind slot: binding would parse the rule's own text for placeholders.
+
+    Args:
+        tenant_ids: The tenant ids the rows may carry.
+        row: The :func:`row_alias` of the source, needed beside a caller's condition.
 
     Raises:
         ValueError: If ``tenant_ids`` is empty, since the read would match nothing.
     """
     if not tenant_ids:
         raise ValueError("a read held to no org would match nothing")
-    return f"{ORG_ID_COLUMN} IN ({', '.join(quote_literal(t) for t in tenant_ids)})"
+    column = f"{row}.{ORG_ID_COLUMN}" if row else ORG_ID_COLUMN
+    return f"{column} IN ({', '.join(quote_literal(t) for t in tenant_ids)})"
 
 
 def matching_rows(
@@ -122,7 +154,7 @@ def matching_rows(
     where_clause: str,
     timestamp_placeholder: str,
     *,
-    tenant_condition: str = "",
+    tenant_ids: Sequence[str] | None = None,
     unseen_condition: str = "",
 ) -> str:
     """Build the subquery yielding ``columns`` of the source rows the window and rule match.
@@ -132,39 +164,48 @@ def matching_rows(
     hunt runner's statements and the volume preview all read through here, so a
     rule matches the same rows in each.
 
+    The window, the orgs, the overlap test and ``columns`` name the source through
+    :func:`row_alias`. ``columns`` get their own names back one level up, because an
+    alias ``_json`` beside the rule would have each path it reads load the whole column.
+
     Args:
         source_db: Source database, backtick-quoted here.
         source_table: Source table, backtick-quoted here.
-        columns: Source columns the outer query reads, by name and never aliased.
+        columns: Source columns the outer query reads, or ``*`` alone for each it selects.
         where_clause: Detection logic (without time bounds).
-        timestamp_placeholder: The time-window condition, or the placeholder the
-            runner fills with one.
-        tenant_condition: The orgs the read is held to, its own conjunct, or empty.
+        timestamp_placeholder: The time-window condition, its column named through
+            :func:`row_alias`, or the placeholder the runner fills with one.
+        tenant_ids: The orgs the read is held to, as their own conjunct. None reads every org.
         unseen_condition: The conjunct leaving out rows already detected, or the
             placeholder the runner fills with one. Empty reads every match.
 
     Returns:
         The parenthesised subquery, to follow ``FROM``.
+
+    Raises:
+        ValueError: If ``tenant_ids`` is empty, since the read would match nothing.
     """
+    name = _row_name(where_clause)
+    row = quote_identifier(name)
     where_parts = [timestamp_placeholder]
-    if tenant_condition:
-        where_parts.append(tenant_condition)
+    if tenant_ids is not None:
+        where_parts.append(tenant_condition(tenant_ids, row))
     if unseen_condition:
         where_parts.append(unseen_condition)
     if where_clause.strip():
         # On its own lines, so a rule ending in a line comment cannot comment out the bracket.
         where_parts.append(f"(\n{where_clause.strip()}\n    )")
     condition = " AND ".join(where_parts)
-    # Named, never *, which leaves out a MATERIALIZED or ALIAS column such as a source's _uuid.
-    selected = ", ".join(columns)
     # Source is hunt configuration text, so it can only ever name a table.
     source = f"{quote_identifier(source_db)}.{quote_identifier(source_table)}"
-    return (
-        f"(\n    SELECT {selected}\n"  # noqa: S608 - quoted source, schema column names, the condition is the rule itself
-        f"    FROM {source}\n"
-        f"    WHERE {condition}\n"
-        f")"
-    )
+    matched = f"    FROM {source} AS {row}\n    WHERE {condition}\n"
+    if tuple(columns) == ("*",):
+        return f"(\n    SELECT {row}.*\n{matched})"
+    # Named, never *, which leaves out a MATERIALIZED or ALIAS column such as a source's _uuid.
+    inner = {column: quote_identifier(f"{name} {column}") for column in columns}
+    copied = ", ".join(f"{row}.{quote_identifier(c)} AS {alias}" for c, alias in inner.items())
+    renamed = ", ".join(f"{alias} AS {quote_identifier(c)}" for c, alias in inner.items())
+    return f"(\n    SELECT {renamed}\n    FROM (\n    SELECT {copied}\n{matched}    )\n)"  # noqa: S608 - quoted names, the condition is the rule itself
 
 
 class HuntResultSchema:
@@ -288,7 +329,7 @@ class HuntResultSchema:
         hunt_name: str,
         severity: str,
         timestamp_placeholder: str = "{timestamp_condition}",
-        tenant_condition: str = "",
+        tenant_ids: Sequence[str] | None = None,
         unseen_condition: str = "",
     ) -> str:
         """Build a complete INSERT INTO ... SELECT statement.
@@ -310,7 +351,7 @@ class HuntResultSchema:
             hunt_name: Parent hunt name.
             severity: Detection severity level.
             timestamp_placeholder: Placeholder for checkpoint time bounds.
-            tenant_condition: The orgs the statement may read, ANDed beside the rule.
+            tenant_ids: The orgs the statement may read. None reads every org.
             unseen_condition: The conjunct leaving out rows already detected, or empty.
 
         Returns:
@@ -331,7 +372,7 @@ class HuntResultSchema:
             self._source_columns(),
             where_clause,
             timestamp_placeholder,
-            tenant_condition=tenant_condition,
+            tenant_ids=tenant_ids,
             unseen_condition=unseen_condition,
         )
 

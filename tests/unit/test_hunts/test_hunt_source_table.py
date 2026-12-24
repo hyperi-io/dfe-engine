@@ -20,7 +20,7 @@ import pytest
 from common.hunt_files import resolved_customers
 from scalo.logger import logger
 
-from dfe_engine.hunts.hunt_output import HuntResultSchema
+from dfe_engine.hunts.hunt_output import HuntResultSchema, row_alias
 from dfe_engine.hunts.rule_compiler import compile_hunt_queries
 from dfe_engine.hunts.rule_model import Rule
 from dfe_engine.hunts.rule_registry import RuleRegistry
@@ -109,8 +109,8 @@ def test_a_plain_source_compiles_quoted_into_the_insert_and_the_count(
         entry_source=source if where == "entry" else "",
     )
 
-    assert f"\n    FROM {quoted}\n" in statement.sql
-    assert f"\n    FROM {quoted}\n" in statement.count_sql
+    assert f"\n    FROM {quoted} AS `dfe row " in statement.sql
+    assert f"\n    FROM {quoted} AS `dfe row " in statement.count_sql
     assert statement.sql.startswith("INSERT INTO `dfe`.`detection`\n")
 
 
@@ -119,8 +119,8 @@ def test_a_rule_files_bare_database_and_table_compile_quoted(tmp_path: Path):
 
     [statement] = _compile(tmp_path, hunt_source="dfe.main")
 
-    assert "\n    FROM `acme`.`windows_audit`\n" in statement.sql
-    assert "\n    FROM `acme`.`windows_audit`\n" in statement.count_sql
+    assert "\n    FROM `acme`.`windows_audit` AS `dfe row " in statement.sql
+    assert "\n    FROM `acme`.`windows_audit` AS `dfe row " in statement.count_sql
     assert statement.summary_params["dfe_source_table"] == "windows_audit"
 
 
@@ -216,4 +216,4 @@ def test_the_insert_builder_quotes_whatever_source_it_is_handed():
         severity="low",
     )
 
-    assert "\n    FROM `dfe`.`main) -- ```\n    WHERE " in sql
+    assert f"\n    FROM `dfe`.`main) -- ``` AS {row_alias('a = 1')}\n    WHERE " in sql
