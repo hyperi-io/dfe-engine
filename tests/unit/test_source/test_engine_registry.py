@@ -39,6 +39,12 @@ class TestValidate:
             "ReplacingMergeTree(ver) ORDER BY tuple()",
             "ReplacingMergeTree(ver -- )",
             "ReplacingMergeTree(ver",
+            "MergeTree('/tables/a', 'one')",
+            "ReplacingMergeTree('/tables/a', 'one', ver)",
+            "ReplacingMergeTree('ver')",
+            "SummingMergeTree(1)",
+            "GraphiteMergeTree('/tables/a', 'one', 'graphite_rollup')",
+            "GraphiteMergeTree('/tables/{shard}')",
         ],
     )
     def test_text_beyond_one_engine_is_refused_when_a_stored_source_loads(self, registry, engine):
@@ -46,6 +52,9 @@ class TestValidate:
             registry.validate(engine)
         with pytest.raises(ValueError, match="The engine"):
             SourceSchema(engine=engine)
+
+    def test_a_graphite_engine_names_its_config_section(self, registry):
+        registry.validate("GraphiteMergeTree('graphite_rollup')")
 
     def test_unknown_variant_rejected(self, registry):
         with pytest.raises(InvalidEngineError, match="Invalid engine"):

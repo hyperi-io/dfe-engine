@@ -25,6 +25,7 @@ from dfe_schemas.render import TableDDL
 from dfe_schemas.render import TableSpec as CreateSpec
 from scalo.logger import logger
 
+from dfe_engine.clickhouse.function_guard import bracket_expression
 from dfe_engine.schema_cache import reseed_clears
 from dfe_engine.source.models import SchemaColumn
 from dfe_engine.source.type_registry import InvalidUseCaseError, TypeRegistry
@@ -422,8 +423,8 @@ class DDLGenerator:
     def _column(self, col: SchemaColumn) -> Column:
         """The dfe-schemas column for *col*, after the engine's own checks.
 
-        An enum with no ``ch_override`` takes ``Enum8(<default>)`` and keeps the
-        enum primitive's codec, which an explicit ``ch_override`` would drop.
+        An enum with no ``ch_override`` takes ``Enum8(<default>)``, has no DEFAULT
+        and keeps the enum primitive's codec, which an explicit ``ch_override`` would drop.
 
         Raises:
             DDLGenerationError: The column's name is unsafe in DDL, or
@@ -443,10 +444,11 @@ class DDLGenerator:
         )
         ch_override = col.ch_override
         codec = col.codec
-        default = col.default
+        default = bracket_expression(col.default) if col.default else None
         if col.type == "enum" and not ch_override:
             if col.default:
                 ch_override = f"Enum8({col.default})"
+                default = None
             else:
                 logger.warning(
                     f"Column {col.name!r}: enum type without ch_override "

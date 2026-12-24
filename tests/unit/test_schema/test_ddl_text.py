@@ -19,7 +19,7 @@ from dfe_engine.schema.schema_builder_v2 import SchemaBuildError, SchemaBuilderV
 from dfe_engine.schema.schema_ddl import DDLGenerationError, DDLGenerator
 from dfe_engine.schema.schema_manager import SchemaVersionError, add_version_in
 from dfe_engine.source.models import SchemaColumn, Source
-from dfe_engine.source.type_registry import TypeRegistry
+from dfe_engine.source.type_registry import MAX_COLUMN_TEXT_LENGTH, TypeRegistry
 from dfe_engine.yaml_utils import yaml_dump
 from tests.support.ddl_text import ACCEPTED_TEXT, REFUSED_TEXT
 
@@ -89,6 +89,15 @@ def test_refused_text_names_its_column_and_field(tmp_path: Path, way: str, name:
 
     with pytest.raises(error, match=f"The {field} for column 'extra' "):
         render(_column(field, value), tmp_path)
+
+
+@pytest.mark.parametrize("field", ["default", "codec", "index", "ch_override", "comment", "expr"])
+def test_a_schema_file_holding_text_over_the_longest_does_not_build(tmp_path: Path, field: str):
+    longest = "x" * MAX_COLUMN_TEXT_LENGTH
+    SchemaColumn.model_validate(_column(field, longest))
+
+    with pytest.raises(SchemaBuildError, match=f"at most {MAX_COLUMN_TEXT_LENGTH} characters"):
+        _file_in_the_deploy_repo(_column(field, f"{longest}x"), tmp_path)
 
 
 @pytest.mark.parametrize("way", WAYS_IN)

@@ -52,6 +52,7 @@ from dfe_engine.schema_cache import reseed_clears
 from dfe_engine.source.engine_registry import EngineRegistry, InvalidEngineError
 from dfe_engine.source.type_registry import (
     LOWCARDINALITY_ATTRIBUTE,
+    MAX_COLUMN_TEXT_LENGTH,
     Cardinality,
     current_use_case,
     fold_cardinality,
@@ -188,6 +189,7 @@ class SchemaColumn(BaseModel):
     )
     default: str | None = Field(
         default=None,
+        max_length=MAX_COLUMN_TEXT_LENGTH,
         description="DEFAULT expression",
     )
     order: int | None = Field(
@@ -196,10 +198,12 @@ class SchemaColumn(BaseModel):
     )
     expr: str | None = Field(
         default=None,
+        max_length=MAX_COLUMN_TEXT_LENGTH,
         description="DFE directive (@source, @computed, @generated)",
     )
     comment: str | None = Field(
         default=None,
+        max_length=MAX_COLUMN_TEXT_LENGTH,
         description="Human-readable column description",
     )
     field_type: str | None = Field(
@@ -210,10 +214,12 @@ class SchemaColumn(BaseModel):
     )
     ch_override: str | None = Field(
         default=None,
+        max_length=MAX_COLUMN_TEXT_LENGTH,
         description="Exact ClickHouse type -- bypasses primitive mapping",
     )
     codec: str | None = Field(
         default=None,
+        max_length=MAX_COLUMN_TEXT_LENGTH,
         description="Explicit CODEC contents, such as Delta(8), ZSTD(1) - required to set a codec with ch_override",
     )
     max_dynamic_paths: int | None = Field(
@@ -227,6 +233,7 @@ class SchemaColumn(BaseModel):
     )
     index: str | None = Field(
         default=None,
+        max_length=MAX_COLUMN_TEXT_LENGTH,
         description=(
             "Exact index TYPE and GRANULARITY, emitted verbatim after the index "
             "name and column -- for a shape the use_case template cannot express. "

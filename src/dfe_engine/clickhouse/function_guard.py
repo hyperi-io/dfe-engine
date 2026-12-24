@@ -430,6 +430,15 @@ def _bracket_groups(tokens: Sequence[Token]) -> tuple[list[int], set[int]]:
     return groups, selecting
 
 
+def holds_a_literal(sql: str, *, subject: str) -> bool:
+    """Whether ``sql`` has a string or a number in it.
+
+    Raises:
+        CallNotPermittedError: ClickHouse's tokens can't be read from it.
+    """
+    return any(token.token_type in _LITERAL_TOKENS for token in tokenize(sql, subject=subject))
+
+
 def names_a_table(token: Token) -> bool:
     """Whether a token can be part of a table name: a word, a quoted name or a dot.
 
@@ -501,16 +510,42 @@ def refuse_more_than_a_value(sql: str, *, subject: str, a_list: bool = False) ->
         raise CallNotPermittedError(f"{subject} must be one expression, with nothing after it")
 
 
+_INTERVAL_UNITS = frozenset(
+    {
+        "NANOSECOND",
+        "MICROSECOND",
+        "MILLISECOND",
+        "SECOND",
+        "MINUTE",
+        "HOUR",
+        "DAY",
+        "WEEK",
+        "MONTH",
+        "QUARTER",
+        "YEAR",
+    }
+)
+
+
 def _is_one_expression(sql: str, tokens: Sequence[Token]) -> bool:
     """Whether ``sql`` parses as one expression, with no alias or column clause after it."""
     try:
         tree = sqlglot.parse_one(sql, read=_CLICKHOUSE, into=exp.Condition)
-        units = [interval.text("unit").upper() for interval in tree.find_all(exp.Interval)]
+        nodes = list(tree.walk())
     # sqlglot raises AttributeError and RecursionError on some input it cannot read.
     except Exception:
         return False
-    # With no unit ClickHouse reads a column named interval, and a clause after it.
-    if any(unit not in _CLICKHOUSE.VALID_INTERVAL_UNITS for unit in units):
+    # sqlglot keeps text it cannot parse as a Command.
+    if any(isinstance(node, exp.Command) for node in nodes):
+        return False
+    # sqlglot reads other short names as units, so a unit has to be written in full.
+    written = " ".join(token.text for token in tokens).upper()
+    units = [
+        node.text("unit").upper().removesuffix("S")
+        for node in nodes
+        if isinstance(node, exp.Interval)
+    ]
+    if any(unit not in _INTERVAL_UNITS or unit not in written for unit in units):
         return False
     # sqlglot takes these two into the expression, and ClickHouse reads a column clause.
     kinds = [token.token_type for token in tokens]
@@ -520,6 +555,54 @@ def _is_one_expression(sql: str, tokens: Sequence[Token]) -> bool:
         and kinds[at - 1] is not TokenType.IS
         for at in range(1, len(kinds))
     )
+
+
+# A literal, or a name or call with any ['key'] or .1 after it. Each letter is one token.
+_ONE_OPERAND = re.compile(r"[sdl]|n(?:\.n)*(?:\(\))?(?:\[s\]|\.d)*")
+_SHAPE_MARKS = frozenset(
+    {
+        TokenType.L_PAREN,
+        TokenType.R_PAREN,
+        TokenType.L_BRACKET,
+        TokenType.R_BRACKET,
+        TokenType.DOT,
+    }
+)
+
+
+def bracket_expression(sql: str) -> str:
+    """``sql`` in brackets, or as written where it is one literal, name or call.
+
+    ClickHouse can't read a column clause inside the brackets. No clause starts the
+    way a ``['key']`` or ``.1`` does, so either may follow a name or a call.
+
+    Args:
+        sql: An expression :func:`refuse_more_than_a_value` accepts.
+
+    Raises:
+        CallNotPermittedError: ClickHouse's tokens can't be read from it.
+    """
+    shape = ""
+    depth = 0
+    for token in tokenize(sql, subject="A default"):
+        kind = token.token_type
+        depth -= kind is TokenType.R_PAREN
+        if depth == 0:
+            shape += _operand_mark(token)
+        depth += kind is TokenType.L_PAREN
+    return sql if _ONE_OPERAND.fullmatch(shape) else f"({sql})"
+
+
+def _operand_mark(token: Token) -> str:
+    """One character for a token: its own, or the kind of literal or name it is."""
+    kind = token.token_type
+    if kind in _SHAPE_MARKS:
+        return token.text
+    if kind is TokenType.STRING:
+        return "s"
+    if kind in _LITERAL_TOKENS:
+        return "d" if token.text.isdecimal() else "l"
+    return "n" if kind is TokenType.IDENTIFIER or token.text.isidentifier() else "?"
 
 
 # A name with its arguments in brackets, or a list of them. Each letter is one token.

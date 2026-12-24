@@ -501,12 +501,36 @@ class TestADefaultThatReadsOutsideTheRow:
 
     @pytest.mark.parametrize(
         "expression",
-        ["concat(host, ', ')", "multiIf(a = 1, 'x', b IN ('y', 'z'), 'q', '')", "[1, 2]", "'a;b'"],
+        [
+            "0",
+            "'a;b'",
+            "host",
+            "`host`",
+            "_json.host",
+            "now64(3)",
+            "concat(host, ', ')",
+            "multiIf(a = 1, 'x', b IN ('y', 'z'), 'q', '')",
+            "tuple(1, 'a').2",
+            "attributes['k8s.pod.name']",
+        ],
     )
-    def test_a_separator_inside_one_value_still_renders(self, gen: DDLGenerator, expression):
-        ddl = gen.generate_create_table("t", [_col(name="x", type="string", default=expression)])
+    def test_one_literal_name_or_call_renders_as_written(self, gen: DDLGenerator, expression):
+        col = _col(name="x", type="string", default=expression)
 
-        assert f"DEFAULT {expression}" in ddl
+        assert f"DEFAULT {expression} CODEC(" in gen.generate_create_table("t", [col])
+        assert f"DEFAULT {expression} CODEC(" in gen.generate_alter_add_column("t", col)
+
+    @pytest.mark.parametrize("kind", ["DEFAULT", "MATERIALIZED", "ALIAS"])
+    @pytest.mark.parametrize(
+        "expression",
+        ["a + 1", "-1", "[1, 2]", "a[1]", "a[b]", "a::String", "NOT a", "now() - INTERVAL 1 DAY"],
+    )
+    def test_any_other_expression_renders_in_brackets(self, gen: DDLGenerator, expression, kind):
+        attribute = [] if kind == "DEFAULT" else [kind.lower()]
+        col = _col(name="x", type="string", default=expression, attribute=attribute)
+
+        assert f"{kind} ({expression})" in gen.generate_create_table("t", [col])
+        assert f"{kind} ({expression})" in gen.generate_alter_add_column("t", col)
 
     def test_the_shipped_defaults_still_render(self, gen: DDLGenerator):
         cols = [
@@ -566,6 +590,7 @@ class TestEnum:
         cols = [_col(name="status", type="enum", default="'active'=1, 'inactive'=2")]
         ddl = gen.generate_create_table("t", cols)
         assert "Enum8('active'=1, 'inactive'=2)" in ddl
+        assert "DEFAULT" not in ddl
 
     def test_enum_with_ch_override(self, gen: DDLGenerator):
         cols = [_col(name="status", type="enum", ch_override="Enum16('a'=1, 'b'=2, 'c'=3)")]

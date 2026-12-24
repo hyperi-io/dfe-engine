@@ -9,6 +9,7 @@
 
 import pytest
 
+from dfe_engine.schema.applier import plan_source_table
 from dfe_engine.schema.schema_ddl import DDLConfig, DDLGenerationError, DDLGenerator
 from dfe_engine.source.models import SchemaColumn
 from dfe_engine.source.type_registry import TypeRegistry
@@ -74,3 +75,60 @@ def test_accepted_text_makes_its_column_and_refused_text_is_never_sent(
 
     assert changes_sent() == before
     assert manager_client.query(f"SELECT id FROM {db}.kept").result_rows == [(1,)]
+
+
+def test_an_enum_whose_default_lists_its_values_makes_its_column(
+    manager_client, clickhouse_test_database
+):
+    db = clickhouse_test_database
+    generator = DDLGenerator(TypeRegistry.default())
+    config = DDLConfig(db=db)
+    status = SchemaColumn.model_validate(
+        {"name": "status", "type": "enum", "attribute": ["not_null"], "default": "'a' = 1, 'b' = 2"}
+    )
+
+    manager_client.execute(generator.generate_create_table("made", [KEY, status], config))
+    manager_client.execute(generator.generate_create_table("grown", [KEY], config))
+    manager_client.execute(generator.generate_alter_add_column("grown", status, config))
+
+    for table in ("made", "grown"):
+        manager_client.execute(f"INSERT INTO {db}.{table} (id) VALUES (1)")
+        assert manager_client.query(f"SELECT status FROM {db}.{table}").result_rows == [("a",)]
+
+
+def test_brackets_move_nothing_on_a_table_made_without_them(
+    manager_client, clickhouse_test_database
+):
+    db = clickhouse_test_database
+    generator = DDLGenerator(TypeRegistry.default())
+    config = DDLConfig(db=db)
+    expressions = {"DEFAULT": "id + 1", "MATERIALIZED": "id * 2", "ALIAS": "id - 3"}
+    columns = [KEY]
+    for kind, expression in expressions.items():
+        attribute = ["not_null"] if kind == "DEFAULT" else ["not_null", kind.lower()]
+        # The override leaves the codec out, which ClickHouse refuses on an ALIAS.
+        column = {"name": kind.lower(), "ch_override": "Int64", "attribute": attribute}
+        columns.append(
+            SchemaColumn.model_validate(
+                {**column, "type": "integer", "default": expression, "comment": "kept"}
+            )
+        )
+    with_brackets = generator.generate_create_table("t", columns, config)
+    without = with_brackets
+    for kind, expression in expressions.items():
+        assert f"{kind} ({expression})" in with_brackets
+        without = without.replace(f"{kind} ({expression})", f"{kind} {expression}")
+
+    def plan(create: str) -> tuple[str, ...]:
+        planned = plan_source_table(manager_client, create, database=db, table="t", ttl_days=None)
+        assert planned.exists
+        return planned.statements
+
+    manager_client.execute(without)
+    assert plan(with_brackets) == ()
+    manager_client.execute(f"DROP TABLE {db}.t SYNC")
+    manager_client.execute(with_brackets)
+    assert plan(with_brackets) == plan(without) == ()
+    manager_client.execute(f"INSERT INTO {db}.t (id) VALUES (5)")
+    row = manager_client.query(f"SELECT default, materialized, alias FROM {db}.t").result_rows
+    assert row == [(6, 10, 2)]

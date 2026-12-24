@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from dfe_engine.source.type_registry import MAX_COLUMN_TEXT_LENGTH
 from dfe_engine.yaml_utils import yaml_dump
 from tests.support.ddl_text import REFUSED_TEXT
 
@@ -25,6 +26,7 @@ REFUSED_ENGINES = {
     "a comment": "ReplacingMergeTree(seen -- )",
     "an expression": "ReplacingMergeTree(seen + 1)",
     "an open bracket": "ReplacingMergeTree(seen",
+    "a string": "ReplacingMergeTree('/tables/a', 'one')",
 }
 
 
@@ -33,25 +35,30 @@ def _version(field: str, value: str) -> dict:
     return {"date": "2026-01-01", "type": "model", "summary": "probe", "columns": [column]}
 
 
-@pytest.mark.parametrize("name", WRITABLE)
-def test_no_schema_route_writes_refused_text(client, admin_headers, name):
-    field, value = WRITABLE[name]
+def _write_everywhere(client, headers, field: str, value: str) -> dict:
+    """Each schema route's answer to one column's text."""
     bad = {"current": "1.0.0", "versions": {"1.0.0": _version(field, value)}}
     good = {"current": "1.0.0", "versions": {"1.0.0": _version("codec", "ZSTD(1)")}}
-    kept = client.post(f"{SCHEMAS}/definitions/meta/kept", json=good, headers=admin_headers)
+    kept = client.post(f"{SCHEMAS}/definitions/meta/kept", json=good, headers=headers)
     assert kept.status_code == 201, kept.text
-
-    answers = {
-        "create": client.post(f"{SCHEMAS}/definitions/meta/probe", json=bad, headers=admin_headers),
+    return {
+        "create": client.post(f"{SCHEMAS}/definitions/meta/probe", json=bad, headers=headers),
         "add version": client.post(
             f"{SCHEMAS}/definitions/meta/kept/versions",
             json={"type": "addition", "columns": bad["versions"]["1.0.0"]["columns"]},
-            headers=admin_headers,
+            headers=headers,
         ),
         "import": client.post(
-            f"{SCHEMAS}/import", json={"path": "meta/probe", **bad}, headers=admin_headers
+            f"{SCHEMAS}/import", json={"path": "meta/probe", **bad}, headers=headers
         ),
     }
+
+
+@pytest.mark.parametrize("name", WRITABLE)
+def test_no_schema_route_writes_refused_text(client, admin_headers, name):
+    field, value = WRITABLE[name]
+
+    answers = _write_everywhere(client, admin_headers, field, value)
 
     assert {way: answer.status_code for way, answer in answers.items()} == dict.fromkeys(
         answers, 422
@@ -61,6 +68,19 @@ def test_no_schema_route_writes_refused_text(client, admin_headers, name):
     listed = client.get(SCHEMAS, headers=admin_headers).text
     assert "meta/kept" in listed
     assert "meta/probe" not in listed
+
+
+@pytest.mark.parametrize("field", ["default", "codec", "ch_override", "comment", "expr"])
+def test_no_schema_route_takes_text_over_the_longest(client, admin_headers, field):
+    too_long = "x" * (MAX_COLUMN_TEXT_LENGTH + 1)
+
+    answers = _write_everywhere(client, admin_headers, field, too_long)
+
+    assert {way: answer.status_code for way, answer in answers.items()} == dict.fromkeys(
+        answers, 422
+    )
+    for answer in answers.values():
+        assert f"at most {MAX_COLUMN_TEXT_LENGTH} characters" in answer.text
 
 
 @pytest.mark.parametrize("engine", REFUSED_ENGINES.values(), ids=list(REFUSED_ENGINES))
