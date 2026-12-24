@@ -62,6 +62,62 @@
         },
         "acknowledgements": {
           "enabled": true
+        },
+        "xml": {
+          "record": "auto",
+          "arrays": "always",
+          "single": [],
+          "namespaces": "strip",
+          "carry": {},
+          "attr_prefix": "@",
+          "text_key": "#text",
+          "trim_text": true,
+          "meta_key": "_xml",
+          "limits": {
+            "max_record_bytes": 16777216,
+            "max_depth": 64,
+            "detect_bytes": 16777216,
+            "max_attributes": 256
+          },
+          "dialects": "auto",
+          "envelopes": [
+            {
+              "version": "1.1",
+              "namespace": "http://schemas.xmlsoap.org/soap/envelope/",
+              "element": "Envelope",
+              "content": "Body",
+              "header": "Header",
+              "fault": "Body/Fault",
+              "fault_fields": {
+                "code": "faultcode",
+                "subcode": null,
+                "reason": "faultstring",
+                "node": null,
+                "role": "faultactor",
+                "detail": "detail"
+              }
+            },
+            {
+              "version": "1.2",
+              "namespace": "http://www.w3.org/2003/05/soap-envelope",
+              "element": "Envelope",
+              "content": "Body",
+              "header": "Header",
+              "fault": "Body/Fault",
+              "fault_fields": {
+                "code": "Code/Value",
+                "subcode": "Code/Subcode/Value",
+                "reason": "Reason/Text",
+                "node": "Node",
+                "role": "Role",
+                "detail": "Detail"
+              }
+            }
+          ]
+        },
+        "autoparse": {
+          "enabled": false,
+          "candidates": null
         }
       }
     },
@@ -215,6 +271,10 @@
         },
         "acknowledgements": {
           "enabled": true
+        },
+        "autoparse": {
+          "enabled": false,
+          "candidates": null
         }
       }
     },
@@ -258,10 +318,15 @@
           "header_values": []
         },
         "accept_unauthenticated": false,
+        "message_xml": false,
         "raw_capture": {
           "enabled": null,
           "max_bytes": null,
           "on_oversize": null
+        },
+        "autoparse": {
+          "enabled": false,
+          "candidates": null
         }
       }
     },
@@ -367,7 +432,6 @@
           "mode": "canonical",
           "max_records_per_packet": 200
         },
-        "channel_capacity": 4096,
         "recv_buffer_bytes": 8388608,
         "ip_filter": null,
         "rate_limit": {
@@ -421,6 +485,15 @@
         "acknowledgements": {
           "enabled": true
         }
+      }
+    },
+    "health": {
+      "description": "Components whose failure never fails `/readyz`, read at startup. The\ndefault names the buffers' circuit breaker, so a pod stays in its\nService while its buffer or spool still takes records. `report_only: []`\nturns that off.",
+      "$ref": "#/$defs/HealthConfig",
+      "default": {
+        "report_only": [
+          "circuit_breaker"
+        ]
       }
     },
     "raw_capture": {
@@ -536,14 +609,6 @@
           "poll_interval_secs": 5,
           "max_spool_bytes": null
         }
-      }
-    },
-    "metrics": {
-      "description": "Metrics configuration.",
-      "$ref": "#/$defs/MetricsConfig",
-      "default": {
-        "enabled": true,
-        "address": "0.0.0.0:9090"
       }
     },
     "scaling": {
@@ -686,11 +751,75 @@
           "default": {
             "enabled": true
           }
+        },
+        "xml": {
+          "description": "How an XML body on `/ingest` becomes records. A request is read as XML\nby its `Content-Type` alone (`application/xml`, `text/xml` or any\n`+xml` type). grippo's XML reader config: every key is optional, and\na record or read-ahead past `max_body_size` is held to it.",
+          "$ref": "#/$defs/XmlConfig",
+          "default": {
+            "record": "auto",
+            "arrays": "always",
+            "single": [],
+            "namespaces": "strip",
+            "carry": {},
+            "attr_prefix": "@",
+            "text_key": "#text",
+            "trim_text": true,
+            "meta_key": "_xml",
+            "limits": {
+              "max_record_bytes": 16777216,
+              "max_depth": 64,
+              "detect_bytes": 16777216,
+              "max_attributes": 256
+            },
+            "dialects": "auto",
+            "envelopes": [
+              {
+                "version": "1.1",
+                "namespace": "http://schemas.xmlsoap.org/soap/envelope/",
+                "element": "Envelope",
+                "content": "Body",
+                "header": "Header",
+                "fault": "Body/Fault",
+                "fault_fields": {
+                  "code": "faultcode",
+                  "subcode": null,
+                  "reason": "faultstring",
+                  "node": null,
+                  "role": "faultactor",
+                  "detail": "detail"
+                }
+              },
+              {
+                "version": "1.2",
+                "namespace": "http://www.w3.org/2003/05/soap-envelope",
+                "element": "Envelope",
+                "content": "Body",
+                "header": "Header",
+                "fault": "Body/Fault",
+                "fault_fields": {
+                  "code": "Code/Value",
+                  "subcode": "Code/Subcode/Value",
+                  "reason": "Reason/Text",
+                  "node": "Node",
+                  "role": "Role",
+                  "detail": "Detail"
+                }
+              }
+            ]
+          }
+        },
+        "autoparse": {
+          "description": "Autoparse on `/ingest`: a body that does not open JSON splits into\nlines, and a line a format takes is sent as its fields (off by\ndefault). `autowash` is the same key. See [`autoparse`].",
+          "$ref": "#/$defs/AutoparseConfig",
+          "default": {
+            "enabled": false,
+            "candidates": null
+          }
         }
       }
     },
     "RateLimitConfig": {
-      "description": "Per-IP rate limiting configuration using GCRA (token bucket variant).\n\nApplies to `/ingest`, the webhook intake, Splunk HEC, Prometheus remote\nwrite and OTLP HTTP. Each listener keeps its own budget, so the figures\nbelow are per source IP per listener, not a receiver-wide total.\n\nThe source IP is the TCP peer, or the client a `server.trusted_proxies`\npeer names. On Kubernetes a Service with `externalTrafficPolicy: Cluster`\n(the default) rewrites every external source to a node address, so each\nnode's clients share one budget; set `externalTrafficPolicy: Local`, or\nfront the receiver with a proxy listed in `server.trusted_proxies`.\n\nIt cannot apply to the raw TCP and UDP listeners (syslog, Lumberjack, Fluent\nForward, GELF) or to the gRPC ports: there is no HTTP request there to count\nand tonic owns its own accept loop. Flow has its own per-source packet limit\nunder `flow.rate_limit`.",
+      "description": "Per-IP rate limiting configuration using GCRA (token bucket variant).\n\nApplies to `/ingest`, the webhook intake, Splunk HEC, Prometheus remote\nwrite and OTLP HTTP. Each listener keeps its own budget, so the figures\nbelow are per source IP per listener, not a receiver-wide total.\n\nThe source IP is the TCP peer, or the client a `server.trusted_proxies`\npeer names. On Kubernetes a Service with `externalTrafficPolicy: Cluster`\n(the default) rewrites every external source to a node address, so each\nnode's clients share one budget; set `externalTrafficPolicy: Local`, or\nfront the receiver with a proxy listed in `server.trusted_proxies`.\n\nIt cannot apply to the raw TCP and UDP listeners (syslog, Lumberjack, Fluent\nForward, GELF) or to the gRPC ports: there is no HTTP request there to count.\nFlow has its own per-source packet limit under `flow.rate_limit`.",
       "type": "object",
       "properties": {
         "enabled": {
@@ -715,7 +844,7 @@
       }
     },
     "IpFilterConfig": {
-      "description": "IP filter (allowlist / denylist) configuration.\n\nEnforced in the accept loop, before the TLS handshake and before any\nprotocol work: `/ingest`, the webhook intake, Splunk HEC, Prometheus remote\nwrite, OTLP HTTP, syslog (UDP per datagram, TCP and TLS per connection),\nLumberjack, Fluent Forward and GELF.\n\nIt does not reach the gRPC ports (`grpc`, and OTLP on 4317): tonic owns\nthose accept loops, so authenticate them with `auth.mode: bearer`, or\n`mtls` with `tls.client_auth: required`. Flow has its own optional\n`flow.ip_filter` per listener.\n\nOne filter governs every listener, so an allowlist written for the `/ingest`\nsenders also decides which sources syslog, Lumberjack, Fluent Forward, GELF,\nSplunk HEC, Prometheus remote write and OTLP HTTP are accepted from. Widen\n`cidrs` to cover every sender, or those events are dropped in the accept\nloop.\n\nEach refusal counts on `receiver_ip_filter_rejected_total`, labelled with\nthe listener's transport.\n\nStartup is refused for an unknown `mode`, an entry in `cidrs` that is not a\nCIDR, or an `allowlist` with no `cidrs`.",
+      "description": "IP filter (allowlist / denylist) configuration.\n\nEnforced in the accept loop, before the TLS handshake and before any\nprotocol work: `/ingest`, the webhook intake, Splunk HEC, Prometheus remote\nwrite, OTLP HTTP, the gRPC ports (`grpc`, and OTLP on 4317), syslog (UDP per\ndatagram, TCP and TLS per connection), Lumberjack, Fluent Forward and GELF.\nFlow has its own optional `flow.ip_filter` per listener.\n\nOne filter governs every listener, so an allowlist written for the `/ingest`\nsenders also decides which sources syslog, Lumberjack, Fluent Forward, GELF,\nSplunk HEC, Prometheus remote write, OTLP HTTP and the gRPC ports are\naccepted from. Widen `cidrs` to cover every sender, or those events are\ndropped in the accept loop.\n\nEach refusal counts on `receiver_ip_filter_rejected_total`, labelled with\nthe listener's transport.\n\nStartup is refused for an unknown `mode`, an entry in `cidrs` that is not a\nCIDR, or an `allowlist` with no `cidrs`.",
       "type": "object",
       "properties": {
         "mode": {
@@ -900,101 +1029,130 @@
       ]
     },
     "TlsException": {
-      "description": "A [`TlsException`] as config writes it. Each axis takes a list, or one\nstring of comma-separated names, which is how an env var sets it.",
-      "type": "object",
-      "properties": {
-        "name": {
-          "description": "Labels the exception's handshakes on `tls_handshakes_total`: letters,\ndigits, `.`, `_` and `-`, at most 63, and not `none`.",
+      "description": "A built-in exception's name, or an exception spelt out with a name, a reason and the axes it widens.",
+      "anyOf": [
+        {
           "type": "string",
-          "default": ""
+          "enum": [
+            "public-rest"
+          ]
         },
-        "reason": {
-          "description": "Why this peer can't do the profile, logged once at startup.",
-          "type": "string",
-          "default": ""
-        },
-        "versions": {
-          "description": "Versions to add, such as `tls12`.",
-          "anyOf": [
-            {
-              "type": "string"
+        {
+          "description": "A [`TlsException`] as config writes it. Each axis takes a list, or one\nstring of comma-separated names, which is how an env var sets it.",
+          "type": "object",
+          "properties": {
+            "name": {
+              "description": "Labels the exception's handshakes on `tls_handshakes_total`: letters,\ndigits, `.`, `_` and `-`, at most 63, and not `none`.",
+              "type": "string",
+              "default": ""
             },
-            {
-              "type": "array",
-              "items": {
-                "type": [
-                  "string",
-                  "integer"
-                ]
-              }
-            }
-          ],
-          "default": []
-        },
-        "ciphers": {
-          "description": "Cipher suites to add.",
-          "anyOf": [
-            {
-              "type": "string"
+            "reason": {
+              "description": "Why this peer can't do the profile, logged once at startup.",
+              "type": "string",
+              "default": ""
             },
-            {
-              "type": "array",
-              "items": {
-                "type": [
-                  "string",
-                  "integer"
-                ]
-              }
-            }
-          ],
-          "default": []
-        },
-        "groups": {
-          "description": "Key-exchange groups to add.",
-          "anyOf": [
-            {
-              "type": "string"
+            "extends": {
+              "description": "Published configurations to add: `mozilla-modern`,\n`mozilla-intermediate` or `iana-recommended`.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
             },
-            {
-              "type": "array",
-              "items": {
-                "type": [
-                  "string",
-                  "integer"
-                ]
-              }
-            }
-          ],
-          "default": []
-        },
-        "signatures": {
-          "description": "Signature schemes to add, such as `public_pki`.",
-          "anyOf": [
-            {
-              "type": "string"
+            "versions": {
+              "description": "Versions to add, such as `tls12`.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
             },
-            {
-              "type": "array",
-              "items": {
-                "type": [
-                  "string",
-                  "integer"
-                ]
-              }
+            "ciphers": {
+              "description": "Cipher suites to add.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
+            },
+            "groups": {
+              "description": "Key-exchange groups to add.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
+            },
+            "signatures": {
+              "description": "Signature schemes to add, such as `public_pki`.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
             }
-          ],
-          "default": []
+          },
+          "additionalProperties": false
         }
-      },
-      "additionalProperties": false
+      ]
     },
     "AuthConfig": {
       "description": "Authentication configuration.",
       "type": "object",
       "properties": {
         "mode": {
-          "description": "Auth mode (none, header, bearer, mtls, both).",
-          "type": "string",
+          "description": "Auth mode: `none`, `header`, `bearer`, `mtls` or `both`.",
+          "$ref": "#/$defs/AuthMode",
           "default": "none"
         },
         "accepted_headers": {
@@ -1030,6 +1188,36 @@
           "default": []
         }
       }
+    },
+    "AuthMode": {
+      "description": "How a listener authenticates a request.",
+      "oneOf": [
+        {
+          "description": "No authentication required.",
+          "type": "string",
+          "const": "none"
+        },
+        {
+          "description": "Header-based authentication (static values).",
+          "type": "string",
+          "const": "header"
+        },
+        {
+          "description": "Bearer token authentication (supports secret manager).",
+          "type": "string",
+          "const": "bearer"
+        },
+        {
+          "description": "mTLS client certificate authentication.",
+          "type": "string",
+          "const": "mtls"
+        },
+        {
+          "description": "Both header/bearer and mTLS required.",
+          "type": "string",
+          "const": "both"
+        }
+      ]
     },
     "AcceptedHeader": {
       "description": "Defines an accepted authentication header.",
@@ -1095,6 +1283,348 @@
           "default": true
         }
       }
+    },
+    "XmlConfig": {
+      "description": "How a document becomes records. `XmlConfig::default()` needs nothing else.",
+      "type": "object",
+      "properties": {
+        "record": {
+          "description": "Which elements are records.",
+          "$ref": "#/$defs/RecordSpec",
+          "default": "auto"
+        },
+        "arrays": {
+          "description": "When a child is an array.",
+          "$ref": "#/$defs/Arrays",
+          "default": "always"
+        },
+        "single": {
+          "description": "Paths of local names written as a value, not an array, when the\nelement occurs once: `/feed/entry`, or `feed.entry` with a name\nholding `.` quoted, `feed[\"a.b\"]`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "namespaces": {
+          "description": "How namespaced names are written.",
+          "$ref": "#/$defs/Namespaces",
+          "default": "strip"
+        },
+        "carry": {
+          "description": "Context copied into each record's `_xml.context`, in this order: an\noutput key and the path of local names it is read from, as `single`\ntakes one. An element path gives an array of that element's values,\none ending `/@name`, or `.@name`, an attribute's string. Only what closed before the record\nstarts is copied, and an entry clears when its parent element re-opens.\nOne element is carried at a time, so no element entry may name the\nelement of another or one inside it.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "attr_prefix": {
+          "description": "What goes before an attribute name. Never empty, so an attribute and a\nchild element of one name stay two keys.",
+          "type": "string",
+          "default": "@"
+        },
+        "text_key": {
+          "description": "The key for an element's text.",
+          "type": "string",
+          "default": "#text"
+        },
+        "trim_text": {
+          "description": "Whether an element's text loses the XML white space at each end.\n`false` keeps it as written, so `<Key> a </Key>` is ` a `, but white\nspace alone beside child elements, a document's indentation, is still\ndropped. Default `true`.",
+          "type": "boolean",
+          "default": true
+        },
+        "meta_key": {
+          "description": "The key each record's element, path, index, context and SOAP header\ngo under, `_xml` by default. `None` leaves them out.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": "_xml"
+        },
+        "limits": {
+          "description": "The caps.",
+          "$ref": "#/$defs/XmlLimits",
+          "default": {
+            "max_record_bytes": 16777216,
+            "max_depth": 64,
+            "detect_bytes": 16777216,
+            "max_attributes": 256
+          }
+        },
+        "dialects": {
+          "description": "Whether envelopes are unwrapped.",
+          "$ref": "#/$defs/Envelopes",
+          "default": "auto"
+        },
+        "envelopes": {
+          "description": "The envelopes unwrapped, SOAP 1.1 and 1.2 by default: a list given\nreplaces them. Of two for one root the first listed is used, and one\nwith an empty path or path step never matches, so its document reads\nas plain XML. Serde rejects both, reading or writing, and\n[`XmlConfig::check`] finds them in a config built in code.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EnvelopeSpec"
+          },
+          "default": [
+            {
+              "version": "1.1",
+              "namespace": "http://schemas.xmlsoap.org/soap/envelope/",
+              "element": "Envelope",
+              "content": "Body",
+              "header": "Header",
+              "fault": "Body/Fault",
+              "fault_fields": {
+                "code": "faultcode",
+                "subcode": null,
+                "reason": "faultstring",
+                "node": null,
+                "role": "faultactor",
+                "detail": "detail"
+              }
+            },
+            {
+              "version": "1.2",
+              "namespace": "http://www.w3.org/2003/05/soap-envelope",
+              "element": "Envelope",
+              "content": "Body",
+              "header": "Header",
+              "fault": "Body/Fault",
+              "fault_fields": {
+                "code": "Code/Value",
+                "subcode": "Code/Subcode/Value",
+                "reason": "Reason/Text",
+                "node": "Node",
+                "role": "Role",
+                "detail": "Detail"
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "RecordSpec": {
+      "description": "Which elements are records: `auto`, or a slash path of local names from `/`.",
+      "type": "string",
+      "pattern": "^(auto|(/[^/]+)+)$"
+    },
+    "Arrays": {
+      "description": "When a child element is written as an array.",
+      "oneOf": [
+        {
+          "description": "Always, so a key's JSON type never changes between one child and two.",
+          "type": "string",
+          "const": "always"
+        },
+        {
+          "description": "Only when the name repeats. Readable, but a key's JSON type can change.",
+          "type": "string",
+          "const": "auto"
+        }
+      ]
+    },
+    "Namespaces": {
+      "description": "How a namespaced name is written.",
+      "oneOf": [
+        {
+          "description": "The local name, with `xmlns` declarations dropped.",
+          "type": "string",
+          "const": "strip"
+        },
+        {
+          "description": "The name as sent, prefix and all.",
+          "type": "string",
+          "const": "keep"
+        },
+        {
+          "description": "`{uri}local`.",
+          "type": "string",
+          "const": "expand"
+        }
+      ]
+    },
+    "XmlLimits": {
+      "description": "Caps that bound memory and refuse hostile input.",
+      "type": "object",
+      "properties": {
+        "max_record_bytes": {
+          "description": "The most bytes one record may span, and the most a reader may hold at\nonce: the open record's tape, a SOAP header or fault being read, the\ncontext carried into each record, and text still waiting for its end.\nAn element on a tape counts 128 bytes beyond its name, attributes and\ntext.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 16777216
+        },
+        "max_depth": {
+          "description": "The deepest element nesting.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 64
+        },
+        "detect_bytes": {
+          "description": "The bytes read ahead to find the record element.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 16777216
+        },
+        "max_attributes": {
+          "description": "The most attributes on one element.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 256
+        }
+      },
+      "additionalProperties": false
+    },
+    "Envelopes": {
+      "description": "Whether an envelope is unwrapped.",
+      "oneOf": [
+        {
+          "description": "The config's [`XmlConfig::envelopes`] are unwrapped: for SOAP, records\ncome from inside `Body`, `Header` lands in `_xml.soap.header`, and a\n`Fault` is [`XmlError::SoapFault`].",
+          "type": "string",
+          "const": "auto"
+        },
+        {
+          "description": "An envelope is a document like any other.",
+          "type": "string",
+          "const": "off"
+        }
+      ]
+    },
+    "EnvelopeSpec": {
+      "description": "An envelope family: a root element and namespace, where records start,\nand where its header and fault sit, each a slash path below the root.",
+      "type": "object",
+      "properties": {
+        "version": {
+          "description": "The version label written to `_xml.soap.version`.",
+          "type": "string"
+        },
+        "namespace": {
+          "description": "The root element's namespace URI.",
+          "type": "string"
+        },
+        "element": {
+          "description": "The root element's local name.",
+          "type": "string"
+        },
+        "content": {
+          "description": "The element whose child is where the record split starts, such as `Body`.",
+          "type": "string"
+        },
+        "header": {
+          "description": "The header, copied to `_xml.soap.header`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "fault": {
+          "description": "The fault, below `content`, returned as [`XmlError::SoapFault`].",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "fault_fields": {
+          "description": "The fault's fields.",
+          "$ref": "#/$defs/FaultPaths",
+          "default": {
+            "code": null,
+            "subcode": null,
+            "reason": null,
+            "node": null,
+            "role": null,
+            "detail": null
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "namespace",
+        "element",
+        "content"
+      ]
+    },
+    "FaultPaths": {
+      "description": "Where a dialect keeps a fault's fields, as slash paths of local names\nbelow the fault element.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "description": "The code. Its local name is kept.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "subcode": {
+          "description": "The subcode. Its local name is kept.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "reason": {
+          "description": "The reason text, the first when there are several.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "node": {
+          "description": "The node.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "role": {
+          "description": "The role or actor.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "detail": {
+          "description": "The detail, written as a JSON value.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "AutoparseConfig": {
+      "description": "One transport's `autoparse` block.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Detect each record's format and send the fields it holds. Off by default.",
+          "type": "boolean",
+          "default": false
+        },
+        "candidates": {
+          "description": "The grippo formats tried, in order. Unset takes the transport's\ndefault: `[cef, leef, xml]` for a syslog message, `[syslog, cef, leef,\nxml]` for a HEC raw line or an `/ingest` line. A JSON record is never\nparsed, so no JSON format is listed.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "default": null
+        }
+      },
+      "additionalProperties": false
     },
     "GrpcConfig": {
       "description": "gRPC server configuration.",
@@ -1178,8 +1708,8 @@
           "default": "0.0.0.0:4318"
         },
         "mode": {
-          "description": "Conversion mode: \"hyperdx\" (default) or \"generic\".\n\n- `hyperdx`: JSON matching the OTel ClickHouse exporter schema\n  for direct dfe-hyperdx compatibility.\n- `generic`: Normalised JSON envelope with routing fields.",
-          "type": "string",
+          "description": "Conversion mode: `hyperdx` (default) or `generic`.\n\n- `hyperdx`: JSON matching the OTel ClickHouse exporter schema\n  for direct dfe-hyperdx compatibility.\n- `generic`: Normalised JSON envelope with routing fields.",
+          "$ref": "#/$defs/OtlpMode",
           "default": "hyperdx"
         },
         "tls": {
@@ -1236,6 +1766,21 @@
           "default": 9000
         }
       }
+    },
+    "OtlpMode": {
+      "description": "OTLP conversion output mode.",
+      "oneOf": [
+        {
+          "description": "HyperDX-compatible: JSON matching ClickHouse OTel schema.",
+          "type": "string",
+          "const": "hyperdx"
+        },
+        {
+          "description": "Generic: normalised JSON envelope with routing fields.",
+          "type": "string",
+          "const": "generic"
+        }
+      ]
     },
     "LumberjackConfig": {
       "description": "Lumberjack v2 (Beats) protocol configuration.\n\nAccepts data from Elastic Beats agents (Filebeat, Winlogbeat, etc.)\nover the Lumberjack v2 wire protocol on TCP/TLS.",
@@ -1371,6 +1916,14 @@
           "$ref": "#/$defs/AcknowledgementsConfig",
           "default": {
             "enabled": true
+          }
+        },
+        "autoparse": {
+          "description": "Autoparse on `/services/collector/raw`: a line a format takes is sent\nas its fields under the format's name in place of `message` (off by\ndefault). `/event` is never parsed. `autowash` is the same key. See\n[`autoparse`].",
+          "$ref": "#/$defs/AutoparseConfig",
+          "default": {
+            "enabled": false,
+            "candidates": null
           }
         }
       }
@@ -1534,6 +2087,11 @@
           "type": "boolean",
           "default": false
         },
+        "message_xml": {
+          "description": "Add `message_xml` beside `message` when the message is XML (it opens\nwith `<`): the whole document as one JSON object, read with the `xml`\nblock's defaults and a SOAP envelope as plain XML. A message that\nopens with `<` and does not parse is counted as a parse failure and\nkeeps its `message` alone. Off by default.",
+          "type": "boolean",
+          "default": false
+        },
         "raw_capture": {
           "description": "Raw-payload capture override (inherits the common `raw_capture` block).\n\nThe strongest case for capture: `_raw` holds the wire line including\nthe PRI and header, none of which survives into the parsed envelope.",
           "$ref": "#/$defs/RawCaptureConfig",
@@ -1541,6 +2099,14 @@
             "enabled": null,
             "max_bytes": null,
             "on_oversize": null
+          }
+        },
+        "autoparse": {
+          "description": "Autoparse on the message: one a format takes is sent as its fields\nunder the format's name in place of `message`, and one that is a JSON\ndocument goes under `json` as it is (off by default). `autowash` is the\nsame key. See [`autoparse`].",
+          "$ref": "#/$defs/AutoparseConfig",
+          "default": {
+            "enabled": false,
+            "candidates": null
           }
         }
       }
@@ -1564,8 +2130,8 @@
           "default": "0.0.0.0:9091"
         },
         "mode": {
-          "description": "Output mode: \"native\" (default), \"otel\", or \"hyperdx\".\n- `native`: Flat JSON with labels as top-level fields.\n- `otel`: Generic OTel JSON envelope (snake_case, RFC 3339).\n- `hyperdx`: dfe-hyperdx ClickHouse-compatible JSON (PascalCase, DateTime64).",
-          "type": "string",
+          "description": "Output mode: `native` (default), `otel` or `hyperdx`.\n- `native`: Flat JSON with labels as top-level fields.\n- `otel`: Generic OTel JSON envelope (snake_case, RFC 3339).\n- `hyperdx`: dfe-hyperdx ClickHouse-compatible JSON (PascalCase, DateTime64).",
+          "$ref": "#/$defs/PrometheusRwMode",
           "default": "native"
         },
         "max_body_size": {
@@ -1622,6 +2188,26 @@
           }
         }
       }
+    },
+    "PrometheusRwMode": {
+      "description": "Prometheus Remote Write output mode.",
+      "oneOf": [
+        {
+          "description": "Flat JSON with labels as top-level fields (default).",
+          "type": "string",
+          "const": "native"
+        },
+        {
+          "description": "Generic OTel JSON envelope (matches OTLP generic mode).",
+          "type": "string",
+          "const": "otel"
+        },
+        {
+          "description": "HyperDX ClickHouse-compatible JSON (matches OTLP HyperDX mode).",
+          "type": "string",
+          "const": "hyperdx"
+        }
+      ]
     },
     "FluentConfig": {
       "description": "Fluent Forward protocol configuration.\n\nAccepts data from Fluentd and Fluent Bit agents over the Forward\nprotocol (msgpack over TCP) on the standard port 24224.\n\nThere is no `auth` block: the Forward frames this handler reads carry no\ncredential. Close the port at the handshake with `tls.client_auth:\nrequired`, or set `accept_unauthenticated` and restrict the senders with a\n`server.ip_filter` allowlist.",
@@ -1754,12 +2340,6 @@
             "max_records_per_packet": 200
           }
         },
-        "channel_capacity": {
-          "type": "integer",
-          "format": "uint",
-          "minimum": 0,
-          "default": 4096
-        },
         "recv_buffer_bytes": {
           "type": "integer",
           "format": "uint",
@@ -1841,7 +2421,7 @@
       }
     },
     "OutputMode": {
-      "description": "Shape of the emitted event: one per packet, or one per flow record.\n\nRaw record retention is no longer a mode. It is\n`flow.raw_capture.enabled`, which composes with either shape and writes\nthe common-header `_raw` field like every other transport.",
+      "description": "How an event is emitted: one per packet, or one per flow record.\n\nRaw record retention is no longer a mode. It is\n`flow.raw_capture.enabled`, which composes with either mode and writes\nthe common-header `_raw` field like every other transport.",
       "type": "string",
       "enum": [
         "canonical",
@@ -1970,12 +2550,6 @@
             "max_records_per_packet": 200
           }
         },
-        "channel_capacity": {
-          "type": "integer",
-          "format": "uint",
-          "minimum": 0,
-          "default": 4096
-        },
         "recv_buffer_bytes": {
           "type": "integer",
           "format": "uint",
@@ -2018,7 +2592,7 @@
       ]
     },
     "WebhookConfig": {
-      "description": "Generic authenticated webhook intake.\n\nOne `POST /webhook/{caller}` route per declared caller. Each caller is a\nproduct that pushes events (an alert rule, a SaaS notification hook) and\ncarries its own secret, its own topic and its own body shape, so callers\nnever share a credential and a wrong secret is only ever tried against the\ncaller the path names.\n\nWith `bind_address` unset the routes are served on the main ingest listener\nunder `server.tls`, `server.ip_filter` and `server.rate_limit`. Set it and\nthe intake gets its own listener under `webhook.tls`, so a deployment can\nexpose only this port to a product's egress and keep `/ingest` internal;\n`server.ip_filter`, `server.rate_limit` and `server.max_concurrent_requests`\nstill apply to it.",
+      "description": "Generic authenticated webhook intake.\n\nOne `POST /webhook/{caller}` route per declared caller. Each caller is a\nproduct that pushes events (an alert rule, a SaaS notification hook) and\ncarries its own secret, its own topic and its own body fields, so callers\nnever share a credential and a wrong secret is only ever tried against the\ncaller the path names.\n\nWith `bind_address` unset the routes are served on the main ingest listener\nunder `server.tls`, `server.ip_filter` and `server.rate_limit`. Set it and\nthe intake gets its own listener under `webhook.tls`, so a deployment can\nexpose only this port to a product's egress and keep `/ingest` internal;\n`server.ip_filter`, `server.rate_limit` and `server.max_concurrent_requests`\nstill apply to it.",
       "type": "object",
       "properties": {
         "enabled": {
@@ -2189,6 +2763,21 @@
           "const": "array"
         }
       ]
+    },
+    "HealthConfig": {
+      "description": "The `health` config section.",
+      "type": "object",
+      "properties": {
+        "report_only": {
+          "description": "Components whose failure is reported but never fails `/readyz`, by\nregistry name: `transport:kafka`, `circuit_breaker`, `tiered_sink_drain`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "additionalProperties": false
     },
     "ValidationConfig": {
       "description": "Validation configuration.\n\nJSON is the only payload format: a body that is not JSON is refused with a\n400 and counted, never sent to the DLQ.",
@@ -2569,9 +3158,42 @@
         "listeners": {
           "description": "By listener, for a request that carries no credential the receiver can\nname: `http`, `grpc`, `otlp`, `splunk_hec`, `prometheus_rw`, `syslog`,\n`fluent`, `lumberjack`, `gelf`, `netflow`, `sflow`.",
           "type": "object",
-          "additionalProperties": {
-            "$ref": "#/$defs/OrgBinding"
+          "properties": {
+            "fluent": {
+              "$ref": "#/$defs/OrgBinding"
+            },
+            "gelf": {
+              "$ref": "#/$defs/OrgBinding"
+            },
+            "grpc": {
+              "$ref": "#/$defs/OrgBinding"
+            },
+            "http": {
+              "$ref": "#/$defs/OrgBinding"
+            },
+            "lumberjack": {
+              "$ref": "#/$defs/OrgBinding"
+            },
+            "netflow": {
+              "$ref": "#/$defs/OrgBinding"
+            },
+            "otlp": {
+              "$ref": "#/$defs/OrgBinding"
+            },
+            "prometheus_rw": {
+              "$ref": "#/$defs/OrgBinding"
+            },
+            "sflow": {
+              "$ref": "#/$defs/OrgBinding"
+            },
+            "splunk_hec": {
+              "$ref": "#/$defs/OrgBinding"
+            },
+            "syslog": {
+              "$ref": "#/$defs/OrgBinding"
+            }
           },
+          "additionalProperties": false,
           "default": {}
         }
       },
@@ -2604,11 +3226,6 @@
       "description": "The named destination set: where a record goes, by the `_source` the rules\ngave it.\n\n`kafka` and `loader` are always available without being declared -- the bus\n(the record's own topic) and the app named by the `loader` block. Any other\nname is declared here as a sibling key, so a source can send its records to\na transform's Push listener, or fan them out to several destinations at once:\n\n```yaml\ndestinations:\n  default: loader\n  sources:\n    orders: [transform-orders, archiver]\n  transform-orders:\n    grpc:\n      endpoint: \"http://dfe-transform-orders:6000\"\n  archiver:\n    grpc:\n      endpoint: \"http://dfe-archiver:6000\"\n```",
       "type": "object",
       "properties": {
-        "default": {
-          "description": "Destination for a record whose source names none in `sources`. Unset, it is `loader` under the top-level `transport: grpc` and `kafka` otherwise.",
-          "$ref": "#/$defs/DestinationRef",
-          "default": "kafka"
-        },
         "sources": {
           "description": "Destinations by the `_source` a rule row set, so a record is labelled\nand routed by the one rule evaluation.",
           "type": "object",
@@ -2616,6 +3233,11 @@
             "$ref": "#/$defs/DestinationRef"
           },
           "default": {}
+        },
+        "default": {
+          "description": "Destination for a record whose source names none in `sources`. Unset, it is `loader` under the top-level `transport: grpc` and `kafka` otherwise.",
+          "$ref": "#/$defs/DestinationRef",
+          "default": "kafka"
         }
       },
       "additionalProperties": {
@@ -3119,22 +3741,6 @@
           "format": "uint64",
           "minimum": 0,
           "default": null
-        }
-      }
-    },
-    "MetricsConfig": {
-      "description": "Metrics configuration.",
-      "type": "object",
-      "properties": {
-        "enabled": {
-          "description": "Enable metrics.",
-          "type": "boolean",
-          "default": true
-        },
-        "address": {
-          "description": "Metrics server address.",
-          "type": "string",
-          "default": "0.0.0.0:9090"
         }
       }
     },
