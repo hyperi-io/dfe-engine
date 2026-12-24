@@ -98,6 +98,7 @@ OFFBOX_CONDITIONS = {
     "in after NOT": "severity = 'high' AND NOT in(_source, dfe.main)",
     "nested in a permitted call": "length(aiEmbed(toString(_json))) > 0",
     "beside a real condition": "severity = 'high' AND url('http://203.0.113.9/') = 1",
+    "after a column named as a command": "system = 1 AND url('http://203.0.113.9/') = 1",
 }
 
 
@@ -146,6 +147,7 @@ READS_ANOTHER_TABLE = {
     "in doubly bracketed table": "_source IN ((iocs))",
     "in quoted table": "_source NOT IN (`threat`.`ioc-list`)",
     "in keyword-named table": "_source IN (default.iocs)",
+    "after a column named as a command": "show = 1 AND _source IN (SELECT ioc FROM threat.iocs)",
 }
 
 # Each of these reads only its own row.
@@ -157,6 +159,7 @@ STAYS_IN_THE_ROW = [
     "msg = 'IN threat.iocs' -- SELECT in a comment",
     "msg = 'select * from x'",
     "`select` = 1",
+    "system = 1 AND severity IN ('high')",
 ]
 
 

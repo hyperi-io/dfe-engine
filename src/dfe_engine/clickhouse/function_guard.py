@@ -43,12 +43,24 @@ syntax error.
 
 import itertools
 import re
+from typing import ClassVar
 
+from sqlglot.dialects.clickhouse import ClickHouse
 from sqlglot.dialects.dialect import Dialect
 from sqlglot.errors import SqlglotError
 from sqlglot.tokens import Token, TokenType
 
 _CLICKHOUSE = Dialect.get_or_raise("clickhouse")
+
+
+class _CallerTokenizer(ClickHouse.Tokenizer):
+    """ClickHouse's tokens, with every word read as a word.
+
+    sqlglot takes a leading ``SYSTEM``, ``SHOW`` or ``RENAME`` for a command and hands back
+    the rest of the text as one string, so ``system = 1 AND url(x)`` would show no call.
+    """
+
+    COMMANDS: ClassVar[set[TokenType]] = set()  # noqa: V107
 
 
 class CallNotPermittedError(ValueError):
@@ -260,7 +272,7 @@ def tokenize(sql: str, *, subject: str) -> list[Token]:
             leaves the calls in the SQL unknown.
     """
     try:
-        return _CLICKHOUSE.tokenize(sql)
+        return _CallerTokenizer(dialect=_CLICKHOUSE).tokenize(sql)
     except SqlglotError as exc:
         detail = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
         raise CallNotPermittedError(f"{subject} is not ClickHouse SQL: {detail}") from exc
