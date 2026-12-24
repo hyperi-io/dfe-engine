@@ -23,6 +23,7 @@ A save answers 422 `invalid_sql`, with each reason as `{message, position, sugge
 - a `{...}` placeholder in it (the time window comes from the hunt schedule)
 - a time bound the hunt window replaces
 - anything past a row filter
+- a condition over 240 KiB, which with the runner's own SQL would pass ClickHouse's 256 KiB query limit (about 1,000 pasted addresses fit)
 - a call outside the row
 - a condition ClickHouse cannot plan against the source's table
 

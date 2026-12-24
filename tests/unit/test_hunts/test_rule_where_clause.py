@@ -5,6 +5,7 @@ import types
 import pytest
 
 from dfe_engine.hunts.hunt_output import HuntResultSchema
+from dfe_engine.hunts.rule_condition import MAX_WHERE_BYTES
 from dfe_engine.hunts.rule_creation_service import (
     RuleCreateRequest,
     RuleCreationService,
@@ -76,6 +77,22 @@ class TestTheStoredShape:
 
 
 class TestWhatASaveRefuses:
+    @pytest.mark.parametrize(("over", "refused"), [(0, False), (1, True)])
+    def test_a_condition_longer_than_a_hunt_can_run(self, over, refused):
+        """The runner adds its own SQL, and ClickHouse limits the length of the whole."""
+        frame = "host = ''"
+        where = f"host = '{'x' * (MAX_WHERE_BYTES - len(frame) + over)}'"
+
+        errors = _create(_service(), where_clause=where).sql_errors
+
+        assert [error.message for error in errors] == (
+            [
+                f"the condition is {MAX_WHERE_BYTES + 1} bytes, and a hunt can run at most {MAX_WHERE_BYTES}"
+            ]
+            if refused
+            else []
+        )
+
     @pytest.mark.parametrize(
         ("fields", "fragment"),
         [

@@ -35,6 +35,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, model_validator
 
 from dfe_engine.clickhouse.quoting import quote_identifier, quote_literal
+from dfe_engine.clickhouse.statements import CLICKHOUSE_DEFAULT_MAX_QUERY_SIZE
 from dfe_engine.services.schema.json_promotion_service import JSON_COLUMN
 from dfe_engine.source.models import MATCH_NESTING_LIMIT
 
@@ -107,6 +108,9 @@ MAX_FIELD_PART_LENGTH = 255
 
 MAX_CONDITION_SQL_BYTES = 192 * 1024
 """The most SQL a condition compiles to, leaving the runner's own SQL room under ClickHouse's 256 KiB max_query_size."""
+
+MAX_WHERE_BYTES = CLICKHOUSE_DEFAULT_MAX_QUERY_SIZE - 16 * 1024
+"""The longest stored WHERE, since the runner adds its columns, tenants, window and overlap test to it."""
 
 _FIELD_PART = re.compile(rf"[A-Za-z_][A-Za-z0-9_-]{{0,{MAX_FIELD_PART_LENGTH - 1}}}")
 _JSON_PREFIX = f"{JSON_COLUMN}."
