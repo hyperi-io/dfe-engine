@@ -307,3 +307,26 @@ class TestBuildForge:
 
     def test_none_when_unparseable(self):
         assert build_forge(self._gs(repo_url="garbage")) is None
+
+
+_GITHUB_422 = '{"message":"Validation Failed","errors":[{"resource":"PullRequest","message":"%s"}]}'
+
+
+@pytest.mark.parametrize(
+    ("status", "text", "exists"),
+    [
+        (422, _GITHUB_422 % "A pull request already exists for acme:dfe/rule/x.", True),
+        (409, '{"message":"pull request already exists for these targets [id: 3]"}', True),
+        (
+            409,
+            '{"message":["Another open merge request already exists for this source: !5"]}',
+            True,
+        ),
+        (422, _GITHUB_422 % "No commits between main and dfe/rule/x", False),
+        (409, '{"message":"Branch cannot be merged"}', False),
+        (500, "pull request already exists", False),
+        (None, "timed out", False),
+    ],
+)
+def test_only_a_pr_that_is_already_open_counts_as_one(status, text, exists):
+    assert ForgeError(f"forge PR failed: {text}", status=status).exists is exists
