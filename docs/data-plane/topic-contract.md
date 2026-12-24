@@ -76,7 +76,7 @@ The table lists the settings that govern the topics DFE creates.
 | `kafka.topic_compression_type` | `compression.type` on managed topics |
 | `kafka.ensure_topics` | Whether the topics are DFE's to manage |
 
-- `kafka.topic_partitions`: a converge widens an existing topic to it.
+- `kafka.topic_partitions`: a converge widens an existing topic to it. The shared landing topic (`main_land`) never asks for fewer than the dfe-schemas manifest gives it (12).
 - `kafka.topic_replication_factor`: covers the bootstrap topics and each source's. Unset takes the dfe-schemas landing default (3) clamped to the broker count the bus reports so a managed broker that rejects fewer than 3 replicas gets 3. A converge reports a difference and changes nothing.
 - `kafka.topic_retention_ms`: applies to the topics DFE creates and converges. Unset leaves the broker default.
 - `kafka.topic_cleanup_policy`: applies to the same topics as retention.
