@@ -13,14 +13,15 @@ from typing import Any
 
 import pytest
 
-from dfe_engine.appmgmt import derived, instances
-from dfe_engine.gitcrud.engine import get_path
+from dfe_engine.appmgmt import appconfig, derived, instances
+from dfe_engine.gitcrud.engine import get_path, set_path
 from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.source.models import Source, SourceWriteRequest, source_from_write
 from dfe_engine.source.reader import SourceSnapshot
 from dfe_engine.source.registry import SourceNotFoundError
 
 from .conftest import FakeRegistry as _Registry
+from .test_appconfig import _settings as compose_settings
 
 RECEIVER = "dfe-receiver"
 LOADER = "dfe-loader"
@@ -443,6 +444,37 @@ class TestTheStartupReconcileParksAuthoredFiles:
 
         assert f"{VRL}/filebeat: drop parked files" in done
         assert app.parked_name not in crud.list(instances.HELMVARS_CLASS)
+
+
+class TestAMoveTheSharedContainerRefuses:
+    """Compose runs one fetcher for every source, so a move onto it can be refused."""
+
+    @pytest.fixture
+    def compose(self, tmp_path):
+        settings = compose_settings(tmp_path)
+        appconfig.judge_writes_by(lambda: settings)
+        yield settings
+        appconfig.judge_writes_by(None)
+
+    def test_nothing_lands_and_the_refused_instance_is_named(self, crud, compose):
+        running = instances.instance_of(FETCHER, "crates-b")
+        doc = instances.initial_overlay(running)
+        set_path(doc, "config.sources.crates_io.topic", "crates-b")
+        _put(crud, running, doc)
+        appconfig.render(crud, compose)
+        left = instances.instance_of(VRL, "crates-a")
+        _put(crud, left, instances.initial_overlay(left))
+        # crates-a has dropped its transform and clashes with the running fetcher.
+        sources = _Registry([_fetcher_source("crates-b"), _fetcher_source("crates-a")])
+        head = crud.head_revision()
+
+        with pytest.raises(
+            appconfig.SharedInstanceConflictError, match="source 'crates-a' cannot share"
+        ):
+            _reconcile(crud, sources, compose)
+
+        assert left.overlay_name in crud.list(instances.HELMVARS_CLASS)
+        assert crud.head_revision() == head
 
 
 class _CountingRegistry(_Registry):

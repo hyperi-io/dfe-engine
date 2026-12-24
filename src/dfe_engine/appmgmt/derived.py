@@ -215,6 +215,9 @@ def reconcile(
                 try:
                     gc.put(instances.HELMVARS_CLASS, name, doc, actor, message=message)
                 except appconfig.SharedInstanceConflictError as exc:
+                    if moves_an_instance(changes):
+                        # Skipping it would commit the removal without its replacement.
+                        raise
                     # The deploy repo kept the overlay, so the shared container runs as it did.
                     logger.warning("an app overlay was not written", app=name, reason=str(exc))
                     continue
