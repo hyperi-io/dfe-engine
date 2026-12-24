@@ -24,6 +24,7 @@ in scalo (promoted from dfe in scalo 2.29.6). Budget exhaustion raises scalo's
 :class:`~scalo.resilience.ServiceUnavailable`, which the API maps to 503.
 """
 
+import logging
 from collections.abc import Callable
 from itertools import chain
 from threading import Lock, local
@@ -37,7 +38,7 @@ from scalo.resilience import ReconnectingResilience, ResilienceConfig, ServiceUn
 from ..settings import get_settings
 from .attribution import merge_log_comment
 from .client_settings import JSON_DATES_AS_TEXT
-from .errors import is_connection_error, is_retryable_error
+from .errors import classify, is_connection_error, is_retryable_error, parse_code
 from .statements import split_statements
 from .tls import release_pool, resolve_clickhouse_tls
 
@@ -45,6 +46,18 @@ if TYPE_CHECKING:
     from ..settings import DFESettings
 
 T = TypeVar("T")
+
+
+def _not_one_failed_try(record: logging.LogRecord) -> bool:
+    """Drop the lines urllib3 and the driver write for each try, which raises as well."""
+    if record.msg == "Unexpected Http Driver Exception":
+        return False
+    # Only a ClickHouse request's URL has a query_id, so urllib3's other callers keep theirs.
+    return not (str(record.msg).startswith("Retrying (") and "query_id=" in str(record.args))
+
+
+for _library in ("clickhouse_connect.driver._backend.http_sync", "urllib3.connectionpool"):
+    logging.getLogger(_library).addFilter(_not_one_failed_try)
 
 
 class ClickHouseClientWrapper:
@@ -267,6 +280,8 @@ class ClickHouseManager:
         self.connections_max = self._settings.clickhouse.connections_max
         self._client: Client | None = None
         self._pool_manager = None
+        # Why the last connect failed, None after one that worked. A repeat is a debug line.
+        self._connect_failure: tuple[Any, int | None] | None = None
         # Reconnect-and-retry engine (scalo), built lazily on first op so the
         # classifiers + config are read once the settings are in place.
         self._resilience: ReconnectingResilience | None = None
@@ -455,8 +470,24 @@ class ClickHouseManager:
 
         return CloudService(self._settings.clickhouse.cloud)
 
+    def _log_connecting(self, message: str, **fields: Any) -> None:
+        """Log a step of connecting, at debug while connecting keeps failing."""
+        level = "INFO" if self._connect_failure is None else "DEBUG"
+        logger.log(level, message, **fields)
+
+    def _connect_failed(self, exc: Exception) -> bool:
+        """Record why a connect failed, and return True when the last one did not fail so."""
+        failure = (classify(exc), parse_code(exc))
+        with self.lock:
+            changed, self._connect_failure = failure != self._connect_failure, failure
+        return changed
+
     def _initialize_client(self):
-        """Initialize the ClickHouse client with connection pooling."""
+        """Initialize the ClickHouse client with connection pooling.
+
+        A caller may retry through a long outage, so a failure is logged as an error when
+        it starts or its cause changes, and at debug while it repeats.
+        """
         try:
             host = self.target_config_data.get("ch_host", "localhost")
             port = self.target_config_data.get("ch_port", 8123)
@@ -477,7 +508,7 @@ class ClickHouseManager:
 
             is_password_set = password is not None
 
-            logger.info(
+            self._log_connecting(
                 "Initializing ClickHouse client",
                 user=user,
                 host=host,
@@ -520,7 +551,8 @@ class ClickHouseManager:
                 connect_params["secure"] = True
                 connect_params["verify"] = True
 
-            if host == "localhost" and (user is not None or password is not None):
+            authenticated = user is not None or password is not None
+            if host == "localhost" and authenticated and self._connect_failure is None:
                 logger.warning(
                     "Connecting to localhost with authentication. "
                     "Ensure your local cluster has proper auth configured."
@@ -529,14 +561,18 @@ class ClickHouseManager:
             # Log connection params (without password)
             log_params = {k: v for k, v in connect_params.items() if k != "password"}
             log_params.pop("pool_mgr", None)  # Don't log pool manager object
-            logger.info(f"Creating clickhouse-connect client with: {log_params}")
+            self._log_connecting(f"Creating clickhouse-connect client with: {log_params}")
 
             with self.lock:
                 self._client = clickhouse_connect.get_client(**connect_params)
+                self._connect_failure = None
 
             logger.info("ClickHouse client initialized successfully")
 
         except Exception as e:
+            if not self._connect_failed(e):
+                logger.debug(f"ClickHouse client still not initialized: {e}")
+                raise
             logger.error(f"Failed to initialize ClickHouse client: {e}")
             if host == "localhost":
                 logger.warning(
@@ -551,10 +587,10 @@ class ClickHouseManager:
             if self._client is not None:
                 self._client.close()
                 self._client = None
-                logger.info("ClickHouse client closed successfully.")
+                self._log_connecting("ClickHouse client closed successfully.")
             if self._pool_manager is not None:
                 release_pool(self._pool_manager)
                 self._pool_manager = None
-                logger.info("ClickHouse connection pool cleared successfully.")
+                self._log_connecting("ClickHouse connection pool cleared successfully.")
         except Exception as e:
             logger.error(f"Failed to cleanup ClickHouse client: {e}")

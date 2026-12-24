@@ -21,11 +21,13 @@ and never touches the network.
 from __future__ import annotations
 
 import contextlib
+import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import cast
 
 import pytest
+from scalo.logger import logger
 from scalo.resilience import OutageState, ServiceUnavailable
 
 from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
@@ -293,3 +295,69 @@ def test_first_calls_at_once_share_one_resilience(build):
         first, second = pool.map(build, [manager, manager])
 
     assert first is second
+
+
+class TestAnOutageInTheLog:
+    """A caller that retries for an hour writes a line when the outage starts, not one a try."""
+
+    @staticmethod
+    def _lines(sink: list) -> list[tuple[str, str]]:
+        return [
+            (record["level"].name, record["message"])
+            for record in sink
+            if record["name"] == "dfe_engine.clickhouse.clickhouse_manager"
+        ]
+
+    @pytest.fixture
+    def sink(self):
+        records: list = []
+        handler = logger.add(lambda message: records.append(message.record), level="INFO")
+        yield records
+        logger.remove(handler)
+
+    def test_a_long_outage_is_one_error(self, sink, caplog):
+        clock = _Clock()
+        manager = ClickHouseManager(
+            {"ch_host": "127.0.0.1", "ch_port": 1, "ch_secure": False},
+            settings=_settings(),
+            sleep=clock.sleep,
+            now=clock.now,
+        )
+        client = manager.get_bounded_client(5.0)
+
+        with caplog.at_level(logging.WARNING):
+            for _ in range(20):
+                with pytest.raises(ServiceUnavailable):
+                    client.query("SELECT 1")
+
+        lines = self._lines(sink)
+        assert [level for level, _ in lines].count("ERROR") == 1
+        # The first try says what it dials, and its pool is dropped.
+        assert len(lines) <= 5
+        assert caplog.records == []
+
+    def test_a_new_cause_and_a_second_outage_are_logged(self, sink, monkeypatch):
+        refused = ConnectionRefusedError("refused")
+        denied = RuntimeError("Code: 516. DB::Exception: Authentication failed")
+        script = [refused, refused, denied, denied, refused, object(), refused, refused]
+
+        def connect(**_params):
+            answer = script.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        monkeypatch.setattr("clickhouse_connect.get_client", connect)
+        manager = ClickHouseManager({"ch_secure": False}, settings=_settings())
+        for _ in range(8):
+            with contextlib.suppress(ConnectionRefusedError, RuntimeError):
+                manager._live_client()
+            manager._client = None
+
+        errors = [message for level, message in self._lines(sink) if level == "ERROR"]
+        assert [message.rsplit(": ", 1)[1] for message in errors] == [
+            "refused",
+            "Authentication failed",
+            "refused",
+            "refused",
+        ]

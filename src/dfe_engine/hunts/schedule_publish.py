@@ -130,15 +130,22 @@ class StoredHuntSchedule:
         # The retry is armed or cancelled under the same turn as the publish, so an older
         # success cannot cancel the retry a newer failure armed.
         with self._turn:
+            if self._closed:
+                return
             if self._try(hunt_dir):
                 self._cancel_retry()
             else:
                 self._retry_later(hunt_dir)
 
     def close(self) -> None:
-        """Cancel the pending retry, and take no more."""
+        """Cancel the pending retry, take no more, and wait for the attempt in flight.
+
+        The wait is one ClickHouse budget, ``clickhouse.interactive_budget_seconds``.
+        """
         self._closed = True
         self._cancel_retry()
+        if self._turn.acquire(timeout=self._settings.clickhouse.interactive_budget_seconds):
+            self._turn.release()
 
     def _try(self, hunt_dir: Path) -> bool:
         """One publish attempt, called with the turn held. True when it landed."""
@@ -147,6 +154,8 @@ class StoredHuntSchedule:
             if not hunt_dir.is_dir():  # load_specs reads a missing directory as no hunts
                 raise FileNotFoundError(f"hunt directory {hunt_dir} is missing")
             client = self._client()
+            # Loading asks ClickHouse again for each CEL rule, so a down server ends the try here.
+            client.query("SELECT 1")
             specs = load_specs(
                 hunt_dir, **spec_sources(self._settings, db, self._rules_dir, client)
             )
@@ -159,6 +168,8 @@ class StoredHuntSchedule:
                 )
             self._failing = True
             return False
+        if self._failing:
+            logger.info("hunt_schedule published again")
         self._failing = False
         return True
 
