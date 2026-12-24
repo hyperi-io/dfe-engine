@@ -138,12 +138,15 @@ def keeper_config(
     access = _REPLICATED_ACCESS if replicated_access else ""
     keeper_server = ""
     if keeper_host is not None:
+        # Keeper syncs each commit to disk, and a busy host's disk can hold one past the
+        # client's timeout, which ends the session. A test's data outlives no host crash.
         keeper_server = f"""
     <keeper_server>
         <tcp_port>{_KEEPER_PORT}</tcp_port>
         <server_id>1</server_id>
         <log_storage_path>/var/lib/clickhouse/coordination/log</log_storage_path>
         <snapshot_storage_path>/var/lib/clickhouse/coordination/snapshots</snapshot_storage_path>
+        <coordination_settings><force_sync>false</force_sync></coordination_settings>
         <raft_configuration>
             <server><id>1</id><hostname>{keeper_host}</hostname><port>9234</port></server>
         </raft_configuration>
