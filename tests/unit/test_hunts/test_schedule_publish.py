@@ -72,42 +72,88 @@ def test_an_unreachable_clickhouse_does_not_fail_the_hunt_change(tmp_path):
         registry.close()
 
 
-def test_close_waits_for_the_attempt_in_flight_and_starts_no_other(tmp_path):
-    retrying, release = threading.Event(), threading.Event()
-    attempts = []
+class _HeldClickHouse:
+    """A ClickHouse that answers nobody until released, then refuses. Counts who asked."""
 
-    def client():
-        attempts.append(threading.current_thread())
-        if len(attempts) > 1:
-            retrying.set()
-            release.wait(10)
+    def __init__(self) -> None:
+        self.asked, self.release = threading.Semaphore(0), threading.Event()
+        self.attempts: list[threading.Thread] = []
+
+    def __call__(self):
+        self.attempts.append(threading.current_thread())
+        self.asked.release()
+        self.release.wait(10)
         raise ConnectionError("down")
 
-    hunts = tmp_path / "hunts"
-    hunts.mkdir()
-    schedule = StoredHuntSchedule(
+
+@pytest.fixture
+def held() -> Iterator[_HeldClickHouse]:
+    clickhouse = _HeldClickHouse()
+    yield clickhouse
+    clickhouse.release.set()
+
+
+def _schedule(tmp_path: Path, client, *, poll: float = 60) -> StoredHuntSchedule:
+    (tmp_path / "hunts").mkdir()
+    return StoredHuntSchedule(
         DFESettings(
             env="test",
             clickhouse=ClickHouseSettings(interactive_budget_seconds=10),
-            hunts=HuntsSettings(runner_poll_seconds=0.01),
+            hunts=HuntsSettings(runner_poll_seconds=poll),
         ),
         client=client,
         rules_dir=tmp_path / "rules",
     )
-    schedule.publish(hunts)
-    assert retrying.wait(10)
-    queued = threading.Thread(target=schedule.publish, args=(hunts,))
+
+
+def test_a_hunt_change_does_not_wait_for_clickhouse(tmp_path, held):
+    schedule = _schedule(tmp_path, held)
+
+    schedule.publish(tmp_path / "hunts")
+
+    assert held.asked.acquire(timeout=10)
+    assert held.attempts != [threading.current_thread()]
+
+
+def test_changes_made_during_a_publish_share_the_next_one(tmp_path, held):
+    schedule = _schedule(tmp_path, held)
+    schedule.publish(tmp_path / "hunts")
+    assert held.asked.acquire(timeout=10)
+
+    for _ in range(5):
+        schedule.publish(tmp_path / "hunts")
+    held.release.set()
+    schedule.close()
+
+    assert len(held.attempts) == 2
+
+
+def test_a_change_does_not_wait_for_the_retry_poll(tmp_path, held):
+    held.release.set()
+    schedule = _schedule(tmp_path, held)
+    schedule._run(tmp_path / "hunts")
+
+    schedule.publish(tmp_path / "hunts")
+    schedule.close()
+
+    assert len(held.attempts) == 2
+
+
+def test_close_waits_for_the_attempt_in_flight_and_starts_no_retry(tmp_path, held):
+    schedule = _schedule(tmp_path, held, poll=0.01)
+    schedule.publish(tmp_path / "hunts")
+    assert held.asked.acquire(timeout=10)
+
     closing = threading.Thread(target=schedule.close)
-    queued.start()
     closing.start()
     closing.join(0.2)
     waited = closing.is_alive()
-    release.set()
+    held.release.set()
     closing.join(10)
-    queued.join(10)
+    schedule.publish(tmp_path / "hunts")
 
     assert waited
-    assert len(attempts) == 2
+    assert not held.asked.acquire(timeout=0.2)
 
 
 def test_an_outage_is_logged_when_it_starts_and_when_it_ends(tmp_path, monkeypatch, audit_events):
@@ -124,10 +170,10 @@ def test_an_outage_is_logged_when_it_starts_and_when_it_ends(tmp_path, monkeypat
     schedule = StoredHuntSchedule(DFESettings(env="test"), client=Client, rules_dir=tmp_path)
     monkeypatch.setattr("dfe_engine.hunts.schedule_publish.publish_hunt_schedule", lambda *_args: 0)
     for _ in range(3):
-        schedule.publish(hunts)
+        schedule._run(hunts)
     down.clear()
     for _ in range(2):
-        schedule.publish(hunts)
+        schedule._run(hunts)
     schedule.close()
 
     loaded = "hunt runs a direct query, so the per-run detection cap does not apply"
