@@ -223,6 +223,36 @@ class TestFlattening:
         # is refused at startup.
         assert by_path["config.clickhouse.protocol"].enum == ["native", "http"]
 
+    @pytest.mark.parametrize(
+        ("held", "shown"),
+        [
+            ([{"type": "string", "enum": ["public-rest"]}, {"$ref": "#/$defs/Spelt"}], "object"),
+            ([{"type": "string"}, {"type": "array"}], "string"),
+        ],
+        ids=["a-name-or-a-mapping", "a-string-or-a-list"],
+    )
+    def test_an_optional_choice_of_types_shows_a_type(self, held, shown):
+        """The console renders an option with no type as one line of text."""
+        schema = {
+            "type": "object",
+            "properties": {"exception": {"anyOf": [{"$ref": "#/$defs/Held"}, {"type": "null"}]}},
+            "$defs": {
+                "Held": {"anyOf": held},
+                "Spelt": {"type": "object", "properties": {"name": {"type": "string"}}},
+            },
+        }
+        found = contract.AppContract(
+            service="dfe-loader",
+            available=True,
+            source=contract.ContractSource.MOUNT,
+            schema=schema,
+        )
+        (field,) = contract.resolve_config(found, {}).fields
+        (option,) = contract.declared_options(found).values()
+        assert (field.path, field.type) == ("config.exception", shown)
+        assert (option.type, option.nullable) == (shown, True)
+        assert contract.check_value(option, "public-rest") == ""
+
 
 class TestSecrets:
     @pytest.mark.parametrize("service", APPS)
