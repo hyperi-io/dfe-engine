@@ -54,6 +54,9 @@ HUNT_CLASS = "hunts"
 RULE_CLASS = "rules"
 """The gitops class the hunt runner reads detection rules from."""
 
+SOURCE_CLASS = "sources"
+"""The gitops class source definitions are stored in."""
+
 CREDENTIAL_REFUSAL = (
     "an action definition is stored in the deploy repo's history, so it may not carry "
     "a credential: set credentials through the vars routes (PUT "
@@ -175,6 +178,31 @@ def _apply(doc: dict, path: str, value: Any) -> None:
         if parent != {}:
             break
         del_path(doc, ".".join(parents[:depth]))
+
+
+def _programs_by_version(doc: Any) -> dict[str, tuple[Any, Any]]:
+    """Each version of a source document that has programs, with the engine that runs them."""
+    versions = doc.get("versions") if isinstance(doc, dict) else None
+    if not isinstance(versions, dict):
+        return {}
+    held: dict[str, tuple[Any, Any]] = {}
+    for version_id, snap in versions.items():
+        transform = snap.get("transform") if isinstance(snap, dict) else None
+        # An empty list counts: it clears files that an unset one leaves alone.
+        if isinstance(transform, dict) and transform.get("programs") is not None:
+            held[str(version_id)] = (transform.get("engine"), transform["programs"])
+    return held
+
+
+def _without_program_text(path: str, value: Any) -> Any:
+    """A source var as a diff may show it, with every program list left out."""
+    if path.rsplit(".", 1)[-1] == "programs":
+        return None
+    if isinstance(value, dict):
+        return {k: _without_program_text(str(k), v) for k, v in value.items() if k != "programs"}
+    if isinstance(value, list):
+        return [_without_program_text("", item) for item in value]
+    return value
 
 
 def _hunt_as_written(doc: dict) -> dict:
@@ -497,15 +525,12 @@ class ActionStore:
                 errors.append(f"{ch.cls}/{ch.name}:{ch.path}: {exc}")
                 continue
             # The diff is returned to the caller, so a credential in it is masked.
-            diff.append(
-                {
-                    "cls": ch.cls,
-                    "name": ch.name,
-                    "path": ch.path,
-                    "old": contract.shown_var(doc, ch.path, get_path(doc, ch.path)),
-                    "new": UNSET if is_unset(value) else contract.shown_var(doc, ch.path, value),
-                }
-            )
+            old = contract.shown_var(doc, ch.path, get_path(doc, ch.path))
+            new = UNSET if is_unset(value) else contract.shown_var(doc, ch.path, value)
+            if ch.cls == SOURCE_CLASS:
+                old = _without_program_text(ch.path, old)
+                new = _without_program_text(ch.path, new)
+            diff.append({"cls": ch.cls, "name": ch.name, "path": ch.path, "old": old, "new": new})
             _apply(doc, ch.path, value)
         for (cls, name), doc in docs.items():
             added = added_violations(
@@ -515,6 +540,14 @@ class ActionStore:
                 if not collect:
                     raise violation
                 errors.append(f"{cls}/{name}: {violation}")
+            # Programs are compile-checked and permission-gated by the source routes alone.
+            if cls == SOURCE_CLASS and _programs_by_version(doc) != _programs_by_version(
+                stored[(cls, name)]
+            ):
+                message = f"{cls}/{name}: an action may not change a source's programs"
+                if not collect:
+                    raise ActionForbiddenError(message)
+                errors.append(message)
             refusal = self._document_refusal(cls, name, doc)
             if refusal is not None:
                 if not collect:

@@ -818,7 +818,7 @@ def _keeps_routing(gc: GitCrud, app: AppDescriptor, instance: str, doc: dict) ->
         return False
     return all(
         get_path(stored, path, default=None) == get_path(doc, path, default=None)
-        for path in app.routing_paths.values()
+        for path in app.derived_paths.values()
     )
 
 

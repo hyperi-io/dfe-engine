@@ -47,6 +47,8 @@ from dfe_engine.source.models import (
     Source,
     SourceVersion,
     SourceWriteRequest,
+    TransformProgram,
+    apply_program_update,
     apply_source_write_update,
     draft_build_version_to_invalidate,
     engine_registry,
@@ -419,6 +421,7 @@ class SourceRegistry:
         write: Callable[[str], Any],
         *,
         engine_owned: bool = False,
+        protected: bool = False,
     ) -> WriteOutcome:
         """Run a gitcrud write on main or, where production+team refuses main, a review branch.
 
@@ -431,7 +434,13 @@ class SourceRegistry:
         if self._posture is None:
             self._posture = WritePosture.from_loaded_settings()
         return self._posture.route(
-            gc=crud, cls_name=_SOURCES_CLASS, name=name, actor=actor, title=message, write=write
+            gc=crud,
+            cls_name=_SOURCES_CLASS,
+            name=name,
+            actor=actor,
+            title=message,
+            write=write,
+            protected=protected,
         )
 
     def _put_raw(
@@ -443,6 +452,7 @@ class SourceRegistry:
         message: str,
         routing: ReviewRouting | None = None,
         engine_owned: bool = False,
+        protected: bool = False,
     ) -> str:
         """Write one stored source doc. Returns the destination label for the save log.
 
@@ -470,6 +480,7 @@ class SourceRegistry:
                     _SOURCES_CLASS, name, stored, actor=actor, message=message, branch=branch
                 ),
                 engine_owned=engine_owned,
+                protected=protected,
             )
             if routing is not None:
                 routing.record(outcome)
@@ -613,6 +624,7 @@ class SourceRegistry:
         *,
         core_reconcile: bool = False,
         routing: ReviewRouting | None = None,
+        protected: bool = False,
     ) -> Source:
         """Save a source definition to the YAML directory.
 
@@ -626,6 +638,8 @@ class SourceRegistry:
             core_reconcile: Engine-only. Permits the write that keeps a core source
                 in step with the deployment's settings. No request path sets it.
             routing: Records the write when it went to a review branch instead of main.
+            protected: The write changes a protected var on an override, so
+                production+team sends it to review.
 
         Returns:
             Validated Source model.
@@ -657,6 +671,7 @@ class SourceRegistry:
             message=commit_msg,
             routing=routing,
             engine_owned=core_reconcile,
+            protected=protected,
         )
         logger.info(f"Saved source {source.source!r} -> {dest}")
         return source
@@ -668,6 +683,7 @@ class SourceRegistry:
         created_by: str | None = None,
         description: str | None = None,
         routing: ReviewRouting | None = None,
+        protected: bool = False,
     ) -> Source:
         """Create a source from a flat write body (initial version ``1.0.0``)."""
         if isinstance(write, dict):
@@ -687,7 +703,11 @@ class SourceRegistry:
         except ValidationError as e:
             raise SourceValidationError(_first_error_message(e)) from e
         return self.save_source(
-            source, created_by=created_by, description=description, routing=routing
+            source,
+            created_by=created_by,
+            description=description,
+            routing=routing,
+            protected=protected,
         )
 
     def update_source_from_write(
@@ -699,6 +719,7 @@ class SourceRegistry:
         description: str | None = None,
         deployment_store: Any | None = None,
         routing: ReviewRouting | None = None,
+        protected: bool = False,
     ) -> Source:
         """Update a source. Version bump only when the deployed version is edited."""
         if isinstance(write, dict):
@@ -724,7 +745,36 @@ class SourceRegistry:
                 store.delete_build(source_name, invalidate_version, source=updated)
 
         return self.save_source(
-            updated, created_by=created_by, description=description, routing=routing
+            updated,
+            created_by=created_by,
+            description=description,
+            routing=routing,
+            protected=protected,
+        )
+
+    def set_programs(
+        self,
+        source_name: str,
+        programs: list[TransformProgram],
+        *,
+        created_by: str | None = None,
+        routing: ReviewRouting | None = None,
+        protected: bool = False,
+    ) -> Source:
+        """Replace the programs of a source's working version, versioned like any edit."""
+        existing = self.get_source(source_name)
+        if self.is_core(source_name):
+            raise SourceCoreResourceError(action="modify", source=source_name)
+        try:
+            updated = apply_program_update(existing, programs)
+        except ValueError as e:
+            raise SourceValidationError(str(e)) from e
+        return self.save_source(
+            updated,
+            created_by=created_by,
+            description=f"source: set programs {source_name}",
+            routing=routing,
+            protected=protected,
         )
 
     def set_deployed_version(

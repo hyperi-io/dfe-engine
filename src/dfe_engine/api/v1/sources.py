@@ -68,10 +68,12 @@ from dfe_engine.api.deps import (
     SchemaReg,
     Settings,
     SourceReg,
+    check_action,
     get_field_map_registry_optional,
     get_interactive_clickhouse_client,
     get_source_registry_optional,
     held_orgs,
+    is_action_allowed,
     reads_every_org,
     refuse_unknown_orgs,
     request_tenancy,
@@ -94,7 +96,9 @@ from dfe_engine.api.review import (
     set_review_headers,
 )
 from dfe_engine.api.v1.apps import (
+    checked_program,
     commit_overlay,
+    enforce_programs,
     metrics_unavailable,
     refresh_pushed,
     remove_overlay,
@@ -103,6 +107,7 @@ from dfe_engine.api.write_turn import WRITE_TURN, background_write_turn
 from dfe_engine.appmgmt import (
     LOADER_COMPILER,
     TRANSFORM_COMPILER,
+    InvalidInstanceError,
     MetricsUnavailableError,
     OperationalReader,
     appconfig,
@@ -112,11 +117,12 @@ from dfe_engine.appmgmt import (
 from dfe_engine.appmgmt import catalogue as app_catalogue
 from dfe_engine.appmgmt.appconfig import SharedInstanceConflictError
 from dfe_engine.auth.audit import audit_resource_change
-from dfe_engine.auth.models import AuthContext
+from dfe_engine.auth.models import AuthContext, AuthorizationError
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.exchange.models import SourceBundle, SourceImportResult
 from dfe_engine.exchange.schemas import ExchangeError
 from dfe_engine.exchange.sources import apply_source_bundle, build_source_bundle
+from dfe_engine.gitcrud import ResourceNotFoundError, get_path
 from dfe_engine.gitcrud.routing import MergedReview, ReviewRouting
 from dfe_engine.manifest import ManifestError
 from dfe_engine.orgs.ingest_tokens import resync_bearer_tokens
@@ -156,12 +162,15 @@ from dfe_engine.source.models import (
     SourceState,
     SourceSummaryObject,
     SourceSummaryPage,
+    SourceTransform,
     SourceVersion,
     SourceVersionGetResponse,
     SourceWriteRequest,
+    TransformProgram,
     engine_registry,
     external_consumer_group,
     landing_topic,
+    programs_after_write,
     transformed_topic,
 )
 from dfe_engine.source.registry import (
@@ -470,6 +479,125 @@ def _refuse_unknown_fetched_org(request: Request, body: SourceWriteRequest) -> N
     refuse_unknown_orgs(request, [org for org in named if org])
 
 
+def _gate_program_write(
+    request: Request,
+    user: Any,
+    source: str,
+    engine: str | None,
+    edited: SourceVersion | None,
+    written: list[TransformProgram] | None,
+) -> bool:
+    """Hold a write that changes a source's programs to what the app file endpoint asks.
+
+    *edited* is the working version the write replaces, None for a new source.
+
+    Returns:
+        Whether a protected var changes, on the caller's override.
+
+    Raises:
+        AuthorizationError: The caller may not write app config.
+        ProblemError: 400 ``invalid_transform``, 403 ``protected_var`` or
+            ``policy_violation``, or 413 for a file over the object cap.
+    """
+    held = edited.transform if edited else None
+    stored = _programs_of(held)
+    same_engine = held is None or held.engine == engine
+    if written == stored and (same_engine or not written):
+        return False
+    if edited is None and not written:
+        return False
+    check_action(request, user, scopes_dict["helmvars_write"])
+    app = app_catalogue.APP_CATALOGUE.get(app_catalogue.transform_service(engine or ""))
+    for program in written or []:
+        if same_engine and program in (stored or []):
+            continue
+        if app and app.program_set:
+            checked_program(request, app.program_set, program.content)
+    protected = False
+    if written is not None:
+        # Programs nobody has set are whatever the overlay holds, so compare with it.
+        working = None if edited is None else stored if same_engine else []
+        protected = enforce_programs(request, user, engine, source, written, working=working)
+    if held and not same_engine and stored:
+        # The old engine's instance loses its programs, which is a write to it too.
+        protected |= enforce_programs(request, user, held.engine, source, [], working=stored)
+    return protected
+
+
+def _programs_of(transform: SourceTransform | None) -> list[TransformProgram] | None:
+    return transform.programs if transform else None
+
+
+def _refuse_export_without_programs(request: Request, name: str, transform: Any) -> None:
+    """Refuse a bundle that would leave behind programs only the deploy repo holds.
+
+    An undeployed instance keeps them in its parked copy.
+
+    Raises:
+        ProblemError: 409 ``programs_not_saved``.
+    """
+    gc = getattr(request.app.state, "gitcrud", None)
+    if gc is None or transform is None or transform.programs is not None:
+        return
+    service = app_catalogue.transform_service(transform.engine)
+    app = app_catalogue.APP_CATALOGUE.get(service)
+    if app is None or app.program_set is None:
+        return
+    try:
+        instance = instances.instance_of(service, name)
+    except InvalidInstanceError:
+        return
+    for overlay in (instance.overlay_name, instance.parked_name):
+        try:
+            held = get_path(gc.get("helmvars", overlay), app.program_set.values_path, default=None)
+        except ResourceNotFoundError:
+            continue
+        if held:
+            raise ProblemError(
+                409,
+                f"source {name!r} does not carry the programs its {service} instance holds; "
+                "deploy it and save one of them through the app file endpoint, then export",
+                code="programs_not_saved",
+            )
+
+
+def _write_derived(
+    request: Request,
+    user: Any,
+    change: derived.DerivedChange,
+    follows_review: MergedReview | None,
+    pushed: list[str],
+    held: list[tuple] | None,
+) -> None:
+    """Write one change of the plan on the governed path, noting what it pushed in *pushed*."""
+    gc = request.app.state.gitcrud
+    if change.action == "forget":
+        derived.drop_parked(gc, change.app, user.user_id)
+        return
+    if change.action == "remove":
+        derived.keep_parked(gc, change, user.user_id)
+        remove_overlay(
+            request, user, change.app, render=False, follows_review=follows_review, held=held
+        )
+        return
+    # No _enforce: compiled from the sources on main, so it commits to main.
+    written = commit_overlay(
+        request,
+        user,
+        change.app,
+        change.doc or {},
+        summary=change.summary,
+        render=False,
+        follows_review=follows_review,
+        held=held,
+    )
+    if written.changed and not written.review_required:
+        pushed.append(change.app.overlay_name)
+    # A restore held for review keeps its parked copy until the overlay lands.
+    if change.unpark and not written.review_required:
+        derived.drop_parked(gc, change.app, user.user_id)
+
+
 @yaml_parse_scope()
 def reconcile_derived_apps(
     request: Request, user: Any, registry: Any, *, follows_review: MergedReview | None = None
@@ -507,45 +635,47 @@ def reconcile_derived_apps(
     done: list[str] = []
     hints: list[str] = []
     pushed: list[str] = []
+    refused: list[str] = []
     try:
         changes = derived.plan(gc, registry, settings, tenancy=request_tenancy(request))
         if follows_review is None and changes:
             head = gc.head_revision()
             follows_review = MergedReview("main", head[:12] if head else "unborn")
         transforms = transform_instances(gc)
-        for change in changes:
-            if change.action == "forget":
-                derived.drop_parked(gc, change.app, user.user_id)
-                done.append(change.describe())
+        cited = follows_review.trailer if follows_review else None
+        for group in derived.grouped(changes):
+            atomic = derived.moves_an_instance(group)
+            # A move is one commit, so what it pushes counts only once all of it is in.
+            sent: list[str] = [] if atomic else pushed
+            landed: list[str] = []
+            held: list[tuple] | None = [] if atomic else None
+            try:
+                with derived.one_commit(gc, group, user.user_id, cited):
+                    for change in group:
+                        _write_derived(request, user, change, follows_review, sent, held)
+                        landed.append(change.describe())
+            except (ProblemError, SharedInstanceConflictError) as exc:
+                if not atomic:
+                    raise
+                logger.warning(
+                    "an app move was not written",
+                    app=", ".join(change.app.overlay_name for change in group),
+                    reason=str(exc),
+                )
+                refused.append(str(exc))
                 continue
-            if change.action == "remove":
-                derived.keep_parked(gc, change, user.user_id)
-                written = remove_overlay(
-                    request, user, change.app, render=False, follows_review=follows_review
-                )
-            else:
-                # No _enforce: compiled from the sources on main, so it commits to main.
-                written = commit_overlay(
-                    request,
-                    user,
-                    change.app,
-                    change.doc or {},
-                    summary=change.summary,
-                    render=False,
-                    follows_review=follows_review,
-                )
-                if written.changed and not written.review_required:
-                    pushed.append(change.app.overlay_name)
-                # A restore held for review keeps its parked copy until the overlay lands.
-                if change.unpark and not written.review_required:
-                    derived.drop_parked(gc, change.app, user.user_id)
-            done.append(change.describe())
+            done.extend(landed)
+            if atomic:
+                pushed.extend(sent)
+                for event in held or []:
+                    audit_resource_change(*event)
     except (ProblemError, SharedInstanceConflictError) as exc:
         logger.warning("apps not reconciled with the sources", error=str(exc))
-        # The writes that did land still need their refresh and their config rendered.
+        # A write that did land still needs its refresh and its config rendered.
         refresh_pushed(settings, pushed)
         hints += appconfig.render_and_report(gc, settings)
-        return AppsSync(changes=done, error=str(exc), restart_required=_one_per_app(hints))
+        error = "; ".join([*refused, str(exc)])
+        return AppsSync(changes=done, error=error, restart_required=_one_per_app(hints))
     except Exception as exc:
         # Anything but a ProblemError can be the deploy repo's own text.
         error = hide_backend_text(
@@ -557,6 +687,10 @@ def reconcile_derived_apps(
         hints += appconfig.render_and_report(gc, settings)
         return AppsSync(changes=done, error=error, restart_required=_one_per_app(hints))
     refresh_pushed(settings, pushed)
+    if refused:
+        hints += appconfig.render_and_report(gc, settings)
+        error = "; ".join(refused)
+        return AppsSync(changes=done, error=error, restart_required=_one_per_app(hints))
     # Re-rendered even when the reconcile wrote nothing: a source deploy changes
     # the loader's table map through the same overlay the plan found in step.
     hints += appconfig.render_and_report(gc, settings)
@@ -1497,10 +1631,14 @@ def create_source(
     if registry.source_exists(name):
         raise ProblemError(409, f"Source {name!r} already exists", code="conflict")
     _refuse_unknown_fetched_org(request, body)
+    engine = body.transform.engine if body.transform else None
+    protected = _gate_program_write(request, user, name, engine, None, _programs_of(body.transform))
 
     routing = ReviewRouting()
     try:
-        source = registry.create_source_from_write(body, created_by=user.user_id, routing=routing)
+        source = registry.create_source_from_write(
+            body, created_by=user.user_id, routing=routing, protected=protected
+        )
     except SourceValidationError as e:
         _raise_save_validation_http(e)
     audit_resource_change(
@@ -1894,9 +2032,26 @@ def create_sources_from_catalogue(
                 )
             )
             continue
+        engine = write.transform.engine if write.transform else None
+        try:
+            protected = _gate_program_write(
+                request, user, name, engine, None, _programs_of(write.transform)
+            )
+        except ProblemError as exc:
+            failed.append(_catalogue_http_failure(item.entry, exc, source=name))
+            continue
+        except AuthorizationError as exc:
+            failed.append(
+                CatalogueSourceFailure(
+                    entry=item.entry, source=name, code="forbidden", message=str(exc)
+                )
+            )
+            continue
         one = ReviewRouting()
         try:
-            source = registry.create_source_from_write(write, created_by=user.user_id, routing=one)
+            source = registry.create_source_from_write(
+                write, created_by=user.user_id, routing=one, protected=protected
+            )
         except SourceValidationError as exc:
             failed.append(_catalogue_failure(item.entry, exc, source=name))
             continue
@@ -1946,6 +2101,7 @@ def get_source_version(
     user: CurrentUser,
     registry: SourceReg,
     settings: Settings,
+    request: Request,
 ):
     """Get one immutable source version snapshot by id, with build/deploy status."""
     try:
@@ -1976,7 +2132,9 @@ def get_source_version(
         versions=version_ids,
         previous_deployed_versions=prev_deployed,
         current_table_topic_type=source.table_topic_type,
-        version=_version_detail_from_snapshot(source.source, version, snap, store),
+        version=_readable_version(
+            request, user, _version_detail_from_snapshot(source.source, version, snap, store)
+        ),
         connection=_connection_model(source, settings, version),
     )
 
@@ -3353,14 +3511,21 @@ def _apply_source_schema(
         Depends(require_source_in_held_orgs),
     ],
 )
-def get_source(name: str, user: CurrentUser, registry: SourceReg, settings: Settings):
+def get_source(
+    name: str, user: CurrentUser, registry: SourceReg, settings: Settings, request: Request
+):
     """Get a full source definition by name, including build/deploy per version."""
     try:
         source = registry.get_source(name)
     except SourceNotFoundError:
         raise ProblemError(404, f"Source {name!r} not found", code="not_found") from None
     store = SourceDeploymentStore.from_settings(settings)
-    return _to_source_detail_response(source, store, settings)
+    detail = _to_source_detail_response(source, store, settings)
+    detail.versions = {
+        version_id: _readable_version(request, user, snap)
+        for version_id, snap in detail.versions.items()
+    }
+    return detail
 
 
 @router.get(
@@ -3521,6 +3686,7 @@ def export_source(
     user: CurrentUser,
     registry: SourceReg,
     schema_registry: SchemaReg,
+    request: Request,
     version: str | None = Query(
         None, description="Version id to export; omitted takes the source's current"
     ),
@@ -3532,12 +3698,19 @@ def export_source(
     pins name. A pinned schema with ``resource_type: core`` travels as a
     REFERENCE and a version pin rather than a copy of its columns, so importing
     the bundle cannot fork the read-only definition dfe-schemas ships.
+
+    A version whose transform has programs also needs ``helmvars:read``: a bundle
+    without them would import as a different transform.
     """
     _resolve_source(name, registry)
     try:
-        return build_source_bundle(registry, schema_registry, name, version=version)
+        bundle = build_source_bundle(registry, schema_registry, name, version=version)
     except ExchangeError as exc:
         raise_exchange_http(exc)
+    if _programs_of(bundle.transform):
+        check_action(request, user, scopes_dict["helmvars_read"])
+    _refuse_export_without_programs(request, name, bundle.transform)
+    return bundle
 
 
 @router.put(
@@ -3589,11 +3762,17 @@ def update_source(
     if not registry.source_exists(name):
         raise ProblemError(404, f"Source {name!r} not found", code="not_found")
     _refuse_unknown_fetched_org(request, body)
+    existing = registry.get_source(name)
+    edited = existing.version(existing.current)
+    held = edited.transform
+    engine = body.transform.engine if body.transform else held.engine if held else None
+    written = programs_after_write(body, edited)
+    protected = _gate_program_write(request, user, name, engine, edited, written)
 
     routing = ReviewRouting()
     try:
         source = registry.update_source_from_write(
-            name, body, created_by=user.user_id, routing=routing
+            name, body, created_by=user.user_id, routing=routing, protected=protected
         )
     except SourceNotFoundError:
         raise ProblemError(404, f"Source '{name}' not found", code="not_found") from None
@@ -4047,6 +4226,11 @@ def import_source(
     version it pins, that neither the bundle nor this deployment defines is a 422
     ``unresolved_reference``.
     """
+    engine = body.transform.engine if body.transform else None
+    protected = _gate_program_write(
+        request, user, body.source, engine, None, _programs_of(body.transform)
+    )
+
     review = ReviewRouting()
     try:
         result = apply_source_bundle(
@@ -4055,6 +4239,7 @@ def import_source(
             body,
             created_by=user.user_id,
             routing=review,
+            protected=protected,
         )
     except ExchangeError as exc:
         raise_exchange_http(exc)
@@ -4208,6 +4393,18 @@ def _connection_model(
         ],
         sample_record=sample_record(source),
     )
+
+
+def _readable_version(
+    request: Request, user: Any, version: SourceVersionDetail
+) -> SourceVersionDetail:
+    """The version without its program text for a caller who may not read app config."""
+    transform = version.transform
+    if transform is None or not transform.programs:
+        return version
+    if is_action_allowed(request, user, scopes_dict["helmvars_read"]):
+        return version
+    return version.model_copy(update={"transform": transform.without_programs()})
 
 
 def _to_source_detail_response(

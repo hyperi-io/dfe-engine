@@ -447,10 +447,16 @@ class TestLinking:
         assert resp.json()["reload"] == "roll"
         assert resp.json()["link"]["version"] == 1
 
-        # The chart renders content, so the content has to be in the values.
+        overlay = gc.get("helmvars", f"{VRL}-syslog-values")
+        assert overlay["transformFileLinks"][0]["artifact"] == "parse-syslog"
+        # The content is the source's, and reaches the values when its version deploys.
+        assert not (overlay.get("fileSets") or {}).get("transforms")
+        from dfe_engine.api.deps import _registries
+
+        _registries["source"].set_deployed_version("syslog", resp.json()["source_version"])
+        client.post("/api/v1/sources/reconcile-apps", headers=admin_headers)
         overlay = gc.get("helmvars", f"{VRL}-syslog-values")
         assert overlay["fileSets"]["transforms"]["files"][0]["content"] == V1
-        assert overlay["transformFileLinks"][0]["artifact"] == "parse-syslog"
 
         got = client.get(f"{self.BASE}/000_parse.vrl", headers=admin_headers).json()
         assert got["content"] == V1

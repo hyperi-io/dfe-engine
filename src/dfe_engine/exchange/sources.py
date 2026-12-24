@@ -264,6 +264,7 @@ def apply_source_bundle(
     *,
     created_by: str | None = None,
     routing: ReviewRouting | None = None,
+    protected: bool = False,
 ) -> SourceImportResult:
     """Apply a bundle to this deployment.
 
@@ -277,6 +278,7 @@ def apply_source_bundle(
         bundle: The bundle document.
         created_by: The actor the schema and source commits name.
         routing: Records each schema or source write that went to a review branch instead of main.
+        protected: The source write changes a protected var on an override.
 
     Returns:
         What was written or resolved.
@@ -326,6 +328,7 @@ def apply_source_bundle(
         created_by=created_by,
         description=f"source: import {name}",
         routing=routing,
+        protected=protected,
     )
     logger.info("source bundle imported", source=name, version=source.current, schemas=len(results))
     return SourceImportResult(

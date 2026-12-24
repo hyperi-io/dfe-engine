@@ -40,6 +40,7 @@ The table lists the components of a source and whether each is required.
 - origin: exactly one of a receiver `match` rule, a `fetcher`, or `external` for your own pipeline. See [external pipelines](external-pipelines.md).
 - schema: starts as the common header alone. See [the schema system](schema.md).
 - transform: a DFE transform app, or `engine: external` for your own.
+- transform `programs`: the VRL or Vector files the version runs, at most 512 KiB together. They travel with an export. A write that leaves them out keeps them and `[]` clears them. A source stored by an earlier release has none set (`null`): its instance keeps the files written on it, and it can't be exported until one of them is saved through the app file endpoint. Changing them needs `helmvars:write`, and a deployed source takes a new version, which runs once that version is deployed. A protected variable locks edits, so a deploy ships the stored version without checking it again. A caller without `helmvars:read` sees `programs_withheld: true` in their place and can't export them.
 - flow: `transport` (bus or direct) and `archive`. Unset takes the deployment default. See [source flow](source-flow.md).
 - views: sigma, ecs, cim and ocsf, with per-source overrides.
 

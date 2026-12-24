@@ -32,7 +32,7 @@ from scalo.logger import logger
 from dfe_engine.gitcrud.engine import get_path, set_path
 from dfe_engine.yaml_utils import literal_block
 
-from .catalogue import ConsumedFileSet
+from .catalogue import AppDescriptor, ConsumedFileSet
 
 _NAME_FIELD = "name"
 _CONTENT_FIELD = "content"
@@ -233,18 +233,25 @@ def _authored_paths(file_set: ConsumedFileSet) -> tuple[str, ...]:
     return tuple(p for p in (file_set.values_path, file_set.links_path, file_set.entries_path) if p)
 
 
-def authored_content(file_sets: Iterable[ConsumedFileSet], doc: dict) -> dict:
+def authored_content(file_sets: Iterable[ConsumedFileSet], doc: dict, *, skip: str = "") -> dict:
     """Each set's files, links and table entries in ``doc``, as a document of their own.
 
-    Empty when the overlay carries none of them.
+    ``skip`` names one path to leave out. Empty when the overlay carries none of the rest.
     """
     kept: dict = {}
     for file_set in file_sets:
         for path in _authored_paths(file_set):
             value = get_path(doc, path, default=None)
-            if value:
+            if value and path != skip:
                 set_path(kept, path, value)
     return kept
+
+
+def parkable_content(app: AppDescriptor, doc: dict, *, programs_carried: bool) -> dict:
+    """:func:`authored_content`, less the programs where the source holds them."""
+    program_set = app.program_set
+    skip = program_set.values_path if program_set and programs_carried else ""
+    return authored_content(app.files, doc, skip=skip)
 
 
 def restore_authored_content(file_sets: Iterable[ConsumedFileSet], doc: dict, kept: dict) -> None:

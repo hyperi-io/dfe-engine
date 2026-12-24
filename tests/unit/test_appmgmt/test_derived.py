@@ -13,14 +13,15 @@ from typing import Any
 
 import pytest
 
-from dfe_engine.appmgmt import derived, instances
-from dfe_engine.gitcrud.engine import get_path
+from dfe_engine.appmgmt import appconfig, derived, instances
+from dfe_engine.gitcrud.engine import get_path, set_path
 from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.source.models import Source, SourceWriteRequest, source_from_write
 from dfe_engine.source.reader import SourceSnapshot
 from dfe_engine.source.registry import SourceNotFoundError
 
 from .conftest import FakeRegistry as _Registry
+from .test_appconfig import _settings as compose_settings
 
 RECEIVER = "dfe-receiver"
 LOADER = "dfe-loader"
@@ -387,42 +388,55 @@ class TestTransformInstances:
 
 
 class TestTheStartupReconcileParksAuthoredFiles:
-    """The engine's own reconcile keeps and restores a program as the API's does."""
+    """The engine's own reconcile keeps and restores a lookup table as the API's does."""
 
-    PROGRAM = {"name": "010_probe.vrl", "content": ".a = 1\n"}
+    TABLE = {"name": "geo.csv", "content": "ip,country\n"}
 
-    def _deploy_with_a_program(self, crud, settings):
+    def _deploy_with_a_table(self, crud, settings):
         source = _receiver_source(transform={"engine": "vrl"})
         _reconcile(crud, _Registry([source]), settings)
         app = instances.instance_of(VRL, "filebeat")
         doc = instances.read_overlay(crud, app)
-        doc["fileSets"] = {"transforms": {"files": [dict(self.PROGRAM)]}}
+        doc["fileSets"] = {"enrichment": {"files": [dict(self.TABLE)]}}
         _put(crud, app, doc)
         return app
 
-    def test_a_dormant_source_parks_its_program(self, crud, settings):
-        app = self._deploy_with_a_program(crud, settings)
+    def test_a_dormant_source_parks_its_table(self, crud, settings):
+        app = self._deploy_with_a_table(crud, settings)
         dormant = _receiver_source(state="dormant", transform={"engine": "vrl"})
 
         done = _reconcile(crud, _Registry([dormant]), settings)
 
         assert done == [f"{VRL}/filebeat: undeploy instance"]
         parked = crud.get(instances.HELMVARS_CLASS, app.parked_name)
-        assert parked == {"fileSets": {"transforms": {"files": [self.PROGRAM]}}}
+        assert parked == {"fileSets": {"enrichment": {"files": [self.TABLE]}}}
 
     def test_the_next_deploy_restores_it_and_drops_the_copy(self, crud, settings):
-        app = self._deploy_with_a_program(crud, settings)
+        app = self._deploy_with_a_table(crud, settings)
         dormant = _receiver_source(state="dormant", transform={"engine": "vrl"})
         _reconcile(crud, _Registry([dormant]), settings)
 
         _reconcile(crud, _Registry([_receiver_source(transform={"engine": "vrl"})]), settings)
 
         restored = instances.read_overlay(crud, app)
-        assert get_path(restored, "fileSets.transforms.files") == [self.PROGRAM]
+        assert get_path(restored, "fileSets.enrichment.files") == [self.TABLE]
+        assert app.parked_name not in crud.list(instances.HELMVARS_CLASS)
+
+    def test_the_sources_programs_are_never_parked(self, crud, settings):
+        program = {"name": "010_probe.vrl", "content": ".a = 1\n"}
+        source = _receiver_source(transform={"engine": "vrl", "programs": [program]})
+        _reconcile(crud, _Registry([source]), settings)
+        app = instances.instance_of(VRL, "filebeat")
+        written = instances.read_overlay(crud, app)
+        assert get_path(written, "fileSets.transforms.files") == [program]
+
+        dormant = source.model_copy(update={"state": "dormant"})
+        _reconcile(crud, _Registry([dormant]), settings)
+
         assert app.parked_name not in crud.list(instances.HELMVARS_CLASS)
 
     def test_a_parked_copy_whose_source_is_gone_is_forgotten(self, crud, settings):
-        app = self._deploy_with_a_program(crud, settings)
+        app = self._deploy_with_a_table(crud, settings)
         dormant = _receiver_source(state="dormant", transform={"engine": "vrl"})
         _reconcile(crud, _Registry([dormant]), settings)
 
@@ -430,6 +444,53 @@ class TestTheStartupReconcileParksAuthoredFiles:
 
         assert f"{VRL}/filebeat: drop parked files" in done
         assert app.parked_name not in crud.list(instances.HELMVARS_CLASS)
+
+
+class TestAMoveTheSharedContainerRefuses:
+    """Compose runs one fetcher for every source, so a move onto it can be refused."""
+
+    @pytest.fixture
+    def compose(self, tmp_path):
+        settings = compose_settings(tmp_path)
+        appconfig.judge_writes_by(lambda: settings)
+        yield settings
+        appconfig.judge_writes_by(None)
+
+    @pytest.fixture
+    def clashing(self, crud, compose):
+        """A running fetcher for crates-b, and crates-a, which can't share its container."""
+        running = instances.instance_of(FETCHER, "crates-b")
+        doc = instances.initial_overlay(running)
+        set_path(doc, "config.sources.crates_io.topic", "crates-b")
+        _put(crud, running, doc)
+        appconfig.render(crud, compose)
+        return [_fetcher_source("crates-b"), _fetcher_source("crates-a")]
+
+    def test_neither_half_lands_and_another_sources_change_does(self, crud, compose, clashing):
+        # crates-a has dropped its transform, so its fetcher replaces this one.
+        left = instances.instance_of(VRL, "crates-a")
+        _put(crud, left, instances.initial_overlay(left))
+
+        done = _reconcile(crud, _Registry(clashing), compose)
+
+        assert done == [f"{FETCHER}/crates-b: sync routing"]
+        written = crud.list(instances.HELMVARS_CLASS)
+        assert left.overlay_name in written
+        assert instances.instance_of(FETCHER, "crates-a").overlay_name not in written
+
+    def test_a_move_lands_when_the_refused_instance_is_another_source(
+        self, crud, compose, clashing
+    ):
+        left = instances.instance_of(VRL, "filebeat")
+        _put(crud, left, instances.initial_overlay(left))
+        moving = _receiver_source(transform={"engine": "vector"})
+
+        _reconcile(crud, _Registry([*clashing, moving]), compose)
+
+        written = crud.list(instances.HELMVARS_CLASS)
+        assert left.overlay_name not in written
+        assert instances.instance_of("dfe-transform-vector", "filebeat").overlay_name in written
+        assert instances.instance_of(FETCHER, "crates-a").overlay_name not in written
 
 
 class _CountingRegistry(_Registry):

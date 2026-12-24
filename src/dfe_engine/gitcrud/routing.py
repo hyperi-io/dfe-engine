@@ -276,6 +276,7 @@ class WritePosture:
         actor: str,
         title: str,
         write: Callable[[str], _Published],
+        protected: bool = False,
     ) -> WriteOutcome:
         """Write one resource of *cls_name* to main, or to a review branch where main is refused.
 
@@ -294,6 +295,7 @@ class WritePosture:
                 rbac_class=rbac_class,
                 resource=resource,
                 actor=actor,
+                protected=protected,
                 title=title,
                 body=(
                     f"Governed change to {resource} by {actor}. Opened for review "

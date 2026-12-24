@@ -10111,7 +10111,7 @@
           "Sources"
         ],
         "summary": "Export Source",
-        "description": "Export one source version as a bundle another deployment can import.\n\nThe bundle carries the version's routing, schema and transform, each only\nwhere the source declares it, plus one document per meta schema the schema\npins name. A pinned schema with ``resource_type: core`` travels as a\nREFERENCE and a version pin rather than a copy of its columns, so importing\nthe bundle cannot fork the read-only definition dfe-schemas ships.",
+        "description": "Export one source version as a bundle another deployment can import.\n\nThe bundle carries the version's routing, schema and transform, each only\nwhere the source declares it, plus one document per meta schema the schema\npins name. A pinned schema with ``resource_type: core`` travels as a\nREFERENCE and a version pin rather than a copy of its columns, so importing\nthe bundle cannot fork the read-only definition dfe-schemas ships.\n\nA version whose transform has programs also needs ``helmvars:read``: a bundle\nwithout them would import as a different transform.",
         "operationId": "sources.export",
         "parameters": [
           {
@@ -32128,7 +32128,7 @@
           "App Management"
         ],
         "summary": "Write App File",
-        "description": "Add or replace a file the app consumes, up to ``repository.max_object_bytes``.\n\nThe file lands in the deploy repo's history for good, so an oversized one is\nrefused before it is buffered rather than after it is committed.",
+        "description": "Add or replace a file the app consumes, up to ``repository.max_object_bytes``.\n\nA transform's programs belong to its source: writing, deleting, linking or\ncopying one changes the source's working version, and the instance runs it once\nthat version is deployed. A source write that leaves ``transform.programs`` out\nkeeps what is stored, and an empty list clears it.\n\nThe file lands in the deploy repo's history for good, so an oversized one is\nrefused before it is buffered rather than after it is committed.",
         "operationId": "apps.files.apply",
         "parameters": [
           {
@@ -42324,6 +42324,42 @@
               }
             ]
           },
+          "review_branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review Branch",
+            "description": "The branch carrying a source write, while it awaits review"
+          },
+          "source_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Version",
+            "description": "For a program write, the source version holding it. The instance runs it once that version is deployed."
+          },
+          "apps_sync_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Apps Sync Error",
+            "description": "Why the apps could not be brought into step; reconcile-apps retries it"
+          },
           "reload": {
             "anyOf": [
               {
@@ -42426,6 +42462,42 @@
                 "type": "null"
               }
             ]
+          },
+          "review_branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review Branch",
+            "description": "The branch carrying a source write, while it awaits review"
+          },
+          "source_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Version",
+            "description": "For a program write, the source version holding it. The instance runs it once that version is deployed."
+          },
+          "apps_sync_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Apps Sync Error",
+            "description": "Why the apps could not be brought into step; reconcile-apps retries it"
           },
           "reload": {
             "anyOf": [
@@ -46873,6 +46945,42 @@
                 "type": "null"
               }
             ]
+          },
+          "review_branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review Branch",
+            "description": "The branch carrying a source write, while it awaits review"
+          },
+          "source_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Version",
+            "description": "For a program write, the source version holding it. The instance runs it once that version is deployed."
+          },
+          "apps_sync_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Apps Sync Error",
+            "description": "Why the apps could not be brought into step; reconcile-apps retries it"
           },
           "reload": {
             "anyOf": [
@@ -52086,6 +52194,42 @@
                 "type": "null"
               }
             ]
+          },
+          "review_branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review Branch",
+            "description": "The branch carrying a source write, while it awaits review"
+          },
+          "source_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Version",
+            "description": "For a program write, the source version holding it. The instance runs it once that version is deployed."
+          },
+          "apps_sync_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Apps Sync Error",
+            "description": "Why the apps could not be brought into step; reconcile-apps retries it"
           },
           "reload": {
             "anyOf": [
@@ -58740,6 +58884,26 @@
             "type": "array",
             "title": "Files",
             "description": "Enrichment files (CSV, MMDB)"
+          },
+          "programs": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/TransformProgram"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Programs",
+            "description": "The programs this version's transform runs, at most 512 KiB together. Null means nobody has set them here, and the files the instance holds are left alone. An empty list clears them. A write that leaves programs out or sends null keeps what is stored. Writing them also needs helmvars:write. Only an app that reads authored programs takes them."
+          },
+          "programs_withheld": {
+            "type": "boolean",
+            "description": "Present and true when the caller may not read the programs",
+            "readOnly": true
           }
         },
         "type": "object",
@@ -60525,6 +60689,28 @@
         "type": "object",
         "title": "TransformDetect",
         "description": "How an agentless transform decides which source each event belongs to."
+      },
+      "TransformProgram": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "description": "File name, e.g. 000_parse.vrl"
+          },
+          "content": {
+            "type": "string",
+            "title": "Content",
+            "description": "The program text"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "name",
+          "content"
+        ],
+        "title": "TransformProgram",
+        "description": "One program file a transform runs for a source."
       },
       "TransportFacts": {
         "properties": {
@@ -62368,6 +62554,42 @@
                 "type": "null"
               }
             ]
+          },
+          "review_branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review Branch",
+            "description": "The branch carrying a source write, while it awaits review"
+          },
+          "source_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Version",
+            "description": "For a program write, the source version holding it. The instance runs it once that version is deployed."
+          },
+          "apps_sync_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Apps Sync Error",
+            "description": "Why the apps could not be brought into step; reconcile-apps retries it"
           },
           "reload": {
             "anyOf": [

@@ -22,8 +22,9 @@ from __future__ import annotations
 from dfe_engine.api.e2e.seed.apps import TRANSFORM_FILE_SET, TRANSFORM_SERVICE
 from dfe_engine.api.e2e.seed.base import Seed
 from dfe_engine.api.e2e.seed.sources import SEED_ACTOR, SEED_SOURCE_NAME
-from dfe_engine.appmgmt import catalogue, instances, library, links
+from dfe_engine.appmgmt import catalogue, files, instances, library, links
 from dfe_engine.gitcrud.engine import ResourceNotFoundError
+from dfe_engine.source.models import TransformProgram
 
 SEED_ARTIFACT_NAME = "seed-artefact"
 SEED_ARTIFACT_KIND = "vrl"
@@ -157,8 +158,9 @@ class Artefacts(Seed):
         return self._put(name, doc, f"tag {tag} v{version}")
 
     def _ensure_link(self, name: str, instance: str, *, version: int) -> bool:
-        """Resolve the artefact into the transform's file set and record the link."""
+        """Resolve the artefact into the source's programs and record the link on the instance."""
         gc = self._require_gitcrud()
+        registry = self._require_source_registry()
         app = instances.instance_of(TRANSFORM_SERVICE, instance)
         file_set = catalogue.file_set(TRANSFORM_SERVICE, TRANSFORM_FILE_SET)
         doc = instances.read_overlay(gc, app)
@@ -172,6 +174,12 @@ class Artefacts(Seed):
             version=version,
         ):
             return False
+        programs = [
+            TransformProgram(name=f.name, content=f.content)
+            for f in files.list_files(doc, file_set)
+        ]
+        saved = registry.set_programs(instance, programs, created_by=SEED_ACTOR)
+        registry.set_deployed_version(instance, saved.current, created_by=SEED_ACTOR)
         result = gc.put(
             instances.HELMVARS_CLASS,
             app.overlay_name,

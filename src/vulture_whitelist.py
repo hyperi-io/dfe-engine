@@ -85,7 +85,7 @@ _.correlation_methods, _.escape_and_quote_field, _.finalize_query_default
 
 # Reached by Python or a library through a protocol or hook.
 _.__getattr__, _._rendering_index, _._shape_only, _.context_settings, _.default_flow_style
-_.external_topics, _.preserve_quotes, _.show
+_.external_topics, _.preserve_quotes, _.show, _._mark_withheld
 
 # Declared by a base class for its subclasses to implement or fill.
 _.healthcheck, _.Output

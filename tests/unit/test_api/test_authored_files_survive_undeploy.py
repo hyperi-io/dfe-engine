@@ -1,15 +1,15 @@
 #  Project:      dfe-engine
 #  File:         tests/unit/test_api/test_authored_files_survive_undeploy.py
-#  Purpose:      An authored transform program outlives its instance going away and back
+#  Purpose:      An operator's lookup table outlives its instance going away and back
 #  Language:     Python
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
-"""Undeploying a transform instance parks the files an operator wrote into it.
+"""Undeploying a transform instance parks the lookup tables an operator wrote into it.
 
 The instance overlay is derived state the derive path removes whenever its source
-stops being live, and the program in its file sets is the one part of it nobody
-can derive. Real local deploy repo, real API.
+stops being live. Its programs come back from the source, and its lookup tables
+are the part nobody can derive. Real local deploy repo, real API.
 """
 
 import fnmatch
@@ -18,9 +18,11 @@ from dfe_engine.appmgmt import instances
 from tests.unit.test_api.test_app_contracts import _deploy_vrl, _wire
 
 SOURCE = "edge"
-FILES = f"/api/v1/apps/dfe-transform-vrl/{SOURCE}/files/transforms"
+BASE = f"/api/v1/apps/dfe-transform-vrl/{SOURCE}/files"
+TABLES = f"{BASE}/enrichment"
+TABLE = "geo.csv"
+CONTENT = "ip,country\n"
 PROGRAM = "010_probe.vrl"
-CONTENT = ".a = 1\n"
 APP = instances.AppInstance(service="dfe-transform-vrl", instance=SOURCE)
 
 # The deploy repo glob dfe-infra's layer2-apps ApplicationSet turns into Applications.
@@ -33,19 +35,19 @@ def _set_state(client, headers, state: str):
     return resp.json()
 
 
-def _programs(client, headers) -> list[tuple[str, str]]:
-    listed = client.get(FILES, headers=headers)
+def _files(client, headers, path: str = TABLES) -> list[tuple[str, str]]:
+    listed = client.get(path, headers=headers)
     assert listed.status_code == 200, listed.text
     names = [entry["name"] for entry in listed.json()["items"]]
-    return [(n, client.get(f"{FILES}/{n}", headers=headers).json()["content"]) for n in names]
+    return [(n, client.get(f"{path}/{n}", headers=headers).json()["content"]) for n in names]
 
 
-def _author(client, headers) -> None:
-    resp = client.put(f"{FILES}/{PROGRAM}", json={"content": CONTENT}, headers=headers)
+def _author(client, headers, path: str = f"{TABLES}/{TABLE}", content: str = CONTENT) -> None:
+    resp = client.put(path, json={"content": content}, headers=headers)
     assert resp.status_code == 200, resp.text
 
 
-def test_a_program_comes_back_with_its_instance(client, app, admin_headers, tmp_path):
+def test_a_table_comes_back_with_its_instance(client, app, admin_headers, tmp_path):
     gc = _wire(app, tmp_path)
     assert _deploy_vrl(client, admin_headers, SOURCE).status_code == 200
     _author(client, admin_headers)
@@ -58,7 +60,7 @@ def test_a_program_comes_back_with_its_instance(client, app, admin_headers, tmp_
     active = _set_state(client, admin_headers, "active")
 
     assert f"dfe-transform-vrl/{SOURCE}: deploy instance" in active["apps_synced"]
-    assert _programs(client, admin_headers) == [(PROGRAM, CONTENT)]
+    assert _files(client, admin_headers) == [(TABLE, CONTENT)]
     assert APP.parked_name not in gc.list("helmvars")
 
 
@@ -104,26 +106,27 @@ def test_deleting_a_live_source_parks_nothing(client, app, admin_headers, tmp_pa
     assert APP.parked_name not in gc.list("helmvars")
 
 
-def test_an_instance_with_no_program_parks_nothing(client, app, admin_headers, tmp_path):
+def test_an_instance_with_only_programs_parks_nothing(client, app, admin_headers, tmp_path):
     gc = _wire(app, tmp_path)
     _deploy_vrl(client, admin_headers, SOURCE)
+    _author(client, admin_headers, f"{BASE}/transforms/{PROGRAM}", ".a = 1\n")
 
     _set_state(client, admin_headers, "dormant")
 
     assert APP.parked_name not in gc.list("helmvars")
 
 
-def test_a_program_deleted_while_live_stays_deleted(client, app, admin_headers, tmp_path):
+def test_a_table_deleted_while_live_stays_deleted(client, app, admin_headers, tmp_path):
     gc = _wire(app, tmp_path)
     _deploy_vrl(client, admin_headers, SOURCE)
     _author(client, admin_headers)
     _set_state(client, admin_headers, "dormant")
     _set_state(client, admin_headers, "active")
-    removed = client.delete(f"{FILES}/{PROGRAM}", headers=admin_headers)
+    removed = client.delete(f"{TABLES}/{TABLE}", headers=admin_headers)
     assert removed.status_code == 200, removed.text
 
     _set_state(client, admin_headers, "dormant")
     _set_state(client, admin_headers, "active")
 
-    assert _programs(client, admin_headers) == []
+    assert _files(client, admin_headers) == []
     assert APP.parked_name not in gc.list("helmvars")

@@ -62,7 +62,7 @@ from dfe_engine.source.reader import SourceReader
 from dfe_engine.source.registry import SourceNotFoundError, require_equals_route
 from dfe_engine.yaml_utils import yaml_parse_scope
 
-from . import catalogue
+from . import catalogue, files
 from .catalogue import AppDescriptor, CatalogueError
 from .scaling import DeployTarget
 
@@ -445,7 +445,25 @@ def _transform(
         set_path(blocks.setdefault(name, {}), inner, flow.transform.variant)
     _write_detection(app, blocks, source.transform)
     _write_conf(app, blocks, source.transform)
+    _write_programs(app, blocks, source.transform)
     return blocks
+
+
+def _write_programs(
+    app: AppDescriptor, blocks: dict[str, Any], transform: SourceTransform | None
+) -> None:
+    """Carry the source's programs in the shape the app's file set stores them.
+
+    Programs nobody has set emit no block, which leaves the overlay's files alone.
+    A cleared set emits an empty one, which :func:`apply` removes.
+    """
+    file_set = app.program_set
+    if file_set is None or transform is None or transform.programs is None:
+        return
+    doc: dict[str, Any] = {}
+    for program in transform.programs:
+        files.upsert_file(doc, file_set, program.name, program.content)
+    blocks[file_set.name] = get_path(doc, file_set.values_path, default=[])
 
 
 def _write_detection(
@@ -526,7 +544,7 @@ def compile_for(
         raise UnknownRoutingCompilerError(app.routing_compiler) from None
     bound = instance if app.routing_is_per_instance else None
     blocks = compiler(app, registry, settings, bound, tenancy)
-    undeclared = set(blocks) - set(app.routing_paths)
+    undeclared = set(blocks) - set(app.derived_paths)
     if undeclared:
         raise CatalogueError(
             f"{app.service}: compiler {app.routing_compiler!r} emitted "
@@ -551,14 +569,20 @@ def status(
 
 def compare(app: AppDescriptor, doc: dict, compiled: dict[str, Any]) -> RoutingStatus:
     """Compare routing :func:`compile_for` already returned against what the overlay carries."""
+    program_set = app.program_set.name if app.program_set else None
     deployed: dict[str, Any] = {}
-    for name, path in app.routing_paths.items():
+    for name, path in app.derived_paths.items():
+        if name == program_set and name not in compiled:
+            continue
         found = get_path(doc, path, default=None)
+        # A cleared set has no block, which agrees with the empty one compiled.
+        if found is None and name == program_set and compiled[name] == [] and deployed:
+            found = []
         if found is not None:
             deployed[name] = found
     return RoutingStatus(
         compiler=app.routing_compiler,
-        values_paths=dict(app.routing_paths),
+        values_paths=dict(app.derived_paths),
         compiled=compiled,
         deployed=deployed,
     )
@@ -568,9 +592,18 @@ def apply(app: AppDescriptor, doc: dict, compiled: dict[str, Any]) -> None:
     """Write the compiled blocks into the overlay. Mutates ``doc``.
 
     The one writer of derived state: a block the compile no longer emits is
-    removed, so nothing survives a source moving between transports.
+    removed, so nothing survives a source moving between transports. The program
+    set is the exception: a compile without it says nothing, and an empty one
+    removes it.
     """
-    for name, path in app.routing_paths.items():
+    program_set = app.program_set.name if app.program_set else None
+    for name, path in app.derived_paths.items():
+        if name == program_set:
+            if name not in compiled:
+                continue
+            if not compiled[name]:
+                del_path(doc, path)
+                continue
         if name in compiled:
             set_path(doc, path, compiled[name])
         else:
