@@ -1016,9 +1016,8 @@ def _repeat_warning(branch: str | None) -> str:
             "measured again."
         )
     return (
-        f"This rule is already on review branch {branch}, which isn't merged, so no new one was "
-        "made. Merge its pull request, or delete the branch to start again. Its alert volume was "
-        "not measured again."
+        f"A rule for this search is already waiting for review (branch {branch}), so no new one "
+        "was made. Its alert volume was not measured again."
     )
 
 

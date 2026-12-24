@@ -302,7 +302,10 @@ class TestARepeatedCreateFromSearchUnderReview:
             again = self._create(client, admin_headers, _search(start))
             assert again.json()["id"] == first.json()["id"] == "slow-search"
             assert again.headers["X-DFE-Review-Required"] == "true"
-            assert f"{change.branch}, which isn't merged" in again.json()["warnings"][-1]
+            assert again.json()["warnings"][-1] == (
+                f"A rule for this search is already waiting for review (branch {change.branch}), "
+                "so no new one was made. Its alert volume was not measured again."
+            )
 
         assert deploy_repo.repo.review_branch_files("config/rules") == [change]
         if forge is not None:
