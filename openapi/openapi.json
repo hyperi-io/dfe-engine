@@ -9729,7 +9729,7 @@
           "Sources"
         ],
         "summary": "Delete Source",
-        "description": "Delete a source by name. Its fetcher instance, receiver rule and topics go with it.\n\nAn engine-owned source -- the landing table's own -- is refused with 409\n``conflict``, the same answer PUT and PATCH give.\n\nThe answer reports the reconcile as a create or an update does: on a\ndeployment that renders the app config itself, ``restart_required`` names the\ncommand that takes away the containers the source's instances ran in.\n\nA delete production+team sends to review answers ``review_required`` and\ntouches nothing else: main still carries the source, so its topics, records and\nSearch source stay until the branch is merged.",
+        "description": "Delete a source by name. Its fetcher instance, receiver rule and topics go with it.\n\nEvents still on those topics, sent but not loaded yet, are lost. The ClickHouse\ntable and its rows stay, but the all-sources dashboards stop counting them.\n\nAn engine-owned source -- the landing table's own -- is refused with 409\n``conflict``, the same answer PUT and PATCH give.\n\nThe answer reports the reconcile as a create or an update does: on a\ndeployment that renders the app config itself, ``restart_required`` names the\ncommand that takes away the containers the source's instances ran in.\n\nA delete production+team sends to review answers ``review_required`` and\ntouches nothing else: main still carries the source, so its topics, records and\nSearch source stay until the branch is merged.",
         "operationId": "sources.delete",
         "parameters": [
           {
@@ -43240,7 +43240,7 @@
           "profile": {
             "type": "string",
             "title": "Profile",
-            "description": "The tier this deployment was stood up as (DFE_ENGINE_PROFILE). Empty means the deployer named none, and every optional app is then reported as offered rather than hidden."
+            "description": "The tier this deployment was stood up as (DFE_ENGINE_DEPLOYMENT_PROFILE). Empty means the deployer named none, and every optional app is then reported as offered rather than hidden."
           },
           "transports": {
             "$ref": "#/components/schemas/TransportFacts"

@@ -1329,7 +1329,7 @@ class DeploymentSettings(BaseModel):
             "rather than interpreted: the engine judges an app's offer against it "
             "but never changes what it deploys. Empty means unknown, which a "
             "hand-run engine is; every deployer names one, dfe-docker included. "
-            "DFE_ENGINE_PROFILE."
+            "DFE_ENGINE_DEPLOYMENT_PROFILE."
         ),
     )
     admin_links: str | list[Any] = Field(
@@ -3041,7 +3041,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
     (
         str.strip,
         {
-            "DFE_ENGINE_PROFILE": "deployment.profile",
+            "DFE_ENGINE_DEPLOYMENT_PROFILE": "deployment.profile",
             "DFE_ENGINE_ADMIN_LINKS": "deployment.admin_links",
             "DFE_ENGINE_DEPLOYMENT_APP_CONFIG_DIR": "deployment.app_config_dir",
             "DFE_ENGINE_DEPLOYMENT_APP_CONFIG_BASE_DIR": "deployment.app_config_base_dir",

@@ -154,7 +154,7 @@ The table gives what each operation does.
 - Deploy: runs the schema DDL, then creates that source's Kafka topics for the version being deployed.
 - Read: the definition plus a status overlay (topic exists, table exists, transform running).
 - Update: validates, migrates the schema if fields changed and recompiles receiver and transform config.
-- Delete: removes the definition (one attributed git commit on the gitcrud backend) and the topics its deploys created. The table and data are preserved. To pause instead, set `state: dormant` or `disabled`.
+- Delete: removes the definition (one attributed git commit on the gitcrud backend) and the topics its deploys created. Events still on those topics, sent but not loaded yet, are lost. The table and its rows are preserved, but the all-sources dashboards (DFE Throughput) stop counting them. To pause instead, set `state: dormant` or `disabled`.
 - List: all sources with the status overlay (healthy, degraded, disabled).
 
 ## Topics on deploy and delete

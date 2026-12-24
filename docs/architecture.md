@@ -147,7 +147,7 @@ All four ship in one image, `ghcr.io/hyperi-io/dfe-engine`, as the entry points 
 
 ## Deployment variants
 
-The deployment sets these differences. The engine reports its tier (`DFE_ENGINE_PROFILE`) and doesn't act on it.
+The deployment sets these differences. The engine reports its tier (`DFE_ENGINE_DEPLOYMENT_PROFILE`) and doesn't act on it.
 
 | Variant | Engine change |
 | --- | --- |

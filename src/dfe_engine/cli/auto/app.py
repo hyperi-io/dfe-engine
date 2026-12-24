@@ -14,8 +14,10 @@ operation behind them are mounted on top: ``login``, ``config``, ``auth list``,
 and the daemon-free ``local``, ``schema`` and ``kafka client-config``.
 """
 
+import json
 import os
 import re
+from pathlib import Path
 from typing import Any
 
 from scalo.cli.openapi import ScaloHttpTransport, SpecCli, Store, Transport
@@ -25,19 +27,28 @@ from .kafka import client_config
 from .local import local_app
 from .schema import schema_app
 
+# The committed spec, in the source tree and in the image. An installed wheel has no copy.
+SPEC_FILE = Path(__file__).parents[4] / "openapi" / "openapi.json"
 
-def load_live_spec() -> dict[str, Any]:
-    """The engine OpenAPI document, read from the in-process app factory.
+
+def load_spec(path: Path = SPEC_FILE) -> dict[str, Any]:
+    """The engine OpenAPI document, from the committed file or, where there is none, the in-process app factory.
+
+    Building the app more than doubles a command's memory, and a command run in the engine's
+    container shares the engine's limit.
 
     The CLI signs no tokens, but ``DFESettings`` refuses the production posture without a
     jwt_secret, which a schema Job does not carry. A throwaway one satisfies that check.
     """
-    from dfe_engine.api.app import create_app
     from dfe_engine.secrets import KEY_LENGTH, mint_value
 
     os.environ.setdefault("DFE_ENGINE_API_JWT_SECRET", mint_value(KEY_LENGTH))
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        from dfe_engine.api.app import create_app
 
-    return create_app().openapi()
+        return create_app().openapi()
 
 
 def _positional_path_params(spec: dict[str, Any]) -> dict[str, Any]:
@@ -70,7 +81,7 @@ def build_cli(
     """Build the ``dfe`` CLI.
 
     Args:
-        spec: The OpenAPI document, the live engine spec by default.
+        spec: The OpenAPI document, the engine's own by default.
         transport: Sends the requests, ``scalo.http`` by default.
         store: Profiles and credentials, ``~/.config/dfe`` by default.
 
@@ -78,7 +89,7 @@ def build_cli(
         The CLI, ready to ``main()``.
     """
     cli = SpecCli(
-        _positional_path_params(spec if spec is not None else load_live_spec()),
+        _positional_path_params(spec if spec is not None else load_spec()),
         name="dfe",
         env_prefix="DFE_ENGINE",
         help="dfe - the Data Fusion Engine CLI. Command tree generated from the engine OpenAPI spec.",

@@ -39,7 +39,12 @@ from dfe_engine.clickhouse.function_guard import (
     refuse_calls_outside_the_row,
 )
 from dfe_engine.core_resources.yaml_resource_type import ResourceType
-from dfe_engine.masking import CREDENTIAL_MAP, credential_name, words
+from dfe_engine.masking import (
+    CREDENTIAL_MAP,
+    CREDENTIAL_REFERENCE_PREFIXES,
+    credential_name,
+    words,
+)
 from dfe_engine.orgs.models import ORG_NAME_PATTERN, TENANT_ID_PATTERN
 from dfe_engine.schema_cache import reseed_clears
 from dfe_engine.source.engine_registry import EngineRegistry, InvalidEngineError
@@ -678,18 +683,13 @@ def _credential_reference(value: str | None) -> str | None:
     reference = value.strip()
     if not reference:
         return None
-    if not reference.startswith(_CREDENTIAL_REFERENCE_PREFIXES):
+    if not reference.startswith(CREDENTIAL_REFERENCE_PREFIXES):
         raise ValueError(
             "credential_ref names where the pipeline's Kafka credential is kept, never the "
-            f"credential itself: use one of {', '.join(_CREDENTIAL_REFERENCE_PREFIXES)}"
+            f"credential itself: use one of {', '.join(CREDENTIAL_REFERENCE_PREFIXES)}"
         )
     return reference
 
-
-# dfe-fetcher's RESOLVED_PREFIXES (crates/core/src/secret.rs:35), verbatim. Its
-# UNRESOLVED_PREFIXES entry ``aws:`` is deliberately absent: that build carries no
-# provider for it, so such a reference reaches its consumer as literal text.
-_CREDENTIAL_REFERENCE_PREFIXES = ("vault:", "bao:", "openbao:", "env:", "file:")
 
 _CREDENTIAL_REF_DESCRIPTION = (
     "Where the customer's pipeline keeps the Kafka principal it authenticates as, e.g. "
@@ -764,7 +764,7 @@ class ExternalPipeline(BaseModel):
     credential_ref: str | None = Field(
         default=None,
         description=_CREDENTIAL_REF_DESCRIPTION,
-        json_schema_extra={"x-dfe-reference-prefixes": list(_CREDENTIAL_REFERENCE_PREFIXES)},
+        json_schema_extra={"x-dfe-reference-prefixes": list(CREDENTIAL_REFERENCE_PREFIXES)},
     )
     org: str | None = Field(
         default=None,
@@ -1128,7 +1128,7 @@ def _is_credential_key(key: str, parent: str = "") -> bool:
 
 def _literal(value: Any) -> bool:
     """Whether ``value`` is text that is not a reference the fetcher resolves."""
-    return isinstance(value, str) and not value.startswith(_CREDENTIAL_REFERENCE_PREFIXES)
+    return isinstance(value, str) and not value.startswith(CREDENTIAL_REFERENCE_PREFIXES)
 
 
 def _find_plaintext_credential(value: Any, path: str = "", parent: str = "") -> str | None:
@@ -1269,7 +1269,7 @@ class SourceFetcher(BaseModel):
             raise ValueError(
                 f"fetcher.config.{plaintext} holds a literal credential; the source is "
                 "committed to git, so use one of "
-                f"{', '.join(_CREDENTIAL_REFERENCE_PREFIXES)}"
+                f"{', '.join(CREDENTIAL_REFERENCE_PREFIXES)}"
             )
         return v
 
