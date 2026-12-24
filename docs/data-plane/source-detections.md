@@ -30,6 +30,8 @@ A save answers 422 `invalid_sql`, with each reason as `{message, position, sugge
 - `{window}` or `{unseen}` anywhere in the condition, since the runner fills them in
 - a condition ClickHouse cannot plan against the source's table, or a table with no `_org_id` column
 
+When ClickHouse fails on a value, a run, a preview and a hunt's executions give the error's name and code. The engine's log has its full text.
+
 A bare name that is not a column of the table is answered by name, as in ``test` is not a column of this source's table. A field that isn't promoted to a column is read as `_json.test`.``, with ClickHouse's `clickhouse_code` and `clickhouse_error` beside it. A `_json` path that recent rows of the source never carried comes back as a warning, never a refusal.
 
 ```yaml

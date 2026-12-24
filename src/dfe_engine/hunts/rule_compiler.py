@@ -82,7 +82,7 @@ from dfe_engine.hunts.hunt_output import (
 from dfe_engine.hunts.hunt_spec import HuntStatement
 from dfe_engine.hunts.rule_guard import refuse_rule_condition
 from dfe_engine.hunts.rule_model import ColumnLookup, transpile_cel
-from dfe_engine.hunts.rule_names import RuleNameError, rule_file
+from dfe_engine.hunts.rule_names import RuleNameError, rule_entries, rule_file
 from dfe_engine.hunts.rule_rewriter import RuleRewriter, strip_time_placeholder
 from dfe_engine.hunts.validator import rule_source
 from dfe_engine.settings import MAX_DETECTIONS_PER_RUN
@@ -134,17 +134,6 @@ def detection_cap(configured: int, ceiling: int) -> int:
         )
         return ceiling
     return configured
-
-
-def _rule_entries(definition: dict[str, Any]) -> list[dict[str, Any]]:
-    """The hunt's ``rules`` as dicts, accepting the bare-string form as well."""
-    entries: list[dict[str, Any]] = []
-    for entry in definition.get("rules") or []:
-        if isinstance(entry, str) and entry.strip():
-            entries.append({"rule_name": entry.strip()})
-        elif isinstance(entry, dict) and entry.get("rule_name"):
-            entries.append(dict(entry))
-    return entries
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,7 +290,7 @@ def compile_hunt_queries(
     """
     if max_detections < 1:
         raise ValueError(f"max_detections must be at least 1, not {max_detections}")
-    entries = _rule_entries(definition)
+    entries = rule_entries(definition.get("rules"))
     if not entries:
         return []
     tenant_ids, unresolved = hunt_tenant_ids(definition)
@@ -325,7 +314,7 @@ def compile_hunt_queries(
 
     statements: list[HuntStatement] = []
     for entry in entries:
-        rule_name = str(entry["rule_name"])
+        rule_name = entry["rule_name"]
         try:
             path = rule_file(directory, rule_name, ".yaml")
         except RuleNameError as exc:

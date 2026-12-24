@@ -270,17 +270,35 @@ def test_an_error_holds_no_value_from_another_orgs_row(ch_client, dfe_db, monkey
 
 
 @pytest.mark.parametrize(
-    "where", ["parseTimeDelta(_org_id) = 1", "stringToH3(_org_id) = 1", "toUInt8(_org_id) = 1"]
+    "where",
+    [
+        "parseTimeDelta(_org_id) = 1",
+        "stringToH3(_org_id) = 1",
+        "parseTimeDelta(_partition_value.1) = 1",
+        r"parseTimeDelta(`\x5fpartition_value`.1) = 1",
+    ],
 )
 def test_a_save_holds_no_value_from_the_tables_keys(ch_client, dfe_db, where):
-    ch_client.insert(
-        f"{dfe_db}.main",
-        [[START, START, "held-back", "{}"]],
-        column_names=["_timestamp_load", "_timestamp", "_org_id", "_raw"],
+    ch_client.command(
+        f"CREATE TABLE {dfe_db}.keyed (_org_id String) ENGINE = MergeTree"
+        " PARTITION BY _org_id ORDER BY _org_id"
     )
+    ch_client.command(f"INSERT INTO {dfe_db}.keyed VALUES ('held-back')")
 
+    # ClickHouse's own text does hold it, so its absence below is the engine's doing.
+    with pytest.raises(ClickHouseError, match="held-back"):
+        ch_client.command(f"EXPLAIN PLAN SELECT _org_id FROM {dfe_db}.keyed WHERE {where}")
     errors = RuleCreationService(ch_client=ch_client).validate_sql(
-        f"SELECT * FROM {dfe_db}.main WHERE {where}"
+        f"SELECT * FROM {dfe_db}.keyed WHERE {where}"
     )
 
     assert "held-back" not in str(errors)
+
+
+def test_a_save_still_says_why_a_condition_cannot_run(ch_client, dfe_db):
+    [error] = RuleCreationService(ch_client=ch_client).validate_sql(
+        f"SELECT * FROM {dfe_db}.main WHERE lower(_raw, _raw) = 'x'"
+    )
+
+    assert "lower" in error.message
+    assert "(NUMBER_OF_ARGUMENTS_DOESNT_MATCH)" in error.message

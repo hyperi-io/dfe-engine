@@ -424,6 +424,9 @@ _PLAN_SETTINGS = {
     "use_partition_pruning": 0,
     "use_statistics": 0,
 }
+# ClickHouse always plans with a part's own columns, such as _part and _partition_value. A
+# backslash in a quoted name can spell one.
+_NAMES_A_PART = re.compile(r"_part|[`\"][^`\"]*\\")
 
 # ClickHouse error codes the preview names in its own words.
 _TOO_MANY_ROWS = 158
@@ -1211,7 +1214,9 @@ class RuleCreationService:
             unknown = unknown_field_error(exc)
             if unknown is not None:
                 return unknown
-            detail = server_message(exc).splitlines()[0]
+            told = caller_message if _NAMES_A_PART.search(where_clause) else server_message
+            logger.warning("rule refused by its plan", table=f"{db}.{table}", error=str(exc))
+            detail = told(exc).splitlines()[0]
             return SqlValidationError(
                 message=f"ClickHouse cannot plan this rule against {db}.{table}: {detail}",
                 suggestion="Check the column, function and table names against the source.",
