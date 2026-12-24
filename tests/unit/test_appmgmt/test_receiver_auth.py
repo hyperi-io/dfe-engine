@@ -13,6 +13,7 @@ backend, because a wrong one either leaves the listener open or refuses every se
 """
 
 import json
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -314,10 +315,14 @@ class TestAClosedListener:
     def test_it_is_stored_before_the_credential_is(self, tmp_path, settings, monkeypatch):
         registry = _stored_orgs(tmp_path)
 
-        def died(*_args, **_kwargs):
+        def died():
             raise RuntimeError("the replica died mid-write")
 
-        monkeypatch.setattr("dfe_engine.orgs.ingest_credentials.yaml_dump", died)
+        @contextmanager
+        def dies_placing_it(*_args, **_kwargs):
+            yield died
+
+        monkeypatch.setattr("dfe_engine.orgs.ingest_credentials.yaml_staged", dies_placing_it)
         with pytest.raises(RuntimeError):
             registry.ingest_credentials.put(AGENTS)
 
@@ -339,8 +344,24 @@ class TestAClosedListener:
 
     @pytest.mark.parametrize(
         "content",
-        ["token_required: [http", "token_required: http\n", "token_required: [htp]\n", "- http\n"],
-        ids=["not-yaml", "not-a-list", "unknown-listener", "not-a-mapping"],
+        [
+            "token_required: [http",
+            "token_required: http\n",
+            "token_required: [htp]\n",
+            "- http\n",
+            "",
+            "{}\n",
+            "token_requird: [http]\n",
+        ],
+        ids=[
+            "not-yaml",
+            "not-a-list",
+            "unknown-listener",
+            "not-a-mapping",
+            "empty-file",
+            "no-key",
+            "misspelt-key",
+        ],
     )
     def test_a_doc_that_cannot_be_read_closes_every_listener(self, tmp_path, settings, content):
         registry = _stored_orgs(tmp_path)

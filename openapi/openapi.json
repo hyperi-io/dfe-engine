@@ -6734,7 +6734,7 @@
           "Organisations"
         ],
         "summary": "Update Org",
-        "description": "Update an organisation (admin only).\n\nThe org's tenant ids are stored afresh in every hunt naming it before the org is\nwritten, which also repairs a hunt holding stale ones. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says\nso. An org's name is its identity, so it cannot be changed here.",
+        "description": "Update an organisation (admin only).\n\nThe org's tenant ids are stored afresh in every hunt naming it before the org is\nwritten, which also repairs a hunt holding stale ones. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says\nso. An org's name is its identity, so it cannot be changed here.\n\nA disable first closes the listeners its ingest credentials list, and answers 503,\nchanging nothing, when the closed list cannot record them.",
         "operationId": "orgs.apply",
         "parameters": [
           {
@@ -6847,7 +6847,7 @@
           "Organisations"
         ],
         "summary": "Delete Org",
-        "description": "Delete an organisation (admin only), and the ingest credentials it owns.\n\nEvery hunt naming the org loses its stored tenant ids first and keeps the name,\nso it fails as ``unknown_customers`` and holds its watermark until it is edited,\nrather than reading the rows the org left behind. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says so.\n\nYour org cannot be deleted, nor can an org another org's ingest credential binds\nor a fetched source names: each answers 409.",
+        "description": "Delete an organisation (admin only), and the ingest credentials it owns.\n\nEvery hunt naming the org loses its stored tenant ids first and keeps the name,\nso it fails as ``unknown_customers`` and holds its watermark until it is edited,\nrather than reading the rows the org left behind. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says so.\n\nYour org cannot be deleted, nor can an org another org's ingest credential binds\nor a fetched source names: each answers 409. The listeners its ingest credentials\nlist are closed first, and the delete answers 503, changing nothing, when the closed\nlist cannot record them.",
         "operationId": "orgs.delete",
         "parameters": [
           {
@@ -7201,7 +7201,7 @@
           "Ingest credentials"
         ],
         "summary": "Apply Ingest Credential",
-        "description": "Create an ingest credential and mint its token, or change what it binds.\n\n``If-None-Match: *`` creates it and answers 201 with the token, once.\n``If-Match: <etag>`` updates its orgs, default org and listeners and keeps its\ntoken. A credential id is unique across every org, so creating one another org\nholds answers 409 ``credential_id_taken``, as does the engine's own\n``dfe-engine-synthetic-data``. A binding the receiver could not\nhold answers 422 ``invalid_binding`` with a field error for each problem. A write\nanother one got to first answers 412 where its precondition no longer holds, else\n409 ``conflict``, and changes nothing.",
+        "description": "Create an ingest credential and mint its token, or change what it binds.\n\n``If-None-Match: *`` creates it and answers 201 with the token, once.\n``If-Match: <etag>`` updates its orgs, default org and listeners and keeps its\ntoken, and answers 503, changing nothing, when it drops a listener the closed\nlist cannot record. A credential id is unique across every org, so creating one another org\nholds answers 409 ``credential_id_taken``, as does the engine's own\n``dfe-engine-synthetic-data``. A binding the receiver could not\nhold answers 422 ``invalid_binding`` with a field error for each problem. A write\nanother one got to first answers 412 where its precondition no longer holds, else\n409 ``conflict``, and changes nothing.",
         "operationId": "orgs.ingest-credentials.apply",
         "parameters": [
           {
@@ -7372,7 +7372,7 @@
           "Ingest credentials"
         ],
         "summary": "Delete Ingest Credential",
-        "description": "Delete an ingest credential. Its token stops working once the receiver rereads its secret.\n\nIts listeners stay closed. ``closed_listeners`` names those no credential lists now,\nand ``dry_run`` answers it without deleting. One another write got to first answers 412 where its ``If-Match`` no longer holds,\nelse 409 ``conflict``, and changes nothing.",
+        "description": "Delete an ingest credential. Its token stops working once the receiver rereads its secret.\n\nIts listeners stay closed. ``closed_listeners`` names those no credential lists now,\nand ``dry_run`` answers it without deleting. When the closed list cannot record them\nthe delete answers 503 and the token stays live. One another write got to first answers 412 where its ``If-Match`` no longer holds,\nelse 409 ``conflict``, and changes nothing.",
         "operationId": "orgs.ingest-credentials.delete",
         "parameters": [
           {
@@ -46430,7 +46430,7 @@
             },
             "type": "array",
             "title": "Closed Listeners",
-            "description": "The deleted credential's listeners that no accepted credential lists now. Each stays closed, refusing every request, until an operator opens it"
+            "description": "The deleted credential's listeners that no accepted credential lists now. Each stays closed to operator tokens until an operator opens it"
           },
           "dry_run": {
             "type": "boolean",
@@ -46700,7 +46700,7 @@
           "token_required": {
             "type": "boolean",
             "title": "Token Required",
-            "description": "A request without a valid token is refused with 401. True with a credential_count of 0 is a closed listener that refuses every request"
+            "description": "A request without a valid token is refused with 401. True with a credential_count of 0 is a closed listener: no operator's token gets in, while the engine's own synthetic-data token still does on http"
           },
           "credential_count": {
             "type": "integer",
@@ -46734,7 +46734,7 @@
           "token_required": {
             "type": "boolean",
             "title": "Token Required",
-            "description": "A request without a valid token is refused with 401. True with a credential_count of 0 is a closed listener that refuses every request"
+            "description": "A request without a valid token is refused with 401. True with a credential_count of 0 is a closed listener: no operator's token gets in, while the engine's own synthetic-data token still does on http"
           },
           "credential_count": {
             "type": "integer",

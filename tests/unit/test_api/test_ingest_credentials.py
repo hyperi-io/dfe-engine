@@ -14,6 +14,7 @@ credential goes, until an operator opens it.
 """
 
 import functools
+import tempfile
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -25,9 +26,11 @@ from scalo.logger import logger
 from scalo.metrics import create_metrics
 from scalo.secrets import SecretsError
 
+from dfe_engine.api.app import _bootstrap_orgs
 from dfe_engine.api.deps import _registries
+from dfe_engine.api.v1 import ingest_credentials as credentials_api
 from dfe_engine.gitcrud import GitCrud, default_registry
-from dfe_engine.gitops.repo import GitopsRepo
+from dfe_engine.gitops.repo import GitopsRemoteError, GitopsRepo, GitopsUnavailableError
 from dfe_engine.governance import PolicyStore
 from dfe_engine.kube_health import KubeMetrics, kube_health
 from dfe_engine.orgs.home import PLAIN_FILE
@@ -37,12 +40,14 @@ from dfe_engine.orgs.ingest_tokens import (
     CREDENTIAL_SECRET_PREFIX,
     bearer_secret_path,
     credential_secret_path,
+    resync_bearer_tokens,
     store_token,
 )
 from dfe_engine.orgs.token_listeners import PLAIN_FILE as LISTENERS_FILE
 from dfe_engine.orgs.token_listeners import TokenListenerStore
 from dfe_engine.settings import IngestSettings
 from tests.support.accounts import session_token
+from tests.support.deploy_remote import seeded_remote
 from tests.support.held_callers import caller_in_group, define_role
 from tests.support.local_kube_api import (
     NAMESPACE,
@@ -505,11 +510,17 @@ class TestReads:
         assert resp.status_code == 403
 
 
-def _wire(app, tmp_path) -> GitCrud:
-    """A real local deploy repo carrying a deployed receiver."""
+def _wire(app, tmp_path, remote: tuple[Path, str] | None = None) -> GitCrud:
+    """A real deploy repo carrying a deployed receiver, pushing to *remote* when given."""
     app.state.settings.env = "dev"
     app.state.settings.deployment.target = "kubernetes"
-    repo = GitopsRepo(local_path=str(tmp_path / "deploy"), push=False)
+    url, branch = remote or ("", "main")
+    repo = GitopsRepo(
+        local_path=str(tmp_path / "deploy"),
+        repo_url=str(url),
+        branch=branch,
+        push=remote is not None,
+    )
     gc = GitCrud(repo, default_registry())
     app.state.gitcrud = gc
     app.state.org_registry.token_listeners = TokenListenerStore(
@@ -611,8 +622,180 @@ def _mode(gc: GitCrud, section: str) -> str:
     return gc.get("helmvars", RECEIVER_OVERLAY)["config"][section]["auth"]["mode"]
 
 
+def _edit_off(client, headers):
+    etag = client.get(f"{BASE}/agents", headers=headers).headers["ETag"]
+    return client.put(
+        f"{BASE}/agents", json={"listeners": ["grpc"]}, headers={**headers, "If-Match": etag}
+    )
+
+
+def _disable(client, headers):
+    return client.put("/api/v1/orgs/acme", json={"enabled": False}, headers=headers)
+
+
+def _delete_org(client, headers):
+    return client.delete("/api/v1/orgs/acme", headers=headers)
+
+
+def _raising(failure: Exception):
+    def fail(*_args, **_kwargs):
+        raise failure
+
+    return fail
+
+
+REFUSALS = pytest.mark.parametrize(
+    "failure",
+    [GitopsUnavailableError("forge down"), GitopsRemoteError("the remote refused the push")],
+    ids=["forge-down", "push-refused"],
+)
+
+
 class TestAListenerStaysClosed:
     """Closed after its last credential goes, and open again only when an operator says."""
+
+    @REFUSALS
+    @pytest.mark.parametrize(
+        "revoke",
+        [_delete, _edit_off, _disable, _delete_org],
+        ids=["delete", "edit-off", "org-disabled", "org-deleted"],
+    )
+    def test_a_revocation_the_list_cannot_record_is_503_and_changes_nothing(
+        self, client, app, admin_headers, orgs, tmp_path, monkeypatch, revoke, failure
+    ):
+        gc = _wire(app, tmp_path)
+        token = _create(client, admin_headers, listeners=["http"]).json()["token"]
+        gc.delete("gov_settings", "ingest_listeners", "test")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(gc, "put", _raising(failure))
+            refused = revoke(client, admin_headers)
+
+        assert refused.status_code == 503, refused.text
+        assert refused.json()["code"] == "service_unavailable"
+        assert "stays live" in refused.json()["detail"]
+        assert refused.headers["Retry-After"]
+        held = client.get(f"{BASE}/agents", headers=admin_headers).json()
+        assert held["listeners"] == ["http"]
+        assert client.get("/api/v1/orgs/acme", headers=admin_headers).json()["enabled"] is True
+        assert _bearer(app, "http") == f"agents:{token}\n"
+
+        retried = revoke(client, admin_headers)
+
+        assert retried.is_success, retried.text
+        assert _mode(gc, "server") == "bearer"
+
+    def test_a_push_that_never_landed_does_not_count_as_stored(
+        self, client, app, admin_headers, orgs, tmp_path, monkeypatch
+    ):
+        bare, branch = seeded_remote(tmp_path)
+        gc = _wire(app, tmp_path, remote=(bare, branch))
+        _create(client, admin_headers, listeners=["http"])
+        gc.delete("gov_settings", "ingest_listeners", "test")
+        with monkeypatch.context() as patched:
+            patched.setattr(gc.repo, "_push_refspec", _raising(GitopsRemoteError("protected")))
+            resync_bearer_tokens(app.state.org_registry, app.state.dfe_secrets, None)
+        # The clone holds the commit the remote refused, and now cannot reach the remote.
+        away = bare.rename(tmp_path / "away.git")
+
+        refused = _delete(client, admin_headers)
+
+        assert refused.status_code == 503, refused.text
+        assert client.get(f"{BASE}/agents", headers=admin_headers).status_code == 200
+
+        away.rename(bare)
+        deleted = _delete(client, admin_headers)
+
+        assert deleted.status_code == 200, deleted.text
+        assert gc.get_remote("gov_settings", "ingest_listeners") == {"token_required": ["http"]}
+
+    def test_with_no_clone_at_startup_the_list_is_not_kept_anywhere_else(
+        self, client, app, admin_headers, orgs, tmp_path, monkeypatch
+    ):
+        gc = _wire(app, tmp_path)
+        _create(client, admin_headers, listeners=["http"])
+        gc.delete("gov_settings", "ingest_listeners", "test")
+        with monkeypatch.context() as patched:
+            # Gitops on and no gitcrud: the clone failed at boot.
+            patched.setattr(app.state.settings.gitops, "enabled", True)
+            patched.setattr(app.state.settings.gitops, "local_path", str(tmp_path / "deploy"))
+            patched.setattr(app.state, "gitcrud", None)
+            _bootstrap_orgs(app, app.state.settings)
+
+            deleted = _delete(client, admin_headers)
+            created = _create(client, admin_headers, name="spare", listeners=["grpc"])
+            listed = _listeners(client, admin_headers)
+
+        for resp in (deleted, created):
+            assert resp.status_code == 503, resp.text
+        assert all(required for required, _ in listed.values())
+        assert not (Path(app.state.settings.config_dir) / LISTENERS_FILE).exists()
+        assert client.get(f"{BASE}/agents", headers=admin_headers).status_code == 200
+
+    @REFUSALS
+    def test_a_create_the_list_cannot_record_is_503_and_stores_nothing(
+        self, client, app, admin_headers, orgs, tmp_path, monkeypatch, failure
+    ):
+        gc = _wire(app, tmp_path)
+        monkeypatch.setattr(gc, "put", _raising(failure))
+
+        resp = _create(client, admin_headers, listeners=["http"])
+
+        assert resp.status_code == 503, resp.text
+        assert resp.json()["code"] == "service_unavailable"
+        assert client.get(f"{BASE}/agents", headers=admin_headers).status_code == 404
+        assert _stored_tokens(app, "agents") == []
+
+    def test_a_record_the_disk_refuses_closes_nothing(
+        self, client, app, admin_headers, orgs, monkeypatch
+    ):
+        real = tempfile.mkstemp
+
+        def full(*args, **kwargs):
+            if Path(kwargs.get("dir", "")).name == "ingest-credentials":
+                raise OSError(28, "No space left on device")
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(tempfile, "mkstemp", full)
+
+        resp = _create(client, admin_headers, listeners=["http"])
+
+        assert resp.status_code == 500, resp.text
+        assert app.state.org_registry.token_listeners.get() == frozenset()
+        assert _stored_tokens(app, "agents") == []
+
+    def test_a_failed_create_leaves_closed_what_another_write_relies_on(
+        self, client, app, admin_headers, orgs, monkeypatch
+    ):
+        registry = app.state.org_registry
+        other = IngestCredential(
+            name="spare", org="acme", orgs=["acme"], default_org="acme", listeners=["http"]
+        )
+
+        def beaten(*_args, **_kwargs):
+            # Another replica creates and deletes a credential on the listener mid-create.
+            registry.ingest_credentials.put(other, new=True)
+            registry.ingest_credentials.delete("spare", current=other)
+            raise SecretsError("refused")
+
+        monkeypatch.setattr(credentials_api, "sync_bearer_tokens", beaten)
+
+        resp = _create(client, admin_headers, listeners=["http"])
+
+        assert resp.status_code == 503, resp.text
+        assert registry.token_listeners.get() == {"http"}
+        assert "stays closed" in resp.json()["detail"]
+        assert "/api/v1/ingest/listeners/http/open" in resp.json()["detail"]
+
+    def test_deleting_a_disabled_org_s_credential_leaves_an_opened_listener_open(
+        self, client, app, admin_headers, orgs
+    ):
+        _create(client, admin_headers, listeners=["http"])
+        _disable(client, admin_headers)
+        assert client.post(f"{LISTENERS}/http/open", headers=admin_headers).status_code == 200
+
+        assert _delete(client, admin_headers).status_code == 200
+        assert app.state.org_registry.token_listeners.get() == frozenset()
 
     def test_the_last_delete_says_so_and_the_receiver_keeps_asking_for_a_token(
         self, client, app, admin_headers, orgs, tmp_path
@@ -709,9 +892,10 @@ class TestAListenerStaysClosed:
         doc.write_text("token_required: http\n", encoding="utf-8")
 
         created = _create(client, admin_headers)
+        previewed = client.post(f"{LISTENERS}/http/open?dry_run=true", headers=admin_headers)
         opened = client.post(f"{LISTENERS}/http/open", headers=admin_headers)
 
-        for resp in (created, opened):
+        for resp in (created, previewed, opened):
             assert resp.status_code == 409, resp.text
             assert resp.json()["code"] == "ingest_listeners_unreadable"
         assert client.get(f"{BASE}/agents", headers=admin_headers).status_code == 404
@@ -925,7 +1109,7 @@ class TestTheMirrorSecret:
             assert resp.json()["code"] == "secrets_unavailable"
             assert client.get("/api/v1/orgs", headers=admin_headers).status_code == 200
 
-    def test_a_create_the_bearer_secrets_refuse_leaves_nothing_behind(
+    def test_a_create_the_bearer_secrets_refuse_leaves_no_credential(
         self, client, app, admin_headers, orgs, tmp_path
     ):
         # The caller got no token, so a record left behind is a credential no sender can use.
@@ -940,7 +1124,8 @@ class TestTheMirrorSecret:
             assert client.get(f"{BASE}/agents", headers=admin_headers).status_code == 404
             assert _stored_tokens(app, "agents") == []
             assert "agents:" not in _bearer(app, "http")
-            assert app.state.org_registry.token_listeners.get() == frozenset()
+            assert app.state.org_registry.token_listeners.get() == {"http"}
+            assert "stays closed" in refused.json()["detail"]
 
             kube.create_empty()
             retried = _create(client, admin_headers, listeners=["http"])

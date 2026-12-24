@@ -600,7 +600,8 @@ class IngestListenerResponse(BaseModel):
     name: IngestListener = Field(description="The listener, by its transport label")
     token_required: bool = Field(
         description="A request without a valid token is refused with 401. True with a "
-        "credential_count of 0 is a closed listener that refuses every request"
+        "credential_count of 0 is a closed listener: no operator's token gets in, while "
+        "the engine's own synthetic-data token still does on http"
     )
     credential_count: int = Field(
         description="Accepted ingest credentials that list it, the engine's own not counted"
@@ -659,9 +660,11 @@ def _open(
             "the listener out of its listeners first",
             code="listener_in_use",
         )
-    if dry_run:
-        return IngestListenerResponse(name=listener, token_required=False, credential_count=0)
     try:
+        # Read first, so a dry run answers as the write would.
+        registry.token_listeners.get()
+        if dry_run:
+            return IngestListenerResponse(name=listener, token_required=False, credential_count=0)
         registry.token_listeners.release([listener], actor=actor)
     except UnreadableListenersError as exc:
         raise unreadable_listeners(exc) from exc

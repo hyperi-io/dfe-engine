@@ -120,7 +120,7 @@ def _bootstrap_orgs(app: FastAPI, settings: DFESettings) -> None:
         config_dir=config_root, crud=getattr(app.state, "gitcrud", None)
     )
     app.state.org_registry.token_listeners = TokenListenerStore(
-        config_dir=config_root, crud=getattr(app.state, "gitcrud", None)
+        config_dir=config_root, crud=getattr(app.state, "gitcrud", None), gitops=settings.gitops
     )
     # Read once so sessions of root accounts are bound to your org from the first request.
     try:

@@ -20,8 +20,8 @@ stops working whichever writer made the change.
 
 A listener authenticates from the first credential that lists it until an operator opens
 it (:mod:`dfe_engine.orgs.token_listeners`). :func:`compile_listener_auth` compiles
-``mode: bearer`` on that listener's secret then, so with no token left the receiver
-refuses every request. A listener no credential ever listed runs ``mode: none``, under
+``mode: bearer`` on that listener's secret then, so with no operator credential left
+only the engine's own synthetic-data token gets in, on ``http``. A listener no credential ever listed runs ``mode: none``, under
 which a record takes ``default_org_id``: your org's first tenant id, ``unassigned`` with
 none named.
 

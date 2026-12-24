@@ -88,7 +88,7 @@ from dfe_engine.orgs.ingest_tokens import (
 )
 from dfe_engine.orgs.registry import OrgRegistry
 from dfe_engine.orgs.tenancy import Tenancy
-from dfe_engine.orgs.token_listeners import ENGINE_ACTOR, UnreadableListenersError
+from dfe_engine.orgs.token_listeners import UnreadableListenersError
 from dfe_engine.secrets import DfeSecrets
 
 router = APIRouter(
@@ -165,7 +165,7 @@ class IngestCredentialDeleteResponse(BaseModel):
 
     closed_listeners: list[IngestListener] = Field(
         description="The deleted credential's listeners that no accepted credential lists "
-        "now. Each stays closed, refusing every request, until an operator opens it"
+        "now. Each stays closed to operator tokens until an operator opens it"
     )
     dry_run: bool = Field(description="Nothing was written: this is what the delete would do")
     apps_synced: list[str] = Field(
@@ -374,6 +374,8 @@ def _store(
         ProblemError: 412 or 409 ``conflict`` when another write created, changed or
             removed it since, as :func:`_changed_since_read` judges, and 409
             ``conflict`` when the deploy repo kept moving under the listener list.
+        ListenersNotStoredError: Answered 503, an edit that drops a listener the list
+            could not be shown to hold.
     """
     try:
         return _registry(request).ingest_credentials.put(credential, new=new, current=current)
@@ -443,27 +445,40 @@ def _drop_unless_named(request: Request, credential: IngestCredential) -> None:
 
 
 def _put_back_record(
-    request: Request,
-    credential: IngestCredential,
-    previous: IngestCredential | None,
-    closed: frozenset[IngestListener],
+    request: Request, credential: IngestCredential, previous: IngestCredential | None
 ) -> None:
     """Restore *previous*, or remove the record a create stored, while it is still *credential*.
 
     Either write fires the org listeners, so the bearer secrets are rewritten from what
-    stood before. A removed create also reopens the listeners in *closed* that it alone
-    closed. A record another write removed, changed or took since is left as that
+    stood before. A record another write removed, changed or took since is left as that
     write made it, and logged. Any other failure raises.
     """
     credentials = _registry(request).ingest_credentials
     try:
         if previous is None:
-            credentials.delete(credential.name, current=credential)
-            _registry(request).reopen_unlisted(sorted(closed), actor=ENGINE_ACTOR)
+            # Its token was never handed out, so nothing has to be closed for it.
+            credentials.delete(credential.name, current=credential, hold=False)
         else:
             credentials.put(previous, current=credential)
     except (KeyError, CredentialChangedError, CredentialIdTakenError) as exc:
         logger.warning("ingest credential not put back", ingest_id=credential.name, error=str(exc))
+
+
+def _left_closed_by_a_create(
+    failed: ProblemError, closed: frozenset[IngestListener]
+) -> ProblemError:
+    """*failed*, saying how to open what the create it ends leaves closed.
+
+    Opening them back here could open a listener another replica's write relies on.
+    """
+    opens = " and ".join(f"POST /api/v1/ingest/listeners/{name}/open" for name in sorted(closed))
+    return ProblemError(
+        failed.status,
+        f"{failed.problem.detail}. No credential was created, and what it closed stays closed "
+        f"to requests without a token. To open: {opens}",
+        code=failed.problem.code,
+        headers=failed.headers,
+    )
 
 
 def _mint(
@@ -485,7 +500,8 @@ def _mint(
 
     A write that cannot finish puts back what it changed: its caller got no token, so
     the API, the store and the receiver agree only on what stood before. A create
-    leaves nothing of the credential. A rotate leaves the old record, whose token it
+    leaves nothing of the credential, but the listeners it closed stay closed, which
+    its error says. A rotate leaves the old record, whose token it
     never touched. The token this write minted is dropped once the put-back has ended,
     unless the stored record still names it, as it does after a put-back that never
     landed. A put-back that fails raises in place of the caller's error. A rotate that
@@ -509,11 +525,13 @@ def _mint(
         raise
     try:
         _sync_tokens(request)
-    except ProblemError:
+    except ProblemError as exc:
         try:
-            _put_back_record(request, credential, previous, closed)
+            _put_back_record(request, credential, previous)
         finally:
             _drop_unless_named(request, credential)
+        if previous is None and closed:
+            raise _left_closed_by_a_create(exc, closed) from exc
         raise
     if previous is not None:
         _drop_quietly(secrets, previous)
@@ -529,6 +547,7 @@ def _delete(request: Request, credential: IngestCredential, preconditions: Preco
     Raises:
         ProblemError: 503 ``secrets_unavailable`` when the secrets backend refuses.
         ProblemError: 412 or 409 ``conflict`` when another write changed or removed it since.
+        ListenersNotStoredError: Answered 503, its listeners could not be closed first.
     """
     try:
         _registry(request).ingest_credentials.delete(credential.name, current=credential)
@@ -577,7 +596,8 @@ async def apply_ingest_credential(
 
     ``If-None-Match: *`` creates it and answers 201 with the token, once.
     ``If-Match: <etag>`` updates its orgs, default org and listeners and keeps its
-    token. A credential id is unique across every org, so creating one another org
+    token, and answers 503, changing nothing, when it drops a listener the closed
+    list cannot record. A credential id is unique across every org, so creating one another org
     holds answers 409 ``credential_id_taken``, as does the engine's own
     ``dfe-engine-synthetic-data``. A binding the receiver could not
     hold answers 422 ``invalid_binding`` with a field error for each problem. A write
@@ -663,7 +683,8 @@ async def delete_ingest_credential(
     """Delete an ingest credential. Its token stops working once the receiver rereads its secret.
 
     Its listeners stay closed. ``closed_listeners`` names those no credential lists now,
-    and ``dry_run`` answers it without deleting. One another write got to first answers 412 where its ``If-Match`` no longer holds,
+    and ``dry_run`` answers it without deleting. When the closed list cannot record them
+    the delete answers 503 and the token stays live. One another write got to first answers 412 where its ``If-Match`` no longer holds,
     else 409 ``conflict``, and changes nothing.
     """
     held = _require_owned(_registry(request), org, credential)

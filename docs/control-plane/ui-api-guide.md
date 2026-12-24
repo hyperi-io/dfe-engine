@@ -275,7 +275,9 @@ There is no progress stream: poll the operation, and read `metadata` for progres
 - A `PUT` to `/system/organisation` names a registered, enabled org (`422 unknown_org` otherwise) with `If-None-Match: *` the first time and `If-Match` after. `GET` answers `409 home_org_unreadable` for a doc it cannot read, which a `PUT` with `If-None-Match: *` replaces, as it does a doc naming an org no longer registered.
 - An ingest credential `PUT` with `If-None-Match: *` mints the bearer token and returns it once. `If-Match` changes `orgs`, `default_org` and `listeners`. A binding the receiver could not hold answers `422 invalid_binding`.
 - An ingest credential update or delete that loses a race changes nothing and answers `412` when its own `If-Match` no longer matches, else `409 conflict` because another write won.
-- A listener stays closed after its last credential goes. A delete answers `closed_listeners`, and `dry_run` returns them without deleting.
+- A listener stays closed after its last credential goes. A delete answers `closed_listeners`, and `dry_run` returns them without deleting. On `http` the engine's own synthetic-data token still gets in.
+- A credential delete, an edit that drops a listener, and an org disable or delete answer `503 service_unavailable` when the closed list can't be stored in the deploy repo. Nothing changes and the token stays live, so retry once the repo is back.
+- A create that fails after closing a listener leaves it closed, and its error names the `open` call.
 - `open` needs `org:ingest_credentials:write` at system scope and a re-auth grant of kind `setting`, target `ingest_listeners`. It answers `409 listener_in_use` while a credential lists the listener.
 - A rotate returns the new token once. A rotate that loses a race answers the same: `412` on an `If-Match` it sent, else `409 conflict`.
 

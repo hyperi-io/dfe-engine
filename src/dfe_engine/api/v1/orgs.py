@@ -385,6 +385,9 @@ async def update_org(
     written, which also repairs a hunt holding stale ones. A production+team posture
     routes that hunt change to review, and the ``X-DFE-Review-Required`` header says
     so. An org's name is its identity, so it cannot be changed here.
+
+    A disable first closes the listeners its ingest credentials list, and answers 503,
+    changing nothing, when the closed list cannot record them.
     """
     registry: OrgRegistry = request.app.state.org_registry
     org, outcome = await run_blocking(
@@ -406,6 +409,8 @@ def _update_org(
             disable your org, 409 ``conflict`` for a
             tenant id another org holds, or 409 ``tenant_id_held`` for one a hunt
             still reads for another org.
+        ListenersNotStoredError: Answered 503, a disable whose listeners could not be
+            closed first.
     """
     existing = registry.get(name)
     if existing is None:
@@ -434,6 +439,8 @@ def _update_org(
     tenant_ids = org_tenant_ids(after)
     if body.org_ids is not None:
         refuse_held_tenant_ids(hunts, name, tenant_ids)
+    if not after.enabled:
+        registry.hold_listeners(name)
     outcome = store_hunt_tenant_ids(hunts, name, tenant_ids, actor)
     org = registry.update(name, **update_fields) if update_fields else existing
     # An org ID change moves which rows the org's users read, so every change is on record.
@@ -470,7 +477,9 @@ async def delete_org(
     routes that hunt change to review, and the ``X-DFE-Review-Required`` header says so.
 
     Your org cannot be deleted, nor can an org another org's ingest credential binds
-    or a fetched source names: each answers 409.
+    or a fetched source names: each answers 409. The listeners its ingest credentials
+    list are closed first, and the delete answers 503, changing nothing, when the closed
+    list cannot record them.
     """
     registry: OrgRegistry = request.app.state.org_registry
     outcome = await run_blocking(
@@ -500,6 +509,7 @@ def _delete_hunts_first(
         ProblemError: 404 ``not_found``, 409 ``home_org`` for your org,
             409 ``org_bound`` for one another org's ingest credential binds, or 409
             ``org_in_use`` for one a fetched source names.
+        ListenersNotStoredError: Answered 503, its listeners could not be closed first.
     """
     if registry.get(name) is None:
         raise ProblemError(404, f"Org '{name}' not found", code="not_found")
@@ -511,6 +521,7 @@ def _delete_hunts_first(
     except OrgBoundError as exc:
         raise ProblemError(409, str(exc), code="org_bound") from exc
     refuse_org_named_by_sources(name)
+    registry.hold_listeners(name)
     return store_hunt_tenant_ids(hunts, name, None, actor)
 
 

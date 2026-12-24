@@ -83,6 +83,7 @@ class OrgRegistry:
             self._changed,
             self._credential_removed,
             self._credential_listing,
+            self._credential_unlisting,
         )
         # The listeners that need a token. The app gives it the deploy repo.
         self.token_listeners = TokenListenerStore(config_dir=self._dir.parent, crud=None)
@@ -135,15 +136,31 @@ class OrgRegistry:
             return frozenset()
         return self.token_listeners.require(credential.listeners)
 
-    def reopen_unlisted(self, listeners: builtins.list[IngestListener], *, actor: str) -> None:
-        """Open those of *listeners* that no stored credential lists, for a create being undone."""
-        listed = {
+    def _credential_unlisting(
+        self, credential: IngestCredential, listeners: frozenset[IngestListener]
+    ) -> None:
+        """Close *listeners* before *credential* stops listing them, where the receiver accepts it."""
+        if credential.name == SYNTHETIC_DATA_CREDENTIAL:
+            return
+        org = self.get(credential.org)
+        if org is not None and org.enabled:
+            self.token_listeners.hold(listeners)
+
+    def hold_listeners(self, name: str) -> None:
+        """Close every listener org *name*'s credentials list, before it is disabled or deleted.
+
+        Raises:
+            ListenersNotStoredError: The list could not be shown to hold them.
+        """
+        org = self.get(name)
+        if org is None or not org.enabled:
+            return
+        self.token_listeners.hold(
             listener
-            for credential in self.ingest_credentials.list()
+            for credential in self.ingest_credentials.owned_by(name)
             if credential.name != SYNTHETIC_DATA_CREDENTIAL
             for listener in credential.listeners
-        }
-        self.token_listeners.release(set(listeners) - listed, actor=actor)
+        )
 
     def create(
         self,
@@ -232,6 +249,7 @@ class OrgRegistry:
         Raises:
             KeyError: If no org with *name* exists.
             HomeOrgError: If the update would disable your org.
+            ListenersNotStoredError: If a disable's listeners could not be closed first.
             ValueError: If the update's tenant ids collide with another org's
                 name or tenant ids, or one does not match ``TENANT_ID_PATTERN``.
         """
@@ -260,6 +278,8 @@ class OrgRegistry:
 
         update_dict["updated_at"] = _now()
         org = Org.model_validate({**org.model_dump(), **update_dict})
+        if not org.enabled:
+            self.hold_listeners(name)
         self._write(path, org)
         self._changed(name)
         return org
@@ -274,14 +294,16 @@ class OrgRegistry:
             KeyError: If no org with *name* exists.
             HomeOrgError: If *name* is your org.
             OrgBoundError: If another org's ingest credential binds *name*.
+            ListenersNotStoredError: If its listeners could not be closed first.
         """
         self.refuse_home_delete(name=name)
         path = self._path(name)
         if not path.exists():
             raise KeyError(name)
         refuse_bound_delete(name, self.ingest_credentials)
+        self.hold_listeners(name)
         for credential in self.ingest_credentials.owned_by(name):
-            self.ingest_credentials.delete(credential.name)
+            self.ingest_credentials.delete(credential.name, hold=False)
         path.unlink()
         self._changed(name)
 

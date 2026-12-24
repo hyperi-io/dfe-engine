@@ -85,6 +85,11 @@ SECRETS_UNAVAILABLE_MESSAGE = (
     "The secrets backend refused the request, and the engine log has the reason"
 )
 GITOPS_UNAVAILABLE_MESSAGE = "The deploy repo is unreachable, retry after the Retry-After interval"
+LISTENERS_NOT_STORED_MESSAGE = (
+    "Nothing was changed, because the closed-listener list "
+    "(governance/settings/ingest_listeners.yaml) could not be stored in the deploy repo. Any "
+    "token this request would revoke stays live until the deploy repo is back, so retry then"
+)
 
 
 def hide_backend_text(
@@ -240,6 +245,7 @@ def install_exception_handlers(app: FastAPI) -> None:
     from dfe_engine.gitcrud.engine import ResourceNotFoundError
     from dfe_engine.gitops.repo import GitopsUnavailableError
     from dfe_engine.names import InvalidNameError
+    from dfe_engine.orgs.token_listeners import ListenersNotStoredError
     from dfe_engine.secrets import SecretNameHeldError
 
     def is_scim(request: Request) -> bool:
@@ -313,6 +319,18 @@ def install_exception_handlers(app: FastAPI) -> None:
             service="gitops",
             remote=exc.remote,
         )
+
+    # A write that would take a credential off a listener the list does not hold.
+    @app.exception_handler(ListenersNotStoredError)
+    async def listeners_not_stored(request: Request, exc: ListenersNotStoredError):
+        message = hide_backend_text(
+            LISTENERS_NOT_STORED_MESSAGE,
+            exc,
+            event="closed listeners not stored",
+            route=route_template(request.scope),
+        )
+        headers = {"Retry-After": str(getattr(exc.__cause__, "retry_after_seconds", 1))}
+        return _answer(503, ErrorCode.SERVICE_UNAVAILABLE, message, headers, service="gitops")
 
     # A provider's text can name paths, mounts and policies, so it reaches the log only.
     @app.exception_handler(SecretsError)

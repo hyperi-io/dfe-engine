@@ -10,7 +10,8 @@
 
 A listener is stored here before the first ingest credential that lists it is, and only
 an operator removes it, so it stays closed when that credential is deleted, its org is
-disabled or its listeners are edited. With gitops on the list is a direct commit to the
+disabled or its listeners are edited. A write that takes a credential off a listener is
+refused unless the list holds it. With gitops on the list is a direct commit to the
 deploy repo's ``governance/settings/ingest_listeners.yaml``, else that path under the
 config directory.
 """
@@ -27,6 +28,7 @@ from dfe_engine.yaml_utils import yaml_dump, yaml_load
 
 if TYPE_CHECKING:
     from dfe_engine.gitcrud.engine import GitCrud
+    from dfe_engine.settings import GitopsSettings
 
 CLASS = "gov_settings"
 NAME = "ingest_listeners"
@@ -45,20 +47,37 @@ class UnreadableListenersError(ValueError):
     """The stored doc holds something other than a list of listeners."""
 
 
-class TokenListenerStore:
-    """The listeners that need a token, in the deploy repo or the config directory."""
+class ListenersNotStoredError(RuntimeError):
+    """The list does not hold the listeners a write is about to take a credential off."""
 
-    def __init__(self, *, config_dir: Path, crud: GitCrud | None) -> None:
+
+class TokenListenerStore:
+    """The listeners that need a token, in the deploy repo or the config directory.
+
+    With gitops on and no ``crud``, which is a clone that failed at startup, every call
+    raises ``GitopsUnavailableError``: a file under the config directory would not be
+    read once the deploy repo is back.
+    """
+
+    def __init__(
+        self, *, config_dir: Path, crud: GitCrud | None, gitops: GitopsSettings | None = None
+    ) -> None:
         self._crud = crud
         self._path = config_dir / PLAIN_FILE
+        self._detached = (
+            crud is None and gitops is not None and gitops.enabled and bool(gitops.local_path)
+        )
+        self._pushes = gitops is None or gitops.push
 
     def get(self) -> frozenset[IngestListener]:
         """The stored listeners, none while nothing is stored.
 
         Raises:
             UnreadableListenersError: The doc holds something other than a list of listeners.
+            GitopsUnavailableError: The deploy repo was not cloned at startup.
         """
-        return _listeners(self._doc())
+        doc = self._doc()
+        return frozenset() if doc is None else _listeners(doc)
 
     def require(
         self, listeners: Iterable[IngestListener], *, actor: str = ENGINE_ACTOR
@@ -75,11 +94,52 @@ class TokenListenerStore:
         Raises:
             UnreadableListenersError: The stored doc cannot be read, so it is not rewritten.
             ConcurrencyConflictError: The deploy repo kept moving under the write.
+            GitopsUnavailableError: The deploy repo is unreachable or refused the push.
         """
         added = self._write(actor=actor, add=frozenset(listeners), remove=frozenset())
         if added:
             logger.info("ingest listeners now need a token", listeners=sorted(added))
         return added
+
+    def hold(self, listeners: Iterable[IngestListener]) -> None:
+        """Close *listeners* and confirm it, before a write takes a credential off them.
+
+        Raises:
+            ListenersNotStoredError: The list does not hold them, so the caller changes nothing.
+        """
+        from dfe_engine.gitcrud.engine import ConcurrencyConflictError
+        from dfe_engine.gitops.repo import GitopsRemoteError
+
+        wanted = frozenset(listeners)
+        if not wanted:
+            return
+        try:
+            self.require(wanted)
+            self._confirm(wanted)
+        except (
+            ConcurrencyConflictError,
+            GitopsRemoteError,
+            OSError,
+            UnreadableListenersError,
+            YAMLError,
+        ) as exc:
+            raise ListenersNotStoredError(str(exc)) from exc
+
+    def _confirm(self, wanted: frozenset[IngestListener]) -> None:
+        """Ask the remote deploy repo for *wanted*.
+
+        A push that failed leaves its commit in this clone, where it reads as stored
+        while the remote cannot be reached.
+
+        Raises:
+            ListenersNotStoredError: The remote does not hold them.
+        """
+        crud = self._crud
+        if crud is None or not self._pushes or not crud.repo.has_remote:
+            return
+        doc = crud.get_remote(CLASS, NAME)
+        if not doc or not wanted <= _listeners(doc):
+            raise ListenersNotStoredError("the remote deploy repo does not hold them")
 
     def release(
         self, listeners: Iterable[IngestListener], *, actor: str
@@ -99,19 +159,22 @@ class TokenListenerStore:
         """
         return self._write(actor=actor, add=frozenset(), remove=frozenset(listeners))
 
-    def _doc(self) -> object:
-        """The stored doc, an empty mapping when there is none."""
+    def _doc(self) -> object | None:
+        """The stored doc, None when there is none."""
         # Imported here: gitcrud loads settings, which loads the orgs package.
         from dfe_engine.gitcrud.engine import ResourceNotFoundError
+        from dfe_engine.gitops.repo import GitopsUnavailableError
 
+        if self._detached:
+            raise GitopsUnavailableError("the deploy repo was not cloned at startup")
         try:
             if self._crud is not None:
                 return self._crud.get(cls_name=CLASS, name=NAME)
             if not (self._path.is_file()):
-                return {}
+                return None
             return yaml_load(source=self._path) or {}
         except ResourceNotFoundError:
-            return {}
+            return None
         except YAMLError as exc:
             raise UnreadableListenersError(f"The ingest-listeners doc is not YAML: {exc}") from exc
 
@@ -143,6 +206,7 @@ class TokenListenerStore:
         """As :meth:`_write`, conditional on the head read, so no replica's write is lost."""
         from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
         from dfe_engine.gitcrud.engine import ConcurrencyConflictError
+        from dfe_engine.gitops.repo import GitopsRemoteError, GitopsUnavailableError
 
         summary = "require a token" if add else "open a listener"
         message = build_message(
@@ -170,6 +234,11 @@ class TokenListenerStore:
                     raise
                 attempt += 1
                 continue
+            except GitopsUnavailableError:
+                raise
+            except GitopsRemoteError as exc:
+                # A refused push answers as an unreachable forge does: nothing was stored.
+                raise GitopsUnavailableError(str(exc)) from exc
             return held ^ wanted
 
 
@@ -181,7 +250,7 @@ def _listeners(doc: object) -> frozenset[IngestListener]:
     """
     if not (isinstance(doc, dict)):
         raise UnreadableListenersError(f"The ingest-listeners doc is {doc!r}, not a mapping")
-    stored = doc.get(KEY, [])
+    stored = doc.get(KEY)
     if not (isinstance(stored, list)) or any(name not in BEARER_LISTENERS for name in stored):
         raise UnreadableListenersError(
             f"The ingest-listeners doc's {KEY} is {stored!r}, not listener names"
