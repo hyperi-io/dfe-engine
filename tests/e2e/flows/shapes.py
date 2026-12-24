@@ -199,15 +199,16 @@ class FlowShape:
     ) -> str | None:
         """The refusal the API must give on *transport* here, or None when it must save.
 
-        Four refusals reach the same save, and three of them are the deployment's
+        Five refusals reach the same save, and four of them are the deployment's
         rather than the fixture's. A deployment binds its stages to ONE transport,
         so a source on the other is refused whatever the shape is. A tier that
         deploys no app to run this shape's origin refuses it on either transport.
-        And a target that cannot configure a one-per-source app refuses a shape
-        needing one, which is why a fetcher or transform shape is refused on
-        Compose rather than written and never run. All three are read off the
-        deployment at run time, never declared per fixture. What an app in this
-        shape's flow cannot carry is the fixture's own.
+        The direct transport carries the receiver to loader path alone, so a shape
+        needing a one-per-source app is refused on it. And a target that cannot
+        configure such an app refuses the shape too, which is why a fetcher or
+        transform shape is refused on Compose rather than written and never run.
+        All four are read off the deployment at run time, never declared per
+        fixture. What an app in this shape's flow cannot carry is the fixture's own.
 
         Args:
             transport: The source transport the case is running.
@@ -224,8 +225,11 @@ class FlowShape:
         needed = ORIGIN_APPS.get(self.origin)
         if needed is not None and needed not in offered:
             return f"does not deploy {needed}"
-        if not applies_routing and self.per_config_apps(per_config):
-            return "would be saved and never run"
+        if self.per_config_apps(per_config):
+            if transport == "direct":
+                return "Sources that need a per-source app"
+            if not applies_routing:
+                return "would be saved and never run"
         return self.refused.get(transport)
 
 

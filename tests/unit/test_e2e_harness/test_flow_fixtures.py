@@ -23,6 +23,7 @@ import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import get_args
 
 import httpx
 import pytest
@@ -30,8 +31,9 @@ import yaml
 
 from dfe_engine.appmgmt import catalogue
 from dfe_engine.settings import DFESettings
-from dfe_engine.source.flow import FlowError, resolve_flow
+from dfe_engine.source.flow import FlowError, resolve_flow, runs_per_source_apps
 from dfe_engine.source.models import Source
+from dfe_engine.transport import SourceTransport
 from tests.e2e.flows import shapes, test_flows
 from tests.e2e.flows.conftest import (
     FlowEngine,
@@ -223,11 +225,12 @@ class TestTheTransportRule:
             assert plain.refusal(transport, (transport,), EVERY_APP) is None
 
     def test_the_catalogue_shape_runs_wherever_the_elastic_transform_does(self) -> None:
-        # Every catalogue entry runs dfe-transform-elastic, so the shape can only run where it can.
+        # Every catalogue entry runs a dfe-transform-elastic of its own.
         elastic = catalogue.APP_CATALOGUE["dfe-transform-elastic"]
         entry = next(s for s in shapes.load_shapes() if s.name == "catalogue")
-        for transport in shapes.transports_for("both"):
-            assert (entry.skip_reason(transport) is None) is elastic.carries(transport)
+        for transport in get_args(SourceTransport):
+            runs = elastic.carries(transport) and runs_per_source_apps(transport)
+            assert (entry.skip_reason(transport) is None) is runs
 
 
 class TestAnAppTheDeploymentDoesNotDeploy:
@@ -284,9 +287,14 @@ class TestAnAppTheDeploymentDoesNotDeploy:
         assert declared == "asks for the direct transport"
 
 
-class TestATargetThatCannotConfigureAPerSourceApp:
-    """Compose runs ONE of each app and creates none at run time, so a shape that
-    needs its own instance is refused rather than stored and never run."""
+class TestADeploymentThatCannotRunAPerSourceApp:
+    """Compose creates no app at run time and the direct transport carries none, so
+    a shape that needs its own instance is refused rather than stored and never run."""
+
+    REFUSED = {
+        "bus": "would be saved and never run",
+        "direct": "Sources that need a per-source app",
+    }
 
     def _needing(self) -> list[shapes.FlowShape]:
         return [s for s in shapes.load_shapes() if s.per_config_apps(PER_CONFIG)]
@@ -303,7 +311,7 @@ class TestATargetThatCannotConfigureAPerSourceApp:
                 declared = shape.refusal(
                     transport, (transport,), EVERY_APP, PER_CONFIG, applies_routing=False
                 )
-                assert declared == "would be saved and never run", f"{shape.name}: {declared}"
+                assert declared == self.REFUSED[transport], f"{shape.name}: {declared}"
 
     def test_a_shape_needing_none_is_untouched(self) -> None:
         for shape in shapes.load_shapes():
@@ -314,30 +322,33 @@ class TestATargetThatCannotConfigureAPerSourceApp:
                     transport, (transport,), EVERY_APP, PER_CONFIG, applies_routing=False
                 ) == shape.refusal(transport, (transport,), EVERY_APP), shape.name
 
-    def test_a_target_that_applies_routing_refuses_none_of_them(self) -> None:
+    @pytest.mark.parametrize(
+        ("transport", "refused"), [("bus", None), ("direct", REFUSED["direct"])]
+    )
+    def test_a_target_that_applies_routing_refuses_them_on_direct_alone(
+        self, refused: str | None, transport: str
+    ) -> None:
         for shape in self._needing():
-            for transport in shapes.transports_for("both"):
-                if shape.skip_reason(transport):
-                    continue
-                assert (
-                    shape.refusal(
-                        transport, (transport,), EVERY_APP, PER_CONFIG, applies_routing=True
-                    )
-                    is None
-                ), shape.name
+            declared = shape.refusal(
+                transport, (transport,), EVERY_APP, PER_CONFIG, applies_routing=True
+            )
+            assert declared == refused, shape.name
 
-    def test_the_declared_substring_is_the_engine_refusal(self) -> None:
+    @pytest.mark.parametrize("transport", ["bus", "direct"])
+    def test_the_declared_substring_is_the_engine_refusal(self, transport: str) -> None:
         # The live case asserts this substring against the engine's own 422, so a
         # reworded refusal has to fail here rather than on a deployment.
         shape = next(s for s in shapes.load_shapes() if s.name == "fetcher-plain")
-        declared = str(shape.refusal("bus", ("bus",), EVERY_APP, PER_CONFIG, applies_routing=False))
+        declared = str(
+            shape.refusal(transport, (transport,), EVERY_APP, PER_CONFIG, applies_routing=False)
+        )
 
         with pytest.raises(FlowError, match=re.escape(declared)):
             resolve_flow(
                 Source.model_validate({"source": "okta", "fetcher": {"source_type": "okta"}}),
                 DFESettings(
                     env="dev",
-                    transport={"default": "bus"},
+                    transport={"default": transport},
                     deployment={"profile": "docker-single", "target": "docker"},
                 ),
             )
