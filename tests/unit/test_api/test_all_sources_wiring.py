@@ -14,13 +14,17 @@ A unit test has no ClickHouse: the conftest guard refuses the admin client, so a
 import socket
 import time
 from collections.abc import Callable
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from scalo.crypto import CryptoProfile, server_ssl_context
 
 from dfe_engine.api.app import create_app
 from dfe_engine.api.deps import _registries
 from dfe_engine.settings import DFESettings, HyperDXSettings
+from tests.support.refusing_api import refusing_api
+from tests.support.tls import mint_pki
 
 GUARD_REFUSAL = "unit tests do not reconcile against a ClickHouse (conftest guard)"
 NOT_REBUILT = "all_sources not rebuilt"
@@ -124,3 +128,23 @@ class TestLifespan:
 
         # Startup finished with HyperDX down, and shutdown stopped the retry.
         assert (started, registration.task.cancelled()) == (True, True)
+
+    def test_calls_a_hyperdx_whose_certificate_the_ca_cert_signed(
+        self, api_settings: DFESettings, tmp_path: Path
+    ):
+        pki = mint_pki(tmp_path)
+        tls = server_ssl_context(
+            CryptoProfile.CNSA2, cert_file=str(pki.server_cert), key_file=str(pki.server_key)
+        )
+        try:
+            with refusing_api(403, {}, tls=tls) as hyperdx:
+                api_settings.hyperdx = HyperDXSettings(
+                    base_url=hyperdx.base_url, ca_cert=str(pki.ca_file), enabled=True
+                )
+                application = create_app(settings=api_settings)
+                with TestClient(application, raise_server_exceptions=False):
+                    reached = _wait_for(condition=lambda: bool(hyperdx.paths))
+        finally:
+            _registries.clear()
+
+        assert reached
