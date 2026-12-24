@@ -147,10 +147,9 @@ class Sources(Seed):
             return
         from dfe_engine.kafka.topics import (
             build_admin,
-            deployment_topic_config,
+            deployment_topic_specs,
             ensure_topics,
             source_replication_factor,
-            source_topic_specs,
             topics_managed,
         )
 
@@ -159,11 +158,10 @@ class Sources(Seed):
         source = self._require_source_registry().get_source(name)
         try:
             admin = build_admin(settings=settings)
-            specs = source_topic_specs(
+            specs = deployment_topic_specs(
                 source,
-                partitions=settings.kafka.topic_partitions,
+                settings,
                 replication_factor=source_replication_factor(settings, admin=admin),
-                config=deployment_topic_config(settings),
                 version_id=source.deployed_version,
             )
             outcome = ensure_topics(specs, admin=admin, settings=settings)

@@ -38,9 +38,8 @@ The phase sits inside the API lifespan, ahead of readiness
    apply what is additive.
 6. Record every applied object: its kind, the dfe-schemas release, the engine
    release, the checksum, the statement and the action.
-7. Create the topics, create-only, skipping with a logged notice where the
-   deployment has no bus.
-8. Release the lease and report.
+7. Release the lease.
+8. Create the topics, create-only, retrying an unreachable broker for the same window as ClickHouse. A deployment with no bus skips them with a logged notice.
 
 `schema_migrations` and `schema_lock` are manifest objects like any other and the
 manifest declares them first, so the same pass creates them before it records
@@ -85,6 +84,8 @@ leaves the pod UP and NotReady with the cause on `GET /api/v1/system/schema`, so
 an operator reads it off the API rather than off a crash loop. `/livez` is never
 consulted -- the pod is not restarted out from under whoever is reading it.
 
+A bootstrap topic missing from the broker fails the pass too: with no landing topic the receiver answers 503, and with no dead-letter topic a dead letter is discarded. The engine runs the pass again in the background until the broker has every one.
+
 ## The overlay
 
 A deployment's schema tree is additive. It may declare objects the core does
@@ -110,12 +111,12 @@ The table lists the environment variables, their defaults and what each does.
 | `DFE_ENGINE_SCHEMAS_OVERLAY_DIR` | unset | The deployment's additive overlay tree |
 
 - `..._BOOTSTRAP_TABLES`: off reports the schema state as unknown and gates nothing.
-- `..._BOOTSTRAP_WAIT_SECONDS`: how long to keep retrying an unreachable ClickHouse before reporting the pass failed.
+- `..._BOOTSTRAP_WAIT_SECONDS`: how long to keep retrying an unreachable ClickHouse, and then an unreachable broker, before reporting the pass failed.
 - `..._DDL_MAX_QUERY_SIZE`: a statement over ClickHouse's 256 KiB default, such as a wide Elastic meta schema's table, is sent with its size plus 4 KiB. The manifest apply and a source deploy both do this. One that would need more is refused before it is sent. A caller's SQL never gets the setting.
 - `..._PLATFORM`: `auto` probes the server, then reads the hostname. `cloud` or `self_hosted` pins it, for a server the probe reads wrongly. Anything else refuses to start.
 - `..._KAFKA_BOOTSTRAP_TOPICS`: create-only.
 - `..._KAFKA_TIERED_STORAGE`: the brokers tier to object storage so the landing topic is created with `remote.storage.enable`. Off leaves the key unset rather than false, which is what a broker-level setting needs.
-- `..._TOPIC_MAX_MESSAGE_BYTES`: covers this set and each source's `_land` and `_load`. Set it to the deployment's message size: a managed broker capped below the manifest's refuses the create, and the dead-letter set then holds the engine NotReady.
+- `..._TOPIC_MAX_MESSAGE_BYTES`: covers this set and each source's `_land` and `_load`. Set it to the deployment's message size: a managed broker capped below the manifest's refuses the create, which holds the engine NotReady.
 
 The two bootstrap dials are separate rather than one: they fail for different
 reasons, and a deployment with an external broker wants one off and the other on.

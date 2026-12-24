@@ -26,6 +26,7 @@ from common.hunt_files import write_hunt, write_rule
 
 from dfe_engine.hunts.ch_coordinator import ChCoordinator, Lease
 from dfe_engine.hunts.hunt_spec import HuntSpec
+from dfe_engine.hunts.rule_condition import MAX_WHERE_BYTES
 from dfe_engine.hunts.run_status import read_run_status
 from dfe_engine.hunts.runner import HuntRunner
 from dfe_engine.hunts.schedule import current_fire
@@ -186,3 +187,26 @@ def test_a_fire_a_peer_finishes_mid_tick_is_not_run_again(ch_client, dfe_db, tmp
         parameters={"h": hunt},
     ).result_rows[0][0]
     assert detections == 3
+
+
+def test_a_rule_as_long_as_a_save_allows_runs(ch_client, dfe_db, tmp_path):
+    """A rule from a pasted list of addresses reaches ClickHouse inside its query size limit."""
+    hunt = f"long_{uuid.uuid4().hex[:8]}"
+    org = f"org-{uuid.uuid4().hex[:8]}"
+    held = "_org_id IN ('"
+    where = f"{held}{org}', '" + "x" * (MAX_WHERE_BYTES - len(held) - len(org) - 6) + "')"
+    assert len(where) == MAX_WHERE_BYTES
+    write_rule(tmp_path / "rules", f"{hunt}_rule", where)
+    write_hunt(tmp_path / "hunts", hunt, f"{hunt}_rule", dfe_db, customers=[org])
+    specs = load_specs(tmp_path / "hunts", rules_dir=tmp_path / "rules")
+    now = current_fire(hunt, 60, int(time.time())) + 1
+    ch_client.command(
+        f"INSERT INTO `{dfe_db}`.`main` (_timestamp_load, _timestamp, _org_id) "
+        f"SELECT toDateTime64({now} - 2, 3), toDateTime64({now} - 2, 3), '{org}'"
+    )
+    coord = _coord(ch_client, dfe_db)
+    coord.ensure_schema()
+
+    assert HuntRunner(coord, HuntWorker(ch_client, coord), specs, cap=8).tick(now) == 1
+
+    assert read_run_status(ch_client, dfe_db, [hunt], now=now)[hunt].last_run_rows == 1

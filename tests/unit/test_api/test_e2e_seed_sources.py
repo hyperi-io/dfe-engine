@@ -178,11 +178,10 @@ def test_a_seeded_source_gets_its_topics_where_the_deployment_manages_them(regis
     monkeypatch.setattr(topics, "topics_managed", lambda _settings: True)
     monkeypatch.setattr(topics, "build_admin", lambda **_kw: "admin")
     monkeypatch.setattr(topics, "source_replication_factor", lambda *_a, **_kw: 1)
-    monkeypatch.setattr(topics, "deployment_topic_config", lambda _settings: {})
     monkeypatch.setattr(
         topics,
-        "source_topic_specs",
-        lambda source, **_kw: [f"{source.source}_land", f"{source.source}_load"],
+        "deployment_topic_specs",
+        lambda source, _settings, **_kw: [f"{source.source}_land", f"{source.source}_load"],
     )
     monkeypatch.setattr(
         topics,
@@ -190,7 +189,6 @@ def test_a_seeded_source_gets_its_topics_where_the_deployment_manages_them(regis
         lambda specs, **_kw: asked.append(("ensure", list(specs))) or Mock(failed=[]),
     )
     settings = Mock()
-    settings.kafka.topic_partitions = 1
     seeder = Sources(
         account_store=Mock(),
         group_store=Mock(),

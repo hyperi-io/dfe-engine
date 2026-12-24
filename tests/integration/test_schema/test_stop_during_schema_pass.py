@@ -49,7 +49,8 @@ def lease(ch_client):
 def _daemon_env(tmp_path, ch_params, database: str) -> dict[str, str]:
     env = dict(os.environ)
     # No env file and no ~/.env reach the child, so a developer's stack stays out of it.
-    for name in ("DFE_ENGINE_ENV_FILE", "DOTENV_CASCADE", "PYTEST_ADDOPTS"):
+    # Without the CI variables it logs as a deployment does, on the sink flush() drains.
+    for name in ("DFE_ENGINE_ENV_FILE", "DOTENV_CASCADE", "PYTEST_ADDOPTS", "CI", "GITHUB_ACTIONS"):
         env.pop(name, None)
     env.update(
         {

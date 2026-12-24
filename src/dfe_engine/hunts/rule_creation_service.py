@@ -74,6 +74,7 @@ from .hdx_sanitizer import (
 from .hunt_target_check import missing_columns
 from .rule_condition import (
     MAX_CONDITION_SQL_BYTES,
+    MAX_WHERE_BYTES,
     ORDERINGS,
     RuleCondition,
     RuleConditionError,
@@ -662,9 +663,19 @@ class RuleCreationService:
             where: The rule's detection WHERE.
 
         Returns:
-            The refusal, or an empty list when the condition calls nothing outside the
-            row and reads no other table.
+            The refusal, or an empty list when the condition fits the runner's query,
+            calls nothing outside the row and reads no other table.
         """
+        size = len(where.encode())
+        if size > MAX_WHERE_BYTES:
+            return [
+                SqlValidationError(
+                    message=(
+                        f"the condition is {size} bytes, and a hunt can run at most {MAX_WHERE_BYTES}"
+                    ),
+                    suggestion="Shorten the list, or split it across several rules in one hunt.",
+                )
+            ]
         offbox = refuse_offbox_calls(where)
         if offbox is not None:
             return [SqlValidationError(message=offbox, suggestion=_OFFBOX_FIX)]

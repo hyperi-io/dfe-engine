@@ -35,7 +35,8 @@ On the local tier a test shares the run's one ClickHouse, which scalo's
 ``own_clickhouse``. Containers this suite starts itself are named
 `dfe-engine-test-integration-<test>-<pid>-clickhouse`, or
 `dfe-engine-test-integration-clickhouse` for the shared DFE_TEST_KEEP one, and carry `io.hyperi.test.*` labels naming the suite, the repo,
-the service and the owning pid. To sweep whatever a killed run left behind:
+the service and the owning process. The next run removes what a killed run on the same
+host left behind. To remove it all now, the kept one and any live run's included:
 
   docker rm -f -v $(docker ps -aq --filter label=io.hyperi.test.suite=dfe-engine-integration)
 
@@ -71,6 +72,8 @@ from typing import Any, NoReturn
 
 import pytest
 from scalo.deployment.test_support.images import mirror_image
+from scalo.deployment.test_support.shared_service import Suite
+from scalo.deployment.test_support.shared_service import labels as owned_labels
 
 from tests.support.accounts import session_token
 from tests.support.clickhouse_cleanup import drop_database_and_policies
@@ -290,24 +293,23 @@ def _docker_prefix(spec: str) -> list[str]:
 #   dfe-engine-test-integration-<test>-clickhouse   throwaway, one per test
 #   dfe-engine-test-integration-clickhouse          the DFE_TEST_KEEP instance
 #
-# The labels answer the questions the name cannot. `owner-pid` is the one that
-# matters for a leftover: `ps -p <pid>` says whether that run is still going or
-# whether this is rubbish someone can remove.
+# The labels name the owning process, its host and a lease. scalo's sweep reads them before
+# it creates a container, and removes one whose owner has gone.
 _SUITE_LABEL = "io.hyperi.test.suite=dfe-engine-integration"
+_ROOT = Path(__file__).resolve().parents[2]
+_SUITE = Suite(repo="dfe-engine", project_dir=_ROOT, run_dir=_ROOT / ".tmp", log_dir=_ROOT / ".tmp")
 
 
-def _container_labels(service: str) -> list[str]:
-    """`docker run` label arguments for a container this suite starts."""
-    return [
-        "--label",
-        _SUITE_LABEL,
-        "--label",
-        "io.hyperi.test.repo=dfe-engine",
-        "--label",
-        f"io.hyperi.test.service={service}",
-        "--label",
-        f"io.hyperi.test.owner-pid={os.getpid()}",
-    ]
+def _container_labels(service: str, *, keep: bool = False) -> list[str]:
+    """`docker run` label arguments for a container this suite starts.
+
+    A ``keep`` container outlives its run, so it names no owner and the sweep leaves it.
+    """
+    labels = owned_labels(_SUITE, service, os.getpid())
+    if keep:
+        named = ("suite", "repo", "service")
+        labels = {key: labels[key] for key in labels if key.rpartition(".")[2] in named}
+    return [arg for key, value in labels.items() for arg in ("--label", f"{key}={value}")]
 
 
 def _container_name(test: str | None, service: str) -> str:
@@ -451,7 +453,7 @@ def _spin_ch_on_docker(spec: str, *, keep: bool, test: str, keeper: bool = True)
         "-d",
         "--name",
         name,
-        *_container_labels(service),
+        *_container_labels(service, keep=keep),
         "-p",
         "0:8123",
         "-e",

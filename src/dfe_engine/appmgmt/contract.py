@@ -418,19 +418,18 @@ def _merged(node: dict, root: dict) -> dict:
 
 
 def _type_of(node: dict, root: dict) -> str:
-    """The type to render, with the null half of an optional dropped."""
+    """The type to render, with the null half of an optional dropped.
+
+    An option taking a mapping or a name reads as the mapping, because the console's
+    box for one takes both and its line of text takes the name alone.
+    """
     declared = node.get("type")
     if isinstance(declared, str):
         return declared
     if isinstance(declared, list):
         return next((str(t) for t in declared if t != "null"), "null")
-    for keyword in ("anyOf", "oneOf"):
-        for branch in node.get(keyword) or ():
-            resolved = _deref(branch, root)
-            if resolved.get("type") and resolved["type"] != "null":
-                declared = resolved["type"]
-                return declared if isinstance(declared, str) else str(declared[0])
-    return ""
+    types = _types_of(node, root)
+    return "object" if "object" in types else next(iter(types), "")
 
 
 def _types_of(node: dict, root: dict) -> tuple[str, ...]:

@@ -60,12 +60,12 @@ HOLDING_BLOCKS = [
 # What each app's contract flattens to. Asserted exactly: these move only when an
 # app changes its own config or the flattener changes what it counts as an option.
 LEAF_COUNTS = {
-    "dfe-receiver": 432,
-    "dfe-loader": 228,
-    "dfe-archiver": 133,
-    "dfe-fetcher": 367,
-    "dfe-transform-vrl": 117,
-    "dfe-transform-vector": 143,
+    "dfe-receiver": 411,
+    "dfe-loader": 212,
+    "dfe-archiver": 116,
+    "dfe-fetcher": 400,
+    "dfe-transform-vrl": 97,
+    "dfe-transform-vector": 123,
 }
 
 APPS = sorted(LEAF_COUNTS)
@@ -222,6 +222,36 @@ class TestFlattening:
         # The schema calls protocol a plain string. Only the catalogue says native
         # is refused at startup.
         assert by_path["config.clickhouse.protocol"].enum == ["native", "http"]
+
+    @pytest.mark.parametrize(
+        ("held", "shown"),
+        [
+            ([{"type": "string", "enum": ["public-rest"]}, {"$ref": "#/$defs/Spelt"}], "object"),
+            ([{"type": "string"}, {"type": "array"}], "string"),
+        ],
+        ids=["a-name-or-a-mapping", "a-string-or-a-list"],
+    )
+    def test_an_optional_choice_of_types_shows_a_type(self, held, shown):
+        """The console renders an option with no type as one line of text."""
+        schema = {
+            "type": "object",
+            "properties": {"exception": {"anyOf": [{"$ref": "#/$defs/Held"}, {"type": "null"}]}},
+            "$defs": {
+                "Held": {"anyOf": held},
+                "Spelt": {"type": "object", "properties": {"name": {"type": "string"}}},
+            },
+        }
+        found = contract.AppContract(
+            service="dfe-loader",
+            available=True,
+            source=contract.ContractSource.MOUNT,
+            schema=schema,
+        )
+        (field,) = contract.resolve_config(found, {}).fields
+        (option,) = contract.declared_options(found).values()
+        assert (field.path, field.type) == ("config.exception", shown)
+        assert (option.type, option.nullable) == (shown, True)
+        assert contract.check_value(option, "public-rest") == ""
 
 
 class TestSecrets:

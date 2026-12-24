@@ -50,7 +50,7 @@ judged on every group that reads it, so that read is here as well, beside the
 consumer-group describe that says whether its transform still runs.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from confluent_kafka import ConsumerGroupTopicPartitions, KafkaError, KafkaException, TopicPartition
@@ -71,6 +71,7 @@ from dfe_engine.kafka.client_config import kafka_client_config
 from dfe_engine.source.models import (
     manifest_max_message_bytes,
     manifest_replication_factor,
+    manifest_topic_shape,
     transformed_topic,
 )
 
@@ -596,6 +597,40 @@ def deployment_topic_config(settings: DFESettings) -> dict[str, str]:
     return config
 
 
+def deployment_topic_specs(
+    source: Source,
+    settings: DFESettings,
+    *,
+    replication_factor: int,
+    version_id: str | None = None,
+) -> list[TopicSpec]:
+    """One source's topics at this deployment's partitions and configs.
+
+    The landing source's topic is in the manifest's bootstrap set too, and whichever pass
+    reaches the broker first creates it. So it asks for at least the manifest's partitions,
+    and takes the manifest's value for each config no dial sets.
+    """
+    specs = source_topic_specs(
+        source,
+        partitions=settings.kafka.topic_partitions,
+        replication_factor=replication_factor,
+        config=deployment_topic_config(settings),
+        version_id=version_id,
+    )
+    shaped: list[TopicSpec] = []
+    for spec in specs:
+        declared = manifest_topic_shape(spec.name, tiered_storage=settings.kafka.tiered_storage)
+        if declared is not None:
+            partitions, config = declared
+            spec = replace(
+                spec,
+                partitions=max(spec.partitions, partitions),
+                config={**config, **spec.config},
+            )
+        shaped.append(spec)
+    return shaped
+
+
 def specs_for_sources(
     sources: list[Source],
     settings: DFESettings,
@@ -613,17 +648,11 @@ def specs_for_sources(
     """
     if not sources:
         return [], {}
-    config = deployment_topic_config(settings)
     replication_factor = source_replication_factor(settings, admin=admin)
     specs: list[TopicSpec] = []
     owners: dict[str, str] = {}
     for source in sources:
-        for spec in source_topic_specs(
-            source,
-            partitions=settings.kafka.topic_partitions,
-            replication_factor=replication_factor,
-            config=config,
-        ):
+        for spec in deployment_topic_specs(source, settings, replication_factor=replication_factor):
             if not spec.name or spec.name in owners:
                 continue
             owners[spec.name] = source.source
