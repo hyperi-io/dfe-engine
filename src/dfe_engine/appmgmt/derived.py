@@ -88,12 +88,16 @@ class DerivedChange:
         return f"{self.app.service}/{self.app.instance}: {self.summary}"
 
 
+def _moved_instances(changes: Sequence[DerivedChange]) -> set[str]:
+    """The sources the plan takes off one app and puts on another."""
+    removed = {change.app.instance for change in changes if change.action == "remove"}
+    written = {change.app.instance for change in changes if change.action in ("deploy", "sync")}
+    return removed & written
+
+
 def moves_an_instance(changes: Sequence[DerivedChange]) -> bool:
     """Whether the plan takes a source off one app and puts it on another."""
-    removed = {change.app.instance for change in changes if change.action == "remove"}
-    return any(
-        change.action in ("deploy", "sync") and change.app.instance in removed for change in changes
-    )
+    return bool(_moved_instances(changes))
 
 
 def one_commit(
@@ -201,6 +205,7 @@ def reconcile(
     """
     done: list[str] = []
     changes = plan(gc, registry, settings, tenancy=tenancy)
+    moved = _moved_instances(changes)
     with one_commit(gc, changes, actor):
         for change in changes:
             message = _message(change.app, change.summary, actor)
@@ -215,7 +220,7 @@ def reconcile(
                 try:
                     gc.put(instances.HELMVARS_CLASS, name, doc, actor, message=message)
                 except appconfig.SharedInstanceConflictError as exc:
-                    if moves_an_instance(changes):
+                    if change.app.instance in moved:
                         # Skipping it would commit the removal without its replacement.
                         raise
                     # The deploy repo kept the overlay, so the shared container runs as it did.

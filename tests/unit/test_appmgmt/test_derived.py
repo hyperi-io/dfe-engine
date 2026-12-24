@@ -456,25 +456,43 @@ class TestAMoveTheSharedContainerRefuses:
         yield settings
         appconfig.judge_writes_by(None)
 
-    def test_nothing_lands_and_the_refused_instance_is_named(self, crud, compose):
+    @pytest.fixture
+    def clashing(self, crud, compose):
+        """A running fetcher for crates-b, and crates-a, which can't share its container."""
         running = instances.instance_of(FETCHER, "crates-b")
         doc = instances.initial_overlay(running)
         set_path(doc, "config.sources.crates_io.topic", "crates-b")
         _put(crud, running, doc)
         appconfig.render(crud, compose)
+        return [_fetcher_source("crates-b"), _fetcher_source("crates-a")]
+
+    def test_nothing_lands_and_the_refused_instance_is_named(self, crud, compose, clashing):
+        # crates-a has dropped its transform, so its fetcher replaces this one.
         left = instances.instance_of(VRL, "crates-a")
         _put(crud, left, instances.initial_overlay(left))
-        # crates-a has dropped its transform and clashes with the running fetcher.
-        sources = _Registry([_fetcher_source("crates-b"), _fetcher_source("crates-a")])
         head = crud.head_revision()
 
         with pytest.raises(
             appconfig.SharedInstanceConflictError, match="source 'crates-a' cannot share"
         ):
-            _reconcile(crud, sources, compose)
+            _reconcile(crud, _Registry(clashing), compose)
 
         assert left.overlay_name in crud.list(instances.HELMVARS_CLASS)
         assert crud.head_revision() == head
+
+    def test_a_move_lands_when_the_refused_instance_is_another_source(
+        self, crud, compose, clashing
+    ):
+        left = instances.instance_of(VRL, "filebeat")
+        _put(crud, left, instances.initial_overlay(left))
+        moving = _receiver_source(transform={"engine": "vector"})
+
+        _reconcile(crud, _Registry([*clashing, moving]), compose)
+
+        written = crud.list(instances.HELMVARS_CLASS)
+        assert left.overlay_name not in written
+        assert instances.instance_of("dfe-transform-vector", "filebeat").overlay_name in written
+        assert instances.instance_of(FETCHER, "crates-a").overlay_name not in written
 
 
 class _CountingRegistry(_Registry):
