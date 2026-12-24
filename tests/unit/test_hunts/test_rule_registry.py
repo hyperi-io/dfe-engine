@@ -3,7 +3,8 @@
 import pytest
 
 from dfe_engine.hunts.rule_model import Rule
-from dfe_engine.hunts.rule_registry import RuleNotFoundError, RuleRegistry
+from dfe_engine.hunts.rule_registry import RuleNotFoundError, RuleRegistry, may_store
+from dfe_engine.yaml_utils import yaml_dump_string, yaml_load_string
 
 
 def test_rule_yaml_omits_file_name(tmp_path):
@@ -53,3 +54,60 @@ def test_saving_a_name_outside_the_rules_dir_is_refused_and_writes_nothing(tmp_p
     finally:
         reg.close()
     assert not (tmp_path / "escaped.yaml").exists()
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        "a = 1",
+        "(host = 'web 1') AND match(msg, 'a\\.b')",
+        "msg = 'x: y # z'",
+        "`_json`.a = 'b'",
+        "'a' = b",
+        "msg = 'caf\u00e9'",
+        "msg = 'tab\there'",
+        "msg = 'line\nbreak'",
+        'msg = "quoted"',
+        "%a",
+        "msg = '" + "word " * 60 + "'",
+    ],
+)
+def test_a_rule_file_may_store_the_condition_it_was_written_with(where):
+    assert may_store(yaml_dump_string({"display_name": "x", "where_clause": where}), where)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "where_clause: (host = 'web 1')\n  AND match(msg, 'a\\.b')\n",
+        "where_clause: >-\n  (host = 'web 1') AND\n  match(msg, 'a\\.b')\n",
+        "where_clause: |-\n  (host = 'web 1') AND match(msg, 'a\\.b')\n",
+        "where_clause: \"(host = 'web\\x201') AND match(msg, 'a\\\\.b')\"\n",
+        "where_clause:\n  (host = 'web 1') AND match(msg, 'a\\.b')\n",
+        "x: &w (host = 'web 1') AND match(msg, 'a\\.b')\nwhere_clause: *w\n",
+        "{where_clause: \"(host = 'web\\x201') AND match(msg, 'a\\\\.b')\"}\n",
+        "where_clause: # why\n  \"(host = 'web\\x201') AND match(msg, 'a\\\\.b')\"\n",
+        'description: "a\nwhere_clause: b"\n'
+        "where_clause: \"(host = 'web\\x201') AND match(msg, 'a\\\\.b')\"\n",
+    ],
+    ids=[
+        "folded",
+        "folded block",
+        "block",
+        "double-quoted",
+        "next line",
+        "alias",
+        "flow",
+        "comment first",
+        "named in a description",
+    ],
+)
+def test_a_rule_file_written_by_hand_may_store_it_too(text):
+    where = "(host = 'web 1') AND match(msg, 'a\\.b')"
+
+    assert yaml_load_string(text)["where_clause"] == where
+    assert may_store(text, where)
+
+
+def test_a_rule_file_with_another_condition_may_not_store_it():
+    assert not may_store("display_name: x\nwhere_clause: a = 2\n", "a = 3")

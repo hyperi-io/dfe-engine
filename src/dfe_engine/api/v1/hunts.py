@@ -69,7 +69,7 @@ from dfe_engine.hunts.hunt_config_registry import (
 from dfe_engine.hunts.hunt_target_check import DETECTION_TABLE
 from dfe_engine.hunts.rule_compiler import RuleTables, detection_clause, rule_tables
 from dfe_engine.hunts.rule_creation_service import CostEstimate, service_from_settings
-from dfe_engine.hunts.rule_names import RuleNameError, missing_rules, rule_file
+from dfe_engine.hunts.rule_names import RuleNameError, missing_rules, rule_entries, rule_file
 from dfe_engine.hunts.rule_registry import RuleNotFoundError
 from dfe_engine.hunts.rule_rewriter import RuleRewriter
 from dfe_engine.hunts.run_status import (
@@ -89,21 +89,6 @@ from dfe_engine.settings import DFESettings
 from dfe_engine.yaml_utils import YAMLError, yaml_load
 
 
-def _rules_from_stored(rules: Any) -> list[dict[str, Any]]:
-    """Normalize on-disk hunt ``rules`` for ``HuntRuleEntry`` parsing."""
-    if not isinstance(rules, list):
-        return []
-    out: list[dict[str, Any]] = []
-    for entry in rules:
-        if isinstance(entry, str):
-            out.append({"rule_name": entry})
-        elif isinstance(entry, dict):
-            name = entry.get("rule_name")
-            if isinstance(name, str) and name:
-                out.append(dict(entry))
-    return out
-
-
 def _rules_to_yaml(rule_names: list[str]) -> list[dict[str, str]]:
     return [{"rule_name": name} for name in rule_names]
 
@@ -114,13 +99,13 @@ def _rules_keeping_entries(rule_names: list[str], stored: dict[str, Any]) -> lis
     The API takes rules by name only, so an edit would otherwise drop a ``source_table_name``
     or ``target_table_name`` a hunt written straight to the deploy repo gives a rule.
     """
-    held = {entry["rule_name"]: entry for entry in _rules_from_stored(stored.get("rules"))}
+    held = {entry["rule_name"]: entry for entry in rule_entries(stored.get("rules"))}
     return [held.get(name, {"rule_name": name}) for name in rule_names]
 
 
 def _held_rules(stored: dict[str, Any]) -> set[str]:
     """The rule names a stored hunt already names."""
-    return {entry["rule_name"] for entry in _rules_from_stored(stored.get("rules"))}
+    return {entry["rule_name"] for entry in rule_entries(stored.get("rules"))}
 
 
 def _refuse_new_rule_names(rules: list[str], stored: dict[str, Any]) -> None:
@@ -502,7 +487,7 @@ class HuntDetailResponse(_HuntConfigFields):
     def from_stored_config(cls, name: str, config: dict[str, Any]) -> HuntDetailResponse:
         """Build the response from a stored hunt config."""
         payload = {k: v for k, v in config.items() if k not in ("hunt_id", "name")}
-        payload["rules"] = _rules_from_stored(config.get("rules"))
+        payload["rules"] = rule_entries(config.get("rules"))
         payload["display_name"] = resolve_display_name(config, name)
         stored_ids = config.get(CUSTOMER_TENANT_IDS)
         # A hand-written entry the runner would not read is shown as absent, not a 500.

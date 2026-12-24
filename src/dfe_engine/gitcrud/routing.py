@@ -133,11 +133,15 @@ class MergedReview:
         return {"DFE-Follows-Review": str(self)}
 
 
+def branch_slug(resource: str) -> str:
+    """What a review branch's name keeps of a resource's: a dash at either end is dropped."""
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", resource).strip("-") or "resource"
+
+
 def pr_branch_name(rbac_class: str, resource: str, request_id: str) -> str:
     """``dfe/<class>/<slug>/<request-id>`` -- a safe, unique review-branch name."""
-    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", resource).strip("-") or "resource"
     rid = request_id or uuid.uuid4().hex[:8]
-    return f"dfe/{rbac_class}/{slug}/{rid}"
+    return f"dfe/{rbac_class}/{branch_slug(resource)}/{rid}"
 
 
 def branch_resource(branch: str, rbac_class: str, cls_name: str) -> str | None:
