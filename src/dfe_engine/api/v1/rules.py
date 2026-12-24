@@ -14,7 +14,7 @@ POST   /api/v1/rules/from-hyperdx -> Create a rule from the SQL a Search view ru
 import functools
 import itertools
 import re
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import replace
 from typing import Annotated, Any, Literal
 
@@ -697,14 +697,15 @@ def _create_rule_from_sql(
     sources: Any,
 ) -> RuleFromHyperdxResponse:
     """The deploy-repo and ClickHouse half of ``create_rule_from_hyperdx``, on a worker thread."""
-    base = _slugify_rule_id(body.saved_search_name)
+    bases = _rule_id_bases(body.saved_search_name)
     service, reading = _read_search_rule(body, settings, sources, measure_volume=True)
-    repeats = _repeat_test(body, reading, hunts, sources, request, user)
+    repeats, may_tell = _repeat_test(body, reading, hunts, sources, request, user)
     pending = registry.pending_creates(
-        lambda name: _id_number(name, base) is not None, lambda rule: repeats(rule, waiting=True)
+        lambda name: _id_number(name, bases) is not None, reading.parsed.where_clause, repeats
     )
     # Looked for before ClickHouse is asked, since a retry follows a create too slow for its caller.
-    repeat = _repeated_rule(registry, pending, base, repeats)
+    stored = _rules_named(registry, bases, reading.parsed.where_clause)
+    repeat = _repeated_rule(stored, pending, bases, repeats, may_tell)
     if repeat is not None:
         rule, branch = repeat
         checked = service.check_reading(reading, rule.rule_id, ask_clickhouse=False)
@@ -1025,12 +1026,15 @@ def _repeat_test(
     sources: Any,
     request: Request,
     user: CurrentUser,
-) -> Callable[..., bool]:
-    """Whether a rule is one this create would write again, given it and if it is *waiting* on review.
+) -> tuple[Callable[[Rule], bool], Callable[[Rule, PendingRule | None], bool]]:
+    """Whether a rule is one this create would write again, and whether the caller may be told of it.
 
     Only a caller ``GET /rules/{name}`` answers is told of one. A caller held to some orgs
-    is not told of a rule a hunt runs over any other org, nor of a waiting rule whose own
-    hunt main does not hold.
+    is not told of a rule a hunt runs over any other org. Whose orgs a waiting rule's own
+    hunt reads is unknown until main holds the hunt, so only the rule's author is told of it.
+
+    Returns:
+        A test of a rule, and a test of a rule and what it waits on, None when it is on main.
     """
     parsed = reading.parsed
     asked = (
@@ -1047,7 +1051,7 @@ def _repeat_test(
     readable = is_action_allowed(request, user, scopes_dict["rule_read"])
     held = held_tenant_ids(request, user, scopes_dict["rule_read"]) if readable else None
 
-    def repeats(rule: Rule, *, waiting: bool) -> bool:
+    def repeats(rule: Rule) -> bool:
         stored = (
             rule.source_db,
             rule.source_table,
@@ -1058,46 +1062,51 @@ def _repeat_test(
         )
         if not (readable and parsed.source_table and parsed.where_clause) or stored != asked:
             return False
-        if rule.name != (label or default_display_name(rule.rule_id)):
-            return False
+        return rule.name == (label or default_display_name(rule.rule_id))
+
+    def may_tell(rule: Rule, pending: PendingRule | None) -> bool:
         own = rule.hunt_name
         if held is None:
             return True
-        if waiting and own and (hunts is None or not hunts.exists(own)):
+        unseen = pending is not None and own and (hunts is None or not hunts.exists(own))
+        if unseen and pending.actor != user.user_id:
             return False
         return _runs_within(_hunts_of_rule(hunts, rule.rule_id, own), held)
 
-    return repeats
+    return repeats, may_tell
 
 
 def _repeated_rule(
-    registry: RuleReg, pending: Sequence[PendingRule], base: str, repeats: Callable[..., bool]
+    stored: Iterable[Rule],
+    pending: Sequence[PendingRule],
+    bases: Sequence[str],
+    repeats: Callable[[Rule], bool],
+    may_tell: Callable[[Rule, PendingRule | None], bool],
 ) -> tuple[Rule, str | None] | None:
-    """The rule *repeats* accepts and the review branch it waits on, or None.
+    """The rule *repeats* and *may_tell* accept and the review branch it waits on, or None.
 
-    Rules on main come before *pending*, which hold only those *repeats* accepted, and a
-    lower number comes first.
+    The *stored* rules on main come before *pending*, which hold only those *repeats*
+    accepted, and a lower number comes first.
     """
-    for rule in _rules_named(registry, base):
-        if repeats(rule, waiting=False):
+    for rule in stored:
+        if repeats(rule) and may_tell(rule, None):
             return rule, None
-    for held in sorted(pending, key=lambda rule: _id_number(rule.name, base) or 0):
-        if held.rule is not None:
+    for held in sorted(pending, key=lambda rule: _id_number(rule.name, bases) or 0):
+        if held.rule is not None and may_tell(held.rule, held):
             return held.rule, held.branch
     return None
 
 
-def _rules_named(registry: RuleReg, base: str) -> Iterator[Rule]:
-    """The rules on main with an id made from the saved-search slug *base*, lowest number first.
+def _rules_named(registry: RuleReg, bases: Sequence[str], where: str) -> Iterator[Rule]:
+    """The rules on main with the condition *where* and an id made from *bases*, lowest number first.
 
     Every stored name is looked at, since a deleted rule leaves a gap in the numbering.
     """
-    numbered = [(_id_number(name, base), name) for name in registry.names()]
+    numbered = [(_id_number(name, bases), name) for name in registry.names()]
     for _, name in sorted((number, name) for number, name in numbered if number is not None):
-        try:
-            yield registry.get(name)
-        except RuleNotFoundError, ValueError:
-            continue
+        rule = registry.get_storing(name, where)
+        if rule is not None:
+            yield rule
 
 
 def _runs_within(hunts: list[dict[str, Any]], tenant_ids: list[str]) -> bool:
@@ -1242,11 +1251,16 @@ def _refuse_matches_everything(result) -> None:
     )
 
 
-def _slugify_rule_id(text: str | None) -> str:
-    """Slug free text into a rule name (``DETECTION_NAME``), falling back to a default."""
-    base = re.sub(r"[^a-zA-Z0-9_-]+", "-", (text or "").strip()).strip("-").lower()
-    # A review branch's name drops a trailing dash, so no id ends in one.
-    return base[:MAX_NAME_LENGTH].rstrip("-") or "hyperdx-rule"
+def _rule_id_bases(text: str | None) -> tuple[str, ...]:
+    """The slugs a rule name is made from for free text, the one a new rule takes first.
+
+    A review branch's name drops a trailing dash, so no new id ends in one. Older engines
+    kept the dash a long name was cut at, and their rules are still found under the second.
+    """
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", (text or "").strip()).strip("-").lower()
+    cut = slug[:MAX_NAME_LENGTH]
+    base = cut.rstrip("-") or "hyperdx-rule"
+    return (base, cut) if cut and cut != base else (base,)
 
 
 def _unique_rule_id(registry, saved_search_name: str | None, pending: Sequence[PendingRule]) -> str:
@@ -1255,14 +1269,10 @@ def _unique_rule_id(registry, saved_search_name: str | None, pending: Sequence[P
     The base is cut short to fit each ``-N`` suffix, so every candidate is a name a
     hunt can reference.
     """
-    base = _slugify_rule_id(saved_search_name)
+    base = _rule_id_bases(saved_search_name)[0]
     candidates = (_numbered_rule_id(base, n) for n in itertools.count(1))
-    waiting = {rule.name.casefold() for rule in pending}
-    return next(
-        name
-        for name in candidates
-        if name.casefold() not in waiting and not registry.name_exists(name)
-    )
+    taken = {name.casefold() for name in (*registry.names(), *(rule.name for rule in pending))}
+    return next(name for name in candidates if name.casefold() not in taken)
 
 
 def _numbered_rule_id(base: str, number: int) -> str:
@@ -1271,12 +1281,12 @@ def _numbered_rule_id(base: str, number: int) -> str:
     return f"{base[: MAX_NAME_LENGTH - len(suffix)]}{suffix}"
 
 
-def _id_number(name: str, base: str) -> int | None:
-    """Which rule of the saved-search slug *base* an id names, or None when it names none."""
+def _id_number(name: str, bases: Sequence[str]) -> int | None:
+    """Which rule of a saved search's *bases* an id names, or None when it names none."""
     key = name.casefold()
     suffix = _ID_NUMBER.search(key)
-    number = int(suffix[1]) if suffix and key != base else 1
-    return number if key == _numbered_rule_id(base, number) else None
+    number = int(suffix[1]) if suffix and key not in bases else 1
+    return number if any(key == _numbered_rule_id(base, number) for base in bases) else None
 
 
 def _build_create_response(result) -> RuleCreateResponse:

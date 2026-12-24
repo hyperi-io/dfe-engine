@@ -25,7 +25,12 @@ their DirectoryConfigStore over the shared config volume the docker runner reads
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-from dfe_engine.gitcrud.commit_policy import CommitContext, CommitPolicyError, build_message
+from dfe_engine.gitcrud.commit_policy import (
+    CommitContext,
+    CommitPolicyError,
+    build_message,
+    message_actor,
+)
 from dfe_engine.gitcrud.engine import ResourceNotFoundError
 from dfe_engine.gitcrud.routing import WriteOutcome, WritePosture, branch_resource
 from dfe_engine.yaml_utils import yaml_load_string
@@ -51,9 +56,11 @@ class PendingDoc:
     name: str
     doc: dict[str, Any]
     base: dict[str, Any]
+    actor: str | None
+    """Who made the branch's last commit, None when the commit names nobody."""
 
 
-def _mapping(raw: str | None) -> dict[str, Any]:
+def read_mapping(raw: str | None) -> dict[str, Any]:
     """A branch file's YAML mapping, empty when absent or not a mapping the runner could load."""
     if raw is None:
         return {}
@@ -105,6 +112,15 @@ class DeployRepoStore:
         except ResourceNotFoundError, CommitPolicyError:
             return None
 
+    def text(self, name: str) -> str:
+        """The stored doc's YAML as written, for a name :meth:`names` gave, empty once it is gone."""
+        suffix = self._crud.resource_class(self._cls_name).suffix
+        with self._crud.reading():
+            try:
+                return (self.directory / f"{name}{suffix}").read_text(encoding="utf-8")
+            except FileNotFoundError, UnicodeDecodeError:
+                return ""
+
     def branch_resource(self, branch: str) -> str | None:
         """The resource of this class a review branch was opened for, by its name, or None."""
         return branch_resource(branch, self._rbac_class, self._cls_name)
@@ -114,15 +130,17 @@ class DeployRepoStore:
         *,
         bound: Literal["read", "write"] = "write",
         only: Callable[[str], bool] | None = None,
-        holds: Callable[[str, Callable[[], dict[str, Any]]], bool] = lambda _name, _read: True,
+        holds: Callable[[str, Callable[[], str]], bool] = lambda _name, _read: True,
+        unmerged: Callable[[str], None] | None = None,
     ) -> list[PendingDoc]:
         """Each doc a review branch not yet merged changes, beside its merge-base doc.
 
         Args:
             bound: How the fetch waits on the forge (``GitopsRepo.review_branch_files``).
             only: Picks the branches to read by name. None reads every one.
-            holds: Picks the docs to list by name and a call that reads one, before their
-                branch's history is walked.
+            holds: Picks the docs to list by name and a call that reads one's text, before
+                their branch's history is walked.
+            unmerged: Told the name of each picked branch that is not merged.
 
         Raises:
             GitopsRemoteError: The deploy repo's review branches could not be fetched.
@@ -131,17 +149,18 @@ class DeployRepoStore:
 
         def listed(file: str, read: Callable[[], str]) -> bool:
             name = file.removesuffix(cls.suffix)
-            return name != file and holds(name, lambda: _mapping(read()))
+            return name != file and holds(name, read)
 
         return [
             PendingDoc(
                 branch=change.branch,
                 name=change.name.removesuffix(cls.suffix),
-                doc=_mapping(change.content),
-                base=_mapping(change.base_content),
+                doc=read_mapping(change.content),
+                base=read_mapping(change.base_content),
+                actor=message_actor(change.message),
             )
             for change in self._crud.repo.review_branch_files(
-                cls.directory, bound=bound, only=only, holds=listed
+                cls.directory, bound=bound, only=only, holds=listed, unmerged=unmerged
             )
         ]
 

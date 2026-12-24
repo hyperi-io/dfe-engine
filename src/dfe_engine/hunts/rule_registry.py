@@ -9,6 +9,7 @@ Each rule is stored as ``{name}.yaml``, in one of two interchangeable backends:
   volume the docker hunt runner reads.
 """
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -16,6 +17,8 @@ from typing import TYPE_CHECKING, Any
 from scalo.config import DirectoryConfigStore
 from scalo.logger import logger
 
+from dfe_engine.gitcrud.routing import branch_slug
+from dfe_engine.hunts.deploy_repo import read_mapping
 from dfe_engine.hunts.hunt_config_registry import (
     resolve_display_name,
     strip_identity_fields_from_yaml,
@@ -58,6 +61,22 @@ def _readable(name: str, config: dict[str, Any] | None) -> Rule | None:
         return None
 
 
+# A condition stored as the registry writes it. One in double quotes escapes characters.
+_UNESCAPED_WHERE = re.compile(r"^where_clause: [^\"&*!\s]", re.MULTILINE)
+_FOLDS_AND_QUOTES = re.compile(r"[\s']+")
+
+
+def may_store(text: str, where: str) -> bool:
+    """Whether a rule file's *text* could hold the condition *where*, told without parsing it.
+
+    Parsing takes about 50 ms at 80 KB. A YAML scalar may fold at a space and doubles its
+    single quotes, so the two are compared with neither.
+    """
+    if not _UNESCAPED_WHERE.search(text):
+        return True
+    return _FOLDS_AND_QUOTES.sub("", where) in _FOLDS_AND_QUOTES.sub("", text)
+
+
 class RuleRegistryError(Exception):
     """Base exception for rule registry errors."""
 
@@ -74,11 +93,13 @@ class PendingRule:
         name: The rule's file stem.
         branch: The review branch.
         rule: None where the branch holds no rule of that name that was asked after.
+        actor: Who committed that rule.
     """
 
     name: str
     branch: str
-    rule: Rule | None
+    rule: Rule | None = None
+    actor: str | None = None
 
 
 class RuleRegistry:
@@ -145,12 +166,20 @@ class RuleRegistry:
         return list(self._require_store().list_tables())
 
     def pending_creates(
-        self, could_be: Callable[[str], bool], wanted: Callable[[Rule], bool]
+        self, could_be: Callable[[str], bool], where: str, wanted: Callable[[Rule], bool]
     ) -> list[PendingRule]:
         """The rules *could_be* picks by name that wait on review branches and not on main.
 
         A branch's name gives its rule, so no other branch is read, and only the branch of a
         *wanted* rule is compared with main. Empty where the deployment writes straight to main.
+
+        A review closed without merging counts as waiting until its branch is deleted, since
+        git records no close and the forge is not asked.
+
+        Args:
+            could_be: Picks a rule by its file stem.
+            where: The condition every *wanted* rule has. A file without it is not parsed.
+            wanted: Picks the rules to return whole.
 
         Raises:
             GitopsRemoteError: The deploy repo's review branches could not be fetched.
@@ -159,26 +188,36 @@ class RuleRegistry:
         if deploy is None or not deploy.holds_for_review:
             return []
         stored = {name.casefold() for name in self.names()}
-        waiting: dict[str, str] = {}
+        named: dict[str, str] = {}
+        waiting: list[str] = []
 
         def reads(branch: str) -> bool:
             name = deploy.branch_resource(branch)
             if name is None or name.casefold() in stored or not could_be(name):
                 return False
-            waiting[branch] = name
+            named[branch] = name
             return True
 
-        def holds(name: str, read: Callable[[], dict[str, Any]]) -> bool:
-            rule = _readable(name, read()) if name in waiting.values() else None
+        def holds(name: str, read: Callable[[], str]) -> bool:
+            if branch_slug(name) not in named.values() or not could_be(name):
+                return False
+            text = read()
+            rule = _readable(name, read_mapping(text)) if may_store(text, where) else None
             return rule is not None and wanted(rule)
 
-        docs = {
-            (change.branch, change.name): change.doc
-            for change in deploy.pending(only=reads, holds=holds)
+        found = {
+            change.branch: PendingRule(
+                name=change.name,
+                branch=change.branch,
+                rule=_readable(change.name, change.doc),
+                actor=change.actor,
+            )
+            for change in deploy.pending(only=reads, holds=holds, unmerged=waiting.append)
+            if branch_slug(change.name) == named[change.branch]
         }
         return [
-            PendingRule(name=name, branch=branch, rule=_readable(name, docs.get((branch, name))))
-            for branch, name in waiting.items()
+            found.get(branch) or PendingRule(name=named[branch], branch=branch)
+            for branch in waiting
         ]
 
     def _get_raw(self, name: str) -> dict[str, Any] | None:
@@ -248,6 +287,15 @@ class RuleRegistry:
         if config_data is None:
             raise RuleNotFoundError(f"Rule not found: '{name}'")
         return _rule_from_stored(name, dict(config_data))
+
+    def get_storing(self, name: str, where: str) -> Rule | None:
+        """The named rule, or None when it is absent, unreadable or stores no condition *where*."""
+        if self._deploy is not None and not may_store(self._deploy.text(name), where):
+            return None
+        try:
+            return self.get(name)
+        except Exception:  # ruamel raises what a bad value does, and the runner refuses it too
+            return None
 
     def save(self, rule: Rule, *, created_by: str | None = None) -> WriteOutcome | None:
         """Persist one rule. Returns the git routing outcome, None off gitops.

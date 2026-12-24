@@ -377,11 +377,11 @@ def test_each_band_says_how_many_alerts_a_day():
 
     assert guidance == [
         "Over the last 1440 minutes this rule matched 200 of 1,000,000 events in "
-        "dfe.main, about 200 alerts a day -- more than one analyst typically reviews."
+        "dfe.main, about 200 alerts a day, more than one analyst typically reviews."
     ]
-    assert warn[0].endswith("about 5,000 alerts a day -- consider narrowing it.")
+    assert warn[0].endswith("about 5,000 alerts a day. Consider narrowing it.")
     assert bad[0].endswith(
-        "about 20,000 alerts a day -- far more than a team can review. Narrow it before it runs."
+        "about 20,000 alerts a day, far more than a team can review. Narrow it before it runs."
     )
 
 

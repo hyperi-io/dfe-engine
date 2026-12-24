@@ -11,8 +11,10 @@ A pushing clone reads the remote's branches, as every replica's reviews live the
 and any other clone reads its own.
 """
 
+import time
 from pathlib import Path
 
+import pytest
 from dulwich import porcelain
 from dulwich.objects import Blob, Commit, Tree
 from dulwich.refs import Ref
@@ -67,6 +69,74 @@ def test_a_branch_main_already_holds_is_merged(tmp_path):
     porcelain.merge(str(repo.path), b"dfe/hunt/x/1", author=b"t <t@t>", committer=b"t <t@t>")
 
     assert repo.review_branch_files("config/hunts") == []
+
+
+def _commit(
+    repo: GitopsRepo, minutes: int, content: str | None, *, branch: str | None = None
+) -> None:
+    """Commit ``config/hunts/c.yaml``, or its removal, *minutes* from now, on main or *branch*."""
+    main = porcelain.active_branch(str(repo.path))
+    if branch is not None:
+        porcelain.checkout(str(repo.path), branch)
+    file = repo.path / "config/hunts/c.yaml"
+    if content is None:
+        porcelain.remove(str(repo.path), paths=[str(file)])
+    else:
+        file.write_text(content, encoding="utf-8", newline="\n")
+        porcelain.add(str(repo.path), paths=[str(file)])
+    porcelain.commit(
+        str(repo.path),
+        message=b"by hand",
+        author=b"t <t@t>",
+        committer=b"t <t@t>",
+        commit_timestamp=time.time() + 60 * minutes,
+    )
+    if branch is not None:
+        porcelain.checkout(str(repo.path), main)
+
+
+@pytest.mark.parametrize(
+    ("then", "waits"),
+    [
+        pytest.param([], True, id="open or closed"),
+        pytest.param(["c: 1\n"], False, id="squashed"),
+        pytest.param(["c: 1\n", "c: 2\n"], False, id="squashed then edited"),
+        pytest.param(["c: 1\n", None], False, id="squashed then deleted"),
+        pytest.param(["c: 3\n"], True, id="another change to the file"),
+    ],
+)
+def test_a_review_main_took_as_a_new_commit_is_merged(tmp_path, then, waits):
+    """A squash leaves a head main's history never holds, so its files tell. A close leaves nothing."""
+    repo = _local(tmp_path)
+    repo.publish({"config/hunts/c.yaml": "c: 1\n"}, "r", branch="dfe/hunt/c/1")
+    for minutes, content in enumerate(then, start=1):
+        _commit(repo, minutes, content)
+    unmerged: list[str] = []
+
+    files = repo.review_branch_files("config/hunts", unmerged=unmerged.append)
+
+    assert [f.name for f in files] == (["c.yaml"] if waits else [])
+    assert unmerged == (["dfe/hunt/c/1"] if waits else [])
+
+
+def test_a_review_main_took_only_the_last_commit_of_still_waits(tmp_path):
+    repo = _local(tmp_path)
+    repo.publish({"config/hunts/a.yaml": "a: 2\n"}, "one", branch="dfe/hunt/c/1")
+    _commit(repo, 0, "c: 1\n", branch="dfe/hunt/c/1")
+    _commit(repo, 1, "c: 1\n")
+
+    assert [f.name for f in repo.review_branch_files("config/hunts")] == ["a.yaml", "c.yaml"]
+
+
+def test_a_file_main_held_before_the_review_does_not_merge_it(tmp_path):
+    repo = _local(tmp_path)
+    porcelain.branch_create(str(repo.path), "dfe/hunt/older/1")
+    _commit(repo, -90, "c: 9\n", branch="dfe/hunt/older/1")
+    _commit(repo, -60, "c: 1\n")
+    _commit(repo, -30, None)
+    repo.publish({"config/hunts/c.yaml": "c: 1\n"}, "again", branch="dfe/hunt/c/2")
+
+    assert [f.content for f in repo.review_branch_files("config/hunts")] == ["c: 1\n", "c: 9\n"]
 
 
 def test_a_branch_outside_the_review_prefix_is_not_a_review(tmp_path):
