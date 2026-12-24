@@ -32,6 +32,7 @@ from dfe_engine.auth.scim_mapping import (
     scim_group_to_group_fields,
     scim_user_to_account_fields,
 )
+from tests.support.accounts import session_token
 from tests.support.failing_stores import StampFailingAccountStore
 from tests.support.present import present
 from tests.support.racing_stores import RacingAccountStore
