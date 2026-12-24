@@ -122,12 +122,10 @@
       }
     },
     "compression": {
-      "description": "Compression configuration",
-      "$ref": "#/$defs/CompressionConfig",
+      "description": "Rolled-file compression. `codec` is `none`, `zstd` (`.zst`), `lz4` (LZ4\nframe format, `.lz4`), `snappy` (snappy framing format, `.sz`) or `gzip`\n(`.gz`). `level` is unset for the codec's default, zstd 3 and gzip 6, or a\nlevel in the codec's range, and `none`, `lz4` and `snappy` take none.\nEach flush appends one frame or gzip member.",
+      "$ref": "#/$defs/Compression",
       "default": {
-        "codec": "zstd",
-        "level": 3,
-        "enabled": true
+        "codec": "zstd"
       }
     },
     "dlq": {
@@ -415,93 +413,122 @@
       ]
     },
     "TlsException": {
-      "description": "A [`TlsException`] as config writes it. Each axis takes a list, or one\nstring of comma-separated names, which is how an env var sets it.",
-      "type": "object",
-      "properties": {
-        "name": {
-          "description": "Labels the exception's handshakes on `tls_handshakes_total`: letters,\ndigits, `.`, `_` and `-`, at most 63, and not `none`.",
+      "description": "A built-in exception's name, or an exception spelt out with a name, a reason and the axes it widens.",
+      "anyOf": [
+        {
           "type": "string",
-          "default": ""
+          "enum": [
+            "public-rest"
+          ]
         },
-        "reason": {
-          "description": "Why this peer can't do the profile, logged once at startup.",
-          "type": "string",
-          "default": ""
-        },
-        "versions": {
-          "description": "Versions to add, such as `tls12`.",
-          "anyOf": [
-            {
-              "type": "string"
+        {
+          "description": "A [`TlsException`] as config writes it. Each axis takes a list, or one\nstring of comma-separated names, which is how an env var sets it.",
+          "type": "object",
+          "properties": {
+            "name": {
+              "description": "Labels the exception's handshakes on `tls_handshakes_total`: letters,\ndigits, `.`, `_` and `-`, at most 63, and not `none`.",
+              "type": "string",
+              "default": ""
             },
-            {
-              "type": "array",
-              "items": {
-                "type": [
-                  "string",
-                  "integer"
-                ]
-              }
-            }
-          ],
-          "default": []
-        },
-        "ciphers": {
-          "description": "Cipher suites to add.",
-          "anyOf": [
-            {
-              "type": "string"
+            "reason": {
+              "description": "Why this peer can't do the profile, logged once at startup.",
+              "type": "string",
+              "default": ""
             },
-            {
-              "type": "array",
-              "items": {
-                "type": [
-                  "string",
-                  "integer"
-                ]
-              }
-            }
-          ],
-          "default": []
-        },
-        "groups": {
-          "description": "Key-exchange groups to add.",
-          "anyOf": [
-            {
-              "type": "string"
+            "extends": {
+              "description": "Published configurations to add: `mozilla-modern`,\n`mozilla-intermediate` or `iana-recommended`.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
             },
-            {
-              "type": "array",
-              "items": {
-                "type": [
-                  "string",
-                  "integer"
-                ]
-              }
-            }
-          ],
-          "default": []
-        },
-        "signatures": {
-          "description": "Signature schemes to add, such as `public_pki`.",
-          "anyOf": [
-            {
-              "type": "string"
+            "versions": {
+              "description": "Versions to add, such as `tls12`.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
             },
-            {
-              "type": "array",
-              "items": {
-                "type": [
-                  "string",
-                  "integer"
-                ]
-              }
+            "ciphers": {
+              "description": "Cipher suites to add.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
+            },
+            "groups": {
+              "description": "Key-exchange groups to add.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
+            },
+            "signatures": {
+              "description": "Signature schemes to add, such as `public_pki`.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
             }
-          ],
-          "default": []
+          },
+          "additionalProperties": false
         }
-      },
-      "additionalProperties": false
+      ]
     },
     "TrustChoice": {
       "description": "Which certificates a client accepts a server's certificate from.\n\nEvery choice trusts the CA files given beside it, and `bundle` trusts\nnothing else.",
@@ -900,13 +927,6 @@
       "description": "GCS configuration. A section with no `bucket` takes the destination URL's.",
       "type": "object",
       "properties": {
-        "project_id": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
         "service_account_key": {
           "type": [
             "string",
@@ -1098,34 +1118,57 @@
         }
       }
     },
-    "CompressionConfig": {
-      "description": "Compression configuration",
+    "Compression": {
+      "description": "A codec and the level it runs at, as one surface's `compression` key.",
       "type": "object",
       "properties": {
         "codec": {
-          "description": "Compression codec: none, zstd (`.zst`), lz4 (LZ4 frame format, `.lz4`),\nsnappy (snappy framing format, `.sz`), gzip (`.gz`). Each flush appends\none frame or gzip member.",
-          "type": "string",
-          "default": "zstd",
-          "enum": [
-            "none",
-            "zstd",
-            "lz4",
-            "snappy",
-            "gzip"
-          ]
+          "description": "The codec.",
+          "$ref": "#/$defs/Codec"
         },
         "level": {
-          "description": "Compression level (codec-specific)",
-          "type": "integer",
-          "format": "int32",
-          "default": 3
-        },
-        "enabled": {
-          "description": "Enable compression",
-          "type": "boolean",
-          "default": true
+          "description": "The level. Unset, the codec's [`default_level`](Codec::default_level).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
         }
-      }
+      },
+      "additionalProperties": false,
+      "required": [
+        "codec"
+      ]
+    },
+    "Codec": {
+      "description": "A compression codec.",
+      "oneOf": [
+        {
+          "description": "Bytes pass through unchanged.",
+          "type": "string",
+          "const": "none"
+        },
+        {
+          "description": "Zstandard, levels 1-22, default 3.",
+          "type": "string",
+          "const": "zstd"
+        },
+        {
+          "description": "LZ4, no level.",
+          "type": "string",
+          "const": "lz4"
+        },
+        {
+          "description": "gzip (deflate), levels 1-9, default 6.",
+          "type": "string",
+          "const": "gzip"
+        },
+        {
+          "description": "Snappy, no level. Its engine needs the `compression-snappy` feature.",
+          "type": "string",
+          "const": "snappy"
+        }
+      ]
     },
     "DlqConfig": {
       "description": "Top-level DLQ configuration.",

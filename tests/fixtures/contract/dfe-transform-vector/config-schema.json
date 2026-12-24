@@ -499,93 +499,122 @@
       ]
     },
     "TlsException": {
-      "description": "A [`TlsException`] as config writes it. Each axis takes a list, or one\nstring of comma-separated names, which is how an env var sets it.",
-      "type": "object",
-      "properties": {
-        "name": {
-          "description": "Labels the exception's handshakes on `tls_handshakes_total`: letters,\ndigits, `.`, `_` and `-`, at most 63, and not `none`.",
+      "description": "A built-in exception's name, or an exception spelt out with a name, a reason and the axes it widens.",
+      "anyOf": [
+        {
           "type": "string",
-          "default": ""
+          "enum": [
+            "public-rest"
+          ]
         },
-        "reason": {
-          "description": "Why this peer can't do the profile, logged once at startup.",
-          "type": "string",
-          "default": ""
-        },
-        "versions": {
-          "description": "Versions to add, such as `tls12`.",
-          "anyOf": [
-            {
-              "type": "string"
+        {
+          "description": "A [`TlsException`] as config writes it. Each axis takes a list, or one\nstring of comma-separated names, which is how an env var sets it.",
+          "type": "object",
+          "properties": {
+            "name": {
+              "description": "Labels the exception's handshakes on `tls_handshakes_total`: letters,\ndigits, `.`, `_` and `-`, at most 63, and not `none`.",
+              "type": "string",
+              "default": ""
             },
-            {
-              "type": "array",
-              "items": {
-                "type": [
-                  "string",
-                  "integer"
-                ]
-              }
-            }
-          ],
-          "default": []
-        },
-        "ciphers": {
-          "description": "Cipher suites to add.",
-          "anyOf": [
-            {
-              "type": "string"
+            "reason": {
+              "description": "Why this peer can't do the profile, logged once at startup.",
+              "type": "string",
+              "default": ""
             },
-            {
-              "type": "array",
-              "items": {
-                "type": [
-                  "string",
-                  "integer"
-                ]
-              }
-            }
-          ],
-          "default": []
-        },
-        "groups": {
-          "description": "Key-exchange groups to add.",
-          "anyOf": [
-            {
-              "type": "string"
+            "extends": {
+              "description": "Published configurations to add: `mozilla-modern`,\n`mozilla-intermediate` or `iana-recommended`.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
             },
-            {
-              "type": "array",
-              "items": {
-                "type": [
-                  "string",
-                  "integer"
-                ]
-              }
-            }
-          ],
-          "default": []
-        },
-        "signatures": {
-          "description": "Signature schemes to add, such as `public_pki`.",
-          "anyOf": [
-            {
-              "type": "string"
+            "versions": {
+              "description": "Versions to add, such as `tls12`.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
             },
-            {
-              "type": "array",
-              "items": {
-                "type": [
-                  "string",
-                  "integer"
-                ]
-              }
+            "ciphers": {
+              "description": "Cipher suites to add.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
+            },
+            "groups": {
+              "description": "Key-exchange groups to add.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
+            },
+            "signatures": {
+              "description": "Signature schemes to add, such as `public_pki`.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
             }
-          ],
-          "default": []
+          },
+          "additionalProperties": false
         }
-      },
-      "additionalProperties": false
+      ]
     },
     "ClientAuth": {
       "description": "Whether a server asks clients for a certificate.",
@@ -619,7 +648,7 @@
       }
     },
     "SaslConfig": {
-      "description": "SASL authentication for Kafka.\n\nThe credentials reach Vector through its `directory` secret backend, never\nas text in the Vector config: either a mounted directory holding `username`\nand `password` files (`secret_dir`), or `username`/`password` here, which\nthe assembler writes to owner-only files beside the Vector config.\n\n`password` is `String`, not `SensitiveString`, because the config goes\nthrough a figment serialize-merge-deserialize round trip in\n`apply_figment_env()`, and `SensitiveString` serialises as `***REDACTED***`.\n`Debug` redacts it instead.",
+      "description": "SASL authentication for Kafka.\n\nThe credentials reach Vector through its `directory` secret backend, never\nas text in the Vector config: either a mounted directory holding `username`\nand `password` files (`secret_dir`), or `username`/`password` here, which\nthe assembler writes to owner-only files beside the Vector config.",
       "type": "object",
       "properties": {
         "enabled": {
@@ -655,7 +684,7 @@
       }
     },
     "TlsConfig": {
-      "description": "Kafka TLS, in the keys of scalo's client `tls` section, so every DFE stage\nreads one shape. Vector's Kafka client takes the CA file and the client\npair. `generate::build_tls_block` says what reaches it.",
+      "description": "Kafka TLS, in the keys of scalo's client `tls` section, so every DFE stage\nreads the same keys. Vector's Kafka client takes the CA file and the client\npair. `generate::build_tls_block` says what reaches it.",
       "type": "object",
       "properties": {
         "enabled": {
@@ -1147,7 +1176,7 @@
           "default": "strict"
         },
         "version_source": {
-          "description": "Where the Vector binary comes from. `preshipped` is the only value the\nruntime can honour.\n\nThis process never acquires a binary: it runs [`binary`](Self::binary)\nand nothing else. The selection rules in [`crate::vector::binary`]\n(`latest`, `stable`, a minor line, an exact version) have no caller on\nthe run path, so any other value here would resolve to the pre-shipped\nbinary anyway -- silently, and while reporting success. `validate()`\nrejects them rather than substituting.\n\nTo run a different Vector, point [`binary`](Self::binary) at it and set\n[`version`](Self::version) to match.",
+          "description": "Where the Vector binary comes from. `preshipped` is the only value the\nruntime can honour.\n\nThis process never acquires a binary: it runs [`binary`](Self::binary)\nand nothing else, so `validate()` rejects any other value rather than\nlet the config claim a source it doesn't use.\n\nTo run a different Vector, point [`binary`](Self::binary) at it and set\n[`version`](Self::version) to match.",
           "type": "string",
           "default": "preshipped"
         }

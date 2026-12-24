@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Config",
-  "description": "Main configuration.\n\n## This struct is the wrapper's half of the `--config` file\n\nIt owns `pipeline`, `source`, `sink`, `transforms`, `enrichment_tables` and\n`dlq`.\nscalo's own sections -- `metrics`, `logger`, `memory`, `scaling`,\n`worker_pool`, `batch_processing`, `self_regulation`, `version_check`,\n`otel_tracing` --\nmay sit beside them: scalo's cascade reads the same file as its settings\nlayer, and its env layer outranks the file. [`SCALO_CASCADE_SECTIONS`] lists\nthem, and [`warn_unreachable_scalo_settings`] warns for one in a\nworking-directory `config.yaml` read without `--config`, which scalo never\nsees.\n\n## Requires pod restart (bound at startup)\n\n- `pipeline.name` -- the producer's `client.id` and the log fields\n- `source.*` -- rdkafka consumer: connection, subscription, auth, TLS, buffers\n- `sink.brokers` -- rdkafka producer connection established at startup\n- `sink.topic` -- output topic (changing mid-stream risks data loss)\n- `sink.compression` -- rdkafka `compression.type` set at producer creation\n- `sink.sasl.*` / `sink.tls.*` -- security protocol set at producer creation\n- `sink.max_buffer_bytes` -- rdkafka `queue.buffering.max.kbytes` at creation\n- `sink.librdkafka_options` -- passed to `ClientConfig` at creation\n- `transforms.*` -- VRL programs compiled at startup, immutable for process lifetime\n- `dlq.*` -- the dead-letter queue is spawned at startup\n\n## Accepted but not applied\n\n[`Config::inert_settings`] is the list, and the wrapper warns at startup for\neach one a deployment has actually set.",
+  "description": "Main configuration.\n\n## This struct is the wrapper's half of the `--config` file\n\nIt owns `pipeline`, `source`, `sink`, `transforms`, `enrichment_tables` and\n`dlq`.\nscalo's own sections -- `metrics`, `logger`, `memory`, `scaling`,\n`worker_pool`, `batch_processing`, `self_regulation`, `version_check`,\n`otel_tracing` --\nmay sit beside them: scalo's cascade reads the same file as its settings\nlayer, and its env layer outranks the file.\n\n## Requires pod restart (bound at startup)\n\n- `pipeline.name` -- the producer's `client.id` and the log fields\n- `source.*` -- rdkafka consumer: connection, subscription, auth, TLS, buffers\n- `sink.brokers` -- rdkafka producer connection established at startup\n- `sink.topic` -- output topic (changing mid-stream risks data loss)\n- `sink.compression` -- rdkafka `compression.type` set at producer creation\n- `sink.sasl.*` / `sink.tls.*` -- security protocol set at producer creation\n- `sink.max_buffer_bytes` -- rdkafka `queue.buffering.max.kbytes` at creation\n- `sink.librdkafka_options` -- passed to `ClientConfig` at creation\n- `transforms.*` -- VRL programs compiled at startup, immutable for process lifetime\n- `dlq.*` -- the dead-letter queue is spawned at startup\n\n## Accepted but not applied\n\n[`Config::inert_settings`] is the list, and the wrapper warns at startup for\neach one a deployment has actually set.",
   "type": "object",
   "properties": {
     "pipeline": {
@@ -106,7 +106,7 @@
       "default": []
     },
     "dlq": {
-      "description": "Where a record the sink refuses for good goes: one over the sink's\nsize ceiling, or matched by an outbound `dlq` filter. scalo's type\nverbatim. The default writes NDJSON files under `/var/spool/scalo/dlq`,\nwhich the deployment contract declares writable. With `enabled: false`\nsuch a record is dropped and counted on\n`pipeline_dead_letters_dropped_total`.",
+      "description": "Where a record goes that no retry can deliver: one that is not JSON,\nthat the program fails on or that cannot be serialised, and one over the\nsink's size ceiling or matched by an outbound `dlq` filter. scalo's type\nverbatim. The default writes NDJSON files under `/var/spool/scalo/dlq`,\nwhich the deployment contract declares writable. With `enabled: false`\nsuch a record is dropped and counted on\n`pipeline_dead_letters_dropped_total`.",
       "$ref": "#/$defs/DlqConfig",
       "default": {
         "enabled": true,
@@ -423,93 +423,122 @@
       ]
     },
     "TlsException": {
-      "description": "A [`TlsException`] as config writes it. Each axis takes a list, or one\nstring of comma-separated names, which is how an env var sets it.",
-      "type": "object",
-      "properties": {
-        "name": {
-          "description": "Labels the exception's handshakes on `tls_handshakes_total`: letters,\ndigits, `.`, `_` and `-`, at most 63, and not `none`.",
+      "description": "A built-in exception's name, or an exception spelt out with a name, a reason and the axes it widens.",
+      "anyOf": [
+        {
           "type": "string",
-          "default": ""
+          "enum": [
+            "public-rest"
+          ]
         },
-        "reason": {
-          "description": "Why this peer can't do the profile, logged once at startup.",
-          "type": "string",
-          "default": ""
-        },
-        "versions": {
-          "description": "Versions to add, such as `tls12`.",
-          "anyOf": [
-            {
-              "type": "string"
+        {
+          "description": "A [`TlsException`] as config writes it. Each axis takes a list, or one\nstring of comma-separated names, which is how an env var sets it.",
+          "type": "object",
+          "properties": {
+            "name": {
+              "description": "Labels the exception's handshakes on `tls_handshakes_total`: letters,\ndigits, `.`, `_` and `-`, at most 63, and not `none`.",
+              "type": "string",
+              "default": ""
             },
-            {
-              "type": "array",
-              "items": {
-                "type": [
-                  "string",
-                  "integer"
-                ]
-              }
-            }
-          ],
-          "default": []
-        },
-        "ciphers": {
-          "description": "Cipher suites to add.",
-          "anyOf": [
-            {
-              "type": "string"
+            "reason": {
+              "description": "Why this peer can't do the profile, logged once at startup.",
+              "type": "string",
+              "default": ""
             },
-            {
-              "type": "array",
-              "items": {
-                "type": [
-                  "string",
-                  "integer"
-                ]
-              }
-            }
-          ],
-          "default": []
-        },
-        "groups": {
-          "description": "Key-exchange groups to add.",
-          "anyOf": [
-            {
-              "type": "string"
+            "extends": {
+              "description": "Published configurations to add: `mozilla-modern`,\n`mozilla-intermediate` or `iana-recommended`.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
             },
-            {
-              "type": "array",
-              "items": {
-                "type": [
-                  "string",
-                  "integer"
-                ]
-              }
-            }
-          ],
-          "default": []
-        },
-        "signatures": {
-          "description": "Signature schemes to add, such as `public_pki`.",
-          "anyOf": [
-            {
-              "type": "string"
+            "versions": {
+              "description": "Versions to add, such as `tls12`.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
             },
-            {
-              "type": "array",
-              "items": {
-                "type": [
-                  "string",
-                  "integer"
-                ]
-              }
+            "ciphers": {
+              "description": "Cipher suites to add.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
+            },
+            "groups": {
+              "description": "Key-exchange groups to add.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
+            },
+            "signatures": {
+              "description": "Signature schemes to add, such as `public_pki`.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
             }
-          ],
-          "default": []
+          },
+          "additionalProperties": false
         }
-      },
-      "additionalProperties": false
+      ]
     },
     "ClientAuth": {
       "description": "Whether a server asks clients for a certificate.",
