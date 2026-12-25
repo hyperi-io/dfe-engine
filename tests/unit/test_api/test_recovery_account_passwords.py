@@ -24,13 +24,14 @@ from pathlib import Path
 from typing import Literal
 
 import pytest
+from dulwich.repo import Repo
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from dfe_engine.api.app import create_app
 from dfe_engine.api.deps import _registries
-from dfe_engine.auth import breakglass
-from dfe_engine.auth.accounts import matches_digest
+from dfe_engine.auth import account_durability, breakglass
+from dfe_engine.auth.accounts import hash_password, matches_digest
 from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.secrets import build_secrets
 from dfe_engine.settings import (
@@ -307,6 +308,143 @@ class TestBreakglassOnAReviewDeployment:
             assert git["pending"]["branch"] in git["pending"]["command"]
             status = client.get(f"{_ACCOUNTS}/breakglass/git-status", headers=headers).json()
             assert (status["enabled"], status["merged"]) == (True, False)
+
+
+# What happens after the first boot, and the password that works once the engine restarts.
+_FIRST, _SECOND, _HAND = (secrets.token_urlsafe(16) for _ in range(3))
+_RESTARTS = {
+    "not-merged": (["change"], _FIRST),
+    "not-merged-and-started-twice": (["change", "restart"], _FIRST),
+    "signed-out-everywhere": (["change", "sign-out"], _FIRST),
+    "changed-twice": (["change", "change"], _SECOND),
+    "merged": (["change", "merge-1"], _FIRST),
+    "changed-again-after-the-merge": (["change", "merge-1", "change"], _SECOND),
+    "the-first-of-two-merged": (["change", "change", "merge-1"], _SECOND),
+    "hand-edit": (["change", "hand-edit"], _HAND),
+    "hand-edit-after-two-changes": (["change", "change", "hand-edit"], _HAND),
+    "put-back-by-hand-once-merged": (["change", "merge-1", "restart", "merge-0"], None),
+}
+
+
+class TestAReviewDeploymentRestarts:
+    """A changed password stays changed, whether or not its review has merged."""
+
+    @staticmethod
+    def _repo_copy(app: FastAPI, username: str) -> dict:
+        """What a review of *username*'s live password carries."""
+        account = app.state.account_store.get(username)
+        if username == breakglass.USERNAME:
+            return {"password_hash": account.password_hash}
+        return account.model_dump(exclude={"username"})
+
+    @staticmethod
+    def _to_main(app: FastAPI, username: str, doc: dict) -> None:
+        gc = app.state.gitcrud
+        if username == breakglass.USERNAME:
+            key, digest = breakglass.KEY_HASH, doc["password_hash"]
+            gc.set_key(breakglass.CLASS, breakglass.NAME, key, digest, "operator")
+        else:
+            gc.put(account_durability.ACCOUNTS_CLASS, username, doc, "operator", "rbac: merge")
+
+    @pytest.mark.parametrize("username", ["admin", "breakglass"])
+    @pytest.mark.parametrize("case", _RESTARTS)
+    def test_the_password_after_a_restart(self, tmp_path, username, case):
+        steps, expected = _RESTARTS[case]
+        settings = _settings(tmp_path, gitops=True, env=PROD)
+        shipped = MINTED_ADMIN if username == "admin" else MINTED_BREAKGLASS
+        waiting = [_FIRST, _SECOND]
+        copies: list[dict] = []
+        for boot in " ".join(steps).split("restart"):
+            with _booted(settings) as (app, client):
+                app.state.forge = _RecordingForge()
+                headers = _alice(app, settings)
+                copies = copies or [self._repo_copy(app, username)]
+                for step in boot.split():
+                    if step == "change":
+                        git = _reset(client, headers, username, waiting.pop(0))["git"]
+                        assert git["merged"] is False
+                        copies.append(self._repo_copy(app, username))
+                    elif step == "sign-out":
+                        ended = app.state.account_store.end_sessions(username)
+                        account_durability.publish_session_end(
+                            app.state.gitcrud, ended, actor=username
+                        )
+                    elif step == "hand-edit":
+                        edited = {"password_hash": hash_password(_HAND, rounds=4)}
+                        self._to_main(app, username, {**copies[-1], **edited})
+                    else:
+                        self._to_main(app, username, copies[int(step.removeprefix("merge-"))])
+
+        with _booted(settings) as (app, client):
+            works = [
+                password
+                for password in (shipped, _FIRST, _SECOND, _HAND)
+                if app.state.account_store.verify_password(username, password)
+            ]
+            assert works == [expected or shipped]
+            assert _logs_in(client, username, works[0])
+
+    @pytest.mark.parametrize("username", ["admin", "breakglass"])
+    def test_another_engine_starting_keeps_it_and_an_empty_store_takes_the_repos(
+        self, tmp_path, username
+    ):
+        settings = _settings(tmp_path, gitops=True, env=PROD)
+        with _booted(settings) as (app, client):
+            app.state.forge = _RecordingForge()
+            _reset(client, _alice(app, settings), username, _FIRST)
+            with _booted(settings) as (_, other):
+                assert _logs_in(other, username, _FIRST)
+            assert _logs_in(client, username, _FIRST)
+
+        rebuilt = _settings(tmp_path, gitops=True, env=PROD, auth_sub="rebuilt-auth")
+        with _booted(rebuilt) as (_, client):
+            assert not _logs_in(client, username, _FIRST)
+            assert _logs_in(
+                client, username, MINTED_ADMIN if username == "admin" else MINTED_BREAKGLASS
+            )
+
+    @pytest.mark.parametrize("username", ["admin", "breakglass"])
+    def test_what_it_replaced_stays_in_the_live_store(self, tmp_path, username, audit_events):
+        settings = _settings(tmp_path, gitops=True, env=PROD)
+        with _booted(settings) as (app, client):
+            app.state.forge = _RecordingForge()
+            headers = _alice(app, settings)
+            sent = [str(_reset(client, headers, username, new)) for new in (_FIRST, _SECOND)]
+            store = app.state.account_store
+            for path in (
+                f"{_ACCOUNTS}/{username}",
+                f"{_ACCOUNTS}/{username}/git-status",
+                _ACCOUNTS,
+                "/api/v1/auth/setup-status",
+                f"/api/v1/scim/v2/Users/{username}",
+            ):
+                answer = client.get(path, headers=headers)
+                assert answer.status_code == 200, answer.text
+                sent.append(answer.text)
+            repo = Repo(str(tmp_path / "deploy"))
+            blobs = b"".join(repo[sha].as_raw_string() for sha in repo.object_store)
+
+            replaced = store.get(username).replaced_hashes
+            assert len(replaced) == 2
+            sent += [str(audit_events), repr(store.get(username)), blobs.decode(errors="replace")]
+            for text in sent:
+                assert not [digest for digest in [*replaced, "replaced_hashes"] if digest in text]
+
+    def test_any_other_account_main_holds_keeps_its_new_password_too(self, tmp_path):
+        settings = _settings(tmp_path, gitops=True)
+        with _booted(settings) as (app, client):
+            headers = _alice(app, settings)
+            self._to_main(app, "alice", self._repo_copy(app, "alice"))
+            _reset(client, headers, "alice", _FIRST)
+        with _booted(settings) as (_, client):
+            assert _logs_in(client, "alice", _FIRST)
+            assert not _logs_in(client, "alice", MINTED_USER)
+
+    def test_a_change_that_lands_on_main_records_nothing(self, tmp_path):
+        settings = _settings(tmp_path, gitops=True)
+        with _booted(settings) as (app, client):
+            _reset(client, _alice(app, settings), "admin", _FIRST)
+            assert app.state.account_store.get("admin").replaced_hashes == []
 
 
 # -- admin: its first password comes from the deployment ------

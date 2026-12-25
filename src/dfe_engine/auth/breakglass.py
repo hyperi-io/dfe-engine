@@ -161,7 +161,7 @@ def seed(
     mint_password: str = "",
     recovery_email: str = "",
 ) -> str:
-    """Reconcile the break-glass account against the committed hash. Returns the hash.
+    """Reconcile the break-glass account against the committed hash. Returns the hash it now has.
 
     Mints the hash first when none is committed and a first-boot password was
     configured. With no gitcrud and no committed hash there is nothing durable to
@@ -178,6 +178,11 @@ def seed(
         return ""
 
     account = account_store.get(USERNAME)
+    if account is not None and account.has_replaced(digest):
+        # The review of the live password has not merged, so main still holds the one before it.
+        digest = account.password_hash
+    elif account is not None and account.replaced_hashes:
+        account = account_store.update(USERNAME, replaced_hashes=[])
     from dfe_engine.auth.bootstrap import seeded_account_email
 
     wanted = seeded_account_email(USERNAME, recovery_email)

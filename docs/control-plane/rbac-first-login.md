@@ -45,7 +45,7 @@ A docker install published as one compose file has no checkout and so no `make`.
 - `admin`: the live account store and its whole account doc at `governance/rbac/accounts/<admin>.yaml`. With gitops off, the live account store alone.
 - `breakglass`: its bcrypt hash at `governance/settings/auth.yaml`, which every boot seeds the account from. With gitops off there is no `breakglass` account.
 
-A deployment that commits straight to main (dev, solo, auto-merge) is done at once. Production with `DFE_ENGINE_GITOPS_MODE=team` opens a review instead, and the response's `git.pending` holds the PR URL, or the merge command when no forge is configured. A restart before the review merges brings the old password back. `GET /auth/accounts/{username}/git-status` reports when it has merged.
+A deployment that commits straight to main (dev, solo, auto-merge) is done at once. Production with `DFE_ENGINE_GITOPS_MODE=team` opens a review instead, and the response's `git.pending` holds the PR URL, or the merge command when no forge is configured. The new password holds across a restart while the review is open. An engine started on an empty auth directory takes the deploy repo's copy, so merge the review. A hash edited by hand on the deploy repo's main wins at the next start. `GET /auth/accounts/{username}/git-status` reports when it has merged.
 
 `POST /auth/accounts/{admin}/rotate-password` changes the value the deployment injects, not the live password. It writes the deployment's secret store when `DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD_SECRET_PATH` is set. Otherwise it answers 501 with the command that changes it where the deployment keeps it (`store_command`):
 

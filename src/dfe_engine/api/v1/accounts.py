@@ -99,6 +99,7 @@ from dfe_engine.auth.membership import (
     groups_held_by_link,
 )
 from dfe_engine.auth.rbac_scopes import scopes_dict
+from dfe_engine.gitcrud.engine import GitCrud
 from dfe_engine.names import VALID_NAME, InvalidNameError, StoreName
 from dfe_engine.orgs.role_groups import usable_org_admins
 
@@ -698,7 +699,9 @@ def _refuse_external(account: Account) -> None:
         )
 
 
-def _write_new_password(store: Any, existing: Account, new_password: str) -> bool:
+def _write_new_password(
+    store: Any, existing: Account, new_password: str, gc: GitCrud | None
+) -> bool:
     """Store *new_password* on *existing*, unless it is the current or last issued one.
 
     Blocking: three bcrypt operations, so the caller runs it off the event loop.
@@ -712,7 +715,8 @@ def _write_new_password(store: Any, existing: Account, new_password: str) -> boo
     )
     if reused:
         return False
-    store.reset_password(existing.username, new_password)
+    repo_hash = account_durability.repo_password_hash(gc, existing.username)
+    store.reset_password(existing.username, new_password, repo_hash=repo_hash)
     return True
 
 
@@ -735,7 +739,8 @@ async def _reset_stored_password(
     if existing is None:
         raise ProblemError(404, f"Account '{username}' not found", code="not_found")
     _refuse_external(existing)
-    if not await run_blocking(_write_new_password, store, existing, new_password):
+    gc = getattr(request.app.state, "gitcrud", None)
+    if not await run_blocking(_write_new_password, store, existing, new_password, gc):
         raise ProblemError(
             400,
             "New password must differ from the account's current password "
@@ -751,6 +756,8 @@ async def _reset_stored_password(
         account=stored,
         actor=actor,
     )
+    if git.enabled and git.merged and stored.replaced_hashes:
+        store.update(username, replaced_hashes=[])
     return ResetPasswordResponse(git=git)
 
 

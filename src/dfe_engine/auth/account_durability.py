@@ -51,7 +51,7 @@ from dfe_engine.gitcrud.routing import (
     route_write,
 )
 from dfe_engine.gitops.repo import GitopsRemoteError
-from dfe_engine.yaml_utils import yaml_load_string
+from dfe_engine.yaml_utils import YAMLError, yaml_load_string
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -74,6 +74,13 @@ _SESSION_STATE = (
     "disabled_at",
     "blocked",
     "blocked_at",
+)
+# What a live account keeps while the deploy repo holds a password hash it replaced.
+_PASSWORD_STATE = (
+    "password_hash",
+    "password_change_required",
+    "seeded_password_hash",
+    "replaced_hashes",
 )
 # One read-and-write, then one more when another write lands between the two.
 _SESSION_END_ATTEMPTS = 2
@@ -229,9 +236,9 @@ def publish_breakglass_hash(
 ) -> WriteOutcome | None:
     """Commit a new ``breakglass`` hash to the governance settings. None without gitops.
 
-    The boot reconcile puts the committed hash back over the live account
-    (:func:`dfe_engine.auth.breakglass.seed`), so a password change that stopped
-    at the live store would be undone by the next restart. Routed like an account
+    An engine whose live store is empty seeds the account from the committed hash
+    (:func:`dfe_engine.auth.breakglass.seed`), so a password change that stopped at
+    the live store would not survive a rebuild. Routed like an account
     change: direct to main in dev/solo, a review PR in production+team, a review
     branch and the merge command when that posture has no forge.
     """
@@ -496,6 +503,19 @@ def breakglass_state(
     )
 
 
+def repo_password_hash(gc: GitCrud | None, username: str) -> str:
+    """The password hash the deploy repo's main holds for *username*, empty when it has none."""
+    if gc is None:
+        return ""
+    if username == breakglass.USERNAME:
+        return breakglass.stored_hash(gc)
+    try:
+        value = gc.get(ACCOUNTS_CLASS, username).get("password_hash")
+    except ResourceNotFoundError, YAMLError:
+        return ""
+    return value if isinstance(value, str) else ""
+
+
 # -- Boot hydration -------------------------------------------
 
 
@@ -513,7 +533,9 @@ def hydrate_from_deploy_repo(
 
     An account the live store still holds keeps the later of the two session ends
     (:func:`~dfe_engine.auth.accounts.later_session_end`), so a token it refused is
-    not let back in, and that later end is committed back to the deploy repo.
+    not let back in, and that later end is committed back to the deploy repo. It also
+    keeps its password while the deploy repo holds one it replaced, as it does until the
+    review of a password change merges. Any other hash there wins and clears the record.
     """
     if gc is None:
         return 0
@@ -524,13 +546,16 @@ def hydrate_from_deploy_repo(
             doc = gc.get(ACCOUNTS_CLASS, name)
         except ResourceNotFoundError:
             continue
-        durable = Account.model_validate({**doc, "username": name})
+        durable = Account.model_validate({**doc, "username": name, "replaced_hashes": []})
         live = account_store.get(name)
         account = durable if live is None else later_session_end(durable, live)
+        sessions_ended = account != durable
+        if live is not None and live.has_replaced(durable.password_hash):
+            account = account.model_copy(update={f: getattr(live, f) for f in _PASSWORD_STATE})
         # The deploy repo is the durable authority, so it may hold a retired admin
         # the protected-name floor would otherwise refuse to write back disabled.
         account_store.put(account, allow_protected=True)
-        if account != durable:
+        if sessions_ended:
             publish_session_end(gc, account, actor="dfe-engine")
         restored += 1
     return restored

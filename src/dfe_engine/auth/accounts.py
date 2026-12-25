@@ -52,6 +52,9 @@ from dfe_engine.yaml_utils import yaml_dump, yaml_dump_string, yaml_load_cached
 BCRYPT_ROUNDS = 12
 """The bcrypt cost every stored password hash is made at."""
 
+_REPLACED_KEPT = 20
+"""How many replaced password hashes an account records, the oldest dropped first."""
+
 BCRYPT_MAX_PASSWORD_BYTES = 72
 """The longest password, in UTF-8 bytes, bcrypt hashes. It refuses a longer one."""
 
@@ -169,6 +172,11 @@ class Account(BaseModel):
 
     Kept after the owner's change, so the boot reconcile can tell an injected
     password it already issued from one the deployment has since rotated."""
+    replaced_hashes: list[str] = Field(default_factory=list, exclude=True, repr=False)
+    """SHA-256 of each password hash a change replaced since the deploy repo last had the current one.
+
+    While the deploy repo holds one of these, a restart keeps the live password. It is
+    in the live store's file alone, so every other dump of an account leaves it out."""
     session_epoch: str = ""
     """Replaced whenever every session of the account ends: its owner logs out, its
     password changes, or it is disabled, blocked, re-enabled or unblocked. Empty until
@@ -213,6 +221,10 @@ class Account(BaseModel):
     def session_subject(self) -> str:
         """The ``sub`` a session token for this account carries, which the per-request lookup binds back to it."""
         return self.subject or self.username
+
+    def has_replaced(self, password_hash: str) -> bool:
+        """Whether a password change here replaced *password_hash*, which the deploy repo still holds."""
+        return _hash_digest(password_hash) in self.replaced_hashes
 
     def session_marker(self) -> str:
         """The value a session token minted for this account now carries.
@@ -499,7 +511,12 @@ class AccountStore:
         self._write(path, account.model_copy(update={"last_login_at": _now()}))
 
     def reset_password(
-        self, username: str, new_password: str, *, change_required: bool = False
+        self,
+        username: str,
+        new_password: str,
+        *,
+        change_required: bool = False,
+        repo_hash: str = "",
     ) -> None:
         """Replace the stored password hash with a fresh bcrypt hash.
 
@@ -508,6 +525,8 @@ class AccountStore:
             new_password: New plaintext password.
             change_required: The password is issued, not the owner's own. False
                 clears a pending change, which is what the owner's own reset does.
+            repo_hash: The hash the deploy repo holds for the account, empty for none.
+                Recorded with the live one as replaced (:attr:`Account.replaced_hashes`).
 
         Raises:
             KeyError: If no account with *username* exists.
@@ -517,9 +536,15 @@ class AccountStore:
             raise KeyError(username)
 
         account = self._read(path)
+        current = account.password_hash
         account = account.model_copy(
             update=_password_update(account, new_password, change_required)
         )
+        if repo_hash:
+            # The deploy repo's hash goes to the end each time, so the bound never drops it.
+            replaced = [*dict.fromkeys(_hash_digest(h) for h in (current, repo_hash))]
+            earlier = [h for h in account.replaced_hashes if h not in replaced]
+            account.replaced_hashes = [*earlier, *replaced][-_REPLACED_KEPT:]
         self._write(path, account)
 
     def end_sessions(self, username: str) -> Account:
@@ -675,6 +700,8 @@ class AccountStore:
         home = self._home(account=account)
         home.parent.mkdir(exist_ok=True)
         data = account.model_dump(exclude={"username"})
+        if account.replaced_hashes:
+            data["replaced_hashes"] = account.replaced_hashes
         yaml_dump(data, home)
         if home != path:
             path.unlink(missing_ok=True)
@@ -726,6 +753,7 @@ _UPDATABLE_FIELDS = (
     "email_verified",
     "linked_to",
     "identities",
+    "replaced_hashes",
 )
 
 
@@ -1008,6 +1036,11 @@ def _password_update(
 def hash_password(password: str, rounds: int = BCRYPT_ROUNDS) -> str:
     """Bcrypt-hash *password* and return the hash as a UTF-8 string."""
     return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt(rounds=rounds)).decode("utf-8")
+
+
+def _hash_digest(password_hash: str) -> str:
+    """The SHA-256 *password_hash* is recorded by once replaced."""
+    return hashlib.sha256(password_hash.encode()).hexdigest()
 
 
 def matches_digest(password: str, digest: str) -> bool:
