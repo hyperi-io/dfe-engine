@@ -32,7 +32,7 @@ ALLOWED_TYPES = frozenset(
 _CLASS_TYPE = {
     "helmvars": "cfg",
     "governance": "rbac",  # rbac/actions/policies, action invokes override to "action"
-    "hunts": "hunt",
+    "hunt": "hunt",
     "rule": "rule",
     "datamodel": "schema",
     "schema": "schema",
