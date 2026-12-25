@@ -19,7 +19,7 @@ from dfe_engine.gitcrud import (
 
 
 def test_default_registry_classes_are_the_rbac_prefixes():
-    # deploy-repo scope: helmvars + governance + library + sources (the first
+    # deploy-repo scope: helmvars + governance + library + source (the first
     # datamodel class to land. The rest arrive with multi-repo) + schema (the
     # derived column selections those sources name) + the hunt and rule classes
     # the hunt runner git-syncs
@@ -30,7 +30,7 @@ def test_default_registry_classes_are_the_rbac_prefixes():
         "library",
         "rule",
         "schema",
-        "sources",
+        "source",
     ]
 
 
@@ -54,9 +54,9 @@ def test_library_class_registered():
 def test_sources_class_registered():
     cls = default_registry().get("sources")
     assert cls.directory == "config/sources"
-    assert cls.rbac_prefix == "sources"
+    assert cls.rbac_prefix == "source"
     assert cls.versioned is True
-    assert cls.action("write") == "sources:write"
+    assert cls.action("write") == "source:write"
 
 
 def test_default_registry_governance_types_share_the_class_prefix():

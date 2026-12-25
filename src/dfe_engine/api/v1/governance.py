@@ -24,26 +24,30 @@ import functools
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from scalo.api import DryRun, ListParams, Page, ProblemError, paginate
 
 from dfe_engine.api.deps import (
     CurrentUser,
     Settings,
     check_action,
+    is_action_allowed,
     live_role_config,
     require_action,
 )
 from dfe_engine.api.errors import backend_failure
 from dfe_engine.api.review import apply_review_headers
-from dfe_engine.api.v1.backing_services import guard_action_change
+from dfe_engine.api.v1.backing_services import SCALE_DOWN_REFUSAL, guard_action_change
+from dfe_engine.api.v1.gitops import may_read_resource
 from dfe_engine.api.v1.helm import has_override
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.appmgmt import contract
-from dfe_engine.auth.audit import audit_resource_change
+from dfe_engine.auth import AuthContext, AuthorizationError
+from dfe_engine.auth.audit import audit_permission_denied, audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud import GitCrud, ResourceNotFoundError
 from dfe_engine.gitcrud.commit_policy import CommitPolicyError, validate_name
+from dfe_engine.gitcrud.registry import UnknownResourceClassError
 from dfe_engine.gitcrud.routing import ReviewRequiredError, WriteOutcome, route_write
 from dfe_engine.governance import (
     ActionDef,
@@ -56,11 +60,14 @@ from dfe_engine.governance import (
     ProtectedPolicy,
     ProtectedVarError,
 )
+from dfe_engine.governance.actions import Told
 from dfe_engine.source.flow import stage_instance_ceiling
 
 router = APIRouter(prefix="/governance", tags=["Governed Ops: Actions"], dependencies=[WRITE_TURN])
 
 _POLICY_CLASS = "policies"
+
+_UNREAD_REFUSAL = "refused, and the reason is not shown because you may not read it"
 
 _CH_UNAVAILABLE = "ClickHouse is unreachable; the engine log has the connection error"
 
@@ -82,6 +89,10 @@ class InvokeResponse(BaseModel):
     review_required: bool = False
     pr_url: str | None = None
     diff: list[dict[str, Any]]
+    not_shown: list[str] = Field(
+        default=[],
+        description="Each class/name the action changes that the caller may not read, left out of diff",
+    )
 
 
 def _gitcrud(request: Request) -> GitCrud:
@@ -115,6 +126,28 @@ def _check_name(name: str) -> None:
         validate_name(name)
     except CommitPolicyError as exc:
         raise ProblemError(400, str(exc), code="invalid_name") from exc
+
+
+def _unreadable(request: Request, user: AuthContext, action: ActionDef) -> list[str]:
+    """Each ``class/name`` ``action`` changes whose vars ``/gitops/classes`` keeps from the caller.
+
+    No action may change a governance or an unknown class, so neither is ever read.
+    """
+    gc = _gitcrud(request)
+    kept = []
+    for cls, name in dict.fromkeys((change.cls, change.name) for change in action.changes):
+        try:
+            opened = gc.registry.get(cls).rbac_prefix != "governance"
+        except UnknownResourceClassError:
+            continue
+        if opened and not may_read_resource(request, user, gc, cls, name):
+            kept.append(f"{cls}/{name}")
+    return kept
+
+
+def _shown_diff(diff: list[dict[str, Any]], unreadable: list[str]) -> list[dict[str, Any]]:
+    """The entries of ``diff`` on resources the caller may read."""
+    return [entry for entry in diff if f"{entry['cls']}/{entry['name']}" not in unreadable]
 
 
 def _route_admin_write(
@@ -197,6 +230,8 @@ def invoke_action(
     409 ``managed_by_provider`` for a read-only value of a service DFE does not run,
     then 400 ``scale_down_refused`` where it lowers or un-declares a node or broker
     count.
+    ``diff`` holds the changes to what the caller may read, and ``not_shown`` names the
+    rest. A refusal there gives no reason.
     Direct commit in dev/solo. A production+team invoke is routed to a review PR (or
     409 ``review_required`` when no forge is configured).
     """
@@ -214,6 +249,7 @@ def invoke_action(
 
     policy = getattr(request.app.state, "policy_store", None)
     override = has_override(request, user)
+    unreadable = _unreadable(request, user, action)
 
     # Validate + build the diff via a dry run first: this surfaces protected-var /
     # forbidden / policy / param violations BEFORE any review-vs-direct routing,
@@ -225,7 +261,9 @@ def invoke_action(
     except InvalidParamsError as exc:
         raise ProblemError(422, str(exc), code="invalid_params") from exc
     except InvalidDocumentError as exc:
-        raise ProblemError(422, str(exc), code="invalid_document") from exc
+        target = str(exc).partition(":")[0]
+        told = f"{target}: {_UNREAD_REFUSAL}" if target in unreadable else str(exc)
+        raise ProblemError(422, told, code="invalid_document") from exc
     except ProtectedVarError as exc:
         raise ProblemError(403, str(exc), code="protected_var") from exc
     except ActionForbiddenError as exc:
@@ -237,16 +275,27 @@ def invoke_action(
 
     # The infra overlay's guards judge what the action leaves, as on a direct write there.
     for change in action.changes:
-        guard_action_change(
-            request,
-            change.cls,
-            change.name,
-            change.path,
-            preview.documents[(change.cls, change.name)],
-        )
+        try:
+            guard_action_change(
+                request,
+                change.cls,
+                change.name,
+                change.path,
+                preview.documents[(change.cls, change.name)],
+            )
+        except ProblemError as exc:
+            target = f"{change.cls}/{change.name}"
+            if target not in unreadable or exc.problem.code != SCALE_DOWN_REFUSAL:
+                raise
+            raise ProblemError(
+                400, f"{target}:{change.path}: {_UNREAD_REFUSAL}", code=SCALE_DOWN_REFUSAL
+            ) from exc
 
+    diff = _shown_diff(preview.diff, unreadable)
     if dry_run:
-        return InvokeResponse(dry_run=True, changed=False, commit_sha=None, diff=preview.diff)
+        return InvokeResponse(
+            dry_run=True, changed=False, commit_sha=None, diff=diff, not_shown=unreadable
+        )
 
     def _write(branch: str):
         return store.invoke(
@@ -289,7 +338,8 @@ def invoke_action(
         auto_merged=outcome.auto_merged,
         review_required=outcome.review_required,
         pr_url=outcome.pr_url,
-        diff=preview.diff,
+        diff=diff,
+        not_shown=unreadable,
     )
 
 
@@ -299,16 +349,57 @@ class ValidateResponse(BaseModel):
     valid: bool
     errors: list[str]
     diff: list[dict[str, Any]]
+    not_shown: list[str] = Field(
+        default=[],
+        description=(
+            "Each class/name the definition changes that the caller may not read, left out of "
+            "diff. An error on one gives no reason"
+        ),
+    )
+
+
+def _class_write_refusals(request: Request, user: AuthContext, action: ActionDef) -> list[str]:
+    """Each class ``action`` changes that the caller may not write directly, with the missing grant.
+
+    An unknown class is left to the store, which refuses it.
+    """
+    registry = _gitcrud(request).registry
+    refusals = []
+    for cls in sorted({change.cls for change in action.changes}):
+        try:
+            found = registry.get(cls)
+        except UnknownResourceClassError:
+            continue
+        needs = found.action("write")
+        if not is_action_allowed(request, user, needs):
+            refusals.append(f"{cls}: defining an action that changes this class needs '{needs}'")
+    return refusals
+
+
+def _told(
+    request: Request, user: AuthContext, unreadable: list[str], cls: str, name: str, reason: str
+) -> str | None:
+    """What the caller is told of ``reason``, which quotes the stored ``cls``/``name``.
+
+    None where they may not write the class either: a line would tell them how the
+    stored document compares, and the missing write grant already refuses them.
+    """
+    if f"{cls}/{name}" not in unreadable:
+        return reason
+    writes = _gitcrud(request).registry.get(cls).action("write")
+    return _UNREAD_REFUSAL if is_action_allowed(request, user, writes) else None
 
 
 def _overlay_refusal(
-    request: Request, cls: str, name: str, path: str, document: dict
+    request: Request, told: Told, cls: str, name: str, path: str, document: dict
 ) -> str | None:
     """The message invoke refuses this change with under the infra overlay guards, or None."""
     try:
         guard_action_change(request, cls, name, path, document)
     except ProblemError as exc:
-        return exc.problem.detail
+        reason = exc.problem.detail or ""
+        # Only the count guard compares with a stored value.
+        return told(cls, name, reason) if exc.problem.code == SCALE_DOWN_REFUSAL else reason
     return None
 
 
@@ -322,20 +413,30 @@ def validate_action(body: ActionDef, user: CurrentUser, request: Request) -> Val
 
     Nothing is committed - this is the authoring hand-hold, run before the
     define endpoint so a wizard can show the full diff and every problem in
-    one round trip. That includes each change invoke would refuse under the
+    one round trip. That includes each class the caller lacks write on, and each change invoke would refuse under the
     infra overlay guards (``managed_by_provider``, ``scale_down_refused``), on
-    every enum map branch, reported by its message.
+    every enum map branch, reported by its message. ``diff`` holds the changes to what
+    the caller may read, and ``not_shown`` names the rest.
     """
     _check_name(body.name)
     policy = getattr(request.app.state, "policy_store", None)
     override = has_override(request, user)
+    unreadable = _unreadable(request, user, body)
+    told = functools.partial(_told, request, user, unreadable)
     diff, errors = _actions(request).preview(
         body,
         policy=policy,
         override=override,
-        guard=functools.partial(_overlay_refusal, request),
+        guard=functools.partial(_overlay_refusal, request, told),
+        told=told,
     )
-    return ValidateResponse(valid=not errors, errors=errors, diff=diff)
+    errors += _class_write_refusals(request, user, body)
+    return ValidateResponse(
+        valid=not errors,
+        errors=errors,
+        diff=_shown_diff(diff, unreadable),
+        not_shown=unreadable,
+    )
 
 
 @router.post(
@@ -350,10 +451,20 @@ def create_action(
 
     400 ``credential_in_action`` where a change targets a credential: the definition
     is committed to the deploy repo, so a credential in it is plaintext in history.
+    403 where the caller lacks write on a class the action changes, and 403
+    ``action_forbidden`` where it changes the orgs a hunt reads.
     """
     _check_name(body.name)
+    refusals = _class_write_refusals(request, user, body)
+    if refusals:
+        reason = "; ".join(refusals)
+        audit_permission_denied(user.user_id, scopes_dict["governance_write"], user.roles, reason)
+        raise AuthorizationError(reason)
     try:
+        _actions(request).refuse_read_scope(body)
         _actions(request).refuse_credentials(body)
+    except ActionForbiddenError as exc:
+        raise ProblemError(403, str(exc), code="action_forbidden") from exc
     except CredentialInActionError as exc:
         raise ProblemError(400, str(exc), code="credential_in_action") from exc
 

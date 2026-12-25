@@ -20,9 +20,11 @@ must be "-" (stored as ""). Reads that are not visible return 404;
 forbidden writes return 403.
 """
 
+import functools
 import json
 from collections.abc import Callable, Coroutine
 from datetime import datetime
+from threading import Lock
 from typing import Any, Literal
 
 from clickhouse_connect.driver.exceptions import ClickHouseError
@@ -31,6 +33,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel
 from scalo.api import CliHints, ListParams, Page, ProblemError, paginate, scalo_extra
+from scalo.concurrency import run_blocking
 from scalo.logger import logger
 
 from dfe_engine.api import body_limits
@@ -84,6 +87,9 @@ class _ClickHouseRoute(APIRoute):
 
 
 router = APIRouter(prefix="/repository", tags=["Repository"], route_class=_ClickHouseRoute)
+
+# One per user who has patched preferences in this process.
+_PREFS_LOCKS: dict[str, Lock] = {}
 
 _VALID_SCOPES = ("system", "org", "group", "user")
 
@@ -275,7 +281,7 @@ def _precondition_failed(current_etag: str | None) -> JSONResponse:
 
 
 @router.get("/preferences", response_model=PreferencesResponse, openapi_extra=CLI_HIDDEN)
-async def get_preferences(
+def get_preferences(
     user: CurrentUser,
     ch_client: ClickHouseClient,
     settings: Settings,
@@ -286,7 +292,7 @@ async def get_preferences(
 
 
 @router.patch("/preferences", response_model=PreferencesResponse, openapi_extra=CLI_HIDDEN)
-async def patch_preferences(
+def patch_preferences(
     user: CurrentUser,
     ch_client: ClickHouseClient,
     settings: Settings,
@@ -299,30 +305,32 @@ async def patch_preferences(
     removes a user-layer key (falling back to the inherited value).
     """
     store = _store(ch_client, settings)
-    current = store.get("user", user.user_id, _PREFS_NAMESPACE, _PREFS_KEY)
-    current_doc = (_decode_json(current) or {}) if current else {}
-    new_doc = json_merge_patch(current_doc, patch)
+    # Held from the read to the write, or two patches in flight drop one's keys.
+    with _PREFS_LOCKS.setdefault(user.user_id, Lock()):
+        current = store.get("user", user.user_id, _PREFS_NAMESPACE, _PREFS_KEY)
+        current_doc = (_decode_json(current) or {}) if current else {}
+        new_doc = json_merge_patch(current_doc, patch)
 
-    payload = json.dumps(new_doc, separators=(",", ":")).encode("utf-8")
-    if len(payload) > settings.repository.max_prefs_bytes:
-        raise ProblemError(
-            413,
-            f"Preferences exceed {settings.repository.max_prefs_bytes} bytes",
-            code="payload_too_large",
-        )
-    try:
-        meta = store.put(
-            "user",
-            user.user_id,
-            _PREFS_NAMESPACE,
-            _PREFS_KEY,
-            payload,
-            "application/json",
-            user.user_id,
-            if_match=if_match,
-        )
-    except ConflictError as exc:
-        return _precondition_failed(exc.current_etag)
+        payload = json.dumps(new_doc, separators=(",", ":")).encode("utf-8")
+        if len(payload) > settings.repository.max_prefs_bytes:
+            raise ProblemError(
+                413,
+                f"Preferences exceed {settings.repository.max_prefs_bytes} bytes",
+                code="payload_too_large",
+            )
+        try:
+            meta = store.put(
+                "user",
+                user.user_id,
+                _PREFS_NAMESPACE,
+                _PREFS_KEY,
+                payload,
+                "application/json",
+                user.user_id,
+                if_match=if_match,
+            )
+        except ConflictError as exc:
+            return _precondition_failed(exc.current_etag)
     return _effective_preferences(
         store, user, user_doc_override=new_doc, user_etag_override=meta["etag"]
     )
@@ -337,7 +345,7 @@ async def patch_preferences(
     response_model=Page[ObjectEntry],
     openapi_extra=scalo_extra(verb="list", cli=CliHints(hidden=True)),
 )
-async def list_objects(
+def list_objects(
     query: ListParams,
     scope: RepositoryScope,
     scope_id: str,
@@ -355,7 +363,7 @@ async def list_objects(
 
 
 @router.get("/objects/{scope}/{scope_id}/{namespace}/{key}", openapi_extra=CLI_HIDDEN)
-async def get_object(
+def get_object(
     scope: RepositoryScope,
     scope_id: str,
     namespace: str,
@@ -408,15 +416,18 @@ async def put_object(
 
     store = _store(ch_client, settings)
     try:
-        meta = store.put(
-            scope,
-            stored_id,
-            namespace,
-            key,
-            body,
-            content_type,
-            user.user_id,
-            if_match=if_match,
+        meta = await run_blocking(
+            functools.partial(
+                store.put,
+                scope,
+                stored_id,
+                namespace,
+                key,
+                body,
+                content_type,
+                user.user_id,
+                if_match=if_match,
+            )
         )
     except ConflictError as exc:
         return _precondition_failed(exc.current_etag)
@@ -432,7 +443,7 @@ async def put_object(
     status_code=204,
     openapi_extra=CLI_HIDDEN,
 )
-async def delete_object(
+def delete_object(
     scope: RepositoryScope,
     scope_id: str,
     namespace: str,

@@ -18,6 +18,7 @@ import pytest
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.governance import PolicyStore
+from tests.support.held_callers import caller_in_group, define_role
 
 _HUNT = {
     "display_name": "Certutil Abuse",
@@ -86,11 +87,10 @@ def _define_rule(client, headers, path: str, value) -> None:
     ("path", "value", "message"),
     [
         ("global_source_table_name", "url('http://203.0.113.9/x', 'CSV')", "is not a table name"),
-        ("query", "ALTER TABLE dfe.main DELETE WHERE 1", "must be a SELECT"),
         ("checkpoint_timestamp_field", "lower(host)", "is not a column name"),
         ("timestamp_field", "lower(host)", "is not a column name"),
     ],
-    ids=["source", "query", "timestamp field", "timestamp field, by its other name"],
+    ids=["source", "timestamp field", "timestamp field, by its other name"],
 )
 def test_an_action_that_breaks_a_hunt_is_422(
     client, app, admin_headers, tmp_path, path, value, message, dry_run
@@ -157,3 +157,68 @@ def test_an_action_that_leaves_an_ordinary_condition_is_applied(
 
     assert resp.status_code == 200, resp.text
     assert crud.get("rules", "certutil")["where_clause"] == "process_name = 'notepad.exe'"
+
+
+ACTIONS = "/api/v1/governance/admin/actions"
+
+
+@pytest.mark.parametrize("path", ["query", "customers", "customer_tenant_ids.org_a"])
+def test_an_action_changing_the_orgs_a_hunt_reads_is_not_defined(
+    client, app, admin_headers, tmp_path, path
+):
+    crud = _wire(app, tmp_path)
+    change = {"cls": "hunts", "name": "windows_hunt", "path": path, "value": ["org_b"]}
+
+    resp = client.post(ACTIONS, json={"name": "widen", "changes": [change]}, headers=admin_headers)
+
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["code"] == "action_forbidden"
+    assert crud.list("actions") == []
+
+
+@pytest.mark.parametrize(
+    ("cls", "path", "needs"),
+    [
+        ("hunts", "cron", "hunt:write"),
+        ("rules", "severity", "rule:write"),
+        ("sources", "description", "source:write"),
+        ("compat_profiles", "description", "source:write"),
+        ("meta_schemas", "description", "schema:write"),
+        ("library", "description", "library:write"),
+        ("infravars", "note", "helmvars:write"),
+    ],
+)
+def test_defining_an_action_needs_write_on_each_class_it_changes(
+    app, client, api_settings, tmp_path, cls, path, needs
+):
+    crud = _wire(app, tmp_path)
+    define_role(app, "author", ["governance:*"], scoped=False)
+    define_role(app, "author_of_it", ["governance:*", needs], scoped=False)
+    without = caller_in_group(app, api_settings, "without", roles=["author"], org_ids=[])
+    holding = caller_in_group(app, api_settings, "holding", roles=["author_of_it"], org_ids=[])
+    body = {"name": "dial", "changes": [{"cls": cls, "name": "it", "path": path, "value": "x"}]}
+
+    def checked(caller) -> list[str]:
+        return caller.post(f"{ACTIONS}/validate", json=body).json()["errors"]
+
+    refused = without.post(ACTIONS, json=body)
+
+    assert refused.status_code == 403, refused.text
+    assert crud.list("actions") == []
+    assert any(needs in error for error in checked(without))
+    assert not any(needs in error for error in checked(holding))
+    assert holding.post(ACTIONS, json=body).status_code == 201
+    # Replacing the stored definition is held to the same grants.
+    assert without.post(ACTIONS, json=body).status_code == 403
+
+
+def test_an_operator_runs_an_action_without_write_on_what_it_changes(
+    app, client, api_settings, admin_headers, tmp_path
+):
+    crud = _wire(app, tmp_path)
+    _define(client, admin_headers, "cron", "*/15 * * * *")
+    define_role(app, "repointer", ["action:invoke:repoint"], scoped=False)
+    operator = caller_in_group(app, api_settings, "ops", roles=["repointer"], org_ids=[])
+
+    assert operator.post("/api/v1/governance/actions/repoint/invoke").status_code == 200
+    assert crud.get("hunts", "windows_hunt")["cron"] == "*/15 * * * *"

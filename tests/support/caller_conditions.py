@@ -212,8 +212,5 @@ ORDINARY_SCOPE_TEXT = {
     "a materialized column": "host_upper = 'WEB'",
     "an alias column": "host_lower = 'web'",
     "a column named like the row alias": "dfe_row_name = 'web'",
-    "the org column": "_org_id != '' AND host = 'web'",
-    "a lookup of the same table": (
-        "host IN (SELECT host FROM `{db}`.main WHERE _org_id = 'other' AND host = 'web')"
-    ),
+    "a lookup of the same table": ("host IN (SELECT host FROM `{db}`.main WHERE host = 'web')"),
 }

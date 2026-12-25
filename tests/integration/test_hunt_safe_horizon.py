@@ -82,7 +82,7 @@ def cluster(three_replicas):
 def _hunt(tmp_path, db: str) -> tuple[str, str, dict]:
     org = f"org-{uuid.uuid4().hex[:8]}"
     hunt = f"lag_{uuid.uuid4().hex[:8]}"
-    write_rule(tmp_path / "rules", f"{hunt}_rule", f"_org_id = '{org}'")
+    write_rule(tmp_path / "rules", f"{hunt}_rule", "isNotNull(_timestamp)")
     write_hunt(tmp_path / "hunts", hunt, f"{hunt}_rule", db, customers=[org])
     specs = load_specs(tmp_path / "hunts", rules_dir=tmp_path / "rules")
     return hunt, org, specs

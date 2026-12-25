@@ -105,7 +105,7 @@ def test_a_refused_shape_really_matches_every_event(ch_client, seeded, manager, 
     assert result.cost_estimate is None
 
 
-@pytest.mark.parametrize("where", ["_json.kind = 'login'", "_org_id = 'other'"])
+@pytest.mark.parametrize("where", ["_json.kind = 'login'", "_json.kind = 'alert'"])
 def test_a_near_miss_matches_less_and_is_measured(ch_client, seeded, manager, where):
     total, matched = ch_client.query(
         f"SELECT count(), countIf({where}) FROM `{seeded}`.`main`"

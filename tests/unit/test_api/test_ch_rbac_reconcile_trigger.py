@@ -218,7 +218,7 @@ def _failed_runs(manager) -> float:
     return 0.0
 
 
-def test_a_unit_test_app_never_reconciles_against_a_listening_clickhouse(api_settings):
+def test_a_unit_test_app_never_reconciles_against_a_listening_clickhouse(api_settings, monkeypatch):
     """Startup and an org write both reconcile. Neither may dial the configured ClickHouse.
 
     A developer's local stack publishes its ClickHouse on the default address, and
@@ -239,6 +239,8 @@ def test_a_unit_test_app_never_reconciles_against_a_listening_clickhouse(api_set
     api_settings.clickhouse.secure = False
     # The manager is a process singleton, so one another test built would point elsewhere.
     ClickHouseManager.reset_instance()
+    # The background reachability ping dials too, and only the reconcile is under test.
+    monkeypatch.setattr(ClickHouseManager, "ping", lambda self: False)
     manager = create_metrics("test", backend="prometheus", enable_auto_update=False)
     application = create_app(settings=api_settings, metrics_manager=manager)
     try:

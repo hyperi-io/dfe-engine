@@ -238,3 +238,24 @@ def test_executions_need_rule_read(
         response = caller.get(url)
 
     assert response.status_code == status, response.text
+
+
+@pytest.mark.parametrize("scoped", [True, False], ids=["held-to-an-org", "every-org"])
+def test_a_caller_sees_through_a_rule_only_the_fires_its_hunt_shows_them(
+    app, client, api_settings, created_hunt, stored_rule, monkeypatch, scoped
+):
+    from dfe_engine.api.v1 import hunts, rulesV2
+
+    for module in (hunts, rulesV2):
+        monkeypatch.setattr(module, "_data_database_client", lambda _s: (_Executions(), "dfe"))
+    monkeypatch.setattr(hunts, "read_hunt_executions", lambda *_args, **_kwargs: ([], 0))
+    define_role(app, "reads", ["hunt:read", "rule:read"], scoped=scoped)
+    caller = caller_in_group(app, api_settings, "reads", roles=["reads"], org_ids=["org_a"])
+
+    of_hunt = caller.get(f"/api/v1/hunts/{created_hunt}/executions")
+    of_rule = caller.get(f"/api/v1/rules-v2/{stored_rule}/executions")
+
+    assert of_hunt.status_code == (403 if scoped else 200)
+    assert of_rule.status_code == 200
+    assert of_rule.json()["total_size"] == (0 if scoped else 2)
+    assert len(of_rule.json()["items"]) == (0 if scoped else 2)

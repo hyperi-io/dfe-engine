@@ -56,6 +56,7 @@ from dfe_engine.api.errors import (
     no_schema_error,
     raise_exchange_http,
 )
+from dfe_engine.api.middleware.console_reads import read_under_budget_on_dry_run
 from dfe_engine.api.review import routing_audit_detail, set_review_headers
 from dfe_engine.api.v1.sources import require_source_readable
 from dfe_engine.api.write_turn import WRITE_TURN
@@ -1996,7 +1997,10 @@ def sample_source_rows(
             ),
         },
     },
-    dependencies=[Depends(require_action(scopes_dict["schema_write"]))],
+    dependencies=[
+        Depends(require_action(scopes_dict["schema_write"])),
+        Depends(read_under_budget_on_dry_run),
+    ],
 )
 def promote_field(
     source_name: str,

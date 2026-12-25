@@ -14,9 +14,11 @@ GET /api/v1/gitops/auto-merge -> {stored, effective, allowed, reason} (governanc
 PUT /api/v1/gitops/auto-merge -> toggle. Refuses to enable when the deployment
 gate (dev posture OR DFE_ENGINE_GITOPS_MODE=solo) does not permit (governance:write).
 GET /api/v1/gitops/log -> flat {entries, next_before} or, with ?group_by=,
-{groups} - every gitcrud commit, newest-first (governance:read).
+{groups} - every gitcrud commit, newest-first (governance:read through a role that
+reads across orgs, because a commit names the objects of every org).
 GET /api/v1/gitops/classes -> registry dump (any authenticated caller)
-GET /api/v1/gitops/classes/{cls}/resources -> names ({cls}'s own :read grant)
+GET /api/v1/gitops/classes/{cls}/resources -> names ({cls}'s own :read grant, and
+only the names the class's own route shows the caller)
 GET /api/v1/gitops/classes/{cls}/resources/{name}/vars -> dot-path vars (ditto)
 
 The enumeration trio exists for the contract rule: if the server will reject
@@ -31,11 +33,26 @@ from pydantic import BaseModel
 from scalo.api import ListParams, Page, ProblemError, paginate
 from scalo.logger import logger
 
-from dfe_engine.api.deps import CurrentUser, check_action, require_action
+from dfe_engine.api.deps import (
+    CurrentUser,
+    check_action,
+    check_own_org_action,
+    check_platform_action,
+    get_source_registry,
+    reaches_org,
+    require_action,
+    require_platform_action,
+)
+from dfe_engine.api.v1.account_groups import visible_groups
 from dfe_engine.api.v1.helm import shown_vars
+from dfe_engine.api.v1.sources import (
+    held_source_orgs,
+    readable_by_caller,
+    require_source_readable,
+)
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
-from dfe_engine.auth.models import AuthContext
+from dfe_engine.auth.models import AuthContext, AuthorizationError
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud import GitCrud, ResourceNotFoundError
 from dfe_engine.gitcrud.auto_merge import AutoMergeState, resolve_state, set_stored
@@ -149,8 +166,67 @@ def _resource_class(gc: GitCrud, cls: str) -> ResourceClass:
 
 
 def _require_class_read(request: Request, user: AuthContext, rc: ResourceClass) -> None:
-    """Gate on the CLASS's own :read grant - never a blanket one."""
+    """Gate on the CLASS's own :read grant, and on the check its own read route makes."""
     check_action(request, user, rc.action("read"))
+    match rc.name:
+        case "accounts":
+            check_own_org_action(request, user, scopes_dict["account_read"])
+        case "hunts":
+            check_platform_action(request, user, scopes_dict["hunt_read"])
+        case "roles":
+            check_action(request, user, scopes_dict["role_read"])
+
+
+def _shown_names(
+    request: Request, user: AuthContext, gc: GitCrud, cls: str, names: list[str]
+) -> list[str]:
+    """The *names* of *cls* its own list route shows the caller, in their order."""
+    match cls:
+        case "accounts":
+            action = scopes_dict["account_read"]
+            return [
+                name
+                for name in names
+                if reaches_org(
+                    action=action, org=gc.get(cls, name).get("org", ""), request=request, user=user
+                )
+            ]
+        case "groups":
+            stored = [request.app.state.group_store.get(name) for name in names]
+            known = [group for group in stored if group is not None]
+            return [group.name for group in visible_groups(request, user, known)]
+        case "sources" if held_source_orgs(request, user) is not None:
+            rows = readable_by_caller(request, user, get_source_registry().list_sources())
+            shown = {row["source"] for row in rows}
+            return [name for name in names if name in shown]
+    return names
+
+
+def _require_shown(request: Request, user: AuthContext, gc: GitCrud, cls: str, name: str) -> None:
+    """Answer as the class's own route does for a resource it keeps from the caller.
+
+    Raises:
+        ProblemError: 403 ``org_not_granted`` for a source of an org the caller lacks.
+        ResourceNotFoundError: An account or a group outside the caller's reach, as a
+            missing one is.
+    """
+    if cls == "sources":
+        if held_source_orgs(request, user) is not None:
+            require_source_readable(request, user, get_source_registry(), name)
+    elif name not in _shown_names(request, user, gc, cls, [name]):
+        raise ResourceNotFoundError(name)
+
+
+def may_read_resource(
+    request: Request, user: AuthContext, gc: GitCrud, cls: str, name: str
+) -> bool:
+    """Whether the vars route here shows the caller *name* of *cls*, a registered class."""
+    try:
+        _require_class_read(request, user, gc.registry.get(cls))
+        _require_shown(request, user, gc, cls, name)
+    except AuthorizationError, ProblemError, ResourceNotFoundError:
+        return False
+    return True
 
 
 @router.get("/classes", response_model=Page[ClassInfo])
@@ -180,11 +256,15 @@ def list_classes(query: ListParams, user: CurrentUser, request: Request) -> Page
 def list_class_resources(
     query: ListParams, cls: str, user: CurrentUser, request: Request
 ) -> Page[str]:
-    """Resource names in a class - what VarChange.name may legally name."""
+    """Resource names in a class - what VarChange.name may legally name.
+
+    Holds only the names the class's own list route shows the caller, and refuses a
+    caller that route refuses.
+    """
     gc = _gitcrud(request)
     rc = _resource_class(gc, cls)
     _require_class_read(request, user, rc)
-    return paginate(gc.list(cls), query)
+    return paginate(_shown_names(request, user, gc, cls, gc.list(cls)), query)
 
 
 @router.get("/classes/{cls}/resources/{name}/vars", response_model=Page[VarEntry])
@@ -194,7 +274,8 @@ def list_class_resource_vars(
     """Flattened dot-path vars of one resource - what VarChange.path may name.
 
     Values ride along so a select can show the current value beside each path, with
-    credentials masked as every other read of the deploy repo masks them.
+    credentials masked as every other read of the deploy repo masks them. A resource
+    the class's own route keeps from the caller answers as it does there.
     """
     gc = _gitcrud(request)
     rc = _resource_class(gc, cls)
@@ -205,9 +286,10 @@ def list_class_resource_vars(
         raise ProblemError(400, str(exc), code="invalid_name") from exc
     policy = getattr(request.app.state, "policy_store", None)
     try:
+        _require_shown(request, user, gc, cls, name)
         flat = shown_vars(gc, cls, name)
     except ResourceNotFoundError as exc:
-        raise ProblemError(404, str(exc), code="not_found") from exc
+        raise ProblemError(404, f"{cls}/{name} not found", code="not_found") from exc
     return paginate(
         [
             VarEntry(
@@ -281,7 +363,7 @@ def _entry_model(e: LogEntry) -> LogEntryModel:
 @router.get(
     "/log",
     response_model=LogResponse | GroupedLogResponse,
-    dependencies=[Depends(require_action(scopes_dict["governance_read"]))],
+    dependencies=[Depends(require_platform_action(scopes_dict["governance_read"]))],
 )
 def get_log(
     user: CurrentUser,
@@ -293,6 +375,7 @@ def get_log(
 ) -> LogResponse | GroupedLogResponse:
     """Gitcrud audit log: every governed-ops git change, newest-first.
 
+    A commit names the objects of every org, so it opens only to a role that reads across orgs.
     Flat + cursor-paginated by default; ?group_by= buckets the page for
     summaries. applied_revision (the Argo-synced SHA) turns state into
     applied/pending. Without it every entry is 'committed'.

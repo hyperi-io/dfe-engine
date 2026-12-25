@@ -42,7 +42,7 @@ def test_a_hunt_created_through_the_api_writes_detections(ch_client, dfe_db, tmp
     rule_id = f"{hunt}_rule"
     marker = f"org-{uuid.uuid4().hex[:8]}"
 
-    write_rule(tmp_path / "rules", rule_id, f"_org_id = '{marker}'")
+    write_rule(tmp_path / "rules", rule_id, "isNotNull(_timestamp)")
     write_hunt(tmp_path / "hunts", hunt, rule_id, dfe_db, customers=[marker])
 
     fire = current_fire(hunt, _INTERVAL, int(time.time()))
@@ -85,7 +85,7 @@ def test_a_hunt_writes_only_the_matches_of_the_orgs_its_customers_name(
     tag = uuid.uuid4().hex[:8]
     named, other = f"org-a-{tag}", f"org-b-{tag}"
 
-    write_rule(tmp_path / "rules", rule_id, f"endsWith(_org_id, '{tag}')")
+    write_rule(tmp_path / "rules", rule_id, "isNotNull(_timestamp)")
     write_hunt(tmp_path / "hunts", hunt, rule_id, dfe_db, customers=[named])
 
     fire = current_fire(hunt, _INTERVAL, int(time.time()))
@@ -117,7 +117,7 @@ def test_a_hunt_for_an_org_with_tenant_ids_reads_those_ids_and_not_its_name(
     tag = uuid.uuid4().hex[:8]
     org, first, second, other = f"acme-{tag}", f"t1-{tag}", f"t2-{tag}", f"globex-{tag}"
 
-    write_rule(tmp_path / "rules", rule_id, f"endsWith(_org_id, '{tag}')")
+    write_rule(tmp_path / "rules", rule_id, "isNotNull(_timestamp)")
     write_hunt(
         tmp_path / "hunts",
         hunt,
@@ -158,7 +158,7 @@ def test_one_customer_with_no_stored_tenant_ids_stops_the_whole_hunt(
     tag = uuid.uuid4().hex[:8]
     resolved, deleted = f"org-a-{tag}", f"org-b-{tag}"
 
-    write_rule(tmp_path / "rules", rule_id, f"endsWith(_org_id, '{tag}')")
+    write_rule(tmp_path / "rules", rule_id, "isNotNull(_timestamp)")
     write_hunt(
         tmp_path / "hunts",
         hunt,
@@ -200,7 +200,7 @@ def test_a_rule_name_with_a_quote_and_a_trailing_backslash_lands_verbatim(
     marker = f"org-{uuid.uuid4().hex[:8]}"
     name = "Analyst's share C:\\Temp\\"
 
-    write_rule(tmp_path / "rules", rule_id, f"_org_id = '{marker}'", name=name)
+    write_rule(tmp_path / "rules", rule_id, "isNotNull(_timestamp)", name=name)
     write_hunt(tmp_path / "hunts", hunt, rule_id, dfe_db, customers=[marker])
 
     fire = current_fire(hunt, _INTERVAL, int(time.time()))
