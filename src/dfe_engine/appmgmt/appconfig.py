@@ -128,12 +128,12 @@ RECREATE_HINT = "recreate required: {command}"
 """Compose reads env_file at up time, so a restart keeps the old environment."""
 
 REMOVE_HINT = "removal required: make apply"
+"""Named without SERVICES, because the target then only removes the containers the index dropped."""
 
 NOT_RENDERED = (
     "the app config was not rendered for the running containers; the engine log has the reason"
 )
 """What a write answers where the render stopped before every app was written."""
-"""Named without SERVICES, because the target then only removes the containers the index dropped."""
 
 
 class AppConfigError(RuntimeError):

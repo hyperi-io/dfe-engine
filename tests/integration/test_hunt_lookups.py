@@ -71,7 +71,7 @@ def _detections(ch_client, dfe_db, hunt: str) -> list[str]:
     ids=["subquery", "table"],
 )
 def test_a_hunt_matches_through_a_listed_lookup_and_only_for_its_orgs(
-    ch_client, dfe_db, lookup_db, tmp_path, condition
+    ch_client, dfe_db, lookup_db, tmp_path, condition, hunt_client
 ):
     hunt = f"lookup_hunt_{uuid.uuid4().hex[:8]}"
     tag = uuid.uuid4().hex[:8]
@@ -89,7 +89,7 @@ def test_a_hunt_matches_through_a_listed_lookup_and_only_for_its_orgs(
         f"INSERT INTO `{dfe_db}`.`main` (_timestamp_load, _timestamp, _org_id) VALUES {values}"
     )
 
-    assert _fire_one(ch_client, dfe_db, tmp_path, (lookup_db,), fire) == 1
+    assert _fire_one(hunt_client, dfe_db, tmp_path, (lookup_db,), fire) == 1
 
     # The lookup holds the named and the other org, and the hunt reads the named and
     # one the lookup lacks, so only the named org's row is in both.
@@ -187,20 +187,20 @@ def _runner_settings(ch_params: dict, dfe_db: str, lookups: list[str]) -> DFESet
 
 
 def test_the_hunt_runner_refuses_to_start_on_a_listed_database_holding_org_ids(
-    ch_client, ch_params, dfe_db, lookup_db
+    ch_client, hunt_params, dfe_db, lookup_db
 ):
     ch_client.command(
         f"CREATE TABLE `{lookup_db}`.sightings (_org_id String) ENGINE = MergeTree ORDER BY _org_id"
     )
 
     with pytest.raises(LookupDatabaseError, match="sightings"):
-        cli._connect_coordinator(_runner_settings(ch_params, dfe_db, [lookup_db]))
+        cli._connect_coordinator(_runner_settings(hunt_params, dfe_db, [lookup_db]))
 
 
 def test_the_hunt_runner_starts_on_a_listed_database_of_reference_tables(
-    ch_params, dfe_db, lookup_db
+    hunt_params, dfe_db, lookup_db
 ):
-    client, _coord = cli._connect_coordinator(_runner_settings(ch_params, dfe_db, [lookup_db]))
+    client, _coord = cli._connect_coordinator(_runner_settings(hunt_params, dfe_db, [lookup_db]))
     client.close()
 
 

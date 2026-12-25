@@ -21,6 +21,7 @@ import pytest
 
 from dfe_engine.api.v1 import rulesV2
 from dfe_engine.clickhouse.errors import parse_code, unknown_identifier
+from dfe_engine.governance.ch.models import tenant_policy_name
 from dfe_engine.hunts.ch_coordinator import ChCoordinator
 from dfe_engine.hunts.checkpoint import predicate
 from dfe_engine.hunts.hunt_output import HuntResultSchema, matching_rows, row_alias
@@ -249,9 +250,13 @@ def _hunt_error(client, database: str, where: str, hunt: str, now: int) -> str:
 
 
 @pytest.mark.parametrize("name", UNREADABLE)
-def test_an_error_holds_no_value_from_another_orgs_row(ch_client, dfe_db, monkeypatch, name):
+def test_an_error_holds_no_value_from_another_orgs_row(
+    ch_client, hunt_client, dfe_db, monkeypatch, name
+):
+    """With the table's row policy gone, the engine's own answer still holds none."""
     where, code, own = UNREADABLE[name]
     now, hunt = int(time.time()), f"h_{uuid.uuid4().hex[:8]}"
+    ch_client.command(f"DROP ROW POLICY {tenant_policy_name(dfe_db, 'main')} ON {dfe_db}.main")
     loaded = datetime.fromtimestamp(latest_fire(hunt, 600, now) - 60, UTC)
     # A wide part with a long org id has ClickHouse read both rows in the same order each time.
     ch_client.command(
@@ -264,7 +269,7 @@ def test_an_error_holds_no_value_from_another_orgs_row(ch_client, dfe_db, monkey
         column_names=["_timestamp_load", "_timestamp", "_org_id", "_raw"],
     )
     rule = Rule(rule_id="r1", name="r1", where_clause=where, source_db=dfe_db, source_table="main")
-    service = RuleCreationService(ch_client=ch_client)
+    service = RuleCreationService(ch_client=hunt_client)
     monkeypatch.setattr(rulesV2, "_rule_service", lambda _settings: service)
     monkeypatch.setattr(rulesV2, "_source_read", lambda *_args: (dfe_db, "main", ""))
 
@@ -287,7 +292,7 @@ def test_an_error_holds_no_value_from_another_orgs_row(ch_client, dfe_db, monkey
     told = {
         "run": ran.model_dump_json(),
         "preview": service._preview_volume(rule, 60, OWN).model_dump_json(),
-        "execution": _hunt_error(ch_client, dfe_db, where, hunt, now),
+        "execution": _hunt_error(hunt_client, dfe_db, where, hunt, now),
     }
 
     assert {place: "held-back" in text for place, text in told.items()} == dict.fromkeys(

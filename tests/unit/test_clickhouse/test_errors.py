@@ -94,6 +94,25 @@ _OR_NULL = ", and the function's ...OrNull form reads such a value as NULL"
         ),
         *(
             pytest.param(
+                _served(
+                    158, f"DB::Exception: Limit exceeded, max rows: 5.00{said}. (TOO_MANY_ROWS)"
+                ),
+                "Code: 158. DB::Exception: Limit exceeded, max rows: 5.00. (TOO_MANY_ROWS)",
+                id=f"no-count-of-what-was-read{said}",
+            )
+            for said in (
+                ", current rows: 7.00",
+                ", current rows: 204.80 thousand",
+                ", current bytes: 1.50 MiB",
+            )
+        ),
+        pytest.param(
+            _served(160, "DB::Exception: Estimated rows to process: 7 (3 read). (TOO_SLOW)"),
+            "ClickHouse stopped with TOO_SLOW (code 160); the engine log has the reason",
+            id="TOO_SLOW",
+        ),
+        *(
+            pytest.param(
                 _served(code, f"DB::Exception: 'held (BACK)' ({name}) (version 26.8 (official))"),
                 _STOPPED.format(f"{name} (code {code})", hint),
                 id=name,

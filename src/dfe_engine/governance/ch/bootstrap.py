@@ -23,8 +23,10 @@ import os
 import threading
 from typing import Any
 
+from dfe_engine.clickhouse.role_catalogue import catalogue
+
 from .bindings import derive_group_bindings
-from .models import DEFAULT_SERVICE_ROLES, ChServiceRole, catalogue
+from .models import DEFAULT_SERVICE_ROLES, ChServiceRole
 from .reconciler import ReconcileResult, reconcile_ch_rbac, reconcile_ch_service_roles
 
 _ENABLED_VALUES = ("true", "1", "yes")
@@ -93,7 +95,7 @@ def reconcile_from_stores(
 
 
 def reconcile_service_roles_from_settings(admin_client: Any, *, settings: Any) -> ReconcileResult:
-    """Reconcile the seeded service roles and their users, and nothing else.
+    """Reconcile the seeded service roles, their users and what a hunt rule runs under.
 
     Startup runs this in place of :func:`reconcile_from_stores` when tenant
     isolation is off. Shares the lock, because both mint the same identities.

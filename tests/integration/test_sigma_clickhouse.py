@@ -230,7 +230,9 @@ def test_a_typed_column_reads_null_where_a_value_does_not_convert(
     assert {row[0] for row in result.result_rows} == expected
 
 
-def test_a_sigmahq_rule_runs_as_a_hunt_over_the_sigma_view(ch_client, dfe_db, sigma_view, tmp_path):
+def test_a_sigmahq_rule_runs_as_a_hunt_over_the_sigma_view(
+    ch_client, dfe_db, sigma_view, tmp_path, hunt_client
+):
     """The generated rule and the per-source hunt propagation writes land a detection row."""
     marker = f"org-{uuid.uuid4().hex[:8]}"
     sigma_id = "cc9cbe82-7bc0-4ef5-bc23-bbfb83947be7"
@@ -259,7 +261,7 @@ def test_a_sigmahq_rule_runs_as_a_hunt_over_the_sigma_view(ch_client, dfe_db, si
     coord = ChCoordinator(ch_client, database=dfe_db, sleep=lambda _s: None, monotonic=lambda: 0.0)
     coord.ensure_schema()
 
-    assert HuntRunner(coord, HuntWorker(ch_client, coord), specs, cap=8).tick(fire + 1) == 1
+    assert HuntRunner(coord, HuntWorker(hunt_client, coord), specs, cap=8).tick(fire + 1) == 1
 
     rows = ch_client.query(
         f"SELECT rule_id, source_table FROM `{dfe_db}`.detection WHERE hunt_name = {{h:String}}",
