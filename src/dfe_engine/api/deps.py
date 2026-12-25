@@ -1162,6 +1162,27 @@ def held_orgs(request: Request, user: AuthContext, action: str) -> list[Any]:
     return [org for org in registered if org.name in reached]
 
 
+def refuse_unheld_orgs(
+    request: Request, user: AuthContext, action: str, names: Iterable[str]
+) -> None:
+    """Refuse a write naming an org the caller's ``action`` doesn't reach (:func:`held_orgs`).
+
+    An unregistered name gets the same answer, so the refusal never says which orgs exist.
+
+    Raises:
+        ProblemError: 403 ``org_not_granted`` naming every such org.
+    """
+    if not request.app.state.settings.auth.enabled or reads_every_org(request, user, action):
+        return
+    held = {org.name for org in held_orgs(request, user, action)}
+    unheld = [name for name in dict.fromkeys(names) if name and name not in held]
+    if unheld:
+        listed = ", ".join(f"'{name}'" for name in unheld)
+        reason = f"no role grants '{action}' over org {listed}"
+        audit_permission_denied(user.user_id, action, user.roles, reason)
+        raise ProblemError(403, f"Not an org you may read: {listed}", code="org_not_granted")
+
+
 def held_tenant_ids(request: Request, user: AuthContext, action: str) -> list[str] | None:
     """The tenant ids a caller's reads are held to, or None when it may read every org.
 

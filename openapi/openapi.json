@@ -15045,7 +15045,7 @@
           "Rules V2"
         ],
         "summary": "List Rule Executions",
-        "description": "List the finished fires of the hunts that name this rule, newest first.\n\nEach item is one fire of one such hunt, named ``{hunt}:{fire}``: how many rows\nthe fire wrote, the error when it failed, how long it took, and the alert-volume\nestimate over its cost window. A fire runs every rule in its hunt together, so\nthose figures are the fire's, and the rows themselves are not returned. A\nrun-now that is still queued is not a fire yet. A rule no hunt names has an\nempty list.\n\n503 is reserved for ClickHouse actually being unreachable.",
+        "description": "List the finished fires of the hunts that name this rule, newest first.\n\nEach item is one fire of one such hunt, named ``{hunt}:{fire}``: how many rows\nthe fire wrote, the error when it failed, how long it took, and the alert-volume\nestimate over its cost window. A fire runs every rule in its hunt together, so\nthose figures are the fire's, and the rows themselves are not returned. A\nrun-now that is still queued is not a fire yet. A rule no hunt names has an\nempty list, and so has a caller who may not list a hunt's own executions.\n\n503 is reserved for ClickHouse actually being unreachable.",
         "operationId": "rules-v2.executions.list",
         "parameters": [
           {
@@ -17847,7 +17847,7 @@
           "hunts"
         ],
         "summary": "Create Hunt",
-        "description": "Create a new hunt configuration YAML.\n\nEach rule the hunt names passes the query check a rule save runs, and the results\ntable is checked against the columns the runner writes (422 ``invalid_sql``,\n``invalid_target``).\n\nA production+team write is routed to a review branch instead of the branch the\nrunner git-syncs, and the ``X-DFE-Review-Required`` header says so. 422\n``unknown_org`` when a customer names no registered org.",
+        "description": "Create a new hunt configuration YAML.\n\nEach rule the hunt names passes the query check a rule save runs, and the results\ntable is checked against the columns the runner writes (422 ``invalid_sql``,\n``invalid_target``).\n\nA production+team write is routed to a review branch instead of the branch the\nrunner git-syncs, and the ``X-DFE-Review-Required`` header says so. 422\n``unknown_org`` when a customer names no registered org, and 403\n``org_not_granted`` when it names one the caller may not read.",
         "operationId": "hunts.create",
         "requestBody": {
           "required": true,
@@ -18177,7 +18177,7 @@
           "hunts"
         ],
         "summary": "Update Hunt",
-        "description": "Replace an existing hunt configuration, resolving its customers afresh.\n\nA rule that stays in the hunt keeps its stored entry, per-rule source and target\nincluded. A rule the edit adds is stored by name. The rule and results-table checks\nof the create apply to the kept entries, except that ClickHouse is not asked to plan\na hunt the update leaves disabled.\n\nA production+team write is routed to a review branch instead of the branch the\nrunner git-syncs, and the ``X-DFE-Review-Required`` header says so. 422\n``unknown_org`` when a customer names no registered org, 422 ``unknown_rule`` when a\nrule newly named has no stored rule file.",
+        "description": "Replace an existing hunt configuration, resolving its customers afresh.\n\nA rule that stays in the hunt keeps its stored entry, per-rule source and target\nincluded. A rule the edit adds is stored by name. The rule and results-table checks\nof the create apply to the kept entries, except that ClickHouse is not asked to plan\na hunt the update leaves disabled.\n\nA production+team write is routed to a review branch instead of the branch the\nrunner git-syncs, and the ``X-DFE-Review-Required`` header says so. 422\n``unknown_org`` when a customer names no registered org, 422 ``unknown_rule`` when a\nrule newly named has no stored rule file. 403 ``org_not_granted`` when the edit\nchanges the customers and names one the caller may not read.",
         "operationId": "hunts.apply",
         "parameters": [
           {
@@ -27859,7 +27859,7 @@
           "sigma"
         ],
         "summary": "Propagate",
-        "description": "Generate sigma-bound DFE rules + hunts from the current selection.\n\nFor each SELECTED sigma rule, converts its detection to a ClickHouse WHERE over\nthe matching source's ``{source}_sigma`` view and stores a DFE rule (with a\n``sigma_rule_id`` back-reference), then binds it into a per-source hunt. Drifted\nor hand-edited bindings are reported ``skipped_drifted`` unless ``force``.\nSubmitted to the task manager. Blocks up to ``wait`` seconds for inline\ncompletion, else returns ``pending`` - poll via GET /sigma/propagations/{id}.\n\nA production+team run commits each generated rule and hunt to its own review\nbranch rather than the branch the hunt runner syncs. The report carries every\nbranch and PR, and ``X-DFE-Review-Required`` says so on a run that completed\ninline. 422 ``unknown_org`` when ``hunt_customers`` names no registered org.",
+        "description": "Generate sigma-bound DFE rules + hunts from the current selection.\n\nFor each SELECTED sigma rule, converts its detection to a ClickHouse WHERE over\nthe matching source's ``{source}_sigma`` view and stores a DFE rule (with a\n``sigma_rule_id`` back-reference), then binds it into a per-source hunt. Drifted\nor hand-edited bindings are reported ``skipped_drifted`` unless ``force``.\nSubmitted to the task manager. Blocks up to ``wait`` seconds for inline\ncompletion, else returns ``pending`` - poll via GET /sigma/propagations/{id}.\n\nA production+team run commits each generated rule and hunt to its own review\nbranch rather than the branch the hunt runner syncs. The report carries every\nbranch and PR, and ``X-DFE-Review-Required`` says so on a run that completed\ninline. 422 ``unknown_org`` when ``hunt_customers`` names no registered org, and\n403 ``org_not_granted`` when it names one the caller may not read.",
         "operationId": "sigma.propagate",
         "parameters": [
           {
@@ -35626,7 +35626,7 @@
           "Governed Ops: Actions"
         ],
         "summary": "Validate Action",
-        "description": "Dry-check an action definition: every violation + the would-be diff.\n\nNothing is committed - this is the authoring hand-hold, run before the\ndefine endpoint so a wizard can show the full diff and every problem in\none round trip. That includes each change invoke would refuse under the\ninfra overlay guards (``managed_by_provider``, ``scale_down_refused``), on\nevery enum map branch, reported by its message.",
+        "description": "Dry-check an action definition: every violation + the would-be diff.\n\nNothing is committed - this is the authoring hand-hold, run before the\ndefine endpoint so a wizard can show the full diff and every problem in\none round trip. That includes each class the caller lacks write on, and each change invoke would refuse under the\ninfra overlay guards (``managed_by_provider``, ``scale_down_refused``), on\nevery enum map branch, reported by its message.",
         "operationId": "governance.admin.actions.validate",
         "requestBody": {
           "content": {
@@ -35720,7 +35720,7 @@
           "Governed Ops: Actions"
         ],
         "summary": "Create Action",
-        "description": "Define or replace an action.\n\n400 ``credential_in_action`` where a change targets a credential: the definition\nis committed to the deploy repo, so a credential in it is plaintext in history.",
+        "description": "Define or replace an action.\n\n400 ``credential_in_action`` where a change targets a credential: the definition\nis committed to the deploy repo, so a credential in it is plaintext in history.\n403 where the caller lacks write on a class the action changes, and 403\n``action_forbidden`` where it changes the orgs a hunt reads.",
         "operationId": "governance.admin.actions",
         "requestBody": {
           "content": {

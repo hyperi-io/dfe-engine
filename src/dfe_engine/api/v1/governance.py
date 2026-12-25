@@ -31,6 +31,7 @@ from dfe_engine.api.deps import (
     CurrentUser,
     Settings,
     check_action,
+    is_action_allowed,
     live_role_config,
     require_action,
 )
@@ -40,10 +41,12 @@ from dfe_engine.api.v1.backing_services import guard_action_change
 from dfe_engine.api.v1.helm import has_override
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.appmgmt import contract
-from dfe_engine.auth.audit import audit_resource_change
+from dfe_engine.auth import AuthContext, AuthorizationError
+from dfe_engine.auth.audit import audit_permission_denied, audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud import GitCrud, ResourceNotFoundError
 from dfe_engine.gitcrud.commit_policy import CommitPolicyError, validate_name
+from dfe_engine.gitcrud.registry import UnknownResourceClassError
 from dfe_engine.gitcrud.routing import ReviewRequiredError, WriteOutcome, route_write
 from dfe_engine.governance import (
     ActionDef,
@@ -301,6 +304,28 @@ class ValidateResponse(BaseModel):
     diff: list[dict[str, Any]]
 
 
+# The grant writing each class whose own routes use another name than its RBAC prefix.
+_CLASS_WRITE = {"sources": scopes_dict["source_write"]}
+
+
+def _class_write_refusals(request: Request, user: AuthContext, action: ActionDef) -> list[str]:
+    """Each class ``action`` changes that the caller may not write directly, with the missing grant.
+
+    An unknown class is left to the store, which refuses it.
+    """
+    registry = _gitcrud(request).registry
+    refusals = []
+    for cls in sorted({change.cls for change in action.changes}):
+        try:
+            found = registry.get(cls)
+        except UnknownResourceClassError:
+            continue
+        needs = _CLASS_WRITE.get(found.rbac_prefix, found.action("write"))
+        if not is_action_allowed(request, user, needs):
+            refusals.append(f"{cls}: defining an action that changes this class needs '{needs}'")
+    return refusals
+
+
 def _overlay_refusal(
     request: Request, cls: str, name: str, path: str, document: dict
 ) -> str | None:
@@ -322,7 +347,7 @@ def validate_action(body: ActionDef, user: CurrentUser, request: Request) -> Val
 
     Nothing is committed - this is the authoring hand-hold, run before the
     define endpoint so a wizard can show the full diff and every problem in
-    one round trip. That includes each change invoke would refuse under the
+    one round trip. That includes each class the caller lacks write on, and each change invoke would refuse under the
     infra overlay guards (``managed_by_provider``, ``scale_down_refused``), on
     every enum map branch, reported by its message.
     """
@@ -335,6 +360,7 @@ def validate_action(body: ActionDef, user: CurrentUser, request: Request) -> Val
         override=override,
         guard=functools.partial(_overlay_refusal, request),
     )
+    errors += _class_write_refusals(request, user, body)
     return ValidateResponse(valid=not errors, errors=errors, diff=diff)
 
 
@@ -350,10 +376,20 @@ def create_action(
 
     400 ``credential_in_action`` where a change targets a credential: the definition
     is committed to the deploy repo, so a credential in it is plaintext in history.
+    403 where the caller lacks write on a class the action changes, and 403
+    ``action_forbidden`` where it changes the orgs a hunt reads.
     """
     _check_name(body.name)
+    refusals = _class_write_refusals(request, user, body)
+    if refusals:
+        reason = "; ".join(refusals)
+        audit_permission_denied(user.user_id, scopes_dict["governance_write"], user.roles, reason)
+        raise AuthorizationError(reason)
     try:
+        _actions(request).refuse_read_scope(body)
         _actions(request).refuse_credentials(body)
+    except ActionForbiddenError as exc:
+        raise ProblemError(403, str(exc), code="action_forbidden") from exc
     except CredentialInActionError as exc:
         raise ProblemError(400, str(exc), code="credential_in_action") from exc
 

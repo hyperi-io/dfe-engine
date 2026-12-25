@@ -67,7 +67,7 @@ def _detections(ch_client, dfe_db, hunt: str) -> list[str]:
 
 @pytest.mark.parametrize(
     "condition",
-    ["_org_id IN (SELECT ioc FROM `{db}`.iocs)", "_org_id IN `{db}`.iocs"],
+    ["_raw IN (SELECT ioc FROM `{db}`.iocs)", "_raw IN `{db}`.iocs"],
     ids=["subquery", "table"],
 )
 def test_a_hunt_matches_through_a_listed_lookup_and_only_for_its_orgs(
@@ -82,11 +82,11 @@ def test_a_hunt_matches_through_a_listed_lookup_and_only_for_its_orgs(
 
     fire = current_fire(hunt, _INTERVAL, int(time.time()))
     values = ", ".join(
-        f"(toDateTime64({fire - 1}, 3), toDateTime64({fire - 1}, 3), '{tenant}')"
+        f"(toDateTime64({fire - 1}, 3), toDateTime64({fire - 1}, 3), '{tenant}', '{tenant}')"
         for tenant in (named, other, unlisted)
     )
     ch_client.command(
-        f"INSERT INTO `{dfe_db}`.`main` (_timestamp_load, _timestamp, _org_id) VALUES {values}"
+        f"INSERT INTO `{dfe_db}`.`main` (_timestamp_load, _timestamp, _org_id, _raw) VALUES {values}"
     )
 
     assert _fire_one(ch_client, dfe_db, tmp_path, (lookup_db,), fire) == 1
@@ -100,9 +100,7 @@ def test_a_lookup_in_an_unlisted_database_runs_nothing(ch_client, dfe_db, lookup
     hunt = f"lookup_hunt_{uuid.uuid4().hex[:8]}"
     marker = f"org-{uuid.uuid4().hex[:8]}"
     ch_client.command(f"INSERT INTO `{lookup_db}`.iocs VALUES ('{marker}')")
-    write_rule(
-        tmp_path / "rules", f"{hunt}_rule", f"_org_id IN (SELECT ioc FROM `{lookup_db}`.iocs)"
-    )
+    write_rule(tmp_path / "rules", f"{hunt}_rule", f"_raw IN (SELECT ioc FROM `{lookup_db}`.iocs)")
     write_hunt(tmp_path / "hunts", hunt, f"{hunt}_rule", dfe_db, customers=[marker])
 
     specs = load_specs(

@@ -152,7 +152,7 @@ def test_a_fire_a_peer_finishes_mid_tick_is_not_run_again(ch_client, dfe_db, tmp
     hunt = f"race_{uuid.uuid4().hex[:8]}"
     rule_id = f"{hunt}_rule"
     org = f"org-{uuid.uuid4().hex[:8]}"
-    write_rule(tmp_path / "rules", rule_id, f"_org_id = '{org}'")
+    write_rule(tmp_path / "rules", rule_id, "isNotNull(_timestamp)")
     write_hunt(tmp_path / "hunts", hunt, rule_id, dfe_db, customers=[org])
     specs = load_specs(tmp_path / "hunts", rules_dir=tmp_path / "rules")
 

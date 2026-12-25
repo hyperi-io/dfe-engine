@@ -41,9 +41,11 @@ from ..clickhouse.function_guard import (
     CallNotPermittedError,
     first_alias,
     in_takes_a_table,
+    names_a_column,
     refuse_calls_outside_the_row,
 )
 from ..clickhouse.quoting import quote_identifier
+from ..orgs.available_ids import ORG_ID_COLUMN
 from ..settings import LOOKUP_DATABASE_PATTERN, DetectionGuardSettings
 from .hunt_output import (
     UNSEEN_TOKEN,
@@ -432,7 +434,8 @@ def refuse_condition_escape(
     not read.
 
     An alias is refused too, since the statement around the condition names its own values.
-    So is the text of a placeholder the runner fills in.
+    So is the text of a placeholder the runner fills in. The org column is refused however
+    the condition reads it, since the hunt picks the orgs.
 
     A database in ``lookup_databases`` carries no org's rows, so a rule may read one
     of its tables after IN: ``x IN db.t``, ``x IN (db.t)``, or
@@ -487,6 +490,11 @@ def refuse_condition_escape(
         return (
             f"{subject} may not name a value with an alias ({alias}): "
             "write the value out wherever the condition uses it"
+        )
+    if names_a_column(tokens, ORG_ID_COLUMN, record="_json"):
+        return (
+            f"{subject} may not name {ORG_ID_COLUMN}, on its own or through * or "
+            "COLUMNS('...'): the hunt picks the orgs"
         )
     return None
 

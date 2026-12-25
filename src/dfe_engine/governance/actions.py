@@ -39,6 +39,7 @@ from dfe_engine.gitcrud.commit_policy import added_violations
 from dfe_engine.gitcrud.registry import UnknownResourceClassError
 from dfe_engine.gitops.repo import PublishResult
 from dfe_engine.hunts.checkpoint import TIMESTAMP_FIELD
+from dfe_engine.hunts.customers import CUSTOMER_TENANT_IDS
 from dfe_engine.hunts.rule_guard import refuse_rule_condition
 from dfe_engine.hunts.validator import HuntValidator
 
@@ -53,6 +54,9 @@ HUNT_CLASS = "hunts"
 
 RULE_CLASS = "rules"
 """The gitops class the hunt runner reads detection rules from."""
+
+_HUNT_READ_KEYS = frozenset({"query", "customers", CUSTOMER_TENANT_IDS})
+"""The hunt keys deciding which orgs' rows it reads, which no action may set."""
 
 CREDENTIAL_REFUSAL = (
     "an action definition is stored in the deploy repo's history, so it may not carry "
@@ -220,6 +224,13 @@ def _mask_param(doc: dict, pname: str) -> None:
             }
 
 
+def _read_scope_refusal(change: VarChange) -> str | None:
+    """Why ``change`` may not run for changing what a hunt reads, or None where it doesn't."""
+    if change.cls != HUNT_CLASS or change.path.split(".", 1)[0] not in _HUNT_READ_KEYS:
+        return None
+    return f"an action may not change what hunt {change.name} reads: edit the hunt itself"
+
+
 @dataclass
 class InvokeResult:
     """Outcome of invoking an action."""
@@ -352,6 +363,13 @@ class ActionStore:
                 f"action {action.name!r} changes {', '.join(found)}: {CREDENTIAL_REFUSAL}"
             )
 
+    def refuse_read_scope(self, action: ActionDef) -> None:
+        """Raise :class:`ActionForbiddenError` where ``action`` changes what a hunt reads."""
+        for change in action.changes:
+            refusal = _read_scope_refusal(change)
+            if refusal is not None:
+                raise ActionForbiddenError(f"{change.cls}/{change.name}:{change.path}: {refusal}")
+
     def shown_doc(self, name: str, doc: dict) -> dict:
         """A stored definition with every credential it carries masked.
 
@@ -450,6 +468,9 @@ class ActionStore:
                     raise ActionForbiddenError(
                         f"action '{action.name}' may not change the governance class ({ch.cls})"
                     )
+                read_scope = _read_scope_refusal(ch)
+                if read_scope is not None:
+                    raise ActionForbiddenError(read_scope)
                 if policy is not None:
                     # Atomic: a protected-var violation aborts the WHOLE action.
                     policy.enforce(ch.cls, ch.name, ch.path, override=override)
