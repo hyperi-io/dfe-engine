@@ -11,7 +11,7 @@ Or via CLI::
 """
 
 import functools
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -39,6 +39,26 @@ def docs_served(settings: DFESettings) -> bool:
     if settings.api.docs_enabled is not None:
         return settings.api.docs_enabled
     return is_dev_posture(settings.env)
+
+
+def _until_first_pass(
+    check: Callable[[], bool], report: Callable[[bool], None] | None = None
+) -> Callable[[], bool]:
+    """A readiness check that stays passed once *check* has passed.
+
+    *report* hears every answer of *check*, passed already or not.
+    """
+    passed = False
+
+    def run() -> bool:
+        nonlocal passed
+        up = check()
+        if report is not None:
+            report(up)
+        passed = passed or up
+        return passed
+
+    return run
 
 
 async def _sweep_stranded_topics(
@@ -692,13 +712,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         ),
     )
 
-    # Readiness reflects ClickHouse reachability. The engine's core paths
-    # (ingest, load, hunt, query) all need CH, so a pod that cannot reach it is
-    # not ready to serve: /readyz goes NotReady and k8s pulls it from the
-    # Service until CH recovers. Self-healing, and liveness is untouched - the
-    # pod is never restarted, it stays up for introspection. The probe is a
-    # single bounded ping that BYPASSES the resilience retry/auto-wake budget (a
-    # kubelet poll must fail fast and must never wake a paused CH Cloud).
+    # ClickHouse gates the FIRST ready alone, so a roll-out with wrong settings
+    # stops. After that the pod stays in the Service whatever ClickHouse does,
+    # because sign-in and every setting work without it. The probe is a single
+    # bounded ping that BYPASSES the resilience retry/auto-wake budget (a kubelet
+    # poll must fail fast and must never wake a paused CH Cloud).
     from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
 
     ch_manager = ClickHouseManager.get_instance(
@@ -711,15 +729,18 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             "ch_ca_cert": settings.clickhouse.ca_cert,
         }
     )
-    health.register_ready_check("clickhouse", ch_manager.ping)
+    health.register_ready_check(
+        "clickhouse",
+        _until_first_pass(ch_manager.ping, app.state.api_metrics.clickhouse_reachable),
+    )
 
-    # The schema half of readiness: ready means the last bootstrap pass converged,
-    # so every app downstream has ONE thing to wait on. A failed apply leaves the
-    # pod up and NotReady with the cause on GET /api/v1/system/schema. Liveness is
-    # untouched, so it is never restarted out from under an operator reading it.
+    # The schema half of the first ready, so every app downstream has ONE thing to
+    # wait on. A failed apply leaves the pod up and NotReady with the cause on GET
+    # /api/v1/system/schema. Liveness is untouched, so it is never restarted out
+    # from under an operator reading it.
     from dfe_engine.schema.phase import schema_ready
 
-    health.register_ready_check("schema", schema_ready)
+    health.register_ready_check("schema", _until_first_pass(schema_ready))
 
     # Each api-mode provider's groups resync on its own sync_interval, not only on POST .../sync.
     if settings.auth.oidc_group_sync_enabled:
@@ -989,6 +1010,13 @@ def create_app(
     from dfe_engine.api.middleware.core_resource_guard import install_core_resource_guard
 
     install_core_resource_guard(app)
+
+    from dfe_engine.api.middleware.console_reads import ConsoleReadMiddleware
+
+    app.add_middleware(
+        ConsoleReadMiddleware,
+        budget_seconds=settings.clickhouse.interactive_budget_seconds,
+    )
 
     # Outside the guard, which reads every write body whole. Inside CORS, so a 413 has its headers.
     from dfe_engine.api.body_limits import RequestBodyCapMiddleware

@@ -675,6 +675,29 @@ def keeperless_ch_params(request):
         teardown()
 
 
+@pytest.fixture
+def stoppable_clickhouse(request):
+    """A ClickHouse of the test's own and the call that stops it, yielded as ``(params, stop)``."""
+    clickhouse_connect = pytest.importorskip("clickhouse_connect")
+    spec = _docker_spec("a ClickHouse the test stops")
+    test = request.node.nodeid
+    params, teardown = _spin_ch_on_docker(spec, keep=False, test=test)
+    name = _container_name(test, "clickhouse")
+
+    def stop() -> None:
+        _run([*_docker_prefix(spec), "stop", "-t", "30", name], timeout=90)
+
+    try:
+        _connect_when_ready(clickhouse_connect, params).close()
+    except Exception as exc:
+        teardown()
+        _unavailable(f"ClickHouse not reachable: {exc}")
+    try:
+        yield params, stop
+    finally:
+        teardown()
+
+
 def _published_params(docker: list[str], name: str, spec: str) -> dict:
     """Connection params for a container's published HTTP port."""
     # docker prints e.g. "0.0.0.0:49153" (take the last line, then the port)

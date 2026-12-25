@@ -23,6 +23,7 @@ PASSWORD_CHANGE_REFUSALS = "api_password_change_refusals_total"  # noqa: S105, R
 PASSWORD_FLOOR_REFUSALS = "api_password_floor_refusals_total"  # noqa: S105, RUF100 - a metric name
 SIGN_IN_THROTTLED = "api_sign_in_throttled_total"
 BEARER_TOKENS_REFUSED = "api_bearer_tokens_refused_total"  # noqa: S105, RUF100 - a metric name
+CLICKHOUSE_REACHABLE = "api_clickhouse_reachable"
 
 
 class ApiMetrics:
@@ -59,6 +60,10 @@ class ApiMetrics:
             BEARER_TOKENS_REFUSED,
             "Bearer tokens refused, by the verifier's error class, counted whatever the log shows",
             ["reason"],
+        )
+        self._clickhouse_reachable = manager.gauge(
+            CLICKHOUSE_REACHABLE,
+            "1 when the last readiness probe's ClickHouse ping answered, else 0",
         )
 
     @property
@@ -105,6 +110,12 @@ class ApiMetrics:
             return
         self._sign_in_throttled.labels(route=route).inc()
 
+    def clickhouse_reachable(self, up: bool) -> None:
+        """Record what the readiness probe's ClickHouse ping said."""
+        if self._manager is None:
+            return
+        self._clickhouse_reachable.set(1 if up else 0)
+
     def bearer_token_refused(self, reason: str) -> None:
         """Record a bearer token the verifier refused.
 
@@ -119,6 +130,7 @@ class ApiMetrics:
 
 __all__ = [
     "BEARER_TOKENS_REFUSED",
+    "CLICKHOUSE_REACHABLE",
     "PASSWORD_CHANGE_REFUSALS",
     "PASSWORD_FLOOR_REFUSALS",
     "SIGN_IN_THROTTLED",

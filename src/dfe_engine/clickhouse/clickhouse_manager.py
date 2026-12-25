@@ -25,7 +25,9 @@ in scalo (promoted from dfe in scalo 2.29.6). Budget exhaustion raises scalo's
 """
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from itertools import chain
 from threading import Lock, local
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -46,6 +48,22 @@ if TYPE_CHECKING:
     from ..settings import DFESettings
 
 T = TypeVar("T")
+
+# Set while a request a person waits on is served, so its ops give up sooner.
+_READ_BUDGET: ContextVar[float | None] = ContextVar("clickhouse_read_budget", default=None)
+
+
+@contextmanager
+def console_read(budget_seconds: float) -> Generator[None]:
+    """Give every retrying client used in the block the bounded budget instead.
+
+    As :meth:`ClickHouseManager.get_bounded_client`, so no CH Cloud auto-wake either.
+    """
+    token = _READ_BUDGET.set(budget_seconds)
+    try:
+        yield
+    finally:
+        _READ_BUDGET.reset(token)
 
 
 def _why(exc: Exception) -> tuple[Any, ...]:
@@ -352,17 +370,24 @@ class ClickHouseManager:
         sit out the data-plane budget or wake a paused service. An attempt already
         in flight still runs to the driver's own timeout.
         """
+        bounded = self._bounded_resilience(budget_seconds)
+        return ClickHouseClientWrapper(self, run=bounded.run)
+
+    def _bounded_resilience(self, budget_seconds: float) -> ReconnectingResilience:
         with self._resilience_lock:
             bounded = self._bounded.get(budget_seconds)
             if bounded is None:
                 ch = self._settings.clickhouse
+                unbudgeted = ch.resilience.model_dump(
+                    exclude={"budget_seconds", "waking_budget_seconds"}
+                )
                 config = ResilienceConfig(
-                    **ch.resilience.model_dump(exclude={"budget_seconds", "waking_budget_seconds"}),
+                    **unbudgeted,
                     budget_seconds=budget_seconds,
                     waking_budget_seconds=budget_seconds,
                 )
                 bounded = self._bounded[budget_seconds] = self._build_resilience(config)
-        return ClickHouseClientWrapper(self, run=bounded.run)
+        return bounded
 
     def run_resilient(self, op: Callable[[], T]) -> T:
         """Run *op* through the reconnect-and-retry engine.
@@ -370,9 +395,13 @@ class ClickHouseManager:
         A transient CH outage backs off and recovers on the next success (a
         connection outage also rebuilds the pooled client + may auto-wake). A
         real query error surfaces immediately. Budget exhaustion raises
-        :class:`~scalo.resilience.ServiceUnavailable` (API -> 503).
+        :class:`~scalo.resilience.ServiceUnavailable` (API -> 503). Inside
+        :func:`console_read` the bounded budget applies instead.
         """
-        return self._get_resilience().run(op)
+        budget = _READ_BUDGET.get()
+        if budget is None:
+            return self._get_resilience().run(op)
+        return self._bounded_resilience(budget).run(op)
 
     def ping(self) -> bool:
         """Fast readiness probe: is ClickHouse reachable right now?

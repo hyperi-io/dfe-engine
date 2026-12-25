@@ -35,6 +35,7 @@ from dfe_engine.api.deps import (
     require_own_org_action,
 )
 from dfe_engine.api.errors import backend_failure
+from dfe_engine.api.middleware.console_reads import read_under_budget
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.query.models import (
     QueryOptions,
@@ -170,7 +171,10 @@ def get_view(
 @router.post(
     "/views/{label:path}/execute",
     response_model=QueryResponse,
-    dependencies=[Depends(require_own_org_action(scopes_dict["query_execute"]))],
+    dependencies=[
+        Depends(require_own_org_action(scopes_dict["query_execute"])),
+        Depends(read_under_budget),
+    ],
 )
 def execute_view(
     label: str,
@@ -237,7 +241,10 @@ def execute_view(
 @router.post(
     "/raw",
     response_model=QueryResponse,
-    dependencies=[Depends(require_action(scopes_dict["raw_query_execute"]))],
+    dependencies=[
+        Depends(require_action(scopes_dict["raw_query_execute"])),
+        Depends(read_under_budget),
+    ],
 )
 def execute_raw_query(
     request: RawQueryRequest,

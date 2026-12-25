@@ -321,12 +321,13 @@ The file is `values/<service>-<instance>-values.yaml`, and dfe-infra's git-files
 
 - Nothing on the data path or the hunt path calls it, so an API server that is down delays config changes and nothing else.
 - A write that names the revision it read in `If-Match` gets `409 Conflict` with the current document when that revision is stale. A write with no `If-Match` is not checked.
-- With no ClickHouse at start it waits up to 180 seconds for the schema bootstrap (`DFE_ENGINE_CLICKHOUSE_BOOTSTRAP_WAIT_SECONDS`), then serves with `/readyz` reporting `clickhouse: false`.
+- With no ClickHouse at start it waits up to 180 seconds for the schema bootstrap (`DFE_ENGINE_CLICKHOUSE_BOOTSTRAP_WAIT_SECONDS`), then serves with `/readyz` NotReady until ClickHouse answers.
+- Once ready, the pod stays ready through a ClickHouse outage. A console read then answers 503 within `clickhouse.interactive_budget_seconds`.
 - The engine reports what it committed. Argo CD, and any approval gate, decides when it is live.
 
 ## Key metrics
 
-`/readyz` reports `clickhouse: false` while ClickHouse is unreachable. `api_bearer_tokens_refused_total{reason}` counts refused bearer tokens. The API also counts `api_writes_held_total`, `api_password_change_refusals_total`, `api_password_floor_refusals_total` and `api_sign_in_throttled_total` (`src/dfe_engine/api/metrics.py`).
+`api_clickhouse_reachable` is 0 while the readiness probe's ClickHouse ping fails, else 1. `api_bearer_tokens_refused_total{reason}` counts refused bearer tokens. The API also counts `api_writes_held_total`, `api_password_change_refusals_total`, `api_password_floor_refusals_total` and `api_sign_in_throttled_total` (`src/dfe_engine/api/metrics.py`).
 
 ## Related
 
