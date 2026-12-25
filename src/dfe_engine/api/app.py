@@ -132,7 +132,6 @@ def _log_rules_without_sources(source_registry: Any) -> None:
 
 def _build_org_registry(app: FastAPI, settings: DFESettings) -> None:
     """Build the org registry and where your org is named."""
-
     from dfe_engine.orgs.home import HomeOrgStore
     from dfe_engine.orgs.registry import OrgRegistry
     from dfe_engine.orgs.token_listeners import TokenListenerStore

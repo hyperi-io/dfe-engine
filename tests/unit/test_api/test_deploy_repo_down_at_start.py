@@ -29,7 +29,7 @@ from httpx2 import Response
 
 from dfe_engine.api.deps import _registries
 from dfe_engine.auth import auth_settings, breakglass
-from dfe_engine.auth.accounts import AccountStore, hash_password
+from dfe_engine.auth.accounts import Account, AccountStore, hash_password
 from dfe_engine.auth.bootstrap import DefaultCredentialsError
 from dfe_engine.gitops.repo import GitopsRemoteError, GitopsRepo, GitopsUnavailableError
 from dfe_engine.settings import GitopsSettings, SeedOrg
@@ -322,18 +322,20 @@ def test_a_password_the_attach_could_not_settle_is_settled_after_it(
 
 
 @pytest.mark.parametrize(
-    ("kept_admin", "admin_password", "content", "after"),
+    ("kept", "admin_password", "content", "after"),
     [
-        (False, ADMIN_PASSWORD, None, 200),
-        (True, ADMIN_PASSWORD, None, 200),
-        (False, ADMIN_PASSWORD, "admin_retired: true\n", 401),
-        (True, ADMIN_PASSWORD, "admin_retired: true\n", 401),
-        (False, "", "admin_retired: true\n", 401),
-        (False, "", None, 503),
+        ("", ADMIN_PASSWORD, None, 200),
+        ("admin", ADMIN_PASSWORD, None, 200),
+        ("Admin", ADMIN_PASSWORD, None, 401),
+        ("", ADMIN_PASSWORD, "admin_retired: true\n", 401),
+        ("admin", ADMIN_PASSWORD, "admin_retired: true\n", 401),
+        ("", "", "admin_retired: true\n", 401),
+        ("", "", None, 503),
     ],
     ids=[
         "first-install",
         "kept",
+        "kept-in-other-case",
         "retired-and-store-lost",
         "retired-and-kept",
         "retired-with-no-password",
@@ -341,10 +343,13 @@ def test_a_password_the_attach_could_not_settle_is_settled_after_it(
     ],
 )
 def test_the_admin_signs_in_once_the_repo_says_it_may(
-    tmp_path: Path, kept_admin: bool, admin_password: str, content: str | None, after: int
+    tmp_path: Path, kept: str, admin_password: str, content: str | None, after: int
 ):
+    kept_admin = kept == "admin"
     with _engine(tmp_path, kept_admin=kept_admin, admin_password=admin_password) as (client, _):
         state = cast("FastAPI", client.app).state
+        if kept == "Admin":
+            state.account_store.put(Account(username=kept, password_hash="x"))
         known = state.account_store.get("admin")
         before = _sign_in(client, "admin")
         on_default = [_on_default_credentials(client)]

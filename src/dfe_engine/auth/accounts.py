@@ -315,7 +315,7 @@ class AccountStore:
         if not VALID_NAME.match(username):
             raise InvalidNameError(f"Invalid account name: {username!r}")
         path = self._path(username)
-        taken = self._stored_name(username) if allow_protected else self.taken_name(username)
+        taken = self.stored_name(username) if allow_protected else self.taken_name(username)
         if taken is not None:
             raise AccountExistsError(f"Account already exists: {taken}")
         account = _new_account(
@@ -341,9 +341,9 @@ class AccountStore:
 
     def taken_name(self, username: str) -> str | None:
         """The recovery credential, stored account or link record a new account named *username* clashes with, matched ignoring case. An invalid name clashes with none."""
-        return self.protected.matching(username) or self._stored_name(username)
+        return self.protected.matching(username) or self.stored_name(username)
 
-    def _stored_name(self, username: str) -> str | None:
+    def stored_name(self, username: str) -> str | None:
         """The stored account or link record named *username* ignoring case."""
         if not VALID_NAME.match(username):
             return None

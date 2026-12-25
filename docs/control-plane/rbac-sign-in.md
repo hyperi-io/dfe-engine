@@ -236,7 +236,7 @@ Each linked sign-in also has a small link record under the account store's `link
 
 ## Local accounts and role changes
 
-A new account can't take the local admin's name or `breakglass`, whatever the case.
+A new account can't take the local admin's name or `breakglass`, whatever the letter case. If the store already has the admin's name in another letter case, the engine starts without a local admin and the log names the account to delete. The next start creates the admin. A seed account in the config with such a name stops the start.
 
 A local account signs in with its username, or with its email when exactly one local account holds that email vouched for, as linking counts it. A provisioned account with a password signs in with its `userName` as well. A stored account name always comes first. Failed sign-ins by email or `userName` count against the account name's throttle.
 

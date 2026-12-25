@@ -286,6 +286,9 @@ def bootstrap_auth(
 
     Returns:
         Tuple of (AccountStore, GroupStore, APIKeyStore, RoleStore, RoleConfig).
+
+    Raises:
+        ValueError: A configured seed account has a recovery account's name in another letter case.
     """
     from dfe_engine.auth import account_durability
 
@@ -310,6 +313,7 @@ def bootstrap_auth(
     role_config = role_store.load_config()
 
     account_store = AccountStore(accounts_dir, admin_name=default_admin_name)
+    _refuse_misspelt_seeds(account_store, seed_accounts or [])
     group_store = GroupStore(groups_dir, admin_name=default_admin_name, metrics=group_metrics)
     api_key_store = APIKeyStore(api_keys_dir)
 
@@ -337,7 +341,15 @@ def bootstrap_auth(
     admin_name = admin_account_name(default_admin_name)
     retired = admin_retirement.is_retired(gitcrud)
     specs = [s for s in (seed_accounts or []) if s.username != admin_name]
-    if not (retired or awaiting_repo):
+    blocking = None if retired or awaiting_repo else _account_blocking(account_store, admin_name)
+    if blocking is not None:
+        # A stopped start would leave no way in to delete the account.
+        logger.error(
+            f"Local admin '{admin_name}' was not created: an account has its name in another "
+            "letter case, so delete that account and restart",
+            account=blocking,
+        )
+    if not (retired or awaiting_repo or blocking):
         specs.insert(
             0,
             SeedAccount(
@@ -377,6 +389,24 @@ def bootstrap_auth(
     )
 
     return account_store, group_store, api_key_store, role_store, role_config
+
+
+def _refuse_misspelt_seeds(account_store: AccountStore, seed_accounts: list[SeedAccount]) -> None:
+    for spec in seed_accounts:
+        name = account_store.protected.matching(spec.username)
+        if name not in (None, spec.username):
+            raise ValueError(
+                f"auth.local.seed_accounts has '{spec.username}', the recovery account '{name}' in "
+                "another letter case: rename or remove it"
+            )
+
+
+def _account_blocking(account_store: AccountStore, admin_name: str) -> str | None:
+    """The stored account that keeps *admin_name* from being created, its name in another letter case."""
+    if account_store.get(admin_name) is not None:
+        return None
+    stored = account_store.stored_name(admin_name)
+    return None if stored == admin_name else stored
 
 
 def _disable_retired_admin(
