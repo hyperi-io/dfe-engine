@@ -44,6 +44,7 @@ from dfe_engine.api.task_manager import TaskInfo, TaskManager, TaskStatus
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.models import AuthContext
 from dfe_engine.auth.rbac_scopes import scopes_dict
+from dfe_engine.clickhouse.clickhouse_manager import console_read
 from dfe_engine.sampling import (
     GATED_MODES,
     Sampler,
@@ -153,7 +154,9 @@ async def _submit(
     except SamplerError as exc:
         raise ProblemError(400, str(exc), code="bad_sample_request") from exc
     org_ids = sample_org_scope(request, user)
-    await check_sample_scope(sampler, req, ch, source_registry, org_ids)
+    # The check alone: the task below copies this context and keeps the data-plane budget.
+    with console_read(request.app.state.settings.clickhouse.interactive_budget_seconds):
+        await check_sample_scope(sampler, req, ch, source_registry, org_ids)
 
     info = manager.submit(
         _TASK_KIND,

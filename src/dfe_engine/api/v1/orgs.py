@@ -281,7 +281,7 @@ OrgsList = Annotated[
     "",
     response_model=Page[OrgResponse],
 )
-async def list_orgs(
+def list_orgs(
     user: CurrentUser,
     request: Request,
     query: OrgsList,
@@ -314,7 +314,7 @@ async def list_orgs(
     response_model=AvailableOrgIdsResponse,
     dependencies=[Depends(require_action(scopes_dict["org_write"]))],
 )
-async def available_org_ids(
+def available_org_ids(
     user: CurrentUser,
     ch: ClickHouseClient,
     settings: Settings,
@@ -358,7 +358,7 @@ async def available_org_ids(
     "/{name}",
     response_model=OrgResponse,
 )
-async def get_org(
+def get_org(
     name: str,
     user: CurrentUser,
     request: Request,

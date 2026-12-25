@@ -72,6 +72,7 @@ from dfe_engine.api import body_limits
 from dfe_engine.api.deps import (
     ClickHouseClient,
     CurrentUser,
+    InteractiveClickHouseClient,
     Settings,
     SourceReg,
     check_action,
@@ -80,6 +81,7 @@ from dfe_engine.api.deps import (
     require_action,
 )
 from dfe_engine.api.errors import backend_failure
+from dfe_engine.api.middleware.console_reads import read_under_budget
 from dfe_engine.api.v1.app_contracts import read_contract
 from dfe_engine.api.v1.helm import conflict_error, has_override
 from dfe_engine.api.v1.sampler import check_sample_scope, sample_org_scope
@@ -2380,7 +2382,11 @@ async def _sample_events(
     return [str(line) for line in lines]
 
 
-@router.post("/{service}/{instance}/files/{set_name}/dry-run", response_model=DryRunResponse)
+@router.post(
+    "/{service}/{instance}/files/{set_name}/dry-run",
+    response_model=DryRunResponse,
+    dependencies=[Depends(read_under_budget)],
+)
 async def dry_run_app_file(
     service: str,
     instance: str,
@@ -2560,7 +2566,7 @@ def get_status(
     instance: str,
     user: CurrentUser,
     request: Request,
-    client: ClickHouseClient,
+    client: InteractiveClickHouseClient,
     process: str | None = None,
 ) -> StatusResponse:
     """Whether the instance, or a process deployed from its image, is reporting, and since when."""
@@ -2597,7 +2603,7 @@ def get_metrics(
     instance: str,
     user: CurrentUser,
     request: Request,
-    client: ClickHouseClient,
+    client: InteractiveClickHouseClient,
     process: str | None = None,
 ) -> MetricsResponse:
     """Throughput, CPU, memory and saturation for the instance or a process deployed from its image."""
@@ -2626,7 +2632,7 @@ def get_totals(
     instance: str,
     user: CurrentUser,
     request: Request,
-    client: ClickHouseClient,
+    client: InteractiveClickHouseClient,
     window_seconds: int = 3600,
     process: str | None = None,
 ) -> TotalsResponse:
@@ -2663,7 +2669,7 @@ def get_resource_series(
     instance: str,
     user: CurrentUser,
     request: Request,
-    client: ClickHouseClient,
+    client: InteractiveClickHouseClient,
     window_seconds: int = 3600,
     bucket_seconds: int = 60,
     process: str | None = None,

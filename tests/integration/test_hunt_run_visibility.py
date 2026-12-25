@@ -22,16 +22,20 @@ show is what is asserted.
 
 from __future__ import annotations
 
+import time
 import uuid
 
 import pytest
+from common.hunt_files import write_hunt, write_rule
 
 from dfe_engine.hunts.ch_coordinator import ChCoordinator
 from dfe_engine.hunts.hunt_spec import HuntSpec
-from dfe_engine.hunts.run_status import read_run_status
+from dfe_engine.hunts.run_status import read_hunt_executions, read_run_status
 from dfe_engine.hunts.runner import HuntRunner
 from dfe_engine.hunts.schedule import current_fire
+from dfe_engine.hunts.spec_loader import load_specs
 from dfe_engine.hunts.worker import HuntWorker
+from dfe_engine.yaml_utils import yaml_dump_string, yaml_load
 
 
 @pytest.fixture
@@ -224,3 +228,35 @@ def test_a_failed_run_now_a_later_fire_passes_is_no_longer_queued(ch_client, scr
 
     assert coord.pending_runs(later) == {}
     assert read_run_status(ch_client, scratch_db, [hunt], now=later)[hunt].run_requested is False
+
+
+@pytest.mark.parametrize("sibling", [True, False], ids=["beside-another", "alone"])
+def test_a_skipped_rule_says_why_on_its_hunts_fires(
+    ch_client, dfe_db, tmp_path, hunt_client, sibling
+):
+    """A stored rule on the org column runs nothing. The rule beside it runs, and the fire names the skipped one."""
+    hunt = f"skip_{uuid.uuid4().hex[:8]}"
+    write_rule(tmp_path / "rules", "runs", "_json.kind = 'seen'")
+    write_rule(tmp_path / "rules", "by_org", "_org_id = 'acme'")
+    write_hunt(tmp_path / "hunts", hunt, "by_org", dfe_db)
+    if sibling:
+        path = tmp_path / "hunts" / f"{hunt}.yaml"
+        rules = [{"rule_name": "by_org"}, {"rule_name": "runs"}]
+        path.write_text(yaml_dump_string(yaml_load(path) | {"rules": rules}), encoding="utf-8")
+    fire = current_fire(hunt, 60, int(time.time()))
+    ch_client.command(
+        f"INSERT INTO `{dfe_db}`.`main` (_timestamp_load, _timestamp, _org_id, _json) "
+        f"SELECT toDateTime64({fire - 5}, 3), toDateTime64({fire - 5}, 3), 'acme', "
+        '\'{"kind":"seen"}\' FROM numbers(3)'
+    )
+    specs = load_specs(tmp_path / "hunts", rules_dir=tmp_path / "rules")
+    coord = _coord(ch_client, dfe_db)
+
+    HuntRunner(coord, HuntWorker(hunt_client, coord), specs, cap=4).tick(fire + 1)
+
+    [shown], _ = read_hunt_executions(ch_client, dfe_db, hunt, limit=5, offset=0)
+    ran = ("completed", 3) if sibling else ("failed", 0)
+    assert (shown.status, shown.rows_returned) == ran, shown.error
+    assert "rule by_org did not run: " in shown.error
+    assert "may not name _org_id" in shown.error
+    assert coord.get_watermark(hunt) == (fire if sibling else None)

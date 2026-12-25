@@ -23,6 +23,7 @@ import uuid
 from typing import Any
 
 from scalo.logger import logger
+from scalo.resilience import ServiceUnavailable
 
 from dfe_engine.auth.models import Scope, ScopedGrant
 from dfe_engine.auth.roles import RoleConfig
@@ -135,6 +136,8 @@ class ViewExecutor:
                 parameters=final_params,
                 settings=settings,
             )
+        except ServiceUnavailable:
+            raise
         except Exception as e:
             if options.after_key is not None and _TYPE_MISMATCH.search(str(e)):
                 # A ViewRequestError's message reaches the caller. ClickHouse's text goes to the log.

@@ -13,11 +13,13 @@ from fastapi.testclient import TestClient
 
 from dfe_engine.api.app import create_app
 from dfe_engine.api.deps import _registries
+from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
 from dfe_engine.orgs.registry import OrgRegistry
 from dfe_engine.query.executor import ViewExecutor
 from dfe_engine.settings import (
     APISettings,
     AuthSettings,
+    ClickHouseResilienceSettings,
     ClickHouseSettings,
     DFESettings,
     HuntsSettings,
@@ -301,3 +303,22 @@ def sample_source() -> dict:
         "header": {"type": "timeseries", "version": "1.0.0"},
         "schema_config": {"engine": "MergeTree"},
     }
+
+
+@pytest.fixture
+def refusing_clickhouse(api_settings, monkeypatch):
+    """A ClickHouse that refuses every connection, behind a 60s data-plane budget."""
+    api_settings.clickhouse = api_settings.clickhouse.model_copy(
+        update={
+            "host": "127.0.0.1",
+            "port": 1,
+            "secure": False,
+            "resilience": ClickHouseResilienceSettings(budget_seconds=60.0),
+            "interactive_budget_seconds": 1.0,
+        }
+    )
+    # The manager reads its resilience from the process settings.
+    monkeypatch.setattr("dfe_engine.settings._settings", api_settings)
+    ClickHouseManager.reset_instance()
+    yield
+    ClickHouseManager.reset_instance()

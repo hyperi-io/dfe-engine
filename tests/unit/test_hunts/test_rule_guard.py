@@ -394,6 +394,50 @@ def test_a_condition_over_its_own_row_still_passes_with_lookups_listed(where):
     assert refuse_rule_condition(where, lookup_databases=LOOKUPS) is None
 
 
+# -- a condition that picks its own orgs ------------------------------------------
+
+NAMES_THE_ORG_COLUMN = {
+    "the column": "_org_id = 'acme'",
+    "in back quotes": "`_org_id` = 'acme'",
+    "in double quotes": "\"_org_id\" = 'acme'",
+    "in a call": "host = 'web' AND lower(_org_id) = 'acme'",
+    "of the table": "main._org_id = 'acme'",
+    "of the table in its database": "dfe.`main`._org_id = 'acme'",
+    "in a list of columns": "COLUMNS(host, _org_id) = 'acme'",
+    "in a pattern of columns": "columns('^_org') = 'acme'",
+    "in a pattern of the table's columns": "main.COLUMNS('_id$') = 'acme'",
+    "in every column": "toString(tuple(*)) LIKE '%acme%'",
+    "in every column of the table": "concat(main.*) LIKE '%acme%'",
+    "looked up": "_org_id IN (SELECT ioc FROM threat.iocs)",
+    "in a lookup": "host IN (SELECT ioc FROM threat.iocs WHERE owner = _org_id)",
+}
+
+
+@pytest.mark.parametrize("where", NAMES_THE_ORG_COLUMN.values(), ids=list(NAMES_THE_ORG_COLUMN))
+def test_a_condition_may_not_pick_the_orgs_it_reads(where):
+    message = refuse_rule_condition(where, lookup_databases=("threat",))
+
+    assert message is not None
+    assert message.startswith("A rule's detection condition may not name _org_id")
+    assert message.endswith("take it out and name the orgs in the hunt's customers")
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        "_json._org_id = 'acme'",
+        "_json.cloud.`_org_id` = 'acme'",
+        "msg LIKE '%_org_id%' -- _org_id",
+        "_org_id_hint = 'acme'",
+        "port * 2 = 44 AND (port + 1) * 2 > 3 AND 2 * port > 1",
+        "columns = 1 AND _json.columns = 2",
+        "host IN (SELECT * FROM threat.iocs)",
+    ],
+)
+def test_a_condition_that_leaves_the_orgs_alone_is_not_refused(where):
+    assert refuse_rule_condition(where, lookup_databases=("threat",)) is None
+
+
 def test_a_presence_check_names_the_column_every_event_has():
     assert match_everything("notEmpty(_json) = 1", "dfe.main") == (
         "This rule matches every event in dfe.main: its condition is true whenever "

@@ -78,25 +78,6 @@ class TestGetDefaults:
 
 
 @pytest.fixture
-def refusing_clickhouse(api_settings, monkeypatch):
-    """A ClickHouse that refuses every connection, behind a 60s data-plane budget."""
-    api_settings.clickhouse = api_settings.clickhouse.model_copy(
-        update={
-            "host": "127.0.0.1",
-            "port": 1,
-            "secure": False,
-            "resilience": ClickHouseResilienceSettings(budget_seconds=60.0),
-            "interactive_budget_seconds": 1.0,
-        }
-    )
-    # The manager reads its resilience from the process settings.
-    monkeypatch.setattr("dfe_engine.settings._settings", api_settings)
-    ClickHouseManager.reset_instance()
-    yield
-    ClickHouseManager.reset_instance()
-
-
-@pytest.fixture
 def unreachable_clickhouse(api_settings):
     api_settings.clickhouse = api_settings.clickhouse.model_copy(
         update={

@@ -622,8 +622,8 @@ class ChCoordinator:
     ) -> None:
         """Record a finished fire (replaces any request for that same fire).
 
-        ``completed`` is a fire whose statements committed. ``failed`` is one that
-        raised. A failed *run_now* fire keeps its ``requested`` status with the error
+        ``completed`` is a fire whose statements committed, with *error* naming any rule
+        the hunt ran without. ``failed`` is one that raised. A failed *run_now* fire keeps its ``requested`` status with the error
         beside it, so the request stays pending until a fire succeeds.
         """
         if status not in ("completed", "failed"):
