@@ -43,10 +43,6 @@ if TYPE_CHECKING:
     from dfe_engine.gitcrud.forge import ForgeProvider
     from dfe_engine.settings import DFESettings
 
-# Both classes are hunt-domain artefacts, so both commit under the standard's
-# `hunt` type (gitcrud/commit_policy.ALLOWED_TYPES).
-_COMMIT_TYPE = "hunt"
-
 
 @dataclass(frozen=True, slots=True)
 class PendingDoc:
@@ -235,7 +231,7 @@ class DeployRepoStore:
     def _message(self, name: str, summary: str, actor: str) -> str:
         return build_message(
             CommitContext(
-                ctype=_COMMIT_TYPE,
+                ctype=self._rbac_class,
                 scope=name,
                 summary=summary,
                 actor=actor,
@@ -262,7 +258,7 @@ class DeployRepoStore:
             cls_name=self._cls_name,
             name=name,
             actor=actor,
-            title=f"{_COMMIT_TYPE}({name}): {summary}",
+            title=f"{self._rbac_class}({name}): {summary}",
             write=write,
             create_only=create_only,
         )
