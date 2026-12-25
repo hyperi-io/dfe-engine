@@ -11,6 +11,7 @@ import http.server
 import socket
 import threading
 import time
+from collections.abc import Iterator
 
 import pytest
 
@@ -18,10 +19,20 @@ from tests.e2e import engine_api
 from tests.e2e.engine_api import EngineAPI
 
 
-def _free_port() -> int:
+@pytest.fixture
+def held() -> Iterator[socket.socket]:
+    """A bound port that refuses connections until something listens on it, and that no other process can take."""
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+        yield sock
+
+
+def _teapot_on(sock: socket.socket) -> http.server.HTTPServer:
+    server = http.server.HTTPServer(sock.getsockname(), _Teapot, bind_and_activate=False)
+    server.socket.close()
+    server.socket = sock
+    server.server_activate()
+    return server
 
 
 class _Teapot(http.server.BaseHTTPRequestHandler):
@@ -33,37 +44,37 @@ class _Teapot(http.server.BaseHTTPRequestHandler):
         return
 
 
-def _client(port: int) -> EngineAPI:
+def _client(held: socket.socket) -> EngineAPI:
+    port = held.getsockname()[1]
     return EngineAPI(
         base=f"http://127.0.0.1:{port}", user="admin", password="x", verify=False, token="t"
     )
 
 
-def test_a_refused_connection_is_retried_until_the_engine_answers() -> None:
-    port = _free_port()
-
+def test_a_refused_connection_is_retried_until_the_engine_answers(
+    held: socket.socket,
+) -> None:
     def start_late() -> None:
         time.sleep(1.5)
-        late = http.server.HTTPServer(("127.0.0.1", port), _Teapot)
+        late = _teapot_on(held)
         late.handle_request()
         late.server_close()
 
     thread = threading.Thread(target=start_late, daemon=True)
     thread.start()
     started = time.monotonic()
-    response = _client(port).call("GET", "/health")
+    response = _client(held).call("GET", "/health")
     thread.join(timeout=10)
 
     assert response.status_code == 418
     assert time.monotonic() - started >= 1.5
 
 
-def test_an_answer_is_returned_whatever_its_status() -> None:
-    port = _free_port()
-    server = http.server.HTTPServer(("127.0.0.1", port), _Teapot)
+def test_an_answer_is_returned_whatever_its_status(held: socket.socket) -> None:
+    server = _teapot_on(held)
     thread = threading.Thread(target=server.handle_request, daemon=True)
     thread.start()
-    response = _client(port).call("GET", "/health")
+    response = _client(held).call("GET", "/health")
     thread.join(timeout=10)
     server.server_close()
 
@@ -71,10 +82,9 @@ def test_an_answer_is_returned_whatever_its_status() -> None:
 
 
 def test_an_engine_that_never_answers_fails_with_the_window(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, held: socket.socket
 ) -> None:
     monkeypatch.setattr(engine_api, "TRANSPORT_RETRY_WINDOW", 0.5)
-    port = _free_port()
 
     with pytest.raises(AssertionError, match=r"never answered GET .* within 0\.5s"):
-        _client(port).call("GET", "/health")
+        _client(held).call("GET", "/health")
