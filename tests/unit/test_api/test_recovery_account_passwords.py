@@ -30,6 +30,8 @@ from typing import Literal
 
 import jwt
 import pytest
+from dulwich.objects import Blob, Commit, Tree
+from dulwich.refs import Ref
 from dulwich.repo import Repo
 from fastapi import FastAPI
 from fastapi.routing import APIRoute, iter_route_contexts
@@ -1238,9 +1240,14 @@ _AUTH_YAML = "governance/settings/auth.yaml"
 def _on_branch(app: FastAPI, branch: str) -> str:
     """The settings file as *branch* carries it."""
     with Repo(str(app.state.gitcrud.repo_path)) as repo:
-        tree = repo[repo[repo.refs[f"refs/heads/{branch}".encode()]].tree]
+        head = repo[repo.refs[Ref(f"refs/heads/{branch}".encode())]]
+        assert isinstance(head, Commit)
+        tree = repo[head.tree]
+        assert isinstance(tree, Tree)
         _, sha = tree.lookup_path(repo.__getitem__, _AUTH_YAML.encode())
-        return repo[sha].data.decode()
+        blob = repo[sha]
+        assert isinstance(blob, Blob)
+        return blob.data.decode()
 
 
 # What happens on a review deployment, and the issue whose set then waits on review.
@@ -1288,7 +1295,7 @@ class TestTheSetWaitingOnReview:
                     assert _redeem(client, tokens[0]).status_code == 200
                 elif step == "close":
                     with Repo(str(gc.repo_path)) as repo:
-                        del repo.refs[f"refs/heads/{branches[-1]}".encode()]
+                        del repo.refs[Ref(f"refs/heads/{branches[-1]}".encode())]
                 else:
                     version = int(step.removeprefix("merge-"))
                     gc.repo.publish({_AUTH_YAML: copies[version]}, "merge")
