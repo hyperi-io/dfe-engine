@@ -394,6 +394,27 @@ class TestAClosedListener:
             registry.token_listeners.release(["http"], actor="op")
         assert doc.read_text(encoding="utf-8") == content
 
+    @pytest.mark.parametrize("gitops", [False, True], ids=["config-dir", "deploy-repo"])
+    @pytest.mark.parametrize("broken", ["link-loop", "file-for-a-directory"])
+    def test_a_path_that_never_opens_is_unreadable(self, tmp_path, broken, gitops):
+        root = tmp_path / "deploy" if gitops else tmp_path
+        crud = (
+            GitCrud(GitopsRepo(local_path=str(root), push=False), default_registry())
+            if gitops
+            else None
+        )
+        listeners = TokenListenerStore(config_dir=tmp_path, crud=crud)
+        assert listeners.get() == set()
+        doc = root / PLAIN_FILE
+        if broken == "link-loop":
+            doc.parent.mkdir(parents=True)
+            doc.symlink_to(doc.name)
+        else:
+            (root / "governance").write_text("", encoding="utf-8")
+
+        with pytest.raises(UnreadableListenersError, match="ingest-listeners doc"):
+            listeners.get()
+
     def test_a_write_another_commit_beats_is_read_again(self, tmp_path, monkeypatch):
         crud = GitCrud(
             GitopsRepo(local_path=str(tmp_path / "deploy"), push=False), default_registry()

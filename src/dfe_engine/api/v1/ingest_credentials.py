@@ -21,7 +21,9 @@ record lands only in an org its credential binds. ``apply`` creates with
 never again, or updates the binding with ``If-Match``. ``rotate`` mints a new token
 in place of the old one. Every mutation takes ``dry_run``. A mutation another write
 gets to first changes nothing. It answers 412 where its precondition no longer holds,
-else 409 ``conflict``, and may be sent again as it is.
+else 409 ``conflict``, and may be sent again as it is. The exception is a delete that
+has revoked the token by then: it keeps the credential without it and answers 409, and
+a rotate gives the credential a new one.
 
 A listener stays closed after its last credential goes. A delete names the listeners it
 leaves like that in ``closed_listeners``, and ``POST /ingest/listeners/{listener}/open``
@@ -257,12 +259,13 @@ def _written(
     synced: Any = None,
     behind: str | None = None,
 ) -> IngestCredentialWriteResponse:
+    failed = [behind, synced.error if synced is not None else None]
     return IngestCredentialWriteResponse(
         **credential.model_dump(),
         token=token,
         dry_run=dry_run,
         apps_synced=list(synced.changes) if synced is not None else [],
-        apps_sync_error=behind or (synced.error if synced is not None else None),
+        apps_sync_error="; ".join(filter(None, failed)) or None,
         restart_required=synced.restart_required if synced is not None else [],
     )
 
@@ -504,17 +507,25 @@ def _put_back_record(request: Request, credential: IngestCredential) -> None:
 
 
 def _left_closed_by_a_create(
-    failed: ProblemError, closed: frozenset[IngestListener]
+    failed: ProblemError, closed: frozenset[IngestListener], synced: Any
 ) -> ProblemError:
     """*failed*, saying how to open what the create it ends leaves closed.
 
     Opening them back here could open a listener another replica's write relies on.
+    *synced* is the reconcile that told the receiver, None where there is none.
     """
     opens = " and ".join(f"POST /api/v1/ingest/listeners/{name}/open" for name in sorted(closed))
+    detail = [
+        f"{failed.problem.detail}. No credential was created, and what it closed stays closed "
+        f"to requests without a token. To open: {opens}"
+    ]
+    if synced is not None:
+        if synced.error:
+            detail.append(f"The receiver may not have been updated: {synced.error}")
+        detail.extend(synced.restart_required)
     return ProblemError(
         failed.status,
-        f"{failed.problem.detail}. No credential was created, and what it closed stays closed "
-        f"to requests without a token. To open: {opens}",
+        ". ".join(detail),
         code=failed.problem.code,
         headers=failed.headers,
     )
@@ -526,6 +537,7 @@ def _mint(
     token: str,
     preconditions: Preconditions,
     *,
+    user: Any,
     previous: IngestCredential | None = None,
 ) -> str | None:
     """Store *token* under the credential's own ``token_id``, then the credential, then the bearer secrets.
@@ -539,7 +551,8 @@ def _mint(
 
     A create whose bearer secrets cannot be written is put back: its caller got no token.
     It leaves nothing of the credential, but the listeners it closed stay closed, which
-    its error says. The token it minted is dropped once the put-back has ended, unless the
+    its error says once the apps are reconciled for *user*. The token it minted is
+    dropped once the put-back has ended, unless the
     stored record still names it, as it does after a put-back that never landed. A
     put-back that fails raises in place of the caller's error.
 
@@ -575,8 +588,10 @@ def _mint(
                 _put_back_record(request, credential)
             finally:
                 _drop_unless_named(request, credential)
-            if closed and isinstance(exc, ProblemError):
-                raise _left_closed_by_a_create(exc, closed) from exc
+            if closed:
+                synced = reconcile_tenancy(request, user)
+                if isinstance(exc, ProblemError):
+                    raise _left_closed_by_a_create(exc, closed, synced) from exc
             raise
         return None
     _drop_quietly(secrets, previous)
@@ -611,11 +626,19 @@ def _revoke(request: Request, credential: IngestCredential) -> None:
     _sync_tokens(request)
 
 
-def _delete(request: Request, credential: IngestCredential, preconditions: Preconditions) -> None:
+def _delete(
+    request: Request,
+    credential: IngestCredential,
+    preconditions: Preconditions,
+    *,
+    actor: str,
+) -> None:
     """Revoke the token, then remove the credential where it is still *credential*.
 
-    A rotate that lands first keeps the credential and its new token, and this delete
-    changes nothing. A delete that stops part way leaves the record, to be sent again.
+    A write that lands before the token is revoked keeps the credential, and this delete
+    changes nothing. One that lands after keeps the record without the token this delete
+    held, which is audited against *actor*. A delete that stops part way leaves the
+    record, to be sent again.
 
     Raises:
         ProblemError: 503 ``secrets_unavailable`` when the secrets backend or mirror
@@ -634,10 +657,12 @@ def _delete(request: Request, credential: IngestCredential, preconditions: Preco
     except CredentialGoneError as exc:
         raise _absent(credential.org, credential.name) from exc
     except RevokedCredentialChangedError as exc:
+        audit_resource_change(actor, _RESOURCE, credential.name, "revoked", {"org": credential.org})
         raise ProblemError(
             409,
             "The ingest credential changed while it was being deleted, so it is kept, but the "
-            "token it had is off the receiver. Read it and send the delete again to remove it",
+            "token it had is off the receiver. Read it, then send the delete again to remove "
+            "it or rotate it for a new token",
             code=ErrorCode.CONFLICT,
         ) from exc
     except (KeyError, CredentialChangedError) as exc:
@@ -745,6 +770,9 @@ async def apply_ingest_credential(
         )
         audit_resource_change(user.user_id, _RESOURCE, credential, "updated", {"org": org})
         synced = await run_blocking(functools.partial(reconcile_tenancy, request, user))
+        # The reconcile rewrites the secrets too, so its success answers for this edit.
+        if synced is not None and synced.bearer_current:
+            behind = None
         return _written(desired, dry_run=False, synced=synced, behind=behind)
 
     if dry_run:
@@ -754,7 +782,7 @@ async def apply_ingest_credential(
         update={"created_at": now, "rotated_at": now, "token_id": new_token_id()}
     )
     token = mint_token()
-    await run_blocking(functools.partial(_mint, request, minted, token, preconditions))
+    await run_blocking(functools.partial(_mint, request, minted, token, preconditions, user=user))
     audit_resource_change(user.user_id, _RESOURCE, credential, "created", {"org": org})
     synced = await run_blocking(functools.partial(reconcile_tenancy, request, user))
     response.status_code = 201
@@ -787,14 +815,14 @@ async def delete_ingest_credential(
     credential goes, so any other 503 leaves the credential there to delete again. One
     another write got to first answers 412 where its ``If-Match`` no longer holds, else
     409 ``conflict``, and changes nothing. One changed after its token is off is kept and
-    answers 409, and one removed by then answers 404.
+    answers 409, and a rotate gives it a new token. One removed by then answers 404.
     """
     held = _require_owned(_registry(request), org, credential)
     preconditions.check(credential_etag(held))
     closed = await run_blocking(functools.partial(_left_closed, request, held))
     if dry_run:
         return IngestCredentialDeleteResponse(closed_listeners=closed, dry_run=True)
-    await run_blocking(functools.partial(_delete, request, held, preconditions))
+    await run_blocking(functools.partial(_delete, request, held, preconditions, actor=user.user_id))
     audit_resource_change(user.user_id, _RESOURCE, credential, "deleted", {"org": org})
     synced = await run_blocking(functools.partial(reconcile_tenancy, request, user))
     return IngestCredentialDeleteResponse(
@@ -837,7 +865,7 @@ async def rotate_ingest_credential(
     rotated = held.model_copy(update={"rotated_at": _now(), "token_id": new_token_id()})
     token = mint_token()
     behind = await run_blocking(
-        functools.partial(_mint, request, rotated, token, preconditions, previous=held)
+        functools.partial(_mint, request, rotated, token, preconditions, user=user, previous=held)
     )
     audit_resource_change(user.user_id, _RESOURCE, credential, "rotated", {"org": org})
     return _written(rotated, dry_run=False, token=token, behind=behind)

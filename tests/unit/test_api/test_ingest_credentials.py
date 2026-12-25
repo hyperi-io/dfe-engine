@@ -32,6 +32,7 @@ from scalo.secrets import SecretsError
 from dfe_engine.api.deps import _registries
 from dfe_engine.api.v1 import ingest_credentials as credentials_api
 from dfe_engine.api.v1 import orgs as orgs_api
+from dfe_engine.api.v1 import sources as sources_api
 from dfe_engine.appmgmt import appconfig
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitops.repo import (
@@ -42,6 +43,7 @@ from dfe_engine.gitops.repo import (
 )
 from dfe_engine.governance import PolicyStore
 from dfe_engine.kube_health import KubeMetrics, kube_health
+from dfe_engine.orgs import ingest_tokens
 from dfe_engine.orgs import token_listeners as listener_store
 from dfe_engine.orgs.home import PLAIN_FILE
 from dfe_engine.orgs.ingest_credentials import (
@@ -573,6 +575,55 @@ class TestAComposeWriteNamesTheRestart:
         assert deleted["restart_required"] == []
         assert previewed.json()["restart_required"] == []
         assert "dfe-receiver" in " ".join(opened["restart_required"])
+
+    def test_a_delete_names_the_restart_for_a_mode_the_receiver_has_not_rendered(
+        self, client, app, admin_headers, orgs, tmp_path
+    ):
+        gc = _wire(app, tmp_path)
+        app.state.settings.deployment.app_config_dir = str(tmp_path / "app-config")
+        app.state.settings.deployment.target = "docker"
+        appconfig.render_and_report(gc, app.state.settings)
+        app.state.settings.deployment.target = "kubernetes"
+        _create(client, admin_headers, listeners=["grpc"])
+        app.state.settings.deployment.target = "docker"
+
+        deleted = _delete(client, admin_headers).json()
+
+        assert "dfe-receiver" in " ".join(deleted["restart_required"])
+
+    def test_an_org_update_answers_with_the_command(
+        self, client, app, admin_headers, orgs, tmp_path
+    ):
+        gc = _wire(app, tmp_path)
+        app.state.settings.deployment.target = "docker"
+        app.state.settings.deployment.app_config_dir = str(tmp_path / "app-config")
+        appconfig.render_and_report(gc, app.state.settings)
+        _create(client, admin_headers, listeners=["grpc"])
+        _disable(client, admin_headers)
+        client.post(f"{LISTENERS}/grpc/open", headers=admin_headers)
+
+        enabled = client.put(
+            "/api/v1/orgs/acme", json={"enabled": True}, headers=admin_headers
+        ).json()
+
+        assert "dfe-receiver" in " ".join(enabled["restart_required"])
+        assert enabled["apps_sync_error"] is None
+
+    def test_each_answer_says_when_the_config_was_not_rendered(
+        self, client, app, admin_headers, orgs, tmp_path
+    ):
+        _wire(app, tmp_path)
+        (tmp_path / "app-config").write_text("", encoding="utf-8")
+        app.state.settings.deployment.target = "docker"
+        app.state.settings.deployment.app_config_dir = str(tmp_path / "app-config")
+
+        created = _create(client, admin_headers, listeners=["grpc"]).json()
+        deleted = _delete(client, admin_headers).json()
+        opened = client.post(f"{LISTENERS}/grpc/open", headers=admin_headers).json()
+        updated = _disable(client, admin_headers).json()
+
+        for answer in (created, deleted, opened, updated):
+            assert appconfig.NOT_RENDERED in answer["apps_sync_error"]
 
 
 class TestTheReceiverFollows:
@@ -1614,7 +1665,7 @@ class TestTwoReplicasWritingOneCredential:
         "theirs", [_rotate, _edit_off, _delete_and_create], ids=["rotate", "edit", "re-created"]
     )
     def test_a_write_made_during_a_deletes_revoke_is_kept(
-        self, client, app, admin_headers, orgs, replica_b, monkeypatch, theirs
+        self, client, app, admin_headers, orgs, replica_b, monkeypatch, theirs, audit_events
     ):
         token = _create(client, admin_headers, listeners=["http"]).json()["token"]
         won = {}
@@ -1631,6 +1682,8 @@ class TestTwoReplicasWritingOneCredential:
         assert lost.status_code == 409, lost.text
         assert lost.json()["code"] == "conflict"
         assert "off the receiver" in lost.json()["detail"]
+        assert "rotate it" in lost.json()["detail"]
+        assert "resource.ingest_credential.revoked" in [e["event"] for e in audit_events]
         assert _record(app) == won["record"]
         assert token not in _bearer(app, "http")
         if minted := won["resp"].json().get("token"):
@@ -2146,6 +2199,63 @@ def _create_another(client, headers):
 class TestAWriteUnderAFailingBackend:
     """A rotate never strands its sender, and a delete never leaves a live token unrecorded."""
 
+    def test_an_edit_the_reconcile_rewrites_the_secrets_after_says_nothing(
+        self, client, app, admin_headers, orgs, monkeypatch
+    ):
+        token = _create(client, admin_headers, listeners=["http"]).json()["token"]
+        etag = client.get(f"{BASE}/agents", headers=admin_headers).headers["ETag"]
+        with monkeypatch.context() as patched:
+            failure = SecretsError("the secrets backend refused the write")
+            patched.setattr(credentials_api, "sync_bearer_tokens", _raising(failure))
+
+            resp = client.put(
+                f"{BASE}/agents",
+                json={"listeners": ["http", "otlp"]},
+                headers={**admin_headers, "If-Match": etag},
+            )
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["apps_sync_error"] is None
+        assert _bearer(app, "otlp") == f"agents:{token}\n"
+
+    def test_an_edit_says_both_when_neither_the_secrets_nor_the_apps_follow(
+        self, client, app, admin_headers, orgs, tmp_path, monkeypatch
+    ):
+        _wire(app, tmp_path)
+        _create(client, admin_headers, listeners=["http", "grpc"])
+        etag = client.get(f"{BASE}/agents", headers=admin_headers).headers["ETag"]
+        with monkeypatch.context() as patched:
+            failure = SecretsError("the secrets backend refused the write")
+            patched.setattr(credentials_api, "sync_bearer_tokens", _raising(failure))
+            patched.setattr(ingest_tokens, "sync_bearer_tokens", _raising(failure))
+            patched.setattr(sources_api.derived, "plan", _raising(RuntimeError("gone")))
+
+            resp = client.put(
+                f"{BASE}/agents",
+                json={"listeners": ["grpc"]},
+                headers={**admin_headers, "If-Match": etag},
+            )
+
+        assert resp.status_code == 200, resp.text
+        assert "bearer secrets" in resp.json()["apps_sync_error"]
+        assert "could not be brought into step" in resp.json()["apps_sync_error"]
+
+    def test_a_failed_create_that_closes_a_listener_tells_the_receiver(
+        self, client, app, admin_headers, orgs, tmp_path, monkeypatch
+    ):
+        gc = _wire(app, tmp_path)
+        app.state.settings.deployment.target = "docker"
+        app.state.settings.deployment.app_config_dir = str(tmp_path / "app-config")
+        appconfig.render_and_report(gc, app.state.settings)
+        failure = SecretsError("the secrets backend refused the write")
+        monkeypatch.setattr(credentials_api, "sync_bearer_tokens", _raising(failure))
+
+        resp = _create(client, admin_headers, listeners=["grpc"])
+
+        assert resp.status_code == 503, resp.text
+        assert _mode(gc, "grpc") == "bearer"
+        assert "dfe-receiver" in resp.json()["detail"]
+
     @pytest.mark.parametrize("error", [SecretsError, RuntimeError])
     def test_an_edit_the_bearer_secrets_fail_after_says_so(
         self, client, app, admin_headers, orgs, monkeypatch, error
@@ -2155,6 +2265,7 @@ class TestAWriteUnderAFailingBackend:
         with monkeypatch.context() as patched:
             failure = error("the secrets backend refused the write")
             patched.setattr(credentials_api, "sync_bearer_tokens", _raising(failure))
+            patched.setattr(ingest_tokens, "sync_bearer_tokens", _raising(failure))
 
             resp = client.put(
                 f"{BASE}/agents",
@@ -2178,8 +2289,10 @@ class TestAWriteUnderAFailingBackend:
             (errno.EMFILE, "send the request again", "1"),
             (errno.EIO, "send the request again", "1"),
             (errno.EPERM, "ingest_listeners.yaml", None),
+            (errno.ELOOP, "ingest_listeners.yaml", None),
+            (errno.ENOTDIR, "ingest_listeners.yaml", None),
         ],
-        ids=["too-many-files", "io-error", "not-permitted"],
+        ids=["too-many-files", "io-error", "not-permitted", "link-loop", "not-a-directory"],
     )
     def test_a_list_read_is_unreadable_only_where_it_stays_so(
         self,

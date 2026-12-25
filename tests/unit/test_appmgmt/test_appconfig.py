@@ -147,6 +147,23 @@ class TestWhetherItRunsAtAll:
         assert "dfe-transform-elastic" in rendered
 
 
+class TestARenderThatStopsPartWay:
+    def test_it_reports_the_apps_already_written(self, crud, tmp_path):
+        settings = _settings(tmp_path)
+        _deploy(crud, RECEIVER)
+        appconfig.render(crud, settings)
+        _deploy(crud, RECEIVER, config__server__bind_address="0.0.0.0:9999")
+        later = _app_dir(settings, "dfe-transform-elastic")
+        shutil.rmtree(later)
+        later.write_text("", encoding="utf-8")
+        failures: list[str] = []
+
+        hints = appconfig.render_and_report(crud, settings, failures)
+
+        assert any(RECEIVER in hint for hint in hints)
+        assert failures == [appconfig.NOT_RENDERED]
+
+
 class TestWhatTheContainerReads:
     def test_the_deployment_base_survives_and_the_overlay_wins(self, crud, tmp_path):
         settings = _settings(tmp_path)

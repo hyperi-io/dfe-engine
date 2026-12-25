@@ -6775,7 +6775,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/OrgResponse"
+                  "$ref": "#/components/schemas/OrgUpdateResponse"
                 }
               }
             }
@@ -7372,7 +7372,7 @@
           "Ingest credentials"
         ],
         "summary": "Delete Ingest Credential",
-        "description": "Delete an ingest credential. Its token stops working once the receiver rereads its secret.\n\nIts listeners stay closed. ``closed_listeners`` names those no credential lists now,\nand ``dry_run`` answers it without deleting. When the closed list cannot record them\nthe delete answers 503 and the token stays live. The token is revoked before the\ncredential goes, so any other 503 leaves the credential there to delete again. One\nanother write got to first answers 412 where its ``If-Match`` no longer holds, else\n409 ``conflict``, and changes nothing. One changed after its token is off is kept and\nanswers 409, and one removed by then answers 404.",
+        "description": "Delete an ingest credential. Its token stops working once the receiver rereads its secret.\n\nIts listeners stay closed. ``closed_listeners`` names those no credential lists now,\nand ``dry_run`` answers it without deleting. When the closed list cannot record them\nthe delete answers 503 and the token stays live. The token is revoked before the\ncredential goes, so any other 503 leaves the credential there to delete again. One\nanother write got to first answers 412 where its ``If-Match`` no longer holds, else\n409 ``conflict``, and changes nothing. One changed after its token is off is kept and\nanswers 409, and a rotate gives it a new token. One removed by then answers 404.",
         "operationId": "orgs.ingest-credentials.delete",
         "parameters": [
           {
@@ -48997,6 +48997,68 @@
         ],
         "title": "OrgResponse",
         "description": "An org as the API returns it."
+      },
+      "OrgUpdateResponse": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "display_name": {
+            "type": "string",
+            "title": "Display Name"
+          },
+          "org_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Org Ids"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "string",
+            "title": "Updated At"
+          },
+          "apps_sync_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Apps Sync Error",
+            "description": "Why the app overlays were not brought into step, if not"
+          },
+          "restart_required": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Restart Required",
+            "description": "One command per app that cannot take the change in place"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "display_name",
+          "org_ids",
+          "enabled",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "OrgUpdateResponse",
+        "description": "An org after an update, and what the apps still need."
       },
       "OrgsListOrderBy": {
         "type": "string",
