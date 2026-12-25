@@ -20,8 +20,14 @@ import anyio
 from fastapi import Depends, Request
 
 from dfe_engine.api.metrics import ApiMetrics
+from dfe_engine.api.middleware.console_reads import (
+    read_under_budget,
+    read_under_budget_on_dry_run,
+)
 
 _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+# The spellings pydantic reads as true in a query string.
+_TRUE = frozenset({"1", "on", "t", "true", "y", "yes"})
 
 
 @contextlib.asynccontextmanager
@@ -53,9 +59,19 @@ async def background_write_turn(request: Request) -> AsyncGenerator[None]:
         yield
 
 
+def _only_reads(request: Request) -> bool:
+    """Whether this POST is one that only reads, which its console budget marks."""
+    dependant = getattr(request.scope.get("route"), "dependant", None)
+    calls = {d.call for d in dependant.dependencies} if dependant else set()
+    if read_under_budget in calls:
+        return True
+    dry_run = request.query_params.get("dry_run", "").lower()
+    return read_under_budget_on_dry_run in calls and dry_run in _TRUE
+
+
 async def take_write_turn(request: Request) -> AsyncIterator[None]:
     """Hold a mutating request until no other one is in flight. Reads pass straight through."""
-    if request.method in _READ_METHODS:
+    if request.method in _READ_METHODS or _only_reads(request):
         yield
         return
     async with write_turn(request):

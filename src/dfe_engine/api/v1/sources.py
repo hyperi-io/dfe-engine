@@ -86,6 +86,7 @@ from dfe_engine.api.errors import (
     no_schema_error,
     raise_exchange_http,
 )
+from dfe_engine.api.middleware.console_reads import read_under_budget
 from dfe_engine.api.review import (
     AWAITING_REVIEW,
     ReviewFields,
@@ -2128,7 +2129,10 @@ def build_source_schema(
 @router.post(
     "/{name}/plan",
     response_model=SourcePlanResponse,
-    dependencies=[Depends(require_action(scopes_dict["source_deploy"]))],
+    dependencies=[
+        Depends(require_action(scopes_dict["source_deploy"])),
+        Depends(read_under_budget),
+    ],
 )
 def plan_source_deploy(
     name: str,

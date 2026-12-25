@@ -29,7 +29,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from dfe_engine.api.app import create_app
-from dfe_engine.api.deps import _registries, get_clickhouse_client
+from dfe_engine.api.deps import _registries, get_interactive_clickhouse_client
 from dfe_engine.appmgmt import instances
 from dfe_engine.appmgmt.operations import (
     ACTIVE_CONNECTIONS,
@@ -112,7 +112,7 @@ def console(ch_params, manager_client, otel_db, monkeypatch, tmp_path):
     )
     monkeypatch.setattr("dfe_engine.settings._settings", settings)
     app = create_app(settings=settings)
-    app.dependency_overrides[get_clickhouse_client] = lambda: manager_client
+    app.dependency_overrides[get_interactive_clickhouse_client] = lambda: manager_client
     try:
         with TestClient(app, raise_server_exceptions=False) as client:
             # Off the issued password, which refuses every other call until changed.
