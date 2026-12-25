@@ -106,7 +106,11 @@ class _DiscoveringAdminClient(_FakeAdminClient):
         self._held = held or []
 
     def query(self, sql: str, parameters: dict | None = None) -> SimpleNamespace:
-        """Answer the fence's two discovery reads, and every other read as the base client does."""
+        """Answer the fence's discovery reads, and every other read as the base client does."""
+        if "engine IN" in sql:
+            return SimpleNamespace(
+                result_rows=[(table,) for _db, table in REACHABLE_TABLES + self._extra]
+            )
         if "FROM system.columns" in sql:
             return SimpleNamespace(result_rows=ORG_TABLES + self._extra)
         if "FROM system.tables" in sql:
@@ -423,13 +427,67 @@ class TestProvidedServicePassword:
         assert not any("CREATE USER" in s for s in client.executed)
 
 
+class TestReconcileKeepsRulesFenced:
+    """What a hunt rule may read stays fenced while tables come and go."""
+
+    _RUNNER = ChServiceRole(name="hunt_runner", mint_user=True, grants=["INSERT ON {db}.*"])
+
+    def _reconcile(self, client: _FakeAdminClient, **provided: str) -> list[str]:
+        ChRbacReconciler(client, database="dfe", provided_passwords=provided).reconcile(
+            tiers=[], service_roles=[self._RUNNER], orgs=[], bindings=[]
+        )
+        return client.executed
+
+    def test_a_source_deployed_during_a_run_keeps_its_policy_and_opens_to_rules(self):
+        class _Deploying(_DiscoveringAdminClient):
+            """A source lands, fenced, as soon as the run has listed the tables."""
+
+            def query(self, sql: str, parameters: dict | None = None) -> SimpleNamespace:
+                answer = super().query(sql, parameters)
+                if "FROM system.columns" in sql and not self._extra:
+                    self._extra = [("dfe", "fresh")]
+                    self._held = [(tenant_policy_name("dfe", "fresh"), "dfe", "fresh")]
+                    answer = SimpleNamespace(result_rows=ORG_TABLES)
+                return answer
+
+        executed = self._reconcile(_Deploying(), hunt_runner="given-by-deploy")
+
+        assert not [stmt for stmt in executed if "DROP ROW POLICY" in stmt]
+        replaced = next(i for i, s in enumerate(executed) if "`dfe_hunt_rule_role` WITH REPL" in s)
+        opened = "GRANT SELECT ON `dfe`.`fresh` TO `dfe_hunt_rule_role`"
+        assert opened in executed[replaced:]
+
+    @pytest.mark.parametrize("refused", ["", "REVOKE SELECT"], ids=["revoked", "revoke-refused"])
+    def test_a_dropped_policy_takes_the_rule_roles_read_with_it(self, refused):
+        """No password for the runner this time, so the rule role's grants aren't replaced."""
+
+        class _HasRuleRole(_DiscoveringAdminClient):
+            def query(self, sql: str, parameters: dict | None = None) -> SimpleNamespace:
+                if "SELECT name FROM system.roles" in sql and "LIKE" not in sql:
+                    return SimpleNamespace(result_rows=[("dfe_hunt_rule_role",)])
+                return super().query(sql, parameters)
+
+            def command(self, stmt: str) -> None:
+                if refused and stmt.startswith(refused):
+                    raise RuntimeError("Code: 497. DB::Exception: refused")
+                super().command(stmt)
+
+        held = [(tenant_policy_name("dfe", "gone"), "dfe", "gone")]
+        executed = self._reconcile(_HasRuleRole(held=held))
+
+        about = [stmt.split(" ON ")[0] for stmt in executed if "`dfe`.`gone`" in stmt]
+        policy = tenant_policy_name("dfe", "gone")
+        both = ["REVOKE SELECT", f"DROP ROW POLICY IF EXISTS `{policy}`"]
+        assert about == ([] if refused else both)
+
+
 class TestReconcileServiceRoles:
     """The service-only reconcile that runs when tenant isolation is off."""
 
     def _store(self, tmp_path):
         return build_secrets(SecretsSettings(provider="file", path=str(tmp_path)))
 
-    def test_it_makes_the_service_users_and_touches_nothing_tenant(self, tmp_path):
+    def test_it_makes_the_service_users_and_touches_no_tier_org_or_group(self, tmp_path):
         store = self._store(tmp_path)
         client = _FakeAdminClient()
         roles = [
@@ -449,12 +507,62 @@ class TestReconcileServiceRoles:
         assert "CREATE USER IF NOT EXISTS `dfe_query_reader`" in executed
         assert "CREATE USER IF NOT EXISTS `dfe_otel_reader`" not in executed
         assert "GRANT SELECT ON acme.* TO `dfe_hunt_runner_role` WITH REPLACE OPTION" in executed
-        # No tier, tenant role, row policy, projection or drop.
-        for absent in ("dfe_tenant_role", "ROW POLICY", "TRUNCATE", "DROP", "_tier_"):
+        for absent in ("dfe_org_", "dfe_grp_", "dfe_meta", "TRUNCATE", "DROP", "_tier_"):
             assert absent not in executed
         assert sorted(result.minted) == ["service/hunt_runner", "service/query_reader"]
         assert result.statements == client.executed
         assert result.errors == []
+
+    @pytest.mark.parametrize(
+        ("refused", "opened", "granted"),
+        [
+            pytest.param("none", ["main", "all_sources", "zeek"], True, id="nothing-refused"),
+            pytest.param("`dfe`.`zeek` AS", ["main", "all_sources"], True, id="a-policy"),
+            pytest.param("DEFAULT ROLE", ["main", "all_sources", "zeek"], False, id="default-role"),
+            pytest.param("GRANT `dfe_tenant_role`", [], False, id="the-tenant-role"),
+        ],
+    )
+    def test_a_hunt_rule_gets_only_what_is_fenced(self, tmp_path, refused, opened, granted):
+        """Each grant waits on the statements that fence it, and the user's own grant is last."""
+
+        class _Refuses(_DiscoveringAdminClient):
+            def command(self, stmt: str) -> None:
+                if refused in stmt:
+                    raise RuntimeError("Code: 497. DB::Exception: refused")
+                super().command(stmt)
+
+        client = _Refuses(held=[(tenant_policy_name("dfe", "main"), "dfe", "main")])
+        runner = ChServiceRole(
+            name="hunt_runner",
+            mint_user=True,
+            grants=[
+                "SELECT ON {db}.*",
+                "INSERT ON {db}.*",
+                "SELECT ON system.replicas",
+                "SELECT ON intel.*",
+            ],
+        )
+        ChRbacReconciler(
+            client, secrets_store=self._store(tmp_path), database="dfe"
+        ).reconcile_service_roles([runner])
+
+        rule = [stmt for stmt in client.executed if stmt.endswith("TO `dfe_hunt_rule_role`")]
+        replaced = [stmt for stmt in client.executed if "`dfe_hunt_rule_role` WITH REPLACE" in stmt]
+        reads = "INSERT ON dfe.*, SELECT ON intel.*"
+        held_back = refused.startswith("GRANT")
+        assert replaced == (
+            []
+            if held_back
+            else [
+                f"GRANT {reads}, SELECT ON `dfe`.`main` TO `dfe_hunt_rule_role` WITH REPLACE OPTION"
+            ]
+        )
+        assert [stmt for stmt in rule if "SELECT" in stmt] == [
+            f"GRANT SELECT ON `dfe`.`{t}` TO `dfe_hunt_rule_role`" for t in opened if t != "main"
+        ]
+        last = "GRANT `dfe_hunt_rule_role` TO `dfe_hunt_runner`"
+        assert (client.executed[-1] == last) is granted
+        assert (last in client.executed) is granted
 
     def test_a_failing_statement_is_recorded_and_the_rest_still_run(self, tmp_path):
         class _Refuses(_FakeAdminClient):
@@ -971,7 +1079,7 @@ class TestFenceTables:
         applied = fence_tables(client, database="dfe", tables=["zeek"], with_unfenced=True)
 
         policies = [stmt for stmt in client.executed if "ROW POLICY" in stmt]
-        assert applied == 4
+        assert applied == 7
         assert len(policies) == 2
         assert all("ON `dfe`.`zeek`" in stmt for stmt in policies)
 
@@ -988,9 +1096,34 @@ class TestFenceTables:
 
         fence_tables(client, database="dfe", tables=["zeek"], with_unfenced=True)
 
-        fenced = [stmt for stmt in client.executed if f"ON `dfe`.`{missing}`" in stmt]
+        fenced = [
+            stmt
+            for stmt in client.executed
+            if "ROW POLICY" in stmt and f"ON `dfe`.`{missing}`" in stmt
+        ]
         assert len(fenced) == 2
         assert all(using in stmt for stmt in fenced)
+
+    @pytest.mark.parametrize(
+        ("refused", "opened"),
+        [
+            pytest.param("none", ["all_sources", "main", "zeek"], id="every-policy-applied"),
+            pytest.param("`dfe`.`zeek` AS", ["all_sources", "main"], id="one-policy-refused"),
+            pytest.param("GRANT `dfe_tenant_role`", [], id="no-tenant-role"),
+        ],
+    )
+    def test_a_table_opens_to_a_hunt_rule_only_once_it_is_fenced(self, refused, opened):
+        class _Refuses(_DiscoveringAdminClient):
+            def command(self, stmt: str) -> None:
+                if refused in stmt:
+                    raise RuntimeError("Code: 497. DB::Exception: refused")
+                super().command(stmt)
+
+        client = _Refuses()
+        fence_tables(client, database="dfe")
+
+        grants = [stmt for stmt in client.executed if stmt.startswith("GRANT SELECT ON `dfe`")]
+        assert grants == [f"GRANT SELECT ON `dfe`.`{t}` TO `dfe_hunt_rule_role`" for t in opened]
 
     def test_the_conftest_guard_refuses_a_real_driver_client_and_runs_a_stand_in(self):
         """The source deploy route reaches the fence by name with the manager's own client."""

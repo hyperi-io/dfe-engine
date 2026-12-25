@@ -21,6 +21,7 @@ from clickhouse_connect.driver.exceptions import ClickHouseError
 from scalo.resilience import ServiceUnavailable
 
 from dfe_engine.hunts.hunt_spec import HuntSpec
+from dfe_engine.hunts.org_fence import rule_settings
 from dfe_engine.hunts.rule_creation_service import CostEstimate, preview_failure_reason
 from dfe_engine.hunts.rule_guard import (
     VolumeMeasure,
@@ -41,7 +42,7 @@ def measure_hunt_cost(
     """Count what *spec*'s rules match over the preview window.
 
     Args:
-        client: A ClickHouse client exposing ``query``.
+        client: The hunt runner's ClickHouse client, exposing ``query``.
         spec: The hunt that just fired. Only statements with a source and a
             detection condition are counted.
         guard: The deployment's preview bounds and the window length.
@@ -79,7 +80,8 @@ def measure_hunt_cost(
             tenant_ids=spec.tenant_ids,
         )
         try:
-            rows = client.query(sql, settings=preview_settings(guard)).result_rows
+            settings = preview_settings(guard) | rule_settings(spec.tenant_ids)
+            rows = client.query(sql, settings=settings).result_rows
         except ServiceUnavailable:
             warnings.append(unmeasured_warning("ClickHouse could not be reached"))
             continue

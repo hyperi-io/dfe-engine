@@ -674,7 +674,12 @@ def create_rule(
         body.display_name if body.display_name is not None else default_display_name(body.name)
     )
     rule, sql_errors = _rule_from_write(
-        settings, body, rule_id=body.name, display_name=display, description=body.description
+        settings,
+        body,
+        rule_id=body.name,
+        display_name=display,
+        description=body.description,
+        tenant_ids=held_tenant_ids(request, user, scopes_dict["rule_write"]),
     )
     _refuse_detection(rule, sql_errors)
     outcome = save_new_rule(registry, rule, request=request, user=user)
@@ -803,6 +808,7 @@ def validate_rule_sql(
     body: SqlValidationRequest,
     user: CurrentUser,
     settings: Settings,
+    request: Request,
 ):
     """Validate a detection query (SELECT ... FROM ...) without creating a rule.
 
@@ -816,6 +822,7 @@ def validate_rule_sql(
     errors = service.validate_sql(
         _with_source_table(body.sql, settings),
         plan=_SOURCE_PLACEHOLDER.search(body.sql) is None,
+        tenant_ids=held_tenant_ids(request, user, scopes_dict["rule_validate"]),
     )
 
     return SqlValidationResponse(valid=len(errors) == 0, errors=_map_sql_errors(errors))
@@ -1040,6 +1047,7 @@ def update_rule(
     settings: Settings,
     registry: RuleReg,
     hunts: OptionalHuntConfigReg,
+    request: Request,
     response: Response,
 ):
     """Replace a detection rule's label, description, severity, and detection.
@@ -1063,7 +1071,12 @@ def update_rule(
     else:
         description = existing.description
     rule, sql_errors = _rule_from_write(
-        settings, body, rule_id=name, display_name=display, description=description
+        settings,
+        body,
+        rule_id=name,
+        display_name=display,
+        description=description,
+        tenant_ids=held_tenant_ids(request, user, scopes_dict["rule_write"]),
     )
     _refuse_detection(rule, sql_errors)
     updated = rule.model_copy(update={"created_at": existing.created_at})
@@ -1122,6 +1135,7 @@ def _with_source_table(sql: str, settings: Settings) -> str:
 
 def _rule_service(settings: Settings):
     """The creation service every rule check and save runs through."""
+    from dfe_engine.hunts.org_fence import rule_client
     from dfe_engine.hunts.rule_creation_service import RuleCreationService
     from dfe_engine.settings import HuntsSettings, get_clickhouse_config
 
@@ -1131,6 +1145,7 @@ def _rule_service(settings: Settings):
         hunts = HuntsSettings(lookup_databases=list(getattr(hunts, "lookup_databases", []) or []))
     return RuleCreationService(
         ch_config=get_clickhouse_config(settings) if clickhouse is not None else None,
+        rule_client=functools.partial(rule_client, settings) if clickhouse is not None else None,
         hunts=hunts,
         data_database=getattr(clickhouse, "effective_data_database", None),
     )
@@ -1238,6 +1253,7 @@ def _rule_from_user_sql(
     rule_id: str,
     display_name: str,
     description: str | None,
+    tenant_ids: list[str] | None,
 ) -> tuple[Rule, list[SqlValidationError]]:
     """The WHERE a full query reduces to. The hunt names the table, so the FROM is dropped.
 
@@ -1256,6 +1272,7 @@ def _rule_from_user_sql(
             estimate_cost=False,
         ),
         rule_id,
+        tenant_ids=tenant_ids,
         plan=_SOURCE_PLACEHOLDER.search(body.user_sql or "") is None,
     )
     stored = _without_hunt_or_source(result.rule, description=description).model_copy(
@@ -1310,8 +1327,12 @@ def _rule_from_write(
     rule_id: str,
     display_name: str,
     description: str | None,
+    tenant_ids: list[str] | None,
 ) -> tuple[Rule, list[SqlValidationError]]:
-    """The rule a create or update would store, and why it would be refused."""
+    """The rule a create or update would store, and why it would be refused.
+
+    ``tenant_ids`` are the orgs its author may read, or None for every org.
+    """
     if body.cel_filter is not None:
         try:
             rule = Rule.from_create(
@@ -1342,6 +1363,7 @@ def _rule_from_write(
             rule_id=rule_id,
             display_name=display_name,
             description=description,
+            tenant_ids=tenant_ids,
         )
 
     if body.match is not None:
@@ -1503,7 +1525,9 @@ def _source_read(source_name, sources, schemas, settings, client):
     return database, table, extra
 
 
-def _draft_rule(settings: Settings, spec: RuleV2RunRule) -> tuple[Rule, list[SqlValidationError]]:
+def _draft_rule(
+    settings: Settings, spec: RuleV2RunRule, tenant_ids: list[str] | None
+) -> tuple[Rule, list[SqlValidationError]]:
     """The rule *spec* would store, without storing it."""
     write = _RuleWriteFields(
         where_clause=spec.where_clause,
@@ -1513,7 +1537,12 @@ def _draft_rule(settings: Settings, spec: RuleV2RunRule) -> tuple[Rule, list[Sql
         match=spec.match,
     )
     return _rule_from_write(
-        settings, write, rule_id="draft", display_name="draft", description=None
+        settings,
+        write,
+        rule_id="draft",
+        display_name="draft",
+        description=None,
+        tenant_ids=tenant_ids,
     )
 
 
@@ -1529,7 +1558,7 @@ def _run_rule_request(
     """Run the detection in ``body.rule``, or the stored rule it names. Writes nothing."""
     spec = body.rule
     if _given_detections(spec):
-        rule, errors = _draft_rule(settings, spec)
+        rule, errors = _draft_rule(settings, spec, tenant_ids)
         return _run_stored_rule(
             name=spec.name or "draft",
             source_name=body.source,
@@ -1579,7 +1608,7 @@ def _run_stored_rule(
 
     from dfe_engine.clickhouse.quoting import quote_identifier
     from dfe_engine.hunts.hunt_output import matching_rows, row_alias
-    from dfe_engine.hunts.rule_guard import preview_settings
+    from dfe_engine.hunts.rule_creation_service import RuleNotRunError
 
     if rule is None:
         try:
@@ -1649,7 +1678,11 @@ def _run_stored_rule(
     sql = f"SELECT * FROM {inner} LIMIT {limit + 1}"  # noqa: S608 - quoted names, integer limit, the condition is the rule
     started = time.perf_counter()
     try:
-        result = client.query(sql, settings=preview_settings(service._hunts.detection_guard))
+        result = service.run_rule(sql, database, table, tenant_ids)
+    except RuleNotRunError as exc:
+        return answer(
+            estimate=estimate, errors=[SqlValidationError(message=f"The rule was not run: {exc}")]
+        )
     except ServiceUnavailable:
         return answer(
             estimate=estimate,

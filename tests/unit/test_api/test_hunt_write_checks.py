@@ -257,7 +257,7 @@ class TestEachRuleIsCheckedWhereTheRunnerReadsAndWrites:
             global_source_table_name="dfe.broken",
         )
 
-        _check_hunt_will_run(config, api_settings, None)
+        _check_hunt_will_run(config, api_settings, None, None)
 
     def test_a_per_rule_target_is_checked_in_place_of_a_missing_default(
         self, client, clickhouse, api_settings
@@ -269,7 +269,27 @@ class TestEachRuleIsCheckedWhereTheRunnerReadsAndWrites:
             _yaml_hunt({"rule_name": "targeted", "target_table_name": "alerts"}),
             api_settings,
             None,
+            None,
         )
+
+    def test_a_results_table_of_its_own_is_fenced_at_the_save(
+        self, client, admin_headers, clickhouse, api_settings, monkeypatch
+    ):
+        fenced = []
+        monkeypatch.setattr(
+            RuleCreationService, "fence_targets", lambda _self, targets: fenced.extend(targets)
+        )
+        _plant_rule(api_settings, "targeted", "dfe.main")
+        clickhouse.tables = {("dfe", "alerts"): _INSERT_COLUMNS}
+
+        resp = client.post(
+            HUNTS,
+            json=_hunt(rules=["targeted"], global_target_table_name="dfe.alerts"),
+            headers=admin_headers,
+        )
+
+        assert resp.status_code == 201, resp.text
+        assert fenced == [("dfe", "alerts")]
 
     def test_a_broken_per_rule_target_is_refused(self, client, clickhouse, api_settings):
         _plant_rule(api_settings, "targeted", "dfe.main")
@@ -278,6 +298,7 @@ class TestEachRuleIsCheckedWhereTheRunnerReadsAndWrites:
             _check_hunt_will_run(
                 _yaml_hunt({"rule_name": "targeted", "target_table_name": "missing"}),
                 api_settings,
+                None,
                 None,
             )
 

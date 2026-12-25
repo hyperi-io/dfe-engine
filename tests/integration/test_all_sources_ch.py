@@ -37,7 +37,8 @@ from dfe_engine.clickhouse.all_sources import (
 )
 from dfe_engine.clickhouse.bootstrap import bootstrap_clickhouse
 from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
-from dfe_engine.governance.ch.models import TENANT_SETTING, ChTier, tenant_policy_name
+from dfe_engine.clickhouse.role_catalogue import TENANT_SETTING
+from dfe_engine.governance.ch.models import ChTier, tenant_policy_name
 from dfe_engine.governance.ch.reconciler import fence_tables
 from dfe_engine.governance.ch.render import render_pinned_user, render_tier
 from dfe_engine.hyperdx.dashboards import dashboard_files

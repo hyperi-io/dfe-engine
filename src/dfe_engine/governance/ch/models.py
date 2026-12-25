@@ -24,23 +24,14 @@ CH object naming (spec 5.1): a tier ``analyst_tier_2`` yields role
 ``dfe_analyst_tier_2_quota``, from the naming rules the catalogue declares.
 """
 
-from functools import lru_cache
+from collections.abc import Collection
 from typing import Annotated, Any
 
-from dfe_schemas import schemas_root
-from dfe_schemas.loader import SchemaError, load_version_entry
+from dfe_schemas.loader import SchemaError
 from dfe_schemas.render import Renderer
 from pydantic import AfterValidator, BaseModel, Field
 
-# ---- The seed catalogue, read from dfe-schemas ----------------------------
-
-CATALOGUE_REF = "roles/clickhouse"
-
-
-@lru_cache(maxsize=1)
-def catalogue() -> dict[str, Any]:
-    """The ClickHouse role, tier and grant catalogue, as dfe-schemas declares it."""
-    return load_version_entry(schemas_root() / f"{CATALOGUE_REF}.yaml", require_columns=False)
+from dfe_engine.clickhouse.role_catalogue import catalogue
 
 
 def _naming(key: str) -> str:
@@ -91,18 +82,9 @@ TENANT_SYSTEM_GRANTS = [f"SELECT ON system.{table}" for table in TENANT_SYSTEM_T
 TENANT_ROLE = str(catalogue()["tenant"]["role"])
 """The ONE shared role the tenant row policies target.
 
-Held by every org-pinned user and by nothing else. A user holding it reads only
+Held by every org-pinned user and by :data:`HUNT_RULE_ROLE`. A user holding it reads only
 the ``_org_id`` values named by its own pinned tenant setting. A user without it
 is targeted by no policy and reads unrestricted.
-"""
-
-TENANT_SETTING = str(catalogue()["tenant"]["setting"])
-"""Custom setting carrying a user's tenant ids (comma-joined), pinned READONLY.
-
-The pin is the enforcement: a READONLY user setting rejects any override -
-including a ``SETTINGS`` clause inside attacker-authored query text - with
-SETTING_CONSTRAINT_VIOLATION (code 452). The server must allow the ``SQL_``
-custom-settings prefix (the clickhouse-cluster chart does).
 """
 
 # The governance projection's database and tables, by manifest id. The engine's
@@ -128,6 +110,36 @@ def tenant_policy_name(db: str, table: str) -> str:
 def role_name(name: str) -> str:
     """The ClickHouse role a tier or service role called *name* creates."""
     return _naming("role").format(name=name)
+
+
+HUNT_RUNNER = "hunt_runner"
+"""The service role the hunt runner connects as, by its catalogue name."""
+
+HUNT_RULE_ROLE = role_name("hunt_rule")
+"""The role a hunt rule's statement runs under, a non-default role of the runner's user.
+
+It holds the tenant role, so the tenant row policies apply to the statement, and it
+may SELECT only the tables that carry one.
+"""
+
+
+def tenant_pin(tenant_ids: Collection[str]) -> str:
+    """The :data:`~dfe_engine.clickhouse.role_catalogue.TENANT_SETTING` value holding a read to *tenant_ids*.
+
+    Raises:
+        ValueError: When there is no id, or an id is empty or holds a comma.
+    """
+    if not tenant_ids:
+        raise ValueError("a tenant pin needs at least one org id")
+    # The pin is comma-joined, so a comma inside an id would silently split
+    # into fragments that match nothing.
+    bad = [i for i in tenant_ids if "," in i]
+    if bad:
+        raise ValueError(f"org ids must not contain commas: {bad}")
+    # An empty id pins '' and matches every row whose _org_id defaulted to empty.
+    if "" in tenant_ids:
+        raise ValueError(f"org ids must not be empty: {list(tenant_ids)!r}")
+    return ",".join(tenant_ids)
 
 
 def service_user_name(name: str) -> str:

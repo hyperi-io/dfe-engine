@@ -110,7 +110,8 @@ _CODES: dict[int, _Meta] = {
     82: _Meta("DATABASE_ALREADY_EXISTS", ErrorCategory.EXISTS, user_safe=True),
     158: _Meta("TOO_MANY_ROWS", ErrorCategory.RESOURCE_LIMIT, user_safe=True),
     159: _Meta("TIMEOUT_EXCEEDED", ErrorCategory.TIMEOUT, user_safe=True),
-    160: _Meta("TOO_SLOW", ErrorCategory.TIMEOUT, user_safe=True),
+    # Its text estimates the rows of every org the read passes over.
+    160: _Meta("TOO_SLOW", ErrorCategory.TIMEOUT),
     164: _Meta("READONLY", ErrorCategory.ACCESS, user_safe=True),
     192: _Meta("UNKNOWN_USER", ErrorCategory.ACCESS, user_safe=True),
     193: _Meta("WRONG_PASSWORD", ErrorCategory.ACCESS, user_safe=True),
@@ -158,6 +159,8 @@ class ChError(Exception):
 
 _DRIVER_PREFIX_RE = re.compile(r"^.*?server response:\s*", re.DOTALL)
 _URL_SUFFIX_RE = re.compile(r"\s*\(for url [^)]*\)\s*$")
+# What a read had passed over when it hit its limit, which counts rows of every org.
+_READ_SO_FAR_RE = re.compile(r",? current (?:rows|bytes): \d+(?:\.\d+)?(?: [A-Za-z]+)?")
 
 
 def server_message(exc: BaseException) -> str:
@@ -174,7 +177,8 @@ def server_message(exc: BaseException) -> str:
 def caller_message(exc: BaseException) -> str:
     """What *exc* may say outside the engine: in an answer, a stored execution or a warning.
 
-    ClickHouse's own text for a ``user_safe`` code. For any other its error name and code,
+    ClickHouse's own text for a ``user_safe`` code, less its count of what the read had
+    passed over. For any other its error name and code,
     since that text may hold a value from a row the caller can't read. An error the engine
     raised itself keeps its text. Whoever calls this logs the full text for the operator.
     """
@@ -190,7 +194,7 @@ def caller_message(exc: BaseException) -> str:
     # A second one is another server's error, quoted under this code.
     nested = text.count("DB::Exception") > 1
     if meta is not None and meta.user_safe and not nested:
-        return text
+        return _READ_SO_FAR_RE.sub("", text)
     if code is None:
         return "ClickHouse failed without an error code; the engine log has the reason"
     # The driver may cut the text short, but it reads ``name`` from all of it.

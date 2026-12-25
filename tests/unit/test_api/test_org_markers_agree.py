@@ -19,8 +19,9 @@ from types import SimpleNamespace
 import pytest
 
 from dfe_engine.api.deps import get_clickhouse_client
+from dfe_engine.clickhouse.role_catalogue import TENANT_SETTING
 from dfe_engine.governance.ch.bootstrap import reconcile_from_stores
-from dfe_engine.governance.ch.models import TENANT_SETTING, group_user_name, org_user_name
+from dfe_engine.governance.ch.models import group_user_name, org_user_name
 from dfe_engine.orgs.models import Org
 from tests.support.held_callers import caller_in_group
 from tests.support.streamed_rows import StreamsQueryRows

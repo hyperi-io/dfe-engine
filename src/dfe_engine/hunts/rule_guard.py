@@ -43,8 +43,10 @@ from ..clickhouse.function_guard import (
     in_takes_a_table,
     names_a_column,
     refuse_calls_outside_the_row,
+    takes_settings,
 )
 from ..clickhouse.quoting import quote_identifier
+from ..clickhouse.role_catalogue import TENANT_SETTING
 from ..settings import LOOKUP_DATABASE_PATTERN, DetectionGuardSettings
 from .hunt_output import (
     ORG_ID_COLUMN,
@@ -445,7 +447,8 @@ def refuse_condition_escape(
     not read.
 
     An alias is refused too, since the statement around the condition names its own values.
-    So is the text of a placeholder the runner fills in.
+    So is the text of a placeholder the runner fills in, and so are a ``SETTINGS`` clause
+    and the tenant setting's name, since the hunt sends its own settings.
 
     A database in ``lookup_databases`` carries no org's rows, so a rule may read one
     of its tables after IN: ``x IN db.t``, ``x IN (db.t)``, or
@@ -470,6 +473,10 @@ def refuse_condition_escape(
     for placeholder in (WINDOW_TOKEN, UNSEEN_TOKEN):
         if placeholder in text:
             return f"{subject} may not hold {placeholder}, which the hunt fills in: take it out"
+    if takes_settings(text, tokens):
+        return f"{subject} may not use SETTINGS: the hunt sends its own settings"
+    if any(token.text.lower() == TENANT_SETTING.lower() for token in tokens):
+        return f"{subject} may not use {TENANT_SETTING}: the hunt sends its own settings"
     lookups = tuple(lookup_databases)
     for index, token in enumerate(tokens):
         if token.token_type is TokenType.SELECT:
