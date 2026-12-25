@@ -197,7 +197,7 @@ class SetupContext:
             default_engine=default_engine,
             default_ttl_days=default_ttl_days,
             admin_retired=admin_retirement.is_retired(stored),
-            gitops_enabled=gitcrud is not None,
+            gitops_enabled=stored is not None,
             provider_bindings=dict(
                 _attr_path(state, "settings", "auth", "source_provider_bindings") or {}
             ),

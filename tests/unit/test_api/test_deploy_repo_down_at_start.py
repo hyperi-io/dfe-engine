@@ -29,6 +29,7 @@ from fastapi.testclient import TestClient
 from dfe_engine.api.deps import _registries
 from dfe_engine.auth.accounts import AccountStore
 from dfe_engine.settings import GitopsSettings, SeedOrg
+from dfe_engine.state_machines.setup import SetupContext
 from tests.support.accounts import admin_on_its_own_password
 from tests.support.deploy_remote import seeded_remote
 from tests.support.engine_stack import ADMIN_PASSWORD, api_settings
@@ -152,12 +153,16 @@ def _sign_in_as(
     return {"Authorization": f"Bearer {login.json()['access_token']}"}
 
 
-def _bring_the_forge_up(tmp_path: Path) -> Path:
-    forge = tmp_path / "forge"
-    forge.mkdir()
-    remote, branch = seeded_remote(forge)
+def _bring_the_forge_up(tmp_path: Path, files: dict[str, str] | None = None) -> Path:
+    """Put the forge where the engine looks, whole, with *files* on its master."""
+    building = tmp_path / "building"
+    building.mkdir()
+    remote, branch = seeded_remote(building)
     assert branch == "master"
-    return remote
+    for path, content in (files or {}).items():
+        _push_file(remote, tmp_path / "work", path, content)
+    building.rename(tmp_path / "forge")
+    return tmp_path / "forge" / "remote.git"
 
 
 @pytest.mark.parametrize("clone_dir_exists", [False, True], ids=["no-dir", "empty-mount"])
@@ -188,33 +193,36 @@ def test_what_needs_the_repo_answers_503_and_changes_nothing(tmp_path: Path):
             (method, path, body, client.request(method, path, headers=headers, json=body))
             for method, path, body in _NEEDS_THE_REPO
         ]
+        answered = [
+            client.get(f"/api/v1/system/{read}", headers=headers)
+            for read in ("version", "deployment", "settings")
+        ]
         setup = client.get("/api/v1/auth/setup-status")
+        # Retiring the admin is recorded in the deploy repo, so it isn't offered without one.
+        can_retire = SetupContext.from_app_state(cast("FastAPI", client.app).state).gitops_enabled
         me = client.get("/api/v1/auth/accounts/me", headers=headers)
         _sign_in_as(client, "admin")
 
     assert [(m, p, b, r.status_code) for m, p, b, r in answers] == [
         (m, p, b, 503) for m, p, b in _NEEDS_THE_REPO
     ]
+    assert [r.status_code for r in answered] == [200, 200, 200]
     assert setup.status_code == 200, setup.text
+    assert not can_retire
     assert me.json()["name"] != "Changed In The Outage"
 
 
 def test_the_attach_does_what_start_does(tmp_path: Path):
     with _engine(tmp_path, seed_orgs=("acme",)) as (client, headers):
-        remote = _bring_the_forge_up(tmp_path)
-        _push_file(
-            remote,
-            tmp_path / "work",
-            "governance/settings/retention.yaml",
-            "default_ttl_days: 7\n",
-        )
         # An account the repo carries, which the live store takes at attach.
         AccountStore(tmp_path / "carried").create("dana", _NEW_PASSWORD)
-        _push_file(
-            remote,
-            tmp_path / "work",
-            "governance/rbac/accounts/dana.yaml",
-            (tmp_path / "carried" / "dana.yaml").read_text(encoding="utf-8"),
+        dana = (tmp_path / "carried" / "dana.yaml").read_text(encoding="utf-8")
+        _bring_the_forge_up(
+            tmp_path,
+            {
+                "governance/settings/retention.yaml": "default_ttl_days: 7\n",
+                "governance/rbac/accounts/dana.yaml": dana,
+            },
         )
         attached = _eventually(
             lambda: client.get("/api/v1/sources", headers=headers).status_code == 200
@@ -262,15 +270,13 @@ def test_a_write_that_meets_the_attach_waits_for_it_to_finish(tmp_path: Path):
 def test_a_step_that_fails_at_attach_keeps_503_until_it_can_run(tmp_path: Path):
     bad = "governance/settings/organisation.yaml"
     with _engine(tmp_path) as (client, headers):
-        remote = _bring_the_forge_up(tmp_path)
-        work = tmp_path / "work"
-        _push_file(remote, work, bad, "name: [unclosed\n")
+        remote = _bring_the_forge_up(tmp_path, {bad: "name: [unclosed\n"})
         cloned = _eventually((tmp_path / "deploy" / bad).exists)
         # Long enough for several more tries of the steps.
         time.sleep(_RETRY_SECONDS * 10)
         held = client.get("/api/v1/sources", headers=headers)
 
-        _push_file(remote, work, bad, "{}\n")
+        _push_file(remote, tmp_path / "work", bad, "{}\n")
         attached = _eventually(
             lambda: client.get("/api/v1/sources", headers=headers).status_code == 200
         )

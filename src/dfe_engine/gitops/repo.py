@@ -538,6 +538,7 @@ class GitopsRepo:
     ) -> None:
         #: The first and longest waits between tries to take up a repo that failed at start.
         self.attach_retry_seconds = attach_retry_seconds
+        self.next_attach_seconds = attach_retry_seconds
         self.attach_retry_max_seconds = attach_retry_max_seconds
         self._path = Path(local_path)
         self._repo_url = repo_url
@@ -652,7 +653,7 @@ class GitopsRepo:
             return
         exc = GitopsUnavailableError("gitops deploy repo is not attached yet")
         exc.remote = redact_credentials(self._repo_url)
-        exc.retry_after_seconds = math.ceil(self.attach_retry_seconds)
+        exc.retry_after_seconds = math.ceil(self.next_attach_seconds)
         raise exc
 
     @property

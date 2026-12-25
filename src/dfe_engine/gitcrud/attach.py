@@ -37,6 +37,7 @@ async def until_done(
             await attempt()
         except Exception as exc:  # the next try may get through, whatever this one met
             wait = min(wait * 2, repo.attach_retry_max_seconds)
+            repo.next_attach_seconds = wait
             cause = " ".join([*getattr(exc, "__notes__", []), str(exc)])
             # One warning for each cause, and a quiet line for each repeat of it.
             report = logger.warning if cause != reported else logger.debug

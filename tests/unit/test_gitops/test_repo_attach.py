@@ -149,3 +149,6 @@ def test_the_wait_between_tries_doubles_to_the_longest(tmp_path: Path) -> None:
     assert [step / 2 <= wait <= step for wait, step in zip(waits, steps, strict=True)] == [
         True
     ] * len(steps)
+    with pytest.raises(GitopsUnavailableError) as held:
+        repo.require_attached()
+    assert held.value.retry_after_seconds == 40
