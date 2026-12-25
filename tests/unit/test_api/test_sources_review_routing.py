@@ -229,7 +229,7 @@ def test_a_production_team_save_answers_awaiting_review(
     body = resp.json()
     assert body["review_required"] is True
     assert body["message"] == "awaiting review"
-    assert body["review_branch"].startswith("dfe/sources/")
+    assert body["review_branch"].startswith("dfe/source/")
     assert resp.headers["X-DFE-Review-Required"] == "true"
     if forge:
         assert body["pr_url"] == "http://forge/pr/7"

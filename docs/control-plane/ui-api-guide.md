@@ -316,7 +316,7 @@ Defining an action needs `governance:write`.
 | `/governance/admin/actions` | POST | Define (`governance:write`). `required_action` optional |
 | `/governance/admin/actions/{name}` | DELETE | Remove a def |
 | `/gitops/classes` | GET | Class select (filter on `action_writable`) |
-| `/gitops/classes/{cls}/resources` | GET | Resource select (gated by that class's `:read`) |
+| `/gitops/classes/{cls}/resources` | GET | Resource select, as that class's own route lists it |
 | `/gitops/classes/{cls}/resources/{name}/vars` | GET | Path select, with current values + `protected` |
 
 Wizard flow: name/description -> per change: class select -> resource select

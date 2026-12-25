@@ -304,10 +304,6 @@ class ValidateResponse(BaseModel):
     diff: list[dict[str, Any]]
 
 
-# The grant writing each class whose own routes use another name than its RBAC prefix.
-_CLASS_WRITE = {"sources": scopes_dict["source_write"]}
-
-
 def _class_write_refusals(request: Request, user: AuthContext, action: ActionDef) -> list[str]:
     """Each class ``action`` changes that the caller may not write directly, with the missing grant.
 
@@ -320,7 +316,7 @@ def _class_write_refusals(request: Request, user: AuthContext, action: ActionDef
             found = registry.get(cls)
         except UnknownResourceClassError:
             continue
-        needs = _CLASS_WRITE.get(found.rbac_prefix, found.action("write"))
+        needs = found.action("write")
         if not is_action_allowed(request, user, needs):
             refusals.append(f"{cls}: defining an action that changes this class needs '{needs}'")
     return refusals

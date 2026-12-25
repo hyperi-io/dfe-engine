@@ -495,7 +495,7 @@ def refuse_condition_escape(
     if names_a_column(tokens, ORG_ID_COLUMN, record="_json"):
         return (
             f"{subject} may not name {ORG_ID_COLUMN}, on its own or through * or "
-            "COLUMNS('...'): the hunt picks the orgs"
+            "COLUMNS('...'): take it out and name the orgs in the hunt's customers"
         )
     return None
 

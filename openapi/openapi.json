@@ -36458,7 +36458,7 @@
           "Governed Ops: Gitops"
         ],
         "summary": "List Class Resources",
-        "description": "Resource names in a class - what VarChange.name may legally name.",
+        "description": "Resource names in a class - what VarChange.name may legally name.\n\nHolds only the names the class's own list route shows the caller, and refuses a\ncaller that route refuses.",
         "operationId": "gitops.classes.resources.list",
         "parameters": [
           {
@@ -36605,7 +36605,7 @@
           "Governed Ops: Gitops"
         ],
         "summary": "List Class Resource Vars",
-        "description": "Flattened dot-path vars of one resource - what VarChange.path may name.\n\nValues ride along so a select can show the current value beside each path, with\ncredentials masked as every other read of the deploy repo masks them.",
+        "description": "Flattened dot-path vars of one resource - what VarChange.path may name.\n\nValues ride along so a select can show the current value beside each path, with\ncredentials masked as every other read of the deploy repo masks them. A resource\nthe class's own route keeps from the caller answers as it does there.",
         "operationId": "gitops.classes.resources.vars.list",
         "parameters": [
           {
@@ -36762,7 +36762,7 @@
           "Governed Ops: Gitops"
         ],
         "summary": "Get Log",
-        "description": "Gitcrud audit log: every governed-ops git change, newest-first.\n\nFlat + cursor-paginated by default; ?group_by= buckets the page for\nsummaries. applied_revision (the Argo-synced SHA) turns state into\napplied/pending. Without it every entry is 'committed'.",
+        "description": "Gitcrud audit log: every governed-ops git change, newest-first.\n\nA commit names the objects of every org, so it opens only to a role that reads across orgs.\nFlat + cursor-paginated by default; ?group_by= buckets the page for\nsummaries. applied_revision (the Argo-synced SHA) turns state into\napplied/pending. Without it every entry is 'committed'.",
         "operationId": "gitops.log.list",
         "parameters": [
           {

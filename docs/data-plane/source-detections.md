@@ -217,7 +217,7 @@ In production+team the hunt change waits on review while the org is written at o
 
 Accepted residual: the runner keeps the hunts it loaded until its next reload (`--reload-every` ticks of `hunts.runner_poll_seconds`, 20 x 15 s = 300 s at the defaults, plus `huntRunner.gitSync.period` on Kubernetes), so a tenant id deleted and given to a new org inside that window can fire once on the old org's hunt.
 
-A rule condition may not name `_org_id`, or read it through `*` or `COLUMNS('...')`, because the hunt picks the orgs. A field of the record called `_org_id` is read as `_json._org_id`. A hunt's direct `query` is not a rule condition and may name it.
+A rule condition may not name `_org_id`, or read it through `*` or `COLUMNS('...')`, because the hunt picks the orgs: name them in its `customers`. A field of the record called `_org_id` is read as `_json._org_id`. A hunt's direct `query` is not a rule condition and may name it.
 
 A caller who isn't granted every org may name only orgs their `hunt:write` reaches, else the write answers 403 `org_not_granted`. An edit that leaves the customers as stored is allowed. A Sigma run's `hunt_customers` are held the same way to `sigma:write`.
 

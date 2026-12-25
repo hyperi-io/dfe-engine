@@ -359,7 +359,7 @@ def test_a_condition_may_not_pick_the_orgs_it_reads(where):
 
     assert message is not None
     assert message.startswith("A rule's detection condition may not name _org_id")
-    assert "the hunt picks the orgs" in message
+    assert message.endswith("take it out and name the orgs in the hunt's customers")
 
 
 @pytest.mark.parametrize(
