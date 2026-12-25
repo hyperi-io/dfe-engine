@@ -21,7 +21,7 @@ import secrets
 
 import pytest
 
-from dfe_engine.auth.accounts import Account
+from dfe_engine.auth.accounts import Account, AccountStore
 from dfe_engine.auth.bootstrap import MIN_ADMIN_PASSWORD_LENGTH
 from dfe_engine.auth.breakglass import GROUP as RECOVERY_GROUP
 from dfe_engine.auth.breakglass import USERNAME as BREAKGLASS
@@ -299,6 +299,34 @@ class TestScimUsers:
         account = healthy.get("scim-fault")
         assert (account.external_id, account.source_provider) == ("okta-7", "scim")
 
+    @pytest.mark.parametrize("active", [True, False])
+    def test_a_create_is_one_write(self, app, client, admin_headers, active):
+        """An engine that dies after it leaves the account as the IdP sent it, off when it said off."""
+        writes = []
+
+        class OneWrite(AccountStore):
+            def _write_new(self, path, account):
+                writes.append(account)
+                super()._write_new(path, account)
+
+            def _write(self, path, account):
+                writes.append(account)
+                super()._write(path, account)
+
+        app.state.account_store = OneWrite(app.state.account_store._dir)
+        emails = [{"type": "work", "value": "w@example.com"}]
+        body = {"schemas": [USER_SCHEMA], "userName": "once", "active": active}
+        body |= {"externalId": "e-1", "emails": emails}
+
+        resp = client.post(f"{BASE}/Users", json=body, headers=admin_headers)
+
+        assert resp.status_code == 201, resp.text
+        (account,) = writes
+        assert (account.enabled, bool(account.disabled_at)) == (active, not active)
+        assert (account.source_provider, account.external_id) == ("scim", "e-1")
+        assert (account.email, account.email_verified) == ("w@example.com", True)
+        assert app.state.account_store.get("once") == account
+
     @pytest.mark.parametrize(
         ("emails", "stored"),
         [
@@ -402,6 +430,39 @@ class TestScimUsers:
 
         assert resp.status_code == 400, resp.text
         assert app.state.account_store.get("leaver") == before
+
+        # Beside a disable it is left out, because a 400 would keep a leaver enabled.
+        off = {"path": "active", "value": False}
+        for operations in ([off, operation], [operation, off]):
+            app.state.account_store.update("leaver", enabled=True)
+            resp = _patch_leaver(client, admin_headers, *operations)
+            assert resp.status_code == 200, resp.text
+            after = app.state.account_store.get("leaver")
+            kept = ("scim_user_name", "external_id", "email", "email_verified")
+            assert after.enabled is False
+            assert [getattr(after, k) for k in kept] == [getattr(before, k) for k in kept]
+
+    @pytest.mark.parametrize("method", ["PUT", "PATCH"])
+    @pytest.mark.parametrize("content", ["{not: [yaml", "enabled: maybe\n"])
+    def test_a_disable_gets_past_an_account_file_that_does_not_load(
+        self, app, client, admin_headers, audit_events, method, content
+    ):
+        store = app.state.account_store
+        self._mailed(app)
+        (store._dir / "broken.yaml").write_text(content)
+        emails = [{"type": "work", "value": "n@x.com"}]
+        body = {"schemas": [USER_SCHEMA], "userName": "leaver", "active": False, "emails": emails}
+        if method == "PATCH":
+            values = {"active": False, 'emails[type eq "work"].value': "n@x.com"}
+            operations = [{"op": "replace", "value": values}]
+            body = {"schemas": [PATCH_SCHEMA], "Operations": operations}
+
+        resp = client.request(method, f"{BASE}/Users/leaver", json=body, headers=admin_headers)
+
+        assert resp.status_code == 500, resp.text
+        assert store.get("leaver").enabled is False
+        (event,) = [e for e in audit_events if e["event"] == "auth.account.updated"]
+        assert event["details"] == {"via": "scim", "fields": ["enabled"], "enabled": False}
 
     @pytest.mark.parametrize("method", ["PUT", "PATCH"])
     def test_a_taken_user_name_is_refused_but_never_stops_a_disable(

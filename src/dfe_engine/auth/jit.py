@@ -674,8 +674,8 @@ class JitProvisioner:
         )
 
     def _link_candidates(self, *, email: str, provider: str) -> list[Account]:
-        """The accounts a sign-in through *provider* may link to by *email*, each one it reaches (:meth:`_reaches`). While ``scim`` is bound to a provider, that provider alone links to SCIM accounts."""
-        scim_provider = self._bindings.get(SCIM_SOURCE_PROVIDER, provider)
+        """The accounts a sign-in through *provider* may link to by *email*, each one it reaches (:meth:`_reaches`). Only the provider ``scim`` is bound to links to SCIM accounts, and none while it is unbound."""
+        scim_provider = self._bindings.get(SCIM_SOURCE_PROVIDER)
         candidates = link_candidates(
             accounts=self._accounts.scan(), email=email, protected=self._protected
         )

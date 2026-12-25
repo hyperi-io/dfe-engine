@@ -30,6 +30,7 @@ from tests.unit.test_api.scim_payloads import (
 
 BASE = "/api/v1/scim/v2"
 JANE = "jane@example.com"
+OFF = {"op": "Replace", "path": "active", "value": "False"}
 
 
 class Idp:
@@ -41,15 +42,19 @@ class Idp:
             serve_provider(app, name)
         self.store = app.state.account_store
         self.groups = app.state.group_store
-        bindings = {"scim": "idp"}
-        app.state.settings.auth.source_provider_bindings = bindings
-        app.state.jit_provisioner = JitProvisioner(
-            self.store, self.groups, source_provider_bindings=bindings
-        )
+        self._app = app
+        self.bind({"scim": "idp"})
         app.state.oidc_rp = self._rp = ManyOidcRp()
         self.key = app.state.api_key_store.create("connector", groups=["dfe-admins"])[1]
         self.authorization = "Bearer {key}"
         self._client = client
+
+    def bind(self, bindings: dict[str, str]) -> None:
+        """Set ``auth.source_provider_bindings``, as an engine restarted on them has it."""
+        self._app.state.settings.auth.source_provider_bindings = bindings
+        self._app.state.jit_provisioner = JitProvisioner(
+            self.store, self.groups, source_provider_bindings=bindings
+        )
 
     def scim(self, method: str, path: str, body: dict[str, Any] | None = None):
         """Send one connector request."""
@@ -181,8 +186,7 @@ def test_nobody_else_signs_in_to_it(idp: Idp, audit_events: list[dict], case: st
     if joined:
         assert idp.landed("s-1", JANE)["username"] == user_id
     if disabled:
-        off = patch({"op": "Replace", "path": "active", "value": "False"})
-        assert idp.scim("PATCH", f"Users/{user_id}", off).status_code == 200
+        assert idp.scim("PATCH", f"Users/{user_id}", patch(OFF)).status_code == 200
     before = idp.store.list()
 
     sign_in: dict[str, Any] = {"email": JANE, **attempt}
@@ -202,6 +206,114 @@ def test_the_first_subject_joins_and_every_later_one_is_refused(idp: Idp, audit_
     assert later == [401, 401]
     assert _reasons(audit_events) == ["second_subject", "second_subject"]
     assert idp.landed("s-1", JANE)["username"] == user_id
+
+
+@pytest.mark.parametrize("bindings", [{}, {"scim": "gone"}, {"other": "idp"}])
+@pytest.mark.parametrize("via", ["idp", "other"])
+def test_nobody_joins_until_scim_is_bound_to_their_provider(
+    idp: Idp, audit_events: list[dict], bindings: dict[str, str], via: str
+):
+    user_id = idp.provision(entra_user(JANE))
+    idp.bind(bindings)
+
+    refused = idp.sign_in("s-1", JANE, via=via)
+
+    assert (refused.status_code, refused.json()["code"]) == (401, "email_held")
+    assert _reasons(audit_events) == ["email_held"]
+    assert idp.store.get(user_id).identities == []
+
+
+@pytest.mark.parametrize(
+    ("stored", "claimed"),
+    [
+        ("sam@example.com", "\u017fam@example.com"),
+        ("kim@example.com", "\u212aim@example.com"),
+        ("strasse@example.com", "stra\u00dfe@example.com"),
+        ("fiona@example.com", "\ufb01ona@example.com"),
+    ],
+)
+def test_a_lookalike_address_is_another_address(idp: Idp, stored: str, claimed: str):
+    user_id = idp.provision(entra_user(stored))
+
+    assert idp.sign_in("s-2", claimed).status_code == 401
+    assert idp.store.get(user_id).identities == []
+    assert idp.landed("s-1", stored.upper())["username"] == user_id
+
+
+@pytest.mark.parametrize("method", ["PUT", "PATCH"])
+def test_scim_leaves_the_email_of_an_account_another_provider_owns(idp: Idp, method: str):
+    idp.groups.create("other-role", ["data_viewer"], members=["boss"])
+    assert idp.landed("boss", "boss@example.com", via="other")["username"] == "boss"
+    body = okta_user(_ELSE, userName="boss")
+    if method == "PATCH":
+        body = patch({"op": "replace", "path": "emails", "value": body["emails"]})
+
+    answer = idp.scim(method, "Users/boss", body)
+
+    assert answer.status_code == 200, answer.text
+    boss = idp.store.get("boss")
+    assert (boss.email, boss.email_verified) == ("boss@example.com", True)
+    assert idp.sign_in("eve-sub", _ELSE).status_code == 401
+    assert idp.landed("boss", "boss@example.com", via="other")["username"] == "boss"
+    # Turning the person off still works, whoever owns the account.
+    assert idp.scim("PATCH", "Users/boss", patch(OFF)).json()["active"] is False
+
+
+def test_a_name_a_group_lists_needs_the_rights_to_grant_its_roles(idp: Idp, app: FastAPI):
+    roles = app.state.role_config.roles
+    permissions = [f"{noun}:{verb}" for noun in ("account", "group") for verb in ("read", "write")]
+    roles["provisioner"] = roles["infra_admin"].model_copy(update={"permissions": permissions})
+    idp.groups.create("provisioners", ["provisioner"])
+    idp.groups.add_member("dfe-admins", "jane-example-com")
+    # Its account name is taken already, so a clash with it gets the next name and no roles.
+    idp.groups.add_member("dfe-admins", "operator")
+    admin_key = idp.key
+    idp.key = app.state.api_key_store.create("limited", groups=["provisioners"])[1]
+
+    refused = idp.scim("POST", "Users", okta_user(_ELSE, userName="jane_example.com"))
+    beside = idp.scim("POST", "Users", okta_user(NEW, userName="operator!"))
+    plain = idp.scim("POST", "Users", okta_user(OLD))
+
+    assert refused.status_code == 403, refused.text
+    assert refused.headers["content-type"].startswith("application/scim+json")
+    assert idp.store.get("jane-example-com") is None
+    assert (beside.status_code, plain.status_code) == (201, 201)
+    assert beside.json()["id"].startswith("operator-")
+    idp.key = admin_key
+    assert idp.scim("POST", "Users", okta_user(JANE)).json()["id"] == "jane-example-com"
+
+
+def test_a_provisioned_password_signs_in_with_the_user_name(idp: Idp, client: TestClient):
+    password = "p" * 14
+    body = okta_user(JANE, userName="jane.doe", password=password)
+    assert idp.scim("POST", "Users", body).json()["id"] == "jane-doe"
+
+    def login(username: str, sent: str = password) -> tuple[int, str]:
+        client.cookies.clear()
+        form = {"username": username, "password": sent}
+        answer = client.post("/api/v1/auth/login", json=form)
+        if answer.status_code != 200:
+            return answer.status_code, answer.json()["detail"]
+        bearer = {"Authorization": f"Bearer {answer.json()['access_token']}"}
+        me = client.get("/api/v1/auth/accounts/me", headers=bearer).json()
+        return answer.status_code, me["username"]
+
+    unknown = login("nobody")
+    assert [login("jane.doe"), login("JANE.DOE"), login("jane-doe")] == [(200, "jane-doe")] * 3
+    assert [login("jane_doe"), login("admin")] == [unknown] * 2
+
+    # A stored name always comes first.
+    idp.store.create("jane.doe", "n" * 14)
+    assert login("jane.doe", "n" * 14) == (200, "jane.doe")
+    assert login("jane.doe") == unknown
+    idp.store.delete("jane.doe")
+
+    assert idp.scim("PATCH", "Users/jane-doe", patch(OFF)).status_code == 200
+    assert login("jane.doe") == (401, "Account disabled")
+    idp.store.update("jane-doe", enabled=True)
+    guesses = [login("jane.doe", "wrong-password-1")[0] for _ in range(12)]
+    assert guesses[-1] == 429
+    assert login("jane-doe")[0] == 429
 
 
 def test_two_user_names_that_fold_together_stay_two_people(idp: Idp, audit_events: list[dict]):
@@ -226,8 +338,7 @@ def test_an_address_the_sign_in_account_holds_stays_with_it(idp: Idp, audit_even
     (logged,) = [event for event in audit_events if "held_by" in event]
     assert (logged["account"], logged["held_by"]) == (twin, ["s-1"])
     assert idp.landed("s-1", JANE)["username"] == "s-1"
-    off = patch({"op": "Replace", "path": "active", "value": "False"})
-    assert idp.scim("PATCH", f"Users/{twin}", off).json()["active"] is False
+    assert idp.scim("PATCH", f"Users/{twin}", patch(OFF)).json()["active"] is False
 
     # Sent again once nobody else holds it, the address is the provisioned account's.
     idp.store.update("s-1", email="", email_verified=None)

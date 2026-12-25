@@ -350,7 +350,9 @@ class TestEnsureAccountLinks:
         """Refused with nothing written, rather than given an account of its own on the address."""
         accounts, groups = stores
         accounts.put(account=case["stored"])
-        jit = make_jit_provisioner(account_store=accounts, group_store=groups)
+        jit = JitProvisioner(
+            accounts, groups, source_provider_bindings={SCIM_SOURCE_PROVIDER: "entra"}
+        )
 
         with pytest.raises(JitIdentityCollisionError) as refused:
             jit.ensure_account(

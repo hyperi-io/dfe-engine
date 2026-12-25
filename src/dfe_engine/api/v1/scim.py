@@ -90,7 +90,6 @@ from dfe_engine.auth.accounts import (
     AccountExistsError,
     AccountStore,
     delete_link_records,
-    discard_created,
 )
 from dfe_engine.auth.audit import audit_account_change, audit_group_change
 from dfe_engine.auth.groups import (
@@ -101,10 +100,16 @@ from dfe_engine.auth.groups import (
 )
 from dfe_engine.auth.identity_links import link_candidates
 from dfe_engine.auth.jit import JitProvisioner
-from dfe_engine.auth.membership import forget_member, groups_held, linked_providers
+from dfe_engine.auth.membership import (
+    forget_member,
+    groups_held,
+    groups_held_by,
+    linked_providers,
+)
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.auth.reauth import grant_target
 from dfe_engine.auth.scim_mapping import (
+    SCIM_SOURCE_PROVIDER,
     account_to_scim_user,
     active_flag,
     generate_provisioning_password,
@@ -121,7 +126,12 @@ from dfe_engine.auth.scim_mapping import (
     usable_email,
 )
 from dfe_engine.governance.ch import request_ch_rbac_reconcile
-from dfe_engine.names import MAX_NAME_LENGTH, InvalidNameError, validate_store_name
+from dfe_engine.names import (
+    MAX_NAME_LENGTH,
+    InvalidNameError,
+    ascii_fold,
+    validate_store_name,
+)
 
 router = APIRouter(prefix="/scim/v2", tags=["SCIM"], dependencies=[Depends(accept_connector_key)])
 
@@ -289,20 +299,15 @@ def _filtered[T](request: Request, items: list[T], forms: _Forms[T]) -> list[T] 
     return [item for item in items if match(item, terms)]
 
 
-def _ascii_fold(name: str) -> bytes:
-    """*name* as a caseExact false attribute compares it: only ASCII letters fold, so no lookalike matches."""
-    return name.encode().lower()
-
-
 # The forms each list honours. userName and displayName are caseExact false (RFC 7643 8.7.1).
 _USER_FILTERS: _Forms = {
     frozenset({"username"}): lambda a, t: (
-        _ascii_fold(a.provisioned_name) == _ascii_fold(t["username"])
+        ascii_fold(a.provisioned_name) == ascii_fold(t["username"])
     ),
     frozenset({"externalid"}): lambda a, t: a.external_id == t["externalid"],
 }
 _GROUP_FILTERS: _Forms = {
-    frozenset({"displayname"}): lambda g, t: _ascii_fold(g.name) == _ascii_fold(t["displayname"]),
+    frozenset({"displayname"}): lambda g, t: ascii_fold(g.name) == ascii_fold(t["displayname"]),
     frozenset({"id"}): lambda g, t: g.name == t["id"],
     frozenset({"id", "members[value]"}): lambda g, t: (
         g.name == t["id"] and t["members[value]"] in g.members
@@ -319,18 +324,18 @@ def _stored_user(*, store: AccountStore, user_id: str) -> Account | None:
 def _user_name_taken(*, excluding: str = "", store: AccountStore, user_name: str) -> bool:
     """Whether an account other than *excluding* has the ``userName`` *user_name*, or it is a recovery credential's."""
     held = {
-        _ascii_fold(account.provisioned_name)
+        ascii_fold(account.provisioned_name)
         for account in store.scan()
         if account.username != excluding and not account.is_link_record
     }
-    held.update(_ascii_fold(name) for name in store.protected.usernames)
-    return _ascii_fold(user_name) in held
+    held.update(ascii_fold(name) for name in store.protected.usernames)
+    return ascii_fold(user_name) in held
 
 
 def _account_names(*, store: AccountStore, user_name: str) -> list[str]:
     """The names an account for *user_name* may be stored under, in order: its folded form, then that with a hash of it."""
     stem = JitProvisioner.sanitise_username(user_name)
-    digest = hashlib.sha256(_ascii_fold(user_name)).hexdigest()[:8]
+    digest = hashlib.sha256(ascii_fold(user_name)).hexdigest()[:8]
     hashed = f"{stem[: MAX_NAME_LENGTH - len(digest) - 1]}-{digest}"
     protected = {name.lower() for name in store.protected.usernames}
     # A name ending in -deleted reads as a soft-deleted account's.
@@ -358,10 +363,21 @@ def _email_fields(*, address: str, store: AccountStore, username: str) -> dict[s
 
 
 def _identity_changes(
-    *, account: Account, disables: bool, store: AccountStore, updates: dict[str, str]
+    *,
+    account: Account,
+    bindings: dict[str, str],
+    disables: bool,
+    store: AccountStore,
+    updates: dict[str, str],
 ) -> dict[str, object] | JSONResponse:
-    """The fields *updates* (:func:`patched_identity`) change on *account*, or the refusal. A recovery credential keeps its ``userName`` and email."""
+    """The fields *updates* (:func:`patched_identity`) change on *account*, or the refusal.
+
+    A recovery credential keeps its ``userName`` and email, and an account another provider owns its email.
+    """
     username = account.username
+    owners = {"", *linked_providers([SCIM_SOURCE_PROVIDER], bindings)}
+    if account.source_provider not in owners:
+        updates = {name: value for name, value in updates.items() if name != "email"}
     current = {"scim_user_name": account.provisioned_name, "email": account.email}
     fields: dict[str, object] = {k: v for k, v in updates.items() if v != current.get(k)}
     if store.protected.is_protected(username) and current.keys() & fields.keys():
@@ -376,6 +392,43 @@ def _identity_changes(
     if "email" in updates:
         fields |= _email_fields(address=updates["email"], store=store, username=username)
     return {name: value for name, value in fields.items() if getattr(account, name) != value}
+
+
+def _write_user(
+    *, account: Account, admin_id: str, enabled: bool | None, request: Request, updates: dict
+) -> JSONResponse | None:
+    """Write what a PUT or PATCH changes on *account* and audit it once, or return the refusal.
+
+    A disable is written first, so nothing the rest of the write meets can keep a leaver enabled.
+    """
+    store = request.app.state.account_store
+    username = account.username
+    if enabled is False:
+        store.update(username, enabled=False)
+    try:
+        changes = _identity_changes(
+            account=account,
+            bindings=provider_bindings(request),
+            disables=enabled is False,
+            store=store,
+            updates=updates,
+        )
+        if isinstance(changes, JSONResponse):
+            return changes
+        written = {**changes, "enabled": True} if enabled else changes
+        if written:
+            store.update(username, **written)
+    except Exception:
+        if enabled is False:
+            details = _audit_details(fields=["enabled"], enabled=False)
+            audit_account_change(admin_id, username, "updated", details)
+        raise
+    details = _audit_details(fields=sorted(changes))
+    if enabled is not None:
+        details = _audit_details(fields=["enabled", *sorted(changes)], enabled=enabled)
+    if changes or enabled is not None:
+        audit_account_change(admin_id, username, "updated", details)
+    return None
 
 
 def _page_params(request: Request) -> tuple[int, int]:
@@ -594,18 +647,39 @@ async def create_user(user: CurrentUser, request: Request) -> Response:
     password = str(fields.get("password", ""))
     unstored = bool(password) and below_floor(password)
     password = generate_provisioning_password() if below_floor(password) else password
+    groups = request.app.state.group_store.list()
     created = None
     for name in _account_names(store=store, user_name=user_name):
-        try:
-            created = store.create(name, password, groups=[], scim_user_name=user_name)
-            break
-        except AccountExistsError:
-            # The create decides: another replica can provision this user after the lookup above.
-            if _user_name_taken(store=store, user_name=user_name):
+        if store.taken_name(name) is None:
+            # A group can list a name before any account has it, and the account then holds its roles.
+            held = groups_held_by(name, [], "", groups, bindings={})
+            check_group_changes(
+                after=[group.name for group in held],
+                before=(),
+                groups=groups,
+                request=request,
+                user=user,
+            )
+            try:
+                # One write, so a crash leaves no half-made account.
+                created = store.create(
+                    name,
+                    password,
+                    enabled=bool(fields["enabled"]),
+                    external_id=str(fields["external_id"]),
+                    scim_user_name=user_name,
+                    source_provider=str(fields["source_provider"]),
+                    **_email_fields(address=address, store=store, username=name),
+                )
                 break
-        except ValueError as exc:
-            # A userName no account can have, or a password the hash refuses.
-            return scim_error(400, str(exc), "invalidValue")
+            except AccountExistsError:
+                pass
+            except ValueError as exc:
+                # A userName no account can have, or a password the hash refuses.
+                return scim_error(400, str(exc), "invalidValue")
+        # Another replica can provision this user after the lookup above.
+        if _user_name_taken(store=store, user_name=user_name):
+            break
     if created is None:
         return _user_exists(user_name)
     username = created.username
@@ -615,23 +689,9 @@ async def create_user(user: CurrentUser, request: Request) -> Response:
         logger.warning(
             "SCIM sent a password under the minimum length, not stored", account=username
         )
-    # Apply the remaining writable attributes (enabled, external_id, provider).
-    try:
-        store.update(
-            username,
-            enabled=fields["enabled"],
-            external_id=fields["external_id"],
-            source_provider=fields["source_provider"],
-            **_email_fields(address=address, store=store, username=username),
-        )
-    except Exception:
-        # Left unstamped, the account reads as a local one and the IdP's retry meets a 409.
-        discard_created(store, created)
-        raise
     audit_account_change(user.user_id, username, "created", details)
-    account = store.get(username)
     scim_user = account_to_scim_user(
-        account, groups=[], location=_location(request, "Users", username)
+        created, groups=[], location=_location(request, "Users", username)
     )
     return _scim_json(scim_user, 201, request)
 
@@ -688,17 +748,19 @@ async def replace_user(user_id: str, user: CurrentUser, request: Request) -> Res
         )
     if emails is None and store.protected.is_protected(user_id):
         address = existing.email
-    updates = {"scim_user_name": inbound.user_name or existing.provisioned_name, "email": address}
-    changes = _identity_changes(
-        account=existing, disables=not fields["enabled"], store=store, updates=updates
+    refused = _write_user(
+        account=existing,
+        admin_id=user.user_id,
+        enabled=bool(fields["enabled"]),
+        request=request,
+        updates={
+            "scim_user_name": inbound.user_name or existing.provisioned_name,
+            "external_id": fields["external_id"],
+            "email": address,
+        },
     )
-    if isinstance(changes, JSONResponse):
-        return changes
-    store.update(user_id, enabled=fields["enabled"], external_id=fields["external_id"], **changes)
-    details = _audit_details(
-        fields=["enabled", "external_id", *sorted(changes)], enabled=bool(fields["enabled"])
-    )
-    audit_account_change(user.user_id, user_id, "updated", details)
+    if refused is not None:
+        return refused
     account = store.get(user_id)
     groups = groups_held(account, group_store.list(), bindings=provider_bindings(request))
     scim_user = account_to_scim_user(
@@ -733,6 +795,7 @@ async def patch_user(user_id: str, user: CurrentUser, request: Request) -> Respo
 
     enabled: bool | None = None
     identity: dict[str, str] = {}
+    unusable = ""
     for op in patch.operations or []:
         # op.path may be a typed ``Path`` object. Coerce to a plain string.
         path = str(op.path or "")
@@ -745,15 +808,23 @@ async def patch_user(user_id: str, user: CurrentUser, request: Request) -> Respo
                 enabled = active_flag(op.value)
             elif whole_user and (named := _named_active(op.value)):
                 enabled = named[-1]
-            identity |= patched_identity(path, op.value, op=_op_kind(op))
         except ValueError as exc:
             return scim_error(400, str(exc), "invalidValue")
+        try:
+            identity |= patched_identity(path, op.value, op=_op_kind(op))
+        except ValueError as exc:
+            unusable = unusable or str(exc)
         if path == "" and not isinstance(op.value, dict):
             return scim_error(400, "An operation with no path needs an object value", "noTarget")
         unread = names_user_schema(path) and not isinstance(op.value, dict)
         if may_mean_active(path) or (unread and holds_active(op.value)):
             return scim_error(400, f"The path {path!r} is not supported", "invalidPath")
         # A 400 for any other attribute could stop the IdP provisioning altogether.
+    if unusable and enabled is not False:
+        return scim_error(400, unusable, "invalidValue")
+    if unusable:
+        # A 400 would keep a leaver enabled.
+        logger.warning("SCIM sent a disable beside a change it can't make", account=user_id)
     if enabled is not None:
         # Recovery credentials before self-deactivate: admin/breakglass stay mutability 403.
         if not enabled:
@@ -774,18 +845,15 @@ async def patch_user(user_id: str, user: CurrentUser, request: Request) -> Respo
                     "other than break-glass with the system admin role"
                 ),
             )
-    changes = _identity_changes(
-        account=existing, disables=enabled is False, store=store, updates=identity
+    refused = _write_user(
+        account=existing,
+        admin_id=user.user_id,
+        enabled=enabled,
+        request=request,
+        updates=identity,
     )
-    if isinstance(changes, JSONResponse):
-        return changes
-    details = _audit_details(fields=sorted(changes))
-    if enabled is not None:
-        changes["enabled"] = enabled
-        details |= {"fields": ["enabled", *details["fields"]], "enabled": enabled}
-    if changes:
-        store.update(user_id, **changes)
-        audit_account_change(user.user_id, user_id, "updated", details)
+    if refused is not None:
+        return refused
 
     account = store.get(user_id)
     groups = groups_held(account, group_store.list(), bindings=provider_bindings(request))

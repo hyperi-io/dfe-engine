@@ -267,7 +267,10 @@ class AccountStore:
         org: str = "",
         change_required: bool = False,
         email_verified: bool | None = None,
+        enabled: bool = True,
+        external_id: str = "",
         scim_user_name: str = "",
+        source_provider: str = "",
     ) -> Account:
         """Create a new account.
 
@@ -282,7 +285,10 @@ class AccountStore:
             change_required: The password is issued, not the owner's own, so the
                 owner must replace it before the API serves them.
             email_verified: Whether *email* is vouched for (:attr:`Account.email_verified`).
+            enabled: Whether the account may sign in.
+            external_id: The connector's ``externalId`` (:attr:`Account.external_id`).
             scim_user_name: The connector's ``userName`` (:attr:`Account.scim_user_name`).
+            source_provider: The IdP or connector that owns the account, empty for a local one.
 
         Returns:
             The newly created Account.
@@ -309,7 +315,10 @@ class AccountStore:
             org=org,
             change_required=change_required,
             email_verified=email_verified,
+            enabled=enabled,
+            external_id=external_id,
             scim_user_name=scim_user_name,
+            source_provider=source_provider,
         )
         try:
             self._write_new(path, account)
@@ -855,7 +864,10 @@ def _new_account(
     org: str,
     change_required: bool,
     email_verified: bool | None,
+    enabled: bool,
+    external_id: str,
     scim_user_name: str,
+    source_provider: str,
 ) -> Account:
     """The record both stores write for a new account."""
     now = _now()
@@ -863,14 +875,17 @@ def _new_account(
     return Account(
         username=username,
         password_hash=digest,
-        enabled=True,
+        enabled=enabled,
+        disabled_at="" if enabled else now,
         groups=groups or [],
         email=email,
         email_verified=email_verified,
         phone=phone,
         name=name,
         org=org,
+        external_id=external_id,
         scim_user_name=scim_user_name,
+        source_provider=source_provider,
         created_at=now,
         updated_at=now,
         password_change_required=change_required,
