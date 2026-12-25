@@ -34,9 +34,10 @@ from dfe_engine.api.v1 import rulesV2
 from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
 from dfe_engine.governance.ch.models import DEFAULT_SERVICE_ROLES, DEFAULT_TIERS
 from dfe_engine.governance.ch.reconciler import ChRbacReconciler, fence_tables
-from dfe_engine.hunts import hunt_output, rule_guard
+from dfe_engine.hunts import hunt_output, rule_guard, rule_json_paths
 from dfe_engine.hunts.ch_coordinator import ChCoordinator
 from dfe_engine.hunts.org_fence import rule_settings
+from dfe_engine.hunts.rule_creation_service import RuleCreateRequest, RuleCreationService
 from dfe_engine.hunts.rule_model import Rule
 from dfe_engine.hunts.runner import HuntRunner
 from dfe_engine.hunts.schedule import current_fire
@@ -180,7 +181,7 @@ _RULES = {
 @pytest.fixture
 def no_org_condition(monkeypatch):
     """The engine's own org condition gone from every statement that runs a rule."""
-    for module in (hunt_output, rule_guard):
+    for module in (hunt_output, rule_guard, rule_json_paths):
         monkeypatch.setattr(module, "tenant_condition", lambda _ids, _row="": "1")
 
 
@@ -268,6 +269,64 @@ def test_clickhouse_alone_holds_a_preview_and_a_run_to_the_callers_orgs(
     assert [row["_org_id"] for row in ran.results] == [OWN] * matched
     estimate = ran.cost_estimate
     assert (estimate.estimated_rows, estimate.rows_in_window) == (matched, 3)
+
+
+@pytest.fixture
+def rule_checks(runner_world, ch_params, monkeypatch):
+    """The service a rule save checks through: the engine's client, and the runner's for a held author."""
+    engine = ClickHouseManager({f"ch_{key}": value for key, value in ch_params.items()})
+    monkeypatch.setattr(ClickHouseManager, "_instance", engine)
+    yield RuleCreationService(
+        ch_config={"ch_host": ch_params["host"]}, rule_client=lambda: runner_world.runner
+    )
+    engine.close()
+
+
+def _plan(service: RuleCreationService, table: str, where: str, tenant_ids) -> list[str]:
+    sql = f"SELECT * FROM {table} WHERE {where}"
+    return [error.message for error in service.validate_sql(sql, tenant_ids=tenant_ids)]
+
+
+def test_a_held_authors_rule_is_planned_as_the_hunt_runs_it(runner_world, ch_client, rule_checks):
+    """A refusal quotes the table's columns, so a table with no fence is not planned at all."""
+    db = runner_world.db
+    ch_client.command(
+        f"CREATE TABLE `{db}`.unfenced (_org_id String, hidden UInt8)"
+        " ENGINE = MergeTree ORDER BY tuple()"
+    )
+    fenced, unfenced = f"`{db}`.main", f"`{db}`.unfenced"
+
+    assert _plan(rule_checks, fenced, "_raw = 'a'", [OWN]) == []
+    [refused] = _plan(rule_checks, fenced, "nope = 1", [OWN])
+    assert "`nope` is not a column" in refused
+    for where in ("hidden = 1", "hiden = 1", "hidden = [1]"):
+        assert _plan(rule_checks, unfenced, where, [OWN]) == [], where
+        rule = Rule(
+            rule_id="r1", name="r1", source_db=db, source_table="unfenced", where_clause=where
+        )
+        [warning] = rule_checks._preview_volume(rule, 60, [OWN]).warnings
+        assert "ACCESS_DENIED" in warning, where
+    [seen] = _plan(rule_checks, unfenced, "hiden = 1", None)
+    assert "`hiden` is not a column" in seen
+
+
+def test_clickhouse_alone_holds_the_json_path_check_to_the_authors_orgs(
+    runner_world, ch_client, rule_checks, no_org_condition
+):
+    db = runner_world.db
+    for org, field in ((OWN, "ours"), (OTHER, "theirs")):
+        ch_client.command(
+            f"INSERT INTO `{db}`.main (_timestamp_load, _timestamp, _org_id, _json)"
+            f" SELECT now(), now(), '{org}', '{{\"{field}\": 1}}'"
+        )
+    request = RuleCreateRequest(
+        name="Rule", user_sql=f"SELECT * FROM `{db}`.main WHERE _json.theirs = 1"
+    )
+
+    [warning] = rule_checks.create_rule(request, "rule", tenant_ids=[OWN]).json_path_warnings
+
+    assert warning.startswith("_json.theirs did not appear")
+    assert rule_checks.create_rule(request, "rule").json_path_warnings == []
 
 
 def test_a_rule_reads_a_new_table_only_once_it_is_fenced(runner_world, ch_client):

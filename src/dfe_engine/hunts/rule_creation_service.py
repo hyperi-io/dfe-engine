@@ -660,6 +660,7 @@ class RuleCreationService:
                 reading.where,
                 plan=plan,
                 ask_clickhouse=ask_clickhouse,
+                tenant_ids=tenant_ids,
             )
 
         rule_create = RuleCreate(
@@ -756,16 +757,19 @@ class RuleCreationService:
             json_path_warnings=json_path_warnings,
         )
 
-    def validate_sql(self, sql: str, *, plan: bool = True) -> list[SqlValidationError]:
+    def validate_sql(
+        self, sql: str, *, plan: bool = True, tenant_ids: list[str] | None = None
+    ) -> list[SqlValidationError]:
         """Standalone SQL validation without rule creation.
 
         ``plan`` is off when the FROM table is a stand-in, so a column the landing
-        table lacks is not a reason to refuse the SQL.
+        table lacks is not a reason to refuse the SQL. ``tenant_ids`` are the orgs the
+        caller may read, or None for every org.
         """
         text = strip_time_placeholder(sql)
         parsed = self._rewriter.parse_user_sql(text)
         where = WhereText(parsed.where_clause)
-        return self._validate_sql_syntax(text, parsed, where, plan=plan)
+        return self._validate_sql_syntax(text, parsed, where, plan=plan, tenant_ids=tenant_ids)
 
     def condition_errors(self, where: str | WhereText) -> list[SqlValidationError]:
         """What a stored WHERE may not call or read, which the preview and the runner execute.
@@ -797,7 +801,12 @@ class RuleCreationService:
         return []
 
     def check_stored(
-        self, source_db: str, source_table: str, where_clause: str
+        self,
+        source_db: str,
+        source_table: str,
+        where_clause: str,
+        *,
+        tenant_ids: list[str] | None = None,
     ) -> list[SqlValidationError]:
         """The query check a stored rule passes when a hunt names it.
 
@@ -808,6 +817,7 @@ class RuleCreationService:
             source_db: The rule's stored database.
             source_table: The rule's stored table.
             where_clause: The rule's stored detection WHERE.
+            tenant_ids: The orgs the caller may read, or None for every org.
 
         Returns:
             Every reason the hunt runner could not run the rule, empty when none.
@@ -817,7 +827,7 @@ class RuleCreationService:
         errors = self.condition_errors(where_clause)
         if errors or not source_db or not source_table:
             return errors
-        plan_error = self._plan_error(source_db, source_table, where_clause)
+        plan_error = self._plan_error(source_db, source_table, where_clause, tenant_ids)
         return [plan_error] if plan_error is not None else []
 
     def target_error(self, database: str, table: str) -> str | None:
@@ -1071,6 +1081,7 @@ class RuleCreationService:
         *,
         plan: bool = True,
         ask_clickhouse: bool = True,
+        tenant_ids: list[str] | None = None,
     ) -> list[SqlValidationError]:
         """Structural validation of ``sql``, which reads as ``parsed`` with the condition ``where``.
 
@@ -1191,32 +1202,39 @@ class RuleCreationService:
                 errors.append(SqlValidationError(message=escape, suggestion=_ESCAPE_FIX))
             if not errors and plan and ask_clickhouse:
                 plan_error = self._plan_error(
-                    parsed.source_db or "", parsed.source_table or "", parsed.where_clause
+                    parsed.source_db or "",
+                    parsed.source_table or "",
+                    parsed.where_clause,
+                    tenant_ids,
                 )
                 if plan_error is not None:
                     errors.append(plan_error)
 
         return errors
 
-    def _plan_error(self, db: str, table: str, where_clause: str) -> SqlValidationError | None:
+    def _plan_error(
+        self, db: str, table: str, where_clause: str, tenant_ids: list[str] | None
+    ) -> SqlValidationError | None:
         """ClickHouse's refusal of the condition against the source table, or None.
 
         ``EXPLAIN PLAN`` resolves every identifier against the table, which the parse
         check does not, so a misspelt column or function fails here and not at the
         first hunt run. So does a table with no ``_org_id``, which no hunt can read. Only
         a refusal about the SQL blocks: an unreachable or busy ClickHouse leaves the rule
-        to the parse check alone.
+        to the parse check alone. So does a table the caller's orgs have no policy on.
         """
-        client = self._query_client()
-        if client is None:
+        if tenant_ids is not None and not tenant_ids:
             return None
         target = f"{quote_identifier(db)}.{quote_identifier(table)}"
         condition = f" WHERE {where_clause}" if where_clause.strip() else ""
         sql = f"EXPLAIN PLAN SELECT {ORG_ID_COLUMN} FROM {target}{condition}"  # noqa: S608 - quoted source, the condition has passed the sanitiser and EXPLAIN never runs it
         try:
+            client, held = self._condition_client(db, table, tenant_ids)
+            if client is None:
+                return None
             # command(), not query(), as in _parse_error. EXPLAIN PLAN analyses the SELECT and never reads rows.
             # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
-            client.command(sql, settings=_PLAN_SETTINGS)
+            client.command(sql, settings=_PLAN_SETTINGS | held)
         except Exception as exc:
             if parse_code(exc) not in _SQL_REFUSALS:
                 logger.warning(f"EXPLAIN PLAN unavailable, rule not checked against {db}.{table}")
@@ -1290,29 +1308,60 @@ class RuleCreationService:
             return self._ch_client
         return self._connect_rule_client() if self._connect_rule_client else None
 
-    def run_rule(self, sql: str, tenant_ids: list[str] | None) -> Any:
-        """Run a read-only statement built from a rule's condition, within the preview's bounds.
+    def _condition_client(
+        self, db: str, table: str, tenant_ids: list[str] | None
+    ) -> tuple[ChQueryClient | None, dict[str, str]]:
+        """The client a rule's condition goes out on against a table, and the settings that hold it.
 
-        Held to orgs, it runs as the hunt runner does, under ClickHouse's row policies.
-        None is a caller who may read every org, so it runs as the engine with no policy.
+        Held to orgs, it goes out as the hunt runner does, under ClickHouse's row policies.
+        None is a caller who may read every org, so it goes out as the engine with no policy.
+
+        Raises:
+            ClickHouseError: The orgs have no policy on the table.
+        """
+        if tenant_ids is None:
+            return self._query_client(), {}
+        client, held = self._rule_client(), rule_settings(tenant_ids)
+        if client is not None:
+            # A refusal of the condition quotes the table's columns, and ClickHouse makes it before it checks the grant on them.
+            readable = (
+                f"EXPLAIN PLAN SELECT 1 FROM {quote_identifier(db)}.{quote_identifier(table)}"  # noqa: S608 - quoted source
+            )
+            # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
+            client.command(readable, settings=held)
+        return client, held
+
+    def run_rule(
+        self,
+        sql: str,
+        db: str,
+        table: str,
+        tenant_ids: list[str] | None,
+        *,
+        settings: dict[str, Any] | None = None,
+    ) -> Any:
+        """Run a read-only statement built from a rule's condition, within the preview's bounds.
 
         Args:
             sql: The SELECT.
-            tenant_ids: The orgs the caller may read, or None for every org.
+            db: The database of the table it reads.
+            table: The table it reads.
+            tenant_ids: The orgs the caller may read, or None for every org
+                (:meth:`_condition_client`).
+            settings: ClickHouse settings to send over the preview's own.
 
         Raises:
             RuleClientUnavailableError: There is no client to run it on.
         """
-        bounds = preview_settings(self._hunts.detection_guard)
-        if tenant_ids is None:
-            client = self._query_client()
-            if client is None:
-                raise RuleClientUnavailableError("no ClickHouse is configured")
-            return client.query(sql, settings=bounds)
-        client = self._rule_client()
+        client, held = self._condition_client(db, table, tenant_ids)
         if client is None:
-            raise RuleClientUnavailableError("the hunt runner's ClickHouse user is not ready yet")
-        return client.query(sql, settings=bounds | rule_settings(tenant_ids))
+            raise RuleClientUnavailableError(
+                "no ClickHouse is configured"
+                if tenant_ids is None
+                else "the hunt runner's ClickHouse user is not ready yet"
+            )
+        bounds = preview_settings(self._hunts.detection_guard) | (settings or {})
+        return client.query(sql, settings=bounds | held)
 
     def _json_path_warnings(
         self, rule: Rule, where: WhereText, tenant_ids: list[str] | None
@@ -1324,25 +1373,22 @@ class RuleCreationService:
         an empty window or a read held to no org leaves the paths unchecked.
         """
         referenced = referenced_json_paths(where)
-        client = self._query_client()
-        if not referenced or client is None or (tenant_ids is not None and not tenant_ids):
+        if not referenced or (tenant_ids is not None and not tenant_ids):
             return []
-        guard = self._hunts.detection_guard
-        window = guard.preview_window_minutes
+        window = self._hunts.detection_guard.preview_window_minutes
+        db, table = rule.source_db or "", rule.source_table or ""
         sql = seen_paths_sql(
-            rule.source_db or "",
-            rule.source_table or "",
+            db,
+            table,
             self._hunts.checkpoint_timestamp_field,
             window,
             tenant_ids=tenant_ids,
         )
-        settings = {
-            **preview_settings(guard),
-            "read_overflow_mode": "break",
-            "timeout_overflow_mode": "break",
-        }
+        partial_read = {"read_overflow_mode": "break", "timeout_overflow_mode": "break"}
         try:
-            rows = client.query(sql, settings=settings).result_rows
+            rows = self.run_rule(sql, db, table, tenant_ids, settings=partial_read).result_rows
+        except RuleClientUnavailableError:
+            return []
         except (ServiceUnavailable, ClickHouseError) as exc:
             logger.warning(f"JSON paths of {source_label(rule)} unavailable: {exc}")
             return []
@@ -1378,9 +1424,10 @@ class RuleCreationService:
         if self._query_client() is None:
             return unmeasured("no ClickHouse is configured")
 
+        db, table = rule.source_db or "", rule.source_table or ""
         sql = preview_sql(
-            rule.source_db or "",
-            rule.source_table or "",
+            db,
+            table,
             self._hunts.checkpoint_timestamp_field,
             rule.where_clause,
             window,
@@ -1388,7 +1435,7 @@ class RuleCreationService:
         )
         started = time.monotonic()
         try:
-            rows = self.run_rule(sql, tenant_ids).result_rows
+            rows = self.run_rule(sql, db, table, tenant_ids).result_rows
         except RuleClientUnavailableError as exc:
             return unmeasured(str(exc))
         except ServiceUnavailable:

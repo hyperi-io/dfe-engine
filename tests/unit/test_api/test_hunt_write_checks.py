@@ -257,7 +257,7 @@ class TestEachRuleIsCheckedWhereTheRunnerReadsAndWrites:
             global_source_table_name="dfe.broken",
         )
 
-        _check_hunt_will_run(config, api_settings, None)
+        _check_hunt_will_run(config, api_settings, None, None)
 
     def test_a_per_rule_target_is_checked_in_place_of_a_missing_default(
         self, client, clickhouse, api_settings
@@ -269,6 +269,7 @@ class TestEachRuleIsCheckedWhereTheRunnerReadsAndWrites:
             _yaml_hunt({"rule_name": "targeted", "target_table_name": "alerts"}),
             api_settings,
             None,
+            None,
         )
 
     def test_a_broken_per_rule_target_is_refused(self, client, clickhouse, api_settings):
@@ -278,6 +279,7 @@ class TestEachRuleIsCheckedWhereTheRunnerReadsAndWrites:
             _check_hunt_will_run(
                 _yaml_hunt({"rule_name": "targeted", "target_table_name": "missing"}),
                 api_settings,
+                None,
                 None,
             )
 

@@ -48,6 +48,7 @@ from dfe_engine.api.deps import (
     OptionalRuleReg,
     Settings,
     get_clickhouse_client,
+    held_tenant_ids,
     refuse_unknown_orgs,
     registered_orgs,
     require_action,
@@ -222,12 +223,15 @@ def _runnable_rules(
     return runnable
 
 
-def _check_hunt_will_run(config: dict[str, Any], settings: Any, rules: Any) -> None:
+def _check_hunt_will_run(
+    config: dict[str, Any], settings: Any, rules: Any, tenant_ids: list[str] | None
+) -> None:
     """Refuse a hunt the runner could not run.
 
     Each stored rule passes the query check a save runs against the table the runner reads
     for it, and each results table a rule writes to is held to the columns the runner's
     INSERT names. Nothing is checked against ClickHouse where none is configured or reachable.
+    ``tenant_ids`` are the orgs the author may read, or None for every org.
 
     Raises:
         ProblemError: 422 ``invalid_target`` for a table the INSERT does not fit, and 422
@@ -245,7 +249,9 @@ def _check_hunt_will_run(config: dict[str, Any], settings: Any, rules: Any) -> N
         )
     problems: list[dict[str, Any]] = []
     for name, where, tables in runnable:
-        for error in service.check_stored(tables.source_db, tables.source_table, where):
+        for error in service.check_stored(
+            tables.source_db, tables.source_table, where, tenant_ids=tenant_ids
+        ):
             entry_error = error.model_dump(exclude_none=True)
             entry_error["message"] = f"rule '{name}': {error.message}"
             problems.append(entry_error)
@@ -849,7 +855,9 @@ def create_hunt(
         raise name_taken("Hunt", body.name, None)
     config = body.to_config_dict(hunt_name=body.name)
     _validate_hunt_config(config, settings, rules)
-    _check_hunt_will_run(config, settings, rules)
+    _check_hunt_will_run(
+        config, settings, rules, held_tenant_ids(request, user, scopes_dict["hunt_write"])
+    )
     _resolve_customers(request, config)
     try:
         outcome = registry.save(body.name, config, created_by=user.user_id, create_only=True)
@@ -1024,7 +1032,9 @@ def update_hunt(
     _validate_hunt_config(config, settings, rules, _held_rules(stored))
     # A disabled hunt runs nothing, so one whose rule or target broke can still be switched off.
     if config.get("enabled", True) is not False:
-        _check_hunt_will_run(config, settings, rules)
+        _check_hunt_will_run(
+            config, settings, rules, held_tenant_ids(request, user, scopes_dict["hunt_write"])
+        )
     _resolve_customers(request, config)
     outcome = registry.save(name, config, created_by=user.user_id)
     _clear_auto_disable(settings, name, enabled=body.enabled, outcome=outcome)
