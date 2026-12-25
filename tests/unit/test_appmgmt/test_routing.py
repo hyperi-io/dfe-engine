@@ -547,14 +547,16 @@ class TestArchivedOnDirect:
             "tls": {"ca_paths": ["/etc/dfe/tls/ca.crt"]},
         }
 
-    def test_only_the_archiver_leg_is_declared_as_not_confirming_delivery(self, direct_settings):
-        # The archiver answers a push once the record is queued, so the receiver
-        # must not report that leg at least once. The loader confirms.
+    @pytest.mark.parametrize("spool", [False, True])
+    def test_the_archiver_leg_confirms_delivery_only_with_its_spool_on(self, spool):
+        # Without its disk spool the archiver answers a push once the record is
+        # queued, so the receiver must not report that leg at least once. The loader confirms.
+        spool_settings = deployment(default="direct", bus_present=False, archiver_spool=spool)
         registry = FakeRegistry([_matched("auth", archive=True), _matched("syslog")])
 
-        destinations = _receiver(registry, direct_settings)["destinations"]
+        destinations = _receiver(registry, spool_settings)["destinations"]
 
-        assert destinations[ARCHIVER]["grpc"]["confirms_delivery"] is False
+        assert destinations[ARCHIVER]["grpc"]["confirms_delivery"] is spool
         assert "loader" not in destinations
 
     def test_a_source_that_asked_for_none_names_one_destination(self, direct_settings):
