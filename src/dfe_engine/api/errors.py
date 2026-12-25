@@ -25,6 +25,7 @@ from starlette.routing import BaseRoute
 from dfe_engine.api.middleware.access_log import route_template
 from dfe_engine.http_errors import failure_reference, referenced
 from dfe_engine.log_limit import LineLimit
+from dfe_engine.source.registry import SourceUnreadableError
 
 TOPICS_NOT_CREATED = "topics_not_created"
 
@@ -278,6 +279,10 @@ def install_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(TaskCapacityError)
     async def task_capacity(_request: Request, exc: TaskCapacityError):
         return _answer(429, ErrorCode.TOO_MANY_TASKS, str(exc))
+
+    @app.exception_handler(SourceUnreadableError)
+    async def source_unreadable(request: Request, exc: SourceUnreadableError):
+        return _answer(409, ErrorCode.CONFLICT, str(exc))
 
     # ``waking`` is true while a ClickHouse Cloud auto-wake is in flight, so the
     # console can say "warming up" and back off rather than report an outage.

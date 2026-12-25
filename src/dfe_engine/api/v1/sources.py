@@ -171,6 +171,7 @@ from dfe_engine.source.registry import (
     SourceNotFoundError,
     SourceReservedTableError,
     SourceRuleError,
+    SourceUnreadableError,
     SourceValidationError,
 )
 from dfe_engine.source.type_registry import LOW_CARDINALITY, Cardinality, fold_cardinality
@@ -250,7 +251,7 @@ def invalid_rule_problem(exc: SourceRuleError) -> ProblemError:
 def _raise_save_validation_http(exc: SourceValidationError) -> NoReturn:
     """Map registry validation errors to HTTP responses (never 500)."""
     # 409, matching the core-resource guard's answer for roles, schemas and field maps.
-    if isinstance(exc, (SourceCoreResourceError, SourceReservedTableError)):
+    if isinstance(exc, (SourceCoreResourceError, SourceReservedTableError, SourceUnreadableError)):
         raise ProblemError(409, str(exc), code="conflict", source=exc.source) from exc
     if isinstance(exc, SourceMatchConflictError):
         raise ProblemError(
@@ -283,7 +284,7 @@ def _failure_code(exc: Exception) -> str:
     Ordered narrowest first: the two conflict errors both subclass
     ``SourceValidationError``.
     """
-    if isinstance(exc, (SourceCoreResourceError, SourceReservedTableError)):
+    if isinstance(exc, (SourceCoreResourceError, SourceReservedTableError, SourceUnreadableError)):
         return "conflict"
     if isinstance(exc, SourceMatchConflictError):
         return "match_conflict"
@@ -1412,23 +1413,26 @@ def require_source_readable(
     """Refuse a read of the fetcher source ``name`` when it is bound to an org the caller lacks.
 
     The rule :func:`_readable_by_caller` lists by. A name no source holds passes, so
-    the handler answers it with its own 404.
+    the handler answers it with its own 404. A stored source that can't be read is
+    refused, because its org is unknown and the error quotes stored values.
 
     Raises:
-        ProblemError: 403 ``org_not_granted`` for a fetcher source bound to an org the
-            caller is not held to.
+        ProblemError: 403 ``org_not_granted`` for a fetcher source the caller is not
+            known to hold the org of.
     """
     held = held_source_orgs(request, user)
     if held is None:
         return
     try:
-        source = registry.get_source(name)
+        readable = source_model_is_readable(registry.get_source(name), held)
     except SourceNotFoundError:
         return
-    if not source_model_is_readable(source, held):
+    except SourceUnreadableError:
+        readable = False
+    if not readable:
         raise ProblemError(
             403,
-            f"Source {name!r} is bound to an org the caller does not hold",
+            f"Source {name!r} is not bound to an org the caller holds",
             code="org_not_granted",
         )
 
@@ -3694,7 +3698,8 @@ async def delete_source(
     """Delete a source by name. Its fetcher instance, receiver rule and topics go with it.
 
     Events still on those topics, sent but not loaded yet, are lost. The ClickHouse
-    table and its rows stay, but the all-sources dashboards stop counting them.
+    table and its rows stay. The all-sources dashboards stop counting them when the
+    source had its own table, and still count its rows in a shared one.
 
     An engine-owned source -- the landing table's own -- is refused with 409
     ``conflict``, the same answer PUT and PATCH give.
@@ -3706,6 +3711,11 @@ async def delete_source(
     A delete production+team sends to review answers ``review_required`` and
     touches nothing else: main still carries the source, so its topics, records and
     Search source stay until the branch is merged.
+
+    A stored source with a definition that no longer validates is deleted too. Its
+    topics stay, because only the definition says which are its own, and ``message``
+    says so. A file that is not a YAML mapping answers 409, because it could be an
+    engine-owned source.
     """
     routing = ReviewRouting()
     source = await run_blocking(
@@ -3721,7 +3731,11 @@ async def delete_source(
         return SourceDeleteResponse(source=name, message=AWAITING_REVIEW, **review_fields(routing))
     # Off the event loop: the admin calls block for their full timeout when no
     # broker answers, which is the norm on the Kafka-less profile.
-    topics_removed, topics_failed = await asyncio.to_thread(_remove_source_topics, source, settings)
+    topics_removed, topics_failed = (
+        ([], [])
+        if source is None
+        else await asyncio.to_thread(_remove_source_topics, source, settings)
+    )
     # Deleting a topic destroys what is on it, so it is attributable and belongs
     # in the audit record rather than only in a log line.
     audit_resource_change(
@@ -3737,18 +3751,30 @@ async def delete_source(
     await _rebuild_all_sources(registry=registry, settings=settings, sources=[name])
     return SourceDeleteResponse(
         source=name,
+        message="deleted" if source is not None else _DELETED_UNREADABLE,
         apps_synced=apps.changes,
         apps_sync_error=apps.error,
         restart_required=apps.restart_required,
     )
 
 
+_DELETED_UNREADABLE = (
+    "deleted, but any Kafka topics it had stay, because its stored definition can't be read"
+)
+
+
 def _delete_stored_source(
     name: str, user: Any, registry: Any, settings: Any, routing: ReviewRouting
-) -> Source:
-    """Delete one source and its deployment records and return it as it was, or 404."""
+) -> Source | None:
+    """Delete one source and its deployment records, or 404.
+
+    Returns:
+        The source as it was, None when its stored definition no longer parses.
+    """
     try:
         source = registry.get_source(name)
+    except SourceUnreadableError:
+        source = None
     except SourceNotFoundError:
         raise ProblemError(404, f"Source {name!r} not found", code="not_found") from None
     try:
@@ -3944,7 +3970,10 @@ def _apply_bulk(
             if body.action == "delete":
                 # Read before the delete, for the topics it owns. A name with no
                 # stored source still deletes, as it did before it had topics.
-                stored = registry.get_source(name) if registry.source_exists(name) else None
+                try:
+                    stored = registry.get_source(name)
+                except SourceNotFoundError, SourceUnreadableError:
+                    stored = None
                 registry.delete_source(
                     name, created_by=user.user_id, deployment_store=records, routing=one
                 )
