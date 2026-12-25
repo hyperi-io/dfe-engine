@@ -20,6 +20,7 @@ from dfe_engine.hunts.rule_registry import RuleRegistry
 from dfe_engine.hunts.schedule_publish import spec_sources
 from dfe_engine.hunts.spec_loader import load_specs
 from dfe_engine.yaml_utils import yaml_load
+from tests.support.held_callers import caller_in_group, define_role
 
 pytestmark = pytest.mark.usefixtures("certutil_rule")
 
@@ -129,3 +130,59 @@ def test_tenant_ids_a_caller_sends_are_never_stored(client, admin_headers, api_s
 
     assert resp.status_code == 201, resp.text
     assert _stored(api_settings)["customer_tenant_ids"] == {"globex": ["globex"]}
+
+
+@pytest.fixture
+def acme_author(app, client, api_settings, orgs) -> TestClient:
+    """A caller who may write hunts, held to acme."""
+    define_role(app, "org_hunter", ["hunt:*", "rule:*"], scoped=True)
+    return caller_in_group(app, api_settings, "hunter", roles=["org_hunter"], org_ids=["acme"])
+
+
+@pytest.mark.parametrize(
+    ("customers", "status"),
+    [
+        pytest.param(["acme"], 201, id="own"),
+        pytest.param(["globex"], 403, id="another"),
+        pytest.param(["acme", "globex"], 403, id="own-and-another"),
+        pytest.param(["ghost"], 403, id="unregistered"),
+    ],
+)
+def test_an_author_makes_a_hunt_only_over_orgs_they_may_read(
+    acme_author, client, admin_headers, customers, status
+):
+    resp = acme_author.post(HUNTS, json={**_HUNT, "customers": customers})
+
+    assert resp.status_code == status, resp.text
+    if status == 403:
+        assert resp.json()["code"] == "org_not_granted"
+        assert "acme" not in resp.json()["detail"]
+    stored = client.get(f"{HUNTS}/windows_hunt", headers=admin_headers)
+    assert stored.status_code == (200 if status == 201 else 404)
+
+
+@pytest.mark.parametrize(
+    ("customers", "status"),
+    [
+        pytest.param(["globex", "acme"], 200, id="as-stored"),
+        pytest.param(["acme"], 200, id="another-dropped"),
+        pytest.param(["globex"], 403, id="own-dropped"),
+        pytest.param(["acme", "globex", "initech"], 403, id="another-added"),
+    ],
+)
+def test_an_edit_names_only_orgs_the_author_may_read_or_the_stored_ones(
+    acme_author, client, admin_headers, api_settings, customers, status
+):
+    made = client.post(
+        HUNTS, json={**_HUNT, "customers": ["acme", "globex"]}, headers=admin_headers
+    )
+    assert made.status_code == 201, made.text
+    body = {k: v for k, v in _HUNT.items() if k != "name"} | {"cron": "0 * * * *"}
+
+    resp = acme_author.put(f"{HUNTS}/windows_hunt", json={**body, "customers": customers})
+
+    assert resp.status_code == status, resp.text
+    stored = _stored(api_settings)
+    changed = status == 200
+    assert stored["cron"] == ("0 * * * *" if changed else _HUNT["cron"])
+    assert stored["customers"] == (customers if changed else ["acme", "globex"])

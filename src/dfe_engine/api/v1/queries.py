@@ -23,6 +23,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 from scalo.api import ListParams, Page, ProblemError, paginate
 from scalo.logger import logger
+from scalo.resilience import ServiceUnavailable
 
 from dfe_engine.api.deps import (
     CurrentUser,
@@ -35,6 +36,7 @@ from dfe_engine.api.deps import (
     require_own_org_action,
 )
 from dfe_engine.api.errors import backend_failure
+from dfe_engine.api.middleware.console_reads import read_under_budget
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.query.models import (
     QueryOptions,
@@ -89,17 +91,27 @@ def _require_view_executor(request: Request, settings: Settings):
     startup reconcile, and ClickHouse may not be reachable when the app boots. A
     failed build is not kept, so the next request tries again.
     """
-    executor = getattr(request.app.state, "view_executor", None)
+    state = request.app.state
+    executor = getattr(state, "view_executor", None)
     if executor is not None:
         return executor
 
     from dfe_engine.query.datasources.clickhouse import RestrictedReaderUnavailableError
     from dfe_engine.query.executor import build_view_executor
 
+    def build():
+        if getattr(state, "view_executor", None) is None:
+            state.view_executor = build_view_executor(settings)
+        return state.view_executor
+
     try:
-        executor = build_view_executor(settings)
+        return state.view_build.run(
+            build, wait_seconds=settings.clickhouse.interactive_budget_seconds
+        )
     except RestrictedReaderUnavailableError as exc:
         raise ProblemError(503, str(exc), code="reader_unprovisioned") from exc
+    except ServiceUnavailable:
+        raise
     except Exception as exc:
         logger.warning("view executor unavailable", error=str(exc))
         raise ProblemError(
@@ -107,8 +119,6 @@ def _require_view_executor(request: Request, settings: Settings):
             "Query engine not configured -- ClickHouse connection required",
             code="not_configured",
         ) from exc
-    request.app.state.view_executor = executor
-    return executor
 
 
 ViewExec = Annotated[Any, Depends(_require_view_executor)]
@@ -170,7 +180,10 @@ def get_view(
 @router.post(
     "/views/{label:path}/execute",
     response_model=QueryResponse,
-    dependencies=[Depends(require_own_org_action(scopes_dict["query_execute"]))],
+    dependencies=[
+        Depends(require_own_org_action(scopes_dict["query_execute"])),
+        Depends(read_under_budget),
+    ],
 )
 def execute_view(
     label: str,
@@ -237,7 +250,10 @@ def execute_view(
 @router.post(
     "/raw",
     response_model=QueryResponse,
-    dependencies=[Depends(require_action(scopes_dict["raw_query_execute"]))],
+    dependencies=[
+        Depends(require_action(scopes_dict["raw_query_execute"])),
+        Depends(read_under_budget),
+    ],
 )
 def execute_raw_query(
     request: RawQueryRequest,
@@ -273,6 +289,9 @@ def execute_raw_query(
         # Risk accepted: running caller SQL is this route's job. Only raw_query:execute reaches it and ClickHouse runs it with readonly=1.
         # nosemgrep: python.django.security.injection.sql.sql-injection-using-db-cursor-execute.sql-injection-db-cursor-execute
         rows, columns = adapter.execute(request.query, request.params, timeout, limit + 1)
+    except ServiceUnavailable:
+        # The app's handler answers 503.
+        raise
     except Exception as exc:
         raise backend_failure(
             500,

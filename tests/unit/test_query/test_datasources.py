@@ -144,10 +144,10 @@ class TestClickHouseAdapter:
     def test_close_releases_only_what_the_adapter_opened(self):
         # spec= refuses any method ClickHouseManager does not have.
         shared = MagicMock(spec=ClickHouseManager)
-        restricted = MagicMock()
+        restricted = MagicMock(spec=ClickHouseManager)
         adapter = ClickHouseAdapter("default")
         adapter._manager = shared
-        adapter._restricted_client = restricted
+        adapter._restricted_manager = restricted
         adapter.close()
         restricted.close.assert_called_once()
         shared.close.assert_not_called()
@@ -209,7 +209,7 @@ class TestGetRestrictedClientTls:
         kwargs = get_client.call_args[1]
         assert "secure" not in kwargs
         assert "verify" not in kwargs
-        assert "pool_mgr" not in kwargs
+        assert "ssl_context" not in kwargs["pool_mgr"].connection_pool_kw
 
 
 class TestRestrictedReaderPassword:

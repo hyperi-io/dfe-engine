@@ -202,6 +202,13 @@ def _visible(request: Request, user, group: Group, member: str | None, held: set
     return is_action_allowed(request, user, scopes_dict["group_read"], scope=scope_of(group))
 
 
+def visible_groups(request: Request, user, groups: Iterable[Group]) -> list[Group]:
+    """The *groups* the session sees (:func:`_visible`), in their order."""
+    member = _member_name(request, user)
+    held = _held(request, user)
+    return [group for group in groups if _visible(request, user, group, member, held)]
+
+
 def _not_found(name: str) -> ProblemError:
     return ProblemError(404, f"Group '{name}' not found", code="not_found")
 
@@ -213,9 +220,7 @@ def _visible_group(request: Request, user, name: str) -> Group:
         ProblemError: The 404 a missing group answers, for one outside the caller's scope too.
     """
     group = request.app.state.group_store.get(name)
-    if group is None or not _visible(
-        request, user, group, _member_name(request, user), _held(request, user)
-    ):
+    if group is None or not visible_groups(request, user, [group]):
         raise _not_found(name)
     return group
 
@@ -695,9 +700,7 @@ async def list_groups(
 ):
     """List groups visible to the caller (own memberships + scope grants), paginated."""
     store: GroupStore = request.app.state.group_store
-    member = _member_name(request, user)
-    held = _held(request, user)
-    visible = [g for g in store.list() if _visible(request, user, g, member, held)]
+    visible = visible_groups(request, user, store.list())
     linked = _link_holders(groups=visible, request=request)
     rows = [_response(g, linked_members=linked.get(g.name, [])).model_dump() for g in visible]
     rows = apply_search(rows, query.search, _SEARCH_FIELDS)
