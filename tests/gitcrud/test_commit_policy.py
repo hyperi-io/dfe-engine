@@ -146,7 +146,7 @@ def test_bad_type_rejected():
 def test_type_for_class():
     assert type_for_class("helmvars") == "cfg"
     assert type_for_class("governance") == "rbac"
-    assert type_for_class("hunts") == "hunt"
+    assert type_for_class("hunt") == "hunt"
 
 
 def test_a_floating_image_ref_is_refused():

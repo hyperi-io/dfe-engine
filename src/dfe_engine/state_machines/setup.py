@@ -165,18 +165,17 @@ class SetupContext:
         deployment = _attr_path(state, "settings", "deployment")
         kind = detect_deploy_kind(getattr(deployment, "target", "") or "")
         default_ttl_days = 90
+        gitcrud = getattr(state, "gitcrud", None)
+        # Status answers before the deploy repo is there, so it reads none till then.
+        stored = gitcrud if gitcrud is not None and gitcrud.repo.attached else None
         clickhouse = _attr_path(state, "settings", "clickhouse")
         # The schema builder treats a blank default as MergeTree, so report the same.
         default_engine = getattr(clickhouse, "default_engine", "") or "MergeTree"
         if clickhouse is not None:
-            default_ttl_days = retention.resolve_state(
-                getattr(state, "gitcrud", None), state.settings
-            ).effective
+            default_ttl_days = retention.resolve_state(stored, state.settings).effective
             from dfe_engine.gitcrud.table_defaults import resolve as resolve_table_defaults
 
-            default_engine = resolve_table_defaults(
-                getattr(state, "gitcrud", None), state.settings
-            ).engine
+            default_engine = resolve_table_defaults(stored, state.settings).engine
         return cls(
             account_store=account_store,
             group_store=getattr(state, "group_store", None),
@@ -197,8 +196,8 @@ class SetupContext:
             ),
             default_engine=default_engine,
             default_ttl_days=default_ttl_days,
-            admin_retired=admin_retirement.is_retired(getattr(state, "gitcrud", None)),
-            gitops_enabled=getattr(state, "gitcrud", None) is not None,
+            admin_retired=admin_retirement.is_retired(stored),
+            gitops_enabled=stored is not None,
             provider_bindings=dict(
                 _attr_path(state, "settings", "auth", "source_provider_bindings") or {}
             ),
@@ -224,8 +223,14 @@ def _break_glass_git_state(
         return None
     from dfe_engine.auth.account_durability import steady_state
 
+    gitcrud = getattr(state, "gitcrud", None)
+    if gitcrud is not None and not gitcrud.repo.attached:
+        # Kept in the deploy repo, and nothing there can be read yet.
+        return AccountGitState(
+            enabled=True, auto_merge=False, committed=False, merged=False, pending=None
+        )
     return steady_state(
-        getattr(state, "gitcrud", None),
+        gitcrud,
         account_store,
         admin_name,
         environment=settings.env,

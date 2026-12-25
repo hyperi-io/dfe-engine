@@ -40587,7 +40587,7 @@
             },
             "type": "array",
             "title": "Awaiting Review",
-            "description": "Sources whose write went to a review branch: main still carries them as they were, so nothing else was done for them"
+            "description": "Sources whose write went to a review branch: main still carries them as they were, so nothing else was done for them. For a deploy, the sources whose task sends its record to review, and the task's result names the branch"
           },
           "failed": {
             "items": {
