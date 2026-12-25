@@ -19,7 +19,6 @@ from dulwich import porcelain
 from prometheus_client.parser import text_string_to_metric_families
 from scalo.metrics import create_metrics
 
-from dfe_engine.api.errors import GITOPS_UNAVAILABLE_MESSAGE
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitops.metrics import GitopsMetrics
 from dfe_engine.gitops.repo import GitopsRepo
@@ -83,7 +82,8 @@ def test_an_unreachable_deploy_repo_answers_503_with_retry_after(
     body = resp.json()
     assert body["code"] == "service_unavailable"
     assert body.items() >= {"service": "gitops", "remote": remote}.items()
-    assert body["detail"] == GITOPS_UNAVAILABLE_MESSAGE
+    wait = resp.headers["Retry-After"]
+    assert body["detail"] == f"The deploy repo is unreachable, retry in {wait}s"
     labels = {"op": "fetch", "outcome": "exhausted"}
     assert _sample(manager, "gitops_write_retries_total", labels) == 1
 
@@ -121,6 +121,7 @@ def test_an_open_write_breaker_answers_503_until_its_window_ends(
     assert int(tripped.headers["Retry-After"]) >= 55
     assert turned_away.status_code == 503, turned_away.text
     assert 1 <= int(turned_away.headers["Retry-After"]) <= 60
+    assert f"retry in {turned_away.headers['Retry-After']}s" in turned_away.json()["detail"]
     assert turned_away.json().items() >= {"service": "gitops", "remote": remote}.items()
     assert _sample(manager, "gitops_write_breaker_total", {"event": "rejected"}) == 1
     labels = {"op": "fetch", "outcome": "exhausted"}
