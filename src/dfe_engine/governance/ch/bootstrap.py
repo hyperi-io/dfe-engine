@@ -26,7 +26,7 @@ from typing import Any
 from dfe_engine.clickhouse.role_catalogue import catalogue
 
 from .bindings import derive_group_bindings
-from .models import DEFAULT_SERVICE_ROLES, ChServiceRole
+from .models import ChServiceRole, default_service_roles
 from .reconciler import ReconcileResult, reconcile_ch_rbac, reconcile_ch_service_roles
 
 _ENABLED_VALUES = ("true", "1", "yes")
@@ -129,7 +129,7 @@ def service_roles_for(settings: Any) -> list[ChServiceRole]:
         r.model_copy(update={"settings": _with_budgets(r.settings, budgets)})
         if r.role() == reader
         else r
-        for r in DEFAULT_SERVICE_ROLES
+        for r in default_service_roles()
     ]
 
 
@@ -156,7 +156,7 @@ def provided_service_passwords() -> dict[str, str]:
     """Every seeded service role's deployment-provided password, keyed by role name."""
     from dfe_engine.settings import provided_service_password
 
-    provided = {r.name: provided_service_password(r.name) for r in DEFAULT_SERVICE_ROLES}
+    provided = {r.name: provided_service_password(r.name) for r in default_service_roles()}
     return {name: password for name, password in provided.items() if password}
 
 
@@ -170,7 +170,7 @@ def service_user_password(settings: Any, username: str) -> str:
     from dfe_engine.secrets import build_secrets
     from dfe_engine.settings import provided_service_password
 
-    role = next((r for r in DEFAULT_SERVICE_ROLES if r.mint_user and r.user() == username), None)
+    role = next((r for r in default_service_roles() if r.mint_user and r.user() == username), None)
     if role is None:
         return ""
     if provided := provided_service_password(role.name):

@@ -763,10 +763,10 @@ class TestTenantGrantedDbs:
         Resolved first: the seeds carry the {db} placeholder, and it is the
         resolved grants the reconciler parses.
         """
-        from dfe_engine.governance.ch.models import DEFAULT_TIERS
+        from dfe_engine.governance.ch.models import default_tiers
         from dfe_engine.governance.ch.reconciler import resolve_grant_databases
 
-        assert "dfe" in _tenant_granted_dbs(resolve_grant_databases(DEFAULT_TIERS, "dfe"))
+        assert "dfe" in _tenant_granted_dbs(resolve_grant_databases(default_tiers(), "dfe"))
 
 
 class TestRenderAll:
@@ -828,7 +828,7 @@ class TestRenderAll:
         a fenced org user sees every source table automatically. The org user is
         confined by the tenant role + pin plus the otel deny policy, NOT by a
         narrowed grant."""
-        from dfe_engine.governance.ch.models import DEFAULT_SERVICE_ROLES, DEFAULT_TIERS
+        from dfe_engine.governance.ch.models import default_service_roles, default_tiers
 
         orgs = [_org("acme", ["acme"])]
         bindings = [
@@ -836,8 +836,8 @@ class TestRenderAll:
             GroupChBinding(group="soc", org="acme"),  # org-scoped -> fenced
         ]
         stmts = _rec().render_all(
-            tiers=DEFAULT_TIERS,
-            service_roles=DEFAULT_SERVICE_ROLES,
+            tiers=default_tiers(),
+            service_roles=default_service_roles(),
             orgs=orgs,
             bindings=bindings,
             org_tables=[("dfe", "default")],

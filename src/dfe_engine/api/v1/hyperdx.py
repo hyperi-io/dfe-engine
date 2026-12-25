@@ -53,14 +53,17 @@ from dfe_engine.api.deps import (
 )
 from dfe_engine.api.v1.sources import held_source_orgs
 from dfe_engine.auth.rbac_scopes import scopes_dict
-from dfe_engine.governance.ch.models import DEFAULT_SERVICE_ROLES, org_user_name
+from dfe_engine.governance.ch.models import ChServiceRole, default_service_roles, org_user_name
 from dfe_engine.schema.plan import object_names
 
 router = APIRouter(prefix="/hyperdx", tags=["Search"])
 
+
 # The minted platform reader (a service role, no tenant role -> reads across orgs,
 # tier-limited). Handed only to a caller that passes _reads_every_org.
-_PLATFORM_ROLE = next(role for role in DEFAULT_SERVICE_ROLES if role.name == "query_reader")
+def _platform_role() -> ChServiceRole:
+    return next(role for role in default_service_roles() if role.name == "query_reader")
+
 
 # dfe-schemas manifest ids of the tables the fork seeds a HyperDX source over.
 _SEED_TABLE_IDS = (
@@ -135,9 +138,8 @@ def _resolve_identity(request: Request, user) -> ConnectionIdentity | _Refusal:
         return _Refusal("forbidden", "query:execute required (at system or your org scope)")
 
     if _reads_every_org(request, user):
-        return ConnectionIdentity(
-            "platform", _PLATFORM_ROLE.user(), _PLATFORM_ROLE.secret_path(), platform=True
-        )
+        role = _platform_role()
+        return ConnectionIdentity("platform", role.user(), role.secret_path(), platform=True)
 
     # A held caller reads as exactly one registered org, held as every org-held read holds it.
     matched = held_orgs(request, user, scopes_dict["query_execute"])

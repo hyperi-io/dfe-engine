@@ -29,21 +29,21 @@ from dfe_engine.schema.require import missing_objects
 from dfe_engine.secrets import mint_value
 
 from .models import (
-    DB,
-    DEFAULT_SERVICE_ROLES,
-    DEFAULT_TIERS,
-    GROUP_USER_PREFIX,
-    HUNT_RULE_ROLE,
     HUNT_RUNNER,
     META_ORGS_ID,
     META_TIERS_ID,
-    TENANT_ROLE,
+    database_placeholder,
+    default_service_roles,
+    default_tiers,
     group_of_user,
     group_secret_path,
+    group_user_prefix,
+    hunt_rule_role,
     meta_projection,
     org_user_name,
     role_name,
     tenant_policy_name,
+    tenant_role,
 )
 from .render import (
     ReplacingGrant,
@@ -77,19 +77,20 @@ class ReconcileResult(BaseModel):
 def resolve_grant_databases(items: list[Any], database: str) -> list[Any]:
     """Copies of *items* with the ``{db}`` placeholder in their grants resolved.
 
-    The tier and service-role seeds name no database (``models.DB``), so this is
+    The tier and service-role seeds name no database (``models.database_placeholder``), so this is
     what turns them into grants against the deployment's actual one. Copies, so a
     caller's config objects are never mutated and a second reconcile re-resolves
     from the same source.
     """
+    placeholder = database_placeholder()
     resolved: list[Any] = []
     for item in items:
         grants = getattr(item, "grants", None)
-        if not grants or not any(DB in g for g in grants):
+        if not grants or not any(placeholder in g for g in grants):
             resolved.append(item)
             continue
         resolved.append(
-            item.model_copy(update={"grants": [g.replace(DB, database) for g in grants]})
+            item.model_copy(update={"grants": [g.replace(placeholder, database) for g in grants]})
         )
     return resolved
 
@@ -134,7 +135,7 @@ def _stale_group_users(existing_group_users: set[str], bindings: list[Any]) -> l
     return [
         user
         for user in sorted(existing_group_users)
-        if user.startswith(GROUP_USER_PREFIX) and user not in desired
+        if user.startswith(group_user_prefix()) and user not in desired
     ]
 
 
@@ -312,7 +313,7 @@ class ChRbacReconciler:
     def _existing_group_users(self) -> set[str]:
         rows = self._client.query(
             "SELECT name FROM system.users WHERE startsWith(name, {prefix:String})",
-            parameters={"prefix": GROUP_USER_PREFIX},
+            parameters={"prefix": group_user_prefix()},
         ).result_rows
         return {r[0] for r in rows}
 
@@ -552,7 +553,7 @@ class ChRbacReconciler:
         available = (
             None
             if existing_roles is None
-            else {*existing_roles, TENANT_ROLE}
+            else {*existing_roles, tenant_role()}
             | {t.role() for t in tiers}
             | {r.role() for r in service_roles}
         )
@@ -663,7 +664,7 @@ class ChRbacReconciler:
             deny_tables,
             existing_group_users=existing_group_users,
             bindings=bindings,
-            rule_role_exists=HUNT_RULE_ROLE in existing_roles,
+            rule_role_exists=hunt_rule_role() in existing_roles,
         )
         materialise = self._materialise(orgs, tiers, result)
 
@@ -749,7 +750,7 @@ def fence_tables(
     ``with_unfenced`` adds to ``tables`` every table holding no tenant policy, so a fence that failed on one deploy is applied by the next.
     """
     reconciler = ChRbacReconciler(admin_client, database=database or None)
-    resolved = resolve_grant_databases(list(tiers or DEFAULT_TIERS), reconciler._database)
+    resolved = resolve_grant_databases(list(tiers or default_tiers()), reconciler._database)
     granted = _tenant_granted_dbs(resolved)
     org_tables = reconciler.discover_org_id_tables(granted)
     org_set = set(org_tables)
@@ -816,8 +817,8 @@ def reconcile_ch_rbac(
         admin_client, secrets_store=secrets_store, provided_passwords=provided_passwords
     )
     return reconciler.reconcile(
-        tiers=tiers if tiers is not None else DEFAULT_TIERS,
-        service_roles=service_roles if service_roles is not None else DEFAULT_SERVICE_ROLES,
+        tiers=tiers if tiers is not None else default_tiers(),
+        service_roles=service_roles if service_roles is not None else default_service_roles(),
         orgs=orgs or [],
         bindings=bindings or [],
     )
@@ -839,5 +840,5 @@ def reconcile_ch_service_roles(
         admin_client, secrets_store=secrets_store, provided_passwords=provided_passwords
     )
     return reconciler.reconcile_service_roles(
-        service_roles if service_roles is not None else DEFAULT_SERVICE_ROLES
+        service_roles if service_roles is not None else default_service_roles()
     )

@@ -95,7 +95,7 @@ flowchart LR
 
 A group binding ties an RBAC group's ClickHouse user to one tier and at most one org. A tier is grants, a settings profile and a quota (`dfe_<tier>_role`, `_profile`, `_quota`). The tenant axis is one shared role plus a restrictive row policy on each `_org_id` table, reading the caller's `SQL_current_tenant_id`, which an org-tied user holds read-only, so a `SETTINGS` override in a query is rejected.
 
-The catalogue of tiers and service roles is data in dfe-schemas (`roles/clickhouse.yaml`). `ChRbacReconciler` renders it into idempotent DDL and runs it. The deploy repo's `ch_tiers` and `ch_service_roles` classes store and version documents, and no reconcile reads them. The hunt runner connects as the `dfe_hunt_runner` service role, with grants and no quota (`src/dfe_engine/hunts/connect.py`), and the catalogue's `hunt_tier_*` tiers set per-query memory and time limits and an hourly quota for a group bound to one.
+The catalogue of tiers and service roles is data in dfe-schemas (`roles/clickhouse.yaml`), read from `DFE_ENGINE_SCHEMAS_DIR` when it holds a whole tree, as the schema phase reads it. `ChRbacReconciler` renders it into idempotent DDL and runs it. The deploy repo's `ch_tiers` and `ch_service_roles` classes store and version documents, and no reconcile reads them. The hunt runner connects as the `dfe_hunt_runner` service role, with grants and no quota (`src/dfe_engine/hunts/connect.py`), and the catalogue's `hunt_tier_*` tiers set per-query memory and time limits and an hourly quota for a group bound to one.
 
 ## 5. ClickHouse Tenant Isolation
 

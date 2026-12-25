@@ -14,11 +14,11 @@ from types import SimpleNamespace
 import pytest
 
 from dfe_engine.governance.ch.models import (
-    DEFAULT_SERVICE_ROLES,
-    DEFAULT_TIERS,
     ChServiceRole,
     ChTier,
     GroupChBinding,
+    default_service_roles,
+    default_tiers,
     org_user_name,
     tenant_policy_name,
 )
@@ -405,7 +405,7 @@ class TestRenderPinnedUser:
 
 class TestDefaultTiers:
     def test_six_tiers_two_families(self):
-        assert {t.name for t in DEFAULT_TIERS} == {
+        assert {t.name for t in default_tiers()} == {
             "analyst_tier_1",
             "analyst_tier_2",
             "analyst_tier_3",
@@ -415,7 +415,7 @@ class TestDefaultTiers:
         }
 
     def test_one_default_per_kind(self):
-        assert {t.kind: t.name for t in DEFAULT_TIERS if t.default} == {
+        assert {t.kind: t.name for t in default_tiers() if t.default} == {
             "analyst": "analyst_tier_2",
             "hunt": "hunt_tier_2",
         }
@@ -434,16 +434,16 @@ class TestDefaultTiers:
         ],
     )
     def test_locked_memory_and_timeouts(self, tier, setting, rendered):
-        by_name = {t.name: t for t in DEFAULT_TIERS}
+        by_name = {t.name: t for t in default_tiers()}
         assert f"{setting} = {rendered}" in _joined(render_tier(by_name[tier]))
 
     def test_analyst_readonly_hunt_not(self):
-        by_name = {t.name: t for t in DEFAULT_TIERS}
+        by_name = {t.name: t for t in default_tiers()}
         assert by_name["analyst_tier_2"].settings.get("readonly") == 2
         assert "readonly" not in by_name["hunt_tier_2"].settings
 
     def test_hunt_has_insert_grant_analyst_not(self):
-        by_name = {t.name: t for t in DEFAULT_TIERS}
+        by_name = {t.name: t for t in default_tiers()}
         assert any("INSERT" in g for g in by_name["hunt_tier_1"].grants)
         assert all("INSERT" not in g for g in by_name["analyst_tier_1"].grants)
 
@@ -451,7 +451,7 @@ class TestDefaultTiers:
         """D9: the analyst tier role grants the broad dfe.* for every user, so a new
         source table is visible automatically with no admin action. Isolation is by
         row policy, not by narrowing the grant to dfe.main."""
-        by_name = {t.name: t for t in resolve_grant_databases(DEFAULT_TIERS, "dfe")}
+        by_name = {t.name: t for t in resolve_grant_databases(default_tiers(), "dfe")}
         for n in ("analyst_tier_1", "analyst_tier_2", "analyst_tier_3"):
             grants = by_name[n].grants
             assert "SELECT ON dfe.*" in grants
@@ -463,13 +463,13 @@ class TestDefaultTiers:
         A literal here would silently ignore a deployment that renames its data
         database and grant on one it does not have.
         """
-        for tier in DEFAULT_TIERS:
+        for tier in default_tiers():
             for grant in tier.grants:
                 assert "dfe" not in grant
 
     def test_resolution_targets_the_configured_database(self):
         """A renamed data database reaches the grants."""
-        by_name = {t.name: t for t in resolve_grant_databases(DEFAULT_TIERS, "acme")}
+        by_name = {t.name: t for t in resolve_grant_databases(default_tiers(), "acme")}
         assert "SELECT ON acme.*" in by_name["analyst_tier_2"].grants
 
     def test_a_constraint_outside_its_bounds_is_refused_at_edit_time(self):
@@ -477,7 +477,7 @@ class TestDefaultTiers:
             ChTier(name="t", settings={"max_execution_time": {"value": 90, "min": 1, "max": 60}})
 
     def test_every_default_tier_renders_profile_role_quota(self):
-        for t in DEFAULT_TIERS:
+        for t in default_tiers():
             s = _joined(render_tier(t))
             assert f"CREATE ROLE IF NOT EXISTS `dfe_{t.name}_role`" in s
             assert f"CREATE SETTINGS PROFILE IF NOT EXISTS `dfe_{t.name}_profile`" in s
@@ -486,7 +486,7 @@ class TestDefaultTiers:
 
 class TestDefaultServiceRoles:
     def test_seeded_service_roles(self):
-        assert {r.name for r in DEFAULT_SERVICE_ROLES} == {
+        assert {r.name for r in default_service_roles()} == {
             "loader",
             "query_reader",
             "hunt_runner",
@@ -495,7 +495,7 @@ class TestDefaultServiceRoles:
         }
 
     def test_mint_user_flags(self):
-        by_name = {r.name: r for r in DEFAULT_SERVICE_ROLES}
+        by_name = {r.name: r for r in default_service_roles()}
         assert by_name["loader"].mint_user is True
         assert by_name["query_reader"].mint_user is True
         assert by_name["otel_writer"].mint_user is True
@@ -505,21 +505,21 @@ class TestDefaultServiceRoles:
 
     def test_otel_writer_writes_the_otel_tables_alone(self):
         """The collector's user: a table-prefix grant, so it can write no data table."""
-        roles = resolve_grant_databases(DEFAULT_SERVICE_ROLES, "dfe")
+        roles = resolve_grant_databases(default_service_roles(), "dfe")
         writer = {r.name: r for r in roles}["otel_writer"]
         assert [g for g in writer.grants if g.startswith("INSERT")] == ["INSERT ON dfe.otel_*"]
         assert "SELECT ON dfe.*" not in writer.grants
 
     def test_otel_reader_reads_the_otel_database(self):
         # The otel tables live in the one DFE database, and the read is db-wide.
-        roles = resolve_grant_databases(DEFAULT_SERVICE_ROLES, "dfe")
+        roles = resolve_grant_databases(default_service_roles(), "dfe")
         otel = {r.name: r for r in roles}["otel_reader"]
         assert otel.grants == ["SELECT ON dfe.*"]
         # regression: never the old literal `otel` database (which never existed)
         assert otel.grants != ["SELECT ON otel.*"]
 
     def test_query_reader_readonly_no_ddl_select_only(self):
-        qr = {r.name: r for r in DEFAULT_SERVICE_ROLES}["query_reader"]
+        qr = {r.name: r for r in default_service_roles()}["query_reader"]
         # readonly=2, not 1: hyperdx sends per-query output settings and readonly=1
         # rejects them (code 164). allow_ddl=0 + SELECT-only keep it read-only.
         assert qr.settings["readonly"] == 2
@@ -529,7 +529,7 @@ class TestDefaultServiceRoles:
     def test_query_reader_reads_the_whole_data_db_including_otel(self):
         """The platform reader keeps whole-db read of dfe - dfe.otel_* included.
         It holds no tenant role, so the deny row policies never target it."""
-        roles = resolve_grant_databases(DEFAULT_SERVICE_ROLES, "dfe")
+        roles = resolve_grant_databases(default_service_roles(), "dfe")
         qr = {r.name: r for r in roles}["query_reader"]
         assert "SELECT ON dfe.*" in qr.grants
 
@@ -539,7 +539,7 @@ class TestDefaultServiceRoles:
         Those tiles are raw SQL over ``system``, so without these grants every
         one of them returns ACCESS_DENIED.
         """
-        qr = {r.name: r for r in DEFAULT_SERVICE_ROLES}["query_reader"]
+        qr = {r.name: r for r in default_service_roles()}["query_reader"]
 
         for table in ("query_log", "metric_log", "asynchronous_metric_log", "parts"):
             assert f"SELECT ON system.{table}" in qr.grants
@@ -549,16 +549,16 @@ class TestDefaultServiceRoles:
 
     def test_no_analyst_tier_reaches_the_system_database(self):
         """A tenant's own CH user must not read ClickHouse's internals."""
-        for tier in DEFAULT_TIERS:
+        for tier in default_tiers():
             assert all("system." not in grant for grant in tier.grants)
 
     def test_loader_inserts_and_async(self):
-        loader = {r.name: r for r in DEFAULT_SERVICE_ROLES}["loader"]
+        loader = {r.name: r for r in default_service_roles()}["loader"]
         assert any("INSERT" in g for g in loader.grants)
         assert loader.settings["async_insert"] == 1
 
     def test_service_roles_render_a_role_each(self):
-        for r in DEFAULT_SERVICE_ROLES:
+        for r in default_service_roles():
             s = _joined(render_service_role(r))
             assert f"CREATE ROLE IF NOT EXISTS `dfe_{r.name}_role`" in s
 

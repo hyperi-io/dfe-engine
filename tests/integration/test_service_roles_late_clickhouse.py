@@ -28,7 +28,7 @@ from dfe_engine.api.app import create_app
 from dfe_engine.api.deps import _registries
 from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
 from dfe_engine.governance.ch.bootstrap import TENANT_ISOLATION_ENV
-from dfe_engine.governance.ch.models import DEFAULT_SERVICE_ROLES, meta_projection
+from dfe_engine.governance.ch.models import default_service_roles, meta_projection
 from dfe_engine.schema.phase import current_state
 from dfe_engine.settings import (
     APISettings,
@@ -92,9 +92,9 @@ def hunt_runner_minted(monkeypatch):
     """
     roles = [
         role.model_copy(update={"mint_user": True}) if role.name == "hunt_runner" else role
-        for role in DEFAULT_SERVICE_ROLES
+        for role in default_service_roles()
     ]
-    monkeypatch.setattr("dfe_engine.governance.ch.reconciler.DEFAULT_SERVICE_ROLES", roles)
+    monkeypatch.setattr("dfe_engine.governance.ch.reconciler.default_service_roles", lambda: roles)
 
 
 @pytest.mark.parametrize(
@@ -107,7 +107,7 @@ def test_the_hunt_runner_user_appears_once_a_late_clickhouse_answers(
 ):
     params, start_clickhouse = late_clickhouse
     monkeypatch.setenv(TENANT_ISOLATION_ENV, isolation)
-    for role in DEFAULT_SERVICE_ROLES:
+    for role in default_service_roles():
         monkeypatch.delenv(f"DFE_ENGINE_CLICKHOUSE_{role.name.upper()}_PASSWORD", raising=False)
 
     settings = _settings(tmp_path, params)
@@ -161,7 +161,7 @@ def test_with_the_schema_phase_on_the_projection_fills_once_a_late_clickhouse_an
     """
     params, start_clickhouse = late_clickhouse
     monkeypatch.setenv(TENANT_ISOLATION_ENV, "true")
-    for role in DEFAULT_SERVICE_ROLES:
+    for role in default_service_roles():
         monkeypatch.delenv(f"DFE_ENGINE_CLICKHOUSE_{role.name.upper()}_PASSWORD", raising=False)
 
     settings = _settings(tmp_path, params, bootstrap_tables=True)
@@ -214,7 +214,7 @@ def test_a_schema_pass_converging_after_the_reconcile_keeps_the_readers_budget(
 
     params, start_clickhouse = late_clickhouse
     monkeypatch.setenv(TENANT_ISOLATION_ENV, isolation)
-    for role in DEFAULT_SERVICE_ROLES:
+    for role in default_service_roles():
         monkeypatch.delenv(f"DFE_ENGINE_CLICKHOUSE_{role.name.upper()}_PASSWORD", raising=False)
     gate = threading.Event()
 

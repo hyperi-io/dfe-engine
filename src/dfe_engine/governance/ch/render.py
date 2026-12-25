@@ -23,17 +23,17 @@ from typing import Any, Self
 from dfe_schemas.render import Renderer
 
 from dfe_engine.clickhouse.quoting import quote_identifier, quote_literal
-from dfe_engine.clickhouse.role_catalogue import TENANT_SETTING
+from dfe_engine.clickhouse.role_catalogue import tenant_setting
 
 from .models import (
-    HUNT_RULE_ROLE,
-    TENANT_ROLE,
-    TENANT_SYSTEM_GRANTS,
     ChServiceRole,
     ChTier,
+    hunt_rule_role,
     meta_projection,
     tenant_pin,
     tenant_policy_name,
+    tenant_role,
+    tenant_system_grants,
 )
 
 
@@ -180,7 +180,8 @@ def render_service_user(role_def: ChServiceRole, pw_hash: str) -> list[str]:
     return stmts
 
 
-_TENANT_PREDICATE = f"has(splitByChar(',', getSetting('{TENANT_SETTING}')), _org_id)"
+def _tenant_predicate() -> str:
+    return f"has(splitByChar(',', getSetting('{tenant_setting()}')), _org_id)"
 
 
 def render_tenant_axis(
@@ -206,15 +207,15 @@ def render_tenant_axis(
     table to default-deny. ``getSetting`` on a holder with NO pin throws, so a
     misconfigured grant fails closed and loudly rather than leaking.
     """
-    role = quote_identifier(TENANT_ROLE)
+    role = quote_identifier(tenant_role())
     stmts: list[str] = [f"CREATE ROLE IF NOT EXISTS {role}"]
     # Under select_from_system_db_requires_grant the system database is
     # deny-by-default, so the embedded HyperDX cannot build a field list without
     # these four. The server config alone would leave a tenant staring at an
     # empty source.
-    stmts.append(ReplacingGrant(role, list(TENANT_SYSTEM_GRANTS)))
+    stmts.append(ReplacingGrant(role, list(tenant_system_grants())))
     for db, table in tables:
-        stmts += _tenant_policy(db, table, using=_TENANT_PREDICATE, role=role)
+        stmts += _tenant_policy(db, table, using=_tenant_predicate(), role=role)
     for db, table in deny_tables or []:
         stmts += _tenant_policy(db, table, using="0", role=role)
     return stmts
@@ -239,10 +240,10 @@ def _tenant_policy(db: str, table: str, *, using: str, role: str) -> list[str]:
 
 def _rule_role_base() -> tuple[str, str]:
     """Create the rule role, then give it the tenant role every read it is granted relies on."""
-    role = quote_identifier(HUNT_RULE_ROLE)
+    role = quote_identifier(hunt_rule_role())
     return (
         f"CREATE ROLE IF NOT EXISTS {role}",
-        f"GRANT {quote_identifier(TENANT_ROLE)} TO {role}",
+        f"GRANT {quote_identifier(tenant_role())} TO {role}",
     )
 
 
@@ -255,7 +256,7 @@ def render_policy_drop(policy: str, db: str, table: str, *, closes_rule_read: bo
     drop = f"DROP ROW POLICY IF EXISTS {quote_identifier(policy)} ON {quote_identifier(db)}.{quote_identifier(table)}"
     if not closes_rule_read:
         return [drop]
-    revoke = f"REVOKE {_select_on(db, table)} FROM {quote_identifier(HUNT_RULE_ROLE)}"
+    revoke = f"REVOKE {_select_on(db, table)} FROM {quote_identifier(hunt_rule_role())}"
     return [revoke, FencedGrant(drop, after=(revoke,))]
 
 
@@ -264,7 +265,7 @@ def render_rule_reads(tables: Collection[tuple[str, str]]) -> list[str]:
 
     Runs after :func:`render_tenant_axis` has rendered the same tables' policies.
     """
-    role = quote_identifier(HUNT_RULE_ROLE)
+    role = quote_identifier(hunt_rule_role())
     base = _rule_role_base()
     return [
         *base,
@@ -274,7 +275,7 @@ def render_rule_reads(tables: Collection[tuple[str, str]]) -> list[str]:
                 after=(
                     *base,
                     *_tenant_policy(
-                        db, table, using=_TENANT_PREDICATE, role=quote_identifier(TENANT_ROLE)
+                        db, table, using=_tenant_predicate(), role=quote_identifier(tenant_role())
                     ),
                 ),
             )
@@ -315,7 +316,7 @@ def render_rule_role(
         fenced: Those holding a tenant policy before this run. They stay readable
             throughout. The rest open once their policy is in place.
     """
-    role = quote_identifier(HUNT_RULE_ROLE)
+    role = quote_identifier(hunt_rule_role())
     user = quote_identifier(runner.user())
     base = _rule_role_base()
     kept = [g for g in runner.grants if not _opens_more_than_a_rule_may_read(g, database)]
@@ -370,7 +371,7 @@ def render_pinned_user(
     roles = [tier_role, *(extra_roles or [])]
     pin = tenant_pin(org_ids) if org_ids else ""
     if pin:
-        roles.append(TENANT_ROLE)
+        roles.append(tenant_role())
     granted = ", ".join(quote_identifier(role) for role in roles)
     stmts = [
         f"CREATE USER IF NOT EXISTS {qu} IDENTIFIED WITH sha256_hash BY {quote_literal(pw_hash)}",
@@ -378,7 +379,7 @@ def render_pinned_user(
         f"GRANT {granted} TO {qu} WITH REPLACE OPTION",
     ]
     if pin:
-        stmts.append(f"ALTER USER {qu} SETTINGS {TENANT_SETTING} = {quote_literal(pin)} READONLY")
+        stmts.append(f"ALTER USER {qu} SETTINGS {tenant_setting()} = {quote_literal(pin)} READONLY")
     return stmts
 
 

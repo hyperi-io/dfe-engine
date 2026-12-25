@@ -149,7 +149,6 @@ class TestEnsureStorage:
 
 # functools caches that read nothing from the configured schema tree.
 _NOT_TREE_CACHES = {
-    "dfe_engine.clickhouse.role_catalogue.catalogue": "reads the pinned dfe-schemas wheel",
     "dfe_engine.appmgmt.operations._named_queries": "reads a file inside the package",
     "dfe_engine.auth.accounts._dummy_hash": "a password hash, no file",
     "dfe_engine.auth.oidc.adapters.entra._confidential_client": "MSAL clients",

@@ -33,7 +33,7 @@ from common.hunt_files import write_hunt, write_rule
 from dfe_engine.api.v1 import rulesV2
 from dfe_engine.clickhouse.all_sources import ALL_SOURCES, merge_columns, merge_table_ddl
 from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
-from dfe_engine.governance.ch.models import DEFAULT_SERVICE_ROLES, DEFAULT_TIERS
+from dfe_engine.governance.ch.models import default_service_roles, default_tiers
 from dfe_engine.governance.ch.reconciler import ChRbacReconciler, fence_tables
 from dfe_engine.hunts import hunt_output, rule_guard, rule_json_paths
 from dfe_engine.hunts.ch_coordinator import ChCoordinator
@@ -61,7 +61,7 @@ _S3 = "s3('http://127.0.0.1:9/bucket/key.csv', 'CSV', 'c String')"
 
 
 def _service_users() -> list[str]:
-    return [r.user() for r in DEFAULT_SERVICE_ROLES if r.mint_user or r.name == "hunt_runner"]
+    return [r.user() for r in default_service_roles() if r.mint_user or r.name == "hunt_runner"]
 
 
 @pytest.fixture
@@ -81,7 +81,7 @@ def runner_world(request, ch_client, ch_params, dfe_db, tmp_path):
 
     roles = [
         r.model_copy(update={"mint_user": True}) if r.name == "hunt_runner" else r
-        for r in DEFAULT_SERVICE_ROLES
+        for r in default_service_roles()
     ]
     store = build_secrets(SecretsSettings(provider="file", path=str(tmp_path / "secrets")))
     reconciler = ChRbacReconciler(
@@ -94,7 +94,7 @@ def runner_world(request, ch_client, ch_params, dfe_db, tmp_path):
     def reconcile():
         if getattr(request, "param", "") == "isolated":
             return reconciler.reconcile(
-                tiers=DEFAULT_TIERS, service_roles=roles, orgs=[], bindings=[]
+                tiers=default_tiers(), service_roles=roles, orgs=[], bindings=[]
             )
         return reconciler.reconcile_service_roles(roles)
 
@@ -460,7 +460,7 @@ def test_a_rule_loses_a_view_with_its_policy_when_the_runner_has_no_password(
 
     ch_client.command(f"CREATE OR REPLACE VIEW `{db}`.seen AS SELECT _uuid FROM `{db}`.main")
     ChRbacReconciler(ch_client, database=db).reconcile(
-        tiers=DEFAULT_TIERS, service_roles=DEFAULT_SERVICE_ROLES, orgs=[], bindings=[]
+        tiers=default_tiers(), service_roles=default_service_roles(), orgs=[], bindings=[]
     )
 
     with pytest.raises(DatabaseError, match="ACCESS_DENIED"):
