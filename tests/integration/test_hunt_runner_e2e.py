@@ -193,7 +193,7 @@ def test_a_rule_as_long_as_a_save_allows_runs(ch_client, dfe_db, tmp_path):
     """A rule from a pasted list of addresses reaches ClickHouse inside its query size limit."""
     hunt = f"long_{uuid.uuid4().hex[:8]}"
     org = f"org-{uuid.uuid4().hex[:8]}"
-    held = "_org_id IN ('"
+    held = "_raw IN ('"
     where = f"{held}{org}', '" + "x" * (MAX_WHERE_BYTES - len(held) - len(org) - 6) + "')"
     assert len(where) == MAX_WHERE_BYTES
     write_rule(tmp_path / "rules", f"{hunt}_rule", where)
@@ -201,8 +201,8 @@ def test_a_rule_as_long_as_a_save_allows_runs(ch_client, dfe_db, tmp_path):
     specs = load_specs(tmp_path / "hunts", rules_dir=tmp_path / "rules")
     now = current_fire(hunt, 60, int(time.time())) + 1
     ch_client.command(
-        f"INSERT INTO `{dfe_db}`.`main` (_timestamp_load, _timestamp, _org_id) "
-        f"SELECT toDateTime64({now} - 2, 3), toDateTime64({now} - 2, 3), '{org}'"
+        f"INSERT INTO `{dfe_db}`.`main` (_timestamp_load, _timestamp, _org_id, _raw) "
+        f"SELECT toDateTime64({now} - 2, 3), toDateTime64({now} - 2, 3), '{org}', '{org}'"
     )
     coord = _coord(ch_client, dfe_db)
     coord.ensure_schema()

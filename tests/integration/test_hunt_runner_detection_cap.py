@@ -13,7 +13,7 @@ scalo's own metrics manager. So what is asserted is what a deployment would see:
 the detection rows, the one summary row with the true match count, the watermark,
 the run record the Hunts page reads, and the two counters.
 
-The flood rule reads a ``_json`` path as well as ``_org_id``, because the summary
+The flood rule reads a ``_json`` path, because the summary
 count runs the rule's WHERE again and a summary expression named ``_json`` would
 shadow the source column there.
 """
