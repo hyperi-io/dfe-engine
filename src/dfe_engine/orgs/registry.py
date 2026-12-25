@@ -32,7 +32,12 @@ from typing import TYPE_CHECKING
 
 from scalo.logger import logger
 
-from dfe_engine.orgs.ingest_credentials import IngestCredential, IngestCredentialRegistry
+from dfe_engine.orgs.ingest_credentials import (
+    SYNTHETIC_DATA_CREDENTIAL,
+    IngestCredential,
+    IngestCredentialRegistry,
+    IngestListener,
+)
 from dfe_engine.orgs.models import (
     ORG_NAME_PATTERN,
     UNASSIGNED_ORG_ID,
@@ -41,6 +46,7 @@ from dfe_engine.orgs.models import (
     Org,
 )
 from dfe_engine.orgs.tenant_scope import colliding_org, collision_refusal
+from dfe_engine.orgs.token_listeners import TokenListenerStore
 from dfe_engine.yaml_utils import contained_yaml_file, yaml_dump, yaml_load_cached
 
 if TYPE_CHECKING:
@@ -54,6 +60,10 @@ class OrgBoundError(ValueError):
 
 class OrgExistsError(ValueError):
     """An org with the name a create names is already stored."""
+
+
+class OrgChangedError(ValueError):
+    """The stored org moved while a write was waiting on the closed-listener list."""
 
 
 class OrgRegistry:
@@ -73,8 +83,14 @@ class OrgRegistry:
         self._listeners: list[Callable[[], None]] = []
         self._removal_listeners: list[Callable[[IngestCredential], None]] = []
         self.ingest_credentials = IngestCredentialRegistry(
-            self._dir / "ingest-credentials", self._changed, self._credential_removed
+            self._dir / "ingest-credentials",
+            self._changed,
+            self._credential_removed,
+            self._credential_listing,
+            self._credential_unlisting,
         )
+        # The listeners that need a token. The app gives it the deploy repo.
+        self.token_listeners = TokenListenerStore(config_dir=self._dir.parent, crud=None)
         # Where your org is named. None leaves the registry with no org of its own.
         self.home: HomeOrgStore | None = None
 
@@ -117,6 +133,51 @@ class OrgRegistry:
                     ingest_id=credential.name,
                     error=str(exc),
                 )
+
+    def _credential_listing(
+        self, credential: IngestCredential, added: frozenset[IngestListener]
+    ) -> frozenset[IngestListener]:
+        """Close the listeners a write *added* to *credential*, the engine's own closing none."""
+        if credential.name == SYNTHETIC_DATA_CREDENTIAL or not added:
+            return frozenset()
+        return self.token_listeners.require(added)
+
+    def _credential_unlisting(
+        self, credential: IngestCredential, listeners: frozenset[IngestListener]
+    ) -> None:
+        """Close *listeners* before *credential* stops listing them, where the receiver accepts it."""
+        if credential.name == SYNTHETIC_DATA_CREDENTIAL:
+            return
+        org = self.get(credential.org)
+        if org is not None and org.enabled:
+            self.token_listeners.hold(listeners)
+
+    def hold_listeners(
+        self, name: str, *, held: frozenset[IngestListener] = frozenset()
+    ) -> frozenset[IngestListener]:
+        """Close every listener org *name*'s credentials list, before it is disabled or deleted.
+
+        Args:
+            name: The org.
+            held: Listeners the caller has confirmed, which are not asked for again.
+
+        Returns:
+            Every listener now confirmed, *held* included.
+
+        Raises:
+            ListenersNotStoredError: The list could not be shown to hold the rest.
+        """
+        org = self.get(name)
+        if org is None or not org.enabled:
+            return held
+        listed = frozenset(
+            listener
+            for credential in self.ingest_credentials.owned_by(name)
+            if credential.name != SYNTHETIC_DATA_CREDENTIAL
+            for listener in credential.listeners
+        )
+        self.token_listeners.hold(listed - held)
+        return held | listed
 
     def create(
         self,
@@ -190,13 +251,16 @@ class OrgRegistry:
         """
         return [self._read(p) for p in sorted(self._dir.glob("*.yaml"))]
 
-    def update(self, name: str, **fields: object) -> Org:
+    def update(
+        self, name: str, *, held: frozenset[IngestListener] = frozenset(), **fields: object
+    ) -> Org:
         """Update mutable fields on an existing org.
 
         Permitted fields: ``display_name``, ``org_ids``, ``enabled``.
 
         Args:
             name: Org to update.
+            held: For a disable, the listeners the caller has confirmed closed.
             **fields: Fields to update.
 
         Returns:
@@ -205,6 +269,8 @@ class OrgRegistry:
         Raises:
             KeyError: If no org with *name* exists.
             HomeOrgError: If the update would disable your org.
+            ListenersNotStoredError: If a disable's listeners could not be closed first.
+            OrgChangedError: If the org moved while a disable was closing them.
             ValueError: If the update's tenant ids collide with another org's
                 name or tenant ids, or one does not match ``TENANT_ID_PATTERN``.
         """
@@ -212,7 +278,7 @@ class OrgRegistry:
         if not path.exists():
             raise KeyError(name)
 
-        org = self._read(path)
+        org = before = self._read(path)
         self.refuse_home_update(after=org.model_copy(update=fields))
 
         new_org_ids = fields.get("org_ids")
@@ -233,28 +299,35 @@ class OrgRegistry:
 
         update_dict["updated_at"] = _now()
         org = Org.model_validate({**org.model_dump(), **update_dict})
+        if not org.enabled:
+            self.hold_listeners(name, held=held)
+            if self.get(name) != before:
+                raise OrgChangedError(f"Org '{name}' changed")
         self._write(path, org)
         self._changed(name)
         return org
 
-    def delete(self, name: str) -> None:
+    def delete(self, name: str, *, held: frozenset[IngestListener] = frozenset()) -> None:
         """Remove an org, and the ingest credentials it owns with it.
 
         Args:
             name: Org to delete.
+            held: Listeners the caller has confirmed closed.
 
         Raises:
             KeyError: If no org with *name* exists.
             HomeOrgError: If *name* is your org.
             OrgBoundError: If another org's ingest credential binds *name*.
+            ListenersNotStoredError: If its listeners could not be closed first.
         """
         self.refuse_home_delete(name=name)
         path = self._path(name)
         if not path.exists():
             raise KeyError(name)
         refuse_bound_delete(name, self.ingest_credentials)
+        self.hold_listeners(name, held=held)
         for credential in self.ingest_credentials.owned_by(name):
-            self.ingest_credentials.delete(credential.name)
+            self.ingest_credentials.delete(credential.name, hold=False)
         path.unlink()
         self._changed(name)
 

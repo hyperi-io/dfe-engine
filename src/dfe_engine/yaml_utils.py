@@ -24,7 +24,7 @@ import os
 import tempfile
 import threading
 from collections import OrderedDict
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from io import StringIO
@@ -394,6 +394,20 @@ def yaml_dump(data: Any, dest: str | Path) -> None:
         YamlWriteError: The data did not dump, or its YAML does not read back as it.
             The destination keeps its old content.
     """
+    with yaml_staged(data, dest) as place:
+        place()
+
+
+@contextmanager
+def yaml_staged(data: Any, dest: str | Path) -> Generator[Callable[[], None]]:
+    """Write *data* beside *dest*, and yield the call that moves it into place.
+
+    A block that does not make that call leaves *dest* as it was.
+
+    Raises:
+        YamlWriteError: As :func:`yaml_dump`.
+        OSError: The disk refused the write, before the block runs.
+    """
     path = Path(dest)
     target = str(path)
     text = _verified_text(data, target)
@@ -404,15 +418,18 @@ def yaml_dump(data: Any, dest: str | Path) -> None:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_name, path)
-    except BaseException:
-        # Never leave a stray temp file behind on failure.
+
+        def place() -> None:
+            os.replace(tmp_name, path)
+            write_health().written(target)
+
+        yield place
+    finally:
+        # Never leave a stray temp file behind. A placed one is already gone.
         try:
             os.unlink(tmp_name)
         except OSError:
             pass
-        raise
-    write_health().written(target)
 
 
 def yaml_dump_string(data: Any, *, target: str | None = None) -> str:

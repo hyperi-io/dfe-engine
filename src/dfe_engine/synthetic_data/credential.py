@@ -28,11 +28,11 @@ from dfe_engine.orgs.ingest_credentials import (
 )
 from dfe_engine.orgs.ingest_tokens import (
     BEARER_REFRESH_SECONDS,
-    credential_secret_path,
     drop_token,
     mint_token,
     new_token_id,
     store_token,
+    stored_token,
 )
 
 if TYPE_CHECKING:
@@ -57,7 +57,7 @@ def _held(*, org: str, registry: OrgRegistry, secrets: DfeSecrets) -> StreamCred
     stored = registry.ingest_credentials.get(SYNTHETIC_DATA_CREDENTIAL)
     if (stored is None) or (stored.content() != _wanted(org=org).content()):
         return None
-    token = secrets.get_or_none(credential_secret_path(credential=stored))
+    token = stored_token(credential=stored, secrets=secrets)
     if token is None:
         return None
     return StreamCredential(
