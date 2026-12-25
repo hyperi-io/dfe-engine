@@ -23,7 +23,7 @@ The repository layout:
 
 ## Commit conventions
 
-The subject is `type(scope): summary`, ASCII, 50 characters at most, imperative. The type is a gitops-operational type, never a release type: `cfg` (a config or helm-var change), `hunt`, `rbac`, `action` (a defined-action invocation), `ops` (restart, scale, rollback), `schema`, `seed` or `lifecycle` (a service set running, paused or stopped). The scope is the resource, for example `cfg(receiver-default-values)`, `hunt(bruteforce)` or `action(receiver-surge)`. When the subject would overrun, the summary is cut first, and the scope is cut too when the type and scope alone pass 50 characters.
+The subject is `type(scope): summary`, ASCII, 50 characters at most, imperative. The type is a gitops-operational type, never a release type: `cfg` (a config or helm-var change), `hunt`, `rule`, `rbac`, `action` (a defined-action invocation), `ops` (restart, scale, rollback), `schema`, `seed` or `lifecycle` (a service set running, paused or stopped). The scope is the resource, for example `cfg(receiver-default-values)`, `hunt(bruteforce)` or `action(receiver-surge)`. When the subject would overrun, the summary is cut first, and the scope is cut too when the type and scope alone pass 50 characters.
 
 The engine writes no prose body. The audit trailers follow the subject, and `[skip ci]` closes the message of a commit made straight to `main`, because the deploy repo's release workflow runs on every push to `main`. A review branch's commit leaves it out, because GitHub skips the checks of a PR whose head commit has it. One logical change is one commit, so a defined action that touches N vars is one commit. A helm-var write reads:
 

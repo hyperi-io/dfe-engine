@@ -809,7 +809,8 @@ class BulkActionResponse(ReviewFields):
         default_factory=list,
         description=(
             "Sources whose write went to a review branch: main still carries them as "
-            "they were, so nothing else was done for them"
+            "they were, so nothing else was done for them. For a deploy, the sources "
+            "whose task sends its record to review, and the task's result names the branch"
         ),
     )
     failed: list[dict[str, str]] = Field(
@@ -3825,7 +3826,9 @@ async def bulk_action(
 
     if body.action == "deploy":
         response.status_code = 202
-        return _submit_bulk_deploys(body, user, registry, settings, request)
+        submitted = _submit_bulk_deploys(body, user, registry, settings, request)
+        set_review_headers(response, review_required=submitted.review_required, pr_url=None)
+        return submitted
 
     routing = ReviewRouting()
     succeeded, failed, deleted, held = await run_blocking(
@@ -3877,6 +3880,7 @@ def _submit_bulk_deploys(
     manager = request.app.state.task_manager
     deployments: list[BulkDeployTask] = []
     failed: list[dict[str, str]] = []
+    awaiting_review: list[str] = []
 
     for item in body.sources:
         if not registry.source_exists(item.source):
@@ -3909,6 +3913,11 @@ def _submit_bulk_deploys(
                     }
                 )
                 continue
+
+        # A source this can't resolve fails in its own task, which reports why.
+        with contextlib.suppress(ProblemError):
+            if not body.dry_run and _held_version(registry, item.source, item.version):
+                awaiting_review.append(item.source)
 
         info = manager.submit(
             _SOURCE_DEPLOY_TASK_KIND,
@@ -3943,7 +3952,9 @@ def _submit_bulk_deploys(
         )
     return BulkActionResponse(
         action="deploy",
-        succeeded=[entry.source for entry in deployments],
+        review_required=bool(awaiting_review),
+        succeeded=[e.source for e in deployments if e.source not in awaiting_review],
+        awaiting_review=awaiting_review,
         failed=failed,
         deployments=deployments,
     )
