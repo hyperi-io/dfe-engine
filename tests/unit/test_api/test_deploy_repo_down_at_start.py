@@ -16,6 +16,8 @@ from pathlib import Path
 import pytest
 from dulwich import porcelain
 from dulwich.object_store import tree_lookup_path
+from dulwich.objects import Commit
+from dulwich.refs import Ref
 from fastapi.testclient import TestClient
 
 from dfe_engine.api.app import create_app
@@ -52,7 +54,9 @@ def _wait_for_pushed(remote: Path, path: str) -> bool:
     deadline = time.monotonic() + _WITHIN_SECONDS
     while time.monotonic() < deadline:
         with porcelain.open_repo_closing(str(remote)) as repo:
-            tree = repo[repo.refs[b"refs/heads/master"]].tree
+            commit = repo[repo.refs[Ref(b"refs/heads/master")]]
+            assert isinstance(commit, Commit)
+            tree = commit.tree
             try:
                 tree_lookup_path(repo.get_object, tree, path.encode())
                 return True
