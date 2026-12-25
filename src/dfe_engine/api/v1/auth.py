@@ -606,7 +606,8 @@ def retire_bootstrap_admin(
     admin-role account of its own -- ``retire_admin_available`` on the setup status
     is the same predicate. Returns the setup status, which now
     reports ``admin_retired``. Reversal is not an API: remove ``admin_retired``
-    from ``governance/settings/auth.yaml`` in the deploy repo and restart.
+    from ``governance/settings/auth.yaml`` in the deploy repo and restart. Then enable
+    the account as another admin, and merge the review if that opens one.
     """
     from dfe_engine.state_machines.setup import (
         SETUP_MACHINE,

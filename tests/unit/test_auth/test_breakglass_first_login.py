@@ -649,7 +649,9 @@ class TestBreakGlassHash:
             crud.repo.publish({_AUTH_YAML: content}, "edit")
 
         assert breakglass.is_enabled(crud) is (reads is True)
-        assert admin_retirement.is_retired(crud) is (reads is not False)
+        # A blank admin_retired reads as left out.
+        blank = written in ("", "null")
+        assert admin_retirement.is_retired(crud) is (reads is not False and not blank)
         assert breakglass.stored_hash(crud) == "a"
 
     def test_a_break_glass_section_that_is_no_mapping_turns_the_account_off(self, crud):
@@ -659,19 +661,31 @@ class TestBreakGlassHash:
         assert breakglass.is_enabled(crud) is False
         assert admin_retirement.is_retired(crud) is False
 
-    def test_an_unknown_value_is_logged_once_under_its_key_alone(self, crud, audit_events):
-        auth_settings._note_unknown.cache_clear()
-        crud.repo.publish({_AUTH_YAML: "breakglass:\n  enabled: sesame\n"}, "edit")
+    @pytest.mark.parametrize(
+        ("content", "field", "named", "enabled"),
+        [
+            ("breakglass:\n  enabled: sesame\n", "key", "breakglass.enabled", False),
+            ("breakglass.enabled: sesame\n", "keys", "breakglass.enabled", True),
+            ("Breakglass:\n  enabled: sesame\n", "keys", "Breakglass", True),
+            ("breakglass:\n  Enabled: sesame\n", "keys", "breakglass.Enabled", True),
+            ("breakglass:\nenabled: sesame\n1: sesame\n", "keys", "1, enabled", True),
+        ],
+    )
+    def test_an_unknown_value_or_key_is_logged_once_and_never_the_value(
+        self, crud, audit_events, content, field, named, enabled
+    ):
+        auth_settings._warn_once.cache_clear()
+        crud.repo.publish({_AUTH_YAML: content}, "edit")
 
         for _ in range(2):
-            assert breakglass.is_enabled(crud) is False
+            assert breakglass.is_enabled(crud) is enabled
 
-        keys = [event["key"] for event in audit_events if "does not take" in event["event"]]
-        assert keys == ["breakglass.enabled"]
+        assert [event[field] for event in audit_events if field in event] == [named]
         assert "sesame" not in str(audit_events)
 
-    def test_a_retirement_is_refused_beside_settings_that_do_not_load(self, crud):
-        crud.repo.publish({_AUTH_YAML: _DOES_NOT_LOAD}, "edit")
+    @pytest.mark.parametrize("content", [_DOES_NOT_LOAD, 'note: "a\\x85b"\n'])
+    def test_a_retirement_is_refused_beside_settings_that_cannot_take_it(self, crud, content):
+        crud.repo.publish({_AUTH_YAML: content}, "edit")
         before = crud.head_revision()
 
         with pytest.raises(auth_settings.AuthSettingsError, match=_AUTH_YAML):

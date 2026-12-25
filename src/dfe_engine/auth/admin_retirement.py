@@ -22,9 +22,10 @@ rebuild the same way: with it set, boot skips the admin seed, the account stays
 disabled, and the injected password may be deleted. The break-glass account is
 the recovery path from then on.
 
-Reversal is deliberately not an API: remove ``admin_retired`` from
-``governance/settings/auth.yaml`` in the deploy repo and restart, and the engine
-seeds the admin again from the store.
+Reversal is deliberately not an API. Remove ``admin_retired`` from
+``governance/settings/auth.yaml`` in the deploy repo and restart. The account stays
+disabled until another admin enables it, and where that change opens a review, until
+the review merges.
 """
 
 from typing import TYPE_CHECKING

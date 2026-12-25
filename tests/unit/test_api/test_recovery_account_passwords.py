@@ -510,6 +510,8 @@ class TestAReviewDeploymentRestarts:
             ("a: 1\nb: [x\n", "line 3 is not valid"),
             ("- a\n", "it is not a mapping"),
             ("breakglass: off\n", "the value of breakglass is not a mapping"),
+            ('note: "a\\x85b"\n', "the entry 'note' can't be written back"),
+            ('ok: 1\n"a\\x85b": 1\n', "the entry 'a\\x85b' can't be written back"),
         ],
     )
     def test_a_reset_is_refused_whole_beside_settings_that_cannot_take_it(

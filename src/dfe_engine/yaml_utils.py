@@ -324,11 +324,20 @@ def _refusal(reason: FailureReason, target: str | None, error: str) -> YamlWrite
     return YamlWriteError(reason, target, error)
 
 
-def _verified_text(data: Any, target: str | None) -> str:
-    """*data* as YAML text that reads back as *data* and encodes as UTF-8.
+class _UnkeptError(Exception):
+    """Data that YAML does not give back, and the write step that shows it."""
+
+    def __init__(self, reason: FailureReason, error: str) -> None:
+        super().__init__(error)
+        self.reason: FailureReason = reason
+        self.error = error
+
+
+def _round_trip(data: Any) -> tuple[str, bytes, Any]:
+    """*data* as YAML text that reads back as *data*, its UTF-8 form, and what it reads back as.
 
     Raises:
-        YamlWriteError: The dump raised, or its text does not read back as *data*.
+        _UnkeptError: The dump raised, or its text does not read back as *data*.
     """
     stream = StringIO()
     try:
@@ -339,15 +348,37 @@ def _verified_text(data: Any, target: str | None) -> str:
         if not isinstance(exc, Exception):
             raise
         # The type only: an exception message can quote the data, and some of it is secret.
-        raise _refusal("dump", target, type(exc).__name__) from exc
+        raise _UnkeptError("dump", type(exc).__name__) from exc
     text = stream.getvalue()
     try:
         raw = text.encode("utf-8")
         read = yaml_load_string(text)
     except (YAMLError, UnicodeEncodeError, RecursionError) as exc:
-        raise _refusal("verify", target, type(exc).__name__) from exc
+        raise _UnkeptError("verify", type(exc).__name__) from exc
     if not same_data(data, read):
-        raise _refusal("verify", target, "does not read back as the data")
+        raise _UnkeptError("verify", "does not read back as the data")
+    return text, raw, read
+
+
+def yaml_keeps(data: Any) -> bool:
+    """Whether a YAML write of *data* would go through, asked without counting a refusal."""
+    try:
+        _round_trip(data)
+    except _UnkeptError:
+        return False
+    return True
+
+
+def _verified_text(data: Any, target: str | None) -> str:
+    """*data* as YAML text that reads back as *data* and encodes as UTF-8.
+
+    Raises:
+        YamlWriteError: The dump raised, or its text does not read back as *data*.
+    """
+    try:
+        text, raw, read = _round_trip(data)
+    except _UnkeptError as exc:
+        raise _refusal(exc.reason, target, exc.error) from exc.__cause__
     if (parses := _scoped_parses.get()) is not None:
         parses[raw] = read  # Nothing else holds it, and every hit is copied.
     return text
@@ -389,15 +420,9 @@ def check_yaml_keeps(text: str) -> str:
     Raises:
         ValueError: *text* is not such a text.
     """
-    data, stream = {"text": text}, StringIO()
-    try:
-        text.encode("utf-8")
-        _rt().dump(data, stream)
-        kept = yaml_load_string(stream.getvalue()) == data
-    except Exception:
-        _local.rt = None  # As in _verified_text: a failed dump leaves the document open.
-        kept = False
-    if not kept:
+    # YAML escapes a lone surrogate and gives it back, but it has no UTF-8 form for an answer.
+    has_utf8 = not any("\ud800" <= char <= "\udfff" for char in text)
+    if not (has_utf8 and yaml_keeps({"text": text})):
         raise ValueError("must not contain a character that can't be stored, such as U+0085")
     return text
 

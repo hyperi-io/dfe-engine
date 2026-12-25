@@ -15,9 +15,9 @@ from typing import TYPE_CHECKING, Any
 
 from scalo.logger import logger
 
-from dfe_engine.auth.password_reviews import note_unreadable
+from dfe_engine.auth.password_reviews import PASSWORD_STATE, note_unreadable
 from dfe_engine.gitcrud.engine import ResourceNotFoundError
-from dfe_engine.yaml_utils import yaml_fault, yaml_load_string
+from dfe_engine.yaml_utils import yaml_fault, yaml_keeps, yaml_load_string
 
 if TYPE_CHECKING:
     from dfe_engine.gitcrud.engine import GitCrud
@@ -30,6 +30,9 @@ _SWITCH_WORDS = {
     **dict.fromkeys(("true", "yes", "on", "1"), True),
     **dict.fromkeys(("false", "no", "off", "0"), False),
 }
+_KEYS = {"breakglass", "admin_retired"}
+_BREAKGLASS_KEYS = {"enabled", *PASSWORD_STATE}
+_MOST_KEYS_LOGGED = 10
 
 
 class AuthSettingsError(RuntimeError):
@@ -52,17 +55,27 @@ class RecoverySettings:
 
 
 @lru_cache(maxsize=16)
-def _note_unknown(key: str, reads_as: str) -> None:
-    """Log a setting whose value isn't one it takes, once for each key."""
-    logger.warning("An auth setting has a value it does not take", key=key, reads_as=reads_as)
+def _warn_once(event: str, **fields: str) -> None:
+    logger.warning(event, **fields)
 
 
-def _switch(settings: dict[str, Any], key: str, *, default: bool, strict: bool, name: str) -> bool:
-    """The switch *key*, or *strict* when its value isn't one it takes."""
-    value = settings.get(key, default)
+def _warn_unknown_value(key: str, reads_as: str) -> None:
+    _warn_once("An auth setting has a value it does not take", key=key, reads_as=reads_as)
+
+
+def _warn_unknown_keys(doc: dict[Any, Any], section: dict[Any, Any]) -> None:
+    unknown = sorted(str(key) for key in doc.keys() - _KEYS)
+    unknown += sorted(f"breakglass.{key}" for key in section.keys() - _BREAKGLASS_KEYS)
+    if unknown:
+        keys = ", ".join(unknown[:_MOST_KEYS_LOGGED])
+        _warn_once("The auth settings have keys the engine does not know and ignores", keys=keys)
+
+
+def _switch(value: Any, *, strict: bool, name: str) -> bool:
+    """The switch *value* sets, or *strict* when it isn't one the switch takes."""
     known = _SWITCH_WORDS.get(str(value).lower()) if isinstance(value, int | str) else None
     if known is None:
-        _note_unknown(name, str(strict).lower())
+        _warn_unknown_value(name, str(strict).lower())
         return strict
     return known
 
@@ -79,16 +92,18 @@ def _parsed(doc: Any) -> RecoverySettings:
     section = doc.get("breakglass")
     section = {} if section is None else section
     if not isinstance(section, dict):
-        _note_unknown("breakglass", "enabled: false")
+        _warn_unknown_value("breakglass", "enabled: false")
         section = {"enabled": False}
+    _warn_unknown_keys(doc, section)
+    retired = doc.get("admin_retired")
     digest = section.get("password_hash", "")
     return RecoverySettings(
         breakglass_enabled=_switch(
-            section, "enabled", default=True, strict=False, name="breakglass.enabled"
+            section.get("enabled", True), strict=False, name="breakglass.enabled"
         ),
         breakglass_hash=digest if isinstance(digest, str) else "",
         admin_retired=_switch(
-            doc, "admin_retired", default=False, strict=True, name="admin_retired"
+            False if retired is None else retired, strict=True, name="admin_retired"
         ),
     )
 
@@ -127,10 +142,10 @@ def path(crud: GitCrud) -> str:
 
 
 def check_writable(crud: GitCrud) -> None:
-    """Refuse a write to the settings file while it doesn't load, asked before anything else is written.
+    """Refuse a write to the settings file that couldn't keep what it has, asked before anything else is written.
 
     Raises:
-        AuthSettingsError: The file doesn't load, or a break-glass setting would replace what it has.
+        AuthSettingsError: The file doesn't load or can't be written back, or ``breakglass`` isn't a mapping.
     """
     fault = ""
     try:
@@ -146,6 +161,13 @@ def check_writable(crud: GitCrud) -> None:
             fault = "it is not a mapping"
         elif not isinstance(doc.get("breakglass"), dict | None):
             fault = "the value of breakglass is not a mapping"
+        elif not yaml_keeps(doc):
+            lost = [key for key, value in doc.items() if not yaml_keeps({key: value})]
+            fault = (
+                f"the entry {lost[0]!a} can't be written back"
+                if lost
+                else "it can't be written back"
+            )
     if fault:
         raise AuthSettingsError(f"{path(crud)} in the deploy repo can't be changed: {fault}")
 
