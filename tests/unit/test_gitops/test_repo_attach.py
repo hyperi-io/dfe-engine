@@ -16,6 +16,7 @@ import pytest
 from dulwich import porcelain
 
 from dfe_engine.gitcrud.attach import until_done
+from dfe_engine.gitcrud.engine import GitCrud
 from dfe_engine.gitops.repo import GitopsRemoteError, GitopsRepo, GitopsUnavailableError
 from tests.support.deploy_remote import seeded_remote
 
@@ -59,6 +60,34 @@ def test_a_clone_left_half_made_by_a_killed_process_is_made_again(
     assert repo.attached
     assert (repo.path / "README").read_text(encoding="utf-8") == "seed\n"
     assert not staging.exists()
+
+
+@pytest.mark.parametrize(
+    ("remote_holds", "attached", "tree"),
+    [
+        ("a commit", True, ["README"]),
+        ("nothing", True, []),
+        ("unreachable", False, []),
+    ],
+    ids=["half-clone", "empty-deploy-repo", "remote-down"],
+)
+def test_a_clone_with_no_commit_is_judged_by_its_remote(
+    tmp_path: Path, remote_holds: str, attached: bool, tree: list[str]
+) -> None:
+    remote = tmp_path / "remote.git"
+    if remote_holds == "a commit":
+        seeded_remote(tmp_path)
+    elif remote_holds == "nothing":
+        remote.mkdir()
+        porcelain.init(str(remote), bare=True)
+    repo = _repo(tmp_path, str(remote))
+    repo.path.mkdir()
+    porcelain.init(str(repo.path))
+
+    GitCrud(repo, wait_for_clone=True)
+
+    assert repo.attached is attached
+    assert sorted(p.name for p in repo.path.iterdir() if p.name != ".git") == tree
 
 
 def test_two_clones_at_once_leave_one_whole_tree(tmp_path: Path) -> None:

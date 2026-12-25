@@ -10,8 +10,10 @@
 The forge is a path with no repo at it, and then a real bare repo at that path.
 """
 
+import threading
 import time
 from collections.abc import Callable, Generator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
@@ -225,6 +227,36 @@ def test_the_attach_does_what_start_does(tmp_path: Path):
     assert attached
     assert retention.json()["stored"] == 7, retention.text
     assert len(groups) == 2, groups
+
+
+def test_a_write_that_meets_the_attach_waits_for_it_to_finish(tmp_path: Path):
+    taking_up, may_finish = threading.Event(), threading.Event()
+
+    def pause() -> None:
+        # The attach creates the seeded org, so this runs part way through it.
+        taking_up.set()
+        may_finish.wait(_WITHIN_SECONDS)
+
+    with _engine(tmp_path, seed_orgs=("acme",)) as (client, headers):
+        state = cast("FastAPI", client.app).state
+        state.org_registry.on_change(pause)
+        remote = _bring_the_forge_up(tmp_path)
+        assert taking_up.wait(_WITHIN_SECONDS)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            write = pool.submit(client.post, "/api/v1/sources", headers=headers, json=_SOURCE)
+            try:
+                queued = _eventually(lambda: state.write_turn.statistics().tasks_waiting > 0)
+                answered_early = write.done()
+            finally:
+                may_finish.set()
+            written = write.result()
+        pushed = _eventually(lambda: _on_master(remote, _STORED_AT))
+
+    assert queued
+    assert not answered_early
+    assert written.status_code == 201, written.text
+    assert pushed
 
 
 def test_a_step_that_fails_at_attach_keeps_503_until_it_can_run(tmp_path: Path):

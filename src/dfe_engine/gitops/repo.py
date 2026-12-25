@@ -1020,12 +1020,14 @@ class GitopsRepo:
             OSError: The clone already there cannot be opened.
         """
         with self._write_lock, self._lock:
-            if (self._path / ".git").exists():
+            cloned = (self._path / ".git").exists()
+            if cloned:
                 self._require_openable()
+            if self._repo_url and (not cloned or self._is_half_clone()):
+                self._clone_into_place()
+            elif cloned:
                 # Credentials an older clone stored are taken out.
                 self._scrub_remote()
-            elif self._repo_url:
-                self._clone_into_place()
             else:
                 self._path.mkdir(parents=True, exist_ok=True)
                 porcelain.init(str(self._path))
@@ -1041,6 +1043,24 @@ class GitopsRepo:
             repo.get_config()
             repo.refs.read_ref(HEADREF)
 
+    def _is_half_clone(self) -> bool:
+        """Whether HEAD names no commit while the tracked branch on the remote has one.
+
+        An empty deploy repo has no commit on either side, so it is a whole clone.
+
+        Raises:
+            GitopsRemoteError: HEAD names no commit and the remote cannot be asked.
+        """
+        from dulwich.refs import HEADREF
+        from dulwich.repo import Repo
+
+        with Repo(str(self._path)) as repo:
+            if HEADREF in repo.refs:
+                _chain, commit = repo.refs.follow(HEADREF)
+                if commit is not None:
+                    return False
+        return self.remote_head() is not None
+
     def _clone_into_place(self) -> None:
         """Clone beside the tree, then move it in with ``.git`` last.
 
@@ -1055,7 +1075,11 @@ class GitopsRepo:
         try:
             self._remote_op(lambda errstream: self._clone(errstream, staging))
             self._scrub_remote(staging)
-            for entry in sorted(staging.iterdir(), key=lambda e: e.name == ".git"):
+            entries = sorted(staging.iterdir(), key=lambda e: e.name == ".git")
+            # A half clone's .git goes in one rename, so a kill never leaves part of one.
+            if (self._path / ".git").exists():
+                (self._path / ".git").rename(staging / ".git-replaced")
+            for entry in entries:
                 target = self._path / entry.name
                 if target.is_dir() and not target.is_symlink():
                     shutil.rmtree(target)
