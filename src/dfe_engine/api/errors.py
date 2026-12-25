@@ -93,9 +93,6 @@ LISTENERS_NOT_STORED_MESSAGE = (
 LISTENERS_UNREADABLE_MESSAGE = (
     "The closed-listener list cannot be read, so fix governance/settings/ingest_listeners.yaml"
 )
-NO_DEPLOY_REPO_MESSAGE = (
-    "The engine started without its deploy repo and needs a restart once the repo is reachable"
-)
 LIST_WRITE_REFUSED_MESSAGE = (
     "The deploy repo refused the write of governance/settings/ingest_listeners.yaml"
 )
@@ -115,7 +112,6 @@ def listener_list_failure(exc: BaseException | None) -> tuple[str, int | None]:
     from dfe_engine.orgs.token_listeners import (
         ListNotReadError,
         ListWriteRefusedError,
-        NoDeployRepoError,
         UnreadableListenersError,
     )
 
@@ -123,8 +119,6 @@ def listener_list_failure(exc: BaseException | None) -> tuple[str, int | None]:
         return "The closed-listener list could not be read, so send the request again", 1
     if isinstance(exc, UnreadableListenersError | YAMLError):
         return LISTENERS_UNREADABLE_MESSAGE, None
-    if isinstance(exc, NoDeployRepoError):
-        return NO_DEPLOY_REPO_MESSAGE, None
     if isinstance(exc, ListWriteRefusedError):
         exc = exc.__cause__
     if isinstance(exc, GitopsRefusedError):
@@ -335,7 +329,6 @@ def install_exception_handlers(app: FastAPI) -> None:
     from dfe_engine.orgs.token_listeners import (
         ListenersNotStoredError,
         ListWriteRefusedError,
-        NoDeployRepoError,
     )
     from dfe_engine.secrets import SecretNameHeldError
 
@@ -425,11 +418,6 @@ def install_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(ListWriteRefusedError)
     async def list_write_refused(request: Request, exc: ListWriteRefusedError):
-        error = listeners_problem(exc, route=route_template(request.scope))
-        return problem_response(error.problem, error.headers)
-
-    @app.exception_handler(NoDeployRepoError)
-    async def no_deploy_repo(request: Request, exc: NoDeployRepoError):
         error = listeners_problem(exc, route=route_template(request.scope))
         return problem_response(error.problem, error.headers)
 

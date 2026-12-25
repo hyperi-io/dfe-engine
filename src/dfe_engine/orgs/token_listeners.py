@@ -58,26 +58,14 @@ class ListWriteRefusedError(RuntimeError):
     """The write of the list failed for a reason a retry does not clear."""
 
 
-class NoDeployRepoError(RuntimeError):
-    """Gitops is on and this engine started without a clone, so the list is out of reach."""
-
-
 class TokenListenerStore:
-    """The listeners that need a token, in the deploy repo or the config directory.
-
-    With gitops on and no ``crud``, which is a clone that failed at startup, every call
-    raises :class:`NoDeployRepoError` until the engine restarts: a file under the config
-    directory would not be read once it has a clone.
-    """
+    """The listeners that need a token, in the deploy repo or the config directory."""
 
     def __init__(
         self, *, config_dir: Path, crud: GitCrud | None, gitops: GitopsSettings | None = None
     ) -> None:
         self._crud = crud
         self._path = config_dir / PLAIN_FILE
-        self._detached = (
-            crud is None and gitops is not None and gitops.enabled and bool(gitops.local_path)
-        )
         self._pushes = gitops is None or gitops.push
 
     def get(self) -> frozenset[IngestListener]:
@@ -85,7 +73,7 @@ class TokenListenerStore:
 
         Raises:
             UnreadableListenersError: The doc holds something other than a list of listeners.
-            NoDeployRepoError: The engine started without its deploy repo.
+            GitopsUnavailableError: The deploy repo is not cloned yet.
         """
         doc = self._doc()
         return frozenset() if doc is None else _listeners(doc)
@@ -107,7 +95,6 @@ class TokenListenerStore:
             ConcurrencyConflictError: The deploy repo kept moving under the write.
             GitopsUnavailableError: The deploy repo is unreachable.
             ListWriteRefusedError: The write failed and a retry would fail too.
-            NoDeployRepoError: The engine started without its deploy repo.
         """
         added = self._write(actor=actor, add=frozenset(listeners), remove=frozenset())
         if added:
@@ -134,7 +121,6 @@ class TokenListenerStore:
             ConcurrencyConflictError,
             GitopsRemoteError,
             ListWriteRefusedError,
-            NoDeployRepoError,
             OSError,
         ) as exc:
             raise ListenersNotStoredError(str(exc)) from exc
@@ -178,8 +164,6 @@ class TokenListenerStore:
 
     def _doc(self) -> object | None:
         """The stored doc, None only when nothing is at its path."""
-        if self._detached:
-            raise NoDeployRepoError("the deploy repo was not cloned at startup")
         path = self._path if self._crud is None else self._crud.repo.path / PLAIN_FILE
         try:
             if self._crud is not None:

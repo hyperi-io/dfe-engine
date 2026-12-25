@@ -280,7 +280,7 @@ There is no progress stream: poll the operation, and read `metadata` for progres
 - A listener stays closed after its last credential goes. A delete answers `closed_listeners`, and `dry_run` returns them without deleting. On `http` the engine's own synthetic-data token still gets in.
 - A credential delete, an edit that drops a listener, and an org disable or delete answer `503 service_unavailable` when the closed list can't be stored in the deploy repo. The `detail` says what to do, and `Retry-After` is sent only where a retry can work. A rotate, or an edit that keeps its listeners, never needs the list.
 - An org disable or delete stopped after its first check says what had already changed. Send it again once the cause in the `detail` is cleared.
-- An engine that started without its deploy repo needs a restart before it can write the list.
+- Until the deploy repo is cloned, a write that needs the list answers `503` with `Retry-After`.
 - `GET /ingest/listeners` sets `closed_reason` on each listener when the list can't be read, which reads every one as closed.
 - A create that fails after closing a listener leaves it closed, and its error names the `open` call.
 - `open` needs `org:ingest_credentials:write` at system scope and a re-auth grant of kind `setting`, target `ingest_listeners`. It answers `409 listener_in_use` while a credential lists the listener.

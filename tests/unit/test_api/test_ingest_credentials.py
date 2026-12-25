@@ -29,7 +29,6 @@ from scalo.logger import logger
 from scalo.metrics import create_metrics
 from scalo.secrets import SecretsError
 
-from dfe_engine.api.app import _bootstrap_orgs
 from dfe_engine.api.deps import _registries
 from dfe_engine.api.v1 import ingest_credentials as credentials_api
 from dfe_engine.api.v1 import orgs as orgs_api
@@ -694,7 +693,7 @@ REFUSALS = pytest.mark.parametrize(
 )
 
 UNREADABLE = "fix governance/settings/ingest_listeners.yaml"
-RESTART = "started without its deploy repo and needs a restart once the repo is reachable"
+UNREACHABLE = "deploy repo is unreachable"
 NO_RETRY = "a retry will not fix it"
 NOT_DELETED = (
     "The org was not deleted, but its accounts, keys, providers and hunts were already changed."
@@ -747,11 +746,14 @@ def _edit_keeping(client, headers):
 
 
 def _detach(patched, app, tmp_path) -> None:
-    """Leave the engine as a clone that failed at startup does: gitops on and no gitcrud."""
-    patched.setattr(app.state.settings.gitops, "enabled", True)
-    patched.setattr(app.state.settings.gitops, "local_path", str(tmp_path / "deploy"))
-    patched.setattr(app.state, "gitcrud", None)
-    _bootstrap_orgs(app, app.state.settings)
+    """Point the list at a deploy repo whose clone has not landed, as after a failed start."""
+    repo = GitopsRepo(
+        local_path=str(tmp_path / "uncloned"), repo_url=str(tmp_path / "missing.git"), push=False
+    )
+    store = TokenListenerStore(
+        config_dir=Path(app.state.settings.config_dir), crud=GitCrud(repo, wait_for_clone=True)
+    )
+    patched.setattr(app.state.org_registry, "token_listeners", store)
 
 
 def _lands_during_the_list_write(monkeypatch, app, write: Callable[[], None]) -> None:
@@ -883,7 +885,7 @@ class TestAListenerStaysClosed:
         assert deleted.status_code == 200, deleted.text
         assert gc.get_remote("gov_settings", "ingest_listeners") == {"token_required": ["http"]}
 
-    def test_with_no_clone_at_startup_the_list_is_not_kept_anywhere_else(
+    def test_with_no_clone_yet_the_list_is_not_kept_anywhere_else(
         self, client, app, admin_headers, orgs, tmp_path, monkeypatch
     ):
         gc = _wire(app, tmp_path)
@@ -899,10 +901,10 @@ class TestAListenerStaysClosed:
 
         for resp in (deleted, created, opened):
             assert resp.status_code == 503, resp.text
-            assert RESTART in resp.json()["detail"]
-            assert "Retry-After" not in resp.headers
+            assert UNREACHABLE in resp.json()["detail"]
+            assert "Retry-After" in resp.headers
         assert all(item["token_required"] for item in listed)
-        assert all(RESTART in item["closed_reason"] for item in listed)
+        assert all(UNREACHABLE in item["closed_reason"].lower() for item in listed)
         assert not (Path(app.state.settings.config_dir) / LISTENERS_FILE).exists()
         assert client.get(f"{BASE}/agents", headers=admin_headers).status_code == 200
 

@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from scalo.logger import logger
 
+from dfe_engine.gitops.repo import GitopsUnavailableError
 from dfe_engine.settings import DFESettings
 
 from .commit_policy import CommitContext, build_message
@@ -86,6 +87,8 @@ def read_stored_days(crud: GitCrud, *, authoritative: bool = False) -> int | Non
             value = crud.get(CLASS, NAME).get(KEY)
     except ResourceNotFoundError:
         return None
+    except GitopsUnavailableError:
+        raise
     except Exception as exc:
         raise RetentionUnreadable(f"retention override file is unreadable: {exc}") from exc
     if value is None:
