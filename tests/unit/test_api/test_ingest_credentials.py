@@ -18,6 +18,7 @@ import functools
 import math
 import os
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -2202,6 +2203,38 @@ def _deleted_names_stay_held(monkeypatch, app) -> None:
         monkeypatch.setattr(secrets, name, read)
 
 
+def _sync_beside_the_record_change(monkeypatch, app) -> list[threading.Thread]:
+    """Start a bearer sync as the first record changes, then refuse every secrets call."""
+    replace, unlink = os.replace, Path.unlink
+    beside: list[threading.Thread] = []
+
+    def change(target, write):
+        path = Path(target)
+        watched = path.parent.name in ("orgs", "ingest-credentials") and path.suffix == ".yaml"
+        if beside or not watched:
+            return write()
+        sync = threading.Thread(
+            target=resync_bearer_tokens,
+            args=(app.state.org_registry, app.state.dfe_secrets, None),
+        )
+        beside.append(sync)
+        sync.start()
+        sync.join(timeout=1)
+        written = write()
+        _secrets_fail(monkeypatch, app, first=1, calls=math.inf, error=SecretsError)
+        return written
+
+    def replacing(source, target, **kwargs):
+        return change(target, lambda: replace(source, target, **kwargs))
+
+    def unlinking(self, *args, **kwargs):
+        return change(self, lambda: unlink(self, *args, **kwargs))
+
+    monkeypatch.setattr(os, "replace", replacing)
+    monkeypatch.setattr(Path, "unlink", unlinking)
+    return beside
+
+
 def _list_read_fails(monkeypatch, gc: GitCrud | None, code: int) -> None:
     """Fail every read of the stored closed-listener list with *code*."""
     failure = OSError(code, os.strerror(code))
@@ -2343,12 +2376,47 @@ class TestAWriteUnderAFailingBackend:
         assert not _unchanged(client, app, admin_headers, revoke)
         assert token not in _bearer(app, "http")
 
+    @REVOCATIONS
+    def test_no_sync_puts_a_token_back_before_its_record_lands(
+        self, client, app, admin_headers, orgs, monkeypatch, revoke
+    ):
+        token = _restore(client, app, admin_headers)
+        with monkeypatch.context() as patched:
+            beside = _sync_beside_the_record_change(patched, app)
+
+            resp = revoke(client, admin_headers)
+
+            assert len(beside) == 1
+            beside[0].join(timeout=30)
+
+        assert resp.is_success, resp.text
+        assert token not in _bearer(app, "http")
+
+    @REVOCATIONS
+    def test_a_disabled_orgs_token_left_on_the_receiver_is_never_answered_with_success(
+        self, client, app, admin_headers, orgs, monkeypatch, revoke
+    ):
+        token = _restore(client, app, admin_headers)
+        assert _disable(client, admin_headers).status_code == 200
+        app.state.dfe_secrets.put(bearer_secret_path("http"), f"agents:{token}\n")
+        with monkeypatch.context() as patched:
+            _bearer_secrets_refuse(patched, app)
+
+            resp = revoke(client, admin_headers)
+
+        assert resp.status_code == 503, resp.text
+        assert revoke(client, admin_headers).is_success
+        assert token not in _bearer(app, "http")
+
     @pytest.mark.parametrize("error", [SecretsError, RuntimeError])
     @pytest.mark.parametrize("calls", [1, math.inf], ids=["once", "outage"])
+    @pytest.mark.parametrize("held", [False, True], ids=["name-freed", "name-held"])
     @REVOCATIONS
     def test_a_revocation_keeps_its_record_until_the_token_is_off_the_receiver(
-        self, client, app, admin_headers, orgs, monkeypatch, revoke, calls, error
+        self, client, app, admin_headers, orgs, monkeypatch, revoke, held, calls, error
     ):
+        if held:
+            _deleted_names_stay_held(monkeypatch, app)
         refused = 503 if error is SecretsError else 500
         first = 0
 

@@ -25,6 +25,7 @@ Usage::
 
 import builtins
 import re
+import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -84,6 +85,9 @@ class OrgRegistry:
         self._listeners: list[Callable[[], None]] = []
         self._removal_listeners: list[Callable[[IngestCredential], None]] = []
         self._revoker: Callable[[Callable[[Any], Any]], object] | None = None
+        # Held by every bearer secret sync, and from a revocation until its record is
+        # stored, so no sync puts a token back between the two.
+        self.bearer_lock = threading.RLock()
         self.ingest_credentials = IngestCredentialRegistry(
             self._dir / "ingest-credentials",
             self._changed,
@@ -91,6 +95,7 @@ class OrgRegistry:
             self._credential_listing,
             self._credential_unlisting,
             self._credential_revoking,
+            self.bearer_lock,
         )
         # The listeners that need a token. The app gives it the deploy repo.
         self.token_listeners = TokenListenerStore(config_dir=self._dir.parent, crud=None)
@@ -148,21 +153,26 @@ class OrgRegistry:
     def revoke_org(self, name: str) -> None:
         """Take org *name*'s tokens off the receiver, before it is disabled or deleted.
 
-        Nothing is written for an org that is disabled already or owns no credential.
+        An org disabled already is checked too, since its token may still be there.
 
         Raises:
             SecretsError: The secrets backend or mirror Secret refused, so change nothing.
         """
-        org = self.get(name)
-        if self._revoker is None or org is None or not org.enabled:
-            return
-        if self.ingest_credentials.owned_by(name):
+        if self._revoker is not None and self.ingest_credentials.owned_by(name):
             self._revoker(lambda tenancy: tenancy.without_org(name))
 
+    def revoke_dropped(self) -> None:
+        """Rewrite the bearer secrets once a token's own secret is dropped, before its record goes.
+
+        Raises:
+            SecretsError: The secrets backend or mirror Secret refused, so change nothing.
+        """
+        if self._revoker is not None:
+            self._revoker(lambda tenancy: tenancy)
+
     def _credential_revoking(self, credential: IngestCredential) -> None:
-        """Take the token off the listeners *credential* is about to drop, where its org is on."""
-        org = self.get(credential.org)
-        if self._revoker is not None and org is not None and org.enabled:
+        """Take the token off the listeners *credential* is about to drop."""
+        if self._revoker is not None:
             self._revoker(lambda tenancy: tenancy.narrowed(credential))
 
     def _credential_listing(
@@ -335,14 +345,17 @@ class OrgRegistry:
         if not org.enabled:
             self.hold_listeners(name, held=held)
             self._require_unmoved(name, before)
-            self.revoke_org(name)
-            self._require_unmoved(name, before)
-        try:
-            self._write(path, org)
-        except OSError as exc:
-            if org.enabled or not before.enabled:
-                raise
-            raise RecordNotChangedError(f"Org '{name}' not disabled") from exc
+        disabling = fields.get("enabled") is False
+        with self.bearer_lock:
+            if disabling:
+                self.revoke_org(name)
+                self._require_unmoved(name, before)
+            try:
+                self._write(path, org)
+            except OSError as exc:
+                if not disabling:
+                    raise
+                raise RecordNotChangedError(f"Org '{name}' not disabled") from exc
         self._changed(name)
         return org
 
@@ -372,14 +385,15 @@ class OrgRegistry:
             raise KeyError(name)
         refuse_bound_delete(name, self.ingest_credentials)
         self.hold_listeners(name, held=held)
-        self.revoke_org(name)
-        # Told once at the end: a listener told part way would write the rest back.
-        for credential in self.ingest_credentials.owned_by(name):
-            self.ingest_credentials.delete(credential.name, hold=False, notify=False)
-        try:
-            path.unlink()
-        except OSError as exc:
-            raise RecordNotChangedError(f"Org '{name}' not removed") from exc
+        with self.bearer_lock:
+            self.revoke_org(name)
+            # Told once at the end: a listener told part way would write the rest back.
+            for credential in self.ingest_credentials.owned_by(name):
+                self.ingest_credentials.delete(credential.name, hold=False, notify=False)
+            try:
+                path.unlink()
+            except OSError as exc:
+                raise RecordNotChangedError(f"Org '{name}' not removed") from exc
         self._changed(name)
 
     def home_name(self) -> str | None:

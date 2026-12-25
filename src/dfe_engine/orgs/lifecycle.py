@@ -28,7 +28,10 @@ Usage::
     org = await manager.create_org("acme", org_ids=["acme"], admin_id="admin")
 """
 
+import functools
 from typing import TYPE_CHECKING
+
+from scalo.concurrency import run_blocking
 
 from dfe_engine.auth.audit import (
     audit_org_change,
@@ -118,16 +121,19 @@ class OrgLifecycleManager:
         Raises:
             KeyError: If no org with *name* exists.
             ListenersNotStoredError: If a listener added since could not be closed.
+            SecretsError: If its tokens could not be taken off the receiver.
+            RecordNotChangedError: If the disk kept the org or one of its credentials.
         """
         org = self._registry.get(name)
         if org is None:
             raise KeyError(name)
 
-        # The org's groups go first, so a failed drop leaves the org to retry rather than orphaned groups.
+        # Off the event loop, since a delete waits for any bearer secret sync under way.
+        await run_blocking(functools.partial(self._registry.delete, name, held=held))
+        audit_org_change(admin_id=admin_id, org_name=name, change="deleted")
+        # The groups go once the org has, so a refused delete leaves them and their members.
         if self._groups is not None:
             drop_org_role_groups(group_store=self._groups, org=name)
-        self._registry.delete(name, held=held)
-        audit_org_change(admin_id=admin_id, org_name=name, change="deleted")
 
     # ------------------------------------------------------------------
     # Internal helpers

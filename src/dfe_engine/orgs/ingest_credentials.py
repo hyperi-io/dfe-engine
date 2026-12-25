@@ -22,6 +22,7 @@ token itself is never stored here: it lives in the secrets backend
 import builtins
 import re
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Literal, get_args
 
@@ -123,7 +124,8 @@ class IngestCredentialRegistry:
     write adds to it, and returns those it newly closed. ``unlisting`` is called with a stored credential and the
     listeners a write is about to take it off, and raises to refuse the write. ``revoking``
     is called with a credential about to be stored with fewer listeners, before it is, and
-    raises to refuse the write.
+    raises to refuse the write. ``lock`` is held from ``revoking`` until the record is
+    stored.
     """
 
     def __init__(
@@ -134,7 +136,9 @@ class IngestCredentialRegistry:
         listing: Callable[[IngestCredential, frozenset[IngestListener]], frozenset[IngestListener]],
         unlisting: Callable[[IngestCredential, frozenset[IngestListener]], None],
         revoking: Callable[[IngestCredential], None],
+        lock: AbstractContextManager[object],
     ) -> None:
+        self._lock = lock
         self._dir = directory
         self._dir.mkdir(parents=True, exist_ok=True)
         self._changed = changed
@@ -207,17 +211,18 @@ class IngestCredentialRegistry:
         with yaml_staged(record, self._path(credential)) as place:
             closed = self._listing(credential, added)
             self._require_unmoved(credential.name, held)
-            if dropped:
-                self._revoking(credential)
-                self._require_unmoved(credential.name, held)
-            try:
-                place()
-            except OSError as exc:
-                if not dropped:
-                    raise
-                raise RecordNotChangedError(
-                    f"Ingest credential '{credential.name}' not stored"
-                ) from exc
+            with self._lock:
+                if dropped:
+                    self._revoking(credential)
+                    self._require_unmoved(credential.name, held)
+                try:
+                    place()
+                except OSError as exc:
+                    if not dropped:
+                        raise
+                    raise RecordNotChangedError(
+                        f"Ingest credential '{credential.name}' not stored"
+                    ) from exc
         self._changed(credential.org)
         return closed
 

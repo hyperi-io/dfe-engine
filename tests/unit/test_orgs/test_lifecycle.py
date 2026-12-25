@@ -18,6 +18,7 @@ import json
 
 import httpx
 import pytest
+from scalo.secrets import SecretsError
 
 from dfe_engine.orgs.lifecycle import OrgLifecycleManager
 from dfe_engine.orgs.registry import OrgRegistry
@@ -188,3 +189,22 @@ async def test_delete_org_drops_its_groups_and_keeps_anothers(registry, tmp_path
     await manager.delete_org("acme", admin_id="admin")
     left = (sorted(_group_shapes(store=groups)), registry.get("acme"))
     assert left == (["globex-admins", "globex-viewers"], None)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_delete_keeps_the_orgs_groups_and_members(registry, tmp_path, monkeypatch):
+    groups = make_group_store(directory=tmp_path / "groups")
+    manager = OrgLifecycleManager(registry, group_store=groups, hyperdx_client=None)
+    await manager.create_org("acme", admin_id="admin")
+    groups.add_member("acme-viewers", "kim")
+    before = _group_shapes(store=groups)
+
+    def refuse(*_args, **_kwargs):
+        raise SecretsError("the secrets backend refused")
+
+    monkeypatch.setattr(registry, "delete", refuse)
+    with pytest.raises(SecretsError):
+        await manager.delete_org("acme", admin_id="admin")
+
+    members = groups.get("acme-viewers").members
+    assert (_group_shapes(store=groups), members) == (before, ["kim"])

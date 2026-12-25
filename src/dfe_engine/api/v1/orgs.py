@@ -462,6 +462,7 @@ def _update_org(
         held = registry.hold_listeners(name)
         if registry.get(name) != existing:
             raise _org_moved(name)
+    if body.enabled is False:
         registry.revoke_org(name)
     outcome = store_hunt_tenant_ids(hunts, name, tenant_ids, actor)
     try:
