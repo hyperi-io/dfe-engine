@@ -463,6 +463,12 @@ MERGE_USERINFO_CLAIMS_CASES: list[MergeUserinfoClaimsCase] = [
         "userinfo_claims": {"sub": "s", "email": "jane@corp.com", "email_verified": True},
     },
     {
+        "id": "emails_compare_with_ascii_case_folding",
+        "expected_claims": {"sub": "s", "email": "kaz@corp.com"},
+        "id_token_claims": {"sub": "s", "email": "kaz@corp.com"},
+        "userinfo_claims": {"sub": "s", "email": "\u212aaz@corp.com", "email_verified": True},
+    },
+    {
         "id": "id_token_email_keeps_its_own_proof",
         "expected_claims": {"sub": "s", "email": "a@corp.com", "email_verified": False},
         "id_token_claims": {"sub": "s", "email": "a@corp.com", "email_verified": False},

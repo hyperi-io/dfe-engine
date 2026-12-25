@@ -326,8 +326,8 @@ class TestAlertDestinationsCRUD:
             == 404
         )
 
-    def test_a_hunt_delete_the_secrets_backend_refuses_answers_503(
-        self, alert_client, alert_admin_headers, app_with_alerts, tmp_path
+    def test_a_hunt_delete_lands_when_the_secrets_backend_refuses_the_clean_up(
+        self, alert_client, alert_admin_headers, app_with_alerts, tmp_path, audit_events
     ):
         """The mirror cannot be brought into step: the Role does not name its Secret."""
         from dfe_engine.api.deps import _registries
@@ -368,8 +368,9 @@ class TestAlertDestinationsCRUD:
 
             resp = alert_client.delete("/api/v1/hunts/refused_hunt", headers=alert_admin_headers)
 
-        assert resp.status_code == 503
-        assert resp.json()["code"] == "secrets_unavailable"
+        assert resp.status_code == 204, resp.text
+        (event,) = [e for e in audit_events if e["event"] == "resource.hunt.deleted"]
+        assert event["details"]["destinations_left"] == ["refused-slack"]
 
     def test_delete_hunt_keeps_destination_shared_across_hunts(
         self, alert_client, alert_admin_headers

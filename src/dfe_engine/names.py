@@ -63,6 +63,11 @@ def validate_store_name(name: str) -> str:
     return name
 
 
+def ascii_fold(text: str) -> bytes:
+    """*text* with its ASCII letters in lower case, the form names and addresses are compared in."""
+    return text.encode(errors="surrogatepass").lower()
+
+
 def _detection_name(name: str, kind: str) -> str:
     if not DETECTION_NAME.match(name):
         raise InvalidNameError(

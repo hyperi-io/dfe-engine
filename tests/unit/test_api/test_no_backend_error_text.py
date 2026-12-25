@@ -376,8 +376,8 @@ class TestSources:
 
     def test_a_bulk_failure_keeps_a_refusal_and_hides_the_repos_text(self, audit_events):
         class _Registry:
-            def source_exists(self, name: str) -> bool:
-                return False
+            def get_source(self, name: str) -> None:
+                raise SourceNotFoundError(f"Source {name!r} not found")
 
             def delete_source(self, name: str, **_kwargs) -> None:
                 if name == "gone":

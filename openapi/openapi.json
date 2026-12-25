@@ -9729,7 +9729,7 @@
           "Sources"
         ],
         "summary": "Delete Source",
-        "description": "Delete a source by name. Its fetcher instance, receiver rule and topics go with it.\n\nEvents still on those topics, sent but not loaded yet, are lost. The ClickHouse\ntable and its rows stay, but the all-sources dashboards stop counting them.\n\nAn engine-owned source -- the landing table's own -- is refused with 409\n``conflict``, the same answer PUT and PATCH give.\n\nThe answer reports the reconcile as a create or an update does: on a\ndeployment that renders the app config itself, ``restart_required`` names the\ncommand that takes away the containers the source's instances ran in.\n\nA delete production+team sends to review answers ``review_required`` and\ntouches nothing else: main still carries the source, so its topics, records and\nSearch source stay until the branch is merged.",
+        "description": "Delete a source by name. Its fetcher instance, receiver rule and topics go with it.\n\nEvents still on those topics, sent but not loaded yet, are lost. The ClickHouse\ntable and its rows stay. The all-sources dashboards stop counting them when the\nsource had its own table, and still count its rows in a shared one.\n\nAn engine-owned source -- the landing table's own -- is refused with 409\n``conflict``, the same answer PUT and PATCH give.\n\nThe answer reports the reconcile as a create or an update does: on a\ndeployment that renders the app config itself, ``restart_required`` names the\ncommand that takes away the containers the source's instances ran in.\n\nA delete production+team sends to review answers ``review_required`` and\ntouches nothing else: main still carries the source, so its topics, records and\nSearch source stay until the branch is merged.\n\nA stored source with a definition that no longer validates is deleted too. Its\ntopics stay, because only the definition says which are its own, and ``message``\nsays so. A file that is not a YAML mapping answers 409, because it could be an\nengine-owned source.",
         "operationId": "sources.delete",
         "parameters": [
           {
@@ -18278,7 +18278,7 @@
           "hunts"
         ],
         "summary": "Delete Hunt",
-        "description": "Delete a hunt configuration.\n\nA production+team delete is routed to a review branch, so the runner keeps\nexecuting the hunt until that branch is merged. ``X-DFE-Review-Required`` says so.",
+        "description": "Delete a hunt configuration, and the alert destinations only it uses.\n\nA production+team delete is routed to a review branch, so the runner keeps\nexecuting the hunt until that branch is merged. ``X-DFE-Review-Required`` says so.\nIts destinations stay, because the hunt still alerts to them. Once it is gone,\nonly the destinations no other hunt names are left to remove, through\n``DELETE /alerts/destinations/{name}``.",
         "operationId": "hunts.delete",
         "parameters": [
           {
@@ -23995,7 +23995,7 @@
           "SCIM"
         ],
         "summary": "Create User",
-        "description": "Provision a user. IdP-owned. Local password is randomised when omitted.\n\nA password the IdP does send is held to the same length floor as every other\npassword the API sets, and one under it is refused rather than replaced.",
+        "description": "Provision a user. IdP-owned. Local password is randomised when omitted.\n\nA password under the length floor every other route holds is treated as omitted,\nbecause Okta sends a short placeholder even with password sync off.",
         "operationId": "scim.v2.users.create",
         "parameters": [
           {
@@ -24182,7 +24182,7 @@
           "SCIM"
         ],
         "summary": "Replace User",
-        "description": "Replace a user's writable attributes (SCIM PUT).",
+        "description": "Replace a user's writable attributes (SCIM PUT). One the body leaves out is cleared.",
         "operationId": "scim.v2.users.apply",
         "parameters": [
           {
@@ -24285,7 +24285,7 @@
           "SCIM"
         ],
         "summary": "Patch User",
-        "description": "Apply a PatchOp - primarily the ``active`` toggle IdPs use to deprovision.",
+        "description": "Apply a PatchOp to ``active``, ``userName``, ``externalId`` and ``emails``. Other attributes are ignored.",
         "operationId": "scim.v2.users.update",
         "parameters": [
           {

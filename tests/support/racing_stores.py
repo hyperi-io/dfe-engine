@@ -11,6 +11,7 @@ Every operation but the one missed lookup is the store's own, so the create that
 follows meets the record exactly as it would on a second replica.
 """
 
+from collections.abc import Iterator
 from pathlib import Path
 
 from scalo.secrets.exceptions import SecretNotFoundError
@@ -20,7 +21,7 @@ from dfe_engine.secrets import DfeSecrets
 
 
 class RacingAccountStore(AccountStore):
-    """A real store whose first ``get`` of one username misses.
+    """A real store whose first ``get`` of one username, or first scan, misses it.
 
     What a request sees when another creates the account between its own lookup
     and its create.
@@ -36,6 +37,11 @@ class RacingAccountStore(AccountStore):
             self._blind_to = ""
             return None
         return super().get(username)
+
+    def scan(self) -> Iterator[Account]:
+        """Leave *blind_to* out of the first scan, then list every account."""
+        missed, self._blind_to = self._blind_to, ""
+        return (account for account in super().scan() if account.username != missed)
 
 
 class LinkingAccountStore(AccountStore):

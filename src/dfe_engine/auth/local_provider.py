@@ -21,10 +21,13 @@ Usage::
     auth = provider.authenticate("admin", "changeme")
 """
 
+from scalo.logger import logger
+
 from dfe_engine.auth.accounts import Account, AccountStore
 from dfe_engine.auth.groups import GroupStore
 from dfe_engine.auth.identity_links import link_candidates
 from dfe_engine.auth.models import AuthContext, AuthenticationError
+from dfe_engine.names import ascii_fold
 
 
 def _same_standing(checked: Account, current: Account | None) -> bool:
@@ -60,12 +63,16 @@ class LocalAuthProvider:
         self._groups = group_store
 
     def account_name(self, identifier: str) -> str:
-        """The account name *identifier* signs in as: itself, or for an email the one local account vouched for holding it.
+        """The account name *identifier* signs in as: itself, or for an email the one local account vouched for holding it, or else the account SCIM provisioned under it as ``userName``.
 
-        An email no local account holds, or several do, comes back unchanged and so fails as an unknown name would. An email the owner set themselves never counts, as in linking.
+        One that is none of these comes back unchanged and so fails as an unknown name would. An email several accounts hold, or its owner set themselves, never counts, as in linking.
         """
-        if ("@" not in identifier) or (self._accounts.get(identifier) is not None):
+        # Looked up for a stored name as well, so the time taken doesn't tell the two apart.
+        provisioned = self._provisioned_as(identifier)
+        if self._accounts.get(identifier) is not None:
             return identifier
+        if "@" not in identifier:
+            return provisioned or identifier
         holders = [
             account
             for account in link_candidates(
@@ -75,7 +82,22 @@ class LocalAuthProvider:
             )
             if not (account.source_provider)
         ]
-        return holders[0].username if len(holders) == 1 else identifier
+        return holders[0].username if len(holders) == 1 else provisioned or identifier
+
+    def _provisioned_as(self, user_name: str) -> str:
+        """The one account with the SCIM ``userName`` *user_name*, ignoring ASCII case, else empty."""
+        wanted = ascii_fold(user_name)
+        try:
+            named = [
+                account.username
+                for account in self._accounts.scan()
+                if account.scim_user_name and ascii_fold(account.scim_user_name) == wanted
+            ]
+        except Exception as exc:
+            # One unreadable account file must not lock out the accounts that sign in by name.
+            logger.warning("A sign-in could not read every account", error=type(exc).__name__)
+            return ""
+        return named[0] if len(named) == 1 else ""
 
     def authenticate(
         self,

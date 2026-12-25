@@ -43,6 +43,7 @@ from dfe_engine.source.registry import (
     SourceNotFoundError,
     SourceRegistry,
     SourceRegistryError,
+    SourceUnreadableError,
     SourceValidationError,
 )
 from dfe_engine.source.type_registry import (
@@ -80,6 +81,7 @@ __all__ = [
     # Registry
     "SourceMatchConflictError",
     "SourceNotFoundError",
+    "SourceUnreadableError",
     "SourceRegistry",
     "SourceRegistryError",
     "SourceValidationError",

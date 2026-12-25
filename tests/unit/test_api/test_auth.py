@@ -197,8 +197,8 @@ class TestLogin:
     ):
         """The token carries the record the password was checked against, not a later one."""
         accounts_dir = Path(api_settings.auth.auth_dir) / "accounts"
-        # Login's second read is the one that confirms the record still stands.
-        racing = _ChangesAfterRead(accounts_dir, change, read=2)
+        # Login's third read is the one that confirms the record still stands.
+        racing = _ChangesAfterRead(accounts_dir, change, read=3)
         app.state.auth_provider = LocalAuthProvider(racing, app.state.group_store)
 
         login = client.post(
