@@ -479,6 +479,19 @@ def test_restore_rolls_back_version(repo: Path):
     assert _head_message(repo).startswith("[BREAK-GLASS] ")
 
 
+@pytest.mark.parametrize("command", [["ls", "helmvars"], ["push"]], ids=["ls", "push"])
+def test_a_repo_that_cannot_be_cloned_fails_with_a_message(
+    tmp_path: Path, monkeypatch, command: list[str]
+):
+    monkeypatch.setenv("DFE_ENGINE_GITOPS_REPO_URL", str(tmp_path / "nowhere.git"))
+    reset_settings()
+
+    result = _run(tmp_path / "clone", command)
+
+    assert result.exit_code == 1, result.output
+    assert result.output.startswith("Error: ")
+
+
 def test_push_no_remote_is_noop(repo: Path):
     result = _run(repo, ["push"])
     assert result.exit_code == 0, result.output

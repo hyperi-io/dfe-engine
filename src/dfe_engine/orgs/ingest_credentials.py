@@ -93,6 +93,14 @@ class CredentialChangedError(ValueError):
     """The stored credential is not the one a conditional write was made against."""
 
 
+class RevokedCredentialChangedError(CredentialChangedError):
+    """Another write changed the credential after a delete took its token off, so it is kept."""
+
+
+class CredentialGoneError(KeyError):
+    """Another write removed the credential while a delete was taking its token off."""
+
+
 _ID_TAKEN = (
     "Ingest credential id '{name}' is taken; ids are unique across every org because the "
     "receiver keys its bindings on them"
@@ -239,6 +247,8 @@ class IngestCredentialRegistry:
                 moved while the list was being written.
             ListenersNotStoredError: The list could not be shown to hold its listeners.
                 Nothing is removed.
+            RevokedCredentialChangedError: It moved while ``revoke`` ran, and is kept.
+            CredentialGoneError: Another write removed it while this one was deleting it.
             RecordNotChangedError: The disk kept the record.
         """
         held = self.get(name)
@@ -251,8 +261,16 @@ class IngestCredentialRegistry:
             self._require_unmoved(name, held)
         if revoke is not None:
             revoke()
+            # Another replica may have written it while the secrets calls ran.
+            now = self.get(name)
+            if now is None:
+                raise CredentialGoneError(name)
+            if now != held:
+                raise RevokedCredentialChangedError(f"Ingest credential '{name}' changed")
         try:
             self._path(held).unlink()
+        except FileNotFoundError as exc:
+            raise CredentialGoneError(name) from exc
         except OSError as exc:
             raise RecordNotChangedError(f"Ingest credential '{name}' not removed") from exc
         if notify:

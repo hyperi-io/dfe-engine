@@ -118,7 +118,10 @@ def _build_crud(repo: str | None) -> GitCrud:
 
     # The deploy repo's own write check judges an overlay by this deployment.
     appconfig.judge_writes_by(get_settings)
-    crud = GitCrud(grepo)
+    try:
+        crud = GitCrud(grepo)
+    except GitopsRemoteError as exc:
+        fail(f"the deploy repo could not be cloned: {exc}")
     _read_orgs(crud)
     return crud
 
@@ -305,8 +308,8 @@ def _do_push(repo_path: str) -> None:
         pack=gs.pack,
         tls=get_settings().outbound_tls("forge"),
     )
-    repo.ensure()
     try:
+        repo.ensure()
         result = repo.push_local_commits()
     except GitopsDivergedError as exc:
         fail(

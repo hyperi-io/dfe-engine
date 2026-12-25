@@ -93,9 +93,6 @@ LISTENERS_NOT_STORED_MESSAGE = (
 LISTENERS_UNREADABLE_MESSAGE = (
     "The closed-listener list cannot be read, so fix governance/settings/ingest_listeners.yaml"
 )
-NO_DEPLOY_REPO_MESSAGE = (
-    "The engine started without its deploy repo and needs a restart once the repo is reachable"
-)
 LIST_WRITE_REFUSED_MESSAGE = (
     "The deploy repo refused the write of governance/settings/ingest_listeners.yaml"
 )
@@ -118,15 +115,15 @@ def listener_list_failure(exc: BaseException | None) -> tuple[str, int | None]:
     from dfe_engine.gitcrud.engine import ConcurrencyConflictError
     from dfe_engine.gitops.repo import GitopsRefusedError, GitopsRemoteError
     from dfe_engine.orgs.token_listeners import (
+        ListNotReadError,
         ListWriteRefusedError,
-        NoDeployRepoError,
         UnreadableListenersError,
     )
 
+    if isinstance(exc, ListNotReadError):
+        return "The closed-listener list could not be read, so send the request again", 1
     if isinstance(exc, UnreadableListenersError | YAMLError):
         return LISTENERS_UNREADABLE_MESSAGE, None
-    if isinstance(exc, NoDeployRepoError):
-        return NO_DEPLOY_REPO_MESSAGE, None
     if isinstance(exc, ListWriteRefusedError):
         exc = exc.__cause__
     if isinstance(exc, GitopsRefusedError):
@@ -154,16 +151,16 @@ def listeners_problem(
     """503 for the closed-listener list failing, its own text logged and not sent.
 
     Args:
-        exc: The failure. A ``ListenersNotStoredError`` is judged on its cause.
+        exc: The failure. A ``ListenersNotStoredError`` is judged on its cause, a
+            ``ListNotReadError`` on itself.
         route: The route's template, for the log line.
         told: What the request did before it stopped, ahead of what to do about it.
         again: Asks for the request to be sent again, and is left out where a retry fails.
     """
-    from dfe_engine.orgs.token_listeners import ListenersNotStoredError
+    from dfe_engine.orgs.token_listeners import ListenersNotStoredError, ListNotReadError
 
-    reason, retry_after = listener_list_failure(
-        exc.__cause__ if isinstance(exc, ListenersNotStoredError) else exc
-    )
+    wraps = isinstance(exc, ListenersNotStoredError) and not isinstance(exc, ListNotReadError)
+    reason, retry_after = listener_list_failure(exc.__cause__ if wraps else exc)
     if retry_after is None:
         again = ""
     message = hide_backend_text(
@@ -338,7 +335,6 @@ def install_exception_handlers(app: FastAPI) -> None:
     from dfe_engine.orgs.token_listeners import (
         ListenersNotStoredError,
         ListWriteRefusedError,
-        NoDeployRepoError,
     )
     from dfe_engine.secrets import SecretNameHeldError
 
@@ -440,11 +436,6 @@ def install_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(ListWriteRefusedError)
     async def list_write_refused(request: Request, exc: ListWriteRefusedError):
-        error = listeners_problem(exc, route=route_template(request.scope))
-        return problem_response(error.problem, error.headers)
-
-    @app.exception_handler(NoDeployRepoError)
-    async def no_deploy_repo(request: Request, exc: NoDeployRepoError):
         error = listeners_problem(exc, route=route_template(request.scope))
         return problem_response(error.problem, error.headers)
 

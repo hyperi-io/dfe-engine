@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 
 from scalo.logger import logger
 
+from dfe_engine.gitops.repo import GitopsUnavailableError
 from dfe_engine.settings import is_dev_posture
 
 from .commit_policy import CommitContext, build_message, resolve_mode
@@ -69,6 +70,8 @@ def stored_flag(crud: GitCrud) -> bool:
         return bool(doc.get(KEY, False))
     except ResourceNotFoundError:
         return False
+    except GitopsUnavailableError:
+        raise
     except Exception as exc:
         logger.warning(
             "auto-merge flag file is unreadable; treating as OFF",

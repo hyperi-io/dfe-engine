@@ -50,7 +50,7 @@ from dfe_engine.orgs.ingest_credentials import (
     IngestListener,
 )
 from dfe_engine.orgs.tenancy import Tenancy
-from dfe_engine.secrets import DfeSecrets, mirror_put
+from dfe_engine.secrets import DfeSecrets, SecretNameHeldError, mirror_put
 
 if TYPE_CHECKING:
     from dfe_engine.orgs.registry import OrgRegistry
@@ -194,6 +194,14 @@ def drop_token(secrets: DfeSecrets, credential: IngestCredential) -> None:
     secrets.delete(credential_secret_path(credential))
 
 
+def stored_token(secrets: DfeSecrets, credential: IngestCredential) -> str | None:
+    """*credential*'s token, None where none is stored or it has been deleted."""
+    try:
+        return secrets.get_or_none(credential_secret_path(credential))
+    except SecretNameHeldError:  # deleted, and held for the backend's recovery window
+        return None
+
+
 def bearer_entries(credentials: Iterable[IngestCredential], secrets: DfeSecrets) -> dict[str, str]:
     """Each listener's bearer secret content: one ``<id>:<token>`` line per credential.
 
@@ -210,7 +218,7 @@ def bearer_entries(credentials: Iterable[IngestCredential], secrets: DfeSecrets)
     """
     lines: dict[str, list[str]] = {listener: [] for listener in BEARER_LISTENERS}
     for credential in sorted(credentials, key=lambda c: c.name):
-        token = secrets.get_or_none(credential_secret_path(credential))
+        token = stored_token(secrets, credential)
         if token is None:
             logger.warning("ingest credential has no stored token", ingest_id=credential.name)
             continue

@@ -275,12 +275,13 @@ There is no progress stream: poll the operation, and read `metadata` for progres
 - A `PUT` to `/system/organisation` names a registered, enabled org (`422 unknown_org` otherwise) with `If-None-Match: *` the first time and `If-Match` after. `GET` answers `409 home_org_unreadable` for a doc it cannot read, which a `PUT` with `If-None-Match: *` replaces, as it does a doc naming an org no longer registered.
 - An ingest credential `PUT` with `If-None-Match: *` mints the bearer token and returns it once. `If-Match` changes `orgs`, `default_org` and `listeners`. A binding the receiver could not hold answers `422 invalid_binding`.
 - An ingest credential update or delete that loses a race changes nothing and answers `412` when its own `If-Match` no longer matches, else `409 conflict` because another write won.
-- A credential delete revokes the token before it removes the credential, so one that answers `503` leaves the credential there to delete again.
+- A credential delete revokes the token before it removes the credential, so one that answers `503` leaves the credential there to delete again. A credential another write changes by then is kept and answers `409 conflict`.
 - An org disable or delete, and an edit that drops a listener, take the token off the receiver before the record changes. A `503` there leaves the record, so send the request again.
+- A stored update answers `200`, and `apps_sync_error` says when the receiver's bearer secrets were not rewritten.
 - A listener stays closed after its last credential goes. A delete answers `closed_listeners`, and `dry_run` returns them without deleting. On `http` the engine's own synthetic-data token still gets in.
 - A credential delete, an edit that drops a listener, and an org disable or delete answer `503 service_unavailable` when the closed list can't be stored in the deploy repo. The `detail` says what to do, and `Retry-After` is sent only where a retry can work. A rotate, or an edit that keeps its listeners, never needs the list.
 - An org disable or delete stopped after its first check says what had already changed. Send it again once the cause in the `detail` is cleared.
-- An engine that started without its deploy repo needs a restart before it can write the list.
+- Until the deploy repo is cloned, a write that needs the list answers `503` with `Retry-After`.
 - `GET /ingest/listeners` sets `closed_reason` on each listener when the list can't be read, which reads every one as closed.
 - A create that fails after closing a listener leaves it closed, and its error names the `open` call.
 - `open` needs `org:ingest_credentials:write` at system scope and a re-auth grant of kind `setting`, target `ingest_listeners`. It answers `409 listener_in_use` while a credential lists the listener.
