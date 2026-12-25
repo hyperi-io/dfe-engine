@@ -30,6 +30,8 @@ import hashlib
 import os
 import secrets
 import tempfile
+import threading
+import time
 import uuid
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
@@ -251,6 +253,9 @@ class AccountStore:
         self._links = self._dir / "links"
         self.protected = resolve_floor(admin_name)
         self._ignores_case = _ignores_case(self._dir)
+        # Each account file's stamp when it was last read, and the account it held.
+        self._kept: dict[str, tuple[_Stamp | None, Account]] = {}
+        self._kept_lock = threading.Lock()
         _dummy_hash()
 
     # ------------------------------------------------------------------
@@ -428,6 +433,26 @@ class AccountStore:
                 )
                 continue
             yield account
+
+    def snapshot(self) -> builtins.list[Account]:
+        """The accounts :meth:`scan` yields, reading only the files changed since the last call.
+
+        Every file's stamp is checked on each call, so a change by another process on
+        this host shows at once. The accounts are shared between calls: read them only.
+        """
+        kept: dict[str, tuple[_Stamp | None, Account]] = {}
+        with self._kept_lock:
+            for entry in (*_yaml_entries(self._dir), *_yaml_entries(self._links)):
+                try:
+                    stamp = _stamp(entry)
+                    last = self._kept.get(entry.path)
+                    if stamp is None or last is None or last[0] != stamp:
+                        last = (stamp, self._read(Path(entry.path)))
+                except FileNotFoundError:
+                    continue
+                kept[entry.path] = last
+            self._kept = kept
+        return [kept[path][1] for path in sorted(kept, key=os.path.basename)]
 
     def update(self, username: str, *, allow_protected: bool = False, **fields: object) -> Account:
         """Update mutable fields on an existing account.
@@ -707,6 +732,32 @@ _UPDATABLE_FIELDS = (
 # ------------------------------------------------------------------
 # Module-level helpers
 # ------------------------------------------------------------------
+
+
+type _Stamp = tuple[int, int, int, int]
+
+_SETTLED_NS = 2_000_000_000
+"""How old a file's last change must be before its stamp is trusted, since two changes in one clock tick share a stamp."""
+
+
+def _stamp(entry: os.DirEntry[str]) -> _Stamp | None:
+    """What changes whenever the file *entry* does, or None while its last change is too recent to tell.
+
+    It has the change time, which the kernel sets on every write and rename and no caller can set back.
+    """
+    stat = entry.stat()
+    if time.time_ns() - stat.st_ctime_ns < _SETTLED_NS:
+        return None
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _yaml_entries(directory: Path) -> builtins.list[os.DirEntry[str]]:
+    """The YAML files in *directory*, none when it doesn't exist."""
+    try:
+        with os.scandir(directory) as entries:
+            return [entry for entry in entries if entry.name.endswith(".yaml")]
+    except FileNotFoundError:
+        return []
 
 
 def _holds_account(path: Path) -> bool:

@@ -1,6 +1,8 @@
 """Tests for the local authentication provider (store-backed)."""
 
+import os
 import sys
+import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
@@ -14,6 +16,7 @@ from dfe_engine.auth import (
     AuthenticationError,
     authorize,
 )
+from dfe_engine.auth import accounts as accounts_module
 from dfe_engine.auth.accounts import Account, AccountStore, _dummy_hash, soft_delete_account
 from dfe_engine.auth.groups import GroupStore
 from dfe_engine.auth.local_provider import LocalAuthProvider
@@ -183,6 +186,132 @@ class TestAccountName:
         (account_store._dir / "broken.yaml").write_text("{not: [yaml")
         provider = LocalAuthProvider(account_store, group_store)
         assert provider.account_name(identifier) == identifier
+
+
+def _rewrite(store: AccountStore) -> None:
+    """Change the userName in place at the same length, with the file's old modified time put back."""
+    path = store._dir / "jane-doe.yaml"
+    before = path.stat()
+    text = path.read_text().replace("jane.doe", "jane.dot")
+    with path.open("r+") as f:
+        f.write(text)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+
+def _swap(store: AccountStore) -> None:
+    store.create("jane-dot", "", scim_user_name="jane.dot")
+    store.delete("jane-doe")
+
+
+# Each change another writer can make, and what jane.doe and jane.dot name after it.
+ACCOUNT_CHANGES = {
+    "none": (lambda store: None, "jane-doe", "jane.dot"),
+    "create": (
+        lambda store: store.create("dot", "", scim_user_name="Jane.Dot"),
+        "jane-doe",
+        "dot",
+    ),
+    "create-with-the-same-user-name": (
+        lambda store: store.create("other", "", scim_user_name="jane.doe"),
+        "jane.doe",
+        "jane.dot",
+    ),
+    "create-under-the-name": (
+        lambda store: store.create("jane.doe", ""),
+        "jane.doe",
+        "jane.dot",
+    ),
+    "rename": (
+        lambda store: store.update("jane-doe", scim_user_name="jane.dot"),
+        "jane.doe",
+        "jane-doe",
+    ),
+    "rewritten-in-place": (_rewrite, "jane.doe", "jane-doe"),
+    "swapped": (_swap, "jane.doe", "jane-dot"),
+    "delete": (lambda store: store.delete("jane-doe"), "jane.doe", "jane.dot"),
+    "emptied": (
+        lambda store: (store._dir / "jane-doe.yaml").write_text(""),
+        "jane.doe",
+        "jane.dot",
+    ),
+}
+
+
+class TestAccountNameAfterAChange:
+    @staticmethod
+    def _provider(
+        stores: tuple[AccountStore, GroupStore], monkeypatch: pytest.MonkeyPatch, *, settled: bool
+    ) -> tuple[LocalAuthProvider, AccountStore]:
+        """A provider that has read every account, and another replica's store on the same files."""
+        if settled:
+            monkeypatch.setattr(accounts_module, "_SETTLED_NS", -(10**18), raising=False)
+        store, groups = stores
+        store.create("jane-doe", "", scim_user_name="jane.doe", source_provider="scim")
+        provider = LocalAuthProvider(store, groups)
+        assert [provider.account_name("jane.doe") for _ in range(2)] == ["jane-doe"] * 2
+        changed = (store._dir / "jane-doe.yaml").stat().st_ctime_ns
+        probe = store._dir / "tick.tmp"
+        probe.touch()
+        while settled and probe.stat().st_ctime_ns <= changed:
+            time.sleep(0.001)
+            probe.touch()
+        return provider, AccountStore(store._dir)
+
+    @staticmethod
+    def _reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+        """The name of each account file read from now on."""
+        read: list[str] = []
+        real = AccountStore._read
+        monkeypatch.setattr(
+            AccountStore, "_read", lambda self, path: read.append(path.stem) or real(self, path)
+        )
+        return read
+
+    @pytest.mark.parametrize("settled", [True, False])
+    @pytest.mark.parametrize("case", ACCOUNT_CHANGES)
+    def test_the_next_sign_in_sees_it(
+        self,
+        stores: tuple[AccountStore, GroupStore],
+        monkeypatch: pytest.MonkeyPatch,
+        case: str,
+        settled: bool,
+    ):
+        change, doe, dot = ACCOUNT_CHANGES[case]
+        provider, other = self._provider(stores, monkeypatch, settled=settled)
+
+        change(other)
+
+        assert [provider.account_name(name) for name in ("jane.doe", "jane.dot")] == [doe, dot]
+
+    @pytest.mark.parametrize(("settled", "read_again"), [(True, 0), (False, 4)])
+    def test_a_file_changed_just_now_is_read_again(
+        self,
+        stores: tuple[AccountStore, GroupStore],
+        monkeypatch: pytest.MonkeyPatch,
+        settled: bool,
+        read_again: int,
+    ):
+        """Two changes in one clock tick can leave a file with the same times."""
+        provider, _ = self._provider(stores, monkeypatch, settled=settled)
+        read = self._reads(monkeypatch)
+        assert provider.account_name("jane.dot") == "jane.dot"
+        assert len(read) == read_again
+
+    def test_a_sign_in_reads_only_the_files_that_changed(
+        self, stores: tuple[AccountStore, GroupStore], monkeypatch: pytest.MonkeyPatch
+    ):
+        provider, other = self._provider(stores, monkeypatch, settled=True)
+        for number in range(20):
+            other.create(f"user-{number}", "", scim_user_name=f"user.{number}")
+        assert provider.account_name("user.7") == "user-7"
+        read = self._reads(monkeypatch)
+
+        assert provider.account_name("user.8") == "user-8"
+        assert read == []
+        other.update("user-9", scim_user_name="nine")
+        read.clear()
+        assert provider.account_name("nine") == "user-9"
+        assert read == ["user-9"]
 
 
 # ---------------------------------------------------------------------------

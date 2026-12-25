@@ -76,7 +76,7 @@ class LocalAuthProvider:
         holders = [
             account
             for account in link_candidates(
-                accounts=self._accounts.scan(),
+                accounts=self._accounts.snapshot(),
                 email=identifier,
                 protected=self._accounts.protected.usernames,
             )
@@ -90,7 +90,7 @@ class LocalAuthProvider:
         try:
             named = [
                 account.username
-                for account in self._accounts.scan()
+                for account in self._accounts.snapshot()
                 if account.scim_user_name and ascii_fold(account.scim_user_name) == wanted
             ]
         except Exception as exc:

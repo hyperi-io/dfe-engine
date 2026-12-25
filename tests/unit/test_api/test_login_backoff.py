@@ -69,6 +69,25 @@ def test_failures_by_email_count_against_the_account_name(client, app):
     assert (failures, waiting.status_code) == ([401] * 5, 429)
 
 
+def test_failures_by_user_name_wait_as_long_as_the_account(client, app):
+    password = secrets.token_urlsafe(16)
+    store = app.state.account_store
+    store.create("jane-doe", password, scim_user_name="jane.doe", source_provider="scim")
+    failures = [_attempt(client, "jane.doe", "wrong-password").status_code for _ in range(5)]
+    for _ in range(5):
+        app.state.login_throttle.failed("jane-doe", None)
+
+    waiting = [_attempt(client, name, password) for name in ("Jane.Doe", "jane-doe")]
+
+    assert failures == [401] * 5
+    assert [(r.status_code, r.headers["Retry-After"]) for r in waiting] == [(429, "64")] * 2
+
+    # A renamed account keeps its wait, and the name it gave up waits for nothing.
+    store.update("jane-doe", scim_user_name="jane.dot")
+    renamed = [_attempt(client, name, password).status_code for name in ("jane.dot", "jane.doe")]
+    assert renamed == [429, 401]
+
+
 def test_a_waiting_attempt_checks_no_password(client, app, monkeypatch):
     _account(app)
     for _ in range(5):
