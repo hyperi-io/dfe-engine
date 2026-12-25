@@ -318,11 +318,11 @@ def resync_bearer_tokens(
 ) -> None:
     """Bring the bearer secrets back into step with no credential write behind it. Never raises.
 
-    A refusal is logged and left to the next startup, reconcile or credential write.
+    A failure is logged and left to the next startup, reconcile or credential write.
     """
     try:
         rewritten = sync_bearer_tokens(registry, secrets, mirror)
-    except SecretsError as exc:
+    except Exception as exc:  # the write behind the caller has landed, so its answer stands
         logger.warning("receiver bearer tokens not brought back into step", error=str(exc))
         return
     if rewritten:

@@ -43,7 +43,7 @@ _WRITE_ATTEMPTS = 5
 
 
 class UnreadableListenersError(ValueError):
-    """The stored doc cannot be loaded, or holds something other than a list of listeners."""
+    """The stored doc cannot be opened or loaded, or does not list listeners."""
 
 
 class ListenersNotStoredError(RuntimeError):
@@ -189,6 +189,11 @@ class TokenListenerStore:
         except STORED_YAML_ERRORS as exc:
             raise UnreadableListenersError(
                 f"The ingest-listeners doc cannot be loaded: {exc}"
+            ) from exc
+        except OSError as exc:
+            # Not str(exc), which names the path and reaches the caller.
+            raise UnreadableListenersError(
+                f"The ingest-listeners doc cannot be opened: {exc.strerror}"
             ) from exc
 
     def _write(

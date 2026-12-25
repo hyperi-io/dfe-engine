@@ -85,6 +85,10 @@ class CredentialIdTakenError(ValueError):
     """Another org already holds a credential with this id."""
 
 
+class CredentialNotRemovedError(RuntimeError):
+    """The disk kept a credential's record through its removal."""
+
+
 class CredentialChangedError(ValueError):
     """The stored credential is not the one a conditional write was made against."""
 
@@ -192,7 +196,12 @@ class IngestCredentialRegistry:
         return closed
 
     def delete(
-        self, name: str, *, current: IngestCredential | None = None, hold: bool = True
+        self,
+        name: str,
+        *,
+        current: IngestCredential | None = None,
+        hold: bool = True,
+        revoke: Callable[[], None] | None = None,
     ) -> None:
         """Remove the credential named *name*.
 
@@ -201,6 +210,8 @@ class IngestCredentialRegistry:
             current: Remove it only where the stored credential is still this one.
             hold: Close its listeners first. False where the caller has, or where its
                 token was never handed out.
+            revoke: Called once the listeners are closed, before the record goes. What
+                it raises leaves the record in place.
 
         Raises:
             KeyError: No credential has that id.
@@ -208,6 +219,7 @@ class IngestCredentialRegistry:
                 moved while the list was being written.
             ListenersNotStoredError: The list could not be shown to hold its listeners.
                 Nothing is removed.
+            CredentialNotRemovedError: The disk kept the record.
         """
         held = self.get(name)
         if held is None:
@@ -217,7 +229,12 @@ class IngestCredentialRegistry:
         if hold:
             self._unlisting(held, frozenset(held.listeners))
             self._require_unmoved(name, held)
-        self._path(held).unlink()
+        if revoke is not None:
+            revoke()
+        try:
+            self._path(held).unlink()
+        except OSError as exc:
+            raise CredentialNotRemovedError(f"Ingest credential '{name}' not removed") from exc
         self._changed(held.org)
         self._removed(held)
 

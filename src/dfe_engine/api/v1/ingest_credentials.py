@@ -74,6 +74,7 @@ from dfe_engine.orgs.ingest_credentials import (
     SYNTHETIC_DATA_CREDENTIAL,
     CredentialChangedError,
     CredentialIdTakenError,
+    CredentialNotRemovedError,
     IngestCredential,
     IngestListener,
 )
@@ -453,23 +454,18 @@ def _drop_unless_named(request: Request, credential: IngestCredential) -> None:
         _drop_quietly(_secrets(request), credential)
 
 
-def _put_back_record(
-    request: Request, credential: IngestCredential, previous: IngestCredential | None
-) -> None:
-    """Restore *previous*, or remove the record a create stored, while it is still *credential*.
+def _put_back_record(request: Request, credential: IngestCredential) -> None:
+    """Remove the record a create stored, while it is still *credential*.
 
-    Either write fires the org listeners, so the bearer secrets are rewritten from what
-    stood before. A record another write removed, changed or took since is left as that
-    write made it, and logged. Any other failure raises.
+    The removal fires the org listeners, so the bearer secrets are rewritten without it.
+    A record another write removed, changed or took since is left as that write made it,
+    and logged. Any other failure raises.
     """
     credentials = _registry(request).ingest_credentials
     try:
-        if previous is None:
-            # Its token was never handed out, so nothing has to be closed for it.
-            credentials.delete(credential.name, current=credential, hold=False)
-        else:
-            credentials.put(previous, current=credential)
-    except (KeyError, CredentialChangedError, CredentialIdTakenError) as exc:
+        # Its token was never handed out, so nothing has to be closed for it.
+        credentials.delete(credential.name, current=credential, hold=False)
+    except (KeyError, CredentialChangedError) as exc:
         logger.warning("ingest credential not put back", ingest_id=credential.name, error=str(exc))
 
 
@@ -507,23 +503,23 @@ def _mint(
     loses drops its own token and nothing else. A replica that dies between the two
     leaves a token no record names, which nothing ever presents.
 
-    A write that cannot finish puts back what it changed: its caller got no token, so
-    the API, the store and the receiver agree only on what stood before. A create
-    leaves nothing of the credential, but the listeners it closed stay closed, which
-    its error says. A rotate leaves the old record, whose token it
-    never touched. The token this write minted is dropped once the put-back has ended,
-    unless the stored record still names it, as it does after a put-back that never
-    landed. A create's put-back that fails raises in place of the caller's error. A rotate
-    that cannot be put back stands, so its caller still gets the token. A rotate that
-    stands drops the old token and writes the bearer secrets once more, and nothing that
-    fails from there costs the caller the token.
+    A create whose bearer secrets cannot be written is put back: its caller got no token.
+    It leaves nothing of the credential, but the listeners it closed stay closed, which
+    its error says. The token it minted is dropped once the put-back has ended, unless the
+    stored record still names it, as it does after a put-back that never landed. A
+    put-back that fails raises in place of the caller's error.
+
+    A rotate is never put back once its record holds the new token, because the receiver
+    may hold that token already. Its old token's secret is dropped, the bearer secrets are
+    rewritten, and nothing that fails from there costs the caller the new token.
 
     Returns:
         None, or what to tell a rotate's caller when the bearer secrets were not rewritten.
 
     Raises:
         ProblemError: 409 ``credential_id_taken`` when another org took the id first,
-            503 ``secrets_unavailable`` when the secrets backend or mirror refuses.
+            503 ``secrets_unavailable`` when the secrets backend refuses the token, or a
+            create's bearer secrets cannot be written.
         ProblemError: 412 or 409 ``conflict`` when another write created, changed or
             removed it first.
     """
@@ -537,30 +533,20 @@ def _mint(
     except BaseException:
         _drop_quietly(secrets, credential)
         raise
-    try:
-        _sync_tokens(request)
-    except Exception as exc:
+    if previous is None:
         try:
-            _put_back_record(request, credential, previous)
-        except Exception as stuck:
-            if previous is None:
-                raise
-            logger.error(
-                "rotate not put back, its new token stands",
-                ingest_id=credential.name,
-                error=str(stuck),
-                cause=str(exc.__cause__ or exc),
-            )
-        else:
-            if previous is None and closed and isinstance(exc, ProblemError):
+            _sync_tokens(request)
+        except Exception as exc:
+            try:
+                _put_back_record(request, credential)
+            finally:
+                _drop_unless_named(request, credential)
+            if closed and isinstance(exc, ProblemError):
                 raise _left_closed_by_a_create(exc, closed) from exc
             raise
-        finally:
-            _drop_unless_named(request, credential)
-    if previous is None:
         return None
     _drop_quietly(secrets, previous)
-    # Another replica may have put the old record back since the sync above.
+    # Synced after the drop, so an old record another replica put back names no token.
     try:
         sync_bearer_tokens(
             _registry(request), secrets, getattr(request.app.state, "bearer_mirror", None)
@@ -575,23 +561,50 @@ def _mint(
     return None
 
 
-def _delete(request: Request, credential: IngestCredential, preconditions: Preconditions) -> None:
-    """Remove the credential where it is still *credential*, then rewrite the bearer secrets.
+def _revoke(request: Request, credential: IngestCredential) -> None:
+    """Drop *credential*'s token, then rewrite the bearer secrets without it.
 
-    A rotate that lands first keeps the credential and its new token, and this delete
-    changes nothing. The org registry's removal listener drops the token, as it does
-    for an org's cascade.
+    With no token stored every later sync leaves the credential out, so a delete that
+    stops here never brings the token back.
 
     Raises:
-        ProblemError: 503 ``secrets_unavailable`` when the secrets backend refuses.
+        ProblemError: 503 ``secrets_unavailable`` when the secrets backend or mirror refuses.
+    """
+    try:
+        drop_token(_secrets(request), credential)
+    except SecretsError as exc:
+        raise _secrets_failure(exc) from exc
+    _sync_tokens(request)
+
+
+def _delete(request: Request, credential: IngestCredential, preconditions: Preconditions) -> None:
+    """Revoke the token, then remove the credential where it is still *credential*.
+
+    A rotate that lands first keeps the credential and its new token, and this delete
+    changes nothing. A delete that stops part way leaves the record, to be sent again.
+
+    Raises:
+        ProblemError: 503 ``secrets_unavailable`` when the secrets backend or mirror
+            refuses, or ``service_unavailable`` when the record cannot be removed.
         ProblemError: 412 or 409 ``conflict`` when another write changed or removed it since.
         ListenersNotStoredError: Answered 503, its listeners could not be closed first.
     """
     try:
-        _registry(request).ingest_credentials.delete(credential.name, current=credential)
+        _registry(request).ingest_credentials.delete(
+            credential.name,
+            current=credential,
+            revoke=functools.partial(_revoke, request, credential),
+        )
     except (KeyError, CredentialChangedError) as exc:
         raise _changed_since_read(request, credential, preconditions) from exc
-    _sync_tokens(request)
+    except CredentialNotRemovedError as exc:
+        raise backend_failure(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            "The token is revoked but the credential is still there, so send the delete again",
+            exc.__cause__ or exc,
+            event="ingest credential record not removed",
+        ) from exc
 
 
 # -- Endpoints ---------------------------------------------------------------
@@ -722,8 +735,10 @@ async def delete_ingest_credential(
 
     Its listeners stay closed. ``closed_listeners`` names those no credential lists now,
     and ``dry_run`` answers it without deleting. When the closed list cannot record them
-    the delete answers 503 and the token stays live. One another write got to first answers 412 where its ``If-Match`` no longer holds,
-    else 409 ``conflict``, and changes nothing.
+    the delete answers 503 and the token stays live. The token is revoked before the
+    credential goes, so any other 503 leaves the credential there to delete again. One
+    another write got to first answers 412 where its ``If-Match`` no longer holds, else
+    409 ``conflict``, and changes nothing.
     """
     held = _require_owned(_registry(request), org, credential)
     preconditions.check(credential_etag(held))
@@ -758,11 +773,11 @@ async def rotate_ingest_credential(
     """Mint a new token for an ingest credential. The old one stops working and the binding stays.
 
     The new token comes back in this response and never again. ``If-Match`` is
-    honoured when sent. A rotate the secrets backend refuses answers 503 and leaves the
-    old token working. One another write got to first answers 412 where its
-    ``If-Match`` no longer holds, else 409 ``conflict``, and changes nothing. A rotate
-    that stands although the bearer secrets were not rewritten answers 200 with the
-    token, and ``apps_sync_error`` says so.
+    honoured when sent. A rotate the secrets backend refuses before the record holds the
+    new token answers 503 and leaves the old token working. One another write got to
+    first answers 412 where its ``If-Match`` no longer holds, else 409 ``conflict``, and
+    changes nothing. Once the record holds the new token the rotate answers 200 with it,
+    and ``apps_sync_error`` says so where the bearer secrets were not rewritten.
     """
     held = _require_owned(_registry(request), org, credential)
     preconditions.check(credential_etag(held), require=False)
