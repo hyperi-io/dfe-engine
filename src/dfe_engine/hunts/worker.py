@@ -522,8 +522,8 @@ class HuntWorker:
         """Count a statement that filled its cap, and record what it left out.
 
         The count runs only here, so a run under its cap pays nothing for it. It runs the
-        rule's condition again, so it goes out under *fence* as the insert did. A
-        failure is logged rather than raised: the capped rows are committed, and
+        rule's condition again, so it goes out under *fence* as the insert did, and
+        read-only as the insert can't be. A failure is logged rather than raised: the capped rows are committed, and
         failing the run would hold the window and write them again next fire.
 
         Returns:
@@ -531,7 +531,7 @@ class HuntWorker:
             left out or the count or summary could not run.
         """
         try:
-            counted = self._ch.query(count_sql, settings=settings | fence)
+            counted = self._ch.query(count_sql, settings=settings | fence | {"readonly": "1"})
             runtime = dict(zip(counted.column_names, counted.result_rows[0], strict=True))
             matched = int(runtime.pop(MATCHED))
             if matched <= statement.cap:

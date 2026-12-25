@@ -427,6 +427,60 @@ class TestProvidedServicePassword:
         assert not any("CREATE USER" in s for s in client.executed)
 
 
+class TestReconcileKeepsRulesFenced:
+    """What a hunt rule may read stays fenced while tables come and go."""
+
+    _RUNNER = ChServiceRole(name="hunt_runner", mint_user=True, grants=["INSERT ON {db}.*"])
+
+    def _reconcile(self, client: _FakeAdminClient, **provided: str) -> list[str]:
+        ChRbacReconciler(client, database="dfe", provided_passwords=provided).reconcile(
+            tiers=[], service_roles=[self._RUNNER], orgs=[], bindings=[]
+        )
+        return client.executed
+
+    def test_a_source_deployed_during_a_run_keeps_its_policy_and_opens_to_rules(self):
+        class _Deploying(_DiscoveringAdminClient):
+            """A source lands, fenced, as soon as the run has listed the tables."""
+
+            def query(self, sql: str, parameters: dict | None = None) -> SimpleNamespace:
+                answer = super().query(sql, parameters)
+                if "FROM system.columns" in sql and not self._extra:
+                    self._extra = [("dfe", "fresh")]
+                    self._held = [(tenant_policy_name("dfe", "fresh"), "dfe", "fresh")]
+                    answer = SimpleNamespace(result_rows=ORG_TABLES)
+                return answer
+
+        executed = self._reconcile(_Deploying(), hunt_runner="given-by-deploy")
+
+        assert not [stmt for stmt in executed if "DROP ROW POLICY" in stmt]
+        replaced = next(i for i, s in enumerate(executed) if "`dfe_hunt_rule_role` WITH REPL" in s)
+        opened = "GRANT SELECT ON `dfe`.`fresh` TO `dfe_hunt_rule_role`"
+        assert opened in executed[replaced:]
+
+    @pytest.mark.parametrize("refused", ["", "REVOKE SELECT"], ids=["revoked", "revoke-refused"])
+    def test_a_dropped_policy_takes_the_rule_roles_read_with_it(self, refused):
+        """No password for the runner this time, so the rule role's grants aren't replaced."""
+
+        class _HasRuleRole(_DiscoveringAdminClient):
+            def query(self, sql: str, parameters: dict | None = None) -> SimpleNamespace:
+                if "SELECT name FROM system.roles" in sql and "LIKE" not in sql:
+                    return SimpleNamespace(result_rows=[("dfe_hunt_rule_role",)])
+                return super().query(sql, parameters)
+
+            def command(self, stmt: str) -> None:
+                if refused and stmt.startswith(refused):
+                    raise RuntimeError("Code: 497. DB::Exception: refused")
+                super().command(stmt)
+
+        held = [(tenant_policy_name("dfe", "gone"), "dfe", "gone")]
+        executed = self._reconcile(_HasRuleRole(held=held))
+
+        about = [stmt.split(" ON ")[0] for stmt in executed if "`dfe`.`gone`" in stmt]
+        policy = tenant_policy_name("dfe", "gone")
+        both = ["REVOKE SELECT", f"DROP ROW POLICY IF EXISTS `{policy}`"]
+        assert about == ([] if refused else both)
+
+
 class TestReconcileServiceRoles:
     """The service-only reconcile that runs when tenant isolation is off."""
 

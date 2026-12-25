@@ -106,7 +106,12 @@ def runner_world(request, ch_client, ch_params, dfe_db, tmp_path):
             secure=ch_params["secure"],
         )
         yield SimpleNamespace(
-            result=result, store=store, runner=runner, db=dfe_db, reconcile=reconcile
+            result=result,
+            store=store,
+            runner=runner,
+            db=dfe_db,
+            reconcile=reconcile,
+            reconciler=reconciler,
         )
     finally:
         if runner is not None:
@@ -166,8 +171,8 @@ def test_a_hunt_runs_as_the_runner_user(runner_world, ch_client, tmp_path):
 OWN, OTHER = "own-org", "other-org"
 # A rule, and how many of the three rows each org holds it matches within its own org.
 _RULES = {
-    "every-row": ("notEmpty(_org_id)", 3),
-    "another-org": (f"_org_id = '{OTHER}'", 0),
+    "every-row": ("isNotNull(_raw)", 3),
+    "another-orgs-record": ("_raw = 'held-back'", 0),
     "fails-on-the-other-orgs-record": ("toUInt32(ifNull(_raw, '0')) = 1", 3),
 }
 
@@ -280,6 +285,51 @@ def test_a_rule_reads_a_new_table_only_once_it_is_fenced(runner_world, ch_client
     with pytest.raises(DatabaseError, match="SQL_current_tenant_id"):
         client.query(read, settings={"role": held["role"]})
     assert _orgs(client, read) == [OTHER] * 3 + [OWN] * 3
+
+
+@pytest.mark.parametrize("runner_world", ["isolated"], indirect=True)
+def test_a_source_deployed_during_a_reconcile_is_fenced_and_readable(
+    runner_world, ch_client, monkeypatch
+):
+    """The source lands, fenced, once the reconcile has listed the tables."""
+    db, client, reconciler = runner_world.db, runner_world.runner, runner_world.reconciler
+    listed = reconciler.discover_tenant_reachable_tables
+
+    def deploy(dbs: list[str]) -> list[tuple[str, str]]:
+        found = listed(dbs)
+        ch_client.command(f"CREATE TABLE `{db}`.late AS `{db}`.main")
+        fence_tables(ch_client, database=db, tables=["late"])
+        return found
+
+    monkeypatch.setattr(reconciler, "discover_tenant_reachable_tables", deploy)
+    assert runner_world.reconcile().errors == []
+    policies = (
+        "SELECT count() FROM system.row_policies WHERE database = {db:String} AND table = 'late'"
+    )
+    assert ch_client.query(policies, parameters={"db": db}).result_rows == [(1,)]
+    _land_both_orgs(ch_client, db, "late", int(time.time()))
+
+    read = f"SELECT _org_id FROM `{db}`.late"
+    assert client.query(read, settings=rule_settings([OWN])).result_rows == [(OWN,)] * 3
+
+
+@pytest.mark.parametrize("runner_world", ["isolated"], indirect=True)
+def test_a_rule_loses_a_view_with_its_policy_when_the_runner_has_no_password(
+    runner_world, ch_client
+):
+    db, client = runner_world.db, runner_world.runner
+    ch_client.command(f"CREATE VIEW `{db}`.seen AS SELECT _org_id FROM `{db}`.main")
+    assert runner_world.reconcile().errors == []
+    read, held = f"SELECT count() FROM `{db}`.seen", rule_settings([OWN])
+    assert client.query(read, settings=held).result_rows == [(0,)]
+
+    ch_client.command(f"CREATE OR REPLACE VIEW `{db}`.seen AS SELECT _uuid FROM `{db}`.main")
+    ChRbacReconciler(ch_client, database=db).reconcile(
+        tiers=DEFAULT_TIERS, service_roles=DEFAULT_SERVICE_ROLES, orgs=[], bindings=[]
+    )
+
+    with pytest.raises(DatabaseError, match="ACCESS_DENIED"):
+        client.query(read, settings=held)
 
 
 @pytest.mark.parametrize("runner_world", ["isolated"], indirect=True)

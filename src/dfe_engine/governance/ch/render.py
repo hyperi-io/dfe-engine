@@ -48,16 +48,17 @@ _profile_settings = Renderer.profile_settings
 
 
 class FencedGrant(str):
-    """A grant run only when every statement in ``after`` went through.
+    """A statement run only when every statement in ``after`` went through.
 
     A grant opening a table to a fenced role names the statements that fence it, so a
-    refused policy leaves the table closed rather than open.
+    refused policy leaves the table closed rather than open. The drop of a policy names
+    the revoke of the read it fenced.
     """
 
     after: tuple[str, ...]
 
     def __new__(cls, sql: str, *, after: Collection[str]) -> Self:
-        """The grant *sql*, held back when any of *after* failed."""
+        """The statement *sql*, held back when any of *after* failed."""
         stmt = super().__new__(cls, sql)
         stmt.after = tuple(after)
         return stmt
@@ -247,6 +248,15 @@ def _rule_role_base() -> tuple[str, str]:
 
 def _select_on(db: str, table: str) -> str:
     return f"SELECT ON {quote_identifier(db)}.{quote_identifier(table)}"
+
+
+def render_policy_drop(policy: str, db: str, table: str, *, closes_rule_read: bool) -> list[str]:
+    """DDL dropping *policy*, after the hunt rule role's read of the table where it fenced one."""
+    drop = f"DROP ROW POLICY IF EXISTS {quote_identifier(policy)} ON {quote_identifier(db)}.{quote_identifier(table)}"
+    if not closes_rule_read:
+        return [drop]
+    revoke = f"REVOKE {_select_on(db, table)} FROM {quote_identifier(HUNT_RULE_ROLE)}"
+    return [revoke, FencedGrant(drop, after=(revoke,))]
 
 
 def render_rule_reads(tables: Collection[tuple[str, str]]) -> list[str]:

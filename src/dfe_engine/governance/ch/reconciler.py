@@ -33,6 +33,7 @@ from .models import (
     DEFAULT_SERVICE_ROLES,
     DEFAULT_TIERS,
     GROUP_USER_PREFIX,
+    HUNT_RULE_ROLE,
     HUNT_RUNNER,
     META_ORGS_ID,
     META_TIERS_ID,
@@ -48,6 +49,7 @@ from .render import (
     ReplacingGrant,
     render_materialise,
     render_pinned_user,
+    render_policy_drop,
     render_rule_reads,
     render_rule_role,
     render_service_role,
@@ -145,13 +147,15 @@ def compute_drops(
     deny_tables: list[tuple[str, str]] | None = None,
     existing_group_users: set[str] | None = None,
     bindings: list[Any] | None = None,
+    rule_role_exists: bool = False,
 ) -> list[str]:
     """Pure diff: DROP DDL for tenant objects with no config behind them.
 
     Four sweeps, each prefix-scoped so hand-made CH objects are safe:
 
     - ``dfe_rowpol_*`` policies not in the desired tenant set. This also retires
-      the pre-pinned design's per-org literal policies on upgrade.
+      the pre-pinned design's per-org literal policies on upgrade. Where the hunt rule
+      role exists, its read of a table left with no tenant policy goes first.
     - ``dfe_org_*`` roles - ALL of them: the pinned design has no per-org roles,
       so any survivor is the old design's leftover.
     - ``dfe_org_*`` users for orgs no longer registered. An offboarded org whose
@@ -170,9 +174,8 @@ def compute_drops(
     drops: list[str] = []
     for short_name, db, table in existing_policies:
         if short_name.startswith("dfe_rowpol_") and short_name not in desired_policies:
-            drops.append(
-                f"DROP ROW POLICY IF EXISTS {quote_identifier(short_name)} ON {quote_identifier(db)}.{quote_identifier(table)}"
-            )
+            unfenced = rule_role_exists and (db, table) not in org_tables
+            drops += render_policy_drop(short_name, db, table, closes_rule_read=unfenced)
     for role in sorted(existing_org_roles):
         if role.startswith("dfe_org_") and role.endswith("_role"):
             drops.append(f"DROP ROLE IF EXISTS {quote_identifier(role)}")
@@ -454,6 +457,27 @@ class ChRbacReconciler:
             return []
         return render_materialise(orgs, tiers)
 
+    def _open_late_tables(
+        self,
+        known: Collection[tuple[str, str]],
+        result: ReconcileResult,
+        dbs: list[str] | None = None,
+    ) -> list[str]:
+        """Fence and open to hunt rules the ``_org_id`` tables made since ``known`` was read.
+
+        A source deployed during a run opened its own table, and replacing the rule
+        role's grants with the ones for ``known`` closed it again.
+
+        Returns:
+            The statements run.
+        """
+        late = [t for t in self.discover_org_id_tables(dbs) if t not in known]
+        if not late:
+            return []
+        stmts = render_tenant_axis(late) + render_rule_reads(self._rule_tables(late))
+        self._apply(stmts, result)
+        return stmts
+
     # ---- pure render -----------------------------------------------------
 
     @staticmethod
@@ -581,6 +605,8 @@ class ChRbacReconciler:
         # deny policies are built from is parsed straight out of them.
         tiers = resolve_grant_databases(tiers, self._database)
         service_roles = resolve_grant_databases(service_roles, self._database)
+        # Read before the tables, so the policy of a source deployed meanwhile is never one to drop.
+        existing_policies = self._existing_row_policies()
         org_tables = self.discover_org_id_tables()
         org_set = set(org_tables)
         deny_tables = [
@@ -606,6 +632,7 @@ class ChRbacReconciler:
                 result.minted.append(f"group/{b.group}")
 
         missing_roles: list[str] = []
+        existing_roles = self._existing_roles()
         stmts = self.render_all(
             tiers=tiers,
             service_roles=service_roles,
@@ -618,7 +645,7 @@ class ChRbacReconciler:
             deny_tables=deny_tables,
             rule_tables=self._rule_tables(org_tables),
             fenced=self._fenced_tables(),
-            existing_roles=self._existing_roles(),
+            existing_roles=existing_roles,
             missing_roles=missing_roles,
         )
         for entry in missing_roles:
@@ -627,13 +654,14 @@ class ChRbacReconciler:
         existing_group_users = self._existing_group_users()
         drops = compute_drops(
             self._existing_org_roles(),
-            self._existing_row_policies(),
+            existing_policies,
             self._existing_org_users(),
             orgs,
             org_tables,
             deny_tables,
             existing_group_users=existing_group_users,
             bindings=bindings,
+            rule_role_exists=HUNT_RULE_ROLE in existing_roles,
         )
         materialise = self._materialise(orgs, tiers, result)
 
@@ -641,7 +669,8 @@ class ChRbacReconciler:
         self._forget_dropped_groups(
             _stale_group_users(existing_group_users, bindings), bindings, failed, result
         )
-        result.statements = stmts + materialise
+        late = self._open_late_tables(org_set, result)
+        result.statements = stmts + materialise + late
         result.dropped = drops
 
         if result.errors:
@@ -678,6 +707,8 @@ class ChRbacReconciler:
         if rule_role:
             stmts += render_tenant_axis(org_tables) + rule_role
         self._apply(stmts, result)
+        if rule_role:
+            stmts += self._open_late_tables(org_tables, result, [self._database])
         result.statements = stmts
         if result.errors:
             logger.warning(
