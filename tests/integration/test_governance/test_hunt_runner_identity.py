@@ -291,9 +291,7 @@ def _preview(service: RuleCreationService, db: str, table: str, where: str):
     return service._preview_volume(rule, 60, [OWN])
 
 
-def test_a_held_preview_gives_one_answer_for_a_closed_table(
-    runner_world, ch_client, rule_checks
-):
+def test_a_held_preview_gives_one_answer_for_a_closed_table(runner_world, ch_client, rule_checks):
     """The answer names what the author typed, and no other table."""
     db = runner_world.db
     ch_client.command(f"CREATE TABLE `{db}`.closed_table AS `{db}`.main")
