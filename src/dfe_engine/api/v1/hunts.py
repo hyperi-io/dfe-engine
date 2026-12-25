@@ -529,7 +529,8 @@ class HuntExecution(BaseModel):
     status: str = Field(description="completed, or failed when the fire raised")
     rows_returned: int = Field(description="Rows the fire wrote. A failed fire is 0")
     error: str | None = Field(
-        default=None, description="Why the fire failed. Absent when it completed"
+        default=None,
+        description="Why the fire failed, or which rules a completed fire ran without. Absent otherwise",
     )
     execution_time_ms: float = Field(description="How long the fire took, in milliseconds")
     cost_window_minutes: int = Field(

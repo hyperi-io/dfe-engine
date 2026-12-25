@@ -52,7 +52,7 @@ from dfe_engine.api.v1.sources import (
 )
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
-from dfe_engine.auth.models import AuthContext
+from dfe_engine.auth.models import AuthContext, AuthorizationError
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud import GitCrud, ResourceNotFoundError
 from dfe_engine.gitcrud.auto_merge import AutoMergeState, resolve_state, set_stored
@@ -215,6 +215,18 @@ def _require_shown(request: Request, user: AuthContext, gc: GitCrud, cls: str, n
             require_source_readable(request, user, get_source_registry(), name)
     elif name not in _shown_names(request, user, gc, cls, [name]):
         raise ResourceNotFoundError(name)
+
+
+def may_read_resource(
+    request: Request, user: AuthContext, gc: GitCrud, cls: str, name: str
+) -> bool:
+    """Whether the vars route here shows the caller *name* of *cls*, a registered class."""
+    try:
+        _require_class_read(request, user, gc.registry.get(cls))
+        _require_shown(request, user, gc, cls, name)
+    except AuthorizationError, ProblemError, ResourceNotFoundError:
+        return False
+    return True
 
 
 @router.get("/classes", response_model=Page[ClassInfo])

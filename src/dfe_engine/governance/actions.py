@@ -71,6 +71,12 @@ type ChangeGuard = Callable[[str, str, str, dict], str | None]
 Returns why invoke would refuse that change, or None where it would not.
 """
 
+type Told = Callable[[str, str, str], str | None]
+"""Takes a class, a resource and why a change there is refused.
+
+Returns what the caller is told of it, or None to say nothing.
+"""
+
 
 @functools.cache
 def _warn_stored_credential(name: str, targets: tuple[str, ...]) -> None:
@@ -222,6 +228,16 @@ def _mask_param(doc: dict, pname: str) -> None:
                 "$param": pname,
                 "map": {table.get(key, key): item for key, item in ref[1].items()},
             }
+
+
+def _whole_reason(_cls: str, _name: str, reason: str) -> str:
+    return reason
+
+
+def _report(errors: list[str], where: str, reason: str | None) -> None:
+    """Add ``reason`` to ``errors`` once, unless the caller is not to be told."""
+    if reason is not None and f"{where}: {reason}" not in errors:
+        errors.append(f"{where}: {reason}")
 
 
 def _read_scope_refusal(change: VarChange) -> str | None:
@@ -432,12 +448,14 @@ class ActionStore:
         override: bool,
         collect: bool,
         resolved: dict[str, Any] | None = None,
+        told: Told = _whole_reason,
     ) -> tuple[dict[tuple[str, str], dict], builtins.list[dict[str, Any]], builtins.list[str]]:
         """Resolve an action's changes into (docs, diff, errors).
 
         collect=False is the invoke path: the first violation raises, keeping the
         action atomic. collect=True is the validate path: every violation is
         reported in one pass so an author fixes the lot in one round trip.
+        ``told`` words each reason taken from a stored document for the report.
         ``resolved`` carries the checked param values. Substitution happens
         BEFORE commit-policy validation so the resolved literal is what gets
         validated.
@@ -505,7 +523,7 @@ class ActionStore:
                     if refusal is not None:
                         if not collect:
                             raise ActionForbiddenError(refusal) from None
-                        errors.append(f"{ch.cls}/{ch.name}:{ch.path}: {refusal}")
+                        _report(errors, f"{ch.cls}/{ch.name}:{ch.path}", told(*key, refusal))
                         continue
                     docs[key] = self._new_document(ch.cls, ch.name)
                 stored[key] = copy.deepcopy(docs[key])
@@ -517,7 +535,7 @@ class ActionStore:
             except contract.MaskedValueError as exc:
                 if not collect:
                     raise
-                errors.append(f"{ch.cls}/{ch.name}:{ch.path}: {exc}")
+                _report(errors, f"{ch.cls}/{ch.name}:{ch.path}", told(*key, str(exc)))
                 continue
             # The diff is returned to the caller, so a credential in it is masked.
             diff.append(
@@ -537,12 +555,12 @@ class ActionStore:
             for violation in added:
                 if not collect:
                     raise violation
-                errors.append(f"{cls}/{name}: {violation}")
+                _report(errors, f"{cls}/{name}", told(cls, name, str(violation)))
             refusal = self._document_refusal(cls, name, doc)
             if refusal is not None:
                 if not collect:
                     raise InvalidDocumentError(f"{cls}/{name}: {refusal}")
-                errors.append(f"{cls}/{name}: {refusal}")
+                _report(errors, f"{cls}/{name}", told(cls, name, refusal))
         return docs, diff, errors
 
     def _document_refusal(self, cls: str, name: str, doc: dict) -> str | None:
@@ -587,6 +605,7 @@ class ActionStore:
         policy: PolicyStore | None = None,
         override: bool = False,
         guard: ChangeGuard | None = None,
+        told: Told = _whole_reason,
     ) -> tuple[builtins.list[dict[str, Any]], builtins.list[str]]:
         """Validate an UNSAVED action definition. Nothing is written.
 
@@ -607,13 +626,20 @@ class ActionStore:
             override: Whether the caller holds the grant that lifts a lock.
             guard: The check invoke runs on each change against the document the
                 whole action leaves. None runs none.
+            told: Words a reason taken from a stored document for the caller, or None
+                to leave it out. ``guard`` words its own.
 
         Returns:
             The would-be diff and every violation, each naming the change it refuses.
         """
         representatives = {n: s.representative() for n, s in action.params.items()}
         docs, diff, errors = self._walk(
-            action, policy=policy, override=override, collect=True, resolved=representatives
+            action,
+            policy=policy,
+            override=override,
+            collect=True,
+            resolved=representatives,
+            told=told,
         )
         for ch in action.changes:
             where = f"{ch.cls}/{ch.name}:{ch.path}"
@@ -637,10 +663,12 @@ class ActionStore:
                 _apply(branch, ch.path, branch_value)
                 for violation in added_violations(stored, branch, keda_by_default=default):
                     if str(violation) not in shown:
-                        errors.append(f"{where}: {label}: {violation}")
+                        reason = told(ch.cls, ch.name, str(violation))
+                        _report(errors, f"{where}: {label}", reason)
                 branch_document = self._document_refusal(ch.cls, ch.name, branch)
                 if branch_document is not None and branch_document != landed_document:
-                    errors.append(f"{where}: {label}: {branch_document}")
+                    reason = told(ch.cls, ch.name, branch_document)
+                    _report(errors, f"{where}: {label}", reason)
                 if guard is None:
                     continue
                 branch_refusal = guard(ch.cls, ch.name, ch.path, branch)

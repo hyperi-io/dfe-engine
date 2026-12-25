@@ -312,7 +312,7 @@ Defining an action needs `governance:write`.
 
 | Path | Method | Purpose |
 |---|---|---|
-| `/governance/admin/actions/validate` | POST | Check a def: EVERY violation + would-be diff, no commit |
+| `/governance/admin/actions/validate` | POST | Check a def: EVERY violation + would-be diff, no commit. `not_shown` names each class/name left out of the diff because the caller may not read it |
 | `/governance/admin/actions` | POST | Define (`governance:write`). `required_action` optional |
 | `/governance/admin/actions/{name}` | DELETE | Remove a def |
 | `/gitops/classes` | GET | Class select (filter on `action_writable`) |

@@ -168,3 +168,127 @@ def test_a_reader_across_orgs_reads_the_change_log(deploy, caller):
 
     assert resp.status_code == 200, resp.text
     assert resp.json()["entries"]
+
+
+_ACTIONS = "/api/v1/governance"
+_AUTHOR = ["governance:write", "helmvars:write", "hunt:write", "rule:write", "source:write"]
+
+# One change to a document of each class, with the value stored there.
+_CHANGES = {
+    ("hunts", "beacon", "cron"): ("5 * * * *", "* * * * *"),
+    ("rules", "certutil", "description"): ("new text", "stored text"),
+    ("infravars", "kafka", "kafka.replicas"): (7, 5),
+    ("sources", "other-fetch", "description"): ("new text", "other text"),
+}
+
+
+@pytest.fixture
+def dialled(deploy):
+    """The deploy repo with a stored value behind each change of ``_CHANGES``."""
+    rule = {"rule_id": "certutil", "name": "certutil", "where_clause": "a = 1"}
+    deploy.put("rules", "certutil", rule | {"description": "stored text"}, actor="a")
+    aliased = {"rule_id": "aliased", "where_clause": "a = 1 AS stored_alias"}
+    deploy.put("rules", "aliased", rule | aliased, actor="a")
+    hunt = deploy.get("hunts", "beacon")
+    hunt |= {"log_buffer": 60, "rules": [{"rule_name": "certutil"}]}
+    hunt |= {"global_source_table_name": "dfe.main", "global_target_table_name": "dfe.detection"}
+    deploy.put("hunts", "beacon", hunt, actor="a")
+    deploy.put("infravars", "kafka", {"kafka": {"replicas": 5}}, actor="a")
+    source = deploy.get("sources", "other-fetch")
+    deploy.put("sources", "other-fetch", source | {"description": "other text"}, actor="a")
+    return deploy
+
+
+def _dial(changes) -> dict:
+    return {
+        "name": "dial",
+        "description": "dial",
+        "required_action": "action:invoke:dial",
+        "changes": [
+            {"cls": cls, "name": name, "path": path, "value": value}
+            for (cls, name, path), value in changes.items()
+        ],
+    }
+
+
+@pytest.mark.parametrize("route", ["validate", "invoke"])
+@pytest.mark.parametrize(
+    ("grants", "scoped", "shown"),
+    [
+        pytest.param([], False, set(), id="no-reads"),
+        pytest.param(["rule:read"], False, {"rules"}, id="one-class"),
+        pytest.param(
+            [*_READS, "helmvars:read"], True, {"rules", "infravars"}, id="held-to-another-org"
+        ),
+        pytest.param(
+            [*_READS, "helmvars:read"],
+            False,
+            {"hunts", "rules", "infravars", "sources"},
+            id="across-orgs",
+        ),
+    ],
+)
+def test_an_action_diff_shows_what_the_caller_may_read(
+    dialled, caller, route, grants, scoped, shown
+):
+    action = _dial({key: new for key, (new, _) in _CHANGES.items()})
+    dialled.put("actions", "dial", action, actor="a")
+    author = caller([*_AUTHOR, "action:invoke:dial", *grants], scoped=scoped)
+
+    if route == "validate":
+        resp = author.post(f"{_ACTIONS}/admin/actions/validate", json=action)
+    else:
+        resp = author.post(f"{_ACTIONS}/actions/dial/invoke", params={"dry_run": True})
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert {(d["cls"], d["name"], d["path"]): (d["new"], d["old"]) for d in body["diff"]} == {
+        key: values for key, values in _CHANGES.items() if key[0] in shown
+    }
+    assert body["not_shown"] == [f"{cls}/{name}" for cls, name, _ in _CHANGES if cls not in shown]
+
+
+# Changes refused for what is stored, each with text only its document holds.
+_REFUSED = {
+    "scale_down_refused": ({("infravars", "kafka", "kafka.replicas"): 3}, "5 -> 3"),
+    "invalid_document": ({("rules", "aliased", "description"): "new text"}, "stored_alias"),
+}
+
+
+@pytest.mark.parametrize("route", ["validate", "invoke"])
+@pytest.mark.parametrize("code", list(_REFUSED))
+@pytest.mark.parametrize("reads", [True, False], ids=["reader", "no-reads"])
+def test_an_action_refusal_quotes_only_what_the_caller_may_read(
+    dialled, caller, route, code, reads
+):
+    changes, quoted = _REFUSED[code]
+    ((cls, name, path),) = changes
+    action = _dial(changes)
+    dialled.put("actions", "dial", action, actor="a")
+    grants = ["helmvars:read", "rule:read"] if reads else []
+    author = caller([*_AUTHOR, "action:invoke:dial", *grants], scoped=False)
+
+    if route == "validate":
+        resp = author.post(f"{_ACTIONS}/admin/actions/validate", json=action)
+        assert resp.json()["valid"] is False
+        (told,) = resp.json()["errors"]
+    else:
+        resp = author.post(f"{_ACTIONS}/actions/dial/invoke")
+        assert resp.json()["code"] == code
+        told = resp.json()["detail"]
+
+    assert (quoted in told) is reads, told
+    if not reads:
+        where = f"{cls}/{name}" + (f":{path}" if cls == "infravars" else "")
+        assert told == f"{where}: refused, and the reason is not shown because you may not read it"
+
+
+def test_a_validate_without_the_write_grant_tells_nothing_of_the_document(dialled, caller):
+    author = caller(["governance:write"], scoped=False)
+    answers = []
+    for replicas in (3, 7):
+        action = _dial({("infravars", "kafka", "kafka.replicas"): replicas})
+        answers.append(author.post(f"{_ACTIONS}/admin/actions/validate", json=action).json())
+
+    assert answers[0] == answers[1]
+    assert answers[0]["valid"] is False

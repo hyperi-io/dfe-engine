@@ -91,6 +91,9 @@ _SIZING_SUFFIX = ".data-charts.values.yaml"
 MANAGED_REFUSAL = "managed_by_provider"
 """The 409 code for a write to a value DFE does not set because it does not run the service."""
 
+SCALE_DOWN_REFUSAL = "scale_down_refused"
+"""The 400 code for an edit that lowers or un-declares a node or broker count."""
+
 
 class BackingReload(StrEnum):
     """What Argo syncing this change actually does to the running store."""
@@ -641,7 +644,7 @@ def _guard_member_count(
         raise ProblemError(
             400,
             f"{count} is up-only: {change}. {spec.scale_down_reason}.{remedy}",
-            code="scale_down_refused",
+            code=SCALE_DOWN_REFUSAL,
         )
 
 

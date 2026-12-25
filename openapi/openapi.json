@@ -35504,7 +35504,7 @@
           "Governed Ops: Actions"
         ],
         "summary": "Invoke Action",
-        "description": "Invoke a defined action - gated on the action's OWN required_action.\n\n``body.params`` supplies values for the action's declared params (422 on a\nconstraint violation. Omitted params take their defaults). A hunt or rule\ndocument the action would leave invalid is 422 ``invalid_document``, with the\nhunts API's own message. A change to the infra overlay meets the backing-services\nguards on what the action leaves, dry run included, whatever the caller holds:\n409 ``managed_by_provider`` for a read-only value of a service DFE does not run,\nthen 400 ``scale_down_refused`` where it lowers or un-declares a node or broker\ncount.\nDirect commit in dev/solo. A production+team invoke is routed to a review PR (or\n409 ``review_required`` when no forge is configured).",
+        "description": "Invoke a defined action - gated on the action's OWN required_action.\n\n``body.params`` supplies values for the action's declared params (422 on a\nconstraint violation. Omitted params take their defaults). A hunt or rule\ndocument the action would leave invalid is 422 ``invalid_document``, with the\nhunts API's own message. A change to the infra overlay meets the backing-services\nguards on what the action leaves, dry run included, whatever the caller holds:\n409 ``managed_by_provider`` for a read-only value of a service DFE does not run,\nthen 400 ``scale_down_refused`` where it lowers or un-declares a node or broker\ncount.\n``diff`` holds the changes to what the caller may read, and ``not_shown`` names the\nrest. A refusal there gives no reason.\nDirect commit in dev/solo. A production+team invoke is routed to a review PR (or\n409 ``review_required`` when no forge is configured).",
         "operationId": "governance.actions.invoke",
         "parameters": [
           {
@@ -35626,7 +35626,7 @@
           "Governed Ops: Actions"
         ],
         "summary": "Validate Action",
-        "description": "Dry-check an action definition: every violation + the would-be diff.\n\nNothing is committed - this is the authoring hand-hold, run before the\ndefine endpoint so a wizard can show the full diff and every problem in\none round trip. That includes each class the caller lacks write on, and each change invoke would refuse under the\ninfra overlay guards (``managed_by_provider``, ``scale_down_refused``), on\nevery enum map branch, reported by its message.",
+        "description": "Dry-check an action definition: every violation + the would-be diff.\n\nNothing is committed - this is the authoring hand-hold, run before the\ndefine endpoint so a wizard can show the full diff and every problem in\none round trip. That includes each class the caller lacks write on, and each change invoke would refuse under the\ninfra overlay guards (``managed_by_provider``, ``scale_down_refused``), on\nevery enum map branch, reported by its message. ``diff`` holds the changes to what\nthe caller may read, and ``not_shown`` names the rest.",
         "operationId": "governance.admin.actions.validate",
         "requestBody": {
           "content": {
@@ -45548,7 +45548,7 @@
               }
             ],
             "title": "Error",
-            "description": "Why the fire failed. Absent when it completed"
+            "description": "Why the fire failed, or which rules a completed fire ran without. Absent otherwise"
           },
           "execution_time_ms": {
             "type": "number",
@@ -46520,6 +46520,15 @@
             },
             "type": "array",
             "title": "Diff"
+          },
+          "not_shown": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Not Shown",
+            "description": "Each class/name the action changes that the caller may not read, left out of diff",
+            "default": []
           }
         },
         "type": "object",
@@ -52927,7 +52936,7 @@
               }
             ],
             "title": "Error",
-            "description": "Why the fire failed. Absent when it completed"
+            "description": "Why the fire failed, or which rules a completed fire ran without. Absent otherwise"
           },
           "execution_time_ms": {
             "type": "number",
@@ -61457,6 +61466,15 @@
             },
             "type": "array",
             "title": "Diff"
+          },
+          "not_shown": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Not Shown",
+            "description": "Each class/name the definition changes that the caller may not read, left out of diff. An error on one gives no reason",
+            "default": []
           }
         },
         "type": "object",

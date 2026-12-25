@@ -87,6 +87,13 @@ class UnknownHuntCustomers(EmptyHuntQuery):
     """A rules hunt holding a customer the engine stored no tenant ids for, so it runs nothing."""
 
 
+def _skipped(spec: HuntSpec) -> str:
+    """Each rule the hunt runs without and why, for the fire's record, or empty."""
+    return "; ".join(
+        f"rule {name} did not run: {reason}" for name, reason in sorted(spec.skipped_rules.items())
+    )
+
+
 def _written_rows(result: Any) -> int:
     """Rows an INSERT wrote, from the driver's summary. 0 when it reports none.
 
@@ -407,10 +414,12 @@ class HuntWorker:
                 "watermark is held until the hunt is saved again through the API"
             )
         statements = [statement for statement in spec.queries if statement.sql.strip()]
+        skipped = _skipped(spec)
         if not statements:
             raise EmptyHuntQuery(
                 f"hunt {spec.hunt_id} has no query to run: its rules compiled to nothing, "
                 "so the watermark is held and this fire is a failure, not a clean run"
+                + (f". {skipped}" if skipped else "")
             )
 
         last = self._coord.get_watermark(spec.hunt_id)
@@ -482,6 +491,7 @@ class HuntWorker:
             spec.hunt_id,
             scheduled_start,
             written,
+            error=skipped,
             duration_ms=elapsed * 1000,
             cost_window_minutes=window_minutes,
             cost_estimate=estimate,

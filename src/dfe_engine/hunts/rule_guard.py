@@ -418,6 +418,17 @@ def refuse_offbox_calls(
     return None
 
 
+def org_column_refusal(subject: str = "A rule's detection condition") -> str:
+    """The refusal of a condition whose one fault is reading the org column.
+
+    A hunt skips that rule and runs the rest. Any other refusal holds the whole hunt.
+    """
+    return (
+        f"{subject} may not name {ORG_ID_COLUMN}, on its own or through * or "
+        "COLUMNS('...'): take it out and name the orgs in the hunt's customers"
+    )
+
+
 def refuse_condition_escape(
     where: str | WhereText,
     *,
@@ -493,10 +504,7 @@ def refuse_condition_escape(
             "write the value out wherever the condition uses it"
         )
     if names_a_column(tokens, ORG_ID_COLUMN, record="_json"):
-        return (
-            f"{subject} may not name {ORG_ID_COLUMN}, on its own or through * or "
-            "COLUMNS('...'): take it out and name the orgs in the hunt's customers"
-        )
+        return org_column_refusal(subject)
     return None
 
 
