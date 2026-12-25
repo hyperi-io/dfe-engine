@@ -31,6 +31,7 @@ from clickhouse_connect.driver.exceptions import DatabaseError
 from common.hunt_files import write_hunt, write_rule
 
 from dfe_engine.api.v1 import rulesV2
+from dfe_engine.clickhouse.all_sources import ALL_SOURCES, merge_columns, merge_table_ddl
 from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
 from dfe_engine.governance.ch.models import DEFAULT_SERVICE_ROLES, DEFAULT_TIERS
 from dfe_engine.governance.ch.reconciler import ChRbacReconciler, fence_tables
@@ -43,6 +44,7 @@ from dfe_engine.hunts.runner import HuntRunner
 from dfe_engine.hunts.schedule import current_fire
 from dfe_engine.hunts.spec_loader import load_specs
 from dfe_engine.hunts.worker import HuntWorker
+from dfe_engine.schema.applier import live_columns
 from dfe_engine.secrets import build_secrets
 from dfe_engine.settings import ClickHouseSettings, DFESettings, SecretsSettings
 
@@ -277,9 +279,89 @@ def rule_checks(runner_world, ch_params, monkeypatch):
     engine = ClickHouseManager({f"ch_{key}": value for key, value in ch_params.items()})
     monkeypatch.setattr(ClickHouseManager, "_instance", engine)
     yield RuleCreationService(
-        ch_config={"ch_host": ch_params["host"]}, rule_client=lambda: runner_world.runner
+        ch_config={"ch_host": ch_params["host"]},
+        rule_client=lambda: runner_world.runner,
+        data_database=runner_world.db,
     )
     engine.close()
+
+
+def _preview(service: RuleCreationService, db: str, table: str, where: str):
+    rule = Rule(rule_id="r1", name="r1", source_db=db, source_table=table, where_clause=where)
+    return service._preview_volume(rule, 60, [OWN])
+
+
+def test_a_held_preview_gives_one_answer_for_a_closed_table(
+    runner_world, ch_client, rule_checks
+):
+    """The answer names what the author typed, and no other table."""
+    db = runner_world.db
+    ch_client.command(f"CREATE TABLE `{db}`.closed_table AS `{db}`.main")
+    ch_client.command(f"CREATE TABLE `{db}`.dropped_table AS `{db}`.main")
+    fence_tables(ch_client, database=db, tables=["dropped_table"])
+    ch_client.command(f"DROP TABLE `{db}`.dropped_table SYNC")
+    asked = ("closed_table", "closed_tabl", "mian", "nothing_like_it", "dropped_table")
+
+    answers = {
+        table: _preview(rule_checks, db, table, where).warnings[0].replace(table, "<typed>")
+        for table in asked
+        for where in ("_raw = 'a'", "hiden = 1")
+    }
+
+    assert len(set(answers.values())) == 1, answers
+    [answer] = set(answers.values())
+    assert f"{db}.<typed> is not a table your orgs can read" in answer
+    assert db not in answer.replace(f"{db}.<typed>", "")
+
+
+def test_a_held_preview_of_all_sources_counts_the_callers_orgs(
+    runner_world, ch_client, rule_checks
+):
+    db = runner_world.db
+    ch_client.command(f"CREATE TABLE `{db}`.second AS `{db}`.main")
+    for table in ("main", "second"):
+        _land_both_orgs(ch_client, db, table, int(time.time()))
+    columns = merge_columns(
+        landing_columns=live_columns(client=ch_client, database=db, table="main"),
+        landing_table="main",
+    )
+    ch_client.command(merge_table_ddl(columns=columns, database=db, members=["main", "second"]))
+    fence_tables(ch_client, database=db)
+
+    found = _preview(rule_checks, db, ALL_SOURCES, "_raw = '1'")
+    other = _preview(rule_checks, db, ALL_SOURCES, "_raw = 'held-back'")
+
+    assert (found.estimated_rows, found.rows_in_window) == (6, 6), found.warnings
+    assert (other.estimated_rows, other.rows_in_window) == (0, 6), other.warnings
+
+
+def test_a_hunt_writes_to_a_results_table_its_save_fenced(
+    runner_world, ch_client, rule_checks, tmp_path
+):
+    """The insert reads past detections out of the results table, so the rule role must reach it."""
+    db, client = runner_world.db, runner_world.runner
+    ch_client.command(f"CREATE TABLE `{db}`.my_results AS `{db}`.detection")
+    hunt = f"own_{uuid.uuid4().hex[:8]}"
+    write_rule(tmp_path / "rules", f"{hunt}_rule", "isNotNull(_raw)")
+    write_hunt(tmp_path / "hunts", hunt, f"{hunt}_rule", db, customers=[OWN])
+    path = tmp_path / "hunts" / f"{hunt}.yaml"
+    path.write_text(
+        path.read_text(encoding="utf-8").replace(f"{db}.detection", f"{db}.my_results"),
+        encoding="utf-8",
+    )
+    specs = load_specs(tmp_path / "hunts", rules_dir=tmp_path / "rules", max_detections=100)
+    fire = current_fire(hunt, 60, int(time.time()))
+    _land_both_orgs(ch_client, db, "main", fire)
+    coord = ChCoordinator(client, database=db, sleep=lambda _s: None, monotonic=lambda: 0.0)
+    coord.ensure_schema()
+
+    with pytest.raises(DatabaseError, match="ACCESS_DENIED"):
+        HuntWorker(client, coord).run(specs[hunt], fire)
+
+    rule_checks.fence_targets([(db, "detection"), (db, "my_results")])
+
+    assert HuntRunner(coord, HuntWorker(client, coord), specs, cap=2).tick(fire + 1) == 1
+    assert _orgs(ch_client, f"SELECT _org_id FROM `{db}`.my_results") == [OWN] * 3
 
 
 def _plan(service: RuleCreationService, table: str, where: str, tenant_ids) -> list[str]:
@@ -301,11 +383,7 @@ def test_a_held_authors_rule_is_planned_as_the_hunt_runs_it(runner_world, ch_cli
     assert "`nope` is not a column" in refused
     for where in ("hidden = 1", "hiden = 1", "hidden = [1]"):
         assert _plan(rule_checks, unfenced, where, [OWN]) == [], where
-        rule = Rule(
-            rule_id="r1", name="r1", source_db=db, source_table="unfenced", where_clause=where
-        )
-        [warning] = rule_checks._preview_volume(rule, 60, [OWN]).warnings
-        assert "ACCESS_DENIED" in warning, where
+        assert _preview(rule_checks, db, "unfenced", where).estimated_rows is None
     [seen] = _plan(rule_checks, unfenced, "hiden = 1", None)
     assert "`hiden` is not a column" in seen
 

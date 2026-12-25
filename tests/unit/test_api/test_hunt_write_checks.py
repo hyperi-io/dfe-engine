@@ -272,6 +272,25 @@ class TestEachRuleIsCheckedWhereTheRunnerReadsAndWrites:
             None,
         )
 
+    def test_a_results_table_of_its_own_is_fenced_at_the_save(
+        self, client, admin_headers, clickhouse, api_settings, monkeypatch
+    ):
+        fenced = []
+        monkeypatch.setattr(
+            RuleCreationService, "fence_targets", lambda _self, targets: fenced.extend(targets)
+        )
+        _plant_rule(api_settings, "targeted", "dfe.main")
+        clickhouse.tables = {("dfe", "alerts"): _INSERT_COLUMNS}
+
+        resp = client.post(
+            HUNTS,
+            json=_hunt(rules=["targeted"], global_target_table_name="dfe.alerts"),
+            headers=admin_headers,
+        )
+
+        assert resp.status_code == 201, resp.text
+        assert fenced == [("dfe", "alerts")]
+
     def test_a_broken_per_rule_target_is_refused(self, client, clickhouse, api_settings):
         _plant_rule(api_settings, "targeted", "dfe.main")
 

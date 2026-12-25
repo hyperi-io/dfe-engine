@@ -1599,7 +1599,7 @@ def _run_stored_rule(
 
     from dfe_engine.clickhouse.quoting import quote_identifier
     from dfe_engine.hunts.hunt_output import matching_rows, row_alias
-    from dfe_engine.hunts.rule_creation_service import RuleClientUnavailableError
+    from dfe_engine.hunts.rule_creation_service import RuleNotRunError
 
     if rule is None:
         try:
@@ -1670,7 +1670,7 @@ def _run_stored_rule(
     started = time.perf_counter()
     try:
         result = service.run_rule(sql, database, table, tenant_ids)
-    except RuleClientUnavailableError as exc:
+    except RuleNotRunError as exc:
         return answer(
             estimate=estimate, errors=[SqlValidationError(message=f"The rule was not run: {exc}")]
         )

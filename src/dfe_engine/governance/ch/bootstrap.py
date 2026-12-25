@@ -23,8 +23,10 @@ import os
 import threading
 from typing import Any
 
+from dfe_engine.clickhouse.role_catalogue import catalogue
+
 from .bindings import derive_group_bindings
-from .models import DEFAULT_SERVICE_ROLES, ChServiceRole, catalogue
+from .models import DEFAULT_SERVICE_ROLES, ChServiceRole
 from .reconciler import ReconcileResult, reconcile_ch_rbac, reconcile_ch_service_roles
 
 _ENABLED_VALUES = ("true", "1", "yes")

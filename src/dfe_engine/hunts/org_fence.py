@@ -20,10 +20,10 @@ from collections.abc import Collection
 from functools import lru_cache
 from typing import Any
 
+from dfe_engine.clickhouse.role_catalogue import TENANT_SETTING
 from dfe_engine.governance.ch.models import (
     HUNT_RULE_ROLE,
     HUNT_RUNNER,
-    TENANT_SETTING,
     service_user_name,
     tenant_pin,
 )

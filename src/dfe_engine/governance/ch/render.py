@@ -23,11 +23,11 @@ from typing import Any, Self
 from dfe_schemas.render import Renderer
 
 from dfe_engine.clickhouse.quoting import quote_identifier, quote_literal
+from dfe_engine.clickhouse.role_catalogue import TENANT_SETTING
 
 from .models import (
     HUNT_RULE_ROLE,
     TENANT_ROLE,
-    TENANT_SETTING,
     TENANT_SYSTEM_GRANTS,
     ChServiceRole,
     ChTier,

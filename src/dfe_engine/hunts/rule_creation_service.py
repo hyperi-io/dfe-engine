@@ -35,7 +35,7 @@ Usage::
 
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, Literal, Protocol
@@ -77,7 +77,7 @@ from .hdx_sanitizer import (
     HdxSanitizer,
     split_time_window,
 )
-from .hunt_target_check import missing_columns
+from .hunt_target_check import DETECTION_TABLE, missing_columns
 from .rule_condition import (
     MAX_CONDITION_SQL_BYTES,
     MAX_WHERE_BYTES,
@@ -430,6 +430,9 @@ _PLAN_SETTINGS = {
 # backslash in a quoted name can spell one.
 _NAMES_A_PART = re.compile(r"_part|[`\"][^`\"]*\\")
 
+# UNKNOWN_TABLE, UNKNOWN_DATABASE and ACCESS_DENIED, which name tables a held author may not know of.
+_CLOSED_TABLE_CODES = frozenset({60, 81, 497})
+
 # ClickHouse error codes the preview names in its own words.
 _TOO_MANY_ROWS = 158
 _MEMORY_LIMIT_EXCEEDED = 241
@@ -472,6 +475,14 @@ def unknown_field_error(exc: BaseException) -> SqlValidationError | None:
     )
 
 
+def _closed_table(db: str, table: str) -> str:
+    """The one answer to a held author for a table that isn't there and for one its orgs can't read."""
+    return (
+        f"{db}.{table} is not a table your orgs can read, or the rule looks up one that is not. "
+        "A new table opens once its row policy is applied"
+    )
+
+
 def preview_failure_reason(
     exc: ClickHouseError, guard: DetectionGuardSettings, window: int, source: str
 ) -> str:
@@ -500,8 +511,8 @@ def preview_failure_reason(
 # -- Service ------------------------------------------------
 
 
-class RuleClientUnavailableError(RuntimeError):
-    """There is no ClickHouse client to run a rule's statement on."""
+class RuleNotRunError(RuntimeError):
+    """Why a rule's statement was not run, in words its author may read."""
 
 
 class RuleCreationService:
@@ -855,6 +866,26 @@ class RuleCreationService:
         if missing:
             return f"{database}.{table} lacks the columns the runner writes: {', '.join(missing)}"
         return None
+
+    def fence_targets(self, targets: Iterable[tuple[str, str]]) -> None:
+        """Give each results table a hunt names its tenant policy now, not at the next reconcile.
+
+        The runner reads past detections out of the table under the rule role, which reaches
+        a table only once it has one. The core detection table always has.
+
+        Args:
+            targets: The ``(database, table)`` pairs a hunt writes to.
+        """
+        from ..governance.ch.reconciler import fence_tables
+
+        named = [t for db, t in targets if db == self._data_database and t != DETECTION_TABLE]
+        client = self._query_client() if named else None
+        if client is None:
+            return
+        try:
+            fence_tables(client, database=self._data_database or "", tables=named)
+        except Exception as exc:
+            logger.warning("results table fence not applied", tables=named, error=str(exc))
 
     def _with_rule_sql(self, request: RuleCreateRequest) -> RuleCreateRequest:
         """The request with ``user_sql`` set to the SELECT its source and detection compile to.
@@ -1317,18 +1348,16 @@ class RuleCreationService:
         None is a caller who may read every org, so it goes out as the engine with no policy.
 
         Raises:
-            ClickHouseError: The orgs have no policy on the table.
+            RuleNotRunError: The table isn't there, or has no policy for the orgs yet.
         """
         if tenant_ids is None:
             return self._query_client(), {}
         client, held = self._rule_client(), rule_settings(tenant_ids)
         if client is not None:
-            # A refusal of the condition quotes the table's columns, and ClickHouse makes it before it checks the grant on them.
-            readable = (
-                f"EXPLAIN PLAN SELECT 1 FROM {quote_identifier(db)}.{quote_identifier(table)}"  # noqa: S608 - quoted source
-            )
-            # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
-            client.command(readable, settings=held)
+            # ClickHouse refuses a statement by naming the columns and tables near the ones it reads, and does so before it checks the grant on them.
+            granted = f"CHECK GRANT SELECT ON {quote_identifier(db)}.{quote_identifier(table)}"
+            if client.command(granted, settings=held) == 0:
+                raise RuleNotRunError(_closed_table(db, table))
         return client, held
 
     def run_rule(
@@ -1351,17 +1380,23 @@ class RuleCreationService:
             settings: ClickHouse settings to send over the preview's own.
 
         Raises:
-            RuleClientUnavailableError: There is no client to run it on.
+            RuleNotRunError: There is no client to run it on, or the orgs can't read a table it reads.
         """
         client, held = self._condition_client(db, table, tenant_ids)
         if client is None:
-            raise RuleClientUnavailableError(
+            raise RuleNotRunError(
                 "no ClickHouse is configured"
                 if tenant_ids is None
                 else "the hunt runner's ClickHouse user is not ready yet"
             )
         bounds = preview_settings(self._hunts.detection_guard) | (settings or {})
-        return client.query(sql, settings=bounds | held)
+        try:
+            return client.query(sql, settings=bounds | held)
+        except ClickHouseError as exc:
+            if not held or parse_code(exc) not in _CLOSED_TABLE_CODES:
+                raise
+            logger.warning("rule reads a closed table", table=f"{db}.{table}", error=str(exc))
+            raise RuleNotRunError(_closed_table(db, table)) from None
 
     def _json_path_warnings(
         self, rule: Rule, where: WhereText, tenant_ids: list[str] | None
@@ -1387,7 +1422,7 @@ class RuleCreationService:
         partial_read = {"read_overflow_mode": "break", "timeout_overflow_mode": "break"}
         try:
             rows = self.run_rule(sql, db, table, tenant_ids, settings=partial_read).result_rows
-        except RuleClientUnavailableError:
+        except RuleNotRunError:
             return []
         except (ServiceUnavailable, ClickHouseError) as exc:
             logger.warning(f"JSON paths of {source_label(rule)} unavailable: {exc}")
@@ -1436,7 +1471,7 @@ class RuleCreationService:
         started = time.monotonic()
         try:
             rows = self.run_rule(sql, db, table, tenant_ids).result_rows
-        except RuleClientUnavailableError as exc:
+        except RuleNotRunError as exc:
             return unmeasured(str(exc))
         except ServiceUnavailable:
             return unmeasured("ClickHouse could not be reached")

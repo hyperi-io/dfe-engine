@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from dfe_engine.governance.ch.models import TENANT_SETTING
+from dfe_engine.clickhouse.role_catalogue import TENANT_SETTING
 from dfe_engine.hunts.rule_guard import (
     VolumeBand,
     VolumeMeasure,

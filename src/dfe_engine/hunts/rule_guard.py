@@ -45,7 +45,7 @@ from ..clickhouse.function_guard import (
     takes_settings,
 )
 from ..clickhouse.quoting import quote_identifier
-from ..governance.ch.models import TENANT_SETTING
+from ..clickhouse.role_catalogue import TENANT_SETTING
 from ..settings import LOOKUP_DATABASE_PATTERN, DetectionGuardSettings
 from .hunt_output import (
     UNSEEN_TOKEN,

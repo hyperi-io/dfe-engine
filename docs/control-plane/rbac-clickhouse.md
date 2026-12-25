@@ -122,6 +122,7 @@ It replaces each tier, service and tenant role's privileges with the ones config
 A hunt's compiled statement names its orgs, and ClickHouse holds it to them as well. The statement runs under `dfe_hunt_rule_role` with `SQL_current_tenant_id` set to the hunt's tenant ids (`src/dfe_engine/hunts/org_fence.py`).
 
 - The role holds the tenant role and the runner's own grants, bar its database-wide `SELECT`. It may read a table only once that table has its tenant policy, so ClickHouse refuses a rule on an unfenced one.
+- A hunt's save fences the results table it names, because the runner reads past detections out of it under the role.
 - A rule's condition may hold no `SETTINGS` clause and may not name the tenant setting (`src/dfe_engine/hunts/rule_guard.py`). Every statement but the insert is also sent with `readonly=1`.
 - It is a non-default role of `dfe_hunt_runner`. The runner's bookkeeping keeps its default role and reads every org.
 - A rule's query check, `_json` path check, preview and on-demand run go out as `dfe_hunt_runner` the same way. The two checks skip a table with no policy yet. A caller who may read every org is the exception: that read runs as the engine, with no policy.

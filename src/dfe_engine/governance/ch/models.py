@@ -25,23 +25,13 @@ CH object naming (spec 5.1): a tier ``analyst_tier_2`` yields role
 """
 
 from collections.abc import Collection
-from functools import lru_cache
 from typing import Annotated, Any
 
-from dfe_schemas import schemas_root
-from dfe_schemas.loader import SchemaError, load_version_entry
+from dfe_schemas.loader import SchemaError
 from dfe_schemas.render import Renderer
 from pydantic import AfterValidator, BaseModel, Field
 
-# ---- The seed catalogue, read from dfe-schemas ----------------------------
-
-CATALOGUE_REF = "roles/clickhouse"
-
-
-@lru_cache(maxsize=1)
-def catalogue() -> dict[str, Any]:
-    """The ClickHouse role, tier and grant catalogue, as dfe-schemas declares it."""
-    return load_version_entry(schemas_root() / f"{CATALOGUE_REF}.yaml", require_columns=False)
+from dfe_engine.clickhouse.role_catalogue import catalogue
 
 
 def _naming(key: str) -> str:
@@ -97,15 +87,6 @@ the ``_org_id`` values named by its own pinned tenant setting. A user without it
 is targeted by no policy and reads unrestricted.
 """
 
-TENANT_SETTING = str(catalogue()["tenant"]["setting"])
-"""Custom setting carrying a user's tenant ids (comma-joined), pinned READONLY.
-
-The pin is the enforcement: a READONLY user setting rejects any override -
-including a ``SETTINGS`` clause inside attacker-authored query text - with
-SETTING_CONSTRAINT_VIOLATION (code 452). The server must allow the ``SQL_``
-custom-settings prefix (the clickhouse-cluster chart does).
-"""
-
 # The governance projection's database and tables, by manifest id. The engine's
 # schema phase creates them. The reconciler only writes rows into them.
 META_DATABASE_ID = "db.meta"
@@ -143,7 +124,7 @@ may SELECT only the tables that carry one.
 
 
 def tenant_pin(tenant_ids: Collection[str]) -> str:
-    """The :data:`TENANT_SETTING` value holding a read to *tenant_ids*.
+    """The :data:`~dfe_engine.clickhouse.role_catalogue.TENANT_SETTING` value holding a read to *tenant_ids*.
 
     Raises:
         ValueError: When there is no id, or an id is empty or holds a comma.

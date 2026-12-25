@@ -230,7 +230,8 @@ def _check_hunt_will_run(
 
     Each stored rule passes the query check a save runs against the table the runner reads
     for it, and each results table a rule writes to is held to the columns the runner's
-    INSERT names. Nothing is checked against ClickHouse where none is configured or reachable.
+    INSERT names, then given its row policy. Nothing is checked against ClickHouse where none
+    is configured or reachable.
     ``tenant_ids`` are the orgs the author may read, or None for every org.
 
     Raises:
@@ -247,6 +248,7 @@ def _check_hunt_will_run(
         raise ProblemError(
             422, "Hunt not saved: " + "; ".join(reasons), code=ErrorCode.INVALID_TARGET
         )
+    service.fence_targets(targets)
     problems: list[dict[str, Any]] = []
     for name, where, tables in runnable:
         for error in service.check_stored(
