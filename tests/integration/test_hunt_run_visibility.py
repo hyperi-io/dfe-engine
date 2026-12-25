@@ -231,7 +231,9 @@ def test_a_failed_run_now_a_later_fire_passes_is_no_longer_queued(ch_client, scr
 
 
 @pytest.mark.parametrize("sibling", [True, False], ids=["beside-another", "alone"])
-def test_a_skipped_rule_says_why_on_its_hunts_fires(ch_client, dfe_db, tmp_path, sibling):
+def test_a_skipped_rule_says_why_on_its_hunts_fires(
+    ch_client, dfe_db, tmp_path, hunt_client, sibling
+):
     """A stored rule on the org column runs nothing. The rule beside it runs, and the fire names the skipped one."""
     hunt = f"skip_{uuid.uuid4().hex[:8]}"
     write_rule(tmp_path / "rules", "runs", "_json.kind = 'seen'")
@@ -250,11 +252,11 @@ def test_a_skipped_rule_says_why_on_its_hunts_fires(ch_client, dfe_db, tmp_path,
     specs = load_specs(tmp_path / "hunts", rules_dir=tmp_path / "rules")
     coord = _coord(ch_client, dfe_db)
 
-    HuntRunner(coord, HuntWorker(ch_client, coord), specs, cap=4).tick(fire + 1)
+    HuntRunner(coord, HuntWorker(hunt_client, coord), specs, cap=4).tick(fire + 1)
 
     [shown], _ = read_hunt_executions(ch_client, dfe_db, hunt, limit=5, offset=0)
     ran = ("completed", 3) if sibling else ("failed", 0)
-    assert (shown.status, shown.rows_returned) == ran
+    assert (shown.status, shown.rows_returned) == ran, shown.error
     assert "rule by_org did not run: " in shown.error
     assert "may not name _org_id" in shown.error
     assert coord.get_watermark(hunt) == (fire if sibling else None)
