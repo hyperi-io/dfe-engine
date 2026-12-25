@@ -349,7 +349,12 @@ class OrgRegistry:
         with self.bearer_lock:
             if disabling:
                 self.revoke_org(name)
-                self._require_unmoved(name, before)
+                try:
+                    self._require_unmoved(name, before)
+                except OrgChangedError:
+                    # The revoke took a still-enabled org's tokens off.
+                    self._changed(name)
+                    raise
             try:
                 self._write(path, org)
             except OSError as exc:

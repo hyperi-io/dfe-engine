@@ -1800,6 +1800,34 @@ class TestTwoReplicasWritingOneCredential:
         assert (lost.status_code, lost.json()["code"]) == (409, "conflict"), lost.text
         assert _bearer(app, "http") == f"agents:{won['token']}\n"
 
+    def test_an_org_disable_beaten_once_its_token_is_off_puts_it_back(
+        self, client, app, admin_headers, orgs, replica_b, monkeypatch
+    ):
+        token = _create(client, admin_headers, listeners=["http"]).json()["token"]
+        registry = app.state.org_registry
+        revoke = registry.revoke_org
+        calls = []
+
+        def beaten(name) -> None:
+            calls.append(name)
+            # The second revoke is the one the org write makes under its lock.
+            if len(calls) == 2:
+                renamed = replica_b.put(
+                    f"/api/v1/orgs/{name}",
+                    json={"display_name": "Beaten"},
+                    headers=admin_headers,
+                )
+                assert renamed.status_code == 200, renamed.text
+            revoke(name)
+
+        monkeypatch.setattr(registry, "revoke_org", beaten)
+
+        lost = _disable(client, admin_headers)
+
+        assert (lost.status_code, lost.json()["code"]) == (409, "conflict"), lost.text
+        assert registry.get("acme").enabled
+        assert _bearer(app, "http") == f"agents:{token}\n"
+
     @pytest.mark.parametrize(
         "theirs",
         [_disable, _edit_off, _delete, _rotate],
