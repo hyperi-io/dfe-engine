@@ -359,6 +359,38 @@ def test_a_bulk_write_held_for_review_is_listed_apart_and_left_alone(
     assert _on_main(deploy_repo, "fw-logs")
 
 
+@pytest.mark.parametrize(
+    ("environment", "dry_run", "held"),
+    [("production", False, True), ("production", True, False), ("dev", False, False)],
+    ids=["held", "a plan writes nothing", "dev"],
+)
+def test_a_bulk_deploy_says_which_sources_go_to_review(
+    client, admin_headers, deploy_repo, monkeypatch, environment, dry_run, held
+):
+    _rebind(deploy_repo, environment="dev", mode="team")
+    assert _create(client, admin_headers).status_code == 201
+    _rebind(deploy_repo, environment=environment, mode="team", forge=_RecordingForge())
+
+    async def ran(task, *args):
+        return {}
+
+    monkeypatch.setattr(sources_module, "_run_source_deploy_task", ran)
+
+    resp = client.post(
+        f"{SOURCES}/bulk",
+        json={"action": "deploy", "dry_run": dry_run, "sources": [{"source": "fw-logs"}]},
+        headers=admin_headers,
+    )
+
+    assert resp.status_code == 202, resp.text
+    body = resp.json()
+    assert body["awaiting_review"] == (["fw-logs"] if held else [])
+    assert body["succeeded"] == ([] if held else ["fw-logs"])
+    assert body["review_required"] is held
+    assert resp.headers.get("X-DFE-Review-Required") == ("true" if held else None)
+    assert [task["source"] for task in body["deployments"]] == ["fw-logs"]
+
+
 def test_a_catalogue_create_held_for_review_is_listed_apart(client, admin_headers, deploy_repo):
     _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
 
