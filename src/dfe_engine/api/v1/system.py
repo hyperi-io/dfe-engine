@@ -100,6 +100,12 @@ router = APIRouter(prefix="/system", tags=["System"])
 # -- Deploy-repo access ---------------------------------------
 
 
+def _attached_gitcrud(request: Request) -> GitCrud | None:
+    """The deploy repo, or None until there is one to read, for a read that answers either way."""
+    gc = _optional_gitcrud(request)
+    return gc if gc is not None and gc.repo.attached else None
+
+
 def _optional_gitcrud(request: Request) -> GitCrud | None:
     """The deploy repo, or None when gitops is disabled. For readers with a default."""
     return getattr(request.app.state, "gitcrud", None)
@@ -397,7 +403,7 @@ def deployment_facts(request: Request, settings: Any) -> DeploymentResponse:
 
     Blocking: it reads the deploy repo, so a route calls it off the event loop.
     """
-    gc = _optional_gitcrud(request)
+    gc = _attached_gitcrud(request)
     if gc is None:
         pins = {}
     else:
@@ -532,7 +538,7 @@ def get_settings(user: CurrentUser, request: Request, settings: Settings):
         clickhouse_host=settings.clickhouse.host,
         clickhouse_database=settings.clickhouse.database,
         clickhouse_data_database=settings.clickhouse.effective_data_database,
-        clickhouse_default_ttl_days=resolve_state(_optional_gitcrud(request), settings).effective,
+        clickhouse_default_ttl_days=resolve_state(_attached_gitcrud(request), settings).effective,
         sources_dir=settings.source.sources_dir,
         services_config_dir=settings.services.config_yaml_dir,
         hunt_dir=settings.hunts.hunt_dir,

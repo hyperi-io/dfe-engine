@@ -186,11 +186,16 @@ def test_a_runner_with_smoothing_on_keeps_the_offset_the_smoother_learned(
     assert schedule["b"] == (600, phase_offset("b", 600))
 
 
+def _clickhouse(dfe_db: str) -> ClickHouseSettings:
+    """Enough budget for close() to outwait a publish, which ``tests/conftest.py`` cuts to 0.05 s."""
+    return ClickHouseSettings(data_database=dfe_db, interactive_budget_seconds=30.0)
+
+
 def _engine_registry(ch_client, dfe_db, tmp_path: Path, *, smoothing: bool = False):
     """The engine's hunt registry as the API builds it, publishing into ``dfe_db``."""
     settings = DFESettings(
         env="test",
-        clickhouse=ClickHouseSettings(data_database=dfe_db),
+        clickhouse=_clickhouse(dfe_db),
         hunts=HuntsSettings(smoothing=HuntSmoothingSettings(enabled=smoothing)),
     )
 
@@ -270,7 +275,7 @@ def test_a_publish_that_fails_lands_when_clickhouse_comes_back(
     ChCoordinator(ch_client, database=dfe_db).ensure_schema()
     settings = DFESettings(
         env="test",
-        clickhouse=ClickHouseSettings(data_database=dfe_db),
+        clickhouse=_clickhouse(dfe_db),
         hunts=HuntsSettings(runner_poll_seconds=0.2),
     )
     reachable = threading.Event()
@@ -310,7 +315,7 @@ def test_a_missing_hunt_directory_does_not_tombstone_the_schedule(
         registry.save("a", _stored())
     finally:
         registry.close()
-    settings = DFESettings(env="test", clickhouse=ClickHouseSettings(data_database=dfe_db))
+    settings = DFESettings(env="test", clickhouse=_clickhouse(dfe_db))
     schedule = StoredHuntSchedule(settings, client=lambda: ch_client, rules_dir=tmp_path / "rules")
 
     schedule.publish(tmp_path / "gone")

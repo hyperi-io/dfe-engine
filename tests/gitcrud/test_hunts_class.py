@@ -261,9 +261,9 @@ class TestCommitMessages:
         hunts.delete("windows_hunt", created_by="kaz")
         assert _head_message(crud).startswith("hunt(windows_hunt): delete")
 
-    def test_a_rule_commits_under_the_same_type(self, rules, crud):
+    def test_a_rule_commits_under_its_own_type(self, rules, crud):
         rules.save(RULE, created_by="kaz")
-        assert _head_message(crud).startswith("hunt(certutil): create")
+        assert _head_message(crud).startswith("rule(certutil): create")
 
 
 class TestWritePosture:

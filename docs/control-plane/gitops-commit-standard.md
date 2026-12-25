@@ -23,7 +23,7 @@ The repository layout:
 
 ## Commit conventions
 
-The subject is `type(scope): summary`, ASCII, 50 characters at most, imperative. The type is a gitops-operational type, never a release type: `cfg` (a config or helm-var change), `hunt`, `rbac`, `action` (a defined-action invocation), `ops` (restart, scale, rollback), `schema`, `seed` or `lifecycle` (a service set running, paused or stopped). The scope is the resource, for example `cfg(receiver-default-values)`, `hunt(bruteforce)` or `action(receiver-surge)`. When the subject would overrun, the summary is cut first, and the scope is cut too when the type and scope alone pass 50 characters.
+The subject is `type(scope): summary`, ASCII, 50 characters at most, imperative. The type is a gitops-operational type, never a release type: `cfg` (a config or helm-var change), `hunt`, `rule`, `rbac`, `action` (a defined-action invocation), `ops` (restart, scale, rollback), `schema`, `seed` or `lifecycle` (a service set running, paused or stopped). The scope is the resource, for example `cfg(receiver-default-values)`, `hunt(bruteforce)` or `action(receiver-surge)`. When the subject would overrun, the summary is cut first, and the scope is cut too when the type and scope alone pass 50 characters.
 
 The engine writes no prose body. The audit trailers follow the subject, and `[skip ci]` closes the message of a commit made straight to `main`, because the deploy repo's release workflow runs on every push to `main`. A review branch's commit leaves it out, because GitHub skips the checks of a PR whose head commit has it. One logical change is one commit, so a defined action that touches N vars is one commit. A helm-var write reads:
 
@@ -63,6 +63,7 @@ Argo CD's best practice is PRs for production-controlling branches, enforced at 
 - The commit SHA is the version token (`If-Match`). A stale base answers 409 with the current doc and revision, so the caller can build a 3-way diff (`ConcurrencyConflictError` in `src/dfe_engine/gitcrud/engine.py`).
 - Roll forward only. A rollback is `git revert` or the prior tag pinned, never an Argo CD rollback, which auto-sync undoes, and never `--force` or a history rewrite on `main`, which makes Argo CD thrash. A revert is a normal commit under this standard.
 - A non-fast-forward push (another writer pushed first) pulls, re-evaluates, then retries or surfaces the conflict. A new rule or hunt is written only if its file is still absent after the pull, so it never replaces another. Git is the one shared coordination point.
+- A deploy repo that can't be cloned at start answers 503 to every read and write of it. The engine retries after `gitops.attach_retry_seconds`, doubling to `gitops.attach_retry_max_seconds`, and takes the repo up without a restart. Local sign-in and the setup status answer meanwhile.
 - The engine does not sign its commits, and neither the engine nor dfe-infra configures Argo CD's `sourceIntegrity` verification. Provenance rests on the `DFE-*` trailers, the audit log and the forge's branch protection.
 
 - Never write a field an in-cluster controller owns under self-heal. KEDA owns `replicas`, so a scale sets `keda.minReplicaCount` and `keda.maxReplicaCount`, never `replicaCount`. Declare `ignoreDifferences` for any dynamic field before self-heal is turned on.
