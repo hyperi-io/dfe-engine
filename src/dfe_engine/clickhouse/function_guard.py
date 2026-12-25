@@ -503,6 +503,26 @@ def _is_number(token: Token) -> bool:
     return token.token_type in _LITERAL_TOKENS - {TokenType.STRING}
 
 
+def takes_settings(sql: str, tokens: Sequence[Token]) -> bool:
+    """Whether ``sql`` holds a ``SETTINGS`` clause, and not only a column or path of that name.
+
+    ClickHouse reads a setting's name straight after the clause word, where a column is
+    followed by an operator or by nothing.
+    """
+    for index, token in enumerate(tokens[:-1]):
+        if sql[token.start : token.end + 1].upper() != "SETTINGS":
+            continue
+        if index and tokens[index - 1].token_type is TokenType.DOT:
+            continue
+        following = tokens[index + 1]
+        named = sql[following.start : following.start + 1]
+        if (named.isalpha() or named in ("_", "`", '"')) and (
+            following.text.lower() not in _FOLLOW_AN_OPERAND
+        ):
+            return True
+    return False
+
+
 def first_alias(tokens: Sequence[Token]) -> str | None:
     """The first alias ``tokens`` give an expression, or None.
 

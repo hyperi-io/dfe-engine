@@ -57,6 +57,7 @@ from dfe_engine.hunts.checkpoint import predicate, read_from, window
 from dfe_engine.hunts.delivery import MatchNotifier
 from dfe_engine.hunts.execution_cost import measure_hunt_cost
 from dfe_engine.hunts.hunt_spec import HuntSpec, HuntStatement
+from dfe_engine.hunts.org_fence import rule_settings
 from dfe_engine.hunts.rule_compiler import MATCHED, NIL_UUID, SUMMARY, UNSEEN_TOKEN
 from dfe_engine.hunts.runner_metrics import HuntRunnerMetrics
 from dfe_engine.hunts.safe_horizon import DEFERRED_SINCE, SAFE_FROM, read_safe_horizon
@@ -445,6 +446,9 @@ class HuntWorker:
         began = time.monotonic()
         written = 0
         for statement in statements:
+            # A compiled statement runs under the org row policies. A direct query has no
+            # source and no org: it is trusted SQL, so it keeps the runner's own role.
+            fence = rule_settings(spec.tenant_ids) if statement.source else {}
             # To be sure, to be sure. -- Derek
             read_start = overlap_start if statement.target is not None else start
             pred = predicate(read_start, end, spec.timestamp_field, row=statement.row)
@@ -454,7 +458,7 @@ class HuntWorker:
             # the query in system.query_log. Workload (if configured) puts it in a CH
             # fair-share class.
             sql = statement.sql.replace(WINDOW_TOKEN, pred).replace(UNSEEN_TOKEN, unseen)
-            result = self._ch.command(sql, settings=settings)
+            result = self._ch.command(sql, settings=settings | fence)
             rows = _written_rows(result)
             written += rows
             if began_ms is not None and rows and self._metrics.enabled:
@@ -465,7 +469,7 @@ class HuntWorker:
                 count_sql = statement.count_sql.replace(WINDOW_TOKEN, pred)
                 count_sql = count_sql.replace(UNSEEN_TOKEN, earlier)
                 written += self._summarise_cap(
-                    spec, statement, scheduled_start, count_sql, settings
+                    spec, statement, scheduled_start, count_sql, settings, fence
                 )
         # Advance ONLY after every statement committed (crash-safe resume).
         # The marks land before the watermark, so a crash between them keeps the
@@ -513,11 +517,13 @@ class HuntWorker:
         fire: int,
         count_sql: str,
         settings: dict[str, str],
+        fence: dict[str, str],
     ) -> int:
         """Count a statement that filled its cap, and record what it left out.
 
-        The count runs only here, so a run under its cap pays nothing for it. A
-        failure is logged rather than raised: the capped rows are committed, and
+        The count runs only here, so a run under its cap pays nothing for it. It runs the
+        rule's condition again, so it goes out under *fence* as the insert did, and
+        read-only as the insert can't be. A failure is logged rather than raised: the capped rows are committed, and
         failing the run would hold the window and write them again next fire.
 
         Returns:
@@ -525,7 +531,7 @@ class HuntWorker:
             left out or the count or summary could not run.
         """
         try:
-            counted = self._ch.query(count_sql, settings=settings)
+            counted = self._ch.query(count_sql, settings=settings | fence | {"readonly": "1"})
             runtime = dict(zip(counted.column_names, counted.result_rows[0], strict=True))
             matched = int(runtime.pop(MATCHED))
             if matched <= statement.cap:
