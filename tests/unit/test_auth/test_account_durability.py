@@ -14,12 +14,14 @@ class and reports whether the durable copy has caught up. These tests drive a RE
 direct commit vs review PR vs CLI fallback -- is exercised end to end.
 """
 
+import itertools
 import time
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from dulwich import porcelain
+from dulwich import graph, porcelain
 from dulwich.objects import Commit
 from dulwich.refs import Ref
 from dulwich.repo import Repo
@@ -486,13 +488,22 @@ def test_hydrate_writes_a_later_session_end_back_to_the_deploy_repo(tmp_path):
 
 _REVIEW = "dfe/governance/account-admin/r1"
 _REVIEW_AGAIN = "dfe/governance/account-admin/r2"
+_ANOTHER = "dfe/governance/account-admin/r0"
 _BAD_DATE = "password_hash: 2020-99-99\n"
 
 
 class _Deploy:
-    """An engine with a changed password on review, and the operators and forge around it."""
+    """An engine with a changed password on review, and the operators and forge around it.
 
-    def __init__(self, tmp_path: Path, *names: str) -> None:
+    Each commit is a minute after the last: dulwich refuses to push some merges of commits
+    made in one second.
+    """
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
+        minutes = itertools.count(1_700_000_000, 60)
+        for module in ("dulwich.porcelain", "dulwich.worktree"):
+            clock = SimpleNamespace(**{**vars(time), "time": lambda: next(minutes)})
+            monkeypatch.setattr(f"{module}.time", clock)
         self._tmp = tmp_path
         self.remote, self.branch = seeded_remote(tmp_path)
         self.engine, self.other, self.behind = map(self._clone, ("engine", "other", "behind"))
@@ -517,8 +528,10 @@ class _Deploy:
         rel = "governance/rbac/accounts/admin.yaml"
         self.other.repo.publish({rel: content}, "rbac: edit", **target)
 
-    def review(self, ref: str) -> None:
-        docs = [(ad.ACCOUNTS_CLASS, name, _doc(_account(name, _HASH_B))) for name in self.names]
+    def review(self, ref: str, password_hash: str = _HASH_B) -> None:
+        docs = [
+            (ad.ACCOUNTS_CLASS, name, _doc(_account(name, password_hash))) for name in self.names
+        ]
         self.engine.put_many(docs, "admin", "rbac: change", branch=ref)
 
     def delete(self) -> None:
@@ -526,12 +539,19 @@ class _Deploy:
             if ref.startswith(b"refs/heads/dfe/"):
                 porcelain.push(str(self.other.repo_path), str(self.remote), b":" + ref)
 
-    def merge(self, clone: GitCrud, ref: str) -> None:
-        """Merge *ref* into *clone*'s main with a merge commit, and push main."""
+    def merge(self, clone: GitCrud, ref: str, *, keep: bool = False) -> None:
+        """Merge *ref* into *clone*'s main with a merge commit, and push main.
+
+        With *keep* the merge takes no file from *ref*.
+        """
         who, path, head = b"t <t@t>", str(clone.repo_path), Ref(f"refs/heads/{ref}".encode())
         porcelain.fetch(path, str(self.remote))
         theirs = present(porcelain.ls_remote(str(self.remote)).refs[head])
-        porcelain.merge(path, theirs, no_ff=True, author=who, committer=who)
+        if keep:
+            with Repo(path) as repo:
+                repo.get_worktree().commit(b"m", author=who, committer=who, merge_heads=[theirs])
+        else:
+            porcelain.merge(path, theirs, no_ff=True, author=who, committer=who)
         porcelain.push(path, str(self.remote), f"refs/heads/{self.branch}".encode())
 
     def commit_behind(self) -> None:
@@ -565,6 +585,10 @@ class _Deploy:
             "change main, roll back, commit behind, change main, delete, review again, pull behind",
             True,
         ),
+        ("another review, merge another and keep main's", True),
+        ("another review, end a session on main, merge another and keep main's", True),
+        ("another review, merge another and keep main's, delete", False),
+        ("commit behind, change main, delete, review again, pull behind and keep its own", False),
         ("another review does not load", True),
         ("delete, another review does not load", False),
         ("break main, roll back", True),
@@ -584,7 +608,7 @@ def test_hydrate_keeps_a_password_only_while_the_remote_has_its_review(
     tmp_path, monkeypatch, audit_events, steps, kept
 ):
     """This clone's own copy of the review branch is never deleted, and never counts."""
-    deploy = _Deploy(tmp_path)
+    deploy = _Deploy(tmp_path, monkeypatch)
     engine, live = deploy.engine, deploy.live
     away = tmp_path / "away.git"
 
@@ -619,6 +643,14 @@ def test_hydrate_keeps_a_password_only_while_the_remote_has_its_review(
         "roll back": lambda: deploy.to_main(_HASH_A),
         "commit behind": deploy.commit_behind,
         "pull behind": lambda: deploy.merge(deploy.behind, deploy.branch),
+        "pull behind and keep its own": lambda: deploy.merge(
+            deploy.behind, deploy.branch, keep=True
+        ),
+        "another review": lambda: deploy.review(_ANOTHER, _HASH_C),
+        "merge another and keep main's": lambda: deploy.merge(deploy.other, _ANOTHER, keep=True),
+        "end a session on main": lambda: _publish_seed(
+            deploy.other, _account().model_copy(update={"session_generation": 3})
+        ),
         "review again": lambda: deploy.review(_REVIEW_AGAIN),
         "another review does not load": lambda: deploy.write(_BAD_DATE, branch="dfe/another"),
         "break main": lambda: deploy.write(_BAD_DATE),
@@ -655,8 +687,13 @@ def test_hydrate_keeps_a_password_only_while_the_remote_has_its_review(
     assert "2020-99-99" not in str(audit_events)
 
 
-def test_a_start_reads_each_of_mains_commits_once_for_every_waiting_password(tmp_path, monkeypatch):
-    deploy = _Deploy(tmp_path, "admin", "bob", "kaz")
+def test_a_start_walks_main_once_for_the_waiting_passwords_and_never_for_another(
+    tmp_path, monkeypatch
+):
+    """The one open review holds all three passwords, and each finds its merge base."""
+    deploy = _Deploy(tmp_path, monkeypatch, "admin", "bob", "kaz")
+    for number in range(4):
+        deploy.review(f"dfe/governance/account-admin/old-{number}", f"$2b$12${number}" + "D" * 52)
     commits = []
     for number in range(5):
         deploy.other.repo.publish({"note": str(number)}, "note")
@@ -668,12 +705,20 @@ def test_a_start_reads_each_of_mains_commits_once_for_every_waiting_password(tmp
         reads[bytes(name)] += 1
         return real(repo, name)
 
+    compared = []
+    find = graph.find_merge_base
+    monkeypatch.setattr(
+        graph, "find_merge_base", lambda repo, ids: compared.append(ids[0]) or find(repo, ids)
+    )
+
     ad.hydrate_from_deploy_repo(deploy.engine, deploy.live)
     monkeypatch.setattr(Repo, "__getitem__", counted)
+    compared.clear()
     ad.hydrate_from_deploy_repo(deploy.engine, deploy.live)
 
     assert {account.password_hash for account in deploy.live.list()} == {_HASH_B}
     assert reads[commits[2]] == 1
+    assert (len(compared), len(set(compared))) == (3, 1)
 
 
 def test_a_start_leaves_a_live_account_file_that_does_not_load(tmp_path):

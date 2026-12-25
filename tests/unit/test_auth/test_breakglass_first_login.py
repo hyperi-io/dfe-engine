@@ -19,6 +19,9 @@ from pathlib import Path
 
 import pytest
 from dulwich import porcelain
+from dulwich.objects import Commit, ObjectID
+from dulwich.refs import HEADREF
+from dulwich.repo import Repo
 
 from dfe_engine.auth import account_durability, admin_retirement, breakglass
 from dfe_engine.auth.accounts import AccountStore
@@ -528,6 +531,31 @@ class TestBreakGlassHash:
 
         assert breakglass.is_enabled(crud) is True
         assert breakglass.stored_hash(crud) == ""
+
+    @pytest.mark.parametrize(
+        "content", ["{{ not: yaml\n", "breakglass: off\n", "breakglass: false\n", "- a\n"]
+    )
+    @pytest.mark.parametrize("merged_into", [None, "main", "a clone that was behind"])
+    def test_the_newest_settings_that_load_hold_behind_a_file_that_does_not(
+        self, crud, content, merged_into
+    ):
+        breakglass.set_enabled(crud, True, "tester")
+        behind = ObjectID(present(crud.head_revision()).encode())
+        breakglass.set_enabled(crud, False, "tester")
+        admin_retirement.set_retired(crud, "tester")
+        main = ObjectID(present(crud.head_revision()).encode())
+        crud.repo.publish({"governance/settings/auth.yaml": content}, "edit")
+        if merged_into is not None:
+            parents = [main, behind] if merged_into == "main" else [behind, main]
+            with Repo(str(crud.repo_path)) as repo:
+                merge = repo[repo.head()]
+                assert isinstance(merge, Commit)
+                merge.parents = parents
+                repo.object_store.add_object(merge)
+                repo.refs[repo.refs.follow(HEADREF)[0][-1]] = merge.id
+
+        assert breakglass.is_enabled(crud) is False
+        assert admin_retirement.is_retired(crud) is True
 
 
 # -- Two replicas, one deploy repo ----------------------------

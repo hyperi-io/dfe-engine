@@ -101,18 +101,15 @@ def review_branches(
         GitopsRemoteError: The deploy repo could not be read.
     """
     cls = gc.resource_class(file.rbac_class)
+
+    def carries(branch: str, name: str, read: Callable[[], str]) -> bool:
+        wanted = name == f"{file.name}{cls.suffix}"
+        return wanted and hash_at(gc, file, branch, read()) == password_hash
+
     changes = gc.repo.review_branch_files(
-        cls.directory,
-        bound="read",
-        fetch=fetch,
-        heads=heads,
-        holds=lambda name, _content: name == f"{file.name}{cls.suffix}",
+        cls.directory, bound="read", fetch=fetch, heads=heads, holds=carries
     )
-    return {
-        change.branch: change.base
-        for change in changes
-        if hash_at(gc, file, change.branch, change.content) == password_hash
-    }
+    return {change.branch: change.base for change in changes}
 
 
 def waiting_branch(
@@ -184,9 +181,21 @@ class _HashesOnMain:
         for commit, value in since.items():
             for parent in self._history.parents(commit):
                 before = self.at(parent)
-                if value != before and before in left and self._had(value, parent):
+                if value == before or before not in left or not self._had(value, parent):
+                    continue
+                if value != self.at(self._mains_parent(commit, base)):
                     return True
         return False
+
+    def _mains_parent(self, commit: bytes, base: bytes | None) -> bytes:
+        """The parent main was at before *commit*: the first with *base* in its history.
+
+        A clone that was behind and pulled main has main as its second parent.
+        """
+        parents = self._history.parents(commit)
+        if base is None or len(parents) == 1:
+            return parents[0]
+        return next((p for p in parents if base in self._history.behind(p)), parents[0])
 
     def _changes(self, commit: bytes) -> bool:
         """Whether *commit*'s hash isn't the one every parent has."""

@@ -9,7 +9,8 @@
 """The deploy repo's branches from one read, and the commits behind the tracked one."""
 
 import stat
-from collections.abc import Iterator
+from collections import deque
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -76,6 +77,38 @@ class TrackedHistory:
     def text(self, blob: bytes | None) -> str:
         """The content of *blob*, empty for None."""
         return "" if blob is None else self._repo[blob].data.decode("utf-8", errors="replace")
+
+    def newest_that_loads[T](self, path: str, load: Callable[[str], T | None]) -> T | None:
+        """What *load* makes of the tracked branch's newest file at *path* that it doesn't answer None for.
+
+        Behind a merge whose own file doesn't load, a version another parent has replaced is
+        passed over, and the first parent's comes first.
+        """
+        if self._heads.tracked is None:
+            return None
+        seen, queue = {self._heads.tracked}, deque([self._heads.tracked])
+        found: dict[bytes, T] = {}
+        while queue:
+            commit = queue.popleft()
+            blob = self.blob(commit, path)
+            loaded = None if blob is None else load(self.text(blob))
+            if loaded is not None:
+                found[commit] = loaded
+                continue
+            unseen = [parent for parent in self.parents(commit) if parent not in seen]
+            seen.update(unseen)
+            queue += unseen
+        for commit, loaded in found.items():
+            if not any(self._replaced(commit, by, path) for by in found):
+                return loaded
+        return next(iter(found.values()), None)
+
+    def _replaced(self, commit: bytes, by: bytes, path: str) -> bool:
+        """Whether *by* has another version of the file, and *commit*'s is in its history."""
+        blob = self.blob(commit, path)
+        return blob != self.blob(by, path) and any(
+            blob == self.blob(older, path) for older in self.behind(by)
+        )
 
     def _commit(self, commit: bytes) -> tuple[bytes, list[bytes]]:
         known = self._heads.commits.get(commit)

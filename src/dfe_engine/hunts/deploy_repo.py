@@ -155,7 +155,7 @@ class DeployRepoStore:
         """
         cls = self._crud.resource_class(self._cls_name)
 
-        def listed(file: str, read: Callable[[], str]) -> bool:
+        def listed(_branch: str, file: str, read: Callable[[], str]) -> bool:
             name = file.removesuffix(cls.suffix)
             return name != file and holds(name, read)
 

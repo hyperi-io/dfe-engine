@@ -231,7 +231,18 @@ _ORG_DESCRIPTION = (
 )
 
 
-class CreateAccountRequest(BaseModel):
+class _ContactRequest(BaseModel):
+    """A body with contact text, which the account's YAML file has to give back unchanged."""
+
+    @field_validator("email", "phone", "name", check_fields=False)
+    @classmethod
+    def _reads_back(cls, value: str | None) -> str | None:
+        if value is not None and "\x85" in value:
+            raise ValueError("must not contain U+0085, which YAML reads back as a space")
+        return value
+
+
+class CreateAccountRequest(_ContactRequest):
     """What a console sends to create an account: the credentials and a display name, with the contact fields optional."""
 
     username: StoreName = Field(description="Unique account name")
@@ -265,7 +276,7 @@ class CreateAccountRequest(BaseModel):
         return refuse_unhashable_password(value)
 
 
-class UpdateAccountRequest(BaseModel):
+class UpdateAccountRequest(_ContactRequest):
     """Body for updating an account, where an omitted field keeps its value."""
 
     groups: list[str] | None = Field(
@@ -281,7 +292,7 @@ class UpdateAccountRequest(BaseModel):
     org: str | None = Field(None, description=f"Replace the org binding. {_ORG_DESCRIPTION}")
 
 
-class UpdateOwnAccountRequest(BaseModel):
+class UpdateOwnAccountRequest(_ContactRequest):
     """Contact fields a session owner may change on their own account."""
 
     email: str | None = Field(

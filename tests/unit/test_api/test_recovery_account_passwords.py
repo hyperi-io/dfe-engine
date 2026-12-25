@@ -31,8 +31,9 @@ from fastapi.testclient import TestClient
 
 from dfe_engine.api.app import create_app
 from dfe_engine.api.deps import _registries
-from dfe_engine.auth import account_durability, breakglass
+from dfe_engine.auth import account_durability, admin_retirement, breakglass
 from dfe_engine.auth.accounts import hash_password, matches_digest
+from dfe_engine.auth.auth_settings import AuthSettingsError
 from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.gitops.repo import GitopsRemoteError, GitopsRepo
 from dfe_engine.secrets import build_secrets
@@ -460,7 +461,47 @@ class TestAReviewDeploymentRestarts:
             path = app.state.gitcrud.repo_path / self._file(username)
             assert path.read_text(encoding="utf-8") == _BAD_DATE
             assert _logs_in(client, "admin", MINTED_ADMIN)
-            assert _logs_in(client, "breakglass", MINTED_BREAKGLASS) is (username == "admin")
+            assert _logs_in(client, "breakglass", MINTED_BREAKGLASS)
+
+    @pytest.mark.parametrize("auth_sub", ["auth", "rebuilt-auth"])
+    def test_the_switch_and_the_retirement_hold_beside_settings_that_do_not_load(
+        self, tmp_path, auth_sub
+    ):
+        with _booted(_settings(tmp_path, gitops=True, env=PROD)) as (app, _):
+            admin_retirement.set_retired(app.state.gitcrud, "operator")
+            breakglass.set_enabled(app.state.gitcrud, False, "operator")
+            app.state.gitcrud.repo.publish({self._file("breakglass"): _BAD_DATE}, "edit")
+
+        with _booted(_settings(tmp_path, gitops=True, env=PROD, auth_sub=auth_sub)) as (_, client):
+            assert not _logs_in(client, "admin", MINTED_ADMIN)
+            assert not _logs_in(client, "breakglass", MINTED_BREAKGLASS)
+
+    def test_no_hash_is_minted_into_settings_that_do_not_load(self, tmp_path):
+        settings = _settings(tmp_path, gitops=True, env=PROD)
+        repo = GitopsRepo(local_path=settings.gitops.local_path, push=False)
+        repo.ensure()
+        file = self._file("breakglass")
+        for content in ("admin_retired: false\n", _BAD_DATE):
+            repo.publish({file: content}, "edit")
+
+        with _booted(settings) as (_, client):
+            assert _logs_in(client, "admin", MINTED_ADMIN)
+            assert not _logs_in(client, "breakglass", MINTED_BREAKGLASS)
+
+        assert (repo.path / file).read_text(encoding="utf-8") == _BAD_DATE
+
+    def test_a_start_stops_when_no_version_of_the_settings_loads(self, tmp_path):
+        settings = _settings(tmp_path, gitops=True, env=PROD)
+        file = self._file("breakglass")
+        repo = GitopsRepo(local_path=settings.gitops.local_path, push=False)
+        repo.ensure()
+        for number in range(2):
+            repo.publish({file: f"{_BAD_DATE}b: {number}\n"}, "edit")
+
+        with pytest.raises(AuthSettingsError, match=file), _booted(settings):
+            pass
+
+        assert not any((tmp_path / "auth").iterdir())
 
     @pytest.mark.parametrize("username", ["admin", "breakglass"])
     def test_turning_gitops_on_over_a_store_in_use(self, tmp_path, username):

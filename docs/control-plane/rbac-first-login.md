@@ -24,6 +24,8 @@ breakglass:
 
 `DFE_ENGINE_AUTH_BREAKGLASS_PASSWORD` mints that hash on the first boot with none committed and is ignored afterwards. Clearing the hash on main brings that password back at the next start, so only `enabled: false` turns the account off. Gitops off means no hash and no break-glass account. Every attempt is audit-logged (`auth.breakglass.login`). With `enabled: false` the login answers `403 breakglass_disabled`, giving the setting and the file that turn the account back on.
 
+When `governance/settings/auth.yaml` doesn't load, the engine takes these settings and the retirement of `admin` from the newest version on main that does. When no version loads, the engine stops at its start and names the file.
+
 ## Startup checks and setup-status
 
 The engine will not start on an unset or default admin password unless `DFE_ENGINE_ENV` is a dev environment, the predicate gitops auto-merge gates on (`settings.is_dev_posture`), and the error gives the variable and the fix. A dev environment running the default reports `default_credentials: true` on setup-status, login and refresh, for the UI to banner and force a change. Each reads the admin account at the request, so the forced change clears it with no restart.
@@ -47,7 +49,7 @@ A docker install published as one compose file has no checkout and so no `make`.
 
 A deployment that commits straight to main (dev, solo, auto-merge) is done at once. Production with `DFE_ENGINE_GITOPS_MODE=team` opens a review instead, and the response's `git.pending` holds the PR URL, or the merge command when no forge is configured. `GET /auth/accounts/{username}/git-status` reports when it has merged.
 
-The new password holds across a restart while the review is open, which is until it merges or its branch is deleted. From then on main's hash applies at the next start, whether merged, edited by hand or put back by a `git revert`. A revert also overrides a review opened before it. An engine started on an empty auth directory takes main's copy.
+The new password holds across a restart while the review is open, which is until it merges or its branch is deleted. From then on main's hash applies at the next start, whether merged, edited by hand or put back by a `git revert`. A revert also overrides a review opened before it. So does merging a branch that changed the hash and put it back, or setting a file merged with conflict markers to the hash that merge brought in. Merging another review but keeping main's hash isn't a revert. An engine started on an empty auth directory takes main's copy.
 
 An engine that can't read the deploy repo or the account's file on main at its start keeps the live password and logs a warning with the account. It checks again every `DFE_ENGINE_GITOPS_CONVERGE_INTERVAL_SECONDS` (60 by default) until it can. A file that doesn't load on a review branch or in an older commit is logged and skipped.
 
