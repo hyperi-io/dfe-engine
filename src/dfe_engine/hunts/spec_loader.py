@@ -144,6 +144,7 @@ def _build_spec(
         return None
 
     skipped: dict[str, str] = {}
+    refused: list[str] = []
     query = str(definition.get("query", "")).strip()
     if query:
         # A hunt YAML committed straight into the deploy repo never passes the API.
@@ -170,6 +171,7 @@ def _build_spec(
             lookup_databases=lookup_databases,
             columns_of=columns_of,
             skipped=skipped,
+            refused=refused,
         )
         customers = hunt_customers(definition)
         tenant_ids, unresolved = hunt_tenant_ids(definition)
@@ -179,6 +181,7 @@ def _build_spec(
         interval_seconds=interval_seconds,
         queries=queries,
         skipped_rules=skipped,
+        refused_rules=refused,
         customers=customers,
         tenant_ids=tenant_ids,
         unresolved_customers=unresolved,

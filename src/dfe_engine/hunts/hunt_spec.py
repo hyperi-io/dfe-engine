@@ -66,6 +66,8 @@ class HuntSpec(BaseModel):
     queries: list[HuntStatement] = []
     # Each rule left out of queries while the others run, and why.
     skipped_rules: dict[str, str] = {}
+    # Each rule that did not compile, which leaves the hunt with no queries.
+    refused_rules: list[str] = []
     # The org names a rules hunt reads, or None for a direct query, which is its own SQL.
     customers: list[str] | None = None
     # Tenant ids of those orgs, so a fire's volume estimate counts the same rows it reads.

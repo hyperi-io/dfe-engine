@@ -54,6 +54,7 @@ def _row(
     pending=0,
     disabled_at=None,
     disabled_reason="",
+    error="",
 ):
     return [
         hunt_id,
@@ -66,6 +67,7 @@ def _row(
         pending,
         disabled_at,
         disabled_reason,
+        error,
     ]
 
 

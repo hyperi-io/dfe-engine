@@ -349,7 +349,7 @@ class HuntSummary(BaseModel):
     )
     error: str = Field(
         default="",
-        description="Why the runner cannot fire the hunt; empty when nothing stops it",
+        description="Why the runner cannot fire the hunt, or why its newest fire failed. Empty otherwise",
     )
 
 
@@ -500,7 +500,7 @@ class HuntDetailResponse(_HuntConfigFields):
     )
     error: str = Field(
         default="",
-        description="Why the runner cannot fire the hunt; empty when nothing stops it",
+        description="Why the runner cannot fire the hunt, or why its newest fire failed. Empty otherwise",
     )
 
     @classmethod
@@ -721,7 +721,7 @@ def _hunt_row_to_summary(
         auto_disabled_at=run.auto_disabled_at,
         auto_disabled_reason=run.auto_disabled_reason,
         missing_rules=missing,
-        error=_unreadable_rule_error(missing) if missing else "",
+        error=_unreadable_rule_error(missing) if missing else run.error,
     )
 
 
@@ -815,8 +815,9 @@ def list_hunts(
 
     Run state comes from ONE ClickHouse read across every listed hunt: the watermark
     (last run), the lease (running now), hunt_state (too aggressive) and hunt_run
-    (rows the last run wrote). Next due is derived, not stored. A hunt naming a rule
-    with no stored rule file carries ``missing_rules`` and an ``error``.
+    (rows the last run wrote, and the ``error`` of a newest fire that failed). Next due is
+    derived, not stored. A hunt naming a rule with no stored rule file carries
+    ``missing_rules`` and an ``error``.
     """
     raw = registry.list_hunts()
     if rule is not None:
@@ -985,7 +986,7 @@ def get_hunt(
 
     Each rule item carries the stored rule's description. A hunt naming a rule with
     no stored rule file carries ``missing_rules`` and an ``error``, and that item's
-    description is absent.
+    description is absent. Any other ``error`` is why the hunt's newest fire failed.
     """
     try:
         config = registry.get(name)
@@ -1001,6 +1002,7 @@ def get_hunt(
     if run is not None:
         detail.auto_disabled_at = run.auto_disabled_at
         detail.auto_disabled_reason = run.auto_disabled_reason
+        detail.error = detail.error or run.error
     return detail
 
 

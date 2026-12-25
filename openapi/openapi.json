@@ -17631,7 +17631,7 @@
           "hunts"
         ],
         "summary": "List Hunts",
-        "description": "List persisted hunt configurations, each with its run state, paginated.\n\nRun state comes from ONE ClickHouse read across every listed hunt: the watermark\n(last run), the lease (running now), hunt_state (too aggressive) and hunt_run\n(rows the last run wrote). Next due is derived, not stored. A hunt naming a rule\nwith no stored rule file carries ``missing_rules`` and an ``error``.",
+        "description": "List persisted hunt configurations, each with its run state, paginated.\n\nRun state comes from ONE ClickHouse read across every listed hunt: the watermark\n(last run), the lease (running now), hunt_state (too aggressive) and hunt_run\n(rows the last run wrote, and the ``error`` of a newest fire that failed). Next due is\nderived, not stored. A hunt naming a rule with no stored rule file carries\n``missing_rules`` and an ``error``.",
         "operationId": "hunts.list",
         "parameters": [
           {
@@ -18086,7 +18086,7 @@
           "hunts"
         ],
         "summary": "Get Hunt",
-        "description": "Get full hunt configuration by file name, with the runner's stop on it if any.\n\nEach rule item carries the stored rule's description. A hunt naming a rule with\nno stored rule file carries ``missing_rules`` and an ``error``, and that item's\ndescription is absent.",
+        "description": "Get full hunt configuration by file name, with the runner's stop on it if any.\n\nEach rule item carries the stored rule's description. A hunt naming a rule with\nno stored rule file carries ``missing_rules`` and an ``error``, and that item's\ndescription is absent. Any other ``error`` is why the hunt's newest fire failed.",
         "operationId": "hunts.get",
         "parameters": [
           {
@@ -45470,7 +45470,7 @@
           "error": {
             "type": "string",
             "title": "Error",
-            "description": "Why the runner cannot fire the hunt; empty when nothing stops it",
+            "description": "Why the runner cannot fire the hunt, or why its newest fire failed. Empty otherwise",
             "default": ""
           }
         },
@@ -45817,7 +45817,7 @@
           "error": {
             "type": "string",
             "title": "Error",
-            "description": "Why the runner cannot fire the hunt; empty when nothing stops it",
+            "description": "Why the runner cannot fire the hunt, or why its newest fire failed. Empty otherwise",
             "default": ""
           }
         },

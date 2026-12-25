@@ -89,10 +89,15 @@ class UnknownHuntCustomers(EmptyHuntQuery):
 
 
 def _skipped(spec: HuntSpec) -> str:
-    """Each rule the hunt runs without and why, for the fire's record, or empty."""
-    return "; ".join(
+    """Each rule the hunt did not run, for the fire's record, or empty."""
+    refused = [
+        f"the runner refused rule {name}: save it again to see why, or read the runner's log"
+        for name in spec.refused_rules
+    ]
+    skipped = [
         f"rule {name} did not run: {reason}" for name, reason in sorted(spec.skipped_rules.items())
-    )
+    ]
+    return "; ".join(refused + skipped)
 
 
 def _written_rows(result: Any) -> int:
