@@ -151,8 +151,11 @@ class TestEnsureStorage:
 _NOT_TREE_CACHES = {
     "dfe_engine.clickhouse.role_catalogue.catalogue": "reads the pinned dfe-schemas wheel",
     "dfe_engine.appmgmt.operations._named_queries": "reads a file inside the package",
+    "dfe_engine.auth.account_durability._note_unsettled": "a log-once guard",
+    "dfe_engine.auth.auth_settings._warn_once": "a log-once guard",
     "dfe_engine.auth.accounts._dummy_hash": "a password hash, no file",
     "dfe_engine.auth.oidc.adapters.entra._confidential_client": "MSAL clients",
+    "dfe_engine.auth.password_reviews.note_unreadable": "a log-once guard",
     "dfe_engine.clickhouse.tls._context": "TLS contexts, keyed on the CA file's version",
     "dfe_engine.clickhouse.tls._shared_pool": "a connection pool per TLS context",
     "dfe_engine.governance.actions._warn_stored_credential": "a warn-once guard",

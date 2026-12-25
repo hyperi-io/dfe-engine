@@ -38,10 +38,11 @@ class RacingAccountStore(AccountStore):
             return None
         return super().get(username)
 
-    def scan(self) -> Iterator[Account]:
+    def scan(self, *, skip_unreadable: bool = False) -> Iterator[Account]:
         """Leave *blind_to* out of the first scan, then list every account."""
         missed, self._blind_to = self._blind_to, ""
-        return (account for account in super().scan() if account.username != missed)
+        found = super().scan(skip_unreadable=skip_unreadable)
+        return (account for account in found if account.username != missed)
 
 
 class LinkingAccountStore(AccountStore):

@@ -29,6 +29,8 @@ from typing import Annotated, Literal, Self, get_args
 
 from pydantic import BaseModel, Field, WithJsonSchema, field_validator, model_validator
 
+from dfe_engine.names import ascii_fold
+
 # ---------------------------------------------------------------------------
 # Group sync status
 # ---------------------------------------------------------------------------
@@ -84,8 +86,8 @@ _EMAIL_DOMAIN = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9
 
 
 def _folded_domains(*, domains: Iterable[str]) -> list[str]:
-    """The domains stripped and casefolded, blanks and repeats dropped, in first-seen order."""
-    folded = (domain.strip().casefold() for domain in domains)
+    """The domains stripped, with ASCII letters in lower case, blanks and repeats dropped, in first-seen order."""
+    folded = (ascii_fold(domain.strip()).decode(errors="surrogatepass") for domain in domains)
     return list(dict.fromkeys(domain for domain in folded if domain))
 
 
@@ -260,7 +262,7 @@ class OIDCProvider(BaseModel):
     @field_validator("trusted_email_domains")
     @classmethod
     def _fold_trusted_email_domains(cls, value: list[str]) -> list[str]:
-        """Store the domains casefolded and once each, so a sign-in's domain matches by equality."""
+        """Store the domains folded and once each, so a sign-in's domain matches by equality."""
         return _folded_domains(domains=value)
 
     @model_validator(mode="after")

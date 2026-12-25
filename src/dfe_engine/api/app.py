@@ -273,9 +273,12 @@ def _start_from_stored_content(
     from dfe_engine.orgs.role_groups import ensure_org_role_groups
 
     if crud is not None:
+        from dfe_engine.auth import auth_settings
         from dfe_engine.gitcrud.factory import seed_governance
         from dfe_engine.gitops.support_drift import log_support_drift
 
+        with _named_step("auth settings"):
+            auth_settings.read(crud)  # Raises when no version loads, before anything is written.
         with _named_step("governance settings"):
             seed_governance(crud.repo)
         # SUPPORT-DRIFT: name every component the deploy repo's pins.yaml moves
@@ -920,6 +923,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
     if gitcrud is not None:
         from dfe_engine.api.v1.sources import converge_merged_deploys, retry_search_removals
+        from dfe_engine.auth.account_durability import settle_kept_passwords
         from dfe_engine.governance.ch.trigger import request_every
 
         loop = asyncio.get_running_loop()
@@ -927,6 +931,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         timed_pass = converge_merged_deploys if held else retry_search_removals
 
         def run_timed_pass() -> Any:
+            settle_kept_passwords(gitcrud, app.state.account_store)
             # On the app's loop, which owns the HyperDX client both passes write through.
             return asyncio.run_coroutine_threadsafe(timed_pass(app), loop).result()
 
@@ -963,6 +968,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                 taken = await asyncio.to_thread(
                     start_from_stored_content, crud, tables_converged=state.converged
                 )
+                # The timer settles only what the app's own store lists.
+                app.state.account_store.unsettled.update(taken.stores[0].unsettled)
                 crud.repo.release()
         if state.transient:
             earlier = getattr(app.state, "schema_retry", None)

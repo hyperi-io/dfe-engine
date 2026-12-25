@@ -58,6 +58,7 @@ from scalo.resilience import (
 
 from ..outbound_tls import OutboundTls
 from ..settings import GitopsPackSettings, GitopsReadSettings, GitopsWriteSettings
+from .branch_history import BranchHeads, TrackedHistory
 from .dulwich_auth import (
     RedactingErrStream,
     authed_https_url,
@@ -302,6 +303,8 @@ class ReviewBranchFile:
     """The message of the branch's last commit that is no merge, which names who made it."""
     committed_at: int = field(default=0, compare=False)
     """When that commit was made, in seconds since the epoch."""
+    base: str | None = field(default=None, compare=False)
+    """The commit id of that merge base, None when the branches share no history."""
 
 
 # Every review branch gitcrud opens is named under this (gitcrud/routing.pr_branch_name).
@@ -434,6 +437,25 @@ def _is_ancestor(repo: Any, ancestor: bytes, head: bytes) -> bool:
         return False
 
 
+def _merge_base(repo: Any, head: bytes, tracked: bytes) -> bytes | None:
+    """The merge base of *head* and *tracked*, or None for unrelated ones and a missing commit.
+
+    dulwich lists an ancestor of the merge base beside it when commit times are equal or run
+    backwards.
+    """
+    from dulwich.graph import find_merge_base
+    from dulwich.objects import ObjectID
+
+    try:
+        bases = find_merge_base(repo, [ObjectID(head), ObjectID(tracked)])
+    except KeyError:
+        return None
+    for base in bases:
+        if not any(base != other and _is_ancestor(repo, base, other) for other in bases):
+            return base
+    return None
+
+
 def _in_history(repo: Any, tracked: bytes | None, heads: set[bytes]) -> set[bytes]:
     """Those of *heads* in *tracked*'s history, by one walk back to the oldest of them."""
     heads = {head for head in heads if head in repo}
@@ -459,7 +481,7 @@ def _branch_changes(
     tracked: bytes | None,
     held: dict[bytes, bytes],
     directory: str,
-    holds: Callable[[str, Callable[[], str]], bool] | None = None,
+    holds: Callable[[str, str, Callable[[], str]], bool] | None = None,
 ) -> list[ReviewBranchFile]:
     """The files in ``directory`` that merging review branch ``ref`` would change.
 
@@ -467,24 +489,16 @@ def _branch_changes(
     merge base costs far more than one file. A file the tracked branch has *held* as the
     review branch does is left out before either.
     """
-    from dulwich.graph import find_merge_base
-    from dulwich.objects import ObjectID
-
+    branch = _branch_name(ref)
     files = {
         name: blob
         for name, blob in _directory_blobs(repo, head, directory).items()
         if held.get(name) != blob
-        and (holds is None or holds(_file_name(name), lambda blob=blob: _text(repo[blob])))
+        and (holds is None or holds(branch, _file_name(name), lambda blob=blob: _text(repo[blob])))
     }
     if not files:
         return []
-    base: bytes | None = None
-    if tracked is not None:
-        try:
-            bases = find_merge_base(repo, [ObjectID(head), ObjectID(tracked)])
-        except KeyError:
-            bases = []
-        base = bases[0] if bases else None
+    base = None if tracked is None else _merge_base(repo, head, tracked)
     before = _directory_blobs(repo, base, directory)
     commit = _last_own_commit(repo, head)
     changed = []
@@ -494,12 +508,13 @@ def _branch_changes(
         prior = before.get(name)
         changed.append(
             ReviewBranchFile(
-                branch=_branch_name(ref),
+                branch=branch,
                 name=_file_name(name),
                 content=_text(repo[blob]),
                 base_content=None if prior is None else _text(repo[prior]),
                 message=commit.message.decode("utf-8", errors="replace"),
                 committed_at=commit.commit_time,
+                base=None if base is None else base.decode(),
             )
         )
     return changed
@@ -730,8 +745,9 @@ class GitopsRepo:
         *,
         bound: Literal["read", "write"] = "write",
         fetch: bool = True,
+        heads: BranchHeads | None = None,
         only: Callable[[str], bool] | None = None,
-        holds: Callable[[str, Callable[[], str]], bool] | None = None,
+        holds: Callable[[str, str, Callable[[], str]], bool] | None = None,
         unmerged: Callable[[str], None] | None = None,
     ) -> list[ReviewBranchFile]:
         """Each file directly in ``directory`` that merging a review branch would change.
@@ -754,8 +770,9 @@ class GitopsRepo:
                 carries on without the answer.
             fetch: False reads the branches this clone already holds and never
                 reaches the forge, for a caller an anonymous request can drive.
+            heads: The branches to look at, from :meth:`branch_heads`, instead of a new read.
             only: Picks the branches to read by name. None reads every one.
-            holds: Picks the files to list by name and a call that reads one. A branch with
+            holds: Picks the files to list by branch, name and a call that reads one. A branch with
                 none is never compared with the tracked branch, which walks their history.
             unmerged: Told the name of each picked branch that the tracked branch's
                 history does not hold.
@@ -769,25 +786,9 @@ class GitopsRepo:
         """
         from dulwich.repo import Repo
 
-        self.require_attached()
-        if fetch and self._pushes():
-            with self._write_lock:
-                if bound == "write":
-                    result = self._write_op(
-                        "fetch", lambda errstream, timeout: self._fetch(errstream, timeout=timeout)
-                    )
-                else:
-                    result = self._remote_op(
-                        lambda errstream: self._fetch(errstream, timeout=self._read.timeout_seconds)
-                    )
-                self._scrub_remote()
-            refs = {ref: sha for ref, sha in result.refs.items() if sha is not None}
-            tracked = refs.get(b"refs/heads/" + self._branch.encode())
-        else:
-            # A clone that does not push commits to whichever branch it checked out.
-            with self._lock, Repo(str(self._path)) as repo:
-                refs = repo.get_refs()
-            tracked = refs.get(b"HEAD")
+        if heads is None:
+            heads = self.branch_heads(bound=bound, fetch=fetch)
+        refs, tracked = heads.refs, heads.tracked
         found: list[ReviewBranchFile] = []
         picked = {
             ref: head
@@ -806,6 +807,43 @@ class GitopsRepo:
                     unmerged(_branch_name(ref))
                 found += _branch_changes(repo, ref, head, tracked, held, directory, holds)
         return found
+
+    def branch_heads(
+        self, *, bound: Literal["read", "write"] = "write", fetch: bool = True
+    ) -> BranchHeads:
+        """Every branch from one read: the remote's for a pushing clone, else this clone's own.
+
+        Args:
+            bound: How a pushing clone's fetch waits on the forge
+                (:meth:`review_branch_files`).
+            fetch: False reads the branches this clone already holds.
+
+        Returns:
+            The branches, whose objects this clone then has.
+
+        Raises:
+            GitopsUnavailableError: The forge stayed unreachable for the write budget.
+            GitopsRemoteError: The fetch failed.
+        """
+        from dulwich.repo import Repo
+
+        self.require_attached()
+        if fetch and self._pushes():
+            with self._write_lock:
+                refs = self._fetch_refs(write=bound == "write")
+            return BranchHeads(refs, refs.get(b"refs/heads/" + self._branch.encode()))
+        # A clone that does not push commits to whichever branch it checked out.
+        with self._lock, Repo(str(self._path)) as repo:
+            refs: dict[bytes, bytes] = dict(repo.get_refs().items())
+        return BranchHeads(refs, refs.get(b"HEAD"))
+
+    @contextmanager
+    def history(self, heads: BranchHeads) -> Generator[TrackedHistory]:
+        """The commits behind the tracked branch in *heads*, which keeps each one read."""
+        from dulwich.repo import Repo
+
+        with Repo(str(self._path)) as repo:
+            yield TrackedHistory(repo, heads)
 
     def _authed_url(self) -> str:
         """Embed HTTPS credentials in the remote URL whenever a token is set.

@@ -31,7 +31,7 @@ from io import StringIO
 from pathlib import Path
 from typing import Any
 
-from ruamel.yaml import YAML, YAMLError
+from ruamel.yaml import YAML, MappingNode, YAMLError
 from ruamel.yaml.scalarstring import LiteralScalarString
 from scalo.logger import logger
 
@@ -324,11 +324,20 @@ def _refusal(reason: FailureReason, target: str | None, error: str) -> YamlWrite
     return YamlWriteError(reason, target, error)
 
 
-def _verified_text(data: Any, target: str | None) -> str:
-    """*data* as YAML text that reads back as *data* and encodes as UTF-8.
+class _UnkeptError(Exception):
+    """Data that YAML does not give back, and the write step that shows it."""
+
+    def __init__(self, reason: FailureReason, error: str) -> None:
+        super().__init__(error)
+        self.reason: FailureReason = reason
+        self.error = error
+
+
+def _round_trip(data: Any) -> tuple[str, bytes, Any]:
+    """*data* as YAML text that reads back as *data*, its UTF-8 form, and what it reads back as.
 
     Raises:
-        YamlWriteError: The dump raised, or its text does not read back as *data*.
+        _UnkeptError: The dump raised, or its text does not read back as *data*.
     """
     stream = StringIO()
     try:
@@ -339,17 +348,82 @@ def _verified_text(data: Any, target: str | None) -> str:
         if not isinstance(exc, Exception):
             raise
         # The type only: an exception message can quote the data, and some of it is secret.
-        raise _refusal("dump", target, type(exc).__name__) from exc
+        raise _UnkeptError("dump", type(exc).__name__) from exc
     text = stream.getvalue()
     try:
         raw = text.encode("utf-8")
         read = yaml_load_string(text)
     except (YAMLError, UnicodeEncodeError, RecursionError) as exc:
-        raise _refusal("verify", target, type(exc).__name__) from exc
+        raise _UnkeptError("verify", type(exc).__name__) from exc
     if not same_data(data, read):
-        raise _refusal("verify", target, "does not read back as the data")
+        raise _UnkeptError("verify", "does not read back as the data")
+    return text, raw, read
+
+
+def yaml_keeps(data: Any) -> bool:
+    """Whether a YAML write of *data* would go through, asked without counting a refusal."""
+    try:
+        _round_trip(data)
+    except _UnkeptError:
+        return False
+    return True
+
+
+def _verified_text(data: Any, target: str | None) -> str:
+    """*data* as YAML text that reads back as *data* and encodes as UTF-8.
+
+    Raises:
+        YamlWriteError: The dump raised, or its text does not read back as *data*.
+    """
+    try:
+        text, raw, read = _round_trip(data)
+    except _UnkeptError as exc:
+        raise _refusal(exc.reason, target, exc.error) from exc.__cause__
     if (parses := _scoped_parses.get()) is not None:
         parses[raw] = read  # Nothing else holds it, and every hit is copied.
+    return text
+
+
+def yaml_fault(content: str) -> str:
+    """The key or line that stops *content* loading, with no value from it.
+
+    A parser's message can quote the content, and some of it is secret.
+    """
+    try:
+        yaml_load_string(content)
+    except Exception as exc:
+        if (mark := getattr(exc, "problem_mark", None)) is not None:
+            return f"line {mark.line + 1} is not valid"
+    where = "its content is not valid"
+    try:
+        node = YAML(typ="safe").compose(StringIO(content))
+        while isinstance(node, MappingNode):
+            node, where = _unbuildable(node) or (None, where)
+    except Exception:
+        return where
+    return where
+
+
+def _unbuildable(mapping: MappingNode) -> tuple[Any, str] | None:
+    """The first value in *mapping* that can't be built, and words for the key it is under."""
+    for key, value in mapping.value:
+        try:
+            YAML(typ="safe").constructor.construct_object(value, deep=True)
+        except Exception:
+            return value, f"the value of {key.value} is not valid"
+    return None
+
+
+def check_yaml_keeps(text: str) -> str:
+    """*text*, when it has a UTF-8 form and a YAML file gives it back unchanged.
+
+    Raises:
+        ValueError: *text* is not such a text.
+    """
+    # YAML escapes a lone surrogate and gives it back, but it has no UTF-8 form for an answer.
+    has_utf8 = not any("\ud800" <= char <= "\udfff" for char in text)
+    if not (has_utf8 and yaml_keeps({"text": text})):
+        raise ValueError("must not contain a character that can't be stored, such as U+0085")
     return text
 
 

@@ -15,12 +15,15 @@ from scalo.metrics import create_metrics
 
 from dfe_engine.yaml_health import WRITE_FAILURES, YamlWriteMetrics, write_health
 from dfe_engine.yaml_utils import (
+    STORED_YAML_ERRORS,
     YamlLimitError,
     YamlWriteError,
+    check_yaml_keeps,
     deep_merge,
     literal_block,
     yaml_dump,
     yaml_dump_string,
+    yaml_fault,
     yaml_load,
     yaml_load_cached,
     yaml_load_scoped,
@@ -293,6 +296,40 @@ class TestAWriteIsReadBackBeforeItLands:
         assert back["pair"] == [1, 2]
         assert back["ratio"] != back["ratio"]
         assert back["tags"] == {"a"}
+
+
+class TestTextIsCheckedBeforeAWrite:
+    @pytest.mark.parametrize(
+        "text", ["", "a", "a: b # c", " a\n\tb ", "a\x00b", "a\u2028b", "\ufeffa"]
+    )
+    def test_text_a_file_keeps_comes_back(self, text):
+        assert check_yaml_keeps(text) == text
+
+    @pytest.mark.parametrize("text", ["a\x85b", "\x85", "a\ud800b"], ids=ascii)
+    def test_other_text_is_refused_and_counts_as_no_failed_write(self, reported, text):
+        with pytest.raises(ValueError, match="can't be stored"):
+            check_yaml_keeps(text)
+
+        assert _failures(reported, "dump") == _failures(reported, "verify") == 0
+        assert yaml_dump_string({"a": 1}) == "a: 1\n"
+
+
+@pytest.mark.parametrize(
+    ("content", "fault"),
+    [
+        ("a: 1\nb: 2020-99-99\n", "the value of b is not valid"),
+        ("a:\n  b:\n    c: !!int SECRET\n", "the value of c is not valid"),
+        ("a: 1\na: SECRET\n", "line 2 is not valid"),
+        ("a: 1\n<<<<<<< SECRET\n", "line 3 is not valid"),
+        ("a: SECRET\x01\n", "its content is not valid"),
+        ("- 2020-99-99\n", "its content is not valid"),
+    ],
+)
+def test_a_fault_names_the_key_or_line_and_no_value(content, fault):
+    with pytest.raises(STORED_YAML_ERRORS):
+        yaml_load_string(content)
+
+    assert yaml_fault(content) == fault
 
 
 class TestARefusedWriteIsReported:
