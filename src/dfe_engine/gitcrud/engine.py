@@ -26,9 +26,12 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
+from scalo.logger import logger
+
 from dfe_engine.gitops.repo import (
     GitopsFileExistsError,
     GitopsHeadMovedError,
+    GitopsRemoteError,
     GitopsRepo,
     PublishResult,
 )
@@ -163,7 +166,13 @@ class GitCrud:
     ) -> None:
         self._repo = repo
         self._registry = registry or default_registry()
-        self._repo.ensure()
+        try:
+            self._repo.ensure()
+        except GitopsRemoteError as exc:
+            logger.warning(
+                "Deploy repo not cloned: every read and write of it answers 503 until it is",
+                error=str(exc),
+            )
 
     def _cls(self, cls_name: str) -> ResourceClass:
         return self._registry.get(cls_name)

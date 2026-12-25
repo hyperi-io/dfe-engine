@@ -50,12 +50,15 @@ def build_gitcrud(
         write=gs.write,
         pack=gs.pack,
         tls=tls,
+        attach_retry_seconds=gs.attach_retry_seconds,
     )
-    _seed_governance(repo)
-    return GitCrud(repo)
+    crud = GitCrud(repo)
+    if repo.attached:
+        seed_governance(repo)
+    return crud
 
 
-def _seed_governance(repo: GitopsRepo) -> None:
+def seed_governance(repo: GitopsRepo) -> None:
     """Commit the shipped action library into a deploy repo that lacks it.
 
     Best-effort by design: a deployment whose git remote is briefly unreachable

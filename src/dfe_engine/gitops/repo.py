@@ -528,7 +528,10 @@ class GitopsRepo:
         write: GitopsWriteSettings | None = None,
         pack: GitopsPackSettings | None = None,
         tls: OutboundTls = OutboundTls(),
+        attach_retry_seconds: float = 10.0,
     ) -> None:
+        #: How often a clone that failed at start is tried again.
+        self.attach_retry_seconds = attach_retry_seconds
         self._path = Path(local_path)
         self._repo_url = repo_url
         # Minted once here because each context loads the trust store.
@@ -592,11 +595,33 @@ class GitopsRepo:
         self._auto_gc_left_on = False
         # The open batch() block's writes.
         self._batch: _Batch | None = None
+        # Set while ensure() clones, when .git is there and the tree is not.
+        self._cloning = False
 
     @property
     def path(self) -> Path:
         """Working-tree path of the local clone."""
         return self._path
+
+    @property
+    def attached(self) -> bool:
+        """Whether there is a tree to read and write. Always, with no remote to clone."""
+        if not self._repo_url:
+            return True
+        return not self._cloning and (self._path / ".git").exists()
+
+    def _require_clone(self) -> None:
+        """Stop an operation that would read or write a tree that is not there.
+
+        Raises:
+            GitopsUnavailableError: The deploy repo has not been cloned.
+        """
+        if self.attached:
+            return
+        exc = GitopsUnavailableError("gitops deploy repo has not been cloned yet")
+        exc.remote = redact_credentials(self._repo_url)
+        exc.retry_after_seconds = math.ceil(self.attach_retry_seconds)
+        raise exc
 
     @property
     def branch(self) -> str:
@@ -611,6 +636,7 @@ class GitopsRepo:
         """
         from dulwich.repo import Repo
 
+        self._require_clone()
         try:
             with Repo(str(self._path)) as repo:
                 return repo.head().decode()
@@ -635,6 +661,7 @@ class GitopsRepo:
         """
         if not self._repo_url:
             return None
+        self._require_clone()
         from dulwich.object_store import tree_lookup_path
         from dulwich.objects import Blob, Commit
         from dulwich.repo import Repo
@@ -705,6 +732,7 @@ class GitopsRepo:
         """
         from dulwich.repo import Repo
 
+        self._require_clone()
         if fetch and self._pushes():
             with self._write_lock:
                 if bound == "write":
@@ -962,8 +990,12 @@ class GitopsRepo:
         elif self._repo_url:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             logger.info("Cloning gitops deploy repo", repo_url=self._repo_url)
-            self._remote_op(self._clone)
-            self._scrub_remote()
+            self._cloning = True
+            try:
+                self._remote_op(self._clone)
+                self._scrub_remote()
+            finally:
+                self._cloning = False
         else:
             self._path.mkdir(parents=True, exist_ok=True)
             porcelain.init(str(self._path))
@@ -1154,6 +1186,7 @@ class GitopsRepo:
         The ref advertisement runs BEFORE the lock is taken: a forge slow to answer
         would otherwise queue every reader behind one network call.
         """
+        self._require_clone()
         depth = getattr(self._reads, "depth", 0)
         # The outer block took the head already, and waiting here could deadlock.
         pending = self._pending_remote_head() if depth == 0 else None
@@ -1328,6 +1361,7 @@ class GitopsRepo:
         and the rest of the block goes into a second commit. A nested block joins the
         one already open.
         """
+        self._require_clone()
         with self._write_outcome():
             if self._batch is not None:
                 yield
@@ -1524,6 +1558,7 @@ class GitopsRepo:
         """
         from ..gitcrud.commit_policy import review_message
 
+        self._require_clone()
         if branch:
             message = review_message(message)
         # The tree lock is taken inside for the local work only, so a read waits for
@@ -1557,6 +1592,7 @@ class GitopsRepo:
         """
         if not self._repo_url:
             return PublishResult(changed=False)
+        self._require_clone()
         with self._write_outcome():
             remote_head = self._fetch_head(write=True)
             with self._lock:
@@ -1966,7 +2002,7 @@ class GitopsRepo:
         from dulwich.repo import Repo
 
         limit = self._pack.packs
-        if limit <= 0:
+        if limit <= 0 or not self.attached:
             return False
         with self._write_lock, self._lock, Repo(str(self._path)) as repo:
             try:

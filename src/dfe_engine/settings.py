@@ -2075,6 +2075,13 @@ class GitopsSettings(BaseModel):
     read: GitopsReadSettings = Field(default_factory=GitopsReadSettings)
     write: GitopsWriteSettings = Field(default_factory=GitopsWriteSettings)
     pack: GitopsPackSettings = Field(default_factory=GitopsPackSettings)
+    attach_retry_seconds: float = Field(
+        default=10.0,
+        gt=0.0,
+        description=(
+            "How often a deploy repo that could not be cloned at start is tried again, seconds."
+        ),
+    )
 
 
 # Known placeholder JWT secret - fine for local dev, REJECTED in a production
