@@ -18,7 +18,8 @@ only, so they can be tested in isolation.
 
 Identity conventions:
     - SCIM ``User.id``       == engine ``Account.username`` (the store key)
-    - SCIM ``User.userName`` == engine ``Account.username``
+    - SCIM ``User.userName`` == engine ``Account.provisioned_name``
+    - SCIM ``User.emails``   == engine ``Account.email``, the primary or work one
     - SCIM ``User.active``   == engine ``Account.enabled``
     - SCIM ``User.externalId`` == engine ``Account.external_id`` (IdP object id)
     - SCIM ``Group.id``          == engine ``Group.name`` (the store key)
@@ -33,8 +34,10 @@ import re
 from datetime import datetime
 from typing import TypedDict
 
+from pydantic import validate_email
+from pydantic_core import PydanticCustomError
+from scim2_models import Email, GroupMember, GroupMembership, Meta
 from scim2_models import Group as ScimGroup
-from scim2_models import GroupMember, GroupMembership, Meta
 from scim2_models import User as ScimUser
 
 from dfe_engine.auth.accounts import Account
@@ -60,9 +63,19 @@ _ACTIVE_WORDS = {"false": False, "true": True}
 _USER_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:user"
 
 
+_EMAILS_PATH = re.compile(
+    r'emails(?P<entry>\[\s*(type\s+eq\s+"(?P<type>[^"]*)"|primary\s+eq\s+"?true"?)\s*\](\.(?P<sub>\w+))?)?'
+)
+
+
+def _local_name(name: str) -> str:
+    """*name* in lower case without the User schema's URN (RFC 7644 3.10)."""
+    return name.strip().lower().removeprefix(f"{_USER_SCHEMA}:")
+
+
 def _folded_name(name: str) -> str:
-    """*name* as scim2_models matches it: lower case, without the User schema's URN (RFC 7644 3.10) and then without punctuation."""
-    lowered = name.strip().lower().removeprefix(f"{_USER_SCHEMA}:")
+    """*name* as scim2_models matches it: :func:`_local_name` without punctuation."""
+    lowered = _local_name(name)
     return lowered if ":" in lowered else re.sub(r"[\W_]", "", lowered)
 
 
@@ -101,6 +114,89 @@ def active_flag(value: object) -> bool:
     raise ValueError("active must be true or false")
 
 
+def take_emails(body: object) -> object:
+    """Remove ``emails`` from a SCIM User *body* and return its value, None when absent.
+
+    scim2_models refuses the whole user over one address it finds unusable.
+    """
+    emails = None
+    if not isinstance(body, dict):
+        return emails
+    for name in [name for name in body if _folded_name(name) == "emails"]:
+        emails = body.pop(name)
+    return emails
+
+
+def usable_email(address: str) -> str:
+    """*address* when a SCIM email can hold it, else empty, as for a special-use domain such as ``.local``."""
+    try:
+        return validate_email(address)[1]
+    except PydanticCustomError:
+        return ""
+
+
+def _text(name: str, value: object) -> str:
+    """*value* as the text of the attribute *name*, empty for null."""
+    if value is None:
+        return ""
+    if not isinstance(value, str) or not value.isprintable():
+        raise ValueError(f"{name} must be text")
+    return value
+
+
+def provisioned_email(emails: object, *, any_entry: bool = False) -> str | None:
+    """The address an account keeps of SCIM ``emails``: the primary, else the ``work`` one, else None. *any_entry* takes the first whatever its type.
+
+    Raises:
+        ValueError: *emails* is not a list of objects with text values.
+    """
+    entries = [] if emails is None else emails if isinstance(emails, list) else [emails]
+    kept: dict[bool, str] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("emails must be a list of objects")
+        fields = {_folded_name(str(name)): value for name, value in entry.items()}
+        address = _text("emails", fields.get("value")).strip()
+        primary = str(fields.get("primary")).lower() == "true"
+        if address and (primary or any_entry or str(fields.get("type")).lower() == "work"):
+            kept.setdefault(primary, address)
+    return kept.get(True, kept.get(False))
+
+
+def patched_identity(path: str, value: object, *, op: str) -> dict[str, str]:
+    """The ``scim_user_name``, ``external_id`` and ``email`` one PATCH operation gives an account.
+
+    Raises:
+        ValueError: The operation names one of them in a form that can't be applied.
+    """
+    if not path.strip() or names_user_schema(path):
+        updates: dict[str, str] = {}
+        for name, item in value.items() if isinstance(value, dict) else ():
+            updates |= patched_identity(str(name), item, op=op)
+        return updates
+    folded = _folded_name(path)
+    value = None if op == "remove" else value
+    if folded == "username":
+        if not (user_name := _text("userName", value)).strip():
+            raise ValueError("userName can't be empty")
+        return {"scim_user_name": user_name}
+    if folded == "externalid":
+        return {"external_id": _text("externalId", value)}
+    if not folded.startswith("emails"):
+        return {}
+    named = _EMAILS_PATH.fullmatch(_local_name(path))
+    if named is None:
+        raise ValueError(f"The path {path!r} is not supported")
+    if named["type"] not in (None, "work") or named["sub"] not in (None, "value"):
+        return {}
+    one_entry = bool(named["entry"])
+    if one_entry and (value is None or isinstance(value, str)):
+        return {"email": _text("emails", value).strip()}
+    email = provisioned_email(value, any_entry=one_entry)
+    # An add of other addresses leaves the one the account keeps.
+    return {} if email is None and op == "add" else {"email": email or ""}
+
+
 # -- Account <-> SCIM User ------------------------------------
 
 
@@ -125,10 +221,13 @@ def account_to_scim_user(
     # scim2-models fills `schemas` from `__schema__` in a before-validator ty cannot see.
     user = ScimUser(  # ty: ignore[missing-argument]
         id=account.username,
-        user_name=account.username,
+        user_name=account.provisioned_name,
         active=account.enabled,
         external_id=account.external_id or None,
-        display_name=account.username,
+        display_name=account.provisioned_name,
+        emails=[Email(value=account.email, type=Email.Type.work, primary=True)]
+        if usable_email(account.email)
+        else None,
         groups=[GroupMembership(value=g, display=g) for g in member_of] or None,
     )
     user.meta = Meta(
@@ -144,7 +243,7 @@ def scim_user_to_account_fields(user: ScimUser) -> dict[str, object]:
     """Extract the writable engine-account fields from a SCIM :class:`User`.
 
     The returned dict is shaped for :meth:`AccountStore.update` (and the
-    ``username``/``password`` keys for :meth:`AccountStore.create`). SCIM
+    ``scim_user_name``/``password`` keys for :meth:`AccountStore.create`). SCIM
     ``groups`` is a read-only attribute on User - membership is managed via the
     Groups endpoint - so it is intentionally NOT returned here.
 
@@ -152,11 +251,11 @@ def scim_user_to_account_fields(user: ScimUser) -> dict[str, object]:
         user: Inbound SCIM user (creation/replacement request).
 
     Returns:
-        Dict with keys ``username``, ``enabled``, ``external_id``,
+        Dict with keys ``scim_user_name``, ``enabled``, ``external_id``,
         ``source_provider`` and, when present on the wire, ``password``.
     """
     fields: dict[str, object] = {
-        "username": user.user_name,
+        "scim_user_name": user.user_name,
         # SCIM active defaults to enabled when the IdP omits it.
         "enabled": True if user.active is None else bool(user.active),
         "external_id": user.external_id or "",

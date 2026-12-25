@@ -42,7 +42,7 @@ from dfe_engine.auth.store_names import store_key
 from dfe_engine.names import VALID_NAME
 from dfe_engine.yaml_utils import yaml_dump, yaml_load
 
-_KEY_PREFIX = "dfe_ak"
+KEY_PREFIX = "dfe_ak"
 _SHORT_BYTES = 4  # 4 bytes -> 8 hex chars
 _LONG_BYTES = 32  # 32 bytes -> 64 hex chars, 256-bit secret
 
@@ -158,7 +158,7 @@ class APIKeyStore:
         short_token = secrets.token_hex(_SHORT_BYTES)
         long_token = secrets.token_hex(_LONG_BYTES)
         key_hash = "sha384:" + hashlib.sha384(long_token.encode()).hexdigest()
-        full_key = f"{_KEY_PREFIX}_{short_token}_{long_token}"
+        full_key = f"{KEY_PREFIX}_{short_token}_{long_token}"
 
         key_meta = APIKey(
             name=name,
