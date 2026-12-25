@@ -120,11 +120,9 @@ class TestSchemasRouter:
         reset_settings()
         schemas_root = tmp_path / "schemas"
         schemas_root.mkdir()
-        common_header = schemas_root / "common-header"
-        common_header.mkdir()
-        shutil.copy(
-            present(_resolve_package_schemas_root()) / "common-header" / "minimal.yaml",
-            common_header / "minimal.yaml",
+        shutil.copytree(
+            present(_resolve_package_schemas_root()) / "common-header",
+            schemas_root / "common-header",
         )
         monkeypatch.setenv("DFE_ENGINE_SCHEMAS_DIR", str(schemas_root))
         yaml_dump(
@@ -217,11 +215,9 @@ class TestSchemasRouter:
         reset_settings()
         schemas_root = tmp_path / "schemas"
         schemas_root.mkdir()
-        common_header = schemas_root / "common-header"
-        common_header.mkdir()
-        shutil.copy(
-            present(_resolve_package_schemas_root()) / "common-header" / "minimal.yaml",
-            common_header / "minimal.yaml",
+        shutil.copytree(
+            present(_resolve_package_schemas_root()) / "common-header",
+            schemas_root / "common-header",
         )
         monkeypatch.setenv("DFE_ENGINE_SCHEMAS_DIR", str(schemas_root))
         yaml_dump(
@@ -390,11 +386,9 @@ class TestSchemasRouter:
 
         schemas_root = tmp_path / "schemas"
         schemas_root.mkdir()
-        common_header = schemas_root / "common-header"
-        common_header.mkdir()
-        shutil.copy(
-            present(_resolve_package_schemas_root()) / "common-header" / "minimal.yaml",
-            common_header / "minimal.yaml",
+        shutil.copytree(
+            present(_resolve_package_schemas_root()) / "common-header",
+            schemas_root / "common-header",
         )
         monkeypatch.setenv("DFE_ENGINE_SCHEMAS_DIR", str(schemas_root))
         yaml_dump(
@@ -518,11 +512,9 @@ class TestSchemasRouter:
 
         schemas_root = tmp_path / "schemas"
         schemas_root.mkdir()
-        common_header = schemas_root / "common-header"
-        common_header.mkdir()
-        shutil.copy(
-            present(_resolve_package_schemas_root()) / "common-header" / "minimal.yaml",
-            common_header / "minimal.yaml",
+        shutil.copytree(
+            present(_resolve_package_schemas_root()) / "common-header",
+            schemas_root / "common-header",
         )
         monkeypatch.setenv("DFE_ENGINE_SCHEMAS_DIR", str(schemas_root))
         monkeypatch.setenv("DFE_CONFIG_DIR", str(tmp_path))
