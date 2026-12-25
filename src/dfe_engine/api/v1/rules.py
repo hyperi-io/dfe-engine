@@ -34,6 +34,7 @@ from dfe_engine.api.deps import (
     require_action,
 )
 from dfe_engine.api.errors import ErrorCode, empty_filter_refusal
+from dfe_engine.api.middleware.console_reads import read_under_budget
 from dfe_engine.api.review import (
     apply_review_headers,
     review_audit_detail,
@@ -594,7 +595,10 @@ async def create_rule_from_hyperdx(
     summary="Validate Rule From Search",
     response_model=RuleFromSearchCheck,
     responses=_REFUSED_RULE_RESPONSES,
-    dependencies=[Depends(require_action(scopes_dict["rule_validate"]))],
+    dependencies=[
+        Depends(require_action(scopes_dict["rule_validate"])),
+        Depends(read_under_budget),
+    ],
 )
 async def validate_rule_from_hyperdx(
     body: RuleFromHyperdxRequest,
@@ -740,7 +744,10 @@ def _create_rule_from_sql(
 @router.post(
     "/validate",
     response_model=SqlValidationResponse,
-    dependencies=[Depends(require_action(scopes_dict["rule_validate"]))],
+    dependencies=[
+        Depends(require_action(scopes_dict["rule_validate"])),
+        Depends(read_under_budget),
+    ],
 )
 def validate_rule_sql(
     body: SqlValidationRequest,
@@ -760,7 +767,10 @@ def validate_rule_sql(
 @router.post(
     "/preview",
     response_model=RulePreviewResponse,
-    dependencies=[Depends(require_action(scopes_dict["rule_validate"]))],
+    dependencies=[
+        Depends(require_action(scopes_dict["rule_validate"])),
+        Depends(read_under_budget),
+    ],
 )
 def preview_rule(
     body: RulePreviewRequest,

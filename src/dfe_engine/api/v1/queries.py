@@ -23,6 +23,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 from scalo.api import ListParams, Page, ProblemError, paginate
 from scalo.logger import logger
+from scalo.resilience import ServiceUnavailable
 
 from dfe_engine.api.deps import (
     CurrentUser,
@@ -101,6 +102,8 @@ def _require_view_executor(request: Request, settings: Settings):
         executor = build_view_executor(settings)
     except RestrictedReaderUnavailableError as exc:
         raise ProblemError(503, str(exc), code="reader_unprovisioned") from exc
+    except ServiceUnavailable:
+        raise
     except Exception as exc:
         logger.warning("view executor unavailable", error=str(exc))
         raise ProblemError(
@@ -280,6 +283,9 @@ def execute_raw_query(
         # Risk accepted: running caller SQL is this route's job. Only raw_query:execute reaches it and ClickHouse runs it with readonly=1.
         # nosemgrep: python.django.security.injection.sql.sql-injection-using-db-cursor-execute.sql-injection-db-cursor-execute
         rows, columns = adapter.execute(request.query, request.params, timeout, limit + 1)
+    except ServiceUnavailable:
+        # The app's handler answers 503.
+        raise
     except Exception as exc:
         raise backend_failure(
             500,

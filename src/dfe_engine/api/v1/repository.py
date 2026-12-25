@@ -20,6 +20,7 @@ must be "-" (stored as ""). Reads that are not visible return 404;
 forbidden writes return 403.
 """
 
+import functools
 import json
 from collections.abc import Callable, Coroutine
 from datetime import datetime
@@ -31,6 +32,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel
 from scalo.api import CliHints, ListParams, Page, ProblemError, paginate, scalo_extra
+from scalo.concurrency import run_blocking
 from scalo.logger import logger
 
 from dfe_engine.api import body_limits
@@ -275,7 +277,7 @@ def _precondition_failed(current_etag: str | None) -> JSONResponse:
 
 
 @router.get("/preferences", response_model=PreferencesResponse, openapi_extra=CLI_HIDDEN)
-async def get_preferences(
+def get_preferences(
     user: CurrentUser,
     ch_client: ClickHouseClient,
     settings: Settings,
@@ -286,7 +288,7 @@ async def get_preferences(
 
 
 @router.patch("/preferences", response_model=PreferencesResponse, openapi_extra=CLI_HIDDEN)
-async def patch_preferences(
+def patch_preferences(
     user: CurrentUser,
     ch_client: ClickHouseClient,
     settings: Settings,
@@ -337,7 +339,7 @@ async def patch_preferences(
     response_model=Page[ObjectEntry],
     openapi_extra=scalo_extra(verb="list", cli=CliHints(hidden=True)),
 )
-async def list_objects(
+def list_objects(
     query: ListParams,
     scope: RepositoryScope,
     scope_id: str,
@@ -355,7 +357,7 @@ async def list_objects(
 
 
 @router.get("/objects/{scope}/{scope_id}/{namespace}/{key}", openapi_extra=CLI_HIDDEN)
-async def get_object(
+def get_object(
     scope: RepositoryScope,
     scope_id: str,
     namespace: str,
@@ -408,15 +410,18 @@ async def put_object(
 
     store = _store(ch_client, settings)
     try:
-        meta = store.put(
-            scope,
-            stored_id,
-            namespace,
-            key,
-            body,
-            content_type,
-            user.user_id,
-            if_match=if_match,
+        meta = await run_blocking(
+            functools.partial(
+                store.put,
+                scope,
+                stored_id,
+                namespace,
+                key,
+                body,
+                content_type,
+                user.user_id,
+                if_match=if_match,
+            )
         )
     except ConflictError as exc:
         return _precondition_failed(exc.current_etag)
@@ -432,7 +437,7 @@ async def put_object(
     status_code=204,
     openapi_extra=CLI_HIDDEN,
 )
-async def delete_object(
+def delete_object(
     scope: RepositoryScope,
     scope_id: str,
     namespace: str,

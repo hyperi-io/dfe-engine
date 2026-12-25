@@ -41,24 +41,27 @@ def docs_served(settings: DFESettings) -> bool:
     return is_dev_posture(settings.env)
 
 
-def _until_first_pass(
-    check: Callable[[], bool], report: Callable[[bool], None] | None = None
-) -> Callable[[], bool]:
-    """A readiness check that stays passed once *check* has passed.
-
-    *report* hears every answer of *check*, passed already or not.
-    """
+def _until_first_pass(check: Callable[[], bool]) -> Callable[[], bool]:
+    """A readiness check that stops calling *check* once it has passed."""
     passed = False
 
     def run() -> bool:
         nonlocal passed
-        up = check()
-        if report is not None:
-            report(up)
-        passed = passed or up
+        passed = passed or check()
         return passed
 
     return run
+
+
+async def _watch_reachable(
+    check: Callable[[], bool], report: Callable[[bool], None], interval_seconds: float
+) -> None:
+    """Report *check*'s answer every *interval_seconds*, off the loop and off the probe."""
+    import asyncio
+
+    while True:
+        report(await asyncio.to_thread(check))
+        await asyncio.sleep(interval_seconds)
 
 
 async def _sweep_stranded_topics(
@@ -729,9 +732,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             "ch_ca_cert": settings.clickhouse.ca_cert,
         }
     )
-    health.register_ready_check(
-        "clickhouse",
-        _until_first_pass(ch_manager.ping, app.state.api_metrics.clickhouse_reachable),
+    health.register_ready_check("clickhouse", _until_first_pass(ch_manager.ping))
+    app.state.clickhouse_watch = asyncio.create_task(
+        _watch_reachable(
+            ch_manager.ping,
+            app.state.api_metrics.clickhouse_reachable,
+            settings.clickhouse.reachability_interval_seconds,
+        ),
+        name="clickhouse-watch",
     )
 
     # The schema half of the first ready, so every app downstream has ONE thing to
@@ -836,6 +844,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     if stack_version_report is not None:
         stack_version_report.cancel()
         await asyncio.gather(stack_version_report, return_exceptions=True)
+    clickhouse_watch = getattr(app.state, "clickhouse_watch", None)
+    if clickhouse_watch is not None:
+        clickhouse_watch.cancel()
+        await asyncio.gather(clickhouse_watch, return_exceptions=True)
     oidc_group_sync = getattr(app.state, "oidc_group_sync", None)
     if oidc_group_sync is not None:
         # A sync writes group files and asks for a reconcile, so it stops before both close.

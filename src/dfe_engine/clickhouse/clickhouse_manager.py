@@ -25,11 +25,12 @@ in scalo (promoted from dfe in scalo 2.29.6). Budget exhaustion raises scalo's
 """
 
 import logging
+import math
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from itertools import chain
-from threading import Lock, local
+from threading import Event, Lock, Thread, local
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import clickhouse_connect
@@ -51,18 +52,24 @@ T = TypeVar("T")
 
 # Set while a request a person waits on is served, so its ops give up sooner.
 _READ_BUDGET: ContextVar[float | None] = ContextVar("clickhouse_read_budget", default=None)
+# Set by the request's first op to run out of budget, so its later ones don't wait too.
+_READ_GAVE_UP: ContextVar[Event | None] = ContextVar("clickhouse_read_gave_up", default=None)
 
 
 @contextmanager
 def console_read(budget_seconds: float) -> Generator[None]:
-    """Give every retrying client used in the block the bounded budget instead.
+    """Give up on a server that cannot be reached after *budget_seconds*, for the block.
 
-    As :meth:`ClickHouseManager.get_bounded_client`, so no CH Cloud auto-wake either.
+    A connect is held to the same time, and a query the server accepted runs to the
+    driver's read timeout. A rate limit keeps the data-plane back-off, and with CH
+    Cloud auto-wake on, the wake is started and not waited for.
     """
     token = _READ_BUDGET.set(budget_seconds)
+    gave_up = _READ_GAVE_UP.set(Event())
     try:
         yield
     finally:
+        _READ_GAVE_UP.reset(gave_up)
         _READ_BUDGET.reset(token)
 
 
@@ -154,10 +161,13 @@ class ClickHouseClientWrapper:
     def query_row_block_stream(self, query: str, *args, **kwargs):
         """Stream a SELECT's rows in blocks, so the caller can stop reading part way.
 
-        Not retried: a retry after blocks were consumed would repeat their rows.
+        Only the opening is retried: a retry after blocks were consumed would repeat
+        their rows.
         """
         kwargs["settings"] = merge_log_comment(kwargs.get("settings"))
-        return self._client.query_row_block_stream(query, *args, **kwargs)
+        return self._run_resilient(
+            lambda: self._client.query_row_block_stream(query, *args, **kwargs)
+        )
 
     def command(self, statement: str, *args, **kwargs):
         """Raw DDL/DML passthrough to clickhouse-connect's ``command()``."""
@@ -304,8 +314,14 @@ class ClickHouseManager:
         sleep: Callable[[float], None] | None = None,
         now: Callable[[], float] | None = None,
         cloud_service: Any | None = None,
+        connect_timeout: float | None = None,
     ):
         self.lock = Lock()
+        # None leaves the driver's own.
+        self._connect_timeout = connect_timeout
+        # A console read connects through a manager of its own, one per budget.
+        self._readers: dict[float, ClickHouseManager] = {}
+        self._console: dict[float, ReconnectingResilience] = {}
         self.target_config_data = target_config_data or {}
         self._settings = settings or get_settings()
         self.connections_max = self._settings.clickhouse.connections_max
@@ -342,11 +358,13 @@ class ClickHouseManager:
     def reset_instance(cls):
         """Reset the singleton instance (useful for testing)."""
         if cls._instance is not None:
-            cls._instance._cleanup()
+            cls._instance.close()
             cls._instance = None
 
     def close(self) -> None:
         """Close this manager's pooled client and pool. The next op builds a fresh one."""
+        for reader in list(self._readers.values()):
+            reader._cleanup()
         self._cleanup()
 
     def get_clickhouse_client(self) -> ClickHouseClientWrapper:
@@ -370,24 +388,48 @@ class ClickHouseManager:
         sit out the data-plane budget or wake a paused service. An attempt already
         in flight still runs to the driver's own timeout.
         """
-        bounded = self._bounded_resilience(budget_seconds)
-        return ClickHouseClientWrapper(self, run=bounded.run)
-
-    def _bounded_resilience(self, budget_seconds: float) -> ReconnectingResilience:
         with self._resilience_lock:
             bounded = self._bounded.get(budget_seconds)
             if bounded is None:
-                ch = self._settings.clickhouse
-                unbudgeted = ch.resilience.model_dump(
-                    exclude={"budget_seconds", "waking_budget_seconds"}
-                )
-                config = ResilienceConfig(
-                    **unbudgeted,
-                    budget_seconds=budget_seconds,
-                    waking_budget_seconds=budget_seconds,
-                )
+                config = self._budgeted_config(budget_seconds)
                 bounded = self._bounded[budget_seconds] = self._build_resilience(config)
-        return bounded
+        return ClickHouseClientWrapper(self, run=bounded.run)
+
+    def _budgeted_config(self, budget_seconds: float) -> ResilienceConfig:
+        """``clickhouse.resilience`` with *budget_seconds* as both of its budgets."""
+        unbudgeted = self._settings.clickhouse.resilience.model_dump(
+            exclude={"budget_seconds", "waking_budget_seconds"}
+        )
+        return ResilienceConfig(
+            **unbudgeted,
+            budget_seconds=budget_seconds,
+            waking_budget_seconds=budget_seconds,
+        )
+
+    def _console_resilience(self, budget_seconds: float) -> ReconnectingResilience:
+        """Retry a server that cannot be reached, for *budget_seconds* and no longer."""
+        with self._resilience_lock:
+            console = self._console.get(budget_seconds)
+            if console is None:
+                autowake = self._settings.clickhouse.cloud.autowake
+                console = self._console[budget_seconds] = self._build_resilience(
+                    self._budgeted_config(budget_seconds),
+                    on_connect_failure=self._wake_without_waiting if autowake else None,
+                    is_transient=is_connection_error,
+                )
+        return console
+
+    def _reader(self, budget_seconds: float) -> ClickHouseManager:
+        """The manager whose connects are held to *budget_seconds*."""
+        with self._resilience_lock:
+            reader = self._readers.get(budget_seconds)
+            if reader is None:
+                reader = self._readers[budget_seconds] = ClickHouseManager(
+                    self.target_config_data,
+                    settings=self._settings,
+                    connect_timeout=budget_seconds,
+                )
+        return reader
 
     def run_resilient(self, op: Callable[[], T]) -> T:
         """Run *op* through the reconnect-and-retry engine.
@@ -396,12 +438,25 @@ class ClickHouseManager:
         connection outage also rebuilds the pooled client + may auto-wake). A
         real query error surfaces immediately. Budget exhaustion raises
         :class:`~scalo.resilience.ServiceUnavailable` (API -> 503). Inside
-        :func:`console_read` the bounded budget applies instead.
+        :func:`console_read` an outage has the shorter budget.
         """
         budget = _READ_BUDGET.get()
         if budget is None:
             return self._get_resilience().run(op)
-        return self._bounded_resilience(budget).run(op)
+        gave_up = _READ_GAVE_UP.get()
+        if gave_up is not None and gave_up.is_set():
+            raise ServiceUnavailable("ClickHouse could not be reached")
+        try:
+            return self._console_resilience(budget).run(op)
+        except ServiceUnavailable:
+            if gave_up is not None:
+                gave_up.set()
+            raise
+        except Exception as exc:
+            if is_connection_error(exc) or not is_retryable_error(exc):
+                raise
+            # The server answered, so it is busy rather than gone.
+            return self._get_resilience().run(op)
 
     def ping(self) -> bool:
         """Fast readiness probe: is ClickHouse reachable right now?
@@ -421,6 +476,9 @@ class ClickHouseManager:
 
     def _live_client(self) -> Client:
         """Return the live pooled client, building it if absent (or after a reconnect)."""
+        budget = _READ_BUDGET.get()
+        if budget is not None and self._connect_timeout is None:
+            return self._reader(budget)._live_client()
         # A build that fails leaves this thread with no client to tear down.
         self._used.client = None
         if self._client is None:
@@ -438,6 +496,10 @@ class ClickHouseManager:
         A client built since this thread's call failed stays: each budget has its own
         resilience over the one pool, and another's reconnect has already replaced it.
         """
+        budget = _READ_BUDGET.get()
+        if budget is not None and self._connect_timeout is None:
+            self._reader(budget)._reconnect()
+            return
         with self.lock:
             if self._client is getattr(self._used, "client", None):
                 self._cleanup()
@@ -460,7 +522,11 @@ class ClickHouseManager:
         return self._resilience
 
     def _build_resilience(
-        self, config: ResilienceConfig, *, on_connect_failure: Callable[[], bool] | None = None
+        self,
+        config: ResilienceConfig,
+        *,
+        on_connect_failure: Callable[[], bool] | None = None,
+        is_transient: Callable[[Exception], bool] = is_retryable_error,
     ) -> ReconnectingResilience:
         """A resilience layer over this manager's pooled client, on the injected clock."""
         clock: dict[str, Any] = {}
@@ -471,7 +537,7 @@ class ClickHouseManager:
         return ReconnectingResilience(
             config,
             name="ClickHouse",
-            is_transient=is_retryable_error,
+            is_transient=is_transient,
             is_reconnectable=is_connection_error,
             reconnect=self._reconnect,
             on_connect_failure=on_connect_failure,
@@ -500,6 +566,11 @@ class ClickHouseManager:
         except Exception as exc:
             logger.warning("CH Cloud autowake resume failed", error=str(exc))
             return False
+
+    def _wake_without_waiting(self) -> bool:
+        """Start the Cloud wake on its own thread, leaving the caller's budget as it is."""
+        Thread(target=self._autowake_resume, name="clickhouse-autowake", daemon=True).start()
+        return False
 
     def _cloud_service_for_autowake(self):
         """The CH Cloud lifecycle driver for the autowake hook.
@@ -582,6 +653,12 @@ class ClickHouseManager:
                 "autogenerate_session_id": False,
                 "settings": dict(JSON_DATES_AS_TEXT),
             }
+
+            if self._connect_timeout is not None:
+                # The driver takes whole seconds.
+                connect_params["connect_timeout"] = max(1, math.ceil(self._connect_timeout))
+            if database := self.target_config_data.get("ch_database"):
+                connect_params["database"] = database
 
             # Add authentication if provided
             if user is not None:

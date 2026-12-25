@@ -63,7 +63,7 @@ class ApiMetrics:
         )
         self._clickhouse_reachable = manager.gauge(
             CLICKHOUSE_REACHABLE,
-            "1 when the last readiness probe's ClickHouse ping answered, else 0",
+            "1 when the last background ping of ClickHouse answered, else 0",
         )
 
     @property
@@ -111,7 +111,7 @@ class ApiMetrics:
         self._sign_in_throttled.labels(route=route).inc()
 
     def clickhouse_reachable(self, up: bool) -> None:
-        """Record what the readiness probe's ClickHouse ping said."""
+        """Record what the background ping of ClickHouse said."""
         if self._manager is None:
             return
         self._clickhouse_reachable.set(1 if up else 0)

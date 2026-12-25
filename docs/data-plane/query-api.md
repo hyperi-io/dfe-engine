@@ -444,14 +444,14 @@ A failure is an RFC 9457 problem response with a stable `code`. The table gives 
 | 404 | `not_found` | No view with that label |
 | 422 | - | The request body fails the request model |
 | 500 | `query_error` | The view or the raw query failed |
-| 503 | `reader_unprovisioned`, `not_configured` | The reader has no password, or no connection |
+| 503 | `reader_unprovisioned`, `service_unavailable`, `not_configured` | The reader has no password, ClickHouse can't be reached, or the executor failed to build |
 
 - 400 `invalid_options`: for example a keyset cursor that does not parse or `after_key` with a positive `offset`.
 - 400 `invalid_datasource`: the raw route names a datasource the engine has no adapter for.
 - 403: the caller lacks the route's scope, or the view's org is not granted.
 - 422: for example `limit` above 100000.
 - 500 `query_error`: includes a missing or mistyped view parameter. The engine log has its reason.
-- 503 `reader_unprovisioned`: the restricted reader has no password yet. 503 `not_configured`: no ClickHouse connection.
+- 503 `reader_unprovisioned`: the restricted reader has no password yet. 503 `service_unavailable`: ClickHouse can't be reached. 503 `not_configured`: the view executor failed to build.
 
 ---
 

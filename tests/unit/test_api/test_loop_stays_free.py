@@ -45,6 +45,8 @@ from dfe_engine.api.v1 import (
     kafka_topics,
     library,
     lifecycle,
+    orgs,
+    repository,
     rules,
     schemas,
     sigma,
@@ -455,6 +457,7 @@ _THREADED_ROUTERS = [
     derived_schemas.router,
     fieldmaps.router,
     sigma.router,
+    orgs.router,
 ]
 
 
@@ -467,7 +470,7 @@ def _routes(router: Any) -> list[APIRoute]:
     return [route for route in router.routes if isinstance(route, APIRoute)]
 
 
-@pytest.mark.parametrize("router", _THREADED_ROUTERS, ids=lambda r: r.prefix)
+@pytest.mark.parametrize("router", [*_THREADED_ROUTERS, repository.router], ids=lambda r: r.prefix)
 def test_no_handler_on_a_deploy_repo_router_runs_its_body_on_the_loop(router):
     """An async handler with nothing to await is sync work the event loop has to wait out."""
     on_the_loop = [

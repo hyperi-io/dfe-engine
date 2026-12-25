@@ -60,6 +60,7 @@ from dfe_engine.api.deps import (
     require_action,
 )
 from dfe_engine.api.errors import ErrorCode, empty_filter_refusal
+from dfe_engine.api.middleware.console_reads import read_under_budget
 from dfe_engine.api.review import (
     apply_review_headers,
     review_audit_detail,
@@ -795,7 +796,10 @@ def _create_rule_from_sql(
 @router.post(
     "/validate",
     response_model=SqlValidationResponse,
-    dependencies=[Depends(require_action(scopes_dict["rule_validate"]))],
+    dependencies=[
+        Depends(require_action(scopes_dict["rule_validate"])),
+        Depends(read_under_budget),
+    ],
 )
 def validate_rule_sql(
     body: SqlValidationRequest,
@@ -822,7 +826,10 @@ def validate_rule_sql(
 @router.post(
     "/preview",
     response_model=RulePreviewResponse,
-    dependencies=[Depends(require_action(scopes_dict["rule_validate"]))],
+    dependencies=[
+        Depends(require_action(scopes_dict["rule_validate"])),
+        Depends(read_under_budget),
+    ],
 )
 def preview_rule(
     body: RulePreviewRequest,

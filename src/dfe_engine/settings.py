@@ -292,10 +292,16 @@ class ClickHouseSettings(BaseModel):
         default=5.0,
         gt=0,
         description=(
-            "Reconnect budget for a read a console request waits on, with no Cloud "
-            "auto-wake, so a down server answers 503 within it rather than within "
-            "resilience.budget_seconds."
+            "Reconnect budget and connect timeout for a read a console request waits on, "
+            "so a server that cannot be reached answers 503 within it rather than within "
+            "resilience.budget_seconds. A query the server accepted keeps the driver's "
+            "read timeout."
         ),
+    )
+    reachability_interval_seconds: float = Field(
+        default=10.0,
+        gt=0,
+        description="How often the API pings ClickHouse for api_clickhouse_reachable, seconds.",
     )
 
     @model_validator(mode="before")
@@ -2980,6 +2986,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
         float,
         {
             "DFE_ENGINE_CLICKHOUSE_BOOTSTRAP_WAIT_SECONDS": "clickhouse.bootstrap_wait_seconds",
+            "DFE_ENGINE_CLICKHOUSE_REACHABILITY_INTERVAL_SECONDS": "clickhouse.reachability_interval_seconds",
             "DFE_ENGINE_DETECTION_GUARD_PREVIEW_TIMEOUT_SECONDS": "hunts.detection_guard.preview_timeout_seconds",
             "DFE_ENGINE_STACK_RESOLVE_REQUEST_TIMEOUT_SECONDS": "stack_resolve_request_timeout_seconds",
             "DFE_ENGINE_STACK_RESOLVE_BUDGET_SECONDS": "stack_resolve_budget_seconds",
