@@ -313,6 +313,10 @@ def _mint(
             "description": "Too many failed sign-ins for this username or from this "
             "address; Retry-After gives the seconds to wait",
         },
+        503: {
+            "description": "The local admin can't sign in until the deploy repo is cloned; "
+            "Retry-After gives the seconds to wait",
+        },
     },
 )
 async def login(body: LoginRequest, request: Request, settings: Settings):
@@ -333,10 +337,16 @@ async def login(body: LoginRequest, request: Request, settings: Settings):
         audit_login_denied(username, "jwt", client_ip, "throttled")
         raise throttled(request, wait)
 
+    gc = getattr(request.app.state, "gitcrud", None)
+    admin_name = admin_account_name(settings.auth.local.admin_name)
+    if gc is not None and username == admin_name and not gc.repo.attached:
+        # Only the deploy repo says whether the admin is retired.
+        audit_login_denied(username, "jwt", client_ip, "deploy_repo_not_cloned")
+        gc.repo.require_attached()
+
     # The break-glass account bypasses the IdP, so every attempt is audited.
     breakglass_off = False
     if username == breakglass.USERNAME:
-        gc = getattr(request.app.state, "gitcrud", None)
         breakglass_off = not await run_blocking(breakglass.is_enabled, gc)
         audit_breakglass_login(client_ip, not breakglass_off, "disabled" if breakglass_off else "")
 

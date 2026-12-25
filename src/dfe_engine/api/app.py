@@ -254,6 +254,23 @@ def _named_step(name: str) -> Generator[None]:
         raise
 
 
+def _check_local_admin(crud: Any, settings: DFESettings) -> None:
+    """Refuse the shipped admin password outside a dev posture, unless the admin is retired.
+
+    Raises:
+        AuthSettingsError: The auth settings are there, and no version of them loads.
+        DefaultCredentialsError: No admin password was minted.
+    """
+    from dfe_engine.auth import auth_settings
+    from dfe_engine.auth.bootstrap import require_admin_password
+
+    require_admin_password(
+        settings.auth.local.admin_password,
+        settings.env,
+        retired=crud is not None and auth_settings.read(crud).admin_retired,
+    )
+
+
 def _start_from_stored_content(
     app: FastAPI,
     settings: DFESettings,
@@ -271,13 +288,16 @@ def _start_from_stored_content(
     """
     from dfe_engine.orgs.role_groups import ensure_org_role_groups
 
+    awaiting_repo = crud is None and app.state.gitcrud is not None
+    if awaiting_repo:
+        logger.warning("The local admin can't sign in until the deploy repo is cloned")
+    else:
+        with _named_step("local admin"):
+            _check_local_admin(crud, settings)
     if crud is not None:
-        from dfe_engine.auth import auth_settings
         from dfe_engine.gitcrud.factory import seed_governance
         from dfe_engine.gitops.support_drift import log_support_drift
 
-        with _named_step("auth settings"):
-            auth_settings.read(crud)  # Raises when no version loads, before anything is written.
         with _named_step("governance settings"):
             seed_governance(crud.repo)
         # SUPPORT-DRIFT: name every component the deploy repo's pins.yaml moves
@@ -307,7 +327,7 @@ def _start_from_stored_content(
             reconciled, transforms = _compile_deploy_repo(app, settings, crud, source_registry)
 
     with _named_step("accounts"):
-        stores = accounts(gitcrud=crud)
+        stores = accounts(gitcrud=crud, awaiting_repo=awaiting_repo)
     # Seeded orgs skip the lifecycle, so every org's admin and viewer groups are made here.
     group_store = stores[1]
     with _named_step("org role groups"):
@@ -566,16 +586,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
     group_metrics = GroupMetrics(app.state.metrics_manager)
 
-    # Refuse to start on the shipped admin password outside a dev posture, unless
-    # the operator has retired the admin -- then an absent password is the point.
-    from dfe_engine.auth import admin_retirement
-    from dfe_engine.auth.bootstrap import require_admin_password, require_hashable_passwords
+    from dfe_engine.auth.bootstrap import require_hashable_passwords
 
-    require_admin_password(
-        settings.auth.local.admin_password,
-        settings.env,
-        retired=admin_retirement.is_retired(cloned),
-    )
     require_hashable_passwords(
         settings.auth.local.admin_password, settings.auth.local.seed_accounts
     )

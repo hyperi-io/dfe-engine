@@ -25,14 +25,15 @@ from dulwich.objects import Commit
 from dulwich.refs import Ref
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from httpx2 import Response
 
 from dfe_engine.api.deps import _registries
-from dfe_engine.auth import auth_settings
+from dfe_engine.auth import auth_settings, breakglass
 from dfe_engine.auth.accounts import AccountStore, hash_password
 from dfe_engine.gitops.repo import GitopsRemoteError, GitopsRepo, GitopsUnavailableError
 from dfe_engine.settings import GitopsSettings, SeedOrg
 from dfe_engine.state_machines.setup import SetupContext
-from tests.support.accounts import admin_on_its_own_password
+from tests.support.accounts import admin_on_its_own_password, session_token
 from tests.support.deploy_remote import seeded_remote
 from tests.support.engine_stack import ADMIN_PASSWORD, api_settings
 from tests.support.reauth import create_app_without_reauth
@@ -128,9 +129,14 @@ def _push_file(remote: Path, work: Path, path: str, content: str) -> None:
 
 @contextmanager
 def _engine(
-    tmp_path: Path, *, clone_dir_exists: bool = False, seed_orgs: tuple[str, ...] = ()
+    tmp_path: Path,
+    *,
+    clone_dir_exists: bool = False,
+    seed_orgs: tuple[str, ...] = (),
+    kept_admin: bool = True,
+    admin_password: str = ADMIN_PASSWORD,
 ) -> Generator[tuple[TestClient, dict[str, str]]]:
-    """A started engine whose forge is not there, and the admin's headers."""
+    """A started engine whose forge is not there, and the headers of an admin its store kept."""
     clone = tmp_path / "deploy"
     if clone_dir_exists:
         clone.mkdir()
@@ -146,21 +152,31 @@ def _engine(
         attach_retry_max_seconds=_RETRY_SECONDS,
         converge_interval_seconds=_RETRY_SECONDS,
     )
+    settings.auth.local.admin_password = admin_password
+    if kept_admin:
+        AccountStore(tmp_path / "auth" / "accounts").create(
+            "admin", ADMIN_PASSWORD, groups=["dfe-admins"], change_required=True
+        )
     app = create_app_without_reauth(settings=settings)
     try:
         with TestClient(app, raise_server_exceptions=False) as client:
             admin_on_its_own_password(app)
-            yield client, _sign_in_as(client, "admin")
+            token = ""
+            if kept_admin:
+                app.state.group_store.add_member("dfe-admins", "admin")
+                token = session_token(app, settings, {"sub": "admin"})
+            yield client, {"Authorization": f"Bearer {token}"}
     finally:
         _registries.clear()
 
 
-def _sign_in_as(
-    client: TestClient, username: str, password: str = ADMIN_PASSWORD
-) -> dict[str, str]:
-    login = client.post("/api/v1/auth/login", json={"username": username, "password": password})
+def _sign_in(client: TestClient, username: str, password: str = ADMIN_PASSWORD) -> Response:
+    return client.post("/api/v1/auth/login", json={"username": username, "password": password})
+
+
+def _sign_in_as(client: TestClient, username: str, password: str) -> None:
+    login = _sign_in(client, username, password)
     assert login.status_code == 200, login.text
-    return {"Authorization": f"Bearer {login.json()['access_token']}"}
 
 
 def _bring_the_forge_up(tmp_path: Path, files: dict[str, str] | None = None) -> Path:
@@ -199,7 +215,13 @@ def test_the_engine_takes_up_a_deploy_repo_that_appears_after_start(
 
 def test_what_needs_the_repo_answers_503_and_changes_nothing(tmp_path: Path):
     with _engine(tmp_path) as (client, headers):
-        cast("FastAPI", client.app).state.account_store.create("breakglass", _BREAKGLASS_PASSWORD)
+        store = cast("FastAPI", client.app).state.account_store
+        body = {"username": "breakglass", "name": "B", "groups": ["dfe-viewers"]}
+        created = client.post(
+            "/api/v1/auth/accounts", headers=headers, json={**body, "password": _NEW_PASSWORD}
+        )
+        missing = store.get("breakglass") is None
+        store.create("breakglass", _BREAKGLASS_PASSWORD)
         answers = [
             (method, path, body, client.request(method, path, headers=headers, json=body))
             for method, path, body in _NEEDS_THE_REPO
@@ -212,9 +234,14 @@ def test_what_needs_the_repo_answers_503_and_changes_nothing(tmp_path: Path):
         # Retiring the admin is recorded in the deploy repo, so it isn't offered without one.
         can_retire = SetupContext.from_app_state(cast("FastAPI", client.app).state).gitops_enabled
         me = client.get("/api/v1/auth/accounts/me", headers=headers)
-        _sign_in_as(client, "admin")
+        admin = _sign_in(client, "admin")
         _sign_in_as(client, "breakglass", _BREAKGLASS_PASSWORD)
-        for ask in (auth_settings.current, auth_settings.check_writable):
+        for ask in (
+            auth_settings.current,
+            auth_settings.check_writable,
+            breakglass.stored_hash,
+            breakglass.published_hash,
+        ):
             with pytest.raises(GitopsUnavailableError):
                 ask(cast("FastAPI", client.app).state.gitcrud)
 
@@ -224,6 +251,8 @@ def test_what_needs_the_repo_answers_503_and_changes_nothing(tmp_path: Path):
     assert [r.status_code for r in answered] == [200, 200, 200]
     assert setup.status_code == 200, setup.text
     assert not can_retire
+    assert (created.status_code, missing) == (503, True), created.text
+    assert (admin.status_code, "Retry-After" in admin.headers) == (503, True), admin.text
     assert me.json()["name"] != "Changed In The Outage"
 
 
@@ -278,13 +307,51 @@ def test_a_password_the_attach_could_not_settle_is_settled_after_it(
 
         away.undo()
         settled = _eventually(lambda: store.verify_password(username, _NEW_PASSWORD))
-        old = {"username": username, "password": _OLD_PASSWORD}
-        refused = client.post("/api/v1/auth/login", json=old)
+        refused = _sign_in(client, username, _OLD_PASSWORD)
         _sign_in_as(client, username, _NEW_PASSWORD)
 
     assert attached
     assert settled
     assert refused.status_code == 401, refused.text
+
+
+@pytest.mark.parametrize(
+    ("kept_admin", "admin_password", "content", "after"),
+    [
+        (False, ADMIN_PASSWORD, None, 200),
+        (True, ADMIN_PASSWORD, None, 200),
+        (False, ADMIN_PASSWORD, "admin_retired: true\n", 401),
+        (True, ADMIN_PASSWORD, "admin_retired: true\n", 401),
+        (False, "", "admin_retired: true\n", 401),
+        (False, "", None, 503),
+    ],
+    ids=[
+        "first-install",
+        "kept",
+        "retired-and-store-lost",
+        "retired-and-kept",
+        "retired-with-no-password",
+        "no-password-minted",
+    ],
+)
+def test_the_admin_signs_in_once_the_repo_says_it_may(
+    tmp_path: Path, kept_admin: bool, admin_password: str, content: str | None, after: int
+):
+    with _engine(tmp_path, kept_admin=kept_admin, admin_password=admin_password) as (client, _):
+        state = cast("FastAPI", client.app).state
+        known = state.account_store.get("admin")
+        before = _sign_in(client, "admin")
+        _bring_the_forge_up(tmp_path, {"governance/settings/auth.yaml": content} if content else {})
+        if after == 503:
+            assert _eventually((tmp_path / "deploy" / ".git").exists)
+            time.sleep(_RETRY_SECONDS * 10)
+        else:
+            assert _eventually(lambda: state.gitcrud.repo.attached)
+        signed_in = _sign_in(client, "admin")
+
+    assert (known is not None) is kept_admin
+    assert before.status_code == 503, before.text
+    assert signed_in.status_code == after, signed_in.text
 
 
 def test_a_write_that_meets_the_attach_waits_for_it_to_finish(tmp_path: Path):

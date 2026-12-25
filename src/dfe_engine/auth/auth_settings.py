@@ -17,7 +17,7 @@ from scalo.logger import logger
 
 from dfe_engine.auth.password_reviews import PASSWORD_STATE, note_unreadable
 from dfe_engine.gitcrud.engine import ResourceNotFoundError
-from dfe_engine.gitops.repo import GitopsUnavailableError
+from dfe_engine.gitops.repo import GitopsRemoteError, GitopsUnavailableError
 from dfe_engine.yaml_utils import yaml_fault, yaml_keeps, yaml_load_string
 
 if TYPE_CHECKING:
@@ -144,11 +144,19 @@ def path(crud: GitCrud) -> str:
     return f"{cls.directory}/{NAME}{cls.suffix}"
 
 
+def _unread_because(exc: Exception) -> str:
+    """Why a read failed, in words that hold nothing from the file or the forge."""
+    if isinstance(exc, GitopsRemoteError):
+        return "the deploy repo's remote did not answer"
+    return (exc.strerror if isinstance(exc, OSError) else None) or type(exc).__name__
+
+
 def check_writable(crud: GitCrud) -> None:
     """Refuse a write to the settings file that couldn't keep what it has, asked before anything else is written.
 
     Raises:
-        AuthSettingsError: The file doesn't load or can't be written back, or ``breakglass`` isn't a mapping.
+        AuthSettingsError: The file can't be read, doesn't load or can't be written back, or
+            ``breakglass`` isn't a mapping.
         GitopsUnavailableError: The deploy repo isn't cloned.
     """
     fault = ""
@@ -158,9 +166,16 @@ def check_writable(crud: GitCrud) -> None:
         return
     except GitopsUnavailableError:
         raise
-    except Exception:
-        text = (crud.repo_path / path(crud)).read_text(encoding="utf-8", errors="replace")
+    except Exception as exc:
+        try:
+            text = (crud.repo_path / path(crud)).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
         fault = yaml_fault(text)
+        if not fault:
+            raise AuthSettingsError(
+                f"{path(crud)} in the deploy repo can't be read right now: {_unread_because(exc)}"
+            ) from None
     else:
         doc = {} if doc is None else doc
         if not isinstance(doc, dict):

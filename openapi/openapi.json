@@ -65,6 +65,16 @@
               }
             }
           },
+          "503": {
+            "description": "The local admin can't sign in until the deploy repo is cloned; Retry-After gives the seconds to wait",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Validation Error",
             "content": {

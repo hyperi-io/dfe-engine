@@ -244,6 +244,7 @@ def bootstrap_auth(
     seed_accounts: list[SeedAccount] | None = None,
     breakglass_password: str = "",
     recovery_email: str = "",
+    awaiting_repo: bool = False,
 ) -> tuple[
     AccountStore,
     GroupStore,
@@ -275,6 +276,8 @@ def bootstrap_auth(
             deploy repo as a hash when none is committed, ignored thereafter.
         recovery_email: Contact email for the admin and break-glass accounts
             (``DFE_ENGINE_RECOVERY_EMAIL``). Empty falls back to ``{username}@dfe.local``.
+        awaiting_repo: Gitops is on and the deploy repo isn't cloned yet, so whether the
+            admin is retired isn't known and nothing is written to it.
 
     Returns:
         Tuple of (AccountStore, GroupStore, APIKeyStore, RoleStore, RoleConfig).
@@ -329,7 +332,7 @@ def bootstrap_auth(
     admin_name = admin_account_name(default_admin_name)
     retired = admin_retirement.is_retired(gitcrud)
     specs = [s for s in (seed_accounts or []) if s.username != admin_name]
-    if not retired:
+    if not (retired or awaiting_repo):
         specs.insert(
             0,
             SeedAccount(
@@ -344,7 +347,7 @@ def bootstrap_auth(
 
     if retired:
         _disable_retired_admin(account_store, admin_name)
-    else:
+    elif not awaiting_repo:
         cleared = admin_password_managed and _clear_issued_password(account_store, admin_name)
         # Publish every boot that writes the admin's credential: an unpublished reset
         # leaves the superseded hash in the deploy repo for hydration to put back, and

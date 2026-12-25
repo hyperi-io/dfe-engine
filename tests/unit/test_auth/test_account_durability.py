@@ -30,6 +30,7 @@ from support.deploy_remote import seeded_remote
 from dfe_engine.auth import account_durability as ad
 from dfe_engine.auth import breakglass
 from dfe_engine.auth.accounts import Account, AccountStore
+from dfe_engine.auth.groups import GroupStore
 from dfe_engine.gitcrud.auto_merge import set_stored
 from dfe_engine.gitcrud.engine import GitCrud
 from dfe_engine.gitcrud.forge import PullRequest
@@ -913,6 +914,27 @@ def test_breakglass_hash_commits_straight_to_main_in_dev(tmp_path):
         gc, _breakglass_live(tmp_path, _HASH_B), environment=DEV, mode="solo"
     )
     assert (state.enabled, state.committed, state.merged) == (True, True, True)
+
+
+@pytest.mark.parametrize("mint_password", ["", "first-boot-password"])
+@pytest.mark.parametrize("broken", [_BAD_DATE, "breakglass: off\n"])
+def test_a_breakglass_password_behind_a_broken_file_with_no_hash_settles_once_it_is_repaired(
+    tmp_path, broken, mint_password
+):
+    gc = _gc(tmp_path)
+    file = breakglass.PASSWORD_FILE.path(gc)
+    for content in ("admin_retired: false\n", broken):
+        gc.repo.publish({file: content}, "edit")
+    live = _breakglass_live(tmp_path, _HASH_A)
+
+    breakglass.seed(live, GroupStore(tmp_path / "groups"), gc, mint_password)
+    ad.settle_kept_passwords(gc, live)
+    kept = present(live.get("breakglass")).password_hash
+    gc.repo.publish({file: f"breakglass:\n  password_hash: {_HASH_B}\n"}, "repair")
+    ad.settle_kept_passwords(gc, live)
+
+    assert (kept, present(live.get("breakglass")).password_hash) == (_HASH_A, _HASH_B)
+    assert live.unsettled == {}
 
 
 def test_breakglass_hash_waits_on_a_pr_in_production_team(tmp_path):
