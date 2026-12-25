@@ -83,7 +83,6 @@ from dfe_engine.orgs.ingest_tokens import (
     listeners_left_closed,
     mint_token,
     new_token_id,
-    resync_bearer_tokens,
     store_token,
     sync_bearer_tokens,
 )
@@ -157,7 +156,9 @@ class IngestCredentialWriteResponse(IngestCredentialResponse):
         default_factory=list, description="The app overlays the binding change rewrote"
     )
     apps_sync_error: str | None = Field(
-        default=None, description="Why the app overlays were not brought into step, if not"
+        default=None,
+        description="Why the app overlays were not brought into step, or after a rotate the "
+        "receiver's bearer secrets, if not",
     )
 
 
@@ -176,6 +177,12 @@ class IngestCredentialDeleteResponse(BaseModel):
         default=None, description="Why the app overlays were not brought into step, if not"
     )
 
+
+_BEHIND_A_ROTATE = (
+    "The token is rotated, but rewriting the receiver's bearer secrets failed, so until the "
+    "next sync a listener may still take the old token or reject this one. The engine log has "
+    "the reason"
+)
 
 # -- Helpers -----------------------------------------------------------------
 
@@ -229,13 +236,14 @@ def _written(
     dry_run: bool,
     token: str | None = None,
     synced: Any = None,
+    behind: str | None = None,
 ) -> IngestCredentialWriteResponse:
     return IngestCredentialWriteResponse(
         **credential.model_dump(),
         token=token,
         dry_run=dry_run,
         apps_synced=list(synced.changes) if synced is not None else [],
-        apps_sync_error=synced.error if synced is not None else None,
+        apps_sync_error=synced.error if synced is not None else behind,
     )
 
 
@@ -415,10 +423,10 @@ def _put(
 
 
 def _drop_quietly(secrets: DfeSecrets, credential: IngestCredential) -> None:
-    """Drop the token stored under *credential*'s ``token_id``, logging a backend that refuses."""
+    """Drop the token stored under *credential*'s ``token_id``, logging whatever stops it."""
     try:
         drop_token(secrets, credential)
-    except SecretsError as exc:
+    except Exception as exc:  # the write this follows has its own answer to give
         logger.warning(
             "ingest credential token not dropped", ingest_id=credential.name, error=str(exc)
         )
@@ -489,7 +497,7 @@ def _mint(
     preconditions: Preconditions,
     *,
     previous: IngestCredential | None = None,
-) -> None:
+) -> str | None:
     """Store *token* under the credential's own ``token_id``, then the credential, then the bearer secrets.
 
     The token goes first, so a stored credential never names a token that is not
@@ -505,8 +513,13 @@ def _mint(
     its error says. A rotate leaves the old record, whose token it
     never touched. The token this write minted is dropped once the put-back has ended,
     unless the stored record still names it, as it does after a put-back that never
-    landed. A put-back that fails raises in place of the caller's error. A rotate that
-    finishes drops the old token and writes the bearer secrets once more.
+    landed. A create's put-back that fails raises in place of the caller's error. A rotate
+    that cannot be put back stands, so its caller still gets the token. A rotate that
+    stands drops the old token and writes the bearer secrets once more, and nothing that
+    fails from there costs the caller the token.
+
+    Returns:
+        None, or what to tell a rotate's caller when the bearer secrets were not rewritten.
 
     Raises:
         ProblemError: 409 ``credential_id_taken`` when another org took the id first,
@@ -526,20 +539,40 @@ def _mint(
         raise
     try:
         _sync_tokens(request)
-    except ProblemError as exc:
+    except Exception as exc:
         try:
             _put_back_record(request, credential, previous)
+        except Exception as stuck:
+            if previous is None:
+                raise
+            logger.error(
+                "rotate not put back, its new token stands",
+                ingest_id=credential.name,
+                error=str(stuck),
+                cause=str(exc.__cause__ or exc),
+            )
+        else:
+            if previous is None and closed and isinstance(exc, ProblemError):
+                raise _left_closed_by_a_create(exc, closed) from exc
+            raise
         finally:
             _drop_unless_named(request, credential)
-        if previous is None and closed:
-            raise _left_closed_by_a_create(exc, closed) from exc
-        raise
-    if previous is not None:
-        _drop_quietly(secrets, previous)
-        # Another replica may have put the old record back since the sync above.
-        resync_bearer_tokens(
+    if previous is None:
+        return None
+    _drop_quietly(secrets, previous)
+    # Another replica may have put the old record back since the sync above.
+    try:
+        sync_bearer_tokens(
             _registry(request), secrets, getattr(request.app.state, "bearer_mirror", None)
         )
+    except Exception as exc:  # the caller must still get the new token
+        logger.error(
+            "bearer secrets not rewritten after a rotate",
+            ingest_id=credential.name,
+            error=str(exc),
+        )
+        return _BEHIND_A_ROTATE
+    return None
 
 
 def _delete(request: Request, credential: IngestCredential, preconditions: Preconditions) -> None:
@@ -727,7 +760,9 @@ async def rotate_ingest_credential(
     The new token comes back in this response and never again. ``If-Match`` is
     honoured when sent. A rotate the secrets backend refuses answers 503 and leaves the
     old token working. One another write got to first answers 412 where its
-    ``If-Match`` no longer holds, else 409 ``conflict``, and changes nothing.
+    ``If-Match`` no longer holds, else 409 ``conflict``, and changes nothing. A rotate
+    that stands although the bearer secrets were not rewritten answers 200 with the
+    token, and ``apps_sync_error`` says so.
     """
     held = _require_owned(_registry(request), org, credential)
     preconditions.check(credential_etag(held), require=False)
@@ -736,8 +771,8 @@ async def rotate_ingest_credential(
         return _written(held, dry_run=True)
     rotated = held.model_copy(update={"rotated_at": _now(), "token_id": new_token_id()})
     token = mint_token()
-    await run_blocking(
+    behind = await run_blocking(
         functools.partial(_mint, request, rotated, token, preconditions, previous=held)
     )
     audit_resource_change(user.user_id, _RESOURCE, credential, "rotated", {"org": org})
-    return _written(rotated, dry_run=False, token=token)
+    return _written(rotated, dry_run=False, token=token, behind=behind)

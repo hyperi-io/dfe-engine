@@ -282,7 +282,7 @@ There is no progress stream: poll the operation, and read `metadata` for progres
 - `GET /ingest/listeners` sets `closed_reason` on each listener when the list can't be read, which reads every one as closed.
 - A create that fails after closing a listener leaves it closed, and its error names the `open` call.
 - `open` needs `org:ingest_credentials:write` at system scope and a re-auth grant of kind `setting`, target `ingest_listeners`. It answers `409 listener_in_use` while a credential lists the listener.
-- A rotate returns the new token once. A rotate that loses a race answers the same: `412` on an `If-Match` it sent, else `409 conflict`.
+- A rotate returns the new token once. One that stands although the receiver's bearer secrets were not rewritten answers `200` with the token and says so in `apps_sync_error`. A rotate that loses a race answers the same: `412` on an `If-Match` it sent, else `409 conflict`.
 
 `/rules/import` writes nothing and `/rules/preview` checks the condition as a save would and writes nothing. `/system/version` feeds the console footer. `/system/deployment` also says whether compiled routing reaches the running apps. It is what a pane must not guess. `/deployment/admin-links` returns each admin UI's name, purpose, URL and `up`, `down` or `unknown`. It is for `admin` and `infra_admin` only (`deployment:admin_links:read`).
 

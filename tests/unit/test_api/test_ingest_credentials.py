@@ -1865,17 +1865,40 @@ class TestAMintCutShortBetweenItsTwoWrites:
         assert _bearer(app, "http") == f"agents:{created['token']}\n"
 
 
-def _bearer_secrets_refuse(monkeypatch, app) -> None:
+def _bearer_secrets_refuse(monkeypatch, app, error: type[Exception] = SecretsError) -> None:
     """Refuse every write to the receiver's bearer secrets, as a backend gone read-only would."""
     secrets = app.state.dfe_secrets
     store_secret = secrets.put
 
     def put_secret(path, value):
         if path.startswith(BEARER_SECRET_PREFIX):
-            raise SecretsError("the secrets backend refused the write")
+            raise error("the secrets backend refused the write")
         return store_secret(path, value)
 
     monkeypatch.setattr(secrets, "put", put_secret)
+
+
+def _route_sync_fails_after(monkeypatch, calls: int, error: type[Exception]) -> None:
+    """Let the credential routes sync the bearer secrets *calls* times, then raise *error*."""
+    real = credentials_api.sync_bearer_tokens
+    made = []
+
+    def sync(*args, **kwargs):
+        made.append(1)
+        if len(made) > calls:
+            raise error("the bearer secrets went away")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(credentials_api, "sync_bearer_tokens", sync)
+
+
+def _token_drop_fails(monkeypatch, app, error: type[Exception]) -> None:
+    """Fail every removal of a stored secret, raising *error*."""
+
+    def delete(path):
+        raise error("the secrets backend refused the delete")
+
+    monkeypatch.setattr(app.state.dfe_secrets, "delete", delete)
 
 
 def _registry_fails_after(monkeypatch, app, method: str, calls: int) -> None:
@@ -1927,35 +1950,48 @@ def _record_unreadable_after_put_back_fails(monkeypatch, app) -> None:
 def _logged() -> Generator[list[str]]:
     """Each line the engine logs inside the block, with its fields."""
     lines: list[str] = []
-    sink = logger.add(lines.append, level="DEBUG", format="{message} {extra}\n")
+    sink = logger.add(lines.append, level="DEBUG", format="{level.name} {message} {extra}\n")
     try:
         yield lines
     finally:
         logger.remove(sink)
 
 
-class TestAPutBackThatLands:
-    """A mint the bearer secrets refuse, whose record is put back, drops the token it minted."""
+FAILURES = pytest.mark.parametrize(
+    ("error", "status"),
+    [(SecretsError, 503), (RuntimeError, 500)],
+    ids=["secrets-refused", "anything-else"],
+)
 
-    def test_a_create_drops_its_token(self, client, app, admin_headers, orgs, monkeypatch):
-        _bearer_secrets_refuse(monkeypatch, app)
+
+class TestAPutBackThatLands:
+    """A mint the bearer secrets fail, whose record is put back, drops the token it minted."""
+
+    @FAILURES
+    def test_a_create_drops_its_token(
+        self, client, app, admin_headers, orgs, monkeypatch, error, status
+    ):
+        _bearer_secrets_refuse(monkeypatch, app, error)
 
         resp = _create(client, admin_headers, listeners=["http"])
 
-        assert resp.status_code == 503, resp.text
+        assert resp.status_code == status, resp.text
         assert _record(app) is None
         assert _stored_tokens(app, "agents") == []
 
+    @FAILURES
     def test_a_rotate_drops_its_token_and_keeps_the_old_one(
-        self, client, app, admin_headers, orgs, monkeypatch
+        self, client, app, admin_headers, orgs, monkeypatch, error, status
     ):
         created = _create(client, admin_headers, listeners=["http"]).json()
-        _bearer_secrets_refuse(monkeypatch, app)
+        _bearer_secrets_refuse(monkeypatch, app, error)
 
-        resp = client.post(f"{BASE}/agents/rotate", headers=admin_headers)
+        resp = _rotate(client, admin_headers)
 
-        assert resp.status_code == 503, resp.text
+        assert resp.status_code == status, resp.text
         assert _stored_tokens(app, "agents") == [created["token"]]
+        held = client.get(f"{BASE}/agents", headers=admin_headers).json()
+        assert held["rotated_at"] == created["rotated_at"]
 
 
 class TestAPutBackThatFails:
@@ -1975,24 +2011,41 @@ class TestAPutBackThatFails:
         assert _secret(app, credential_secret_path(named)) is not None
         assert len(_stored_tokens(app, "agents")) == 1
 
-    def test_a_rotate_keeps_the_token_its_record_names_and_the_old_one(
-        self, client, app, admin_headers, orgs, monkeypatch
+    @pytest.mark.parametrize("error", [SecretsError, RuntimeError])
+    @pytest.mark.parametrize("fails", ["put-back", "old-token-drop", "second-sync"])
+    def test_a_rotate_that_has_landed_answers_with_its_token(
+        self, client, app, admin_headers, orgs, monkeypatch, fails, error
     ):
         created = _create(client, admin_headers, listeners=["http"]).json()
-        old = _record(app)
-        assert old is not None
-        _bearer_secrets_refuse(monkeypatch, app)
-        _registry_fails_after(monkeypatch, app, "put", 1)
+        old = present(_record(app))
 
-        resp = client.post(f"{BASE}/agents/rotate", headers=admin_headers)
+        with monkeypatch.context() as patched:
+            if fails == "put-back":
+                _bearer_secrets_refuse(patched, app, error)
+                _registry_fails_after(patched, app, "put", 1)
+            elif fails == "old-token-drop":
+                _token_drop_fails(patched, app, error)
+            else:
+                _route_sync_fails_after(patched, 1, error)
+            with _logged() as lines:
+                resp = _rotate(client, admin_headers)
 
-        assert resp.status_code == 500, resp.text
-        named = _record(app)
-        assert named is not None
+        assert resp.status_code == 200, resp.text
+        token = resp.json()["token"]
+        named = present(_record(app))
         assert named.token_id != old.token_id
-        assert _secret(app, credential_secret_path(named)) is not None
-        assert _secret(app, credential_secret_path(old)) == created["token"]
-        assert len(_stored_tokens(app, "agents")) == 2
+        assert _secret(app, credential_secret_path(named)) == token
+        warning = resp.json()["apps_sync_error"]
+        if fails == "old-token-drop":
+            assert warning is None
+        else:
+            assert "may still take the old token" in warning
+            assert [line for line in lines if line.startswith("ERROR") and "rotate" in line]
+
+        resync_bearer_tokens(app.state.org_registry, app.state.dfe_secrets, None)
+
+        assert created["token"] not in _bearer(app, "http")
+        assert _bearer(app, "http") == f"agents:{token}\n"
 
     def test_a_record_that_cannot_be_read_keeps_the_token_and_logs_its_path(
         self, client, app, admin_headers, orgs, monkeypatch
