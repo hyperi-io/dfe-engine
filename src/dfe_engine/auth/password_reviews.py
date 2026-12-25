@@ -170,8 +170,13 @@ class _HashesOnMain:
         return self._by_blob[blob]
 
     def settled(self, password_hash: str, base: bytes | None) -> bool:
-        """Whether main has had *password_hash*, or gone back to an earlier one, since *base*."""
-        since = {commit: self.at(commit) for commit in self._history.since(base)}
+        """Whether main has had *password_hash*, or gone back to an earlier one, since *base*.
+
+        A merge whose file doesn't load and the commit that fixes it count as one merge.
+        """
+        since = {
+            commit: value for commit in self._history.since(base) if (value := self._load(commit))
+        }
         # A merge can bring in a line cut before the base, whose older hash main didn't go back to.
         left = {value for commit, value in since.items() if self._changes(commit)}
         if password_hash in left:
@@ -179,7 +184,7 @@ class _HashesOnMain:
         if base is not None:
             left.add(self.at(base))
         for commit, value in since.items():
-            for parent in self._history.parents(commit):
+            for parent in self._parents(commit):
                 before = self.at(parent)
                 if value == before or before not in left or not self._had(value, parent):
                     continue
@@ -187,20 +192,35 @@ class _HashesOnMain:
                     return True
         return False
 
+    def _parents(self, commit: bytes) -> list[bytes]:
+        """The nearest commits behind *commit* that have a hash, the first parent's line first."""
+        seen: set[bytes] = set()
+        found, stack = [], self._history.parents(commit)[::-1]
+        while stack:
+            parent = stack.pop()
+            if parent in seen:
+                continue
+            seen.add(parent)
+            if self._load(parent):
+                found.append(parent)
+            else:
+                stack += self._history.parents(parent)[::-1]
+        return found
+
     def _mains_parent(self, commit: bytes, base: bytes | None) -> bytes:
         """The parent main was at before *commit*: the first with *base* in its history, else the first.
 
         A clone cut before the review and behind main has main as its second parent when it
         pulls. One cut after it has *base* in both, so its own parent counts as main's.
         """
-        parents = self._history.parents(commit)
+        parents = self._parents(commit)
         if base is None or len(parents) == 1:
             return parents[0]
         return next((p for p in parents if base in self._history.behind(p)), parents[0])
 
     def _changes(self, commit: bytes) -> bool:
         """Whether *commit*'s hash isn't the one every parent has."""
-        parents = self._history.parents(commit)
+        parents = self._parents(commit)
         return not parents or any(self.at(parent) != self.at(commit) for parent in parents)
 
     def _had(self, password_hash: str, tip: bytes) -> bool:

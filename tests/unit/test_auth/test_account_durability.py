@@ -539,16 +539,22 @@ class _Deploy:
             if ref.startswith(b"refs/heads/dfe/"):
                 porcelain.push(str(self.other.repo_path), str(self.remote), b":" + ref)
 
-    def merge(self, clone: GitCrud, ref: str, *, keep: bool = False) -> None:
+    def merge(
+        self, clone: GitCrud, ref: str, *, keep: bool = False, content: str | None = None
+    ) -> None:
         """Merge *ref* into *clone*'s main with a merge commit, and push main.
 
-        With *keep* the merge takes no file from *ref*.
+        With *keep* the merge takes no file from *ref*. *content* is the admin's file in it.
         """
         who, path, head = b"t <t@t>", str(clone.repo_path), Ref(f"refs/heads/{ref}".encode())
         porcelain.fetch(path, str(self.remote))
         theirs = present(porcelain.ls_remote(str(self.remote)).refs[head])
-        if keep:
+        if keep or content is not None:
             with Repo(path) as repo:
+                if content is not None:
+                    file = "governance/rbac/accounts/admin.yaml"
+                    (Path(path) / file).write_text(content, encoding="utf-8")
+                    repo.get_worktree().stage([file])
                 repo.get_worktree().commit(b"m", author=who, committer=who, merge_heads=[theirs])
         else:
             porcelain.merge(path, theirs, no_ff=True, author=who, committer=who)
@@ -589,6 +595,10 @@ class _Deploy:
         ("another review, end a session on main, merge another and keep main's", True),
         ("another review, merge another and keep main's, delete", False),
         ("commit behind, change main, delete, review again, pull behind and keep its own", False),
+        ("another review, merge another unresolved, change main", True),
+        ("another review, merge another unresolved, roll back", True),
+        ("commit behind, change main, pull behind unresolved, change main", True),
+        ("commit behind, change main, roll back, pull behind unresolved, roll back", False),
         ("another review does not load", True),
         ("delete, another review does not load", False),
         ("break main, roll back", True),
@@ -648,6 +658,10 @@ def test_hydrate_keeps_a_password_only_while_the_remote_has_its_review(
         ),
         "another review": lambda: deploy.review(_ANOTHER, _HASH_C),
         "merge another and keep main's": lambda: deploy.merge(deploy.other, _ANOTHER, keep=True),
+        "merge another unresolved": lambda: deploy.merge(deploy.other, _ANOTHER, content=_BAD_DATE),
+        "pull behind unresolved": lambda: deploy.merge(
+            deploy.behind, deploy.branch, content=_BAD_DATE
+        ),
         "end a session on main": lambda: _publish_seed(
             deploy.other, _account().model_copy(update={"session_generation": 3})
         ),
