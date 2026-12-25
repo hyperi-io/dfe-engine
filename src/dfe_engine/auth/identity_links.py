@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from dfe_engine.auth.accounts import Account, AccountStore, LinkedIdentity
 from dfe_engine.auth.jwt_authority import JwtAuthority
+from dfe_engine.names import ascii_fold
 
 LINK_TICKET_AUDIENCE = "dfe-engine-account-link"
 """The ``aud`` a link ticket carries, which no session token does, so the bearer path refuses it."""
@@ -45,14 +46,14 @@ def asserted_groups(*, account: Account, subject: str) -> list[str]:
 def email_holders(
     *, accounts: Iterable[Account], email: str, protected: Collection[str]
 ) -> list[Account]:
-    """The accounts holding *email*, ignoring case, vouched for or not. A link record, a soft-deleted account and a recovery credential never do."""
-    wanted = email.strip().casefold()
+    """The accounts holding *email*, ignoring ASCII case, vouched for or not. A link record, a soft-deleted account and a recovery credential never do."""
+    wanted = ascii_fold(email.strip())
     if not (wanted):
         return []
     return [
         account
         for account in accounts
-        if account.email.strip().casefold() == wanted
+        if ascii_fold(account.email.strip()) == wanted
         and not (account.is_link_record)
         and not (account.is_soft_deleted)
         and account.username not in protected

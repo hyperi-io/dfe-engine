@@ -42,6 +42,12 @@ class NameHeldSecrets(DfeSecrets):
 class StampFailingAccountStore(AccountStore):
     """An account store that cannot write an identity-provider stamp onto an account."""
 
+    def create(self, username: str, password: str, **fields: Any) -> Account:
+        """Fail any create carrying ``source_provider``. Make every other account."""
+        if fields.get("source_provider"):
+            raise OSError(28, "No space left on device")
+        return super().create(username, password, **fields)
+
     def update(self, username: str, *, allow_protected: bool = False, **fields: Any) -> Account:
         """Fail any update carrying ``source_provider``. Apply every other update."""
         if "source_provider" in fields:

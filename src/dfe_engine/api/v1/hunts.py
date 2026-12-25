@@ -64,6 +64,7 @@ from dfe_engine.hunts.customers import CUSTOMER_TENANT_IDS, hunt_customers
 from dfe_engine.hunts.hunt_config_registry import (
     HuntConfigNotFoundError,
     HuntExistsError,
+    alert_destination_names_from_config,
     default_display_name,
     resolve_display_name,
 )
@@ -1049,20 +1050,35 @@ def delete_hunt(
     alert_registry: OptionalAlertDestRegistry,
     response: Response,
 ):
-    """Delete a hunt configuration.
+    """Delete a hunt configuration, and the alert destinations only it uses.
 
     A production+team delete is routed to a review branch, so the runner keeps
     executing the hunt until that branch is merged. ``X-DFE-Review-Required`` says so.
+    Its destinations stay, because the hunt still alerts to them. Once it is gone,
+    only the destinations no other hunt names are left to remove, through
+    ``DELETE /alerts/destinations/{name}``.
     """
     try:
-        registry.get(name)
+        stored = registry.get(name)
     except HuntConfigNotFoundError:
         raise ProblemError(404, f"Hunt '{name}' not found", code="not_found") from None
-    if alert_registry is not None:
-        delete_destinations_owned_by_hunt(alert_registry, registry, name)
     outcome = registry.delete(name, created_by=user.user_id)
     apply_review_headers(response, outcome)
-    audit_resource_change(user.user_id, "hunt", name, "deleted", review_audit_detail(outcome))
+    left: list[str] = []
+    try:
+        if alert_registry is not None:
+            left = delete_destinations_owned_by_hunt(
+                alert_registry,
+                registry,
+                name,
+                named=alert_destination_names_from_config(stored),
+                held=outcome is not None and outcome.review_required,
+            )
+    finally:
+        detail = review_audit_detail(outcome)
+        if left:
+            detail = {**(detail or {}), "destinations_left": left}
+        audit_resource_change(user.user_id, "hunt", name, "deleted", detail)
 
 
 @router.post(

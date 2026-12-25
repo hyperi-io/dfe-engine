@@ -13,6 +13,7 @@ from dfe_engine.source.registry import (
     SourceRegistry,
     SourceReservedTableError,
     SourceRuleError,
+    SourceUnreadableError,
     SourceValidationError,
 )
 from dfe_engine.yaml_utils import yaml_load
@@ -185,6 +186,25 @@ class TestList:
         enabled_sources = registry.list_sources(enabled_only=True)
         assert len(enabled_sources) == 1
         assert enabled_sources[0]["source"] == "filebeat"
+
+    def test_an_unreadable_source_is_left_out_and_blocks_nothing(
+        self, registry: SourceRegistry, sources_dir
+    ):
+        registry.save_source(_make_source("filebeat", match_value="filebeat"))
+        registry.save_source(_make_source("broken", match_value="syslog"))
+        (sources_dir / "broken.yaml").write_text(
+            "source: broken\nstate: paused\n", encoding="utf-8"
+        )
+        registry._require_store()._refresh_all()
+
+        with pytest.raises(SourceUnreadableError, match="'broken' can't be read: state: ") as read:
+            registry.get_source("broken")
+        assert "paused" not in str(read.value)
+        assert [s["source"] for s in registry.list_sources()] == ["filebeat"]
+        assert [s.source for s in registry.get_all_sources()] == ["filebeat"]
+        registry.save_source(_make_source("syslog", match_value="syslog"))
+        registry.save_source(_make_source("broken", match_value="mended"))
+        assert registry.get_source("broken").enabled
 
     def test_get_all_sources(self, registry: SourceRegistry):
         registry.save_source(_make_source("a", match_value="a"))
