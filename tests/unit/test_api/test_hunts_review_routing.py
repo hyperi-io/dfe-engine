@@ -154,22 +154,27 @@ class TestProductionTeamWritesReportReview:
         assert not (deploy_repo.repo_path / "config" / "hunts" / "windows_hunt.yaml").exists()
 
     @pytest.mark.parametrize(
-        ("route", "body", "stored"),
+        ("route", "body", "stored", "kind"),
         [
             pytest.param(
                 "/api/v1/hunts",
                 {"name": "windows_hunt", **_HUNT},
                 "config/hunts/windows_hunt.yaml",
+                "hunt",
                 id="hunt",
             ),
             pytest.param(
-                "/api/v1/rules", _rule_payload("unused"), "config/rules/unused.yaml", id="rule"
+                "/api/v1/rules",
+                _rule_payload("unused"),
+                "config/rules/unused.yaml",
+                "rule",
+                id="rule",
             ),
         ],
     )
     @pytest.mark.parametrize("team", [False, True], ids=["dev_solo", "production_team"])
     def test_a_delete_through_the_api_is_a_governed_commit(
-        self, client, admin_headers, deploy_repo, route, body, stored, team
+        self, client, admin_headers, deploy_repo, route, body, stored, kind, team
     ):
         """Dev commits the delete to main under the standard, production+team to a review branch."""
         if route.endswith("/hunts"):
@@ -189,10 +194,11 @@ class TestProductionTeamWritesReportReview:
             assert resp.headers["X-DFE-Review-Required"] == "true"
             assert resp.headers["X-DFE-PR-Url"] == "http://forge/pr/43"
             assert deploy_repo.head_revision() == main_before
+            assert forge.calls[0]["title"] == f"{kind}({body['name']}): delete"
             return
         assert "X-DFE-Review-Required" not in resp.headers
         newest = read_log(deploy_repo, limit=1)[0][0]
-        assert (newest.ctype, newest.scope, newest.summary) == ("hunt", body["name"], "delete")
+        assert (newest.ctype, newest.scope, newest.summary) == (kind, body["name"], "delete")
         assert newest.conforming is True
 
     def test_a_rule_a_hunt_gives_by_its_name_alone_is_not_deleted(
@@ -241,6 +247,7 @@ class TestProductionTeamWritesReportReview:
         assert resp.status_code == 201, resp.text
         assert resp.headers["X-DFE-Review-Required"] == "true"
         assert resp.headers["X-DFE-PR-Url"] == "http://forge/pr/44"
+        assert forge.calls[0]["title"] == "rule(certutil): create"
         assert not (deploy_repo.repo_path / "config" / "rules" / "certutil.yaml").exists()
 
     def test_linking_an_alert_destination_to_a_hunt_says_review_required(
