@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from dfe_schemas.clickhouse import parse_engine
 from scalo.logger import logger
 
+from dfe_engine.gitops.repo import GitopsUnavailableError
 from dfe_engine.source.engine_registry import InvalidEngineError
 from dfe_engine.source.models import (
     DEFAULT_HEADER_TYPE,
@@ -112,6 +113,8 @@ def _read_doc(crud: GitCrud | None, name: str) -> dict[str, Any]:
         doc = crud.get(CLASS, name)
     except ResourceNotFoundError:
         return {}
+    except GitopsUnavailableError:
+        raise
     except Exception as exc:
         logger.warning(
             "table defaults file is unreadable; using the deployment values",

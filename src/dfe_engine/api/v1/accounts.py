@@ -106,6 +106,20 @@ from dfe_engine.yaml_utils import check_yaml_keeps
 router = APIRouter(prefix="/accounts", tags=["Accounts"])
 
 
+def _require_deploy_repo(request: Request, settings: Settings, username: str) -> None:
+    """Refuse a change to an account the deploy repo carries while there is none to write.
+
+    Called ahead of the change, so the refusal leaves the account as it was.
+    """
+    gc = getattr(request.app.state, "gitcrud", None)
+    if gc is None:
+        return
+    if username == breakglass.USERNAME or account_durability.is_local_admin(
+        username, settings.auth.local.admin_name
+    ):
+        gc.repo.require_attached()
+
+
 async def _persist_account(
     request: Request,
     settings: Settings,
@@ -745,6 +759,7 @@ async def _reset_stored_password(
     if existing is None:
         raise ProblemError(404, f"Account '{username}' not found", code="not_found")
     _refuse_external(existing)
+    _require_deploy_repo(request, settings, username)
     gc = getattr(request.app.state, "gitcrud", None)
     if username == breakglass.USERNAME and gc is not None:
         await run_blocking(auth_settings.check_writable, gc)
@@ -1042,6 +1057,7 @@ async def update_current_user_account(
     fields = _contact_updates(body, existing, vouched=False)
     if "email_verified" in fields:
         _refuse_taken_email(email=body.email or "", request=request, username=existing.username)
+    _require_deploy_repo(request, settings, existing.username)
     account = (
         store.update(existing.username, allow_protected=False, **fields) if fields else existing
     )
@@ -1248,6 +1264,7 @@ async def update_account(
         update_fields["blocked"] = body.blocked
     if body.org is not None:
         update_fields["org"] = body.org
+    _require_deploy_repo(request, settings, username)
     if body.groups is not None:
         # The group files decide membership, so diff against them: re-sending a list repairs drift.
         listed_in = {g.name for g in group_store.list() if username in g.members}

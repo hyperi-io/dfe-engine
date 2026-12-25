@@ -44,7 +44,7 @@ from dfe_engine.auth.accounts import Account, hash_password
 from dfe_engine.auth.auth_settings import CLASS, NAME, AuthSettingsError, RecoverySettings
 from dfe_engine.auth.password_reviews import PasswordFile, password_at_start
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
-from dfe_engine.gitops.repo import GitopsRemoteError
+from dfe_engine.gitops.repo import GitopsRemoteError, GitopsUnavailableError
 
 if TYPE_CHECKING:
     from dfe_engine.auth.accounts import AccountStore
@@ -64,13 +64,14 @@ PASSWORD_FILE = PasswordFile(CLASS, NAME, section="breakglass")
 
 
 def _settings(crud: GitCrud) -> RecoverySettings:
-    """The auth settings, the defaults when no version of the file loads.
+    """The auth settings, the defaults when no version of the file loads or there is no clone yet.
 
-    Fail-soft on purpose: a file broken on main while the engine runs must not 500 a login.
+    Fail-soft on purpose: neither a file broken on main while the engine runs nor a forge
+    that was down at start must fail a login.
     """
     try:
         return auth_settings.read(crud)
-    except AuthSettingsError as exc:
+    except (AuthSettingsError, GitopsUnavailableError) as exc:
         logger.warning("No break-glass settings", error=str(exc))
         return RecoverySettings()
 

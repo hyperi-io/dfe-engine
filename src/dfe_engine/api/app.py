@@ -10,12 +10,14 @@ Or via CLI::
     dfe-engine
 """
 
+import contextlib
 import functools
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
 from scalo.api import install
@@ -29,6 +31,7 @@ from dfe_engine.settings import DFESettings, e2e_routes_enabled, is_dev_posture,
 
 if TYPE_CHECKING:
     from dfe_engine.kafka.topics import TopicEnsureResult
+    from dfe_engine.schema.phase import SchemaBootstrapState
 
 
 def docs_served(settings: DFESettings) -> bool:
@@ -103,14 +106,12 @@ def _log_rules_without_sources(source_registry: Any) -> None:
         logger.warning("stored rules not checked for sources at startup", error=str(exc))
 
 
-def _bootstrap_orgs(app: FastAPI, settings: DFESettings) -> None:
-    """Build the org registry and where your org is named, then seed the orgs the settings name."""
+def _build_org_registry(app: FastAPI, settings: DFESettings) -> None:
+    """Build the org registry and where your org is named."""
     from pathlib import Path
 
-    from dfe_engine.api.deps import get_hunt_config_registry_optional
     from dfe_engine.orgs.home import HomeOrgStore
     from dfe_engine.orgs.registry import OrgRegistry
-    from dfe_engine.orgs.seed import seed_orgs
 
     config_dir = settings.config_dir
     config_root = Path(config_dir) if config_dir else Path("config")
@@ -118,10 +119,18 @@ def _bootstrap_orgs(app: FastAPI, settings: DFESettings) -> None:
     app.state.org_registry.home = HomeOrgStore(
         config_dir=config_root, crud=getattr(app.state, "gitcrud", None)
     )
+
+
+def _seed_orgs(app: FastAPI, settings: DFESettings) -> None:
+    """Read where your org is named, then seed the orgs the settings name."""
+    from dfe_engine.api.deps import get_hunt_config_registry_optional
+    from dfe_engine.gitops.repo import GitopsRemoteError
+    from dfe_engine.orgs.seed import seed_orgs
+
     # Read once so sessions of root accounts are bound to your org from the first request.
     try:
         app.state.org_registry.home_name()
-    except ValueError as exc:
+    except (ValueError, GitopsRemoteError) as exc:
         logger.warning("your organisation not read at startup", error=str(exc))
 
     try:
@@ -132,6 +141,161 @@ def _bootstrap_orgs(app: FastAPI, settings: DFESettings) -> None:
         )
     except Exception as exc:  # a failed seed must never break startup
         logger.warning("organisations not seeded at startup", error=str(exc))
+
+
+def _seed_deploy_repo(gitcrud: Any, settings: DFESettings) -> None:
+    """Give the deploy repo what it starts with: the mounted library and the default apps."""
+    from dfe_engine.appmgmt import seed, seed_instances
+
+    try:
+        for line in seed.seed_library(gitcrud, seed.seed_dir()):
+            logger.info("Seeded the library from mounted content", change=line)
+    except Exception as exc:  # the library is still usable without shipped content
+        logger.warning("library not seeded from mounted content", error=str(exc))
+
+    # An app instance IS its values overlay, so a deploy repo carrying none
+    # deploys nothing and the reconcile has nothing to compile onto.
+    try:
+        for service in seed_instances.seed_default_instances(gitcrud, settings):
+            logger.info("Seeded a default app instance", app=service)
+    except Exception as exc:  # the deploy repo is seeded again on the next start
+        logger.warning("default app instances not seeded at startup", error=str(exc))
+
+
+def _compile_deploy_repo(
+    app: FastAPI, settings: DFESettings, gitcrud: Any, source_registry: Any
+) -> tuple[bool, set[str] | None]:
+    """Compile the sources and profiles into the deploy repo's apps, and render their config.
+
+    Returns:
+        Whether the apps were reconciled, and the transforms deployed when they were.
+    """
+    from dfe_engine.api.v1.sources import transform_instances
+    from dfe_engine.appmgmt import appconfig, derived
+    from dfe_engine.ingest.store import IngestStore
+    from dfe_engine.orgs.tenancy import Tenancy
+
+    reconciled, transforms = False, None
+    # Ahead of the reconcile, which compiles the profiles a source binds.
+    try:
+        for profile in IngestStore(gitcrud).seed_core_profiles():
+            logger.info("Seeded a compatibility profile from dfe-schemas", profile=profile)
+    except (
+        Exception
+    ) as exc:  # seeded again on the next start, a source binding it refused till then
+        logger.warning("compatibility profiles not seeded at startup", error=str(exc))
+    if source_registry is not None:
+        try:
+            transforms = transform_instances(gitcrud)
+            tenancy = Tenancy.read(app.state.org_registry)
+            for line in derived.reconcile(gitcrud, source_registry, settings, tenancy=tenancy):
+                logger.info("Reconciled app overlay with the sources", change=line)
+            reconciled = True
+        except Exception as exc:  # the apps are still reconciled on the next source write
+            logger.warning("apps not reconciled with the sources at startup", error=str(exc))
+
+    # Where no chart renders the overlay into the app's own config file, the
+    # engine does it -- and it must happen before the containers that mount the
+    # result are gated on this one becoming healthy.
+    for hint in appconfig.render_and_report(gitcrud, settings):
+        logger.info("An app's rendered config needs its container restarted", hint=hint)
+    return reconciled, transforms
+
+
+@dataclass(frozen=True, slots=True)
+class _StoredContent:
+    """What start-up made of the stored content.
+
+    Attributes:
+        stores: The account, group, API key and role stores, and the role config.
+        reconciled: Whether the deploy repo's apps were reconciled with the sources.
+        transforms: The transforms deployed, when they were.
+    """
+
+    stores: tuple[Any, ...]
+    reconciled: bool
+    transforms: set[str] | None
+
+
+@contextlib.contextmanager
+def _named_step(name: str) -> Generator[None]:
+    """Name the step on whatever it raises, so a failed attach says which one."""
+    try:
+        yield
+    except Exception as exc:
+        exc.add_note(f"{name}:")
+        raise
+
+
+def _start_from_stored_content(
+    app: FastAPI,
+    settings: DFESettings,
+    crud: Any,
+    *,
+    accounts: Callable[..., tuple[Any, ...]],
+    seed_core: Callable[..., None],
+    tables_converged: bool,
+    source_registry: Any,
+) -> _StoredContent:
+    """Run what start-up does with the deploy repo and the stores read from it.
+
+    Start calls this when the repo is there and the attach when it arrives, so the two
+    cannot differ. With *crud* None only what needs no deploy repo runs.
+    """
+    from dfe_engine.orgs.role_groups import ensure_org_role_groups
+
+    if crud is not None:
+        from dfe_engine.auth import auth_settings
+        from dfe_engine.gitcrud.factory import seed_governance
+        from dfe_engine.gitops.support_drift import log_support_drift
+
+        with _named_step("auth settings"):
+            auth_settings.read(crud)  # Raises when no version loads, before anything is written.
+        with _named_step("governance settings"):
+            seed_governance(crud.repo)
+        # SUPPORT-DRIFT: name every component the deploy repo's pins.yaml moves
+        # off the certified stack (untested combination, operator-owned risk).
+        try:
+            log_support_drift(crud.repo_path)
+        except Exception as exc:  # the notice must never break startup
+            logger.warning("SUPPORT-DRIFT check unavailable", error=str(exc))
+
+    seed_core(tables_bootstrapped=tables_converged)
+    # Ahead of the reconcile below because a source's overlay may link a shipped
+    # artefact, which has to exist before the link resolves.
+    if crud is not None:
+        _seed_deploy_repo(crud, settings)
+    # Ahead of the reconcile below, which compiles the orgs into the apps' tenancy,
+    # and of the CH RBAC reconcile, so a seeded org is fenced on this boot.
+    with _named_step("organisations"):
+        _seed_orgs(app, settings)
+    _log_rules_without_sources(source_registry)
+
+    # The deploy repo's derived app state follows the sources, and a fresh deploy
+    # seeds its apps with none: compile it in now, or the receiver has no
+    # destination until somebody writes a source.
+    reconciled, transforms = False, None
+    if crud is not None:
+        with _named_step("apps"):
+            reconciled, transforms = _compile_deploy_repo(app, settings, crud, source_registry)
+
+    with _named_step("accounts"):
+        stores = accounts(gitcrud=crud)
+    # Seeded orgs skip the lifecycle, so every org's admin and viewer groups are made here.
+    group_store = stores[1]
+    with _named_step("org role groups"):
+        for org in app.state.org_registry.list():
+            try:
+                ensure_org_role_groups(group_store=group_store, org=org.name)
+            except (OSError, ValueError) as exc:  # a missing group must never break startup
+                logger.warning("org role groups not created", org=org.name, error=str(exc))
+
+    if crud is not None:
+        from dfe_engine.gitcrud.auto_merge import resolve_state, startup_banner
+
+        with _named_step("auto-merge"):
+            startup_banner(resolve_state(crud, environment=settings.env, mode=settings.gitops.mode))
+    return _StoredContent(stores=stores, reconciled=reconciled, transforms=transforms)
 
 
 def _keep_bearer_tokens_in_step(app: FastAPI) -> None:
@@ -190,21 +354,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
     from dfe_engine.api.deps import bootstrap_registries, shutdown_registries
 
-    # Governed Ops engine (Tier-1/Tier-2 over the gitops deploy repo). Built
-    # BEFORE the registries so the SourceRegistry can back onto the deploy
-    # repo's config/sources. None when gitops is disabled -> the governance
-    # routers return 503 (not_configured) and sources fall back to the
-    # plain sources directory.
+    # None only with gitops off: a failed build stops the start rather than fall back.
     from dfe_engine.gitcrud.factory import build_gitcrud
 
-    try:
-        gitcrud = build_gitcrud(
-            settings.gitops, app.state.metrics_manager, tls=settings.outbound_tls("forge")
-        )
-    except Exception as exc:  # never let gitops setup break app startup
-        logger.warning("Governed Ops gitcrud unavailable", error=str(exc))
-        gitcrud = None
+    gitcrud = build_gitcrud(
+        settings.gitops, app.state.metrics_manager, tls=settings.outbound_tls("forge")
+    )
     app.state.gitcrud = gitcrud
+    # A repo that could not be cloned answers 503 until it is, so startup leaves it
+    # alone and takes it up once cloned. Every registry is still bound to it.
+    attached = gitcrud is not None and gitcrud.repo.attached
+    cloned = gitcrud if attached else None
     from dfe_engine.appmgmt import appconfig
 
     # The deploy repo's own write check judges an overlay by this deployment.
@@ -227,23 +387,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
     bootstrap_registries(settings, gitcrud=gitcrud, forge=app.state.forge)
 
-    # SUPPORT-DRIFT: name every component the deploy repo's pins.yaml moves
-    # off the certified stack (untested combination, operator-owned risk).
-    if gitcrud is not None:
-        from dfe_engine.gitops.support_drift import log_support_drift
-
-        try:
-            log_support_drift(gitcrud.repo_path)
-        except Exception as exc:  # the notice must never break startup
-            logger.warning("SUPPORT-DRIFT check unavailable", error=str(exc))
-
     from dfe_engine.api.deps import get_source_registry_optional
     from dfe_engine.clickhouse.bootstrap import bootstrap_clickhouse
     from dfe_engine.gitcrud.retention import effective_settings
 
     source_registry = get_source_registry_optional()
-    # The admin's default TTL override, so the boot renders what the console set.
-    ttl_settings = effective_settings(settings, gitcrud)
+
+    def current_settings() -> DFESettings:
+        # Read at each use, so the console's table defaults apply once the repo is there.
+        crud = app.state.gitcrud
+        there = crud is not None and crud.repo.attached
+        return effective_settings(settings, crud if there else None)
 
     # One loop brings every table that follows the default TTL to the committed value:
     # after the schema pass below, and after every change of the default. It reads the
@@ -271,14 +425,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         CONVERGE_ATTRIBUTE,
         ReconcileTrigger(converge_retention_now, reconcile="retention"),
     )
+
     # Each pass reads the registry when it runs, so a retried pass sees later deploys and an unreadable registry fails only the source passes, never the boot.
     # Without a registry no source write ever rebuilds all_sources, so boot builds it over the landing table alone (`tuple` loads no sources).
-    run_schema_pass = functools.partial(
-        bootstrap_clickhouse,
-        load_sources=source_registry.get_all_sources if source_registry is not None else tuple,
-        metrics=app.state.schema_metrics,
-        settings=ttl_settings,
-    )
+    def run_schema_pass() -> SchemaBootstrapState:
+        return bootstrap_clickhouse(
+            load_sources=source_registry.get_all_sources if source_registry is not None else tuple,
+            metrics=app.state.schema_metrics,
+            settings=current_settings(),
+        )
+
     schema_state = run_schema_pass()
     tables_bootstrapped = schema_state.converged
     if tables_bootstrapped:
@@ -293,15 +449,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         try:
             seed_core_sources(
                 registry=source_registry,
-                settings=ttl_settings,
+                settings=current_settings(),
                 tables_bootstrapped=tables_bootstrapped,
             )
         except Exception as exc:  # a failed seed must never break startup
             logger.warning("core sources not seeded", error=str(exc))
 
-    seed_core(tables_bootstrapped=tables_bootstrapped)
-
-    if schema_state.transient:
+    def retry_schema_pass() -> None:
         from dfe_engine.clickhouse.bootstrap import SchemaRetry
         from dfe_engine.governance.ch import TRIGGER_ATTRIBUTES
 
@@ -322,6 +476,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         )
         app.state.schema_retry.start()
 
+    if schema_state.transient:
+        retry_schema_pass()
+
     # A rule may read a lookup database, so one holding an org's rows stops the start here.
     from dfe_engine.governance.ch import ch_admin_client
     from dfe_engine.hunts.lookups import refuse_tenant_lookups_if_reachable
@@ -335,9 +492,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     # sources somebody happens to redeploy, and the rest produce into nothing.
     from dfe_engine.kafka.topics import topics_managed_at_startup
 
-    if source_registry is not None and topics_managed_at_startup(settings):
+    async def ensure_topics() -> None:
+        if source_registry is None or not topics_managed_at_startup(settings):
+            return
         try:
-            carried = source_registry.get_all_sources()
+            carried = await asyncio.to_thread(source_registry.get_all_sources)
         except Exception as exc:  # an unreadable registry must never break startup
             logger.warning("kafka topics not ensured at startup", error=str(exc))
         else:
@@ -346,82 +505,20 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                 _ensure_startup_topics(carried, settings), name="startup-topic-ensure"
             )
 
-    # Ahead of the reconcile below because a source's overlay may link a shipped
-    # artefact, which has to exist before the link resolves.
-    if gitcrud is not None:
-        from dfe_engine.appmgmt import seed
+    _build_org_registry(app, settings)
 
-        try:
-            for line in seed.seed_library(gitcrud, seed.seed_dir()):
-                logger.info("Seeded the library from mounted content", change=line)
-        except Exception as exc:  # the library is still usable without shipped content
-            logger.warning("library not seeded from mounted content", error=str(exc))
-
-    # An app instance IS its values overlay, so a deploy repo carrying none
-    # deploys nothing and the reconcile below has nothing to compile onto.
-    if gitcrud is not None:
-        from dfe_engine.appmgmt import seed_instances
-
-        try:
-            for service in seed_instances.seed_default_instances(gitcrud, settings):
-                logger.info("Seeded a default app instance", app=service)
-        except Exception as exc:  # the deploy repo is seeded again on the next start
-            logger.warning("default app instances not seeded at startup", error=str(exc))
-
-    # Ahead of the reconcile below, which compiles the orgs into the apps' tenancy,
-    # and of the CH RBAC reconcile, so a seeded org is fenced on this boot.
-    _bootstrap_orgs(app, settings)
-
-    # The deploy repo's derived app state follows the sources, and a fresh deploy
-    # seeds its apps with none: compile it in now, or the receiver has no
-    # destination until somebody writes a source.
-    from dfe_engine.api.deps import get_source_registry_optional
-
-    source_registry = get_source_registry_optional()
-    _log_rules_without_sources(source_registry)
     from dfe_engine.orgs.tenancy import Tenancy
     from dfe_engine.source.registry import read_tenancy_from
 
     # A source save checks a fetched source's org against the one shared fetcher.
     read_tenancy_from(functools.partial(Tenancy.read, app.state.org_registry))
-    # Ahead of the reconcile, which compiles the profiles a source binds.
-    if gitcrud is not None:
-        from dfe_engine.ingest.store import IngestStore
 
-        try:
-            for profile in IngestStore(gitcrud).seed_core_profiles():
-                logger.info("Seeded a compatibility profile from dfe-schemas", profile=profile)
-        except (
-            Exception
-        ) as exc:  # seeded again on the next start, and a source binding it is refused until then
-            logger.warning("compatibility profiles not seeded at startup", error=str(exc))
-    if gitcrud is not None and source_registry is not None:
-        from dfe_engine.api.v1.sources import transform_instances
-        from dfe_engine.appmgmt import derived
-        from dfe_engine.orgs.tenancy import Tenancy
-
-        try:
-            transforms = transform_instances(gitcrud)
-            tenancy = Tenancy.read(app.state.org_registry)
-            for line in derived.reconcile(gitcrud, source_registry, settings, tenancy=tenancy):
-                logger.info("Reconciled app overlay with the sources", change=line)
-        except Exception as exc:  # the apps are still reconciled on the next source write
-            logger.warning("apps not reconciled with the sources at startup", error=str(exc))
-        else:
-            # Not awaited: nothing is served until startup returns, and each broker call can stall.
-            app.state.stranded_topic_sweep = asyncio.create_task(
-                _sweep_stranded_topics(source_registry, settings, transforms),
-                name="stranded-topic-sweep",
-            )
-
-    # Where no chart renders the overlay into the app's own config file, the
-    # engine does it -- and it must happen before the containers that mount the
-    # result are gated on this one becoming healthy.
-    if gitcrud is not None:
-        from dfe_engine.appmgmt import appconfig
-
-        for hint in appconfig.render_and_report(gitcrud, settings):
-            logger.info("An app's rendered config needs its container restarted", hint=hint)
+    def sweep_topics(transforms: set[str] | None) -> None:
+        # Not awaited: nothing is served until startup returns, and each broker call can stall.
+        app.state.stranded_topic_sweep = asyncio.create_task(
+            _sweep_stranded_topics(source_registry, settings, transforms),
+            name="stranded-topic-sweep",
+        )
 
     # Bootstrap auth stores
     from dfe_engine.auth.bootstrap import bootstrap_auth
@@ -444,31 +541,42 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
     # Refuse to start on the shipped admin password outside a dev posture, unless
     # the operator has retired the admin -- then an absent password is the point.
-    from dfe_engine.auth import admin_retirement, auth_settings
+    from dfe_engine.auth import admin_retirement
     from dfe_engine.auth.bootstrap import require_admin_password, require_hashable_passwords
 
-    if gitcrud is not None:
-        auth_settings.read(gitcrud)  # Raises when no version loads, before anything is written.
     require_admin_password(
         settings.auth.local.admin_password,
         settings.env,
-        retired=admin_retirement.is_retired(gitcrud),
+        retired=admin_retirement.is_retired(cloned),
     )
     require_hashable_passwords(
         settings.auth.local.admin_password, settings.auth.local.seed_accounts
     )
 
-    account_store, group_store, api_key_store, role_store, role_config = bootstrap_auth(
+    accounts = functools.partial(
+        bootstrap_auth,
         auth_dir,
         default_admin_password=settings.auth.local.admin_password,
         default_admin_name=settings.auth.local.admin_name,
         admin_password_managed=settings.auth.local.admin_password_managed,
         group_metrics=group_metrics,
-        gitcrud=gitcrud,
         seed_accounts=settings.auth.local.seed_accounts,
         breakglass_password=settings.auth.local.breakglass_password,
         recovery_email=settings.auth.local.recovery_email,
     )
+    start_from_stored_content = functools.partial(
+        _start_from_stored_content,
+        app,
+        settings,
+        accounts=accounts,
+        seed_core=seed_core,
+        source_registry=source_registry,
+    )
+    stored = start_from_stored_content(cloned, tables_converged=tables_bootstrapped)
+    await ensure_topics()
+    if stored.reconciled:
+        sweep_topics(stored.transforms)
+    account_store, group_store, api_key_store, role_store, role_config = stored.stores
     app.state.account_store = account_store
     app.state.group_store = group_store
     app.state.api_key_store = api_key_store
@@ -506,10 +614,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
     from dfe_engine.governance import PolicyStore
 
-    if gitcrud is not None:
-        from dfe_engine.gitcrud.auto_merge import resolve_state, startup_banner
-
-        startup_banner(resolve_state(gitcrud, environment=settings.env, mode=settings.gitops.mode))
     app.state.policy_store = PolicyStore(gitcrud) if gitcrud is not None else None
 
     # Bootstrap OIDC provider registry
@@ -636,15 +740,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         hyperdx_client=hdx_client,
         group_store=app.state.group_store,
     )
-    # Seeded orgs skip the lifecycle, so every org's admin and viewer groups are made here too.
-    from dfe_engine.orgs.role_groups import ensure_org_role_groups
-
-    for org in app.state.org_registry.list():
-        try:
-            ensure_org_role_groups(group_store=app.state.group_store, org=org.name)
-        except (OSError, ValueError) as exc:  # a missing group must never break startup
-            logger.warning("org role groups not created", org=org.name, error=str(exc))
-
     # Bootstrap JIT provisioner
     from dfe_engine.auth.jit import JitProvisioner
 
@@ -761,6 +856,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
         def read_pin() -> str | None:
             # The pins are read as deployment_facts reads them, and they win over the registry.
+            if not deploy_repo.repo.attached:
+                return None
             with deploy_repo.reading():
                 return stack_version(load_pins(deploy_repo.repo_path))
 
@@ -771,9 +868,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     # In the background: it reads the deploy repo, which may call the forge, and startup never waits on that.
     from dfe_engine.stack_version_check import report_stack_versions
 
-    app.state.stack_version_report = asyncio.create_task(
-        asyncio.to_thread(report_stack_versions, settings, gitcrud), name="stack-version-report"
-    )
+    def report_versions() -> None:
+        app.state.stack_version_report = asyncio.create_task(
+            asyncio.to_thread(report_stack_versions, settings, gitcrud),
+            name="stack-version-report",
+        )
+
+    report_versions()
 
     # Production+team holds a source deploy until its review merges, and main is read
     # here on a timer for the ones that have. Elsewhere no write is held, and the timer
@@ -806,11 +907,59 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
     app.state.mirror_retry = start_mirror_retry(app)
 
+    async def attach_deploy_repo() -> None:
+        """One try at what start does with the deploy repo, for one that was not there."""
+        from dfe_engine.api.write_turn import background_write_turn
+        from dfe_engine.governance.ch import TRIGGER_ATTRIBUTES
+
+        crud: Any = app.state.gitcrud
+        with _named_step("clone"):
+            await asyncio.to_thread(crud.repo.ensure)
+        # The write turn reads request.app, as an API write does.
+        request = Request({"type": "http", "method": "POST", "app": app, "headers": []})
+        # Every other caller is answered 503 until the steps below have run.
+        with crud.repo.taking_up():
+            # What was fixed on the remote since the last try is read on this one.
+            with _named_step("fetch"):
+                await asyncio.to_thread(crud.repo.refresh)
+            with _named_step("schema"):
+                state = await asyncio.to_thread(run_schema_pass)
+            async with background_write_turn(request):
+                taken = await asyncio.to_thread(
+                    start_from_stored_content, crud, tables_converged=state.converged
+                )
+                crud.repo.release()
+        if state.transient:
+            earlier = getattr(app.state, "schema_retry", None)
+            if earlier is not None:
+                await asyncio.to_thread(earlier.close, 10.0)
+            retry_schema_pass()
+        request_converge(app.state)
+        for name in TRIGGER_ATTRIBUTES:
+            trigger = getattr(app.state, name, None)
+            if trigger is not None:
+                trigger.request()
+        await ensure_topics()
+        if taken.reconciled:
+            sweep_topics(taken.transforms)
+        report_versions()
+
+    if gitcrud is not None and not attached:
+        from dfe_engine.gitcrud.attach import until_done
+
+        app.state.deploy_repo_attach = asyncio.create_task(
+            until_done(gitcrud.repo, attach_deploy_repo), name="deploy-repo-attach"
+        )
+
     health.set_started()
     health.set_ready()
     logger.info("DFE Engine API started", port=settings.api.port)
     yield
     health.set_ready(False)
+    deploy_repo_attach = getattr(app.state, "deploy_repo_attach", None)
+    if deploy_repo_attach is not None:
+        deploy_repo_attach.cancel()
+        await asyncio.gather(deploy_repo_attach, return_exceptions=True)
     stack_resolution = getattr(app.state, "stack_resolution", None)
     if stack_resolution is not None:
         stack_resolution.cancel()

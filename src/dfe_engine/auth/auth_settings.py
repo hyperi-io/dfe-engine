@@ -17,6 +17,7 @@ from scalo.logger import logger
 
 from dfe_engine.auth.password_reviews import PASSWORD_STATE, note_unreadable
 from dfe_engine.gitcrud.engine import ResourceNotFoundError
+from dfe_engine.gitops.repo import GitopsUnavailableError
 from dfe_engine.yaml_utils import yaml_fault, yaml_keeps, yaml_load_string
 
 if TYPE_CHECKING:
@@ -131,6 +132,8 @@ def current(crud: GitCrud) -> RecoverySettings | None:
         return _parsed(crud.get(CLASS, NAME))
     except ResourceNotFoundError:
         return RecoverySettings()
+    except GitopsUnavailableError:
+        raise
     except Exception:
         return None
 
@@ -146,12 +149,15 @@ def check_writable(crud: GitCrud) -> None:
 
     Raises:
         AuthSettingsError: The file doesn't load or can't be written back, or ``breakglass`` isn't a mapping.
+        GitopsUnavailableError: The deploy repo isn't cloned.
     """
     fault = ""
     try:
         doc = crud.get(CLASS, NAME)
     except ResourceNotFoundError:
         return
+    except GitopsUnavailableError:
+        raise
     except Exception:
         text = (crud.repo_path / path(crud)).read_text(encoding="utf-8", errors="replace")
         fault = yaml_fault(text)
@@ -177,6 +183,7 @@ def read(crud: GitCrud) -> RecoverySettings:
 
     Raises:
         AuthSettingsError: The file is there, and no version of it loads.
+        GitopsUnavailableError: The deploy repo isn't cloned.
     """
     settings = current(crud)
     if settings is not None:
