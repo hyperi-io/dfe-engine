@@ -2363,7 +2363,7 @@ class TestAWriteUnderAFailingBackend:
 
             resp = client.put(
                 f"{BASE}/agents",
-                json={"listeners": ["grpc"]},
+                json={"listeners": ["grpc", "otlp"]},
                 headers={**admin_headers, "If-Match": etag},
             )
 
