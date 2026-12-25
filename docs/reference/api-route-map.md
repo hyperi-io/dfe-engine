@@ -6,17 +6,17 @@ One row per operation in the app's spec, which holds every operation a deploymen
 
 ## Summary
 
-The 342 operations, by what happens to each:
+The 344 operations, by what happens to each:
 
 | Status | Operations | Meaning |
 | --- | ---: | --- |
 | moved | 88 | A new path, method or both |
 | merged into | 10 | Folded into the operation **New** names |
-| unchanged | 45 | Same method and path |
+| unchanged | 47 | Same method and path |
 | frozen | 57 | Kept as it is |
 | decide | 142 | Not placed yet: see its question |
 | removed | 0 | Gone, with nothing in its place |
-| total | 342 | - |
+| total | 344 | - |
 
 ## Questions
 
@@ -264,7 +264,7 @@ The operation id and CLI command of each new path under identity:
 
 ## ingest
 
-6 operations under ingest, where each goes and how many consumer files name its old path:
+8 operations under ingest, where each goes and how many consumer files name its old path:
 
 | Old | New | Status | Consumers |
 | --- | --- | --- | --- |
@@ -272,6 +272,8 @@ The operation id and CLI command of each new path under identity:
 | `PUT /ingest/compat` | `PUT /ingest/compat` | unchanged | ui 3 |
 | `GET /ingest/compat-profiles` | `GET /ingest/compat-profiles` | unchanged | ui 2 |
 | `GET /ingest/compat-profiles/{profile}` | `GET /ingest/compat-profiles/{profile}` | unchanged | 0 |
+| `GET /ingest/listeners` | `GET /ingest/listeners` | unchanged | 0 |
+| `POST /ingest/listeners/{listener}/open` | `POST /ingest/listeners/{listener}/open` | unchanged | 0 |
 | `GET /ingest/rules` | `GET /ingest/rules` | unchanged | ui 3 |
 | `POST /ingest/rules/order` | `POST /ingest/rules/order` | unchanged | ui 3 |
 
@@ -283,6 +285,8 @@ The operation id and CLI command of each new path under ingest:
 | `PUT /ingest/compat` | `ingest.compat.apply` | `dfe ingest compat apply` |
 | `GET /ingest/compat-profiles` | `ingest.compat-profiles.list` | `dfe ingest compat-profiles list` |
 | `GET /ingest/compat-profiles/{profile}` | `ingest.compat-profiles.get` | `dfe ingest compat-profiles get` |
+| `GET /ingest/listeners` | `ingest.listeners.list` | `dfe ingest listeners list` |
+| `POST /ingest/listeners/{listener}/open` | `ingest.listeners.open` | `dfe ingest listeners open` |
 | `GET /ingest/rules` | `ingest.rules.list` | `dfe ingest rules list` |
 | `POST /ingest/rules/order` | `ingest.rules.order` | `dfe ingest rules order` |
 

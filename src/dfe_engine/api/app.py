@@ -135,12 +135,16 @@ def _build_org_registry(app: FastAPI, settings: DFESettings) -> None:
 
     from dfe_engine.orgs.home import HomeOrgStore
     from dfe_engine.orgs.registry import OrgRegistry
+    from dfe_engine.orgs.token_listeners import TokenListenerStore
 
     config_dir = settings.config_dir
     config_root = Path(config_dir) if config_dir else Path("config")
     app.state.org_registry = OrgRegistry(config_root / "orgs")
     app.state.org_registry.home = HomeOrgStore(
         config_dir=config_root, crud=getattr(app.state, "gitcrud", None)
+    )
+    app.state.org_registry.token_listeners = TokenListenerStore(
+        config_dir=config_root, crud=getattr(app.state, "gitcrud", None), gitops=settings.gitops
     )
 
 
