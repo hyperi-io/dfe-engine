@@ -311,10 +311,18 @@ def _codecs(tokens: Sequence[Token]) -> tuple[str, ...]:
     """The codec FAMILIES of a ``CODEC(...)``, arguments dropped.
 
     The server reports a codec with its resolved arguments, ``Delta(8)`` for a
-    declared ``Delta``, so only the families compare.
+    declared ``Delta``, so only the families compare. A ``CODEC`` with no bracket
+    after it is a column of that name in the DEFAULT.
     """
-    start = next((i for i, t in _top(tokens) if _word(t) == "CODEC"), None)
-    if start is None or start + 1 >= len(tokens):
+    start = next(
+        (
+            i
+            for i, t in _top(tokens[:-1])
+            if _word(t) == "CODEC" and tokens[i + 1].token_type is TokenType.L_PAREN
+        ),
+        None,
+    )
+    if start is None:
         return ()
     end = _closing(tokens, start + 1)
     return tuple(_word(part[0]) for part in _split(tokens[start + 2 : end]))

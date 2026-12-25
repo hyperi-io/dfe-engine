@@ -643,6 +643,7 @@ class SourceSchema(BaseModel):
     )
     engine: str = Field(
         default="",
+        max_length=MAX_COLUMN_TEXT_LENGTH,
         description=(
             "MergeTree-family engine VARIANT, optionally parameterised - e.g. "
             "MergeTree, ReplacingMergeTree, ReplacingMergeTree(version_col), "

@@ -39,6 +39,7 @@ from dfe_engine.fieldmap.remap_view import (
 from dfe_engine.gitcrud import GitCrud, ResourceNotFoundError
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
 from dfe_engine.gitcrud.routing import GovernedWrites, WritePosture
+from dfe_engine.source.type_registry import MAX_COLUMN_TEXT_LENGTH
 
 from .catalog import VIEWS_CLASS, sigma_registry
 
@@ -71,6 +72,7 @@ class SigmaViewColumn(BaseModel):
     )
     type: str | None = Field(
         default=None,
+        max_length=MAX_COLUMN_TEXT_LENGTH,
         description="Optional ClickHouse type for the value (e.g. 'String', 'UInt32')",
     )
 
