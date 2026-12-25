@@ -113,7 +113,8 @@ def read_link_ticket(*, authority: JwtAuthority, token: str) -> LinkTicket:
 def trusted_email(*, email: str, email_verified: bool, trusted_domains: Collection[str]) -> bool:
     """Whether the IdP vouched for *email* and the provider is trusted for its domain."""
     local, at, domain = email.strip().rpartition("@")
-    return email_verified and bool(local and at) and domain.casefold() in trusted_domains
+    trusted = {ascii_fold(name) for name in trusted_domains}
+    return email_verified and bool(local and at) and ascii_fold(domain) in trusted
 
 
 def unlink_provider(*, org: str = "", provider: str, store: AccountStore) -> list[str]:

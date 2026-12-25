@@ -112,9 +112,11 @@ from dfe_engine.auth.scim_mapping import (
     SCIM_SOURCE_PROVIDER,
     account_to_scim_user,
     active_flag,
+    asks_only_to_disable,
     generate_provisioning_password,
     group_to_scim_group,
     holds_active,
+    kept_text,
     may_mean_active,
     names_active,
     names_user_schema,
@@ -181,6 +183,8 @@ def scim_error(status_code: int, detail: str, scim_type: str | None = None) -> J
     Public because the app-level exception handlers answer a SCIM request in this
     envelope rather than the native one.
     """
+    # A detail can repeat a name the body sent, and a lone surrogate in one has no UTF-8 form.
+    detail = detail.encode("utf-8", "backslashreplace").decode("utf-8")
     # scim2-models fills `schemas` from `__schema__` in a before-validator ty cannot see.
     err = Error(status=status_code, detail=detail, scim_type=scim_type)  # ty: ignore[missing-argument]
     return JSONResponse(
@@ -387,7 +391,7 @@ def _identity_changes(
     if user_name and _user_name_taken(excluding=username, store=store, user_name=user_name):
         if not disables:
             return _user_exists(user_name)
-        # A name clash must not keep a leaver enabled.
+        # A disable goes through and the account keeps its userName.
         del fields["scim_user_name"]
     if "email" in updates:
         fields |= _email_fields(address=updates["email"], store=store, username=username)
@@ -429,6 +433,97 @@ def _write_user(
     if changes or enabled is not None:
         audit_account_change(admin_id, username, "updated", details)
     return None
+
+
+_DISABLED_ALONE = "SCIM sent a disable beside a change it can't make"
+
+
+def _refused_state(
+    *, account: Account, enabled: bool | None, request: Request, user
+) -> JSONResponse | None:
+    """The refusal of a PUT or PATCH that gives *account* the state *enabled*, or None when it may."""
+    from dfe_engine.auth import admin_retirement
+
+    store = request.app.state.account_store
+    username = account.username
+    # Recovery credentials before self-deactivate: admin/breakglass stay mutability 403.
+    if enabled is False:
+        store.protected.check_account_update(username, {"enabled": False}, account.groups)
+        if username == user.user_id:
+            return scim_error(403, "Cannot deactivate your own account")
+    if admin_retirement.locks_out_last_admin(
+        account,
+        store,
+        request.app.state.group_store,
+        bindings=provider_bindings(request),
+        enabled=enabled,
+    ):
+        return scim_error(
+            409,
+            (
+                f"Cannot deactivate '{username}': it is the last usable account "
+                "other than break-glass with the system admin role"
+            ),
+        )
+    return None
+
+
+def _replacement(body: Any) -> tuple[dict[str, object], str | None] | JSONResponse:
+    """The account fields a PUT *body* holds and its address, None when it names no ``emails``, or the refusal."""
+    try:
+        _named_active(body)
+        emails = take_emails(body)
+        address = provisioned_email(emails) or ""
+    except ValueError as exc:
+        return scim_error(400, str(exc), "invalidValue")
+    try:
+        inbound = ScimUser.model_validate(body, scim_ctx=Context.RESOURCE_REPLACEMENT_REQUEST)
+    except Exception as exc:
+        return _invalid_body("User", exc)
+    try:
+        fields = scim_user_to_account_fields(inbound)
+    except ValueError as exc:
+        return scim_error(400, str(exc), "invalidValue")
+    return fields, None if emails is None else address
+
+
+def _patched(body: Any) -> tuple[bool | None, dict[str, str], bool] | JSONResponse:
+    """The state and fields a PATCH *body* gives a user, and whether a disable leaves some out, or the refusal."""
+    try:
+        patch = PatchOp[ScimUser].model_validate(body, scim_ctx=Context.RESOURCE_PATCH_REQUEST)
+    except Exception as exc:
+        return _invalid_body("PatchOp", exc)
+
+    enabled: bool | None = None
+    identity: dict[str, str] = {}
+    unusable = ""
+    for op in patch.operations or []:
+        # op.path may be a typed ``Path`` object. Coerce to a plain string.
+        path = str(op.path or "")
+        whole_user = path == "" or names_user_schema(path)
+        removes = _op_kind(op) == "remove"
+        if removes and (names_active(path) or (whole_user and holds_active(op.value))):
+            return scim_error(400, "active can't be removed: replace it with false", "mutability")
+        try:
+            if names_active(path):
+                enabled = active_flag(op.value)
+            elif whole_user and (named := _named_active(op.value)):
+                enabled = named[-1]
+        except ValueError as exc:
+            return scim_error(400, str(exc), "invalidValue")
+        try:
+            identity |= patched_identity(path, op.value, op=_op_kind(op))
+        except ValueError as exc:
+            unusable = unusable or str(exc)
+        if path == "" and not isinstance(op.value, dict):
+            return scim_error(400, "An operation with no path needs an object value", "noTarget")
+        unread = names_user_schema(path) and not isinstance(op.value, dict)
+        if may_mean_active(path) or (unread and holds_active(op.value)):
+            return scim_error(400, f"The path {path!r} is not supported", "invalidPath")
+        # A 400 for any other attribute could stop the IdP provisioning altogether.
+    if unusable and enabled is not False:
+        return scim_error(400, unusable, "invalidValue")
+    return enabled, identity, bool(unusable)
 
 
 def _page_params(request: Request) -> tuple[int, int]:
@@ -637,13 +732,16 @@ async def create_user(user: CurrentUser, request: Request) -> Response:
         return _invalid_body("User", exc)
     if not inbound.user_name:
         return scim_error(400, "userName is required", "invalidValue")
+    try:
+        fields = scim_user_to_account_fields(inbound)
+    except ValueError as exc:
+        return scim_error(400, str(exc), "invalidValue")
 
     store = request.app.state.account_store
     user_name = inbound.user_name
     if _user_name_taken(store=store, user_name=user_name):
         return _user_exists(user_name)
 
-    fields = scim_user_to_account_fields(inbound)
     password = str(fields.get("password", ""))
     unstored = bool(password) and below_floor(password)
     password = generate_provisioning_password() if below_floor(password) else password
@@ -705,8 +803,6 @@ async def create_user(user: CurrentUser, request: Request) -> Response:
 )
 async def replace_user(user_id: str, user: CurrentUser, request: Request) -> Response:
     """Replace a user's writable attributes (SCIM PUT). One the body leaves out is cleared."""
-    from dfe_engine.auth import admin_retirement
-
     body = await _parse_body(request)
     if body is None:
         return scim_error(400, "Malformed JSON body", "invalidSyntax")
@@ -715,49 +811,31 @@ async def replace_user(user_id: str, user: CurrentUser, request: Request) -> Res
     existing = _stored_user(store=store, user_id=user_id)
     if existing is None:
         return scim_error(404, f"User '{user_id}' not found")
-    try:
-        _named_active(body)
-        emails = take_emails(body)
-        address = provisioned_email(emails) or ""
-    except ValueError as exc:
-        return scim_error(400, str(exc), "invalidValue")
-    try:
-        inbound = ScimUser.model_validate(body, scim_ctx=Context.RESOURCE_REPLACEMENT_REQUEST)
-    except Exception as exc:
-        return _invalid_body("User", exc)
-
-    fields = scim_user_to_account_fields(inbound)
-    # Recovery credentials before self-deactivate: admin/breakglass stay mutability 403.
-    if not fields["enabled"]:
-        store.protected.check_account_update(user_id, {"enabled": False}, existing.groups)
-    if user_id == user.user_id and not fields["enabled"]:
-        return scim_error(403, "Cannot deactivate your own account")
-    if admin_retirement.locks_out_last_admin(
-        existing,
-        store,
-        group_store,
-        bindings=provider_bindings(request),
-        enabled=bool(fields["enabled"]),
-    ):
-        return scim_error(
-            409,
-            (
-                f"Cannot deactivate '{user_id}': it is the last usable account "
-                "other than break-glass with the system admin role"
-            ),
-        )
-    if emails is None and store.protected.is_protected(user_id):
-        address = existing.email
+    read = _replacement(body)
+    if isinstance(read, JSONResponse):
+        if not asks_only_to_disable(body):
+            return read
+        logger.warning(_DISABLED_ALONE, account=user_id)
+        enabled, updates = False, {}
+    else:
+        fields, address = read
+        enabled = bool(fields["enabled"])
+        if address is None and store.protected.is_protected(user_id):
+            address = existing.email
+        updates = {
+            "scim_user_name": fields["scim_user_name"] or existing.provisioned_name,
+            "external_id": fields["external_id"],
+            "email": address or "",
+        }
+    refused = _refused_state(account=existing, enabled=enabled, request=request, user=user)
+    if refused is not None:
+        return refused
     refused = _write_user(
         account=existing,
         admin_id=user.user_id,
-        enabled=bool(fields["enabled"]),
+        enabled=enabled,
         request=request,
-        updates={
-            "scim_user_name": inbound.user_name or existing.provisioned_name,
-            "external_id": fields["external_id"],
-            "email": address,
-        },
+        updates=updates,
     )
     if refused is not None:
         return refused
@@ -778,8 +856,6 @@ async def replace_user(user_id: str, user: CurrentUser, request: Request) -> Res
 )
 async def patch_user(user_id: str, user: CurrentUser, request: Request) -> Response:
     """Apply a PatchOp to ``active``, ``userName``, ``externalId`` and ``emails``. Other attributes are ignored."""
-    from dfe_engine.auth import admin_retirement
-
     body = await _parse_body(request)
     if body is None:
         return scim_error(400, "Malformed JSON body", "invalidSyntax")
@@ -788,69 +864,23 @@ async def patch_user(user_id: str, user: CurrentUser, request: Request) -> Respo
     existing = _stored_user(store=store, user_id=user_id)
     if existing is None:
         return scim_error(404, f"User '{user_id}' not found")
-    try:
-        patch = PatchOp[ScimUser].model_validate(body, scim_ctx=Context.RESOURCE_PATCH_REQUEST)
-    except Exception as exc:
-        return _invalid_body("PatchOp", exc)
-
-    enabled: bool | None = None
-    identity: dict[str, str] = {}
-    unusable = ""
-    for op in patch.operations or []:
-        # op.path may be a typed ``Path`` object. Coerce to a plain string.
-        path = str(op.path or "")
-        whole_user = path == "" or names_user_schema(path)
-        removes = _op_kind(op) == "remove"
-        if removes and (names_active(path) or (whole_user and holds_active(op.value))):
-            return scim_error(400, "active can't be removed: replace it with false", "mutability")
-        try:
-            if names_active(path):
-                enabled = active_flag(op.value)
-            elif whole_user and (named := _named_active(op.value)):
-                enabled = named[-1]
-        except ValueError as exc:
-            return scim_error(400, str(exc), "invalidValue")
-        try:
-            identity |= patched_identity(path, op.value, op=_op_kind(op))
-        except ValueError as exc:
-            unusable = unusable or str(exc)
-        if path == "" and not isinstance(op.value, dict):
-            return scim_error(400, "An operation with no path needs an object value", "noTarget")
-        unread = names_user_schema(path) and not isinstance(op.value, dict)
-        if may_mean_active(path) or (unread and holds_active(op.value)):
-            return scim_error(400, f"The path {path!r} is not supported", "invalidPath")
-        # A 400 for any other attribute could stop the IdP provisioning altogether.
-    if unusable and enabled is not False:
-        return scim_error(400, unusable, "invalidValue")
-    if unusable:
-        # A disable goes through without the changes that can't be made.
-        logger.warning("SCIM sent a disable beside a change it can't make", account=user_id)
-    if enabled is not None:
-        # Recovery credentials before self-deactivate: admin/breakglass stay mutability 403.
-        if not enabled:
-            store.protected.check_account_update(user_id, {"enabled": False}, existing.groups)
-        if user_id == user.user_id and not enabled:
-            return scim_error(403, "Cannot deactivate your own account")
-        if admin_retirement.locks_out_last_admin(
-            existing,
-            store,
-            group_store,
-            bindings=provider_bindings(request),
-            enabled=enabled,
-        ):
-            return scim_error(
-                409,
-                (
-                    f"Cannot deactivate '{user_id}': it is the last usable account "
-                    "other than break-glass with the system admin role"
-                ),
-            )
+    read = _patched(body)
+    if isinstance(read, JSONResponse):
+        if not asks_only_to_disable(body):
+            return read
+        read = (False, {}, True)
+    enabled, updates, partly = read
+    if partly:
+        logger.warning(_DISABLED_ALONE, account=user_id)
+    refused = _refused_state(account=existing, enabled=enabled, request=request, user=user)
+    if refused is not None:
+        return refused
     refused = _write_user(
         account=existing,
         admin_id=user.user_id,
         enabled=enabled,
         request=request,
-        updates=identity,
+        updates=updates,
     )
     if refused is not None:
         return refused
@@ -979,7 +1009,10 @@ async def create_group(user: CurrentUser, request: Request) -> Response:
 
     store = request.app.state.group_store
     account_store = request.app.state.account_store
-    fields = scim_group_to_group_fields(inbound)
+    try:
+        fields = scim_group_to_group_fields(inbound)
+    except ValueError as exc:
+        return scim_error(400, str(exc), "invalidValue")
     name = str(fields["name"])
     try:
         validate_store_name(name)
@@ -1037,7 +1070,10 @@ async def replace_group(group_id: str, user: CurrentUser, request: Request) -> R
     except Exception as exc:
         return _invalid_body("Group", exc)
 
-    fields = scim_group_to_group_fields(inbound)
+    try:
+        fields = scim_group_to_group_fields(inbound)
+    except ValueError as exc:
+        return scim_error(400, str(exc), "invalidValue")
     new_members = list(fields["members"])
     old = set(existing.members)
     new = set(new_members)
@@ -1128,6 +1164,11 @@ async def patch_group(group_id: str, user: CurrentUser, request: Request) -> Res
         return scim_error(400, str(exc), "noTarget")
     added = set(members) - set(group.members)
     removed = set(group.members) - set(members)
+    try:
+        for member in added:
+            kept_text("members", member)
+    except ValueError as exc:
+        return scim_error(400, str(exc), "invalidValue")
 
     # Checked before anything is written, so a refusal leaves the membership as it was.
     if added or removed:

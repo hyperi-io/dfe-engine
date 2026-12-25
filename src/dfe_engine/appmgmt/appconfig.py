@@ -130,6 +130,11 @@ RECREATE_HINT = "recreate required: {command}"
 REMOVE_HINT = "removal required: make apply"
 """Named without SERVICES, because the target then only removes the containers the index dropped."""
 
+NOT_RENDERED = (
+    "the app config was not rendered for the running containers; the engine log has the reason"
+)
+"""What a write answers where the render stopped before every app was written."""
+
 
 class AppConfigError(RuntimeError):
     """Raised when a rendered config cannot be written."""
@@ -1076,19 +1081,22 @@ def _retire_instance_containers(
     ]
 
 
-def render(gc: GitCrud, settings: Any) -> list[RenderedApp]:
+def render(gc: GitCrud, settings: Any, into: list[RenderedApp] | None = None) -> list[RenderedApp]:
     """Render every app's config from the deploy repo. Returns what was written.
 
     Safe to call on every write: an app whose rendered content is unchanged is
     reported with ``changed`` false and its file is not touched, so nothing
     restarts because the engine ran again.
+
+    ``into`` is filled as each app is written, so a caller still holds the apps
+    written before one that raised.
     """
     if not enabled(settings):
         return []
     out_root = _out_root(settings)
     mount_root = _mount_root(settings)
     out_root.mkdir(parents=True, exist_ok=True)
-    written: list[RenderedApp] = []
+    written: list[RenderedApp] = [] if into is None else into
     for app in renderable(settings):
         if shares_one_container(app, settings):
             merged, not_run = _merged_overlay(gc, app, settings)
@@ -1131,19 +1139,25 @@ def restart_hints(rendered: list[RenderedApp]) -> list[str]:
     return [r.restart_hint for r in rendered if r.restart_hint]
 
 
-def render_and_report(gc: GitCrud | None, settings: Any) -> list[str]:
+def render_and_report(
+    gc: GitCrud | None, settings: Any, failures: list[str] | None = None
+) -> list[str]:
     """Render, log what changed, and return the restart hints for the API response.
 
     Never raises: a deployment whose rendered directory is unwritable still has
-    a working API and a deploy repo, and the next write renders it again.
+    a working API and a deploy repo, and the next write renders it again. A
+    render that stops part way adds :data:`NOT_RENDERED` to *failures*, and the
+    hints cover the apps written before it stopped.
     """
     if gc is None or not enabled(settings):
         return []
+    rendered: list[RenderedApp] = []
     try:
-        rendered = render(gc, settings)
+        render(gc, settings, into=rendered)
     except Exception as exc:  # the next write renders it again
         logger.warning("app config not rendered for the running containers", error=str(exc))
-        return []
+        if failures is not None:
+            failures.append(NOT_RENDERED)
     for entry in rendered:
         if not entry.changed:
             continue

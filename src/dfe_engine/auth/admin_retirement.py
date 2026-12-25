@@ -22,19 +22,19 @@ rebuild the same way: with it set, boot skips the admin seed, the account stays
 disabled, and the injected password may be deleted. The break-glass account is
 the recovery path from then on.
 
-Reversal is deliberately not an API: remove ``admin_retired`` from
-``governance/settings/auth.yaml`` in the deploy repo and restart, and the engine
-seeds the admin again from the store.
+Reversal is deliberately not an API. Remove ``admin_retired`` from
+``governance/settings/auth.yaml`` in the deploy repo and restart. The account stays
+disabled until another admin enables it, and where that change opens a review, until
+the review merges.
 """
-
-from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
 from scalo.logger import logger
 
+from dfe_engine.auth import auth_settings
+from dfe_engine.auth.auth_settings import CLASS, NAME, AuthSettingsError
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
-from dfe_engine.gitcrud.engine import ResourceNotFoundError
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable, Mapping
@@ -44,9 +44,6 @@ if TYPE_CHECKING:
     from dfe_engine.gitcrud.engine import GitCrud
     from dfe_engine.gitops.repo import PublishResult
 
-# The same governed settings doc the break-glass hash is committed to.
-CLASS = "gov_settings"
-NAME = "auth"
 KEY = "admin_retired"
 
 # The role that makes an account able to run the deployment without the bootstrap
@@ -55,24 +52,17 @@ ADMIN_ROLE = "admin"
 
 
 def is_retired(crud: GitCrud | None) -> bool:
-    """Whether the bootstrap admin has been retired. Fail-soft: unreadable reads false.
+    """Whether the bootstrap admin has been retired. False when no version of the settings loads.
 
-    False is the safe answer -- the deployment keeps its seeded admin -- so a
-    hand-edited auth.yaml that no longer parses cannot lock an operator out.
     Without gitops there is no deploy repo to record the fact in, so no retirement.
     """
     if crud is None:
         return False
     try:
-        value = crud.get(CLASS, NAME).get(KEY, False)
-    except ResourceNotFoundError:
+        return auth_settings.read(crud).admin_retired
+    except AuthSettingsError as exc:
+        logger.warning("The admin reads as not retired", error=str(exc))
         return False
-    except Exception as exc:
-        logger.warning(
-            "auth settings file is unreadable; the admin reads as not retired", error=str(exc)
-        )
-        return False
-    return bool(value)
 
 
 def set_retired(crud: GitCrud, actor: str) -> PublishResult:
@@ -80,7 +70,11 @@ def set_retired(crud: GitCrud, actor: str) -> PublishResult:
 
     A fact sitting on an unmerged branch would let the next boot seed the admin
     again, so the write that the caller reports as done has to be on main.
+
+    Raises:
+        AuthSettingsError: The settings file doesn't load.
     """
+    auth_settings.check_writable(crud)
     message = build_message(
         CommitContext(ctype="rbac", scope=NAME, summary="retire the bootstrap admin", actor=actor)
     )
@@ -166,13 +160,12 @@ def other_usable_admin_exists(
     The floor for deleting, deactivating or demoting an admin: someone other
     than the recovery credential can still run the deployment. The bootstrap
     admin counts while it can sign in, since until it is retired it is a normal
-    sign-in path.
+    sign-in path. An account whose file doesn't load can't sign in, so it never counts.
     """
     if account_store is None or group_store is None:
         return False
-    return _admin_remains(
-        account_store.scan(), group_store.list(), bindings=bindings, excluding=excluding
-    )
+    accounts = account_store.scan(skip_unreadable=True)
+    return _admin_remains(accounts, group_store.list(), bindings=bindings, excluding=excluding)
 
 
 def locks_out_last_admin(

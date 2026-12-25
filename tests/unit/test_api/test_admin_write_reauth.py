@@ -38,6 +38,14 @@ GATED = [
     ),
     pytest.param(
         "setting",
+        "ingest_listeners",
+        "POST",
+        "/api/v1/ingest/listeners/http/open",
+        None,
+        id="listener-open",
+    ),
+    pytest.param(
+        "setting",
         "retention",
         "PUT",
         "/api/v1/system/retention",

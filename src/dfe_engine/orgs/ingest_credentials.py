@@ -27,7 +27,7 @@ from typing import Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from dfe_engine.yaml_utils import yaml_dump, yaml_load
+from dfe_engine.yaml_utils import yaml_load, yaml_staged
 
 # dfe-receiver's is_credential_id: a ':' would split a token entry.
 CREDENTIAL_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
@@ -85,8 +85,20 @@ class CredentialIdTakenError(ValueError):
     """Another org already holds a credential with this id."""
 
 
+class CredentialNotRemovedError(RuntimeError):
+    """The disk kept a credential's record through its removal."""
+
+
 class CredentialChangedError(ValueError):
     """The stored credential is not the one a conditional write was made against."""
+
+
+class RevokedCredentialChangedError(CredentialChangedError):
+    """Another write changed the credential after a delete took its token off, so it is kept."""
+
+
+class CredentialGoneError(KeyError):
+    """Another write removed the credential while a delete was taking its token off."""
 
 
 _ID_TAKEN = (
@@ -107,6 +119,9 @@ class IngestCredentialRegistry:
     Built by :class:`~dfe_engine.orgs.registry.OrgRegistry`, whose change listeners
     it calls after every write, so a listener sees credential and org writes alike.
     ``removed`` is called with each deleted credential as it was stored, after ``changed``.
+    ``listing`` is called with a credential before it is stored and the listeners the
+    write adds to it, and returns those it newly closed. ``unlisting`` is called with a stored credential and the
+    listeners a write is about to take it off, and raises to refuse the write.
     """
 
     def __init__(
@@ -114,11 +129,15 @@ class IngestCredentialRegistry:
         directory: Path,
         changed: Callable[[str], None],
         removed: Callable[[IngestCredential], None],
+        listing: Callable[[IngestCredential, frozenset[IngestListener]], frozenset[IngestListener]],
+        unlisting: Callable[[IngestCredential, frozenset[IngestListener]], None],
     ) -> None:
         self._dir = directory
         self._dir.mkdir(parents=True, exist_ok=True)
         self._changed = changed
         self._removed = removed
+        self._listing = listing
+        self._unlisting = unlisting
 
     def get(self, name: str) -> IngestCredential | None:
         """The credential named *name*, or None when there is none."""
@@ -147,18 +166,23 @@ class IngestCredentialRegistry:
         *,
         new: bool = False,
         current: IngestCredential | None = None,
-    ) -> None:
-        """Create or replace *credential*.
+    ) -> frozenset[IngestListener]:
+        """Create or replace *credential*, closing the listeners it adds first.
 
         Args:
             credential: The credential to store.
             new: Store it only where no credential has its id.
             current: Store it only where the stored credential is still this one.
 
+        Returns:
+            The listeners that needed no token until this write.
+
         Raises:
             CredentialIdTakenError: Another org owns a credential with this id.
-            CredentialChangedError: ``new`` and one is stored, or the stored one is
-                not ``current``.
+            CredentialChangedError: ``new`` and one is stored, the stored one is not
+                ``current``, or it moved while the list was being written.
+            ListenersNotStoredError: It takes the credential off a listener the list
+                could not be shown to hold. Nothing is written.
         """
         _checked_condition(new=new, current=current)
         held = self.get(credential.name)
@@ -166,28 +190,80 @@ class IngestCredentialRegistry:
             raise CredentialIdTakenError(_ID_TAKEN.format(name=credential.name))
         if (new and held is not None) or (current is not None and held != current):
             raise CredentialChangedError(f"Ingest credential '{credential.name}' changed")
-        yaml_dump(credential.model_dump(mode="json", exclude={"name"}), self._path(credential))
+        if held is not None:
+            self._unlisting(held, frozenset(held.listeners) - frozenset(credential.listeners))
+        record = credential.model_dump(mode="json", exclude={"name"})
+        added = frozenset(credential.listeners) - frozenset(held.listeners if held else ())
+        # Written out first, so a disk that refuses the record closes nothing. It takes its
+        # place after the list is stored, so a crash between the two leaves listeners closed.
+        with yaml_staged(record, self._path(credential)) as place:
+            closed = self._listing(credential, added)
+            self._require_unmoved(credential.name, held)
+            place()
         self._changed(credential.org)
+        return closed
 
-    def delete(self, name: str, *, current: IngestCredential | None = None) -> None:
+    def delete(
+        self,
+        name: str,
+        *,
+        current: IngestCredential | None = None,
+        hold: bool = True,
+        revoke: Callable[[], None] | None = None,
+    ) -> None:
         """Remove the credential named *name*.
 
         Args:
             name: The credential id.
             current: Remove it only where the stored credential is still this one.
+            hold: Close its listeners first. False where the caller has, or where its
+                token was never handed out.
+            revoke: Called once the listeners are closed, before the record goes. What
+                it raises leaves the record in place.
 
         Raises:
             KeyError: No credential has that id.
-            CredentialChangedError: The stored credential is not ``current``.
+            CredentialChangedError: The stored credential is not ``current``, or it
+                moved while the list was being written.
+            ListenersNotStoredError: The list could not be shown to hold its listeners.
+                Nothing is removed.
+            RevokedCredentialChangedError: It moved while ``revoke`` ran, and is kept.
+            CredentialGoneError: Another write removed it while this one was deleting it.
+            CredentialNotRemovedError: The disk kept the record.
         """
         held = self.get(name)
         if held is None:
             raise KeyError(name)
         if current is not None and held != current:
             raise CredentialChangedError(f"Ingest credential '{name}' changed")
-        self._path(held).unlink()
+        if hold:
+            self._unlisting(held, frozenset(held.listeners))
+            self._require_unmoved(name, held)
+        if revoke is not None:
+            revoke()
+            # Another replica may have written it while the secrets calls ran.
+            now = self.get(name)
+            if now is None:
+                raise CredentialGoneError(name)
+            if now != held:
+                raise RevokedCredentialChangedError(f"Ingest credential '{name}' changed")
+        try:
+            self._path(held).unlink()
+        except FileNotFoundError as exc:
+            raise CredentialGoneError(name) from exc
+        except OSError as exc:
+            raise CredentialNotRemovedError(f"Ingest credential '{name}' not removed") from exc
         self._changed(held.org)
         self._removed(held)
+
+    def _require_unmoved(self, name: str, held: IngestCredential | None) -> None:
+        """Refuse a write another replica's beat while this one waited on the closed list.
+
+        Raises:
+            CredentialChangedError: The stored credential is no longer *held*.
+        """
+        if self.get(name) != held:
+            raise CredentialChangedError(f"Ingest credential '{name}' changed")
 
     def _path(self, credential: IngestCredential) -> Path:
         return self._dir / f"{credential.name}.yaml"

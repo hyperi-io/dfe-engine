@@ -23,7 +23,11 @@ from typing import Any
 
 from scalo.logger import logger
 
-from dfe_engine.orgs.ingest_credentials import IngestCredential
+from dfe_engine.orgs.ingest_credentials import (
+    BEARER_LISTENERS,
+    IngestCredential,
+    IngestListener,
+)
 from dfe_engine.orgs.models import UNASSIGNED_ORG_ID, Org
 from dfe_engine.orgs.registry import OrgRegistry
 from dfe_engine.orgs.tenant_scope import org_tenant_ids
@@ -41,18 +45,21 @@ class Tenancy:
         orgs: Every registered org.
         credentials: Every ingest credential.
         home: Your org's name, None while none is named.
+        token_listeners: The listeners stored as needing a token.
     """
 
     orgs: tuple[Org, ...] = ()
     credentials: tuple[IngestCredential, ...] = ()
     home: str | None = None
+    token_listeners: frozenset[IngestListener] = frozenset()
 
     @classmethod
     def read(cls, registry: OrgRegistry) -> Tenancy:
-        """The registry's orgs, ingest credentials and your org, as they are now.
+        """The registry's orgs, ingest credentials, your org and closed listeners, as they are now.
 
         An unreadable your-org doc reads as none named, so the compile still runs and
-        a record naming no org lands under ``unassigned`` until the doc is replaced.
+        a record naming no org lands under ``unassigned`` until the doc is replaced. An
+        unreadable listener doc reads as every listener needing a token.
         """
         try:
             home = registry.home_name()
@@ -62,7 +69,20 @@ class Tenancy:
                 error=str(exc),
             )
             home = None
-        return cls(tuple(registry.list()), tuple(registry.ingest_credentials.list()), home)
+        try:
+            closed = registry.token_listeners.get()
+        except Exception as exc:  # whatever stops the read, no listener may open on it
+            logger.error(
+                "the closed ingest listeners cannot be read, every listener needs a token",
+                error=str(exc),
+            )
+            closed = frozenset(BEARER_LISTENERS)
+        return cls(
+            orgs=tuple(registry.list()),
+            credentials=tuple(registry.ingest_credentials.list()),
+            home=home,
+            token_listeners=closed,
+        )
 
     def default_tenant_id(self) -> str:
         """The ``_org_id`` a record naming no org takes: your org's first tenant id.

@@ -153,6 +153,8 @@ routes = [
   { old = "PUT /api/v1/ingest/compat", status = "unchanged" },
   { old = "GET /api/v1/ingest/compat-profiles", status = "unchanged" },
   { old = "GET /api/v1/ingest/compat-profiles/{profile}", status = "unchanged" },
+  { old = "GET /api/v1/ingest/listeners", status = "unchanged" },
+  { old = "POST /api/v1/ingest/listeners/{listener}/open", status = "unchanged" },
   { old = "GET /api/v1/ingest/rules", status = "unchanged" },
   { old = "POST /api/v1/ingest/rules/order", status = "unchanged" },
   { old = "GET /api/v1/kafka/topics", new = "GET /api/v1/deployment/topics", status = "moved" },
