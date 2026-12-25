@@ -58,6 +58,7 @@ from dfe_engine.hunts.daemon import run_loop
 from dfe_engine.hunts.delivery import MatchNotifier
 from dfe_engine.hunts.hunt_spec import HuntSpec
 from dfe_engine.hunts.lookups import refuse_tenant_lookups
+from dfe_engine.hunts.org_fence import require_rule_role
 from dfe_engine.hunts.runner import HuntFailures, HuntRunner
 from dfe_engine.hunts.schedule import restore_hash_offsets
 from dfe_engine.hunts.schedule_publish import publish_hunt_schedule, spec_sources
@@ -117,7 +118,8 @@ def _connect_coordinator(settings: DFESettings) -> tuple[Any, ChCoordinator]:
 
     A client from a failed attempt is closed before the error goes on, so a retry
     never leaves a pool behind. A lookup database holding a table that can carry an
-    org's rows stops the runner here, before it fires anything.
+    org's rows stops the runner here, before it fires anything. A user without the hunt
+    rule role fails the attempt too, which the caller waits out.
 
     Raises:
         LookupDatabaseError: A listed lookup database holds such a table.
@@ -127,6 +129,7 @@ def _connect_coordinator(settings: DFESettings) -> tuple[Any, ChCoordinator]:
         # The hostname is the pod name under k8s: stable per process, distinct per pod.
         coord = ChCoordinator(client, database=db, worker_id=socket.gethostname())
         coord.ensure_schema()
+        require_rule_role(client)
         refuse_tenant_lookups(client, settings.hunts.lookup_databases)
     except Exception:
         client.close()
