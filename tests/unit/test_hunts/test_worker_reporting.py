@@ -18,6 +18,8 @@ from types import SimpleNamespace
 from scalo.logger import logger
 
 from dfe_engine.hunts.hunt_spec import HuntSpec, HuntStatement
+from dfe_engine.hunts.org_fence import rule_settings
+from dfe_engine.hunts.rule_compiler import MATCHED
 from dfe_engine.hunts.runner_metrics import HuntRunnerMetrics
 from dfe_engine.hunts.worker import HuntWorker
 from dfe_engine.settings import DetectionGuardSettings
@@ -121,6 +123,35 @@ def test_a_worker_with_no_metrics_backend_still_runs_the_hunt():
     worker.run(SPEC, scheduled_start=600)
 
     assert coord.runs == [("brute-force", 600, 3)]
+
+
+class _CountingCh(_FakeCh):
+    """A client whose insert fills the cap, and which keeps what each count was sent with."""
+
+    def __init__(self) -> None:
+        super().__init__(written_rows=1)
+        self.counted: list[dict] = []
+
+    def query(self, sql: str, settings: dict) -> SimpleNamespace:
+        self.counted.append(settings)
+        return SimpleNamespace(column_names=[MATCHED], result_rows=[(1,)])
+
+
+def test_a_caps_count_is_read_only_and_held_to_the_hunts_orgs():
+    ch = _CountingCh()
+    capped = HuntStatement(
+        sql="INSERT INTO d.det SELECT * FROM d.src WHERE {window}",
+        count_sql="SELECT count() FROM d.src WHERE {window}",
+        rule_id="r1",
+        source=("d", "src"),
+        cap=1,
+    )
+    spec = SPEC.model_copy(update={"queries": [capped], "tenant_ids": ["acme"]})
+
+    HuntWorker(ch, _FakeCoordinator()).run(spec, scheduled_start=600)  # ty: ignore[invalid-argument-type]  # stand-ins carrying only the calls this path makes
+
+    [sent] = ch.counted
+    assert sent.items() >= (rule_settings(["acme"]) | {"readonly": "1"}).items()
 
 
 class _CostedCh(_FakeCh):

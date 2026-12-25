@@ -130,7 +130,7 @@ flowchart LR
 - A ClickHouse that is down or full never ends the process. Each tick that hits it is skipped until the next poll.
 - A failed fire keeps its watermark, so it stays due. It is retried after 30 seconds, doubling to 600.
 - A rule writes at most 1,000 matches a fire (`hunts.max_detections_per_run`), then one summary row with the true count.
-- With the API server down, a running pod keeps firing hunts. A pod that is starting waits for it.
+- With the API server down, a running pod keeps firing hunts. A pod that is starting waits for it, and for the ClickHouse user and role the engine's reconcile makes.
 
 ## Key metrics
 

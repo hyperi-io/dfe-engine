@@ -95,7 +95,7 @@ flowchart LR
 
 A group binding ties an RBAC group's ClickHouse user to one tier and at most one org. A tier is grants, a settings profile and a quota (`dfe_<tier>_role`, `_profile`, `_quota`). The tenant axis is one shared role plus a restrictive row policy on each `_org_id` table, reading the caller's `SQL_current_tenant_id`, which an org-tied user holds read-only, so a `SETTINGS` override in a query is rejected.
 
-The catalogue of tiers and service roles is data in dfe-schemas (`roles/clickhouse.yaml`), editable through the `ch_tiers` and `ch_service_roles` classes, and `ChRbacReconciler` renders it into idempotent DDL and runs it. The hunt runner connects as the `dfe_hunt_runner` service role, with grants and no quota (`src/dfe_engine/hunts/connect.py`), and the catalogue's `hunt_tier_*` tiers set per-query memory and time limits and an hourly quota for a group bound to one.
+The catalogue of tiers and service roles is data in dfe-schemas (`roles/clickhouse.yaml`). `ChRbacReconciler` renders it into idempotent DDL and runs it. The deploy repo's `ch_tiers` and `ch_service_roles` classes store and version documents, and no reconcile reads them. The hunt runner connects as the `dfe_hunt_runner` service role, with grants and no quota (`src/dfe_engine/hunts/connect.py`), and the catalogue's `hunt_tier_*` tiers set per-query memory and time limits and an hourly quota for a group bound to one.
 
 ## 5. ClickHouse Tenant Isolation
 
@@ -103,9 +103,9 @@ The catalogue of tiers and service roles is data in dfe-schemas (`roles/clickhou
 
 Every registered org gets a ClickHouse user for that org alone, and that user is what fences it in. The reconciler in `src/dfe_engine/governance/ch/` renders the whole model from the org registry and the tier catalogue. The role, setting and user names come from the dfe-schemas catalogue, not from engine code.
 
-- One shared tenant role. Every org-pinned user holds it and nothing else does.
+- One shared tenant role. Every org-pinned user holds it, and so does the role a hunt rule runs under ([below](#a-hunt-rule-runs-under-the-same-policies)). Nothing else does.
 - One RESTRICTIVE row policy per table with an `_org_id` column, on that role. Its predicate is `has(splitByChar(',', getSetting('<tenant setting>')), _org_id)`.
-- The tenant setting, pinned READONLY on each org user, listing that org's `_org_id` values. A `SETTINGS` clause in query text cannot override it: ClickHouse answers 452 (SETTING_CONSTRAINT_VIOLATION).
+- The tenant setting, pinned READONLY on each org user, listing that org's `_org_id` values. A `SETTINGS` clause in that user's query cannot override it: ClickHouse answers 452 (SETTING_CONSTRAINT_VIOLATION). The hunt runner's user has no pin, because each rule statement is sent with its own hunt's ids.
 
 A platform identity does not hold the tenant role, so no policy targets it and it reads every row. RESTRICTIVE-only is deliberate. A PERMISSIVE policy would flip the table to default-deny for everyone. A holder of the tenant role with no pinned setting makes `getSetting` throw, so a bad grant fails closed.
 
@@ -116,6 +116,18 @@ Adding an org adds one pinned user. The policy set does not change.
 Each reconcile replaces a pinned or group user's whole role set, so a group that loses `admin` loses `otel_reader` with it, and one that turns platform-wide loses the tenant role.
 
 It replaces each tier, service and tenant role's privileges with the ones configured as well, so a grant dropped from a tier is revoked. Where ClickHouse turns the list down, the role is cleared and given each entry it accepts.
+
+#### A Hunt Rule Runs Under The Same Policies
+
+A hunt's compiled statement names its orgs, and ClickHouse holds it to them as well. The statement runs under `dfe_hunt_rule_role` with `SQL_current_tenant_id` set to the hunt's tenant ids (`src/dfe_engine/hunts/org_fence.py`).
+
+- The role holds the tenant role and the runner's own grants, bar its database-wide `SELECT`. It may read a table only once that table has its tenant policy, so ClickHouse refuses a rule on an unfenced one.
+- A hunt's save fences the results table it names, because the runner reads past detections out of it under the role.
+- A rule's condition may hold no `SETTINGS` clause and may not name the tenant setting (`src/dfe_engine/hunts/rule_guard.py`). Every statement but the insert is also sent with `readonly=1`.
+- It is a non-default role of `dfe_hunt_runner`. The runner's bookkeeping keeps its default role and reads every org.
+- A rule's query check, `_json` path check, preview and on-demand run go out as `dfe_hunt_runner` the same way. The two checks skip a table with no policy yet. A caller who may read every org is the exception: that read runs as the engine, with no policy.
+- A hunt carrying a direct `query` is trusted SQL and does not run under the role.
+- The reconcile grants the role with tenant isolation on or off. A runner that starts first waits for it. One connecting as a user of your own needs `GRANT dfe_hunt_rule_role TO <user>` and `ALTER USER <user> DEFAULT ROLE ALL EXCEPT dfe_hunt_rule_role`.
 
 ## 5.2 Who Reads As Whom
 

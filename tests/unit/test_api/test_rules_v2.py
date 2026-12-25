@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
+from fastapi import Request
 from pydantic import ValidationError
 from scalo.api import ProblemError
 
@@ -16,6 +17,7 @@ from dfe_engine.api.v1.rulesV2 import (
     RuleV2RunRule,
     RuleV2Summary,
     SqlValidationRequest,
+    SqlValidationResponse,
     _associated_hunt_counts,
     _refuse_detection,
     _rule_from_write,
@@ -53,6 +55,18 @@ def _nobody() -> AuthContext:
     return cast(AuthContext, None)
 
 
+def _validate(sql: str) -> SqlValidationResponse:
+    """The check a caller who reads every org gets."""
+    auth = SimpleNamespace(enabled=False)
+    state = SimpleNamespace(settings=SimpleNamespace(auth=auth))
+    return validate_rule_sql(
+        SqlValidationRequest(sql=sql),
+        user=AuthContext(user_id="admin", roles=["admin"]),
+        settings=_settings(),
+        request=cast(Request, SimpleNamespace(app=SimpleNamespace(state=state))),
+    )
+
+
 def test_validate_fills_the_source_placeholder_with_the_landing_table():
     sql = "SELECT * FROM {{source}} WHERE severity = 'high'"
     deployment = cast(
@@ -67,7 +81,7 @@ def test_validate_fills_the_source_placeholder_with_the_landing_table():
         "SELECT * FROM dfe.main WHERE msg = '{{source}}'", _settings()
     )
 
-    result = validate_rule_sql(SqlValidationRequest(sql=sql), user=_nobody(), settings=_settings())
+    result = _validate(sql)
 
     assert result.valid is True
     assert result.errors == []
@@ -90,24 +104,21 @@ def test_a_source_placeholder_is_not_planned_against_the_landing_table(monkeypat
     monkeypatch.setattr(RuleCreationService, "_query_client", lambda _self: _ClickHouse())
     sql = "SELECT * FROM {{source}} WHERE test = 'test'"
 
-    checked = validate_rule_sql(SqlValidationRequest(sql=sql), user=_nobody(), settings=_settings())
+    checked = _validate(sql)
     rule, errors = _rule_from_write(
         _settings(),
         RuleV2CreateRequest(name="placeholder", user_sql=sql),
         rule_id="placeholder",
         display_name="Placeholder",
         description=None,
+        tenant_ids=None,
     )
 
     assert checked.valid is True
     assert errors == []
     assert rule.where_clause == "test = 'test'"
 
-    named = validate_rule_sql(
-        SqlValidationRequest(sql="SELECT * FROM dfe.main WHERE test = 'test'"),
-        user=_nobody(),
-        settings=_settings(),
-    )
+    named = _validate("SELECT * FROM dfe.main WHERE test = 'test'")
     assert named.valid is False
     [error] = named.errors
     assert error.message == (
@@ -134,6 +145,7 @@ def test_create_accepts_a_where_fragment_and_an_optional_description():
         rule_id="certutil",
         display_name="Certutil",
         description=body.description,
+        tenant_ids=None,
     )
     assert errors == []
     assert rule.where_clause == "process_name = 'certutil.exe'"
@@ -154,6 +166,7 @@ def test_create_accepts_a_cel_filter_without_sql():
         rule_id="high_value",
         display_name="High Value",
         description=None,
+        tenant_ids=None,
     )
     assert errors == []
     assert rule.cel_filter == 'severity == "critical"'
@@ -198,9 +211,14 @@ def test_create_refuses_a_full_query_and_the_removed_fields():
 def test_create_accepts_the_source_placeholder_validate_accepts():
     sql = "SELECT *\nFROM {{source}} WHERE severity = 'high'"
     body = RuleV2CreateRequest(name="high", user_sql=sql)
-    checked = validate_rule_sql(SqlValidationRequest(sql=sql), user=_nobody(), settings=_settings())
+    checked = _validate(sql)
     rule, errors = _rule_from_write(
-        _settings(), body, rule_id="high", display_name="High", description=None
+        _settings(),
+        body,
+        rule_id="high",
+        display_name="High",
+        description=None,
+        tenant_ids=None,
     )
 
     assert checked.valid is True
@@ -218,7 +236,12 @@ def test_user_sql_keeps_the_where_and_drops_the_table():
     )
     assert body.source_type == "raw"
     rule, errors = _rule_from_write(
-        _settings(), body, rule_id="high", display_name="High", description=None
+        _settings(),
+        body,
+        rule_id="high",
+        display_name="High",
+        description=None,
+        tenant_ids=None,
     )
     assert errors == []
     assert rule.where_clause == "severity = 'high'"
@@ -241,7 +264,12 @@ def test_hyperdx_user_sql_is_sanitized_to_the_where():
     )
     body = RuleV2CreateRequest(name="search", source_type="hyperdx", user_sql=rendered)
     rule, errors = _rule_from_write(
-        _settings(), body, rule_id="search", display_name="Search", description="From Search"
+        _settings(),
+        body,
+        rule_id="search",
+        display_name="Search",
+        description="From Search",
+        tenant_ids=None,
     )
     assert errors == []
     assert "login_failure" in rule.where_clause
@@ -292,6 +320,7 @@ def test_match_compiles_like_a_source_match():
         rule_id="certutil",
         display_name="Certutil",
         description=body.description,
+        tenant_ids=None,
     )
     assert errors == []
     assert rule.condition is not None
@@ -310,7 +339,12 @@ def test_match_compiles_like_a_source_match():
 def test_a_tautology_is_refused_before_save():
     body = RuleV2CreateRequest(name="all", where_clause="1 = 1")
     rule, errors = _rule_from_write(
-        _settings(), body, rule_id="all", display_name="All", description=None
+        _settings(),
+        body,
+        rule_id="all",
+        display_name="All",
+        description=None,
+        tenant_ids=None,
     )
     assert errors == []
     with pytest.raises(ProblemError, match="matches every event"):
@@ -556,13 +590,44 @@ def test_a_where_ending_in_a_line_comment_keeps_the_source_match(monkeypatch):
 
 
 def test_an_on_demand_run_is_held_to_the_callers_orgs(monkeypatch):
-    client = _ClickHouse()
-    monkeypatch.setattr(RuleCreationService, "_query_client", lambda self: client)
+    """Both statements go out as the hunt runner's user, under ClickHouse's org row policies."""
+    engine, runner = _ClickHouse(), _ClickHouse()
+    monkeypatch.setattr(RuleCreationService, "_query_client", lambda self: engine)
+    monkeypatch.setattr(RuleCreationService, "_rule_client", lambda self: runner)
 
-    result, _client = _run(client=client, tenant_ids=["acme"])
+    result, _client = _run(client=engine, tenant_ids=["acme"])
 
     assert result.sql_errors == []
-    assert all("'acme'" in sql for sql, _kwargs in client.ran)
+    assert engine.ran == []
+    ran = [(sql, sent["settings"]) for sql, sent in runner.ran]
+    assert ["'acme'" in sql for sql, _settings in ran] == [True, True]
+    assert {(sent["role"], sent["SQL_current_tenant_id"], sent["readonly"]) for _, sent in ran} == {
+        ("dfe_hunt_rule_role", "acme", 1)
+    }
+
+
+def test_an_on_demand_run_waits_for_the_hunt_runners_user(monkeypatch):
+    engine = _ClickHouse()
+    monkeypatch.setattr(RuleCreationService, "_query_client", lambda self: engine)
+    monkeypatch.setattr(RuleCreationService, "_rule_client", lambda self: None)
+
+    result, _client = _run(client=engine, tenant_ids=["acme"])
+
+    not_ready = "the hunt runner's ClickHouse user is not ready yet"
+    assert [error.message for error in result.sql_errors] == [f"The rule was not run: {not_ready}"]
+    assert not_ready in result.cost_estimate.warnings[0]
+    assert (result.results, engine.ran) == ([], [])
+
+
+def test_an_on_demand_run_over_every_org_runs_as_the_engine(monkeypatch):
+    engine, runner = _ClickHouse(), _ClickHouse()
+    monkeypatch.setattr(RuleCreationService, "_query_client", lambda self: engine)
+    monkeypatch.setattr(RuleCreationService, "_rule_client", lambda self: runner)
+
+    _run(client=engine, tenant_ids=None)
+
+    assert ["role" in sent["settings"] for _sql, sent in engine.ran] == [False, False]
+    assert runner.ran == []
 
 
 _DRIVER_ERROR = (

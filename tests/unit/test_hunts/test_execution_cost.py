@@ -55,6 +55,13 @@ def test_a_compiled_rule_is_estimated_over_the_preview_window():
     assert estimate.rows_in_window == 10
     assert client.queries[0][1] is not None
     assert client.queries[0][1]["readonly"] == 1
+    assert (
+        client.queries[0][1].items()
+        >= {
+            "role": "dfe_hunt_rule_role",
+            "SQL_current_tenant_id": "acme",
+        }.items()
+    )
     assert "'acme'" in client.queries[0][0]
 
 

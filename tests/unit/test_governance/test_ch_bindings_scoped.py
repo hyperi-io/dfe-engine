@@ -15,9 +15,10 @@ definitions do not declare grants nothing, so it unfences nothing either.
 from types import SimpleNamespace
 
 from dfe_engine.auth.roles import RoleConfig, RoleDefinition
+from dfe_engine.clickhouse.role_catalogue import TENANT_SETTING
 from dfe_engine.governance.ch.bindings import derive_group_bindings
 from dfe_engine.governance.ch.bootstrap import reconcile_from_stores
-from dfe_engine.governance.ch.models import TENANT_SETTING, group_user_name
+from dfe_engine.governance.ch.models import group_user_name
 from dfe_engine.settings import QueryViewSettings, SecretsSettings
 
 TENANT = RoleDefinition(description="a tenant's viewer", permissions=["query:execute"], scoped=True)
