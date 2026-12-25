@@ -79,6 +79,8 @@ class AccountNameCase(TypedDict):
     stored: list[Account]
 
 
+_JANE_DOE = make_account(scim_user_name="jane.doe", source_provider="scim", username="jane-doe")
+
 ACCOUNT_NAME_CASES: list[AccountNameCase] = [
     {"id": "an_account_name_is_itself", "identifier": "viewer", "stored": [], "expected": "viewer"},
     {
@@ -129,6 +131,36 @@ ACCOUNT_NAME_CASES: list[AccountNameCase] = [
         "expected": KAZ,
     },
     {"id": "an_unknown_email_names_nobody", "identifier": KAZ, "stored": [], "expected": KAZ},
+    {
+        "id": "emails_compare_with_ascii_case_folding",
+        "identifier": "\u212aaz@corp.com",
+        "stored": [make_account(email=KAZ, email_verified=True, username="kaz")],
+        "expected": "\u212aaz@corp.com",
+    },
+    {
+        "id": "a_scim_user_name",
+        "identifier": "Jane.Doe",
+        "stored": [_JANE_DOE],
+        "expected": "jane-doe",
+    },
+    {
+        "id": "a_scim_user_name_that_is_an_email",
+        "identifier": KAZ,
+        "stored": [make_account(scim_user_name=KAZ, source_provider="scim", username="kaz-corp")],
+        "expected": "kaz-corp",
+    },
+    {
+        "id": "a_stored_name_before_a_scim_user_name",
+        "identifier": "jane.doe",
+        "stored": [_JANE_DOE, make_account(username="jane.doe")],
+        "expected": "jane.doe",
+    },
+    {
+        "id": "two_scim_accounts_name_nobody",
+        "identifier": "jane.doe",
+        "stored": [_JANE_DOE, _JANE_DOE.model_copy(update={"username": "jane-doe-2"})],
+        "expected": "jane.doe",
+    },
 ]
 
 
@@ -142,6 +174,15 @@ class TestAccountName:
             account_store.put(account=account)
         provider = LocalAuthProvider(account_store, group_store)
         assert provider.account_name(case["identifier"]) == case["expected"]
+
+    @pytest.mark.parametrize("identifier", ["viewer", "jane.doe"])
+    def test_an_unreadable_account_file_leaves_a_name_as_it_is(
+        self, stores: tuple[AccountStore, GroupStore], identifier: str
+    ):
+        account_store, group_store = stores
+        (account_store._dir / "broken.yaml").write_text("{not: [yaml")
+        provider = LocalAuthProvider(account_store, group_store)
+        assert provider.account_name(identifier) == identifier
 
 
 # ---------------------------------------------------------------------------

@@ -23,7 +23,7 @@ Usage:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,7 +37,9 @@ from dfe_engine.core_resources.yaml_resource_type import (
     CORE_RESOURCE_MUTATION_MESSAGE,
     config_is_core,
 )
+from dfe_engine.gitcrud.commit_policy import CommitPolicyError
 from dfe_engine.gitcrud.routing import ReviewRouting, WriteOutcome, WritePosture
+from dfe_engine.gitops.repo import GitopsPathEscapeError
 from dfe_engine.source.alignment import MixedConnectorTypesError, require_one_type
 from dfe_engine.source.engine_registry import InvalidEngineError
 from dfe_engine.source.models import (
@@ -52,7 +54,7 @@ from dfe_engine.source.models import (
     engine_registry,
     source_from_write,
 )
-from dfe_engine.yaml_utils import yaml_dump
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS, yaml_dump
 
 if TYPE_CHECKING:
     from scalo.rules import RuleDiagnostic
@@ -64,6 +66,10 @@ if TYPE_CHECKING:
 
 _SOURCES_CLASS = "sources"
 
+# How many failed fields an unreadable source names, so one broken document can't flood a log line.
+_UNREADABLE_REASONS = 5
+_NOT_YAML = "the file is not a YAML mapping, so fix or remove it in the deploy repo"
+
 
 class SourceRegistryError(Exception):
     """Base exception for source registry errors."""
@@ -71,6 +77,33 @@ class SourceRegistryError(Exception):
 
 class SourceNotFoundError(SourceRegistryError):
     """Source not found in the registry."""
+
+
+class SourceUnreadableError(SourceRegistryError, ValueError):
+    """A stored source no longer parses, so it can be deleted or replaced and not used.
+
+    A ``ValueError`` like the pydantic error it replaces, so callers that skip a bad source still do.
+    """
+
+    def __init__(self, source: str, reason: str) -> None:
+        self.source = source
+        super().__init__(f"stored source {source!r} can't be read: {reason}")
+
+
+def _log_skipped(exc: SourceUnreadableError) -> None:
+    logger.warning("source skipped", source=exc.source, error=str(exc))
+
+
+def _parse_stored(name: str, stored: dict[str, Any]) -> Source:
+    """The stored document as a source, or :class:`SourceUnreadableError` saying why it isn't one."""
+    try:
+        return Source.model_validate(stored)
+    except ValidationError as exc:
+        reasons = (
+            ": ".join(part for part in (".".join(map(str, e["loc"])), e["msg"]) if part)
+            for e in exc.errors(include_input=False, include_url=False)[:_UNREADABLE_REASONS]
+        )
+        raise SourceUnreadableError(name, "; ".join(reasons)) from exc
 
 
 class SourceValidationError(SourceRegistryError):
@@ -391,15 +424,37 @@ class SourceRegistry:
         return self._names()
 
     def _get_raw(self, source_name: str) -> dict[str, Any] | None:
-        """Raw stored doc for a source, or None when absent."""
+        """Raw stored doc for a source, or None when absent.
+
+        Raises:
+            SourceUnreadableError: The file is not a YAML mapping.
+        """
         if self._crud is not None:
             from dfe_engine.gitcrud.engine import ResourceNotFoundError
 
             try:
-                return self._crud.get(_SOURCES_CLASS, source_name)
+                raw = self._crud.get(_SOURCES_CLASS, source_name)
             except ResourceNotFoundError:
                 return None
-        return self._require_store().get(source_name)
+            except CommitPolicyError, GitopsPathEscapeError:
+                raise  # a name gitcrud refuses, not a damaged file
+            except STORED_YAML_ERRORS as exc:
+                raise SourceUnreadableError(source_name, _NOT_YAML) from exc
+        else:
+            raw = self._require_store().get(source_name)
+        if raw is not None and not isinstance(raw, dict):
+            raise SourceUnreadableError(source_name, _NOT_YAML)
+        return raw
+
+    def _stored_sources(self) -> Iterator[tuple[str, Source]]:
+        """Every stored source that reads, by stored name. One that doesn't is logged and left out."""
+        for name in self._names():
+            try:
+                yield name, self.get_source(name)
+            except SourceNotFoundError:
+                continue
+            except SourceUnreadableError as exc:
+                _log_skipped(exc)
 
     @property
     def holds_writes_for_review(self) -> bool:
@@ -573,12 +628,13 @@ class SourceRegistry:
 
         Raises:
             SourceNotFoundError: Source not found.
+            SourceUnreadableError: The stored source no longer parses.
         """
         config_data = self._get_raw(source_name)
         if config_data is None:
             raise SourceNotFoundError(f"Source not found: {source_name!r}")
 
-        return Source.model_validate(config_data)
+        return _parse_stored(source_name, config_data)
 
     def core_source_names(self) -> list[str]:
         """Every stored engine-owned source, by name.
@@ -587,7 +643,14 @@ class SourceRegistry:
         source the model cannot parse -- a core one dropped there would be invisible
         to the seeder and still refused by the gates, so unreachable from both sides.
         """
-        return sorted(name for name in self._names() if self.is_core(name))
+        names = []
+        for name in self._names():
+            try:
+                if self.is_core(name):
+                    names.append(name)
+            except SourceUnreadableError as exc:
+                _log_skipped(exc)
+        return sorted(names)
 
     def is_core(self, source_name: str) -> bool:
         """Whether the STORED source is engine-owned, whatever an incoming body claims.
@@ -847,17 +910,7 @@ class SourceRegistry:
             List of source metadata dicts (source, display_name, state, updated_at).
         """
         results = []
-        for table in self._names():
-            config_data = self._get_raw(table)
-            if config_data is None:
-                continue
-
-            try:
-                source = Source.model_validate(config_data)
-            except Exception:
-                logger.warning(f"Failed to parse source {table!r}, skipping")
-                continue
-
+        for table, source in self._stored_sources():
             if enabled_only and not source.enabled:
                 continue
 
@@ -909,26 +962,22 @@ class SourceRegistry:
             List of Source models.
         """
         sources = []
-        for table in self._names():
-            config_data = self._get_raw(table)
-            if config_data is None:
-                continue
-            try:
-                source = Source.model_validate(config_data)
-                if states is not None:
-                    if source.state not in states:
-                        continue
-                elif enabled_only and not source.enabled:
+        for _, source in self._stored_sources():
+            if states is not None:
+                if source.state not in states:
                     continue
-                sources.append(source)
-            except Exception:
-                logger.warning(f"Failed to parse source {table!r}, skipping")
+            elif enabled_only and not source.enabled:
+                continue
+            sources.append(source)
 
         return sources
 
     def source_exists(self, source_name: str) -> bool:
         """Check if a source exists in the registry."""
-        return self._get_raw(source_name) is not None
+        try:
+            return self._get_raw(source_name) is not None
+        except SourceUnreadableError:
+            return True
 
     # -----------------------------------------------------------------
     # Ingest rules: the order and compatibility profiles the sources compile with
@@ -997,19 +1046,9 @@ class SourceRegistry:
             self._validate_instance_room(candidate)
 
         others: list[Source] = []
-        for table in self._names():
+        for table, existing in self._stored_sources():
             if table == source.source:
                 continue  # Same source (update)
-
-            config_data = self._get_raw(table)
-            if config_data is None:
-                continue
-
-            try:
-                existing = Source.model_validate(config_data)
-            except Exception:
-                logger.warning(f"Failed to parse source {table!r}, skipping its conflict check")
-                continue
             # Dormant counts as conflicting, because its schema is pre-positioned and it
             # may activate later. Only a disabled source releases its condition.
             if existing.state != "disabled":

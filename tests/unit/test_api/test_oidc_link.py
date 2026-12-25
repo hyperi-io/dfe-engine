@@ -17,7 +17,7 @@ from dfe_engine.auth.identity_links import LINK_TICKET_AUDIENCE
 from dfe_engine.auth.jit import JitProvisioner
 from dfe_engine.auth.oidc.rp import NormalizedIdentity
 from dfe_engine.auth.scim_mapping import SCIM_SOURCE_PROVIDER
-from tests.support.oidc import serve_provider
+from tests.support.oidc import ManyOidcRp, serve_provider
 
 _EMAIL = "kaz@example.test"
 _PASSWORD = "kaz-local-password-1"
@@ -161,37 +161,21 @@ class TestLink:
         assert client.get("/api/v1/auth/me", headers=bearer).status_code == 401
 
 
-class _ManyOidcRp(_VerifiedOidcRp):
-    """An RP stub that answers each provider's callback with the subject the test gives it."""
-
-    def __init__(self) -> None:
-        """Start with no provider signing anyone in."""
-        self.identities: dict[str, NormalizedIdentity] = {}
-
-    def has_provider(self, name: str) -> bool:
-        """Serve the providers the test has given an identity."""
-        return name in self.identities
-
-    async def handle_callback(self, provider: str, request: object) -> NormalizedIdentity:
-        """Answer with *provider*'s current identity."""
-        return self.identities[provider]
-
-
 class TestASecondSubjectFromOneProvider:
     @pytest.fixture
-    def rp(self, app: FastAPI, client: TestClient) -> _ManyOidcRp:
+    def rp(self, app: FastAPI, client: TestClient) -> ManyOidcRp:
         """Serve ``stub`` and ``stub-2``, with ``stub``'s g1 linked to a group with a role."""
         for name in ("stub", "stub-2"):
             serve_provider(app, name)
         app.state.group_store.create(
             "stub-viewers", ["data_viewer"], source_provider="stub", source_id="g1"
         )
-        app.state.oidc_rp = _ManyOidcRp()
+        app.state.oidc_rp = ManyOidcRp()
         return app.state.oidc_rp
 
     @staticmethod
     def _sign_in(
-        *, client: TestClient, rp: _ManyOidcRp, subject: str, email: str = _EMAIL, via: str = "stub"
+        *, client: TestClient, rp: ManyOidcRp, subject: str, email: str = _EMAIL, via: str = "stub"
     ):
         """Run *via*'s real callback route as *subject* and return the answer."""
         rp.identities[via] = NormalizedIdentity(
@@ -209,7 +193,7 @@ class TestASecondSubjectFromOneProvider:
         return client.get("/api/v1/auth/accounts/me", headers=bearer).json()["username"]
 
     def test_it_gets_a_plain_401_and_no_account(
-        self, app: FastAPI, client: TestClient, rp: _ManyOidcRp
+        self, app: FastAPI, client: TestClient, rp: ManyOidcRp
     ):
         assert self._sign_in(client=client, rp=rp, subject="sub-1").status_code == 200
         before = app.state.account_store.list()
@@ -227,14 +211,14 @@ class TestASecondSubjectFromOneProvider:
         returning = self._sign_in(client=client, rp=rp, subject="sub-1")
         assert self._me(client=client, signed_in=returning) == "sub-1"
 
-    def test_another_provider_still_links(self, client: TestClient, rp: _ManyOidcRp):
+    def test_another_provider_still_links(self, client: TestClient, rp: ManyOidcRp):
         self._sign_in(client=client, rp=rp, subject="sub-1")
 
         linked = self._sign_in(client=client, rp=rp, subject="sub-2", via="stub-2")
 
         assert self._me(client=client, signed_in=linked) == "sub-1"
 
-    def test_a_password_does_not_link_it(self, app: FastAPI, client: TestClient, rp: _ManyOidcRp):
+    def test_a_password_does_not_link_it(self, app: FastAPI, client: TestClient, rp: ManyOidcRp):
         app.state.account_store.create("kaz", _PASSWORD, email=_EMAIL)
         tickets = [
             self._sign_in(client=client, rp=rp, subject=subject).json()["link_ticket"]
@@ -252,7 +236,7 @@ class TestASecondSubjectFromOneProvider:
         admin_headers: dict[str, str],
         app: FastAPI,
         client: TestClient,
-        rp: _ManyOidcRp,
+        rp: ManyOidcRp,
     ):
         app.state.group_store.create(
             "stub-2-viewers", ["data_viewer"], source_provider="stub-2", source_id="g1"
@@ -270,7 +254,7 @@ class TestASecondSubjectFromOneProvider:
         assert self._me(client=client, signed_in=linked) == "sub-1"
 
     def test_deleting_the_account_lets_the_new_subject_start_again(
-        self, admin_headers: dict[str, str], client: TestClient, rp: _ManyOidcRp
+        self, admin_headers: dict[str, str], client: TestClient, rp: ManyOidcRp
     ):
         self._sign_in(client=client, rp=rp, subject="old")
 
@@ -285,7 +269,7 @@ class TestASecondSubjectFromOneProvider:
         admin_headers: dict[str, str],
         app: FastAPI,
         client: TestClient,
-        rp: _ManyOidcRp,
+        rp: ManyOidcRp,
     ):
         self._sign_in(client=client, rp=rp, subject="old")
         app.state.account_store.update("old", email_verified=None)
@@ -315,7 +299,7 @@ class TestReplacingAnAppRegistration:
     }
 
     @pytest.fixture
-    def rp(self, app: FastAPI, client: TestClient, admin_headers: dict[str, str]) -> _ManyOidcRp:
+    def rp(self, app: FastAPI, client: TestClient, admin_headers: dict[str, str]) -> ManyOidcRp:
         """Everyone signed in through ``stub``: ivy an admin through its group, hal one by hand, sam from SCIM."""
         serve_provider(app)
         groups = app.state.group_store
@@ -324,7 +308,7 @@ class TestReplacingAnAppRegistration:
         self._bind(app, {SCIM_SOURCE_PROVIDER: "stub"})
         user = {"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"], "userName": "sam"}
         assert client.post("/api/v1/scim/v2/Users", json=user, headers=admin_headers).is_success
-        rp = _ManyOidcRp()
+        rp = ManyOidcRp()
         app.state.oidc_rp = rp
         for person in self.PEOPLE:
             assert self._sign_in(client, rp, person, via="stub")["username"] == person
@@ -348,7 +332,7 @@ class TestReplacingAnAppRegistration:
     def _sign_in(
         self,
         client: TestClient,
-        rp: _ManyOidcRp,
+        rp: ManyOidcRp,
         person: str,
         *,
         address: str = "",
@@ -407,7 +391,7 @@ class TestReplacingAnAppRegistration:
         admin_headers: dict[str, str],
         app: FastAPI,
         client: TestClient,
-        rp: _ManyOidcRp,
+        rp: ManyOidcRp,
     ):
         accounts = "/api/v1/auth/accounts"
         # 1. Clear old addresses. The leaver's belongs to a new hire, and so does the one mia had.
@@ -474,7 +458,7 @@ class TestReplacingAnAppRegistration:
             assert (hire["username"], hire["groups"]) == (subject, ["idp-staff"])
 
     def test_a_disabled_account_still_holds_its_address(
-        self, admin_headers: dict[str, str], app: FastAPI, client: TestClient, rp: _ManyOidcRp
+        self, admin_headers: dict[str, str], app: FastAPI, client: TestClient, rp: ManyOidcRp
     ):
         """Why an account is deleted, not disabled, when its address has a new owner."""
         assert self._add_provider(client, admin_headers) == 201
@@ -486,7 +470,7 @@ class TestReplacingAnAppRegistration:
         assert (held["status"], held["code"]) == (401, "account_disabled")
 
     def test_an_admin_of_the_old_provider_cannot_finish(
-        self, admin_headers: dict[str, str], app: FastAPI, client: TestClient, rp: _ManyOidcRp
+        self, admin_headers: dict[str, str], app: FastAPI, client: TestClient, rp: ManyOidcRp
     ):
         """Why a local admin runs the steps."""
         assert self._add_provider(client, admin_headers) == 201
@@ -498,7 +482,7 @@ class TestReplacingAnAppRegistration:
         assert self._switch_off(client, ivy) == 403
 
     def test_binding_the_old_name_to_the_new_one_turns_everyone_away(
-        self, admin_headers: dict[str, str], app: FastAPI, client: TestClient, rp: _ManyOidcRp
+        self, admin_headers: dict[str, str], app: FastAPI, client: TestClient, rp: ManyOidcRp
     ):
         assert self._add_provider(client, admin_headers) == 201
         app.state.oidc_rp = rp

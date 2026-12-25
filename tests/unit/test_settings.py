@@ -1136,6 +1136,13 @@ class TestListsAcrossLayers:
         assert load_settings().api.cors_origins == ["https://a.example", "https://b.example"]
 
 
+def test_the_hunt_timestamp_field_is_one_column_name():
+    assert HuntsSettings(checkpoint_timestamp_field="_timestamp").checkpoint_timestamp_field
+
+    with pytest.raises(ValidationError, match="is not a column name"):
+        HuntsSettings(checkpoint_timestamp_field="lower(host)")
+
+
 class TestLookupDatabases:
     """The shared reference databases a rule may look values up in: none unless listed."""
 
@@ -1423,6 +1430,15 @@ class TestGitopsMode:
             monkeypatch.setenv("DFE_ENGINE_GITOPS_CONVERGE_INTERVAL_SECONDS", env)
         overrides = _get_env_overrides().get("gitops", {})
         assert GitopsSettings(**overrides).converge_interval_seconds == seconds
+
+    def test_attach_retry_waits_come_from_the_environment(self, monkeypatch):
+        from dfe_engine.settings import GitopsSettings, _get_env_overrides
+
+        monkeypatch.setenv("DFE_ENGINE_GITOPS_ATTACH_RETRY_SECONDS", "2.5")
+        monkeypatch.setenv("DFE_ENGINE_GITOPS_ATTACH_RETRY_MAX_SECONDS", "90")
+        gitops = GitopsSettings(**_get_env_overrides()["gitops"])
+        assert gitops.attach_retry_seconds == 2.5
+        assert gitops.attach_retry_max_seconds == 90.0
 
     def test_converge_interval_refuses_zero(self):
         from dfe_engine.settings import GitopsSettings

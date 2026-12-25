@@ -25,6 +25,7 @@ from starlette.routing import BaseRoute
 from dfe_engine.api.middleware.access_log import route_template
 from dfe_engine.http_errors import failure_reference, referenced
 from dfe_engine.log_limit import LineLimit
+from dfe_engine.source.registry import SourceUnreadableError
 
 TOPICS_NOT_CREATED = "topics_not_created"
 
@@ -85,7 +86,7 @@ SERVICE_UNAVAILABLE_MESSAGE = "Backing service is unreachable, retry shortly"
 SECRETS_UNAVAILABLE_MESSAGE = (
     "The secrets backend refused the request, and the engine log has the reason"
 )
-GITOPS_UNAVAILABLE_MESSAGE = "The deploy repo is unreachable, retry after the Retry-After interval"
+GITOPS_UNAVAILABLE_MESSAGE = "The deploy repo is unreachable, retry in {seconds}s"
 
 
 def hide_backend_text(
@@ -285,6 +286,10 @@ def install_exception_handlers(app: FastAPI) -> None:
     async def deploy_repo_busy(_request: Request, exc: DeployRepoBusyError):
         return _answer(503, ErrorCode.DEPLOY_REPO_BUSY, str(exc), {"Retry-After": "1"})
 
+    @app.exception_handler(SourceUnreadableError)
+    async def source_unreadable(request: Request, exc: SourceUnreadableError):
+        return _answer(409, ErrorCode.CONFLICT, str(exc))
+
     # ``waking`` is true while a ClickHouse Cloud auto-wake is in flight, so the
     # console can say "warming up" and back off rather than report an outage.
     @app.exception_handler(ServiceUnavailable)
@@ -305,7 +310,7 @@ def install_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(GitopsUnavailableError)
     async def gitops_unavailable(request: Request, exc: GitopsUnavailableError):
         message = hide_backend_text(
-            GITOPS_UNAVAILABLE_MESSAGE,
+            GITOPS_UNAVAILABLE_MESSAGE.format(seconds=exc.retry_after_seconds),
             exc,
             event="deploy repo unavailable",
             route=route_template(request.scope),

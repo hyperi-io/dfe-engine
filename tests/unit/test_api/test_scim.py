@@ -21,7 +21,7 @@ import secrets
 
 import pytest
 
-from dfe_engine.auth.accounts import Account
+from dfe_engine.auth.accounts import Account, AccountStore
 from dfe_engine.auth.bootstrap import MIN_ADMIN_PASSWORD_LENGTH
 from dfe_engine.auth.breakglass import GROUP as RECOVERY_GROUP
 from dfe_engine.auth.breakglass import USERNAME as BREAKGLASS
@@ -67,7 +67,7 @@ class TestMapperRoundTrips:
         assert [m.value for m in present(user.groups)] == ["admins"]
 
         fields = scim_user_to_account_fields(user)
-        assert fields["username"] == "alice"
+        assert fields["scim_user_name"] == "alice"
         assert fields["enabled"] is False
         assert fields["external_id"] == "ext-42"
         assert fields["source_provider"] == "scim"
@@ -150,18 +150,23 @@ class TestScimUsers:
         assert account.external_id == "okta-1"
         assert account.source_provider == "scim"
 
-    def test_a_password_under_the_floor_is_refused(self, app, client, admin_headers):
+    def test_a_password_under_the_floor_is_treated_as_not_sent(
+        self, app, client, admin_headers, audit_events
+    ):
         short = secrets.token_urlsafe(16)[: MIN_ADMIN_PASSWORD_LENGTH - 1]
         resp = client.post(
             f"{BASE}/Users",
             json={"schemas": [USER_SCHEMA], "userName": "scim-short", "password": short},
             headers=admin_headers,
         )
-        assert resp.status_code == 400, resp.text
-        assert resp.json()["scimType"] == "invalidValue"
-        assert str(MIN_ADMIN_PASSWORD_LENGTH) in resp.json()["detail"]
-        assert short not in resp.text
-        assert app.state.account_store.get("scim-short") is None
+        assert resp.status_code == 201, resp.text
+        assert not app.state.account_store.verify_password("scim-short", short)
+        (warned,) = [e for e in audit_events if "password under the minimum" in e["event"]]
+        assert warned["account"] == "scim-short"
+        (created,) = [e for e in audit_events if e["event"] == "auth.account.created"]
+        assert created["target_user"] == "scim-short"
+        assert "not stored" in created["details"]["password"]
+        assert short not in f"{resp.text}{audit_events}"
 
     def test_a_password_at_the_floor_is_stored(self, app, client, admin_headers):
         at_floor = secrets.token_urlsafe(16)[:MIN_ADMIN_PASSWORD_LENGTH]
@@ -197,7 +202,36 @@ class TestScimUsers:
         assert resp.headers["content-type"].startswith("application/scim+json")
         assert replica.get("scim-racer").external_id == ""
 
-    @pytest.mark.parametrize("user_name", ["../evil", "with space", "a" * 129])
+    @pytest.mark.parametrize(
+        ("user_name", "stem", "hashed"),
+        [
+            ("Jane.Doe@Example.com", "jane-doe-example-com", False),
+            ("../evil", "evil", False),
+            ("jos\u00e9 o'neil#ext", "jos--o-neil-ext", False),
+            # A name with this ending reads as a soft-deleted account's.
+            ("jane-deleted", "jane-deleted", True),
+            ("viewer!", "viewer", True),
+        ],
+    )
+    def test_the_id_is_a_safe_name_beside_the_user_name(
+        self, app, client, admin_headers, user_name, stem, hashed
+    ):
+        body = {"schemas": [USER_SCHEMA], "userName": user_name}
+
+        resp = client.post(f"{BASE}/Users", json=body, headers=admin_headers)
+
+        assert resp.status_code == 201, resp.text
+        user_id = resp.json()["id"]
+        assert (user_id.rpartition("-")[0] if hashed else user_id) == stem
+        assert resp.json()["userName"] == user_name
+        assert app.state.account_store.get(user_id).scim_user_name == user_name
+        again = client.post(f"{BASE}/Users", json=body, headers=admin_headers)
+        assert (again.status_code, again.json()["scimType"]) == (409, "uniqueness")
+        query = {"filter": f'userName eq "{user_name}"'}
+        found = client.get(f"{BASE}/Users", params=query, headers=admin_headers).json()
+        assert [user["id"] for user in found["Resources"]] == [user_id]
+
+    @pytest.mark.parametrize("user_name", ["@@@", "a" * 129])
     def test_a_user_name_no_account_can_have_is_an_invalid_value(
         self, app, client, admin_headers, user_name
     ):
@@ -264,6 +298,195 @@ class TestScimUsers:
         assert retried.status_code == 201, retried.text
         account = healthy.get("scim-fault")
         assert (account.external_id, account.source_provider) == ("okta-7", "scim")
+
+    @pytest.mark.parametrize("active", [True, False])
+    def test_a_create_is_one_write(self, app, client, admin_headers, active):
+        """An engine that dies after it leaves the account as the IdP sent it, off when it said off."""
+        writes = []
+
+        class OneWrite(AccountStore):
+            def _write_new(self, path, account):
+                writes.append(account)
+                super()._write_new(path, account)
+
+            def _write(self, path, account):
+                writes.append(account)
+                super()._write(path, account)
+
+        app.state.account_store = OneWrite(app.state.account_store._dir)
+        emails = [{"type": "work", "value": "w@example.com"}]
+        body = {"schemas": [USER_SCHEMA], "userName": "once", "active": active}
+        body |= {"externalId": "e-1", "emails": emails}
+
+        resp = client.post(f"{BASE}/Users", json=body, headers=admin_headers)
+
+        assert resp.status_code == 201, resp.text
+        (account,) = writes
+        assert (account.enabled, bool(account.disabled_at)) == (active, not active)
+        assert (account.source_provider, account.external_id) == ("scim", "e-1")
+        assert (account.email, account.email_verified) == ("w@example.com", True)
+        assert app.state.account_store.get("once") == account
+
+    @pytest.mark.parametrize(
+        ("emails", "stored"),
+        [
+            pytest.param([{"type": "work", "value": "w@example.com"}], "w@example.com", id="work"),
+            pytest.param(
+                [{"type": "work", "value": "w@example.com"}, {"primary": True, "value": "p@x.com"}],
+                "p@x.com",
+                id="primary-first",
+            ),
+            pytest.param([{"type": "home", "value": "h@example.com"}], "", id="neither"),
+            pytest.param([], "", id="empty"),
+            pytest.param([{"type": "work", "value": "jane@corp.local"}], "", id="special-use"),
+        ],
+    )
+    @pytest.mark.parametrize("method", ["POST", "PUT"])
+    def test_the_primary_or_work_address_is_stored_vouched_for(
+        self, app, client, admin_headers, audit_events, method, emails, stored
+    ):
+        store = app.state.account_store
+        if method == "PUT":
+            store.create("mail", "", email="old@example.com", email_verified=True)
+        body = {"schemas": [USER_SCHEMA], "userName": "mail", "emails": emails}
+        path = "Users" if method == "POST" else "Users/mail"
+
+        resp = client.request(method, f"{BASE}/{path}", json=body, headers=admin_headers)
+
+        assert resp.is_success, resp.text
+        account = store.get("mail")
+        assert (account.email, account.email_verified) == (stored, True if stored else None)
+        unusable = [e for e in audit_events if "can't be stored" in e["event"]]
+        assert [e["account"] for e in unusable] == (["mail"] if "local" in str(emails) else [])
+
+    @pytest.mark.parametrize("emails", ["a@example.com", ["a@example.com"], [{"value": 1}]])
+    def test_emails_in_no_known_form_are_refused(self, app, client, admin_headers, emails):
+        body = {"schemas": [USER_SCHEMA], "userName": "mail", "emails": emails}
+        resp = client.post(f"{BASE}/Users", json=body, headers=admin_headers)
+        assert (resp.status_code, resp.json()["scimType"]) == (400, "invalidValue")
+        assert app.state.account_store.get("mail") is None
+
+    @pytest.mark.parametrize(
+        ("operation", "changed"),
+        [
+            ({"path": "userName", "value": "new@x.com"}, {"scim_user_name": "new@x.com"}),
+            ({"path": "externalId", "value": "e-2"}, {"external_id": "e-2"}),
+            ({"op": "remove", "path": "externalId"}, {"external_id": ""}),
+            ({"path": 'emails[type eq "work"].value', "value": "n@x.com"}, {"email": "n@x.com"}),
+            (
+                {"path": 'emails[type eq "work"]', "value": {"value": "n@x.com"}},
+                {"email": "n@x.com"},
+            ),
+            ({"path": "emails[primary eq true].value", "value": "n@x.com"}, {"email": "n@x.com"}),
+            (
+                {"path": "emails", "value": [{"type": "work", "value": "n@x.com"}]},
+                {"email": "n@x.com"},
+            ),
+            ({"op": "remove", "path": "emails"}, {"email": "", "email_verified": None}),
+            ({"path": 'emails[type eq "home"].value', "value": "h@x.com"}, {}),
+            ({"op": "add", "path": "emails", "value": [{"type": "home", "value": "h@x.com"}]}, {}),
+            (
+                {"value": {"userName": "n", 'emails[type eq "work"].value': "n@x.com"}},
+                {"scim_user_name": "n", "email": "n@x.com"},
+            ),
+            ({"path": USER_SCHEMA, "value": {"externalId": "e-2"}}, {"external_id": "e-2"}),
+            ({"value": {f"{USER_SCHEMA}:externalId": "e-2"}}, {"external_id": "e-2"}),
+        ],
+    )
+    def test_patch_stores_what_it_says_it_did(self, app, client, admin_headers, operation, changed):
+        before = self._mailed(app)
+
+        resp = _patch_leaver(client, admin_headers, operation)
+
+        assert resp.status_code == 200, resp.text
+        after = app.state.account_store.get("leaver")
+        stamped = {"updated_at": after.updated_at}
+        assert after == before.model_copy(update={**changed, **stamped})
+        assert (after.updated_at == before.updated_at) is (not changed)
+
+    @staticmethod
+    def _mailed(app) -> Account:
+        store = app.state.account_store
+        store.create("leaver", "", email="old@example.com", email_verified=True)
+        return store.update("leaver", external_id="e-1", source_provider="scim")
+
+    @pytest.mark.parametrize(
+        "operation",
+        [
+            {"path": "userName", "value": ""},
+            {"path": "userName", "value": 7},
+            {"path": "userName", "value": "jane\n"},
+            {"op": "remove", "path": "userName"},
+            {"path": "externalId", "value": ["e-2"]},
+            {"path": "emails", "value": "n@x.com"},
+            {"path": "emails.value", "value": "n@x.com"},
+            {"path": 'emails[value eq "old"]', "value": {"value": "n@x.com"}},
+        ],
+    )
+    def test_patch_refuses_an_identity_it_cannot_store(self, app, client, admin_headers, operation):
+        before = self._mailed(app)
+
+        resp = _patch_leaver(client, admin_headers, operation)
+
+        assert resp.status_code == 400, resp.text
+        assert app.state.account_store.get("leaver") == before
+
+        # A disable goes through without the changes that can't be made.
+        off = {"path": "active", "value": False}
+        for operations in ([off, operation], [operation, off]):
+            app.state.account_store.update("leaver", enabled=True)
+            resp = _patch_leaver(client, admin_headers, *operations)
+            assert resp.status_code == 200, resp.text
+            after = app.state.account_store.get("leaver")
+            kept = ("scim_user_name", "external_id", "email", "email_verified")
+            assert after.enabled is False
+            assert [getattr(after, k) for k in kept] == [getattr(before, k) for k in kept]
+
+    @pytest.mark.parametrize("method", ["PUT", "PATCH"])
+    @pytest.mark.parametrize("content", ["{not: [yaml", "enabled: maybe\n"])
+    def test_a_disable_gets_past_an_account_file_that_does_not_load(
+        self, app, client, admin_headers, audit_events, method, content
+    ):
+        store = app.state.account_store
+        self._mailed(app)
+        (store._dir / "broken.yaml").write_text(content)
+        emails = [{"type": "work", "value": "n@x.com"}]
+        body = {"schemas": [USER_SCHEMA], "userName": "leaver", "active": False, "emails": emails}
+        if method == "PATCH":
+            values = {"active": False, 'emails[type eq "work"].value': "n@x.com"}
+            operations = [{"op": "replace", "value": values}]
+            body = {"schemas": [PATCH_SCHEMA], "Operations": operations}
+
+        resp = client.request(method, f"{BASE}/Users/leaver", json=body, headers=admin_headers)
+
+        assert resp.status_code == 500, resp.text
+        assert store.get("leaver").enabled is False
+        (event,) = [e for e in audit_events if e["event"] == "auth.account.updated"]
+        assert event["details"] == {"via": "scim", "fields": ["enabled"], "enabled": False}
+
+    @pytest.mark.parametrize("method", ["PUT", "PATCH"])
+    def test_a_taken_user_name_is_refused_but_never_stops_a_disable(
+        self, app, client, admin_headers, method
+    ):
+        before = self._mailed(app)
+        for active in (True, False):
+            values = {"userName": "VIEWER", "active": active, "externalId": "e-1"}
+            body = {"schemas": [USER_SCHEMA], **values}
+            if method == "PATCH":
+                operations = [{"op": "replace", "value": values}]
+                body = {"schemas": [PATCH_SCHEMA], "Operations": operations}
+            resp = client.request(method, f"{BASE}/Users/leaver", json=body, headers=admin_headers)
+            assert resp.status_code == (409 if active else 200), resp.text
+            account = app.state.account_store.get("leaver")
+            assert (account.enabled, account.provisioned_name) == (active, before.username)
+
+    def test_the_link_to_an_account_file_with_an_unsafe_name_is_escaped(
+        self, app, client, admin_headers
+    ):
+        (app.state.account_store._dir / "jane doe#1.yaml").write_text("password_hash: '!'\n")
+        listed = client.get(f"{BASE}/Users", headers=admin_headers).json()["Resources"]
+        links = [u["meta"]["location"] for u in listed if u["id"] == "jane doe#1"]
+        assert [link.rpartition("/")[2] for link in links] == ["jane%20doe%231"]
 
     def test_get_user(self, client, admin_headers):
         client.post(

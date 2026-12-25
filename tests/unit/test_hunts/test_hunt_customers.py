@@ -82,8 +82,8 @@ class TestTheStatementIsHeldToTheResolvedTenantIds:
         )
 
         assert (
-            "WHERE {window} AND _org_id IN ('acme') AND {unseen} AND (\nprocess_name = 'certutil.exe'\n    )"
-            in statement.sql
+            f"WHERE {{window}} AND {statement.row}._org_id IN ('acme') AND {{unseen}} AND "
+            "(\nprocess_name = 'certutil.exe'\n    )" in statement.sql
         )
 
     def test_a_tenant_id_is_quoted_as_a_literal(self, rules_dir: Path):

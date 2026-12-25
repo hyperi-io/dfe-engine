@@ -81,6 +81,20 @@ def test_updating_a_hunt_to_a_non_table_source_is_refused_and_keeps_the_old_one(
     assert stored["global_source_table_name"] == "dfe.main"
 
 
+def test_a_hunt_with_a_timestamp_field_that_is_not_a_column_is_refused(client, admin_headers):
+    hunt = {
+        "name": "windows_hunt",
+        **_HUNT,
+        "global_source_table_name": "dfe.main",
+        "checkpoint_timestamp_field": "lower(host)",
+    }
+
+    created = client.post("/api/v1/hunts", json=hunt, headers=admin_headers)
+
+    assert created.status_code == 422, created.text
+    assert "'lower(host)' is not a column name" in created.json()["detail"]
+
+
 @pytest.mark.parametrize("method", ["post", "put"])
 def test_a_query_sent_to_the_hunt_api_is_never_written(client, admin_headers, api_settings, method):
     query = f"INSERT INTO FUNCTION {EXFIL} SELECT * FROM dfe.main WHERE {{window}}"

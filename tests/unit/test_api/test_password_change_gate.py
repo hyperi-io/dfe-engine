@@ -373,7 +373,8 @@ def test_a_floor_refusal_is_counted_by_route(api_settings):
 
     name = "api_password_floor_refusals_total"
     assert _sample(manager.metrics_text, name, {"route": "/accounts/reset-password"}) == 2
-    assert _sample(manager.metrics_text, name, {"route": "/scim/v2/Users"}) == 1
+    # A SCIM create goes ahead without the short password, so it is no refusal.
+    assert _sample(manager.metrics_text, name, {"route": "/scim/v2/Users"}) is None
     assert short not in manager.metrics_text
 
 

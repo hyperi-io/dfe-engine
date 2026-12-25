@@ -19,14 +19,20 @@ What the capped SQL does on a server is proven against real ClickHouse in
 from pathlib import Path
 
 import pytest
+import yaml
 from common.hunt_files import resolved_customers
 from scalo.logger import logger
 
+from dfe_engine.hunts.hunt_output import row_alias
 from dfe_engine.hunts.rule_compiler import NIL_UUID, compile_hunt_queries, detection_cap
 from dfe_engine.hunts.rule_model import Rule
 from dfe_engine.hunts.rule_registry import RuleRegistry
 from dfe_engine.settings import MAX_DETECTIONS_PER_RUN
 from tests.support.caller_conditions import REFUSED
+from tests.support.hunt_sql import matched_rows
+
+# The engine's own conditions in every compiled read, in order.
+HELD = ("{window}", "._org_id IN ('acme')", "{unseen}")
 
 
 def _save_rule(rules_dir: Path, **kwargs) -> None:
@@ -64,10 +70,11 @@ def test_one_rule_becomes_one_windowed_insert(tmp_path: Path):
     assert len(sql) == 1
     statement = sql[0]
     assert statement.startswith("INSERT INTO `dfe`.`detection`")
-    assert "FROM `dfe`.`main`" in statement
+    row = row_alias("process_name = 'certutil.exe'")
+    assert f"FROM `dfe`.`main` AS {row}\n" in statement
     assert (
-        "WHERE {window} AND _org_id IN ('acme') AND {unseen} AND (\nprocess_name = 'certutil.exe'\n    )"
-        in statement
+        f"WHERE {{window}} AND {row}._org_id IN ('acme') AND {{unseen}} AND "
+        "(\nprocess_name = 'certutil.exe'\n    )" in statement
     )
     assert "'certutil' AS rule_id" in statement
     assert "'Certutil Abuse' AS rule_name" in statement
@@ -137,15 +144,13 @@ def test_the_rule_runs_in_a_subquery_where_no_label_is_in_scope(tmp_path: Path):
     outer, _, inner = statement.sql.partition("\nFROM (\n")
     assert "'high' AS severity" in outer
     assert "_uuid AS matched_uuid" in outer
-    assert inner == (
-        "    SELECT _timestamp_load, _timestamp, _org_id, _uuid, _json\n"
-        "    FROM `acme`.`aws-guardduty`\n"
-        "    WHERE {window} AND _org_id IN ('acme') AND {unseen} AND (\n"
-        "severity >= 7\n"
-        "    )\n"
-        ")\n"
-        "LIMIT 1000"
+    matched = matched_rows(
+        "`acme`.`aws-guardduty`",
+        ("_timestamp_load", "_timestamp", "_org_id", "_uuid", "_json"),
+        HELD,
+        "severity >= 7",
     )
+    assert inner == f"{matched}\nLIMIT 1000"
 
 
 def test_a_rule_ending_in_a_line_comment_keeps_its_closing_bracket(tmp_path: Path):
@@ -158,8 +163,8 @@ def test_a_rule_ending_in_a_line_comment_keeps_its_closing_bracket(tmp_path: Pat
     )
 
     # The comment runs to the end of its line, so the bracket closing the rule starts the next.
-    assert "AND (\nseverity >= 7 -- reviewed\n    )\n)" in statement.sql
-    assert "AND (\nseverity >= 7 -- reviewed\n    )\n)" in statement.count_sql
+    assert "AND (\nseverity >= 7 -- reviewed\n    )\n    )\n)" in statement.sql
+    assert "AND (\nseverity >= 7 -- reviewed\n    )\n    )\n)" in statement.count_sql
 
 
 def test_each_rule_gets_its_own_statement(tmp_path: Path):
@@ -263,12 +268,12 @@ def test_a_rule_with_only_sql_is_put_through_the_rewriter(tmp_path: Path):
     [
         pytest.param(
             "ServiceName = 'dfe-loader' AND {timestamp_condition}",
-            "WHERE {window} AND _org_id IN ('acme') AND {unseen} AND (\nServiceName = 'dfe-loader'\n    )",
+            "ServiceName = 'dfe-loader'",
             id="trailing",
         ),
         pytest.param(
             "{timestamp_condition} AND (action = 'delete')",
-            "WHERE {window} AND _org_id IN ('acme') AND {unseen} AND (\n(action = 'delete')\n    )",
+            "(action = 'delete')",
             id="leading-sigma",
         ),
     ],
@@ -284,6 +289,23 @@ def test_a_stored_time_placeholder_leaves_only_the_window(tmp_path: Path, stored
     )
     assert compiled in sql[0]
     assert "{timestamp_condition}" not in sql[0]
+
+
+@pytest.mark.parametrize("field", ["where_clause", "name", "severity"])
+@pytest.mark.parametrize("placeholder", ["{window}", "{unseen}"])
+def test_a_rule_holding_a_placeholder_the_worker_fills_in_is_refused(
+    tmp_path: Path, field, placeholder
+):
+    rule = {"rule_id": "ph", "name": "Held", "where_clause": "host = 'web'", "severity": "low"}
+    path = tmp_path / "ph.yaml"
+    path.write_text(yaml.safe_dump(rule | {field: f"host = '{placeholder}'"}), encoding="utf-8")
+    hunt = {**resolved_customers("acme"), "rules": ["ph"], "global_source_table_name": "dfe.main"}
+
+    assert compile_hunt_queries(hunt, "h", rules_dir=tmp_path, default_target="dfe.detection") == []
+
+
+def test_a_rule_compiles_to_the_same_statement_every_time(tmp_path: Path):
+    assert _flood_hunt(tmp_path) == _flood_hunt(tmp_path)
 
 
 def test_a_hunt_with_no_rules_compiles_to_nothing(tmp_path: Path):
@@ -483,7 +505,8 @@ def test_every_compiled_rule_is_capped_at_the_shipped_default(tmp_path: Path):
     assert statement.rule_id == "flood"
     # The LIMIT closes the statement, after the subquery the rule runs in.
     assert statement.sql.endswith(
-        "WHERE {window} AND _org_id IN ('acme') AND {unseen} AND (\n_json.kind = 'flood'\n    )\n)\nLIMIT 1000"
+        f"WHERE {{window}} AND {statement.row}._org_id IN ('acme') AND {{unseen}} AND "
+        "(\n_json.kind = 'flood'\n    )\n    )\n)\nLIMIT 1000"
     )
 
 
@@ -501,20 +524,19 @@ def test_a_cap_that_would_write_nothing_is_refused(tmp_path: Path, cap: int):
 
 
 def test_the_count_reads_the_same_window_and_rule_without_a_limit(tmp_path: Path):
-    count = _flood_hunt(tmp_path).count_sql
+    statement = _flood_hunt(tmp_path)
+    count = statement.count_sql
 
     assert "LIMIT" not in count
     # The count's own aliases sit outside the subquery the rule runs in, so none can
     # shadow a source column the rule reads.
     outer, _, inner = count.partition("\nFROM (\n")
     assert "count() AS dfe_matched" in outer
-    assert inner == (
-        "    SELECT _timestamp_load, _timestamp, _org_id\n"
-        "    FROM `acme`.`main`\n"
-        "    WHERE {window} AND _org_id IN ('acme') AND {unseen} AND (\n"
-        "_json.kind = 'flood'\n"
-        "    )\n"
-        ")"
+    assert inner == matched_rows(
+        "`acme`.`main`",
+        ("_timestamp_load", "_timestamp", "_org_id"),
+        HELD,
+        "_json.kind = 'flood'",
     )
 
 

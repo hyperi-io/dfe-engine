@@ -126,10 +126,10 @@ class TestHuntsLandWhereTheRunnerLooks:
         assert spec.interval_seconds == 300
         assert spec.target_table == "dfe.detection"
         assert len(spec.queries) == 1
-        sql = spec.queries[0].sql
+        sql, row = spec.queries[0].sql, spec.queries[0].row
         # The window, the org filter, the dedupe and the rule are each their own conjunct.
         assert "WHERE {window} AND " in sql
-        assert " AND _org_id IN ('acme') AND " in sql
+        assert f" AND {row}._org_id IN ('acme') AND " in sql
         assert " AND {unseen} AND " in sql
         assert "AND (\nprocess_name = 'certutil.exe'\n    )" in sql
 
@@ -261,9 +261,9 @@ class TestCommitMessages:
         hunts.delete("windows_hunt", created_by="kaz")
         assert _head_message(crud).startswith("hunt(windows_hunt): delete")
 
-    def test_a_rule_commits_under_the_same_type(self, rules, crud):
+    def test_a_rule_commits_under_its_own_type(self, rules, crud):
         rules.save(RULE, created_by="kaz")
-        assert _head_message(crud).startswith("hunt(certutil): create")
+        assert _head_message(crud).startswith("rule(certutil): create")
 
 
 class TestWritePosture:

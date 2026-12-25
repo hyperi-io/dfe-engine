@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 import pytest
 from common.hunt_files import plant_hunt
 from dulwich import graph, porcelain
+from scalo.secrets import SecretsError
 
 from dfe_engine import yaml_utils
 from dfe_engine.api.deps import _registries, get_hunt_config_registry, get_rule_registry
@@ -29,7 +30,8 @@ from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitcrud.forge import ForgeError, PullRequest
 from dfe_engine.gitcrud.log import read_log
 from dfe_engine.gitops import repo as repo_module
-from dfe_engine.gitops.repo import GitopsRepo
+from dfe_engine.gitops.repo import GitopsRepo, GitopsUnavailableError
+from dfe_engine.hunts.alert import AlertDestination, AlertDestinationRegistry
 from dfe_engine.hunts.deploy_repo import DeployRepoStore
 from dfe_engine.hunts.hunt_config_registry import HuntConfigRegistry
 from dfe_engine.hunts.rule_model import Rule
@@ -62,6 +64,16 @@ class _RecordingForge:
             raise ForgeError(f"A pull request already exists for acme:{head}.", status=422)
         self.calls.append({"head": head, "base": base, "title": title, "body": body})
         return PullRequest(number=11, url=self._url, branch=head)
+
+
+def _left_behind(events: list[dict]) -> list[list[str]]:
+    """The destinations each hunt delete's audit event reports it left behind."""
+    return [
+        sorted(left)
+        for event in events
+        if event.get("resource_type") == "hunt" and event.get("change") == "deleted"
+        if (left := (event.get("details") or {}).get("destinations_left"))
+    ]
 
 
 def _store(crud, cls_name, *, environment, mode, forge=None) -> DeployRepoStore:
@@ -154,22 +166,27 @@ class TestProductionTeamWritesReportReview:
         assert not (deploy_repo.repo_path / "config" / "hunts" / "windows_hunt.yaml").exists()
 
     @pytest.mark.parametrize(
-        ("route", "body", "stored"),
+        ("route", "body", "stored", "kind"),
         [
             pytest.param(
                 "/api/v1/hunts",
                 {"name": "windows_hunt", **_HUNT},
                 "config/hunts/windows_hunt.yaml",
+                "hunt",
                 id="hunt",
             ),
             pytest.param(
-                "/api/v1/rules", _rule_payload("unused"), "config/rules/unused.yaml", id="rule"
+                "/api/v1/rules",
+                _rule_payload("unused"),
+                "config/rules/unused.yaml",
+                "rule",
+                id="rule",
             ),
         ],
     )
     @pytest.mark.parametrize("team", [False, True], ids=["dev_solo", "production_team"])
     def test_a_delete_through_the_api_is_a_governed_commit(
-        self, client, admin_headers, deploy_repo, route, body, stored, team
+        self, client, admin_headers, deploy_repo, route, body, stored, kind, team
     ):
         """Dev commits the delete to main under the standard, production+team to a review branch."""
         if route.endswith("/hunts"):
@@ -189,10 +206,11 @@ class TestProductionTeamWritesReportReview:
             assert resp.headers["X-DFE-Review-Required"] == "true"
             assert resp.headers["X-DFE-PR-Url"] == "http://forge/pr/43"
             assert deploy_repo.head_revision() == main_before
+            assert forge.calls[0]["title"] == f"{kind}({body['name']}): delete"
             return
         assert "X-DFE-Review-Required" not in resp.headers
         newest = read_log(deploy_repo, limit=1)[0][0]
-        assert (newest.ctype, newest.scope, newest.summary) == ("hunt", body["name"], "delete")
+        assert (newest.ctype, newest.scope, newest.summary) == (kind, body["name"], "delete")
         assert newest.conforming is True
 
     def test_a_rule_a_hunt_gives_by_its_name_alone_is_not_deleted(
@@ -241,14 +259,13 @@ class TestProductionTeamWritesReportReview:
         assert resp.status_code == 201, resp.text
         assert resp.headers["X-DFE-Review-Required"] == "true"
         assert resp.headers["X-DFE-PR-Url"] == "http://forge/pr/44"
+        assert forge.calls[0]["title"] == "rule(certutil): create"
         assert not (deploy_repo.repo_path / "config" / "rules" / "certutil.yaml").exists()
 
     def test_linking_an_alert_destination_to_a_hunt_says_review_required(
         self, client, admin_headers, deploy_repo
     ):
         """The link is a hunt write, so the hunt does not alert until it merges."""
-        from dfe_engine.hunts.alert import AlertDestinationRegistry
-
         # The shared app fixture configures no destinations dir, and the destination
         # store itself is not the subject here -- only the hunt write the link makes.
         _registries["alert_destinations"] = AlertDestinationRegistry()
@@ -272,6 +289,87 @@ class TestProductionTeamWritesReportReview:
         assert resp.status_code == 201, resp.text
         assert resp.headers["X-DFE-Review-Required"] == "true"
         assert resp.headers["X-DFE-PR-Url"] == "http://forge/pr/46"
+
+    @pytest.mark.parametrize("held", [True, False], ids=["held-for-review", "refused"])
+    def test_a_hunt_delete_that_has_not_landed_keeps_its_alert_destinations(
+        self, client, admin_headers, deploy_repo, monkeypatch, audit_events, held
+    ):
+        """The hunt still runs and alerts, and a removed destination's webhook is gone for good."""
+        destinations = AlertDestinationRegistry()
+        _registries["alert_destinations"] = destinations
+        for name in ("oncall", "shared"):
+            destinations.add(
+                AlertDestination(name=name, url="slack://token", hunt_name="windows_hunt")
+            )
+        hunt = {**_HUNT, "alerts": {"destinations": ["oncall", "shared"]}}
+        deploy_repo.put("hunts", "windows_hunt", hunt, "seed")
+        other = {**_HUNT, "alerts": {"destinations": ["shared"]}}
+        deploy_repo.put("hunts", "other_hunt", other, "seed")
+        _rebind(
+            deploy_repo,
+            environment="production" if held else "dev",
+            mode="team",
+            forge=_RecordingForge(),
+        )
+        if not held:
+
+            def refuse(*_args, **_kwargs):
+                raise GitopsUnavailableError("the deploy repo can't be reached")
+
+            monkeypatch.setattr(HuntConfigRegistry, "delete", refuse)
+
+        resp = client.delete("/api/v1/hunts/windows_hunt", headers=admin_headers)
+
+        assert resp.status_code == (204 if held else 503), resp.text
+        assert destinations.resolve("oncall") == "slack://token"
+        assert destinations.get("oncall").hunt_name == "windows_hunt"
+        assert destinations.get("shared").hunt_name == (None if held else "windows_hunt")
+        assert _left_behind(audit_events) == ([["oncall"]] if held else [])
+
+    @pytest.mark.parametrize(
+        ("fault", "other", "left"),
+        [
+            pytest.param(SecretsError, None, ["b"], id="backend-refuses-one"),
+            pytest.param(OSError, None, ["b"], id="disk-refuses-one"),
+            pytest.param("list", None, ["a", "b", "c"], id="cannot-list"),
+            pytest.param(None, b"alerts: [\n", ["a", "b", "c"], id="other-hunt-unparsable"),
+            pytest.param(None, b"- a\n", ["a", "b", "c"], id="other-hunt-a-list"),
+            pytest.param(None, b"just text\n", ["a", "b", "c"], id="other-hunt-a-string"),
+            pytest.param(None, b"a: \xff\xfe\n", ["a", "b", "c"], id="other-hunt-not-utf8"),
+            pytest.param(None, b"a: 2026-13-45\n", ["a", "b", "c"], id="other-hunt-bad-date"),
+            pytest.param(None, b"a: !!int x\n", ["a", "b", "c"], id="other-hunt-bad-int"),
+        ],
+    )
+    def test_a_clean_up_that_fails_does_not_fail_the_delete(
+        self, client, admin_headers, deploy_repo, audit_events, fault, other, left
+    ):
+        class Faulty(AlertDestinationRegistry):
+            def list(self):
+                if fault == "list":
+                    raise SecretsError("the secrets backend can't be reached")
+                return super().list()
+
+            def remove(self, name):
+                if name == "b" and isinstance(fault, type):
+                    raise fault("refused")
+                return super().remove(name)
+
+        destinations = Faulty()
+        _registries["alert_destinations"] = destinations
+        for name in ("a", "b", "c"):
+            destinations.add(AlertDestination(name=name, url="slack://t", hunt_name="gone"))
+        deploy_repo.put(
+            "hunts", "gone", {**_HUNT, "alerts": {"destinations": ["a", "b", "c"]}}, "x"
+        )
+        if other is not None:
+            (deploy_repo.repo_path / "config" / "hunts" / "other.yaml").write_bytes(other)
+        _rebind(deploy_repo, environment="dev", mode="team", forge=_RecordingForge())
+
+        resp = client.delete("/api/v1/hunts/gone", headers=admin_headers)
+
+        assert resp.status_code == 204, resp.text
+        assert sorted(d.name for d in AlertDestinationRegistry.list(destinations)) == left
+        assert _left_behind(audit_events) == ([left] if left else [])
 
     def test_no_forge_still_reports_review_rather_than_committing_to_main(
         self, client, admin_headers, deploy_repo

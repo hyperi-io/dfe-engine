@@ -5,7 +5,9 @@ import pytest
 from dfe_engine.hunts.hunt_output import (
     HuntResultSchema,
     hunt_detection_columns,
+    row_alias,
 )
+from dfe_engine.schema.schema_ddl import unsafe_ident_reason
 
 
 class TestHuntResultSchemaInit:
@@ -179,6 +181,14 @@ class TestSelectExpression:
             severity="low",
         )
         assert "'Analyst''s share C:\\\\Temp\\\\' AS rule_name" in expr
+
+
+@pytest.mark.parametrize("where", ["", "host = 'web'", "é = 1"])
+def test_no_column_the_engine_creates_can_take_the_row_alias(where):
+    alias = row_alias(where)
+
+    assert alias == row_alias(where) != row_alias(f"{where} ")
+    assert unsafe_ident_reason(alias.strip("`"))
 
 
 class TestBuildInsertSelect:

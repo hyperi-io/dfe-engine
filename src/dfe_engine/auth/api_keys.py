@@ -43,6 +43,7 @@ from dfe_engine.names import VALID_NAME
 from dfe_engine.yaml_utils import yaml_dump, yaml_load
 
 _KEY_KIND = "ak"
+KEY_PREFIX = f"dfe_{_KEY_KIND}"
 _SHORT_BYTES = 4  # 4 bytes -> 8 hex chars
 _LONG_BYTES = 32  # 32 bytes -> 64 hex chars, 256-bit secret
 

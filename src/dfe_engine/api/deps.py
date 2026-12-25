@@ -11,6 +11,7 @@ per-request via ``Depends()``.  Authentication checks four paths in order:
 """
 
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import nullcontext
 from datetime import timedelta
 from typing import TYPE_CHECKING, Annotated, Any, NamedTuple
 
@@ -35,7 +36,7 @@ from dfe_engine.auth import (
     authorize,
     recovery_tokens,
 )
-from dfe_engine.auth.api_keys import APIKeyStore
+from dfe_engine.auth.api_keys import KEY_PREFIX, APIKeyStore
 from dfe_engine.auth.audit import (
     audit_jit_failed,
     audit_login_denied,
@@ -194,6 +195,7 @@ def bootstrap_registries(
             settings,
             client=lambda: get_interactive_clickhouse_client(settings),
             rules_dir=rules.directory if rules is not None else settings.hunts.rules_dir,
+            reading=gitcrud.reading if gitcrud is not None else nullcontext,
         )
         _registries["hunt_schedule"] = schedule
         _registries["hunt_configs"] = HuntConfigRegistry(
@@ -743,12 +745,22 @@ def throttled(request: Request, wait: int) -> ProblemError:
     )
 
 
+def accept_connector_key(request: Request) -> None:
+    """FastAPI dependency for the SCIM routes: take an API key sent in ``Authorization``, where IdP connectors put it."""
+    sent = request.headers.get("Authorization", "").strip()
+    scheme, _, token = sent.partition(" ")
+    key = token.strip() if scheme.lower() == "bearer" else sent
+    if key.startswith(f"{KEY_PREFIX}_"):
+        request.state.connector_key = key
+
+
 async def get_current_user(request: Request) -> AuthContext:
     """Authenticate the request via one of four paths (checked in order).
 
     1. OIDC headers (X-Oidc-Subject) -- set by Envoy Gateway, trusted only
        when auth.trust_proxy_auth_headers is set (else ignored, fail closed)
-    2. API key (X-API-Key) -- machine-to-machine
+    2. API key (X-API-Key) -- machine-to-machine. The SCIM routes also take it in
+       Authorization (:func:`accept_connector_key`)
     3. JWT Bearer token -- standalone/Docker users
     4. Auth disabled -- dev/test root context
 
@@ -848,7 +860,7 @@ async def get_current_user(request: Request) -> AuthContext:
         )
 
     # -- Path 2: API key -----------------------------------------
-    api_key_header = request.headers.get("X-API-Key")
+    api_key_header = request.headers.get("X-API-Key") or getattr(request.state, "connector_key", "")
     if api_key_header:
         api_key_store: APIKeyStore = request.app.state.api_key_store
         key_meta, reason = api_key_store.verify_detailed(api_key_header)

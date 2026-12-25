@@ -41,7 +41,7 @@ class _FailsOnce:
 
 
 def _window_start(sql: str) -> int:
-    match = re.search(r"_timestamp_load >= toDateTime64\((\d+)", sql)
+    match = re.search(r"_timestamp_load` >= toDateTime64\((\d+)", sql)
     assert match, sql
     return int(match.group(1))
 

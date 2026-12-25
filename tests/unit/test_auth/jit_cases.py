@@ -8,7 +8,7 @@
 
 """Case tables for matching a first IdP login to an account, by email or provisioned identity."""
 
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 from dfe_engine.auth.accounts import Account
 from dfe_engine.auth.jit import (
@@ -346,10 +346,27 @@ class ScimIdentityCase(TypedDict):
     admitted: bool
     external_id: str
     subject: str
+    user_name: NotRequired[str]
     username: str
 
 
 SCIM_IDENTITY_CASES: list[ScimIdentityCase] = [
+    {
+        "id": "a_user_name_that_is_not_the_account_name",
+        "admitted": True,
+        "external_id": "jane",
+        "subject": "jane@corp.com",
+        "user_name": "jane@corp.com",
+        "username": "jane-corp-com",
+    },
+    {
+        "id": "the_account_name_beside_the_user_name",
+        "admitted": False,
+        "external_id": "jane",
+        "subject": "jane-corp-com",
+        "user_name": "jane@corp.com",
+        "username": "jane-corp-com",
+    },
     {
         "id": "the_user_name",
         "admitted": True,

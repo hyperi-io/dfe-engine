@@ -21,7 +21,7 @@ from sqlglot.tokens import TokenType
 from dfe_engine.clickhouse.errors import parse_code, unknown_identifier
 from dfe_engine.clickhouse.function_guard import tokenize
 from dfe_engine.hunts import rule_creation_service
-from dfe_engine.hunts.hunt_output import matching_rows, tenant_condition
+from dfe_engine.hunts.hunt_output import matching_rows
 from dfe_engine.hunts.rule_creation_service import RuleCreationService, unknown_field_error
 from dfe_engine.hunts.rule_guard import refuse_rule_condition
 from dfe_engine.sampling.clickhouse_reader import filter_predicate
@@ -105,7 +105,7 @@ def events_table(ch_client):
     database = f"dfe_rule_plan_{uuid.uuid4().hex[:8]}"
     ch_client.command(f"CREATE DATABASE `{database}`")
     ch_client.command(
-        f"CREATE TABLE `{database}`.`events` (host String, _json JSON) ENGINE = MergeTree ORDER BY host"
+        f"CREATE TABLE `{database}`.`events` (_org_id String, host String, _json JSON) ENGINE = MergeTree ORDER BY host"
     )
     yield database
     ch_client.command(f"DROP DATABASE IF EXISTS `{database}` SYNC")
@@ -140,7 +140,7 @@ def indexed_table(ch_client, events_table):
     """``indexed``, with a row and each type of skip index a source's table carries."""
     ch_client.command(
         f"CREATE TABLE `{events_table}`.`indexed` (host String, port UInt32, kind String, "
-        "msg String, _json JSON, "
+        "msg String, _org_id String, _json JSON, "
         "INDEX host_bloom host TYPE bloom_filter GRANULARITY 1, "
         "INDEX port_minmax port TYPE minmax GRANULARITY 1, "
         "INDEX kind_set kind TYPE set(0) GRANULARITY 1, "
@@ -157,7 +157,7 @@ def indexed_table(ch_client, events_table):
 def _plan_codes(ch_client, table, condition) -> tuple[int | None, int | None]:
     """ClickHouse's error code for a plan with every index, and for one without skip indexes."""
     codes = []
-    for settings in ({}, {"use_skip_indexes": 0}):
+    for settings in ({}, rule_creation_service._PLAN_SETTINGS):
         try:
             ch_client.command(
                 f"EXPLAIN PLAN SELECT 1 FROM {table} WHERE {condition}", settings=settings
@@ -346,9 +346,7 @@ def two_org_table(ch_client):
 
 def _orgs_and_tables(client, database: str, where: str) -> tuple[list[str], list[str]]:
     """The orgs of the rows a hunt held to ``own`` matches, and the tables ClickHouse reads."""
-    matched = matching_rows(
-        database, "main", ["_org_id"], where, "1", tenant_condition=tenant_condition(["own"])
-    )
+    matched = matching_rows(database, "main", ["_org_id"], where, "1", tenant_ids=["own"])
     orgs = client.query(f"SELECT _org_id FROM {matched}").result_rows
     tree = client.query(f"EXPLAIN QUERY TREE SELECT _org_id FROM {matched}").result_rows
     tables = re.findall(rf"table_name: {database}\.(\w+)", str(tree))

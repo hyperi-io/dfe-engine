@@ -32,6 +32,7 @@ from dfe_engine.clickhouse.function_guard import (
 )
 from dfe_engine.clickhouse.quoting import quote_identifier, quote_literal
 from dfe_engine.schema.schema_ddl import unsafe_ident_reason
+from dfe_engine.source.type_registry import MAX_COLUMN_TEXT_LENGTH
 
 # Standard JSON column name across all schema profiles. The canonical constant
 # lives at services.schema.json_promotion_service.JSON_COLUMN. Kept as a single
@@ -78,6 +79,7 @@ class RemapColumn(BaseModel):
     )
     type: str | None = Field(
         default=None,
+        max_length=MAX_COLUMN_TEXT_LENGTH,
         description="Optional ClickHouse type for the value (e.g. 'String', 'UInt32')",
     )
 

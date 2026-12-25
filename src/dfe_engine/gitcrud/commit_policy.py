@@ -24,13 +24,16 @@ from dfe_engine.settings import is_dev_posture
 
 # Gitops-operational commit types (NOT release fix/feat - an engine commit never
 # releases the deploy repo). See the standard.
-ALLOWED_TYPES = frozenset({"cfg", "hunt", "rbac", "action", "ops", "schema", "seed", "lifecycle"})
+ALLOWED_TYPES = frozenset(
+    {"cfg", "hunt", "rule", "rbac", "action", "ops", "schema", "seed", "lifecycle"}
+)
 
 # Map a resource CLASS prefix -> its commit type.
 _CLASS_TYPE = {
     "helmvars": "cfg",
     "governance": "rbac",  # rbac/actions/policies, action invokes override to "action"
-    "hunts": "hunt",
+    "hunt": "hunt",
+    "rule": "rule",
     "datamodel": "schema",
     "schema": "schema",
 }

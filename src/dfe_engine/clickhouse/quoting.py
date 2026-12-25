@@ -19,6 +19,8 @@ import re
 # A name a query may carry bare: one identifier, or a dotted path of them. Use fullmatch.
 BARE_REFERENCE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 
+_COLUMN_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
 # A source table takes its source's label as its name, and a label joins its words with '-'.
 _SOURCE_PART = r"[A-Za-z_][A-Za-z0-9_-]*"
 _SOURCE_NAME = re.compile(rf"{_SOURCE_PART}(?:\.{_SOURCE_PART})?")
@@ -94,6 +96,23 @@ def table_reference(reference: str) -> str:
         raise ValueError(f"not a table reference: {reference!r}")
     parts = [part.strip("`") for part in match.groups() if part is not None]
     return ".".join(quote_identifier(part) for part in parts)
+
+
+def plain_column_name(name: str) -> str:
+    """Return ``name`` when it is one column name in identifier characters.
+
+    For configuration text that names a column, such as a hunt's timestamp field.
+    Quote it through :func:`quote_identifier` wherever it is spliced.
+
+    Raises:
+        ValueError: If ``name`` is anything but one identifier.
+    """
+    if not _COLUMN_NAME.fullmatch(name):
+        raise ValueError(
+            f"{name!r} is not a column name: use letters, digits and '_', "
+            "and don't start with a digit"
+        )
+    return name
 
 
 def plain_table_name(reference: str) -> tuple[str, str]:
