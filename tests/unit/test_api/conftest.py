@@ -13,6 +13,8 @@ from fastapi.testclient import TestClient
 
 from dfe_engine.api.app import create_app
 from dfe_engine.api.deps import _registries
+from dfe_engine.governance.ch import reconciler
+from dfe_engine.hunts.rule_creation_service import RuleCreationService
 from dfe_engine.orgs.registry import OrgRegistry
 from dfe_engine.query.executor import ViewExecutor
 from dfe_engine.settings import (
@@ -31,6 +33,7 @@ from dfe_engine.settings import (
 from tests.support.accounts import admin_on_its_own_password, session_token
 from tests.support.core_sources import write_landing_definition
 from tests.support.reauth import waive_reauth
+from tests.support.results_tables import ResultsTables
 from tests.unit.test_query.view_fakes import OneViewCatalog, RecordingClient, view_definition
 
 # The admin password these fixtures inject, as a deployment's secret store would.
@@ -136,6 +139,15 @@ def rule_sources(client: TestClient) -> tuple[str, ...]:
 def certutil_rule(client: TestClient, api_settings: DFESettings) -> None:
     """Store the ``certutil`` rule file, which a hunt write refuses to name until it exists."""
     store_rule_file(Path(api_settings.hunts.rules_dir), "certutil")
+
+
+@pytest.fixture
+def results_tables(monkeypatch) -> ResultsTables:
+    """The ClickHouse every hunt and rule check reads, holding the core detection table."""
+    tables = ResultsTables()
+    monkeypatch.setattr(RuleCreationService, "_query_client", lambda _self: tables)
+    monkeypatch.setattr(reconciler, "fence_tables", tables.fence)
+    return tables
 
 
 @pytest.fixture

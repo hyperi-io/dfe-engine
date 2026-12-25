@@ -153,6 +153,60 @@ def test_propagate_generates_binding_and_hunt(client, app, admin_headers, tmp_pa
     assert got.json()["hunts"] == ["sigma_hunt_windows-audit"]
 
 
+@pytest.mark.parametrize("target", ["alerts", "dfe.alerts"])
+def test_a_new_hunts_results_table_is_fenced(
+    client, app, admin_headers, tmp_path, results_tables, target
+):
+    _wire_gitcrud(app, tmp_path)
+    _add_windows_source()
+    _seed_selected(client, admin_headers, tmp_path)
+    results_tables.hold("alerts")
+
+    resp = client.post(
+        "/api/v1/sigma/propagate", json={"hunt_target_table": target}, headers=admin_headers
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["report"]["hunts_touched"] == ["sigma_hunt_windows-audit"]
+    assert results_tables.fenced == [("dfe", "alerts")]
+
+
+def test_a_results_table_the_runner_cannot_write_to_stops_the_run(
+    client, app, admin_headers, tmp_path, results_tables
+):
+    _wire_gitcrud(app, tmp_path)
+    _add_windows_source()
+    _seed_selected(client, admin_headers, tmp_path)
+    results_tables.hold("alerts", columns=["rule_id"])
+
+    resp = client.post(
+        "/api/v1/sigma/propagate", json={"hunt_target_table": "alerts"}, headers=admin_headers
+    )
+
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["code"] == "invalid_target"
+    assert "dfe.alerts lacks the columns" in resp.json()["detail"]
+    assert results_tables.fenced == []
+    assert client.get("/api/v1/sigma/bindings", headers=admin_headers).json()["items"] == []
+
+
+def test_a_run_that_binds_no_hunt_leaves_the_results_table_alone(
+    client, app, admin_headers, tmp_path, results_tables
+):
+    _wire_gitcrud(app, tmp_path)
+    _add_windows_source()
+    _seed_selected(client, admin_headers, tmp_path)
+
+    resp = client.post(
+        "/api/v1/sigma/propagate",
+        json={"hunt_target_table": "absent", "create_hunts": False},
+        headers=admin_headers,
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert results_tables.fenced == []
+
+
 def test_propagate_poll_endpoint(client, app, admin_headers, tmp_path):
     _wire_gitcrud(app, tmp_path)
     _add_windows_source()

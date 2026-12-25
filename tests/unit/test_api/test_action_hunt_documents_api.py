@@ -159,6 +159,98 @@ def test_an_action_that_leaves_an_ordinary_condition_is_applied(
     assert crud.get("rules", "certutil")["where_clause"] == "process_name = 'notepad.exe'"
 
 
+_RETARGETS = [
+    pytest.param("global_target_table_name", "dfe.alerts", id="the hunt's"),
+    pytest.param(
+        "rules", [{"rule_name": "certutil", "target_table_name": "alerts"}], id="a rule's"
+    ),
+]
+
+
+@pytest.fixture
+def stored_rule(app, tmp_path) -> GitCrud:
+    """The deploy repo with the hunt and the rule it runs."""
+    crud = _wire(app, tmp_path)
+    crud.put("rules", "certutil", dict(_RULE), actor="admin")
+    return crud
+
+
+@pytest.mark.parametrize(("path", "value"), _RETARGETS)
+def test_an_action_fences_the_results_table_it_moves_a_hunt_to(
+    client, admin_headers, stored_rule, results_tables, path, value
+):
+    results_tables.hold("alerts")
+    _define(client, admin_headers, path, value)
+    invoke = "/api/v1/governance/actions/repoint/invoke"
+
+    previewed = client.post(invoke, params={"dry_run": True}, headers=admin_headers)
+    assert previewed.status_code == 200, previewed.text
+    assert results_tables.fenced == []
+
+    resp = client.post(invoke, headers=admin_headers)
+
+    assert resp.status_code == 200, resp.text
+    assert results_tables.fenced == [("dfe", "alerts")]
+
+
+@pytest.mark.parametrize(("path", "value"), _RETARGETS)
+def test_an_action_moving_a_hunt_to_a_table_the_runner_cannot_write_to_is_refused(
+    client, admin_headers, stored_rule, results_tables, path, value
+):
+    results_tables.hold("alerts", columns=["rule_id"])
+    _define(client, admin_headers, path, value)
+    action = client.get("/api/v1/governance/actions/repoint", headers=admin_headers).json()
+
+    validated = client.post(f"{ACTIONS}/validate", json=action, headers=admin_headers).json()
+    resp = client.post("/api/v1/governance/actions/repoint/invoke", headers=admin_headers)
+
+    assert any("dfe.alerts lacks the columns" in error for error in validated["errors"])
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["code"] == "invalid_target"
+    assert "dfe.alerts lacks the columns" in resp.json()["detail"]
+    assert results_tables.fenced == []
+    assert stored_rule.get("hunts", "windows_hunt") == _HUNT
+
+
+@pytest.mark.parametrize("rules", ["certutil", [3], [{"target_table_name": "alerts"}]])
+def test_validating_a_hunt_of_no_known_shape_reports_it(
+    client, admin_headers, stored_rule, results_tables, rules
+):
+    change = {"cls": "hunts", "name": "windows_hunt", "path": "rules", "value": rules}
+    action = {"name": "repoint", "changes": [change]}
+
+    resp = client.post(f"{ACTIONS}/validate", json=action, headers=admin_headers)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["valid"] is False
+
+
+def test_an_action_switching_a_hunt_on_fences_its_results_table(
+    client, admin_headers, stored_rule, results_tables
+):
+    """A hunt saved while disabled had no check."""
+    results_tables.hold("alerts")
+    disabled = {**_HUNT, "enabled": False, "global_target_table_name": "dfe.alerts"}
+    stored_rule.put("hunts", "windows_hunt", disabled, actor="admin")
+    _define(client, admin_headers, "enabled", True)
+
+    resp = client.post("/api/v1/governance/actions/repoint/invoke", headers=admin_headers)
+
+    assert resp.status_code == 200, resp.text
+    assert results_tables.fenced == [("dfe", "alerts")]
+
+
+def test_an_action_leaving_the_results_table_alone_is_not_held_to_it(
+    client, admin_headers, stored_rule, results_tables
+):
+    results_tables.tables.clear()
+    _define(client, admin_headers, "cron", "*/15 * * * *")
+
+    resp = client.post("/api/v1/governance/actions/repoint/invoke", headers=admin_headers)
+
+    assert resp.status_code == 200, resp.text
+
+
 ACTIONS = "/api/v1/governance/admin/actions"
 
 

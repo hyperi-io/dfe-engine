@@ -608,6 +608,16 @@ def live_columns(*, client: Any, database: str, table: str) -> dict[str, str]:
     return {str(name): str(ch_type) for name, ch_type in rows}
 
 
+def table_engine(*, client: Any, database: str, table: str) -> str | None:
+    """The engine of ``database.table``, or None when the table is absent. Raises SchemaApplyError when ClickHouse cannot be read."""
+    rows = _select(
+        client,
+        "SELECT engine FROM system.tables WHERE database = {db:String} AND name = {tbl:String}",
+        {"db": database, "tbl": table},
+    )
+    return str(rows[0][0]) if rows else None
+
+
 def live_tables(client: Any, database: str) -> dict[str, LiveTable]:
     """Every table in *database* by name, in one ``system.tables`` read.
 

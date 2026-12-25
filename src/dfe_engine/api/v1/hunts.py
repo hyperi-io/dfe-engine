@@ -187,7 +187,7 @@ def _validate_hunt_config(
 
 
 def _runnable_rules(
-    config: dict[str, Any], settings: Any, rules: Any
+    config: dict[str, Any], settings: Any, directory: Any
 ) -> list[tuple[str, str, RuleTables]]:
     """Each stored rule the hunt names, with its WHERE and its tables as the runner resolves them.
 
@@ -196,7 +196,6 @@ def _runnable_rules(
     """
     data_database = settings.clickhouse.effective_data_database
     rewriter = RuleRewriter()
-    directory = _rules_dir(settings, rules)
     runnable: list[tuple[str, str, RuleTables]] = []
     for entry in config.get("rules", []):
         name = str(entry["rule_name"])
@@ -224,6 +223,20 @@ def _runnable_rules(
     return runnable
 
 
+def hunt_targets(
+    config: dict[str, Any], settings: Any, rules_dir: Any
+) -> dict[tuple[str, str], None]:
+    """Each ``(database, table)`` a rule of the hunt writes detections to, once, in rule order.
+
+    Args:
+        config: The hunt, each of its rules a mapping.
+        settings: The engine settings.
+        rules_dir: The directory the runner reads rule files from.
+    """
+    runnable = _runnable_rules(config, settings, rules_dir)
+    return dict.fromkeys((tables.target_db, tables.target_table) for _, _, tables in runnable)
+
+
 def _check_hunt_will_run(
     config: dict[str, Any], settings: Any, rules: Any, tenant_ids: list[str] | None
 ) -> None:
@@ -240,18 +253,14 @@ def _check_hunt_will_run(
             ``invalid_sql`` for a rule ClickHouse cannot run.
     """
     service = service_from_settings(settings)
-    runnable = _runnable_rules(config, settings, rules)
-    targets = dict.fromkeys((tables.target_db, tables.target_table) for _, _, tables in runnable)
-    reasons = [
-        reason for database, table in targets if (reason := service.target_error(database, table))
-    ]
-    if reasons:
-        raise ProblemError(
-            422, "Hunt not saved: " + "; ".join(reasons), code=ErrorCode.INVALID_TARGET
-        )
+    rules_dir = _rules_dir(settings, rules)
+    targets = hunt_targets(config, settings, rules_dir)
+    refusal = service.targets_error(targets)
+    if refusal:
+        raise ProblemError(422, f"Hunt not saved: {refusal}", code=ErrorCode.INVALID_TARGET)
     service.fence_targets(targets)
     problems: list[dict[str, Any]] = []
-    for name, where, tables in runnable:
+    for name, where, tables in _runnable_rules(config, settings, rules_dir):
         for error in service.check_stored(
             tables.source_db, tables.source_table, where, tenant_ids=tenant_ids
         ):
