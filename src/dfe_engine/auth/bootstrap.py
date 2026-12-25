@@ -42,6 +42,7 @@ Usage::
 import importlib.resources
 import shutil
 from datetime import UTC, datetime
+from functools import cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -313,7 +314,10 @@ def bootstrap_auth(
 
     # Restore accounts from the durable deploy repo BEFORE the reconcile, so an
     # account the engine persisted survives a rebuild of the live store.
-    restored = account_durability.hydrate_from_deploy_repo(gitcrud, account_store)
+    read_heads = None
+    if gitcrud is not None:
+        read_heads = cache(partial(gitcrud.repo.branch_heads, bound="read"))
+    restored = account_durability.hydrate_from_deploy_repo(gitcrud, account_store, read_heads)
     if restored:
         logger.info(f"Restored {restored} account(s) from the deploy repo")
 
@@ -347,8 +351,10 @@ def bootstrap_auth(
         # the next boot resets it again.
         if admin_name in seeded or cleared:
             admin = account_store.get(admin_name)
-            if admin is not None:
+            if admin is not None and account_durability.copy_loads(gitcrud, admin_name):
                 account_durability.publish_direct(gitcrud, admin, summary="seed account")
+            elif admin is not None:
+                account_store.unsettled[admin_name] = admin.password_hash
 
     # The recovery admin: its hash lives in the deploy repo, not in config.
     from dfe_engine.auth import breakglass
@@ -359,6 +365,7 @@ def bootstrap_auth(
         gitcrud,
         breakglass_password,
         recovery_email=recovery_email,
+        read_heads=read_heads,
     )
 
     return account_store, group_store, api_key_store, role_store, role_config

@@ -44,6 +44,7 @@ from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth import (
     account_durability,
     admin_retirement,
+    auth_settings,
     breakglass,
     hyperdx_role,
     recovery_tokens,
@@ -380,7 +381,7 @@ async def login(body: LoginRequest, request: Request, settings: Settings):
     breakglass_off = False
     if username == breakglass.USERNAME:
         gc = getattr(request.app.state, "gitcrud", None)
-        breakglass_off = not breakglass.is_enabled(gc)
+        breakglass_off = not await run_blocking(breakglass.is_enabled, gc)
         audit_breakglass_login(client_ip, not breakglass_off, "disabled" if breakglass_off else "")
 
     try:
@@ -402,14 +403,15 @@ async def login(body: LoginRequest, request: Request, settings: Settings):
         # Only after the password passed, so a guesser gets the generic 401 and a failed
         # count, while the operator holding the password is told the switch is off.
         # Only a deploy repo can turn the account off, so there is one to name.
-        where = request.app.state.gitcrud.resource_class(breakglass.CLASS)
-        raise ProblemError(
-            403,
+        gc = request.app.state.gitcrud
+        where = f"{auth_settings.path(gc)} in the deploy repo"
+        detail = (
             "The break-glass account is turned off. To turn it back on, set "
-            f"{breakglass.KEY_ENABLED} to true in "
-            f"{where.directory}/{breakglass.NAME}{where.suffix} in the deploy repo.",
-            code="breakglass_disabled",
+            f"{breakglass.KEY_ENABLED} to true in {where}."
         )
+        if await run_blocking(auth_settings.current, gc) is None:
+            detail = f"The break-glass account is turned off, because {where} could not be read."
+        raise ProblemError(403, detail, code="breakglass_disabled")
     # After the password passed, as above, so only its holder learns the org is disabled.
     org_denied = org_session_denied(org=auth_ctx.org_id or "", request=request)
     if org_denied is not None:
@@ -648,7 +650,8 @@ def retire_bootstrap_admin(
     admin-role account of its own -- ``retire_admin_available`` on the setup status
     is the same predicate. Returns the setup status, which now
     reports ``admin_retired``. Reversal is not an API: remove ``admin_retired``
-    from ``governance/settings/auth.yaml`` in the deploy repo and restart.
+    from ``governance/settings/auth.yaml`` in the deploy repo and restart. Then enable
+    the account as another admin, and merge the review if that opens one.
     """
     from dfe_engine.state_machines.setup import (
         SETUP_MACHINE,

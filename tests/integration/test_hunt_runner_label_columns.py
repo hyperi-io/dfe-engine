@@ -84,7 +84,7 @@ def _tick(ch_client, db: str, specs: dict, fire: int) -> ChCoordinator:
 
 @pytest.mark.parametrize("column", list(LABEL_RULES))
 def test_a_rule_reads_the_source_column_that_shares_a_labels_name(
-    ch_client, dfe_db, tmp_path, column
+    ch_client, dfe_db, tmp_path, column, hunt_client
 ):
     _source(ch_client, dfe_db, _LABEL_COLUMNS)
     hunt = f"label_{uuid.uuid4().hex[:8]}"
@@ -100,7 +100,7 @@ def test_a_rule_reads_the_source_column_that_shares_a_labels_name(
     _land(ch_client, dfe_db, fire - 2 * _INTERVAL, str(uuid.uuid4()), hit=True)
 
     specs = load_specs(tmp_path / "hunts", rules_dir=tmp_path / "rules")
-    coord = _tick(ch_client, dfe_db, specs, fire)
+    coord = _tick(hunt_client, dfe_db, specs, fire)
 
     rows = ch_client.query(
         "SELECT toString(matched_uuid), rule_id, rule_name, severity, hunt_name, source_table "
@@ -112,7 +112,7 @@ def test_a_rule_reads_the_source_column_that_shares_a_labels_name(
 
 
 def test_a_capped_rule_counts_on_a_column_named_like_the_counts_own_alias(
-    ch_client, dfe_db, tmp_path
+    ch_client, dfe_db, tmp_path, hunt_client
 ):
     """The cap's count runs the rule again beside aliases of its own, dfe_matched among them."""
     _source(ch_client, dfe_db, ("severity UInt8", "dfe_matched UInt8"))
@@ -129,7 +129,7 @@ def test_a_capped_rule_counts_on_a_column_named_like_the_counts_own_alias(
     )
 
     specs = load_specs(tmp_path / "hunts", rules_dir=tmp_path / "rules", max_detections=2)
-    _tick(ch_client, dfe_db, specs, fire)
+    _tick(hunt_client, dfe_db, specs, fire)
 
     detections, matched = ch_client.query(
         "SELECT countIf(matched_uuid != toUUID({nil:String})), "
@@ -167,7 +167,7 @@ def _preview(ch_client, db: str, rule: str) -> tuple[int, int]:
 
 
 @pytest.mark.parametrize("rule", list(PREVIEWED_RULES.values()), ids=list(PREVIEWED_RULES))
-def test_the_preview_counts_the_rows_a_run_writes(ch_client, dfe_db, tmp_path, rule):
+def test_the_preview_counts_the_rows_a_run_writes(ch_client, dfe_db, tmp_path, rule, hunt_client):
     _source(ch_client, dfe_db, ("severity UInt8", "dfe_total UInt8", "dfe_matched UInt8"))
     hunt = f"label_{uuid.uuid4().hex[:8]}"
     rule_id = f"{hunt}_rule"
@@ -178,7 +178,7 @@ def test_the_preview_counts_the_rows_a_run_writes(ch_client, dfe_db, tmp_path, r
 
     preview = _preview(ch_client, dfe_db, rule)
     specs = load_specs(tmp_path / "hunts", rules_dir=tmp_path / "rules")
-    _tick(ch_client, dfe_db, specs, fire)
+    _tick(hunt_client, dfe_db, specs, fire)
 
     [(written,)] = ch_client.query(
         f"SELECT count() FROM `{dfe_db}`.detection WHERE hunt_name = {{h:String}}",

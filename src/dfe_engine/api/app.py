@@ -44,6 +44,29 @@ def docs_served(settings: DFESettings) -> bool:
     return is_dev_posture(settings.env)
 
 
+def _until_first_pass(check: Callable[[], bool]) -> Callable[[], bool]:
+    """A readiness check that stops calling *check* once it has passed."""
+    passed = False
+
+    def run() -> bool:
+        nonlocal passed
+        passed = passed or check()
+        return passed
+
+    return run
+
+
+async def _watch_reachable(
+    check: Callable[[], bool], report: Callable[[bool], None], interval_seconds: float
+) -> None:
+    """Report *check*'s answer every *interval_seconds*, off the loop and off the probe."""
+    import asyncio
+
+    while True:
+        report(await asyncio.to_thread(check))
+        await asyncio.sleep(interval_seconds)
+
+
 async def _sweep_stranded_topics(
     registry: Any, settings: DFESettings, transforms: set[str] | None
 ) -> tuple[list[str], list[str]]:
@@ -112,12 +135,16 @@ def _build_org_registry(app: FastAPI, settings: DFESettings) -> None:
 
     from dfe_engine.orgs.home import HomeOrgStore
     from dfe_engine.orgs.registry import OrgRegistry
+    from dfe_engine.orgs.token_listeners import TokenListenerStore
 
     config_dir = settings.config_dir
     config_root = Path(config_dir) if config_dir else Path("config")
     app.state.org_registry = OrgRegistry(config_root / "orgs")
     app.state.org_registry.home = HomeOrgStore(
         config_dir=config_root, crud=getattr(app.state, "gitcrud", None)
+    )
+    app.state.org_registry.token_listeners = TokenListenerStore(
+        config_dir=config_root, crud=getattr(app.state, "gitcrud", None), gitops=settings.gitops
     )
 
 
@@ -245,9 +272,12 @@ def _start_from_stored_content(
     from dfe_engine.orgs.role_groups import ensure_org_role_groups
 
     if crud is not None:
+        from dfe_engine.auth import auth_settings
         from dfe_engine.gitcrud.factory import seed_governance
         from dfe_engine.gitops.support_drift import log_support_drift
 
+        with _named_step("auth settings"):
+            auth_settings.read(crud)  # Raises when no version loads, before anything is written.
         with _named_step("governance settings"):
             seed_governance(crud.repo)
         # SUPPORT-DRIFT: name every component the deploy repo's pins.yaml moves
@@ -786,13 +816,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         ),
     )
 
-    # Readiness reflects ClickHouse reachability. The engine's core paths
-    # (ingest, load, hunt, query) all need CH, so a pod that cannot reach it is
-    # not ready to serve: /readyz goes NotReady and k8s pulls it from the
-    # Service until CH recovers. Self-healing, and liveness is untouched - the
-    # pod is never restarted, it stays up for introspection. The probe is a
-    # single bounded ping that BYPASSES the resilience retry/auto-wake budget (a
-    # kubelet poll must fail fast and must never wake a paused CH Cloud).
+    # ClickHouse gates the FIRST ready alone, so a roll-out with wrong settings
+    # stops. After that the pod stays in the Service whatever ClickHouse does,
+    # because sign-in and every setting work without it. The probe is a single
+    # bounded ping that BYPASSES the resilience retry/auto-wake budget (a kubelet
+    # poll must fail fast and must never wake a paused CH Cloud).
     from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
 
     ch_manager = ClickHouseManager.get_instance(
@@ -805,15 +833,23 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             "ch_ca_cert": settings.clickhouse.ca_cert,
         }
     )
-    health.register_ready_check("clickhouse", ch_manager.ping)
+    health.register_ready_check("clickhouse", _until_first_pass(ch_manager.ping))
+    app.state.clickhouse_watch = asyncio.create_task(
+        _watch_reachable(
+            ch_manager.ping,
+            app.state.api_metrics.clickhouse_reachable,
+            settings.clickhouse.reachability_interval_seconds,
+        ),
+        name="clickhouse-watch",
+    )
 
-    # The schema half of readiness: ready means the last bootstrap pass converged,
-    # so every app downstream has ONE thing to wait on. A failed apply leaves the
-    # pod up and NotReady with the cause on GET /api/v1/system/schema. Liveness is
-    # untouched, so it is never restarted out from under an operator reading it.
+    # The schema half of the first ready, so every app downstream has ONE thing to
+    # wait on. A failed apply leaves the pod up and NotReady with the cause on GET
+    # /api/v1/system/schema. Liveness is untouched, so it is never restarted out
+    # from under an operator reading it.
     from dfe_engine.schema.phase import schema_ready
 
-    health.register_ready_check("schema", schema_ready)
+    health.register_ready_check("schema", _until_first_pass(schema_ready))
 
     # Each api-mode provider's groups resync on its own sync_interval, not only on POST .../sync.
     if settings.auth.oidc_group_sync_enabled:
@@ -880,6 +916,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
     if gitcrud is not None:
         from dfe_engine.api.v1.sources import converge_merged_deploys, retry_search_removals
+        from dfe_engine.auth.account_durability import settle_kept_passwords
         from dfe_engine.governance.ch.trigger import request_every
 
         loop = asyncio.get_running_loop()
@@ -887,6 +924,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         timed_pass = converge_merged_deploys if held else retry_search_removals
 
         def run_timed_pass() -> Any:
+            settle_kept_passwords(gitcrud, app.state.account_store)
             # On the app's loop, which owns the HyperDX client both passes write through.
             return asyncio.run_coroutine_threadsafe(timed_pass(app), loop).result()
 
@@ -923,6 +961,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                 taken = await asyncio.to_thread(
                     start_from_stored_content, crud, tables_converged=state.converged
                 )
+                # The timer settles only what the app's own store lists.
+                app.state.account_store.unsettled.update(taken.stores[0].unsettled)
                 crud.repo.release()
         if state.transient:
             earlier = getattr(app.state, "schema_retry", None)
@@ -963,6 +1003,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     if stack_version_report is not None:
         stack_version_report.cancel()
         await asyncio.gather(stack_version_report, return_exceptions=True)
+    clickhouse_watch = getattr(app.state, "clickhouse_watch", None)
+    if clickhouse_watch is not None:
+        clickhouse_watch.cancel()
+        await asyncio.gather(clickhouse_watch, return_exceptions=True)
     oidc_group_sync = getattr(app.state, "oidc_group_sync", None)
     if oidc_group_sync is not None:
         # A sync writes group files and asks for a reconcile, so it stops before both close.
@@ -1114,6 +1158,11 @@ def create_app(
     from dfe_engine.backing.observed import SizingCache
 
     app.state.observed_sizing = SizingCache()
+
+    from dfe_engine.clickhouse.clickhouse_manager import SharedAttempt
+
+    # Two first view requests build one executor between them.
+    app.state.view_build = SharedAttempt()
     app.state.seed_metrics = SeedMetrics(metrics_manager)
     app.state.oidc_sync_metrics = SyncMetrics(metrics_manager)
     app.state.oidc_login_metrics = LoginMetrics(metrics_manager)
@@ -1137,6 +1186,13 @@ def create_app(
     from dfe_engine.api.middleware.core_resource_guard import install_core_resource_guard
 
     install_core_resource_guard(app)
+
+    from dfe_engine.api.middleware.console_reads import ConsoleReadMiddleware
+
+    app.add_middleware(
+        ConsoleReadMiddleware,
+        budget_seconds=settings.clickhouse.interactive_budget_seconds,
+    )
 
     # Outside the guard, which reads every write body whole. Inside CORS, so a 413 has its headers.
     from dfe_engine.api.body_limits import RequestBodyCapMiddleware

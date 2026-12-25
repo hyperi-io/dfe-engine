@@ -45,6 +45,8 @@ from dfe_engine.api.v1 import (
     kafka_topics,
     library,
     lifecycle,
+    orgs,
+    repository,
     rules,
     schemas,
     sigma,
@@ -323,6 +325,16 @@ def test_the_loop_answers_while_a_password_is_checked(seeded, monkeypatch, metho
     assert status in (401, 403), status
 
 
+def test_the_loop_answers_while_the_break_glass_switch_is_read(seeded, monkeypatch):
+    client, headers = seeded
+    park = _Park.on_function(auth.breakglass, "is_enabled", monkeypatch)
+    body = {"username": "breakglass", "password": "not-the-password"}
+
+    status = _assert_the_loop_answers(client, park, "POST", "/api/v1/auth/login", body, headers)
+
+    assert status == 401
+
+
 def test_the_loop_answers_while_the_source_catalogue_is_read(seeded, monkeypatch):
     """Polled by the Sources page, and its first read parses every installed catalogue file."""
     client, headers = seeded
@@ -389,6 +401,13 @@ class TestWritesTakeTurns:
             name="second write",
             daemon=True,
         )
+        reads = [
+            threading.Thread(target=send, args=(path, "POST", path, body), daemon=True)
+            for path, body in (
+                ("/api/v1/rules/validate", {"sql": "SELECT * FROM dfe.main"}),
+                ("/api/v1/schemas/nosuch/promote-field?dry_run=true", {"json_path": "a"}),
+            )
+        ]
         first.start()
         try:
             assert park.entered.wait(timeout=_WAIT_SECONDS)
@@ -397,11 +416,17 @@ class TestWritesTakeTurns:
             assert park.touched_again.wait(timeout=_MUST_NOT_HAPPEN_SECONDS) is False
             # A read is not a write: it goes straight through while the first is parked.
             assert client.get("/api/v1/apps", headers=headers).status_code == 200
+            # So does a POST that only reads.
+            for read in reads:
+                read.start()
+            # Shorter than the park's own release, which would let a queued read finish.
+            join_or_fail(*reads, seconds=_WAIT_SECONDS)
         finally:
             park.release.set()
             join_or_fail(first, second, seconds=_FINISH_SECONDS)
 
-        assert results == {"first": 200, "second": 200}
+        assert (results.pop("first"), results.pop("second")) == (200, 200)
+        assert sorted(results.values()) == [200, 404]
         assert _sample(manager.metrics_text, WRITES_HELD, {"method": "PUT"}) == 1
 
 
@@ -455,6 +480,7 @@ _THREADED_ROUTERS = [
     derived_schemas.router,
     fieldmaps.router,
     sigma.router,
+    orgs.router,
 ]
 
 
@@ -467,7 +493,7 @@ def _routes(router: Any) -> list[APIRoute]:
     return [route for route in router.routes if isinstance(route, APIRoute)]
 
 
-@pytest.mark.parametrize("router", _THREADED_ROUTERS, ids=lambda r: r.prefix)
+@pytest.mark.parametrize("router", [*_THREADED_ROUTERS, repository.router], ids=lambda r: r.prefix)
 def test_no_handler_on_a_deploy_repo_router_runs_its_body_on_the_loop(router):
     """An async handler with nothing to await is sync work the event loop has to wait out."""
     on_the_loop = [

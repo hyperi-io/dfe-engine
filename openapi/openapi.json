@@ -434,7 +434,7 @@
           "Auth"
         ],
         "summary": "Retire Bootstrap Admin",
-        "description": "Retire the bootstrap admin: disable it and record the fact in the deploy repo.\n\nThe deployment mints the admin password and the engine reissues it whenever\nthe injected value changes, so until it is retired anyone able to write the\nSecret or ``.env`` can issue themselves the admin at the next boot. Retiring\nends the reseed: the account stays disabled, the password may be deleted, and\n``breakglass`` is the recovery path.\n\nThe console keeps the bootstrap admin. Retiring it is an operator's policy\nchoice made here. Refused unless the deployment already has an enabled\nadmin-role account of its own -- ``retire_admin_available`` on the setup status\nis the same predicate. Returns the setup status, which now\nreports ``admin_retired``. Reversal is not an API: remove ``admin_retired``\nfrom ``governance/settings/auth.yaml`` in the deploy repo and restart.",
+        "description": "Retire the bootstrap admin: disable it and record the fact in the deploy repo.\n\nThe deployment mints the admin password and the engine reissues it whenever\nthe injected value changes, so until it is retired anyone able to write the\nSecret or ``.env`` can issue themselves the admin at the next boot. Retiring\nends the reseed: the account stays disabled, the password may be deleted, and\n``breakglass`` is the recovery path.\n\nThe console keeps the bootstrap admin. Retiring it is an operator's policy\nchoice made here. Refused unless the deployment already has an enabled\nadmin-role account of its own -- ``retire_admin_available`` on the setup status\nis the same predicate. Returns the setup status, which now\nreports ``admin_retired``. Reversal is not an API: remove ``admin_retired``\nfrom ``governance/settings/auth.yaml`` in the deploy repo and restart. Then enable\nthe account as another admin, and merge the review if that opens one.",
         "operationId": "auth.setup.retire-admin",
         "parameters": [
           {
@@ -6402,7 +6402,7 @@
             }
           },
           "503": {
-            "description": "The deploy repo kept changing; try the token again",
+            "description": "The deploy repo kept changing, so try the token again, or its auth settings can't be used until they are fixed",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -6455,7 +6455,7 @@
           "Recovery"
         ],
         "summary": "Get Recovery Tokens",
-        "description": "Report the current recovery token set: when it was issued, by whom, and how many are left.",
+        "description": "Report the current recovery token set: when it was issued, by whom, and how many are left.\n\n``pending`` names the review a new set is waiting on.",
         "operationId": "auth.recovery.token-status",
         "responses": {
           "200": {
@@ -7121,7 +7121,7 @@
           "Organisations"
         ],
         "summary": "Update Org",
-        "description": "Update an organisation (admin only).\n\nThe org's tenant ids are stored afresh in every hunt naming it before the org is\nwritten, which also repairs a hunt holding stale ones. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says\nso. An org's name is its identity, so it cannot be changed here.",
+        "description": "Update an organisation (admin only).\n\nThe org's tenant ids are stored afresh in every hunt naming it before the org is\nwritten, which also repairs a hunt holding stale ones. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says\nso. An org's name is its identity, so it cannot be changed here.\n\nA disable first closes the listeners its ingest credentials list, and answers 503,\nchanging nothing, when the closed list cannot record them. A listener another write\nadds after that check is confirmed last, so a 503 or 409 there says the org's hunts\nwere already changed.",
         "operationId": "orgs.apply",
         "parameters": [
           {
@@ -7162,7 +7162,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/OrgResponse"
+                  "$ref": "#/components/schemas/OrgUpdateResponse"
                 }
               }
             }
@@ -7234,7 +7234,7 @@
           "Organisations"
         ],
         "summary": "Delete Org",
-        "description": "Delete an organisation (admin only), and the ingest credentials it owns.\n\nEvery hunt naming the org loses its stored tenant ids first and keeps the name,\nso it fails as ``unknown_customers`` and holds its watermark until it is edited,\nrather than reading the rows the org left behind. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says so.\n\nYour org cannot be deleted, nor can an org another org's ingest credential binds\nor a fetched source names: each answers 409.",
+        "description": "Delete an organisation (admin only), and the ingest credentials it owns.\n\nEvery hunt naming the org loses its stored tenant ids first and keeps the name,\nso it fails as ``unknown_customers`` and holds its watermark until it is edited,\nrather than reading the rows the org left behind. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says so.\n\nYour org cannot be deleted, nor can an org another org's ingest credential binds\nor a fetched source names: each answers 409. The listeners its ingest credentials\nlist are closed first, and the delete answers 503, changing nothing, when the closed\nlist cannot record them. A listener another write adds after that check is confirmed\nlast, so a 503 there says what was already changed.",
         "operationId": "orgs.delete",
         "parameters": [
           {
@@ -7588,7 +7588,7 @@
           "Ingest credentials"
         ],
         "summary": "Apply Ingest Credential",
-        "description": "Create an ingest credential and mint its token, or change what it binds.\n\n``If-None-Match: *`` creates it and answers 201 with the token, once.\n``If-Match: <etag>`` updates its orgs, default org and listeners and keeps its\ntoken. A credential id is unique across every org, so creating one another org\nholds answers 409 ``credential_id_taken``, as does the engine's own\n``dfe-engine-synthetic-data``. A binding the receiver could not\nhold answers 422 ``invalid_binding`` with a field error for each problem. A write\nanother one got to first answers 412 where its precondition no longer holds, else\n409 ``conflict``, and changes nothing.",
+        "description": "Create an ingest credential and mint its token, or change what it binds.\n\n``If-None-Match: *`` creates it and answers 201 with the token, once.\n``If-Match: <etag>`` updates its orgs, default org and listeners and keeps its\ntoken, and answers 503, changing nothing, when it drops a listener the closed\nlist cannot record. Once the edit is stored it answers 200, and ``apps_sync_error``\nsays so where the bearer secrets were not rewritten. A credential id is unique across every org, so creating one another org\nholds answers 409 ``credential_id_taken``, as does the engine's own\n``dfe-engine-synthetic-data``. A binding the receiver could not\nhold answers 422 ``invalid_binding`` with a field error for each problem. A write\nanother one got to first answers 412 where its precondition no longer holds, else\n409 ``conflict``, and changes nothing.",
         "operationId": "orgs.ingest-credentials.apply",
         "parameters": [
           {
@@ -7759,7 +7759,7 @@
           "Ingest credentials"
         ],
         "summary": "Delete Ingest Credential",
-        "description": "Delete an ingest credential. Its token stops working once the receiver rereads its secret.\n\nOne another write got to first answers 412 where its ``If-Match`` no longer holds,\nelse 409 ``conflict``, and changes nothing.",
+        "description": "Delete an ingest credential. Its token stops working once the receiver rereads its secret.\n\nIts listeners stay closed. ``closed_listeners`` names those no credential lists now,\nand ``dry_run`` answers it without deleting. When the closed list cannot record them\nthe delete answers 503 and the token stays live. The token is revoked before the\ncredential goes, so any other 503 leaves the credential there to delete again. One\nanother write got to first answers 412 where its ``If-Match`` no longer holds, else\n409 ``conflict``, and changes nothing. One changed after its token is off is kept and\nanswers 409, and a rotate gives it a new token. One removed by then answers 404.",
         "operationId": "orgs.ingest-credentials.delete",
         "parameters": [
           {
@@ -7842,8 +7842,15 @@
           }
         ],
         "responses": {
-          "204": {
-            "description": "Successful Response"
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestCredentialDeleteResponse"
+                }
+              }
+            }
           },
           "401": {
             "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
@@ -7915,7 +7922,7 @@
           "Ingest credentials"
         ],
         "summary": "Rotate Ingest Credential",
-        "description": "Mint a new token for an ingest credential. The old one stops working and the binding stays.\n\nThe new token comes back in this response and never again. ``If-Match`` is\nhonoured when sent. A rotate the secrets backend refuses answers 503 and leaves the\nold token working. One another write got to first answers 412 where its\n``If-Match`` no longer holds, else 409 ``conflict``, and changes nothing.",
+        "description": "Mint a new token for an ingest credential. The old one stops working and the binding stays.\n\nThe new token comes back in this response and never again. ``If-Match`` is\nhonoured when sent. A rotate the secrets backend refuses before the record holds the\nnew token answers 503 and leaves the old token working. One another write got to\nfirst answers 412 where its ``If-Match`` no longer holds, else 409 ``conflict``, and\nchanges nothing. Once the record holds the new token the rotate answers 200 with it,\nand ``apps_sync_error`` says so where the bearer secrets were not rewritten.",
         "operationId": "orgs.ingest-credentials.rotate",
         "parameters": [
           {
@@ -11716,6 +11723,279 @@
         }
       }
     },
+    "/api/v1/ingest/listeners": {
+      "get": {
+        "tags": [
+          "Ingest rules"
+        ],
+        "summary": "List Ingest Listeners",
+        "description": "List the receiver's token listeners and which need one. Takes no filter or order_by.",
+        "operationId": "ingest.listeners.list",
+        "parameters": [
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Items per page: 0 means 50, above 1000 is cut to it",
+              "default": 0,
+              "title": "Page Size"
+            },
+            "description": "Items per page: 0 means 50, above 1000 is cut to it"
+          },
+          {
+            "name": "page_token",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The next_page_token of the previous page",
+              "title": "Page Token"
+            },
+            "description": "The next_page_token of the previous page"
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Items to skip, after page_token",
+              "default": 0,
+              "title": "Skip"
+            },
+            "description": "Items to skip, after page_token"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_IngestListenerResponse_"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "ingest",
+          "resource": "listeners",
+          "hierarchy": [
+            "ingest",
+            "listeners"
+          ],
+          "verb": "list",
+          "read_only": true,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "org:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
+        }
+      }
+    },
+    "/api/v1/ingest/listeners/{listener}/open": {
+      "post": {
+        "tags": [
+          "Ingest rules"
+        ],
+        "summary": "Open Ingest Listener",
+        "description": "Let a listener take requests without a token again.\n\nOnly a listener no accepted ingest credential lists can be opened. A record it then\ntakes lands under the default tenant id. Opening an open listener changes nothing.",
+        "operationId": "ingest.listeners.open",
+        "parameters": [
+          {
+            "name": "listener",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "enum": [
+                "http",
+                "grpc",
+                "otlp",
+                "splunk_hec",
+                "prometheus_rw"
+              ],
+              "type": "string",
+              "title": "Listener"
+            }
+          },
+          {
+            "name": "dry_run",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Validate and report the change without committing it",
+              "default": false,
+              "title": "Dry Run"
+            },
+            "description": "Validate and report the change without committing it"
+          },
+          {
+            "name": "X-DFE-Reauth",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "The grant POST /auth/reauth returned for this change",
+              "default": "",
+              "title": "X-Dfe-Reauth"
+            },
+            "description": "The grant POST /auth/reauth returned for this change"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestListenerWriteResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "listener_in_use: an ingest credential still lists it",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "ingest",
+          "resource": "listeners",
+          "hierarchy": [
+            "ingest",
+            "listeners"
+          ],
+          "verb": "open",
+          "read_only": false,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "org:ingest_credentials:write"
+        }
+      }
+    },
     "/api/v1/kafka/topics": {
       "get": {
         "tags": [
@@ -15432,7 +15712,7 @@
           "Rules V2"
         ],
         "summary": "List Rule Executions",
-        "description": "List the finished fires of the hunts that name this rule, newest first.\n\nEach item is one fire of one such hunt, named ``{hunt}:{fire}``: how many rows\nthe fire wrote, the error when it failed, how long it took, and the alert-volume\nestimate over its cost window. A fire runs every rule in its hunt together, so\nthose figures are the fire's, and the rows themselves are not returned. A\nrun-now that is still queued is not a fire yet. A rule no hunt names has an\nempty list.\n\n503 is reserved for ClickHouse actually being unreachable.",
+        "description": "List the finished fires of the hunts that name this rule, newest first.\n\nEach item is one fire of one such hunt, named ``{hunt}:{fire}``: how many rows\nthe fire wrote, the error when it failed, how long it took, and the alert-volume\nestimate over its cost window. A fire runs every rule in its hunt together, so\nthose figures are the fire's, and the rows themselves are not returned. A\nrun-now that is still queued is not a fire yet. A rule no hunt names has an\nempty list, and so has a caller who may not list a hunt's own executions.\n\n503 is reserved for ClickHouse actually being unreachable.",
         "operationId": "rules-v2.executions.list",
         "parameters": [
           {
@@ -18234,7 +18514,7 @@
           "hunts"
         ],
         "summary": "Create Hunt",
-        "description": "Create a new hunt configuration YAML.\n\nEach rule the hunt names passes the query check a rule save runs, and the results\ntable is checked against the columns the runner writes (422 ``invalid_sql``,\n``invalid_target``).\n\nA production+team write is routed to a review branch instead of the branch the\nrunner git-syncs, and the ``X-DFE-Review-Required`` header says so. 422\n``unknown_org`` when a customer names no registered org.",
+        "description": "Create a new hunt configuration YAML.\n\nEach rule the hunt names passes the query check a rule save runs, and the results\ntable is checked against the columns the runner writes (422 ``invalid_sql``,\n``invalid_target``).\n\nA production+team write is routed to a review branch instead of the branch the\nrunner git-syncs, and the ``X-DFE-Review-Required`` header says so. 422\n``unknown_org`` when a customer names no registered org, and 403\n``org_not_granted`` when it names one the caller may not read.",
         "operationId": "hunts.create",
         "requestBody": {
           "required": true,
@@ -18564,7 +18844,7 @@
           "hunts"
         ],
         "summary": "Update Hunt",
-        "description": "Replace an existing hunt configuration, resolving its customers afresh.\n\nA rule that stays in the hunt keeps its stored entry, per-rule source and target\nincluded. A rule the edit adds is stored by name. The rule and results-table checks\nof the create apply to the kept entries, except that ClickHouse is not asked to plan\na hunt the update leaves disabled.\n\nA production+team write is routed to a review branch instead of the branch the\nrunner git-syncs, and the ``X-DFE-Review-Required`` header says so. 422\n``unknown_org`` when a customer names no registered org, 422 ``unknown_rule`` when a\nrule newly named has no stored rule file.",
+        "description": "Replace an existing hunt configuration, resolving its customers afresh.\n\nA rule that stays in the hunt keeps its stored entry, per-rule source and target\nincluded. A rule the edit adds is stored by name. The rule and results-table checks\nof the create apply to the kept entries, except that ClickHouse is not asked to plan\na hunt the update leaves disabled.\n\nA production+team write is routed to a review branch instead of the branch the\nrunner git-syncs, and the ``X-DFE-Review-Required`` header says so. 422\n``unknown_org`` when a customer names no registered org, 422 ``unknown_rule`` when a\nrule newly named has no stored rule file. 403 ``org_not_granted`` when the edit\nchanges the customers and names one the caller may not read.",
         "operationId": "hunts.apply",
         "parameters": [
           {
@@ -28246,7 +28526,7 @@
           "sigma"
         ],
         "summary": "Propagate",
-        "description": "Generate sigma-bound DFE rules + hunts from the current selection.\n\nFor each SELECTED sigma rule, converts its detection to a ClickHouse WHERE over\nthe matching source's ``{source}_sigma`` view and stores a DFE rule (with a\n``sigma_rule_id`` back-reference), then binds it into a per-source hunt. Drifted\nor hand-edited bindings are reported ``skipped_drifted`` unless ``force``.\nSubmitted to the task manager. Blocks up to ``wait`` seconds for inline\ncompletion, else returns ``pending`` - poll via GET /sigma/propagations/{id}.\n\nA production+team run commits each generated rule and hunt to its own review\nbranch rather than the branch the hunt runner syncs. The report carries every\nbranch and PR, and ``X-DFE-Review-Required`` says so on a run that completed\ninline. 422 ``unknown_org`` when ``hunt_customers`` names no registered org.",
+        "description": "Generate sigma-bound DFE rules + hunts from the current selection.\n\nFor each SELECTED sigma rule, converts its detection to a ClickHouse WHERE over\nthe matching source's ``{source}_sigma`` view and stores a DFE rule (with a\n``sigma_rule_id`` back-reference), then binds it into a per-source hunt. Drifted\nor hand-edited bindings are reported ``skipped_drifted`` unless ``force``.\nSubmitted to the task manager. Blocks up to ``wait`` seconds for inline\ncompletion, else returns ``pending`` - poll via GET /sigma/propagations/{id}.\n\nA production+team run commits each generated rule and hunt to its own review\nbranch rather than the branch the hunt runner syncs. The report carries every\nbranch and PR, and ``X-DFE-Review-Required`` says so on a run that completed\ninline. 422 ``unknown_org`` when ``hunt_customers`` names no registered org, and\n403 ``org_not_granted`` when it names one the caller may not read.",
         "operationId": "sigma.propagate",
         "parameters": [
           {
@@ -35891,7 +36171,7 @@
           "Governed Ops: Actions"
         ],
         "summary": "Invoke Action",
-        "description": "Invoke a defined action - gated on the action's OWN required_action.\n\n``body.params`` supplies values for the action's declared params (422 on a\nconstraint violation. Omitted params take their defaults). A hunt or rule\ndocument the action would leave invalid is 422 ``invalid_document``, with the\nhunts API's own message. A change to the infra overlay meets the backing-services\nguards on what the action leaves, dry run included, whatever the caller holds:\n409 ``managed_by_provider`` for a read-only value of a service DFE does not run,\nthen 400 ``scale_down_refused`` where it lowers or un-declares a node or broker\ncount.\nDirect commit in dev/solo. A production+team invoke is routed to a review PR (or\n409 ``review_required`` when no forge is configured).",
+        "description": "Invoke a defined action - gated on the action's OWN required_action.\n\n``body.params`` supplies values for the action's declared params (422 on a\nconstraint violation. Omitted params take their defaults). A hunt or rule\ndocument the action would leave invalid is 422 ``invalid_document``, with the\nhunts API's own message. A change to the infra overlay meets the backing-services\nguards on what the action leaves, dry run included, whatever the caller holds:\n409 ``managed_by_provider`` for a read-only value of a service DFE does not run,\nthen 400 ``scale_down_refused`` where it lowers or un-declares a node or broker\ncount.\n``diff`` holds the changes to what the caller may read, and ``not_shown`` names the\nrest. A refusal there gives no reason.\nDirect commit in dev/solo. A production+team invoke is routed to a review PR (or\n409 ``review_required`` when no forge is configured).",
         "operationId": "governance.actions.invoke",
         "parameters": [
           {
@@ -36013,7 +36293,7 @@
           "Governed Ops: Actions"
         ],
         "summary": "Validate Action",
-        "description": "Dry-check an action definition: every violation + the would-be diff.\n\nNothing is committed - this is the authoring hand-hold, run before the\ndefine endpoint so a wizard can show the full diff and every problem in\none round trip. That includes each change invoke would refuse under the\ninfra overlay guards (``managed_by_provider``, ``scale_down_refused``), on\nevery enum map branch, reported by its message.",
+        "description": "Dry-check an action definition: every violation + the would-be diff.\n\nNothing is committed - this is the authoring hand-hold, run before the\ndefine endpoint so a wizard can show the full diff and every problem in\none round trip. That includes each class the caller lacks write on, and each change invoke would refuse under the\ninfra overlay guards (``managed_by_provider``, ``scale_down_refused``), on\nevery enum map branch, reported by its message. ``diff`` holds the changes to what\nthe caller may read, and ``not_shown`` names the rest.",
         "operationId": "governance.admin.actions.validate",
         "requestBody": {
           "content": {
@@ -36107,7 +36387,7 @@
           "Governed Ops: Actions"
         ],
         "summary": "Create Action",
-        "description": "Define or replace an action.\n\n400 ``credential_in_action`` where a change targets a credential: the definition\nis committed to the deploy repo, so a credential in it is plaintext in history.",
+        "description": "Define or replace an action.\n\n400 ``credential_in_action`` where a change targets a credential: the definition\nis committed to the deploy repo, so a credential in it is plaintext in history.\n403 where the caller lacks write on a class the action changes, and 403\n``action_forbidden`` where it changes the orgs a hunt reads.",
         "operationId": "governance.admin.actions",
         "requestBody": {
           "content": {
@@ -36845,7 +37125,7 @@
           "Governed Ops: Gitops"
         ],
         "summary": "List Class Resources",
-        "description": "Resource names in a class - what VarChange.name may legally name.",
+        "description": "Resource names in a class - what VarChange.name may legally name.\n\nHolds only the names the class's own list route shows the caller, and refuses a\ncaller that route refuses.",
         "operationId": "gitops.classes.resources.list",
         "parameters": [
           {
@@ -36992,7 +37272,7 @@
           "Governed Ops: Gitops"
         ],
         "summary": "List Class Resource Vars",
-        "description": "Flattened dot-path vars of one resource - what VarChange.path may name.\n\nValues ride along so a select can show the current value beside each path, with\ncredentials masked as every other read of the deploy repo masks them.",
+        "description": "Flattened dot-path vars of one resource - what VarChange.path may name.\n\nValues ride along so a select can show the current value beside each path, with\ncredentials masked as every other read of the deploy repo masks them. A resource\nthe class's own route keeps from the caller answers as it does there.",
         "operationId": "gitops.classes.resources.vars.list",
         "parameters": [
           {
@@ -37149,7 +37429,7 @@
           "Governed Ops: Gitops"
         ],
         "summary": "Get Log",
-        "description": "Gitcrud audit log: every governed-ops git change, newest-first.\n\nFlat + cursor-paginated by default; ?group_by= buckets the page for\nsummaries. applied_revision (the Argo-synced SHA) turns state into\napplied/pending. Without it every entry is 'committed'.",
+        "description": "Gitcrud audit log: every governed-ops git change, newest-first.\n\nA commit names the objects of every org, so it opens only to a role that reads across orgs.\nFlat + cursor-paginated by default; ?group_by= buckets the page for\nsummaries. applied_revision (the Argo-synced SHA) turns state into\napplied/pending. Without it every entry is 'committed'.",
         "operationId": "gitops.log.list",
         "parameters": [
           {
@@ -45935,7 +46215,7 @@
               }
             ],
             "title": "Error",
-            "description": "Why the fire failed. Absent when it completed"
+            "description": "Why the fire failed, or which rules a completed fire ran without. Absent otherwise"
           },
           "execution_time_ms": {
             "type": "number",
@@ -46522,6 +46802,65 @@
         "title": "HyperDXTeamSources",
         "description": "One Search team and the DFE sources it holds."
       },
+      "IngestCredentialDeleteResponse": {
+        "properties": {
+          "closed_listeners": {
+            "items": {
+              "type": "string",
+              "enum": [
+                "http",
+                "grpc",
+                "otlp",
+                "splunk_hec",
+                "prometheus_rw"
+              ]
+            },
+            "type": "array",
+            "title": "Closed Listeners",
+            "description": "The deleted credential's listeners that no accepted credential lists now. Each stays closed to operator tokens until an operator opens it"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "title": "Dry Run",
+            "description": "Nothing was written: this is what the delete would do"
+          },
+          "apps_synced": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Apps Synced",
+            "description": "The app overlays the delete rewrote"
+          },
+          "apps_sync_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Apps Sync Error",
+            "description": "Why the app overlays were not brought into step, if not"
+          },
+          "restart_required": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Restart Required",
+            "description": "One command per app that cannot take the change in place"
+          }
+        },
+        "type": "object",
+        "required": [
+          "closed_listeners",
+          "dry_run"
+        ],
+        "title": "IngestCredentialDeleteResponse",
+        "description": "What deleting a credential leaves behind."
+      },
       "IngestCredentialResponse": {
         "properties": {
           "name": {
@@ -46722,7 +47061,15 @@
               }
             ],
             "title": "Apps Sync Error",
-            "description": "Why the app overlays were not brought into step, if not"
+            "description": "Why the app overlays were not brought into step, or after an edit or a rotate the receiver's bearer secrets, if not"
+          },
+          "restart_required": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Restart Required",
+            "description": "One command per app that cannot take the change in place"
           }
         },
         "type": "object",
@@ -46738,6 +47085,132 @@
         ],
         "title": "IngestCredentialWriteResponse",
         "description": "The credential a write leaves, and the token when this write minted one."
+      },
+      "IngestListenerResponse": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "enum": [
+              "http",
+              "grpc",
+              "otlp",
+              "splunk_hec",
+              "prometheus_rw"
+            ],
+            "title": "Name",
+            "description": "The listener, by its transport label"
+          },
+          "token_required": {
+            "type": "boolean",
+            "title": "Token Required",
+            "description": "A request without a valid token is refused with 401. True with a credential_count of 0 is a closed listener: no operator's token gets in, while the engine's own synthetic-data token still does on http"
+          },
+          "credential_count": {
+            "type": "integer",
+            "title": "Credential Count",
+            "description": "Accepted ingest credentials that list it, the engine's own not counted"
+          },
+          "closed_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Closed Reason",
+            "description": "Why every listener reads as closed, when the closed list cannot be read"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "token_required",
+          "credential_count"
+        ],
+        "title": "IngestListenerResponse",
+        "description": "A receiver listener that authenticates a bearer token."
+      },
+      "IngestListenerWriteResponse": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "enum": [
+              "http",
+              "grpc",
+              "otlp",
+              "splunk_hec",
+              "prometheus_rw"
+            ],
+            "title": "Name",
+            "description": "The listener, by its transport label"
+          },
+          "token_required": {
+            "type": "boolean",
+            "title": "Token Required",
+            "description": "A request without a valid token is refused with 401. True with a credential_count of 0 is a closed listener: no operator's token gets in, while the engine's own synthetic-data token still does on http"
+          },
+          "credential_count": {
+            "type": "integer",
+            "title": "Credential Count",
+            "description": "Accepted ingest credentials that list it, the engine's own not counted"
+          },
+          "closed_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Closed Reason",
+            "description": "Why every listener reads as closed, when the closed list cannot be read"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "title": "Dry Run",
+            "description": "Nothing was written: this is what the write would do"
+          },
+          "apps_synced": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Apps Synced",
+            "description": "The app overlays the change rewrote"
+          },
+          "apps_sync_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Apps Sync Error",
+            "description": "Why the app overlays were not brought into step, if not"
+          },
+          "restart_required": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Restart Required",
+            "description": "One command per app that cannot take the change in place"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "token_required",
+          "credential_count",
+          "dry_run"
+        ],
+        "title": "IngestListenerWriteResponse",
+        "description": "The listener as opening it leaves it."
       },
       "InitialSetupState": {
         "properties": {
@@ -46907,6 +47380,15 @@
             },
             "type": "array",
             "title": "Diff"
+          },
+          "not_shown": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Not Shown",
+            "description": "Each class/name the action changes that the caller may not read, left out of diff",
+            "default": []
           }
         },
         "type": "object",
@@ -48968,6 +49450,68 @@
         "title": "OrgResponse",
         "description": "An org as the API returns it."
       },
+      "OrgUpdateResponse": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "display_name": {
+            "type": "string",
+            "title": "Display Name"
+          },
+          "org_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Org Ids"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "string",
+            "title": "Updated At"
+          },
+          "apps_sync_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Apps Sync Error",
+            "description": "Why the app overlays were not brought into step, if not"
+          },
+          "restart_required": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Restart Required",
+            "description": "One command per app that cannot take the change in place"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "display_name",
+          "org_ids",
+          "enabled",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "OrgUpdateResponse",
+        "description": "An org after an update, and what the apps still need."
+      },
       "OrgsListOrderBy": {
         "type": "string",
         "enum": [
@@ -49897,6 +50441,44 @@
           "items"
         ],
         "title": "Page[IngestCredentialResponse]"
+      },
+      "Page_IngestListenerResponse_": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/IngestListenerResponse"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "next_page_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Page Token"
+          },
+          "total_size": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Size"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "title": "Page[IngestListenerResponse]"
       },
       "Page_KindModel_": {
         "properties": {
@@ -52633,6 +53215,17 @@
             "type": "integer",
             "title": "Remaining",
             "description": "Unused tokens in the set"
+          },
+          "pending": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AccountGitPending"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A new set waiting on review: the set above stays live until it merges. Null when none waits, or when the review branches can't be read. A review closed without merging counts until its branch is deleted."
           }
         },
         "type": "object",
@@ -53533,7 +54126,7 @@
               }
             ],
             "title": "Error",
-            "description": "Why the fire failed. Absent when it completed"
+            "description": "Why the fire failed, or which rules a completed fire ran without. Absent otherwise"
           },
           "execution_time_ms": {
             "type": "number",
@@ -62069,6 +62662,15 @@
             },
             "type": "array",
             "title": "Diff"
+          },
+          "not_shown": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Not Shown",
+            "description": "Each class/name the definition changes that the caller may not read, left out of diff. An error on one gives no reason",
+            "default": []
           }
         },
         "type": "object",

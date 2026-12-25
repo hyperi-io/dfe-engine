@@ -211,11 +211,15 @@ match is [hunt-match-delivery.md](hunt-match-delivery.md).
 
 ## Hunt customers
 
-A hunt's `customers` are org names. The engine resolves each to the org's tenant ids when it saves the hunt and stores them as `customer_tenant_ids`, and the runner reads the rows with one of them in `_org_id` and no others. Every org create, update and delete stores that org's tenant ids afresh in each hunt naming it, as one deploy-repo change, before the org itself is written. A deleted org keeps its name in `customers` and loses its stored ids, so the hunt fails every fire as `unknown_customers` and holds its watermark until someone edits it. A hunt carrying a direct `query` instead of `rules` is trusted SQL from the operator-controlled deploy repo, and no customer holds it.
+A hunt's `customers` are org names. The engine resolves each to the org's tenant ids when it saves the hunt and stores them as `customer_tenant_ids`, and the runner reads the rows with one of them in `_org_id` and no others. ClickHouse's own [org row policies](../control-plane/rbac-clickhouse.md#a-hunt-rule-runs-under-the-same-policies) hold a rule to the same ids. Every org create, update and delete stores that org's tenant ids afresh in each hunt naming it, as one deploy-repo change, before the org itself is written. A deleted org keeps its name in `customers` and loses its stored ids, so the hunt fails every fire as `unknown_customers` and holds its watermark until someone edits it. A hunt carrying a direct `query` instead of `rules` is trusted SQL from the operator-controlled deploy repo, and no customer holds it.
 
 In production+team the hunt change waits on review while the org is written at once. So an org create or update is refused with 409 `tenant_id_held` when it takes a tenant id a hunt reads for another org, on main or on an unmerged review branch. Merge or delete that branch, or edit the hunt, to release the id. A squash merge leaves the branch behind, so turn on the forge's auto-delete of merged head branches. The startup seed skips such an org, and one the forge cannot check, until the next boot.
 
 Accepted residual: the runner keeps the hunts it loaded until its next reload (`--reload-every` ticks of `hunts.runner_poll_seconds`, 20 x 15 s = 300 s at the defaults, plus `huntRunner.gitSync.period` on Kubernetes), so a tenant id deleted and given to a new org inside that window can fire once on the old org's hunt.
+
+A rule condition may not name `_org_id`, or read it through `*` or `COLUMNS('...')`, because the hunt picks the orgs: name them in its `customers`. A field of the record called `_org_id` is read as `_json._org_id`. A hunt's direct `query` is not a rule condition and may name it.
+
+A caller who isn't granted every org may name only orgs their `hunt:write` reaches, else the write answers 403 `org_not_granted`. An edit that leaves the customers as stored is allowed. A Sigma run's `hunt_customers` are held the same way to `sigma:write`.
 
 ## Lookup databases
 
@@ -226,7 +230,7 @@ The runner's ClickHouse user reads every org, so a listed database must hold sha
 - Each of its tables must hold its rows itself, on a `MergeTree`-family, `Log`, `TinyLog`, `StripeLog`, `Memory` or `EmbeddedRocksDB` engine, with no `_org_id` column. A view, `Merge`, `Distributed`, `Set` or `Join` table is refused. The runner refuses to start while one is there, and stops at the reload that first finds one.
 - The engine refuses to start too when ClickHouse answers at its start. When it does not, the engine starts with the check unrun and logs a warning, and the runner's check still applies.
 - `system`, `information_schema` and the data database cannot be listed.
-- The runner's `hunt_runner` service role needs `SELECT` on each listed database, added to its grants as a governed-ops edit.
+- The runner's ClickHouse user needs `SELECT` on each listed database: `GRANT SELECT ON <db>.* TO dfe_hunt_runner`.
 
 ## Sigma views
 

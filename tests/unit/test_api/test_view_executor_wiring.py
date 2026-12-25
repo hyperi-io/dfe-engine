@@ -46,7 +46,7 @@ def test_a_failed_build_is_not_kept(app, client, admin_headers):
     assert getattr(app.state, "view_executor", None) is None
 
 
-def test_a_clickhouse_it_cannot_reach_is_a_503_not_configured(
+def test_a_clickhouse_it_cannot_reach_is_a_503_service_unavailable(
     app, client, admin_headers, api_settings, unused_tcp_port
 ):
     """With a password but nothing listening, the build fails on the connect."""
@@ -57,5 +57,5 @@ def test_a_clickhouse_it_cannot_reach_is_a_503_not_configured(
     resp = client.post(EXECUTE, headers=admin_headers, json={})
 
     assert resp.status_code == 503, resp.text
-    assert resp.json()["code"] == "not_configured"
+    assert resp.json()["code"] == "service_unavailable"
     assert getattr(app.state, "view_executor", None) is None

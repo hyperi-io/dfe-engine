@@ -28,6 +28,9 @@ A new set replaces the old one in one commit, so every old token and every sessi
 one opened stops working at once. The admin who issues it is signed in and can
 issue again if the printout is lost. The token format, hash and constant-time
 compare are the API keys' (:func:`~dfe_engine.auth.api_keys.mint_token`).
+
+While ``auth.yaml`` doesn't load, no token or token session works. An earlier version
+of the file could bring a burnt token back, so none is read.
 """
 
 import hmac
@@ -37,14 +40,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from dfe_engine.auth import auth_settings
 from dfe_engine.auth.api_keys import mint_token, parse_token, token_matches
+from dfe_engine.auth.auth_settings import CLASS, NAME, AuthSettingsError
+from dfe_engine.auth.password_reviews import PasswordFile
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
 from dfe_engine.gitcrud.engine import GitCrud, ResourceNotFoundError
-from dfe_engine.gitops.repo import PublishResult
+from dfe_engine.gitops.repo import GitopsUnavailableError, PublishResult
+from dfe_engine.yaml_utils import yaml_load_string
 
-# The governed settings doc the break-glass hash is committed to.
-CLASS = "gov_settings"
-NAME = "auth"
 KEY = "recovery_tokens"
 
 KIND = "rt"
@@ -84,6 +88,20 @@ class Redeemed:
     remaining: int
 
 
+class _SetFile(PasswordFile):
+    """The settings file, its reviews told apart by when their token set was issued."""
+
+    __slots__ = ()
+
+    def value(self, content: str) -> str:
+        doc = yaml_load_string(content) or {}
+        section = doc.get(KEY) if isinstance(doc, dict) else None
+        return str(section.get("issued_at", "")) if isinstance(section, dict) else ""
+
+
+SET_FILE = _SetFile(CLASS, NAME)
+
+
 def subject(token_id: str) -> str:
     """The ``sub`` a session opened by *token_id* carries."""
     return f"{SUBJECT_PREFIX}{token_id}"
@@ -103,11 +121,24 @@ def _remaining(entries: dict[str, dict]) -> int:
 
 
 def _read(crud: GitCrud) -> dict:
-    """The auth settings doc. Absent reads as empty."""
+    """The auth settings doc. Absent reads as empty.
+
+    Raises:
+        AuthSettingsError: The file doesn't load.
+        GitopsUnavailableError: The deploy repo isn't cloned.
+    """
     try:
-        return crud.get(CLASS, NAME)
+        doc = crud.get(CLASS, NAME)
     except ResourceNotFoundError:
         return {}
+    except GitopsUnavailableError:
+        raise
+    except Exception:
+        doc = None
+    if not isinstance(doc, dict):
+        # The parser's own error can quote the file, hashes included, so it isn't chained.
+        raise AuthSettingsError(f"{auth_settings.path(crud)} in the deploy repo does not load")
+    return doc
 
 
 def _message(summary: str, actor: str) -> str:
@@ -127,10 +158,12 @@ def _update(
         The commit, or None when *change* left the file alone.
 
     Raises:
+        AuthSettingsError: The file doesn't load or can't be written back.
         DeployRepoBusyError: Other writes moved the deploy repo on every attempt.
     """
 
     def _attempt() -> PublishResult | None:
+        auth_settings.check_writable(crud)
         try:
             doc, revision = crud.get_with_revision(CLASS, NAME)
         except ResourceNotFoundError:
@@ -170,10 +203,12 @@ def write_set(crud: GitCrud, issued: IssuedSet, actor: str, *, branch: str = "")
     written over. A review branch leaves that to the merge.
 
     Raises:
+        AuthSettingsError: The file doesn't load or can't be written back.
         DeployRepoBusyError: Other writes moved main on every attempt.
     """
     message = _message(f"issue {len(issued.tokens)} recovery tokens", actor)
     if branch:
+        auth_settings.check_writable(crud)
         doc = _read(crud)
         doc[KEY] = issued.section
         return crud.put(CLASS, NAME, doc, actor, message, branch=branch)
@@ -187,7 +222,11 @@ def write_set(crud: GitCrud, issued: IssuedSet, actor: str, *, branch: str = "")
 
 
 def status(crud: GitCrud) -> SetStatus:
-    """The current set's issue record and how many of its tokens are unused."""
+    """The current set's issue record and how many of its tokens are unused.
+
+    Raises:
+        AuthSettingsError: The file doesn't load.
+    """
     doc = _read(crud)
     section = doc.get(KEY)
     if not isinstance(section, dict):
@@ -225,6 +264,7 @@ def redeem(crud: GitCrud, token: str) -> Redeemed | None:
     token at once cannot both win: the loser reads the doc again and finds it used.
 
     Raises:
+        AuthSettingsError: The file doesn't load or can't be written back.
         DeployRepoBusyError: Other writes moved the deploy repo on every attempt.
     """
     parsed = _parse(token)
@@ -254,7 +294,11 @@ def redeem(crud: GitCrud, token: str) -> Redeemed | None:
 
 
 def session_live(crud: GitCrud, token_id: str, marker: str) -> bool:
-    """Whether the session *token_id* opened under *marker* is still the token's session."""
+    """Whether the session *token_id* opened under *marker* is still the token's session.
+
+    Raises:
+        AuthSettingsError: The file doesn't load.
+    """
     entry = _entries(_read(crud)).get(token_id)
     if not marker or entry is None:
         return False
@@ -265,6 +309,7 @@ def end_session(crud: GitCrud, token_id: str, actor: str) -> None:
     """End the session *token_id* opened. A token with none open, or no longer in the set, is left alone.
 
     Raises:
+        AuthSettingsError: The file doesn't load or can't be written back.
         DeployRepoBusyError: Other writes moved the deploy repo on every attempt.
     """
 

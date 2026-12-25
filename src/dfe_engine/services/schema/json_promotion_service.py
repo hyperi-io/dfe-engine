@@ -26,6 +26,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from scalo.resilience import ServiceUnavailable
+
 from dfe_engine.clickhouse.quoting import quote_identifier
 from dfe_engine.orgs.available_ids import ORG_ID_COLUMN
 from dfe_engine.orgs.tenant_scope import org_condition
@@ -572,7 +574,7 @@ def discover_paths(
 
     try:
         rows = client.execute(sql, parameters=params)
-    except JsonPromotionError:
+    except JsonPromotionError, ServiceUnavailable:
         raise
     except Exception as exc:
         raise JsonPromotionError(f"JSON path discovery failed: {exc}") from exc

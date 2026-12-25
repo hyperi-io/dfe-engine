@@ -187,6 +187,23 @@ def test_a_file_main_held_before_the_review_does_not_merge_it(tmp_path):
     assert [f.content for f in repo.review_branch_files("config/hunts")] == ["c: 1\n", "c: 9\n"]
 
 
+def test_a_review_main_was_merged_into_starts_from_that_main_whatever_the_clocks_said(tmp_path):
+    repo = _local(tmp_path)
+    path, main, review = str(repo.path), porcelain.active_branch(str(repo.path)), "dfe/hunt/x/1"
+    _commit(repo, 45, "c: 1\n")
+    porcelain.branch_create(path, review)
+    _commit(repo, 100, "x: 1\n", branch=review, name="config/hunts/x.yaml")
+    _commit(repo, 40, "c: 2\n")
+    _commit(repo, 50, "c: 3\n")
+    porcelain.checkout(path, review)
+    porcelain.merge(path, main, author=b"t <t@t>", committer=b"t <t@t>")
+    porcelain.checkout(path, main)
+
+    [change] = repo.review_branch_files("config/hunts")
+
+    assert (change.name, change.base) == ("x.yaml", repo.head_revision())
+
+
 def test_a_branch_outside_the_review_prefix_is_not_a_review(tmp_path):
     repo = _local(tmp_path)
     repo.publish({"config/hunts/a.yaml": "a: 2\n"}, "r", branch="feature/x")

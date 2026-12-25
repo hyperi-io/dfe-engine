@@ -146,10 +146,12 @@ def _execute(stack, label: str):
 def test_startup_reconciles_the_reader_with_tenant_isolation_off(stack, ch_client):
     users = {r[0] for r in ch_client.query("SELECT name FROM system.users").result_rows}
     assert READER in users
-    tenant_roles = ch_client.query(
-        "SELECT count() FROM system.roles WHERE name = 'dfe_tenant_role'"
+    # The tenant role is there for a hunt's rules alone, so its policies fence no user's reads.
+    held_by = ch_client.query(
+        "SELECT user_name, role_name FROM system.role_grants"
+        " WHERE granted_role_name = 'dfe_tenant_role'"
     ).result_rows
-    assert tenant_roles == [(0,)]
+    assert held_by == [(None, "dfe_hunt_rule_role")]
 
 
 def test_a_view_returns_rows_and_runs_as_the_reader(stack):

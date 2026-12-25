@@ -68,6 +68,11 @@ class _Attempts:
             Exception("Code: 192. DB::Exception: There is no user `x`. (UNKNOWN_USER)"),
             "authentication",
         ),
+        (Exception("Code: 511. DB::Exception: There is no role `x`. (UNKNOWN_ROLE)"), "role"),
+        (
+            Exception("Code: 512. DB::Exception: Role should be granted. (SET_NON_GRANTED_ROLE)"),
+            "role",
+        ),
         (ConnectionRefusedError("[Errno 111] Connection refused"), "connection"),
         (Exception(_OUT_OF_MEMORY), "capacity"),
         (
@@ -83,6 +88,8 @@ class _Attempts:
     ids=[
         "auth-failed",
         "unknown-user",
+        "no-role",
+        "role-not-granted",
         "outage",
         "out-of-memory",
         "no-query-slot",

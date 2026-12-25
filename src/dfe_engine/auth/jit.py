@@ -52,7 +52,7 @@ from dfe_engine.auth.models import AuthenticationError, Scope, ScopedGrant, plat
 from dfe_engine.auth.protected_accounts import resolve_floor
 from dfe_engine.auth.scim_mapping import SCIM_SOURCE_PROVIDER
 from dfe_engine.http_errors import describe_http_error
-from dfe_engine.names import VALID_NAME
+from dfe_engine.names import VALID_NAME, ascii_fold
 from dfe_engine.orgs.role_groups import org_role_groups_held
 
 if TYPE_CHECKING:
@@ -86,6 +86,12 @@ _EMAIL_UNTRUSTED_MESSAGE = (
     "is trusted for. Ask a DFE administrator to trust your email domain on it."
 )
 
+# Says what fixes it without naming the account: the caller is unauthenticated.
+_ACCOUNT_EMPTIED_MESSAGE = (
+    "OIDC login refused: the file of the DFE account for this sign-in is damaged. Ask a DFE "
+    "administrator to restore it."
+)
+
 # A subject here takes an API key's groups (api/deps.py), so no IdP may assert one.
 API_KEY_SUBJECT_PREFIX = "apikey:"
 
@@ -110,16 +116,22 @@ class JitIdentityCollisionError(AuthenticationError):
 
 
 class JitAccountUnavailableError(AuthenticationError):
-    """The IdP identity's own account is disabled or blocked.
+    """The IdP identity's own account is disabled or blocked, or its file is damaged.
 
     Attributes:
         user_id: The IdP-asserted subject.
-        reason: ``account_disabled`` or ``account_blocked``.
+        reason: ``account_disabled``, ``account_blocked`` or ``account_emptied``.
     """
+
+    _MESSAGES = {
+        "account_blocked": "Account blocked",
+        "account_disabled": "Account disabled",
+        "account_emptied": _ACCOUNT_EMPTIED_MESSAGE,
+    }
 
     def __init__(self, user_id: str, reason: str) -> None:
         """Record the refused subject and why its account is unavailable."""
-        super().__init__("Account blocked" if reason == "account_blocked" else "Account disabled")
+        super().__init__(self._MESSAGES[reason])
         self.user_id = user_id
         self.reason = reason
 
@@ -193,6 +205,10 @@ class JitLinkRequiredError(AuthenticationError):
         self.reason = "link_required"
         self.source_provider = source_provider
         self.user_id = user_id
+
+
+class DamagedAccountError(RuntimeError):
+    """An account file that doesn't load may be the account a first sign-in's email belongs to."""
 
 
 class JitProvisioner:
@@ -308,7 +324,7 @@ class JitProvisioner:
         wanted_email = email.strip()
         wanted_name = name.strip()
 
-        key, existing = self._session_account(safe_name, user_id)
+        key, existing = self._session_account(safe_name, user_id, source_provider)
         stale_record = ""
         if (existing is not None) and (existing.is_link_record):
             self._require_same_identity(existing, user_id, source_provider)
@@ -518,7 +534,7 @@ class JitProvisioner:
         now = datetime.now(UTC).isoformat()
         listed = self._groups.list() if groups is None else groups
 
-        key, existing = self._session_account(safe_name, user_id)
+        key, existing = self._session_account(safe_name, user_id, source_provider)
         stale_record = ""
         if existing is not None:
             self._require_same_identity(existing, user_id, source_provider)
@@ -543,7 +559,9 @@ class JitProvisioner:
                 user_id=user_id,
             )
 
-        candidates = self._link_candidates(email=ticket.email, provider=source_provider)
+        candidates = self._link_candidates(
+            email=ticket.email, provider=source_provider, user_id=user_id
+        )
         names = [candidate.username for candidate in candidates]
         if (names != [ticket.account]) or (candidates[0].source_provider):
             self._refuse_stale_link(source_provider=source_provider, user_id=user_id)
@@ -642,7 +660,7 @@ class JitProvisioner:
 
         An account an IdP owns is linked at once. A local one raises ``JitLinkRequiredError`` once it is known to be available and to hold a role with this sign-in.
         """
-        candidates = self._link_candidates(email=email, provider=source_provider)
+        candidates = self._link_candidates(email=email, provider=source_provider, user_id=user_id)
         if not (candidates):
             return None
         if len(candidates) > 1:
@@ -673,8 +691,33 @@ class JitProvisioner:
             account=person.username, source_provider=source_provider, user_id=user_id
         )
 
-    def _link_candidates(self, *, email: str, provider: str) -> list[Account]:
+    def _refuse_damaged(self, *, email: str, source_provider: str, user_id: str) -> None:
+        """Refuse a first sign-in whose email may be a damaged account's.
+
+        An emptied file keeps only its name, which a connector that sends the email as
+        ``userName`` makes from it. Any other damaged file could be this person's account.
+
+        Raises:
+            JitAccountUnavailableError: A damaged account has this email, or the name made from it.
+            DamagedAccountError: A damaged account's email can't be told.
+        """
+        wanted = ascii_fold(email.strip())
+        damaged = {
+            name: held
+            for name, held in self._accounts.damaged().items()
+            if name not in self._protected
+        }
+        for name, held in damaged.items():
+            if name == self.sanitise_username(email) or ascii_fold(held.strip()) == wanted:
+                audit_jit_login_refused(user_id, source_provider, "account_emptied")
+                raise JitAccountUnavailableError(user_id, "account_emptied")
+        if damaged:
+            logger.error("A first sign-in needs these account files restored", accounts=[*damaged])
+            raise DamagedAccountError(f"{len(damaged)} account files do not load")
+
+    def _link_candidates(self, *, email: str, provider: str, user_id: str) -> list[Account]:
         """The accounts a sign-in through *provider* may link to by *email*, each one it reaches (:meth:`_reaches`). Only the provider ``scim`` is bound to links to SCIM accounts, and none while it is unbound."""
+        self._refuse_damaged(email=email, source_provider=provider, user_id=user_id)
         scim_provider = self._bindings.get(SCIM_SOURCE_PROVIDER)
         candidates = link_candidates(
             accounts=self._accounts.scan(), email=email, protected=self._protected
@@ -708,6 +751,9 @@ class JitProvisioner:
 
     def _linked_person(self, *, record: Account) -> Account | None:
         """The account the link record *record* binds, never a recovery credential."""
+        self._refuse_emptied(
+            record.linked_to, source_provider=record.source_provider, user_id=record.subject
+        )
         person = linked_person(record=record, store=self._accounts)
         if (person is None) or (person.username in self._protected):
             return None
@@ -858,7 +904,9 @@ class JitProvisioner:
         audit_jit_login_refused(user_id, source_provider, "protected_account")
         raise JitIdentityCollisionError(user_id, source_provider, "protected_account")
 
-    def _session_account(self, safe_name: str, user_id: str) -> tuple[str, Account | None]:
+    def _session_account(
+        self, safe_name: str, user_id: str, source_provider: str
+    ) -> tuple[str, Account | None]:
         """The account a session for *user_id* binds to, and the name it is stored under.
 
         The session looks the raw subject up before the sanitised one
@@ -866,11 +914,18 @@ class JitProvisioner:
         raw subject is the one this login reconciles. A stem-named shadow beside it
         would be a second account for one identity.
         """
-        if user_id != safe_name:
-            named = self._accounts.get(user_id)
+        for name in dict.fromkeys((user_id, safe_name)):
+            named = self._accounts.get(name)
             if named is not None:
-                return user_id, named
-        return safe_name, self._accounts.get(safe_name)
+                return name, named
+            self._refuse_emptied(name, source_provider=source_provider, user_id=user_id)
+        return safe_name, None
+
+    def _refuse_emptied(self, name: str, *, source_provider: str, user_id: str) -> None:
+        """Refuse a sign-in while its account *name* has an empty file, since what that held is unknown."""
+        if self._accounts.is_emptied(name):
+            audit_jit_login_refused(user_id, source_provider, "account_emptied")
+            raise JitAccountUnavailableError(user_id, "account_emptied")
 
     def _require_same_identity(self, existing: Account, user_id: str, source_provider: str) -> None:
         """Refuse when the stored account is not this IdP identity's own.

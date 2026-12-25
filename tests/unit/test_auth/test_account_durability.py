@@ -14,13 +14,20 @@ class and reports whether the durable copy has caught up. These tests drive a RE
 direct commit vs review PR vs CLI fallback -- is exercised end to end.
 """
 
+import itertools
+import os
+import subprocess
 import time
+from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from dulwich import porcelain
+from dulwich import graph, porcelain
 from dulwich.objects import Commit
+from dulwich.refs import Ref
 from dulwich.repo import Repo
+from support.deploy_remote import seeded_remote
 
 from dfe_engine.auth import account_durability as ad
 from dfe_engine.auth import breakglass
@@ -28,7 +35,7 @@ from dfe_engine.auth.accounts import Account, AccountStore
 from dfe_engine.gitcrud.auto_merge import set_stored
 from dfe_engine.gitcrud.engine import GitCrud
 from dfe_engine.gitcrud.forge import PullRequest
-from dfe_engine.gitops.repo import GitopsRepo
+from dfe_engine.gitops.repo import GitopsRemoteError, GitopsRepo
 from tests.support.present import present
 
 # A well-formed-looking bcrypt hash: durability compares hash STRINGS, never verifies.
@@ -479,6 +486,271 @@ def test_hydrate_writes_a_later_session_end_back_to_the_deploy_repo(tmp_path):
     assert present(rebuilt.get("admin")).session_marker() == ended.session_marker()
 
 
+# -- Hydration beside a review on the remote ------------------
+
+_REVIEW = "dfe/governance/account-admin/r1"
+_REVIEW_AGAIN = "dfe/governance/account-admin/r2"
+_ANOTHER = "dfe/governance/account-admin/r0"
+_BAD_DATE = "password_hash: 2020-99-99\n"
+
+
+class _Deploy:
+    """An engine with a changed password on review, and the operators and forge around it.
+
+    Each commit is a minute after the last: dulwich refuses to push some merges of commits
+    made in one second.
+    """
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
+        minutes = itertools.count(1_700_000_000, 60)
+        for module in ("dulwich.porcelain", "dulwich.worktree"):
+            clock = SimpleNamespace(**{**vars(time), "time": lambda: next(minutes)})
+            monkeypatch.setattr(f"{module}.time", clock)
+        self._tmp = tmp_path
+        self.remote, self.branch = seeded_remote(tmp_path)
+        self.engine, self.other, self.behind = map(self._clone, ("engine", "other", "behind"))
+        self.names = names or ("admin",)
+        self.to_main(_HASH_A)
+        self.live = _live(tmp_path, _account(password_hash=_HASH_B))
+        for name in self.names:
+            self.live.put(_account(name, _HASH_B))
+        self.review(_REVIEW)
+
+    def _clone(self, name: str) -> GitCrud:
+        path = str(self._tmp / name)
+        repo = GitopsRepo(local_path=path, repo_url=str(self.remote), branch=self.branch, push=True)
+        repo.ensure()
+        return GitCrud(repo)
+
+    def to_main(self, password_hash: str) -> None:
+        for name in self.names:
+            _publish_seed(self.other, _account(name, password_hash))
+
+    def write(self, content: str, **target: str) -> None:
+        rel = "governance/rbac/accounts/admin.yaml"
+        self.other.repo.publish({rel: content}, "rbac: edit", **target)
+
+    def review(self, ref: str, password_hash: str = _HASH_B) -> None:
+        docs = [
+            (ad.ACCOUNTS_CLASS, name, _doc(_account(name, password_hash))) for name in self.names
+        ]
+        self.engine.put_many(docs, "admin", "rbac: change", branch=ref)
+
+    def delete(self) -> None:
+        for ref in porcelain.ls_remote(str(self.remote)).refs:
+            if ref.startswith(b"refs/heads/dfe/"):
+                porcelain.push(str(self.other.repo_path), str(self.remote), b":" + ref)
+
+    def merge(
+        self, clone: GitCrud, ref: str, *, keep: bool = False, content: str | None = None
+    ) -> None:
+        """Merge *ref* into *clone*'s main with a merge commit, and push main.
+
+        With *keep* the merge takes no file from *ref*. *content* is the admin's file in it.
+        """
+        who, path, head = b"t <t@t>", str(clone.repo_path), Ref(f"refs/heads/{ref}".encode())
+        porcelain.fetch(path, str(self.remote))
+        theirs = present(porcelain.ls_remote(str(self.remote)).refs[head])
+        if keep or content is not None:
+            with Repo(path) as repo:
+                if content is not None:
+                    file = "governance/rbac/accounts/admin.yaml"
+                    (Path(path) / file).write_text(content, encoding="utf-8")
+                    repo.get_worktree().stage([file])
+                repo.get_worktree().commit(b"m", author=who, committer=who, merge_heads=[theirs])
+        else:
+            porcelain.merge(path, theirs, no_ff=True, author=who, committer=who)
+        porcelain.push(path, str(self.remote), f"refs/heads/{self.branch}".encode())
+
+    def commit_behind(self) -> None:
+        """Commit on main in a clone that pushes nothing until it has pulled."""
+        path = self.behind.repo_path
+        porcelain.pull(str(path), str(self.remote), self.branch.encode())
+        (path / "note").write_text("x", encoding="utf-8")
+        porcelain.add(str(path), paths=[str(path / "note")])
+        porcelain.commit(str(path), message=b"note", author=b"t <t@t>", committer=b"t <t@t>")
+
+
+@pytest.mark.parametrize(
+    ("steps", "kept"),
+    [
+        ("nothing", True),
+        ("delete", False),
+        ("squash, delete", True),
+        ("squash, change main", False),
+        ("squash, roll back", False),
+        ("squash, delete, roll back", False),
+        ("merge", True),
+        ("merge, roll back", False),
+        ("merge, delete, roll back", False),
+        ("change main", True),
+        ("change main, delete", False),
+        ("change main, roll back", False),
+        ("commit behind, squash, roll back, pull behind", False),
+        ("commit behind, change main, delete, review again, pull behind", True),
+        ("squash, commit behind, change main, delete, review again, pull behind", True),
+        (
+            "change main, roll back, commit behind, change main, delete, review again, pull behind",
+            True,
+        ),
+        ("another review, merge another and keep main's", True),
+        ("another review, end a session on main, merge another and keep main's", True),
+        ("another review, merge another and keep main's, delete", False),
+        ("commit behind, change main, delete, review again, pull behind and keep its own", False),
+        ("another review, merge another unresolved, change main", True),
+        ("another review, merge another unresolved, roll back", True),
+        ("commit behind, change main, pull behind unresolved, change main", True),
+        ("commit behind, change main, roll back, pull behind unresolved, roll back", False),
+        ("another review does not load", True),
+        ("delete, another review does not load", False),
+        ("break main, roll back", True),
+        ("empty main, roll back", True),
+        ("break main, roll back, delete", False),
+        ("break main, squash, roll back", False),
+        ("squash and delete during the start", True),
+        ("start, squash, delete, fail two looks at main", True),
+        ("break main", True),
+        ("delete, break main", True),
+        ("break main, take the remote away", True),
+        ("take the remote away", True),
+        ("delete, take the remote away", True),
+    ],
+)
+def test_hydrate_keeps_a_password_only_while_the_remote_has_its_review(
+    tmp_path, monkeypatch, audit_events, steps, kept
+):
+    """This clone's own copy of the review branch is never deleted, and never counts."""
+    deploy = _Deploy(tmp_path, monkeypatch)
+    engine, live = deploy.engine, deploy.live
+    away = tmp_path / "away.git"
+
+    def during_the_start() -> None:
+        real = GitopsRepo.review_branch_files
+
+        def later(repo, *args, **kwargs):
+            monkeypatch.setattr(GitopsRepo, "review_branch_files", real)
+            deploy.to_main(_HASH_B)
+            deploy.delete()
+            return real(repo, *args, **kwargs)
+
+        monkeypatch.setattr(GitopsRepo, "review_branch_files", later)
+
+    def fail_two_looks() -> None:
+        real, answers = GitopsRepo.remote_head, iter([False, False])
+
+        def look(repo):
+            if next(answers, True):
+                return real(repo)
+            raise GitopsRemoteError("timed out")
+
+        monkeypatch.setattr(GitopsRepo, "remote_head", look)
+
+    acts = {
+        "nothing": lambda: None,
+        "start": lambda: ad.hydrate_from_deploy_repo(engine, live),
+        "delete": deploy.delete,
+        "squash": lambda: deploy.to_main(_HASH_B),
+        "merge": lambda: deploy.merge(deploy.other, _REVIEW),
+        "change main": lambda: deploy.to_main(_HASH_C),
+        "roll back": lambda: deploy.to_main(_HASH_A),
+        "commit behind": deploy.commit_behind,
+        "pull behind": lambda: deploy.merge(deploy.behind, deploy.branch),
+        "pull behind and keep its own": lambda: deploy.merge(
+            deploy.behind, deploy.branch, keep=True
+        ),
+        "another review": lambda: deploy.review(_ANOTHER, _HASH_C),
+        "merge another and keep main's": lambda: deploy.merge(deploy.other, _ANOTHER, keep=True),
+        "merge another unresolved": lambda: deploy.merge(deploy.other, _ANOTHER, content=_BAD_DATE),
+        "pull behind unresolved": lambda: deploy.merge(
+            deploy.behind, deploy.branch, content=_BAD_DATE
+        ),
+        "end a session on main": lambda: _publish_seed(
+            deploy.other, _account().model_copy(update={"session_generation": 3})
+        ),
+        "review again": lambda: deploy.review(_REVIEW_AGAIN),
+        "another review does not load": lambda: deploy.write(_BAD_DATE, branch="dfe/another"),
+        "break main": lambda: deploy.write(_BAD_DATE),
+        "empty main": lambda: deploy.write("# none\n"),
+        "squash and delete during the start": during_the_start,
+        "fail two looks at main": fail_two_looks,
+        "take the remote away": lambda: deploy.remote.rename(away),
+    }
+    for step in steps.split(", "):
+        acts[step]()
+
+    ad.hydrate_from_deploy_repo(engine, live)
+
+    with Repo(str(engine.repo_path)) as repo:
+        assert f"refs/heads/{_REVIEW}".encode() in repo.get_refs()
+    assert (present(live.get("admin")).password_hash == _HASH_B) is kept
+    broken = "break main" in steps and "roll back" not in steps
+    unread = broken or away.exists()
+    assert live.unsettled == ({"admin": _HASH_B} if unread else {})
+    ad.settle_kept_passwords(engine, live)
+    assert bool(live.unsettled) is unread
+    if away.exists():
+        away.rename(deploy.remote)
+        ad.settle_kept_passwords(engine, live)
+        assert bool(live.unsettled) is broken
+    if broken:
+        deploy.to_main(_HASH_A)
+        ad.settle_kept_passwords(engine, live)
+    if unread:
+        settled = _HASH_A if "delete" in steps else _HASH_B
+        assert (present(live.get("admin")).password_hash, live.unsettled) == (settled, {})
+    skipped = [event for event in audit_events if "does not load" in event["event"]]
+    assert len({(event["ref"], event["file"]) for event in skipped}) == len(skipped)
+    assert "2020-99-99" not in str(audit_events)
+
+
+def test_a_start_walks_main_once_for_the_waiting_passwords_and_never_for_another(
+    tmp_path, monkeypatch
+):
+    """The one open review holds all three passwords, and each finds its merge base."""
+    deploy = _Deploy(tmp_path, monkeypatch, "admin", "bob", "kaz")
+    for number in range(4):
+        deploy.review(f"dfe/governance/account-admin/old-{number}", f"$2b$12${number}" + "D" * 52)
+    commits = []
+    for number in range(5):
+        deploy.other.repo.publish({"note": str(number)}, "note")
+        commits.append(present(deploy.other.head_revision()).encode())
+    reads = Counter[bytes]()
+    real = Repo.__getitem__
+
+    def counted(repo, name):
+        reads[bytes(name)] += 1
+        return real(repo, name)
+
+    compared = []
+    find = graph.find_merge_base
+    monkeypatch.setattr(
+        graph, "find_merge_base", lambda repo, ids: compared.append(ids[0]) or find(repo, ids)
+    )
+
+    ad.hydrate_from_deploy_repo(deploy.engine, deploy.live)
+    monkeypatch.setattr(Repo, "__getitem__", counted)
+    compared.clear()
+    ad.hydrate_from_deploy_repo(deploy.engine, deploy.live)
+
+    assert {account.password_hash for account in deploy.live.list()} == {_HASH_B}
+    assert reads[commits[2]] == 1
+    assert (len(compared), len(set(compared))) == (3, 1)
+
+
+def test_a_start_leaves_a_live_account_file_that_does_not_load(tmp_path):
+    gc = _gc(tmp_path)
+    for name in ("admin", "kaz"):
+        _publish_seed(gc, _account(name))
+    live = AccountStore(tmp_path / "live")
+    live.put(_account("kaz"))
+    path = tmp_path / "live" / "kaz.yaml"
+    path.write_text(_BAD_DATE, encoding="utf-8")
+
+    assert ad.hydrate_from_deploy_repo(gc, live) == 1
+
+    assert path.read_text(encoding="utf-8") == _BAD_DATE
+
+
 # -- A session end reaches the deploy repo --------------------
 
 
@@ -709,3 +981,43 @@ def test_not_git_backed_state_is_durable():
     assert state.committed is False  # not in git, durable in its own store
     assert state.merged is True
     assert state.pending is None
+
+
+@pytest.mark.parametrize("request_id", ["", "rq-(2)"], ids=["minted", "needs-quoting"])
+def test_the_merge_command_lands_the_change_from_a_fresh_clone(tmp_path, request_id):
+    """A clone made after the review holds the branch as ``origin/<branch>`` alone."""
+    remote, branch = seeded_remote(tmp_path)
+    repo = GitopsRepo(
+        local_path=str(tmp_path / "engine"), repo_url=str(remote), branch=branch, push=True
+    )
+    repo.ensure()
+    gc = GitCrud(repo)
+    _publish_seed(gc, _account(password_hash=_HASH_A))
+    outcome = ad.publish_account(
+        gc,
+        None,
+        environment=PROD,
+        mode="team",
+        username="admin",
+        doc=_doc(_account(password_hash=_HASH_B)),
+        summary="reset password",
+        actor="admin",
+        request_id=request_id,
+    )
+    pending = present(ad.state_from_outcome(gc, outcome).pending)
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "operator",
+        "GIT_AUTHOR_EMAIL": "operator@example.com",
+        "GIT_COMMITTER_NAME": "operator",
+        "GIT_COMMITTER_EMAIL": "operator@example.com",
+    }
+    clone = tmp_path / "operator"
+    subprocess.run(["git", "clone", str(remote), str(clone)], env=env, check=True)
+
+    subprocess.run(["sh", "-c", present(pending.command)], cwd=clone, env=env, check=True)
+
+    on_main = repo.read_remote_file("governance/rbac/accounts/admin.yaml")
+    assert _HASH_B in present(on_main)

@@ -28,6 +28,7 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field, field_validator
 from scalo.api import ProblemError, scalo_extra
 from scalo.concurrency import run_blocking
+from scalo.logger import logger
 
 from dfe_engine.api.deps import (
     CurrentUser,
@@ -44,7 +45,7 @@ from dfe_engine.api.v1.account_groups import check_role_assignment
 from dfe_engine.api.v1.auth import TokenResponse, end_caller_sessions, recovery_token_data
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth import account_durability, breakglass, recovery_tokens
-from dfe_engine.auth.account_durability import AccountGitState
+from dfe_engine.auth.account_durability import AccountGitPending, AccountGitState
 from dfe_engine.auth.accounts import (
     BCRYPT_MAX_PASSWORD_BYTES,
     Account,
@@ -58,6 +59,7 @@ from dfe_engine.auth.audit import (
     audit_recovery_token_login,
     audit_recovery_tokens_issued,
 )
+from dfe_engine.auth.auth_settings import AuthSettingsError
 from dfe_engine.auth.bootstrap import MIN_ADMIN_PASSWORD_LENGTH
 from dfe_engine.auth.models import Scope
 from dfe_engine.auth.rbac_scopes import scopes_dict
@@ -242,6 +244,12 @@ class RecoveryTokenSet(BaseModel):
     issued_by: str = Field(description="The admin who issued it")
     issued: int = Field(description="Tokens in the set")
     remaining: int = Field(description="Unused tokens in the set")
+    pending: AccountGitPending | None = Field(
+        default=None,
+        description="A new set waiting on review: the set above stays live until it merges. "
+        "Null when none waits, or when the review branches can't be read. A review closed "
+        "without merging counts until its branch is deleted.",
+    )
 
 
 async def require_admin_issuer(request: Request, user: CurrentUser) -> None:
@@ -272,7 +280,16 @@ async def _redeem(request: Request, token: str) -> recovery_tokens.Redeemed | No
     crud = getattr(request.app.state, "gitcrud", None)
     if crud is None:
         return None
-    return await run_blocking(recovery_tokens.redeem, crud, token)
+    try:
+        return await run_blocking(recovery_tokens.redeem, crud, token)
+    except AuthSettingsError as exc:
+        logger.warning("Recovery token not checked", error=str(exc))
+        # The caller is anonymous, so the file's fault stays in the log.
+        raise ProblemError(
+            503,
+            "Recovery tokens don't work until the deploy repo's auth settings are fixed",
+            code="service_unavailable",
+        ) from None
 
 
 @router.post(
@@ -285,7 +302,10 @@ async def _redeem(request: Request, token: str) -> recovery_tokens.Redeemed | No
             "description": "Too many refused tokens from this address; Retry-After gives "
             "the seconds to wait",
         },
-        503: {"description": "The deploy repo kept changing; try the token again"},
+        503: {
+            "description": "The deploy repo kept changing, so try the token again, or its "
+            "auth settings can't be used until they are fixed",
+        },
     },
 )
 async def recovery_login(
@@ -352,14 +372,26 @@ async def recovery_login(
     dependencies=[Depends(require_platform_action(scopes_dict["account_read"]))],
 )
 async def get_recovery_tokens(request: Request) -> RecoveryTokenSet:
-    """Report the current recovery token set: when it was issued, by whom, and how many are left."""
+    """Report the current recovery token set: when it was issued, by whom, and how many are left.
+
+    ``pending`` names the review a new set is waiting on.
+    """
     crud = _require_deploy_repo(request)
     current = await run_blocking(recovery_tokens.status, crud)
+    pending = await run_blocking(
+        functools.partial(
+            account_durability.recovery_token_review,
+            crud,
+            current.issued_at,
+            forge=getattr(request.app.state, "forge", None),
+        )
+    )
     return RecoveryTokenSet(
         issued_at=current.issued_at,
         issued_by=current.issued_by,
         issued=current.issued,
         remaining=current.remaining,
+        pending=pending,
     )
 
 

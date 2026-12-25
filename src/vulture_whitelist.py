@@ -26,6 +26,7 @@ _.org_routes, _.table_fields, _.table_schema_versions, _.topic_suffixes
 _.brokers
 _.action_writable, _.api_cors_origins, _.api_host, _.api_port, _.api_token, _.applies_routing
 _.apps_sync_error, _.apps_synced, _.as_of, _.associated_hunt_count
+_.closed_listeners, _.credential_count, _.token_required
 _.auth_enabled, _.auth_local_enabled
 _.authorization_url, _.availability, _.availability_reason, _.average, _.awaiting_review
 _.bucket_epoch, _.clickhouse_data_database, _.clickhouse_database, _.clickhouse_default_ttl_days
@@ -99,7 +100,7 @@ _.reload_contracts, _.reset_instance, _.reset_settings
 # Alerting code with no caller outside its tests (hunts/alert_grouping.py, alerting/dispatcher.py).
 _.AlertGroupingConfig, _.AlertStateManager, _.build_group_key, _.build_grouping_query
 _.check_cooldown, _.cooldown_td, _.dispatch, _.ensure_table_exists, _.get_ddl, _.has_group_by
-_.max_alerts_per_run, _.record_fire
+_.max_alerts_per_run, _.not_shown, _.record_fire
 
 # Documented library API (docs/data-plane/schema-classes.md, query-api-python.md).
 _.reference_root, _.to_csv, _.to_pandas

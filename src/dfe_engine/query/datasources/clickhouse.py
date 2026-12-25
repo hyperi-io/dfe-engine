@@ -46,6 +46,7 @@ class ClickHouseAdapter(DatasourceAdapter):
     def __init__(self, target: str, config: dict[str, Any] | None = None):
         super().__init__(target, config)
         self._manager = None
+        self._restricted_manager = None
         self._restricted_client = None
 
     @property
@@ -66,22 +67,21 @@ class ClickHouseAdapter(DatasourceAdapter):
         return self._manager
 
     def get_restricted_client(self, settings: Any = None) -> Any:
-        """Get a restricted clickhouse-connect client for parameterized view execution.
+        """Get a restricted client for parameterized view execution.
 
         Args:
             settings: The engine settings. None reads the process-wide ones.
 
         Returns:
-            A clickhouse-connect client authenticated as ``query_views.restricted_user``.
+            A client authenticated as ``query_views.restricted_user``, whose queries
+            reconnect and give up as the engine's own do.
 
         Raises:
             RestrictedReaderUnavailableError: When the reader has no password yet.
+            ServiceUnavailable: When ClickHouse cannot be reached within the budget.
         """
         if self._restricted_client is None:
-            import clickhouse_connect
-
-            from dfe_engine.clickhouse.client_settings import JSON_DATES_AS_TEXT
-            from dfe_engine.clickhouse.tls import resolve_clickhouse_tls
+            from dfe_engine.clickhouse import ClickHouseManager
             from dfe_engine.settings import get_settings
 
             settings = settings or get_settings()
@@ -92,24 +92,26 @@ class ClickHouseAdapter(DatasourceAdapter):
                 raise RestrictedReaderUnavailableError(
                     f"ClickHouse user {qv.restricted_user!r} has no password yet"
                 )
-            tls = resolve_clickhouse_tls(
-                secure=ch.secure,
-                ca_cert=ch.ca_cert,
-                host=ch.host,
-                outbound=settings.outbound_tls("clickhouse"),
+            manager = ClickHouseManager(
+                {
+                    "ch_host": ch.host,
+                    "ch_port": ch.port,
+                    "ch_username": qv.restricted_user,
+                    "ch_password": password,
+                    "ch_secure": ch.secure,
+                    "ch_ca_cert": ch.ca_cert,
+                },
+                settings=settings,
+                database=ch.database,
             )
-
-            connect_params: dict[str, Any] = {
-                "host": ch.host,
-                "port": ch.port,
-                "username": qv.restricted_user,
-                "password": password,
-                "database": ch.database,
-                "settings": dict(JSON_DATES_AS_TEXT),
-            }
-            connect_params.update(tls.connect_kwargs())
-
-            self._restricted_client = clickhouse_connect.get_client(**connect_params)
+            # Connected now, so a server that cannot be reached is a 503 here.
+            try:
+                manager.run_resilient(manager._live_client)
+            except Exception:
+                manager.close()
+                raise
+            self._restricted_manager = manager
+            self._restricted_client = manager.get_clickhouse_client()
 
         return self._restricted_client
 
@@ -261,8 +263,9 @@ class ClickHouseAdapter(DatasourceAdapter):
 
     def close(self) -> None:
         """Close what this adapter opened: its restricted client, and a manager it built."""
-        if self._restricted_client:
-            self._restricted_client.close()
+        if self._restricted_manager is not None:
+            self._restricted_manager.close()
+            self._restricted_manager = None
             self._restricted_client = None
         if self._manager is not None and self.config:
             self._manager.close()

@@ -21,6 +21,7 @@ from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.hunts.deploy_repo import DeployRepoStore
 from dfe_engine.hunts.hunt_config_registry import HuntConfigRegistry
 from dfe_engine.hunts.rule_registry import RuleRegistry
+from tests.support.held_callers import caller_in_group, define_role
 
 pytestmark = pytest.mark.usefixtures("customer_orgs")
 
@@ -357,3 +358,16 @@ def test_propagate_no_selection_is_empty_report(client, app, admin_headers, tmp_
     report = resp.json()["report"]
     assert report["total_selected"] == 0
     assert report["created"] == []
+
+
+def test_a_run_makes_hunts_only_over_orgs_the_caller_may_read(app, client, api_settings, tmp_path):
+    _wire_gitcrud(app, tmp_path)
+    define_role(app, "org_sigma", ["sigma:*"], scoped=True)
+    held = caller_in_group(app, api_settings, "sigma", roles=["org_sigma"], org_ids=["org_a"])
+
+    refused = held.post("/api/v1/sigma/propagate", json={"hunt_customers": ["org_b"]})
+
+    assert refused.status_code == 403, refused.text
+    assert refused.json()["code"] == "org_not_granted"
+    allowed = held.post("/api/v1/sigma/propagate", json={"hunt_customers": ["org_a"]})
+    assert allowed.status_code == 200, allowed.text

@@ -77,6 +77,7 @@ from scalo.deployment.test_support.shared_service import labels as owned_labels
 
 from tests.support.accounts import session_token
 from tests.support.clickhouse_cleanup import drop_database_and_policies
+from tests.support.hunt_client import hunt_user
 from tests.support.producer_contract import in_ci
 
 # Current ClickHouse LTS line, and the version dfe-infra actually deploys
@@ -675,6 +676,29 @@ def keeperless_ch_params(request):
         teardown()
 
 
+@pytest.fixture
+def stoppable_clickhouse(request):
+    """A ClickHouse of the test's own and the call that stops it, yielded as ``(params, stop)``."""
+    clickhouse_connect = pytest.importorskip("clickhouse_connect")
+    spec = _docker_spec("a ClickHouse the test stops")
+    test = request.node.nodeid
+    params, teardown = _spin_ch_on_docker(spec, keep=False, test=test)
+    name = _container_name(test, "clickhouse")
+
+    def stop() -> None:
+        _run([*_docker_prefix(spec), "stop", "-t", "30", name], timeout=90)
+
+    try:
+        _connect_when_ready(clickhouse_connect, params).close()
+    except Exception as exc:
+        teardown()
+        _unavailable(f"ClickHouse not reachable: {exc}")
+    try:
+        yield params, stop
+    finally:
+        teardown()
+
+
 def _published_params(docker: list[str], name: str, spec: str) -> dict:
     """Connection params for a container's published HTTP port."""
     # docker prints e.g. "0.0.0.0:49153" (take the last line, then the port)
@@ -913,6 +937,22 @@ def dfe_db(ch_client):
             drop_database_and_policies(ch_client, db)
         except Exception:
             pass
+
+
+@pytest.fixture
+def hunt_params(ch_client, ch_params, dfe_db):
+    """The connection of a user that may run a hunt over ``dfe_db``, its tables fenced."""
+    with hunt_user(ch_client, ch_params, dfe_db) as params:
+        yield params
+
+
+@pytest.fixture
+def hunt_client(hunt_params):
+    """A real ClickHouse client connected as ``hunt_params``."""
+    import clickhouse_connect
+
+    with clickhouse_connect.get_client(**hunt_params) as client:
+        yield client
 
 
 @pytest.fixture

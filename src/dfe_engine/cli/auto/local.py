@@ -131,6 +131,7 @@ def _read_orgs(crud: GitCrud) -> None:
     from dfe_engine.orgs.home import HomeOrgStore
     from dfe_engine.orgs.registry import OrgRegistry
     from dfe_engine.orgs.tenancy import Tenancy
+    from dfe_engine.orgs.token_listeners import TokenListenerStore
     from dfe_engine.source.registry import read_tenancy_from
 
     config_root = Path(get_settings().config_dir or "config")
@@ -143,6 +144,7 @@ def _read_orgs(crud: GitCrud) -> None:
         try:
             registry = OrgRegistry(config_root / "orgs")
             registry.home = HomeOrgStore(config_dir=config_root, crud=crud)
+            registry.token_listeners = TokenListenerStore(config_dir=config_root, crud=crud)
             return Tenancy.read(registry)
         except Exception as exc:  # damaged org files must not block a break-glass write
             logger.warning("orgs not read, overlays are compared as stored", error=str(exc))

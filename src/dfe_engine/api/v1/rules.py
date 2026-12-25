@@ -34,6 +34,7 @@ from dfe_engine.api.deps import (
     require_action,
 )
 from dfe_engine.api.errors import ErrorCode, empty_filter_refusal
+from dfe_engine.api.middleware.console_reads import read_under_budget
 from dfe_engine.api.review import (
     apply_review_headers,
     review_audit_detail,
@@ -594,7 +595,10 @@ async def create_rule_from_hyperdx(
     summary="Validate Rule From Search",
     response_model=RuleFromSearchCheck,
     responses=_REFUSED_RULE_RESPONSES,
-    dependencies=[Depends(require_action(scopes_dict["rule_validate"]))],
+    dependencies=[
+        Depends(require_action(scopes_dict["rule_validate"])),
+        Depends(read_under_budget),
+    ],
 )
 async def validate_rule_from_hyperdx(
     body: RuleFromHyperdxRequest,
@@ -740,19 +744,24 @@ def _create_rule_from_sql(
 @router.post(
     "/validate",
     response_model=SqlValidationResponse,
-    dependencies=[Depends(require_action(scopes_dict["rule_validate"]))],
+    dependencies=[
+        Depends(require_action(scopes_dict["rule_validate"])),
+        Depends(read_under_budget),
+    ],
 )
 def validate_rule_sql(
     body: SqlValidationRequest,
     user: CurrentUser,
     settings: Settings,
+    request: Request,
 ):
     """Validate a detection query (SELECT ... FROM ...) without creating a rule.
 
     Returns any syntax errors or validation issues found.
     """
     service = _rule_service(settings)
-    errors = service.validate_sql(body.sql)
+    readable = held_tenant_ids(request, user, scopes_dict["rule_validate"])
+    errors = service.validate_sql(body.sql, tenant_ids=readable)
 
     return SqlValidationResponse(valid=len(errors) == 0, errors=_map_sql_errors(errors))
 
@@ -760,7 +769,10 @@ def validate_rule_sql(
 @router.post(
     "/preview",
     response_model=RulePreviewResponse,
-    dependencies=[Depends(require_action(scopes_dict["rule_validate"]))],
+    dependencies=[
+        Depends(require_action(scopes_dict["rule_validate"])),
+        Depends(read_under_budget),
+    ],
 )
 def preview_rule(
     body: RulePreviewRequest,
@@ -816,7 +828,12 @@ def preview_rule(
     dependencies=[Depends(require_action(scopes_dict["rule_read"]))],
 )
 def get_rule(
-    name: str, user: CurrentUser, registry: RuleReg, settings: Settings, sources: OptionalSourceReg
+    name: str,
+    user: CurrentUser,
+    registry: RuleReg,
+    settings: Settings,
+    sources: OptionalSourceReg,
+    request: Request,
 ):
     """Get a detection rule by file name.
 
@@ -827,7 +844,8 @@ def get_rule(
         rule = registry.get(name)
     except RuleNotFoundError:
         raise ProblemError(404, f"Rule '{name}' not found", code="not_found") from None
-    sql_errors = _sql_errors_for_original_sql(settings, rule.original_sql)
+    readable = held_tenant_ids(request, user, scopes_dict["rule_read"])
+    sql_errors = _sql_errors_for_original_sql(settings, rule.original_sql, readable)
     return _rule_to_response(
         rule, sql_errors=sql_errors, source=_resolved(rule.source, rule.source_table, sources)
     )
@@ -1055,11 +1073,13 @@ def _preview_tenant_ids(
     return sorted(hunt_ids & set(readable))
 
 
-def _sql_errors_for_original_sql(settings: Settings, original_sql: str) -> list[SqlValidationError]:
+def _sql_errors_for_original_sql(
+    settings: Settings, original_sql: str, tenant_ids: list[str] | None
+) -> list[SqlValidationError]:
     if not original_sql.strip():
         return []
     service = _rule_service(settings)
-    return _map_sql_errors(service.validate_sql(original_sql))
+    return _map_sql_errors(service.validate_sql(original_sql, tenant_ids=tenant_ids))
 
 
 def _rule_to_response(

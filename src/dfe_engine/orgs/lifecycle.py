@@ -35,6 +35,7 @@ from dfe_engine.auth.audit import (
     audit_org_hyperdx_failed,
     audit_org_hyperdx_provisioned,
 )
+from dfe_engine.orgs.ingest_credentials import IngestListener
 from dfe_engine.orgs.models import Org
 from dfe_engine.orgs.registry import OrgRegistry
 from dfe_engine.orgs.role_groups import drop_org_role_groups, ensure_org_role_groups
@@ -100,7 +101,9 @@ class OrgLifecycleManager:
         audit_org_change(admin_id=admin_id, org_name=name, change="created")
         return org
 
-    async def delete_org(self, name: str, *, admin_id: str) -> None:
+    async def delete_org(
+        self, name: str, *, admin_id: str, held: frozenset[IngestListener] = frozenset()
+    ) -> None:
         """Delete an org from the registry.
 
         The dfe-hyperdx fork exposes no team-deletion endpoint, so the shared
@@ -110,9 +113,11 @@ class OrgLifecycleManager:
         Args:
             name: Org to delete.
             admin_id: Identity of the admin performing the operation.
+            held: Listeners the caller has confirmed closed.
 
         Raises:
             KeyError: If no org with *name* exists.
+            ListenersNotStoredError: If a listener added since could not be closed.
         """
         org = self._registry.get(name)
         if org is None:
@@ -121,7 +126,7 @@ class OrgLifecycleManager:
         # The org's groups go first, so a failed drop leaves the org to retry rather than orphaned groups.
         if self._groups is not None:
             drop_org_role_groups(group_store=self._groups, org=name)
-        self._registry.delete(name)
+        self._registry.delete(name, held=held)
         audit_org_change(admin_id=admin_id, org_name=name, change="deleted")
 
     # ------------------------------------------------------------------

@@ -32,19 +32,25 @@ With gitops disabled there is nowhere durable to hold the hash, so no break-glas
 account is seeded at all -- the deployment has only ``admin``.
 """
 
+from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING
 
 from scalo.logger import logger
 
+from dfe_engine.auth import auth_settings
 from dfe_engine.auth.accounts import Account, hash_password
+from dfe_engine.auth.auth_settings import CLASS, NAME, AuthSettingsError, RecoverySettings
+from dfe_engine.auth.password_reviews import PasswordFile, password_at_start
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
-from dfe_engine.gitcrud.engine import ResourceNotFoundError
+from dfe_engine.gitops.repo import GitopsRemoteError, GitopsUnavailableError
 
 if TYPE_CHECKING:
     from dfe_engine.auth.accounts import AccountStore
     from dfe_engine.auth.groups import GroupStore
     from dfe_engine.gitcrud.engine import GitCrud
+    from dfe_engine.gitops.branch_history import BranchHeads
 
 # The break-glass username is fixed: a deployment that has lost its UI recovers by
 # typing a name the operator can be told once, in the docs.
@@ -52,44 +58,36 @@ USERNAME = "breakglass"
 # Admin group, so the account resolves the admin role like any other member.
 GROUP = "dfe-admins"
 
-# Where the hash lives: the same governed settings class the auto-merge flag uses.
-CLASS = "gov_settings"
-NAME = "auth"
 KEY_HASH = "breakglass.password_hash"
 KEY_ENABLED = "breakglass.enabled"
+PASSWORD_FILE = PasswordFile(CLASS, NAME, section="breakglass")
 
 
-def _settings_doc(crud: GitCrud) -> dict:
-    """The governance auth settings doc. Absent or unreadable reads as empty.
+def _settings(crud: GitCrud) -> RecoverySettings:
+    """The auth settings, the defaults when no version of the file loads or there is no clone yet.
 
-    Fail-soft on purpose: a hand-edited auth.yaml that no longer parses must not
-    500 every login and every startup. An empty doc means no stored hash (no
-    break-glass account) and the enabled default.
+    Fail-soft on purpose: neither a file broken on main while the engine runs nor a forge
+    that was down at start must fail a login.
     """
     try:
-        return crud.get(CLASS, NAME)
-    except ResourceNotFoundError:
-        return {}
-    except Exception as exc:
-        logger.warning("break-glass settings file is unreadable", error=str(exc))
-        return {}
-
-
-def _section(crud: GitCrud) -> dict:
-    section = _settings_doc(crud).get("breakglass")
-    return section if isinstance(section, dict) else {}
+        return auth_settings.read(crud)
+    except (AuthSettingsError, GitopsUnavailableError) as exc:
+        logger.warning("No break-glass settings", error=str(exc))
+        return RecoverySettings()
 
 
 def _remote_hash(crud: GitCrud) -> str:
     """The hash the REMOTE deploy repo carries right now, or empty when it carries none.
 
-    Fail-soft for the same reason :func:`_settings_doc` is: an unreachable remote must
-    not stop a boot, and reading it as absent only costs a mint.
+    Fail-soft: an unreachable remote must not stop a boot, and reading it as absent only
+    costs a mint.
     """
     try:
         section = crud.get_remote(CLASS, NAME).get("breakglass")
     except Exception as exc:
-        logger.warning("Could not read the break-glass hash from the remote", error=str(exc))
+        # Only the forge's own error is free of the file's content.
+        error = str(exc) if isinstance(exc, GitopsRemoteError) else type(exc).__name__
+        logger.warning("Could not read the break-glass hash from the remote", error=error)
         return ""
     value = section.get("password_hash", "") if isinstance(section, dict) else ""
     return value if isinstance(value, str) else ""
@@ -99,8 +97,7 @@ def stored_hash(crud: GitCrud | None) -> str:
     """The committed bcrypt hash, or empty when there is none."""
     if crud is None:
         return ""
-    value = _section(crud).get("password_hash", "")
-    return value if isinstance(value, str) else ""
+    return _settings(crud).breakglass_hash
 
 
 def published_hash(crud: GitCrud) -> str:
@@ -111,13 +108,13 @@ def published_hash(crud: GitCrud) -> str:
 def is_enabled(crud: GitCrud | None) -> bool:
     """Whether the break-glass account may authenticate. Default and fallback: true.
 
-    An unreadable or absent setting leaves the recovery path open -- the account
-    still needs its password, and failing closed here would remove the very escape
-    hatch this account exists to be.
+    An absent setting leaves the recovery path open -- the account still needs its
+    password, and failing closed here would remove the very escape hatch this account
+    exists to be.
     """
     if crud is None:
         return True
-    return bool(_section(crud).get("enabled", True))
+    return _settings(crud).breakglass_enabled
 
 
 def set_enabled(crud: GitCrud, enabled: bool, actor: str) -> None:
@@ -180,24 +177,39 @@ def seed(
     crud: GitCrud | None,
     mint_password: str = "",
     recovery_email: str = "",
+    read_heads: Callable[[], BranchHeads] | None = None,
 ) -> str:
-    """Reconcile the break-glass account against the committed hash. Returns the hash.
+    """Reconcile the break-glass account against the committed hash. Returns the hash it now has.
 
     Mints the hash first when none is committed and a first-boot password was
     configured. With no gitcrud and no committed hash there is nothing durable to
-    seed from, so no account is created and an empty string comes back.
+    seed from, so no account is created and an empty string comes back. Nor is a hash
+    minted into a settings file that doesn't load. *read_heads* reads the deploy repo's
+    branches, once for every account of a start.
     """
     if crud is None:
         return ""
 
+    account = account_store.get(USERNAME)
+    if read_heads is None:
+        read_heads = partial(crud.repo.branch_heads, bound="read")
     digest = stored_hash(crud)
     if not digest and mint_password:
+        try:
+            auth_settings.check_writable(crud)
+        except AuthSettingsError as exc:
+            logger.warning("Minted no break-glass password", error=str(exc))
+            return ""
         digest = mint_hash(crud, mint_password)
+        # A read from before the mint has no hash on main.
+        read_heads = partial(crud.repo.branch_heads, bound="read")
         logger.info("Minted the break-glass password hash into the deploy repo")
     if not digest:
         return ""
 
-    account = account_store.get(USERNAME)
+    if account is not None and account.password_hash != digest:
+        on_main = password_at_start(crud, PASSWORD_FILE, account, account_store, read_heads)
+        digest = account.password_hash if on_main is None else on_main["password_hash"]
     from dfe_engine.auth.bootstrap import seeded_account_email
 
     wanted = seeded_account_email(USERNAME, recovery_email)

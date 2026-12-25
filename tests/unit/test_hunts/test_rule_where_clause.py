@@ -275,6 +275,18 @@ class TestAStoredRulesQueryCheck:
 
         assert "cannot plan this rule against dfe.events" in error.message
 
+    @pytest.mark.parametrize(
+        ("runner", "tenant_ids"),
+        [
+            pytest.param(None, ["acme-1"], id="the runner's user has no password"),
+            pytest.param(_Clickhouse(), [], id="the caller holds no org"),
+        ],
+    )
+    def test_a_plan_that_cannot_be_held_is_left_unchecked(self, runner, tenant_ids):
+        service = _service(ch_config={"ch_host": "never-asked"}, rule_client=lambda: runner)
+
+        assert service.check_stored("dfe", "events", "nope = 1", tenant_ids=tenant_ids) == []
+
     def test_an_unknown_field_is_named_with_where_a_field_in_the_record_is_read(self):
         client = _Clickhouse(
             plan_error=Exception(

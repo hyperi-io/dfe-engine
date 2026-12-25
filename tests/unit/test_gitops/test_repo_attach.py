@@ -102,7 +102,9 @@ def test_two_clones_at_once_leave_one_whole_tree(tmp_path: Path) -> None:
     assert not (repo.path / ".clone-staging").exists()
 
 
-@pytest.mark.parametrize("operation", ["refresh", "head_revision", "require_attached"])
+@pytest.mark.parametrize(
+    "operation", ["refresh", "head_revision", "branch_heads", "require_attached"]
+)
 def test_a_repo_that_was_never_cloned_refuses(tmp_path: Path, operation: str) -> None:
     repo = _repo(tmp_path, str(tmp_path / "nowhere.git"))
 

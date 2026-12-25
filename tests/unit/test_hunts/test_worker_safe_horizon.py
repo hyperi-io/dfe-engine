@@ -28,7 +28,13 @@ RULE = HuntStatement(
     source=("d", "src"),
     target=("d", "det"),
 )
-RULES_HUNT = HuntSpec(hunt_id="h", interval_seconds=600, queries=[RULE], customers=["acme"])
+RULES_HUNT = HuntSpec(
+    hunt_id="h",
+    interval_seconds=600,
+    queries=[RULE],
+    customers=["acme"],
+    tenant_ids=["acme"],
+)
 DIRECT_HUNT = HuntSpec(
     hunt_id="direct",
     interval_seconds=600,

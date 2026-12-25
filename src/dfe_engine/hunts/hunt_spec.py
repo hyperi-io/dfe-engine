@@ -64,6 +64,8 @@ class HuntSpec(BaseModel):
     # Every statement this hunt runs, each carrying its own INSERT target and a
     # {window} placeholder. One per rule when the hunt was compiled from `rules`.
     queries: list[HuntStatement] = []
+    # Each rule left out of queries while the others run, and why.
+    skipped_rules: dict[str, str] = {}
     # The org names a rules hunt reads, or None for a direct query, which is its own SQL.
     customers: list[str] | None = None
     # Tenant ids of those orgs, so a fire's volume estimate counts the same rows it reads.

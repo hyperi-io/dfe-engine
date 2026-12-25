@@ -17,19 +17,22 @@ stay valid. All statements are convergent: ``IF NOT EXISTS`` creates, and an
 objects that already exist.
 """
 
+from collections.abc import Collection
 from typing import Any, Self
 
 from dfe_schemas.render import Renderer
 
 from dfe_engine.clickhouse.quoting import quote_identifier, quote_literal
+from dfe_engine.clickhouse.role_catalogue import TENANT_SETTING
 
 from .models import (
+    HUNT_RULE_ROLE,
     TENANT_ROLE,
-    TENANT_SETTING,
     TENANT_SYSTEM_GRANTS,
     ChServiceRole,
     ChTier,
     meta_projection,
+    tenant_pin,
     tenant_policy_name,
 )
 
@@ -44,18 +47,37 @@ def _settings_kv(settings: dict[str, int]) -> str:
 _profile_settings = Renderer.profile_settings
 
 
+class FencedGrant(str):
+    """A statement run only when every statement in ``after`` went through.
+
+    A grant opening a table to a fenced role names the statements that fence it, so a
+    refused policy leaves the table closed rather than open. The drop of a policy names
+    the revoke of the read it fenced.
+    """
+
+    after: tuple[str, ...]
+
+    def __new__(cls, sql: str, *, after: Collection[str]) -> Self:
+        """The statement *sql*, held back when any of *after* failed."""
+        stmt = super().__new__(cls, sql)
+        stmt.after = tuple(after)
+        return stmt
+
+
 class ReplacingGrant(str):
     """A statement leaving a role holding exactly ``grants``, and what to run if it is refused.
 
     ClickHouse refuses the whole statement over one malformed entry, and the role
     then keeps every privilege it held. :meth:`fallback` revokes them all and grants
-    each entry on its own, so a refused list fails closed.
+    each entry on its own, so a refused list fails closed. ``after`` holds it back as it
+    does a :class:`FencedGrant`.
     """
 
     role: str
     grants: tuple[str, ...]
+    after: tuple[str, ...]
 
-    def __new__(cls, role: str, grants: list[str]) -> Self:
+    def __new__(cls, role: str, grants: list[str], *, after: Collection[str] = ()) -> Self:
         """The statement for *role* holding *grants*, or revoking everything when there are none."""
         if grants:
             sql = f"GRANT {', '.join(grants)} TO {role} WITH REPLACE OPTION"
@@ -64,6 +86,7 @@ class ReplacingGrant(str):
         stmt = super().__new__(cls, sql)
         stmt.role = role
         stmt.grants = tuple(grants)
+        stmt.after = tuple(after)
         return stmt
 
     def fallback(self) -> list[str]:
@@ -157,6 +180,9 @@ def render_service_user(role_def: ChServiceRole, pw_hash: str) -> list[str]:
     return stmts
 
 
+_TENANT_PREDICATE = f"has(splitByChar(',', getSetting('{TENANT_SETTING}')), _org_id)"
+
+
 def render_tenant_axis(
     tables: list[tuple[str, str]],
     deny_tables: list[tuple[str, str]] | None = None,
@@ -181,7 +207,6 @@ def render_tenant_axis(
     misconfigured grant fails closed and loudly rather than leaking.
     """
     role = quote_identifier(TENANT_ROLE)
-    predicate = f"has(splitByChar(',', getSetting('{TENANT_SETTING}')), _org_id)"
     stmts: list[str] = [f"CREATE ROLE IF NOT EXISTS {role}"]
     # Under select_from_system_db_requires_grant the system database is
     # deny-by-default, so the embedded HyperDX cannot build a field list without
@@ -189,7 +214,7 @@ def render_tenant_axis(
     # empty source.
     stmts.append(ReplacingGrant(role, list(TENANT_SYSTEM_GRANTS)))
     for db, table in tables:
-        stmts += _tenant_policy(db, table, using=predicate, role=role)
+        stmts += _tenant_policy(db, table, using=_TENANT_PREDICATE, role=role)
     for db, table in deny_tables or []:
         stmts += _tenant_policy(db, table, using="0", role=role)
     return stmts
@@ -209,6 +234,99 @@ def _tenant_policy(db: str, table: str, *, using: str, role: str) -> list[str]:
     return [
         f"CREATE ROW POLICY IF NOT EXISTS {policy} ON {target} {body}",
         f"ALTER ROW POLICY {policy} ON {target} {body}",
+    ]
+
+
+def _rule_role_base() -> tuple[str, str]:
+    """Create the rule role, then give it the tenant role every read it is granted relies on."""
+    role = quote_identifier(HUNT_RULE_ROLE)
+    return (
+        f"CREATE ROLE IF NOT EXISTS {role}",
+        f"GRANT {quote_identifier(TENANT_ROLE)} TO {role}",
+    )
+
+
+def _select_on(db: str, table: str) -> str:
+    return f"SELECT ON {quote_identifier(db)}.{quote_identifier(table)}"
+
+
+def render_policy_drop(policy: str, db: str, table: str, *, closes_rule_read: bool) -> list[str]:
+    """DDL dropping *policy*, after the hunt rule role's read of the table where it fenced one."""
+    drop = f"DROP ROW POLICY IF EXISTS {quote_identifier(policy)} ON {quote_identifier(db)}.{quote_identifier(table)}"
+    if not closes_rule_read:
+        return [drop]
+    revoke = f"REVOKE {_select_on(db, table)} FROM {quote_identifier(HUNT_RULE_ROLE)}"
+    return [revoke, FencedGrant(drop, after=(revoke,))]
+
+
+def render_rule_reads(tables: Collection[tuple[str, str]]) -> list[str]:
+    """DDL letting a hunt rule read ``tables``, each only once its tenant policy is in place.
+
+    Runs after :func:`render_tenant_axis` has rendered the same tables' policies.
+    """
+    role = quote_identifier(HUNT_RULE_ROLE)
+    base = _rule_role_base()
+    return [
+        *base,
+        *(
+            FencedGrant(
+                f"GRANT {_select_on(db, table)} TO {role}",
+                after=(
+                    *base,
+                    *_tenant_policy(
+                        db, table, using=_TENANT_PREDICATE, role=quote_identifier(TENANT_ROLE)
+                    ),
+                ),
+            )
+            for db, table in tables
+        ),
+    ]
+
+
+def _opens_more_than_a_rule_may_read(grant: str, database: str) -> bool:
+    """Whether *grant* reaches system tables, or SELECT on a whole ``database`` or on every one."""
+    privileges, _on, target = grant.replace("`", "").partition(" ON ")
+    if target.startswith("system."):
+        return True
+    reads = any(name in privileges.upper() for name in ("SELECT", "ALL"))
+    return reads and target in {f"{database}.*", "*.*"}
+
+
+def render_rule_role(
+    runner: ChServiceRole,
+    *,
+    database: str,
+    tables: Collection[tuple[str, str]],
+    fenced: Collection[tuple[str, str]],
+) -> list[str]:
+    """DDL for the role a hunt rule's statement runs under, and its grant to the runner's user.
+
+    The role holds the tenant role, the runner's own grants bar its database-wide SELECT
+    and any on ``system``, and SELECT on each of ``tables``. A table with no tenant policy
+    is therefore refused by ClickHouse rather than read in full.
+
+    The grant to the user comes last, so a runner waiting for the role finds the tables
+    open. The role is never a default one, or the runner's own reads would be fenced too.
+
+    Args:
+        runner: The runner's service role, its grants resolved to ``database``.
+        database: The data database.
+        tables: The ``_org_id`` tables a rule may read, whose policies are rendered before this.
+        fenced: Those holding a tenant policy before this run. They stay readable
+            throughout. The rest open once their policy is in place.
+    """
+    role = quote_identifier(HUNT_RULE_ROLE)
+    user = quote_identifier(runner.user())
+    base = _rule_role_base()
+    kept = [g for g in runner.grants if not _opens_more_than_a_rule_may_read(g, database)]
+    kept += [_select_on(db, table) for db, table in tables if (db, table) in fenced]
+    own_reads = f"ALTER USER {user} DEFAULT ROLE ALL EXCEPT {role}"
+    return [
+        *base,
+        ReplacingGrant(role, kept, after=base),
+        *render_rule_reads([t for t in tables if t not in fenced])[len(base) :],
+        own_reads,
+        FencedGrant(f"GRANT {role} TO {user}", after=(*base, own_reads)),
     ]
 
 
@@ -250,15 +368,8 @@ def render_pinned_user(
     """
     qu = quote_identifier(user)
     roles = [tier_role, *(extra_roles or [])]
-    if org_ids:
-        # The pin is comma-joined, so a comma inside an id would silently split
-        # into fragments that match nothing.
-        bad = [i for i in org_ids if "," in i]
-        if bad:
-            raise ValueError(f"org ids must not contain commas: {bad}")
-        # An empty id pins '' and matches every row whose _org_id defaulted to empty.
-        if "" in org_ids:
-            raise ValueError(f"org ids must not be empty: {org_ids!r}")
+    pin = tenant_pin(org_ids) if org_ids else ""
+    if pin:
         roles.append(TENANT_ROLE)
     granted = ", ".join(quote_identifier(role) for role in roles)
     stmts = [
@@ -266,9 +377,8 @@ def render_pinned_user(
         f"ALTER USER {qu} IDENTIFIED WITH sha256_hash BY {quote_literal(pw_hash)}",
         f"GRANT {granted} TO {qu} WITH REPLACE OPTION",
     ]
-    if org_ids:
-        pin = quote_literal(",".join(org_ids))
-        stmts.append(f"ALTER USER {qu} SETTINGS {TENANT_SETTING} = {pin} READONLY")
+    if pin:
+        stmts.append(f"ALTER USER {qu} SETTINGS {TENANT_SETTING} = {quote_literal(pin)} READONLY")
     return stmts
 
 

@@ -48,6 +48,8 @@ from dfe_engine.api.deps import (
     OptionalRuleReg,
     Settings,
     get_clickhouse_client,
+    held_tenant_ids,
+    refuse_unheld_orgs,
     refuse_unknown_orgs,
     registered_orgs,
     require_action,
@@ -222,12 +224,16 @@ def _runnable_rules(
     return runnable
 
 
-def _check_hunt_will_run(config: dict[str, Any], settings: Any, rules: Any) -> None:
+def _check_hunt_will_run(
+    config: dict[str, Any], settings: Any, rules: Any, tenant_ids: list[str] | None
+) -> None:
     """Refuse a hunt the runner could not run.
 
     Each stored rule passes the query check a save runs against the table the runner reads
     for it, and each results table a rule writes to is held to the columns the runner's
-    INSERT names. Nothing is checked against ClickHouse where none is configured or reachable.
+    INSERT names, then given its row policy. Nothing is checked against ClickHouse where none
+    is configured or reachable.
+    ``tenant_ids`` are the orgs the author may read, or None for every org.
 
     Raises:
         ProblemError: 422 ``invalid_target`` for a table the INSERT does not fit, and 422
@@ -243,9 +249,12 @@ def _check_hunt_will_run(config: dict[str, Any], settings: Any, rules: Any) -> N
         raise ProblemError(
             422, "Hunt not saved: " + "; ".join(reasons), code=ErrorCode.INVALID_TARGET
         )
+    service.fence_targets(targets)
     problems: list[dict[str, Any]] = []
     for name, where, tables in runnable:
-        for error in service.check_stored(tables.source_db, tables.source_table, where):
+        for error in service.check_stored(
+            tables.source_db, tables.source_table, where, tenant_ids=tenant_ids
+        ):
             entry_error = error.model_dump(exclude_none=True)
             entry_error["message"] = f"rule '{name}': {error.message}"
             problems.append(entry_error)
@@ -528,7 +537,8 @@ class HuntExecution(BaseModel):
     status: str = Field(description="completed, or failed when the fire raised")
     rows_returned: int = Field(description="Rows the fire wrote. A failed fire is 0")
     error: str | None = Field(
-        default=None, description="Why the fire failed. Absent when it completed"
+        default=None,
+        description="Why the fire failed, or which rules a completed fire ran without. Absent otherwise",
     )
     execution_time_ms: float = Field(description="How long the fire took, in milliseconds")
     cost_window_minutes: int = Field(
@@ -843,13 +853,17 @@ def create_hunt(
 
     A production+team write is routed to a review branch instead of the branch the
     runner git-syncs, and the ``X-DFE-Review-Required`` header says so. 422
-    ``unknown_org`` when a customer names no registered org.
+    ``unknown_org`` when a customer names no registered org, and 403
+    ``org_not_granted`` when it names one the caller may not read.
     """
     if registry.name_exists(body.name):
         raise name_taken("Hunt", body.name, None)
     config = body.to_config_dict(hunt_name=body.name)
+    refuse_unheld_orgs(request, user, scopes_dict["hunt_write"], hunt_customers(config))
     _validate_hunt_config(config, settings, rules)
-    _check_hunt_will_run(config, settings, rules)
+    _check_hunt_will_run(
+        config, settings, rules, held_tenant_ids(request, user, scopes_dict["hunt_write"])
+    )
     _resolve_customers(request, config)
     try:
         outcome = registry.save(body.name, config, created_by=user.user_id, create_only=True)
@@ -1006,7 +1020,8 @@ def update_hunt(
     A production+team write is routed to a review branch instead of the branch the
     runner git-syncs, and the ``X-DFE-Review-Required`` header says so. 422
     ``unknown_org`` when a customer names no registered org, 422 ``unknown_rule`` when a
-    rule newly named has no stored rule file.
+    rule newly named has no stored rule file. 403 ``org_not_granted`` when the edit
+    changes the customers and names one the caller may not read.
     """
     try:
         stored = registry.get(name)
@@ -1015,6 +1030,9 @@ def update_hunt(
 
     _refuse_new_rule_names(body.rules, stored)
     config = body.to_config_dict(hunt_name=name)
+    customers = hunt_customers(config)
+    if set(customers) != set(hunt_customers(stored)):
+        refuse_unheld_orgs(request, user, scopes_dict["hunt_write"], customers)
     config["rules"] = _rules_keeping_entries(body.rules, stored)
     if body.enabled is None and "enabled" in stored:
         config["enabled"] = stored["enabled"]
@@ -1024,7 +1042,9 @@ def update_hunt(
     _validate_hunt_config(config, settings, rules, _held_rules(stored))
     # A disabled hunt runs nothing, so one whose rule or target broke can still be switched off.
     if config.get("enabled", True) is not False:
-        _check_hunt_will_run(config, settings, rules)
+        _check_hunt_will_run(
+            config, settings, rules, held_tenant_ids(request, user, scopes_dict["hunt_write"])
+        )
     _resolve_customers(request, config)
     outcome = registry.save(name, config, created_by=user.user_id)
     _clear_auto_disable(settings, name, enabled=body.enabled, outcome=outcome)

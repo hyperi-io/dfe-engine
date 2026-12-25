@@ -86,6 +86,7 @@ from dfe_engine.api.errors import (
     no_schema_error,
     raise_exchange_http,
 )
+from dfe_engine.api.middleware.console_reads import read_under_budget
 from dfe_engine.api.review import (
     AWAITING_REVIEW,
     ReviewFields,
@@ -422,6 +423,8 @@ class AppsSync:
     restart_required: list[str] = field(default_factory=list)
     topics_removed: list[str] = field(default_factory=list)
     topics_pending_removal: list[str] = field(default_factory=list)
+    # The bearer secrets matched the accepted credentials when this pass began.
+    bearer_current: bool = False
 
 
 def _source_response(
@@ -497,17 +500,19 @@ def reconcile_derived_apps(
     sources' change on main, and without one the commit cites main's head.
     """
     state = request.app.state
+    bearer_current = False
     if getattr(state, "org_registry", None) is not None and hasattr(state, "dfe_secrets"):
-        resync_bearer_tokens(
+        bearer_current = resync_bearer_tokens(
             state.org_registry, state.dfe_secrets, getattr(state, "bearer_mirror", None)
         )
     gc = getattr(state, "gitcrud", None)
     if gc is None:
-        return AppsSync(changes=[])
+        return AppsSync(changes=[], bearer_current=bearer_current)
     settings = request.app.state.settings
     done: list[str] = []
     hints: list[str] = []
     pushed: list[str] = []
+    unrendered: list[str] = []
     try:
         changes = derived.plan(gc, registry, settings, tenancy=request_tenancy(request))
         if follows_review is None and changes:
@@ -545,8 +550,13 @@ def reconcile_derived_apps(
         logger.warning("apps not reconciled with the sources", error=str(exc))
         # The writes that did land still need their refresh and their config rendered.
         refresh_pushed(settings, pushed)
-        hints += appconfig.render_and_report(gc, settings)
-        return AppsSync(changes=done, error=str(exc), restart_required=_one_per_app(hints))
+        hints += appconfig.render_and_report(gc, settings, unrendered)
+        return AppsSync(
+            changes=done,
+            error="; ".join([str(exc), *unrendered]),
+            restart_required=_one_per_app(hints),
+            bearer_current=bearer_current,
+        )
     except Exception as exc:
         # Anything but a ProblemError can be the deploy repo's own text.
         error = hide_backend_text(
@@ -555,18 +565,25 @@ def reconcile_derived_apps(
             event="apps not reconciled with the sources",
         )
         refresh_pushed(settings, pushed)
-        hints += appconfig.render_and_report(gc, settings)
-        return AppsSync(changes=done, error=error, restart_required=_one_per_app(hints))
+        hints += appconfig.render_and_report(gc, settings, unrendered)
+        return AppsSync(
+            changes=done,
+            error="; ".join([error, *unrendered]),
+            restart_required=_one_per_app(hints),
+            bearer_current=bearer_current,
+        )
     refresh_pushed(settings, pushed)
     # Re-rendered even when the reconcile wrote nothing: a source deploy changes
     # the loader's table map through the same overlay the plan found in step.
-    hints += appconfig.render_and_report(gc, settings)
+    hints += appconfig.render_and_report(gc, settings, unrendered)
     removed, pending = sweep_stranded_topics(registry, settings, transforms, actor=user.user_id)
     return AppsSync(
         changes=done,
+        error="; ".join(unrendered) or None,
         restart_required=_one_per_app(hints),
         topics_removed=removed,
         topics_pending_removal=pending,
+        bearer_current=bearer_current,
     )
 
 
@@ -1342,7 +1359,7 @@ def list_sources(
     result set. Remaining sources keep the requested sort. A caller held to its
     orgs does not see a fetcher source bound to another org.
     """
-    raw_sources = _readable_by_caller(
+    raw_sources = readable_by_caller(
         request, user, registry.list_sources(enabled_only=bool(enabled))
     )
 
@@ -1387,7 +1404,7 @@ def source_model_is_readable(source: Source, held: set[str] | None) -> bool:
     return source_is_readable(fetcher.org if fetcher else None, fetcher is not None, held)
 
 
-def _readable_by_caller(
+def readable_by_caller(
     request: Request, user: AuthContext, rows: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     """The source rows ``user`` may list: all of them, or those of the orgs it is held to.
@@ -1413,7 +1430,7 @@ def require_source_readable(
 ) -> None:
     """Refuse a read of the fetcher source ``name`` when it is bound to an org the caller lacks.
 
-    The rule :func:`_readable_by_caller` lists by. A name no source holds passes, so
+    The rule :func:`readable_by_caller` lists by. A name no source holds passes, so
     the handler answers it with its own 404. A stored source that can't be read is
     refused, because its org is unknown and the error quotes stored values.
 
@@ -2128,7 +2145,10 @@ def build_source_schema(
 @router.post(
     "/{name}/plan",
     response_model=SourcePlanResponse,
-    dependencies=[Depends(require_action(scopes_dict["source_deploy"]))],
+    dependencies=[
+        Depends(require_action(scopes_dict["source_deploy"])),
+        Depends(read_under_budget),
+    ],
 )
 def plan_source_deploy(
     name: str,

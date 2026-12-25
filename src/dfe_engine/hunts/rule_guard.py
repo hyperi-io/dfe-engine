@@ -41,11 +41,15 @@ from ..clickhouse.function_guard import (
     CallNotPermittedError,
     first_alias,
     in_takes_a_table,
+    names_a_column,
     refuse_calls_outside_the_row,
+    takes_settings,
 )
 from ..clickhouse.quoting import quote_identifier
+from ..clickhouse.role_catalogue import TENANT_SETTING
 from ..settings import LOOKUP_DATABASE_PATTERN, DetectionGuardSettings
 from .hunt_output import (
+    ORG_ID_COLUMN,
     UNSEEN_TOKEN,
     WINDOW_TOKEN,
     matching_rows,
@@ -416,6 +420,17 @@ def refuse_offbox_calls(
     return None
 
 
+def org_column_refusal(subject: str = "A rule's detection condition") -> str:
+    """The refusal of a condition whose one fault is reading the org column.
+
+    A hunt skips that rule and runs the rest. Any other refusal holds the whole hunt.
+    """
+    return (
+        f"{subject} may not name {ORG_ID_COLUMN}, on its own or through * or "
+        "COLUMNS('...'): take it out and name the orgs in the hunt's customers"
+    )
+
+
 def refuse_condition_escape(
     where: str | WhereText,
     *,
@@ -432,11 +447,14 @@ def refuse_condition_escape(
     not read.
 
     An alias is refused too, since the statement around the condition names its own values.
-    So is the text of a placeholder the runner fills in.
+    So is the text of a placeholder the runner fills in, and so are a ``SETTINGS`` clause
+    and the tenant setting's name, since the hunt sends its own settings.
 
     A database in ``lookup_databases`` carries no org's rows, so a rule may read one
     of its tables after IN: ``x IN db.t``, ``x IN (db.t)``, or
     ``x IN (SELECT <columns> FROM db.t [WHERE <condition>])`` (:func:`_lookup_refusal`).
+
+    The org column is refused however the condition reads it, since the hunt picks the orgs.
 
     Args:
         where: The rule's detection WHERE, as it will run.
@@ -455,6 +473,10 @@ def refuse_condition_escape(
     for placeholder in (WINDOW_TOKEN, UNSEEN_TOKEN):
         if placeholder in text:
             return f"{subject} may not hold {placeholder}, which the hunt fills in: take it out"
+    if takes_settings(text, tokens):
+        return f"{subject} may not use SETTINGS: the hunt sends its own settings"
+    if any(token.text.lower() == TENANT_SETTING.lower() for token in tokens):
+        return f"{subject} may not use {TENANT_SETTING}: the hunt sends its own settings"
     lookups = tuple(lookup_databases)
     for index, token in enumerate(tokens):
         if token.token_type is TokenType.SELECT:
@@ -488,6 +510,8 @@ def refuse_condition_escape(
             f"{subject} may not name a value with an alias ({alias}): "
             "write the value out wherever the condition uses it"
         )
+    if names_a_column(tokens, ORG_ID_COLUMN, record="_json"):
+        return org_column_refusal(subject)
     return None
 
 

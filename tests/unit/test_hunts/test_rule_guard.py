@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from dfe_engine.clickhouse.role_catalogue import TENANT_SETTING
 from dfe_engine.hunts.rule_guard import (
     VolumeBand,
     VolumeMeasure,
@@ -226,6 +227,65 @@ def test_the_rule_condition_check_refuses_an_offbox_call_first():
     assert "may not call in()" in message
 
 
+# -- a condition that carries settings --------------------------------------------
+
+CHANGES_A_SETTING = {
+    "after the condition": "host = 'web' SETTINGS max_threads = 1",
+    "lower case": "host = 'web' settings max_threads = 1",
+    "in a lookup": "host IN (SELECT ioc FROM threat.iocs SETTINGS max_threads = 1)",
+    "in a lookup's condition": (
+        "host IN (SELECT ioc FROM threat.iocs WHERE (kind = 'ip' SETTINGS max_threads = 1))"
+    ),
+    "with no value": "host IN (SELECT ioc FROM threat.iocs SETTINGS final)",
+    "a quoted setting": "host = 'web' SETTINGS `max_threads` = 1",
+}
+NAMES_THE_TENANT_SETTING = {
+    "read": f"getSetting('{TENANT_SETTING}') = 'acme'",
+    "read in another case": f"getSetting('{TENANT_SETTING.lower()}') = 'acme'",
+    "a name": f"{TENANT_SETTING} = 'acme'",
+    "a quoted name": f"`{TENANT_SETTING}` = 'acme'",
+}
+
+
+@pytest.mark.parametrize("lookups", [(), ("threat",)], ids=["no-lookups", "lookups"])
+@pytest.mark.parametrize(
+    ("where", "named"),
+    [
+        *(pytest.param(sql, "SETTINGS", id=name) for name, sql in CHANGES_A_SETTING.items()),
+        *(
+            pytest.param(sql, TENANT_SETTING, id=name)
+            for name, sql in NAMES_THE_TENANT_SETTING.items()
+        ),
+    ],
+)
+def test_a_condition_may_not_carry_settings_whatever_else_it_holds(where, named, lookups):
+    message = refuse_rule_condition(where, lookup_databases=lookups)
+
+    assert message is not None
+    assert message.startswith(f"A rule's detection condition may not use {named}")
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        "settings = 1",
+        "host = 'web' AND settings IN ('a')",
+        "settings IS NOT NULL",
+        "NOT settings",
+        "settings.theme = 'dark'",
+        "_json.settings.theme = 'dark'",
+        "_json.settings = 1 AND _json.os.settings LIKE '%x%'",
+        "msg = 'SETTINGS x = 1' -- SETTINGS y = 1",
+        f"msg LIKE '%{TENANT_SETTING}%'",
+        "length(settings) > 1",
+        "settings::String = 'x'",
+    ],
+)
+def test_a_field_called_settings_is_still_a_field(where):
+    assert refuse_rule_condition(where) is None
+    assert refuse_rule_condition(where, lookup_databases=("threat",)) is None
+
+
 # -- a lookup in a shared reference database -------------------------------------
 
 LOOKUPS = ("threat",)
@@ -332,6 +392,50 @@ def test_the_refusal_names_the_database_and_the_list():
 @pytest.mark.parametrize("where", STAYS_IN_THE_ROW)
 def test_a_condition_over_its_own_row_still_passes_with_lookups_listed(where):
     assert refuse_rule_condition(where, lookup_databases=LOOKUPS) is None
+
+
+# -- a condition that picks its own orgs ------------------------------------------
+
+NAMES_THE_ORG_COLUMN = {
+    "the column": "_org_id = 'acme'",
+    "in back quotes": "`_org_id` = 'acme'",
+    "in double quotes": "\"_org_id\" = 'acme'",
+    "in a call": "host = 'web' AND lower(_org_id) = 'acme'",
+    "of the table": "main._org_id = 'acme'",
+    "of the table in its database": "dfe.`main`._org_id = 'acme'",
+    "in a list of columns": "COLUMNS(host, _org_id) = 'acme'",
+    "in a pattern of columns": "columns('^_org') = 'acme'",
+    "in a pattern of the table's columns": "main.COLUMNS('_id$') = 'acme'",
+    "in every column": "toString(tuple(*)) LIKE '%acme%'",
+    "in every column of the table": "concat(main.*) LIKE '%acme%'",
+    "looked up": "_org_id IN (SELECT ioc FROM threat.iocs)",
+    "in a lookup": "host IN (SELECT ioc FROM threat.iocs WHERE owner = _org_id)",
+}
+
+
+@pytest.mark.parametrize("where", NAMES_THE_ORG_COLUMN.values(), ids=list(NAMES_THE_ORG_COLUMN))
+def test_a_condition_may_not_pick_the_orgs_it_reads(where):
+    message = refuse_rule_condition(where, lookup_databases=("threat",))
+
+    assert message is not None
+    assert message.startswith("A rule's detection condition may not name _org_id")
+    assert message.endswith("take it out and name the orgs in the hunt's customers")
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        "_json._org_id = 'acme'",
+        "_json.cloud.`_org_id` = 'acme'",
+        "msg LIKE '%_org_id%' -- _org_id",
+        "_org_id_hint = 'acme'",
+        "port * 2 = 44 AND (port + 1) * 2 > 3 AND 2 * port > 1",
+        "columns = 1 AND _json.columns = 2",
+        "host IN (SELECT * FROM threat.iocs)",
+    ],
+)
+def test_a_condition_that_leaves_the_orgs_alone_is_not_refused(where):
+    assert refuse_rule_condition(where, lookup_databases=("threat",)) is None
 
 
 def test_a_presence_check_names_the_column_every_event_has():
