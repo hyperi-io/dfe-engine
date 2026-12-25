@@ -193,8 +193,17 @@ def _engine_registry(ch_client, dfe_db, tmp_path: Path, *, smoothing: bool = Fal
         clickhouse=ClickHouseSettings(data_database=dfe_db),
         hunts=HuntsSettings(smoothing=HuntSmoothingSettings(enabled=smoothing)),
     )
-    schedule = StoredHuntSchedule(settings, client=lambda: ch_client, rules_dir=tmp_path / "rules")
-    return HuntConfigRegistry(hunts_directory=tmp_path / "hunts", on_change=schedule.publish)
+
+    def publish(hunt_dir: Path) -> None:
+        # A publish runs on its own thread and ch_client takes one query at a time.
+        # close() waits for it, so the test never queries beside it.
+        schedule = StoredHuntSchedule(
+            settings, client=lambda: ch_client, rules_dir=tmp_path / "rules"
+        )
+        schedule.publish(hunt_dir)
+        schedule.close()
+
+    return HuntConfigRegistry(hunts_directory=tmp_path / "hunts", on_change=publish)
 
 
 def _stored(interval: str = "2s", *, enabled: bool | None = None) -> dict:
