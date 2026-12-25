@@ -104,6 +104,11 @@ DEPLOY_REPO_FAILED_MESSAGE = (
 )
 
 
+RECORD_NOT_CHANGED_MESSAGE = (
+    "The token is off the receiver but the record was not changed, so send the request again"
+)
+
+
 def listener_list_failure(exc: BaseException | None) -> tuple[str, int | None]:
     """What a caller can do about the closed-listener list failing with *exc*.
 
@@ -329,6 +334,7 @@ def install_exception_handlers(app: FastAPI) -> None:
     from dfe_engine.gitcrud.engine import ResourceNotFoundError
     from dfe_engine.gitops.repo import GitopsUnavailableError
     from dfe_engine.names import InvalidNameError
+    from dfe_engine.orgs.ingest_credentials import RecordNotChangedError
     from dfe_engine.orgs.token_listeners import (
         ListenersNotStoredError,
         ListWriteRefusedError,
@@ -411,6 +417,18 @@ def install_exception_handlers(app: FastAPI) -> None:
             service="gitops",
             remote=exc.remote,
         )
+
+    @app.exception_handler(RecordNotChangedError)
+    async def record_not_changed(request: Request, exc: RecordNotChangedError):
+        error = backend_failure(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            RECORD_NOT_CHANGED_MESSAGE,
+            exc.__cause__ or exc,
+            event="record not changed",
+            route=route_template(request.scope),
+        )
+        return problem_response(error.problem, error.headers)
 
     # A write that would take a credential off a listener the list does not hold.
     @app.exception_handler(ListenersNotStoredError)

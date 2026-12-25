@@ -48,6 +48,7 @@ from scalo.api import (
 )
 from scalo.concurrency import run_blocking
 from scalo.logger import logger
+from scalo.secrets import SecretsError
 
 from dfe_engine.api.conventions import apply_search
 from dfe_engine.api.deps import (
@@ -74,7 +75,7 @@ from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud.routing import WriteOutcome
 from dfe_engine.orgs.available_ids import OrgIdDiscoveryError
 from dfe_engine.orgs.available_ids import available_org_ids as discover_available_org_ids
-from dfe_engine.orgs.ingest_credentials import IngestListener
+from dfe_engine.orgs.ingest_credentials import IngestListener, RecordNotChangedError
 from dfe_engine.orgs.lifecycle import OrgLifecycleManager
 from dfe_engine.orgs.models import (
     MAX_ORG_DISPLAY_NAME_LENGTH,
@@ -401,6 +402,9 @@ async def update_org(
     changing nothing, when the closed list cannot record them. A listener another write
     adds after that check is confirmed last, so a 503 or 409 there says the org's hunts
     were already changed.
+
+    A disable takes the org's tokens off the receiver before it writes the org, and
+    answers 503 with the org still enabled when that fails.
     """
     registry: OrgRegistry = request.app.state.org_registry
     org, outcome = await run_blocking(
@@ -458,11 +462,14 @@ def _update_org(
         held = registry.hold_listeners(name)
         if registry.get(name) != existing:
             raise _org_moved(name)
+        registry.revoke_org(name)
     outcome = store_hunt_tenant_ids(hunts, name, tenant_ids, actor)
     try:
         org = registry.update(name, held=held, **update_fields) if update_fields else existing
     except OrgChangedError as exc:
         raise _org_moved(name, told=f"{_NOT_DISABLED} {_DISABLE_AGAIN}") from exc
+    except (SecretsError, RecordNotChangedError) as exc:
+        raise _stopped(exc, f"{_NOT_DISABLED} {_DISABLE_AGAIN}") from exc
     except ListenersNotStoredError as exc:
         raise listeners_problem(
             exc, route="/api/v1/orgs/{name}", told=_NOT_DISABLED, again=_DISABLE_AGAIN
@@ -505,6 +512,9 @@ async def delete_org(
     list are closed first, and the delete answers 503, changing nothing, when the closed
     list cannot record them. A listener another write adds after that check is confirmed
     last, so a 503 there says what was already changed.
+
+    The org's tokens come off the receiver before anything is deleted, and a delete that
+    cannot do that answers 503 with the org kept. Send it again to finish.
     """
     registry: OrgRegistry = request.app.state.org_registry
     outcome, held = await run_blocking(
@@ -522,6 +532,8 @@ async def delete_org(
     lifecycle: OrgLifecycleManager = request.app.state.org_lifecycle
     try:
         await lifecycle.delete_org(name, admin_id=user.user_id, held=held)
+    except (SecretsError, RecordNotChangedError) as exc:
+        raise _stopped(exc, f"{_NOT_DELETED} {_DELETE_AGAIN}") from exc
     except ListenersNotStoredError as exc:
         raise listeners_problem(
             exc, route="/api/v1/orgs/{name}", told=_NOT_DELETED, again=_DELETE_AGAIN
@@ -555,7 +567,20 @@ def _delete_hunts_first(
         raise ProblemError(409, str(exc), code="org_bound") from exc
     refuse_org_named_by_sources(name)
     held = registry.hold_listeners(name)
+    registry.revoke_org(name)
     return store_hunt_tenant_ids(hunts, name, None, actor), held
+
+
+def _stopped(exc: Exception, told: str) -> ProblemError:
+    """503 for an org write its tokens or its record stopped after its first check."""
+    return backend_failure(
+        503,
+        ErrorCode.SERVICE_UNAVAILABLE,
+        told,
+        exc,
+        event="org write stopped",
+        route="/api/v1/orgs/{name}",
+    )
 
 
 def _org_moved(name: str, *, told: str = "") -> ProblemError:

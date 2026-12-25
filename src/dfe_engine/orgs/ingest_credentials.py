@@ -85,8 +85,8 @@ class CredentialIdTakenError(ValueError):
     """Another org already holds a credential with this id."""
 
 
-class CredentialNotRemovedError(RuntimeError):
-    """The disk kept a credential's record through its removal."""
+class RecordNotChangedError(RuntimeError):
+    """The disk refused a record change after its tokens were taken off the receiver."""
 
 
 class CredentialChangedError(ValueError):
@@ -113,7 +113,9 @@ class IngestCredentialRegistry:
     ``removed`` is called with each deleted credential as it was stored, after ``changed``.
     ``listing`` is called with a credential before it is stored and the listeners the
     write adds to it, and returns those it newly closed. ``unlisting`` is called with a stored credential and the
-    listeners a write is about to take it off, and raises to refuse the write.
+    listeners a write is about to take it off, and raises to refuse the write. ``revoking``
+    is called with a credential about to be stored with fewer listeners, before it is, and
+    raises to refuse the write.
     """
 
     def __init__(
@@ -123,6 +125,7 @@ class IngestCredentialRegistry:
         removed: Callable[[IngestCredential], None],
         listing: Callable[[IngestCredential, frozenset[IngestListener]], frozenset[IngestListener]],
         unlisting: Callable[[IngestCredential, frozenset[IngestListener]], None],
+        revoking: Callable[[IngestCredential], None],
     ) -> None:
         self._dir = directory
         self._dir.mkdir(parents=True, exist_ok=True)
@@ -130,6 +133,7 @@ class IngestCredentialRegistry:
         self._removed = removed
         self._listing = listing
         self._unlisting = unlisting
+        self._revoking = revoking
 
     def get(self, name: str) -> IngestCredential | None:
         """The credential named *name*, or None when there is none."""
@@ -175,6 +179,9 @@ class IngestCredentialRegistry:
                 ``current``, or it moved while the list was being written.
             ListenersNotStoredError: It takes the credential off a listener the list
                 could not be shown to hold. Nothing is written.
+            SecretsError: Its token could not be taken off a listener it drops. Nothing
+                is written.
+            RecordNotChangedError: The disk refused the record once the token was off.
         """
         _checked_condition(new=new, current=current)
         held = self.get(credential.name)
@@ -182,8 +189,9 @@ class IngestCredentialRegistry:
             raise CredentialIdTakenError(_ID_TAKEN.format(name=credential.name))
         if (new and held is not None) or (current is not None and held != current):
             raise CredentialChangedError(f"Ingest credential '{credential.name}' changed")
+        dropped = frozenset(held.listeners if held else ()) - frozenset(credential.listeners)
         if held is not None:
-            self._unlisting(held, frozenset(held.listeners) - frozenset(credential.listeners))
+            self._unlisting(held, dropped)
         record = credential.model_dump(mode="json", exclude={"name"})
         added = frozenset(credential.listeners) - frozenset(held.listeners if held else ())
         # Written out first, so a disk that refuses the record closes nothing. It takes its
@@ -191,7 +199,17 @@ class IngestCredentialRegistry:
         with yaml_staged(record, self._path(credential)) as place:
             closed = self._listing(credential, added)
             self._require_unmoved(credential.name, held)
-            place()
+            if dropped:
+                self._revoking(credential)
+                self._require_unmoved(credential.name, held)
+            try:
+                place()
+            except OSError as exc:
+                if not dropped:
+                    raise
+                raise RecordNotChangedError(
+                    f"Ingest credential '{credential.name}' not stored"
+                ) from exc
         self._changed(credential.org)
         return closed
 
@@ -202,6 +220,7 @@ class IngestCredentialRegistry:
         current: IngestCredential | None = None,
         hold: bool = True,
         revoke: Callable[[], None] | None = None,
+        notify: bool = True,
     ) -> None:
         """Remove the credential named *name*.
 
@@ -212,6 +231,7 @@ class IngestCredentialRegistry:
                 token was never handed out.
             revoke: Called once the listeners are closed, before the record goes. What
                 it raises leaves the record in place.
+            notify: Tell the org listeners. False where the caller tells them once.
 
         Raises:
             KeyError: No credential has that id.
@@ -219,7 +239,7 @@ class IngestCredentialRegistry:
                 moved while the list was being written.
             ListenersNotStoredError: The list could not be shown to hold its listeners.
                 Nothing is removed.
-            CredentialNotRemovedError: The disk kept the record.
+            RecordNotChangedError: The disk kept the record.
         """
         held = self.get(name)
         if held is None:
@@ -234,8 +254,9 @@ class IngestCredentialRegistry:
         try:
             self._path(held).unlink()
         except OSError as exc:
-            raise CredentialNotRemovedError(f"Ingest credential '{name}' not removed") from exc
-        self._changed(held.org)
+            raise RecordNotChangedError(f"Ingest credential '{name}' not removed") from exc
+        if notify:
+            self._changed(held.org)
         self._removed(held)
 
     def _require_unmoved(self, name: str, held: IngestCredential | None) -> None:

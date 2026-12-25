@@ -36,7 +36,7 @@ that mints it.
 """
 
 import secrets as random_tokens
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any, assert_never
 
 from scalo.logger import logger
@@ -283,7 +283,11 @@ def _record_listed(registry: OrgRegistry) -> Tenancy:
 
 
 def sync_bearer_tokens(
-    registry: OrgRegistry, secrets: DfeSecrets, mirror: SecretsManager | None = None
+    registry: OrgRegistry,
+    secrets: DfeSecrets,
+    mirror: SecretsManager | None = None,
+    *,
+    change: Callable[[Tenancy], Tenancy] | None = None,
 ) -> list[str]:
     """Rewrite each listener's bearer secret that no longer matches the accepted credentials.
 
@@ -291,6 +295,8 @@ def sync_bearer_tokens(
         registry: The org registry holding the credentials.
         secrets: The secrets interface.
         mirror: The mirror Secret's manager, None when no mirror is configured.
+        change: What a write is about to do to the stored records, to take its tokens
+            off before it lands.
 
     Returns:
         The listeners whose secret, or mirror Secret key, was rewritten.
@@ -301,6 +307,8 @@ def sync_bearer_tokens(
     """
     rewritten: set[str] = set()
     tenancy = _record_listed(registry)
+    if change is not None:
+        tenancy = change(tenancy)
     entries = bearer_entries(accepted_credentials(tenancy), secrets)
     for listener, content in entries.items():
         path = bearer_secret_path(listener)

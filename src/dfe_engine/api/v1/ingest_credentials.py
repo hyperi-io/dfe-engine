@@ -74,7 +74,6 @@ from dfe_engine.orgs.ingest_credentials import (
     SYNTHETIC_DATA_CREDENTIAL,
     CredentialChangedError,
     CredentialIdTakenError,
-    CredentialNotRemovedError,
     IngestCredential,
     IngestListener,
 )
@@ -420,7 +419,9 @@ def _put(
         ProblemError: 412 or 409 ``conflict`` when another write changed or removed it since.
     """
     _store(request, credential, preconditions, current=current)
-    _sync_tokens(request)
+    # An edit that only drops listeners wrote the bearer secrets before the record.
+    if not set(credential.listeners) < set(current.listeners):
+        _sync_tokens(request)
 
 
 def _drop_quietly(secrets: DfeSecrets, credential: IngestCredential) -> None:
@@ -597,14 +598,6 @@ def _delete(request: Request, credential: IngestCredential, preconditions: Preco
         )
     except (KeyError, CredentialChangedError) as exc:
         raise _changed_since_read(request, credential, preconditions) from exc
-    except CredentialNotRemovedError as exc:
-        raise backend_failure(
-            503,
-            ErrorCode.SERVICE_UNAVAILABLE,
-            "The token is revoked but the credential is still there, so send the delete again",
-            exc.__cause__ or exc,
-            event="ingest credential record not removed",
-        ) from exc
 
 
 # -- Endpoints ---------------------------------------------------------------
@@ -648,7 +641,7 @@ async def apply_ingest_credential(
     ``If-None-Match: *`` creates it and answers 201 with the token, once.
     ``If-Match: <etag>`` updates its orgs, default org and listeners and keeps its
     token, and answers 503, changing nothing, when it drops a listener the closed
-    list cannot record. A credential id is unique across every org, so creating one another org
+    list cannot record or the token cannot be taken off. A credential id is unique across every org, so creating one another org
     holds answers 409 ``credential_id_taken``, as does the engine's own
     ``dfe-engine-synthetic-data``. A binding the receiver could not
     hold answers 422 ``invalid_binding`` with a field error for each problem. A write

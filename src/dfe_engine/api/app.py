@@ -11,7 +11,7 @@ Or via CLI::
 """
 
 import functools
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -29,6 +29,7 @@ from dfe_engine.settings import DFESettings, e2e_routes_enabled, is_dev_posture,
 
 if TYPE_CHECKING:
     from dfe_engine.kafka.topics import TopicEnsureResult
+    from dfe_engine.orgs.tenancy import Tenancy
 
 
 def docs_served(settings: DFESettings) -> bool:
@@ -159,7 +160,13 @@ def _keep_bearer_tokens_in_step(app: FastAPI) -> None:
         sync()
     except Exception as exc:  # the secrets backend may come up after the engine
         logger.warning("receiver bearer tokens not rewritten at startup", error=str(exc))
+
+    def revoke(change: Callable[[Tenancy], Tenancy]) -> None:
+        mirrored = getattr(app.state, "bearer_mirror", None)
+        sync_bearer_tokens(registry, secrets, mirrored, change=change)
+
     registry.on_change(sync)
+    registry.on_revoke(revoke)
     registry.on_credential_removed(functools.partial(drop_token, secrets))
 
 

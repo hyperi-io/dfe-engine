@@ -276,6 +276,7 @@ There is no progress stream: poll the operation, and read `metadata` for progres
 - An ingest credential `PUT` with `If-None-Match: *` mints the bearer token and returns it once. `If-Match` changes `orgs`, `default_org` and `listeners`. A binding the receiver could not hold answers `422 invalid_binding`.
 - An ingest credential update or delete that loses a race changes nothing and answers `412` when its own `If-Match` no longer matches, else `409 conflict` because another write won.
 - A credential delete revokes the token before it removes the credential, so one that answers `503` leaves the credential there to delete again.
+- An org disable or delete, and an edit that drops a listener, take the token off the receiver before the record changes. A `503` there leaves the record, so send the request again.
 - A listener stays closed after its last credential goes. A delete answers `closed_listeners`, and `dry_run` returns them without deleting. On `http` the engine's own synthetic-data token still gets in.
 - A credential delete, an edit that drops a listener, and an org disable or delete answer `503 service_unavailable` when the closed list can't be stored in the deploy repo. The `detail` says what to do, and `Retry-After` is sent only where a retry can work. A rotate, or an edit that keeps its listeners, never needs the list.
 - An org disable or delete stopped after its first check says what had already changed. Send it again once the cause in the `detail` is cleared.
