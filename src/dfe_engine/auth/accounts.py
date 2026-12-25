@@ -364,6 +364,19 @@ class AccountStore:
                 continue
         return False
 
+    def damaged(self) -> dict[str, str]:
+        """Each account whose file is empty or doesn't load, with the email the file still has, or an empty one."""
+        found: dict[str, str] = {}
+        for path in self._dir.glob("*.yaml"):
+            try:
+                self._read(path)
+            except FileNotFoundError:
+                if self.is_emptied(path.stem):
+                    found[path.stem] = ""
+            except Exception:
+                found[path.stem] = _email_left_in(path)
+        return found
+
     def put(self, account: Account, *, allow_protected: bool = False) -> Account:
         """Upsert a complete account (used to restore from the durable deploy repo).
 
@@ -803,6 +816,15 @@ def _holds_account(path: Path) -> bool:
         return False
     except Exception:
         return True
+
+
+def _email_left_in(path: Path) -> str:
+    """The email in an account file that parses but is no valid account, else empty."""
+    try:
+        email = yaml_load_cached(path).get("email")
+    except Exception:
+        return ""
+    return email if isinstance(email, str) else ""
 
 
 @contextmanager

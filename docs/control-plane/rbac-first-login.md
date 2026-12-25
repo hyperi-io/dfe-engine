@@ -49,7 +49,7 @@ A deployment that commits straight to main (dev, solo, auto-merge) is done at on
 
 The new password holds across a restart while the review is open, which is until it merges or its branch is deleted. From then on main's hash applies at the next start, whether merged, edited by hand or put back by a `git revert`. A revert also overrides a review opened before it. An engine started on an empty auth directory takes main's copy.
 
-An engine that can't read the review branches at its start keeps the live password and logs a warning with the account. It checks again every `DFE_ENGINE_GITOPS_CONVERGE_INTERVAL_SECONDS` (60 by default) until it can.
+An engine that can't read the deploy repo or the account's file on main at its start keeps the live password and logs a warning with the account. It checks again every `DFE_ENGINE_GITOPS_CONVERGE_INTERVAL_SECONDS` (60 by default) until it can. A file that doesn't load on a review branch or in an older commit is logged and skipped.
 
 `POST /auth/accounts/{admin}/rotate-password` changes the value the deployment injects, not the live password. It writes the deployment's secret store when `DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD_SECRET_PATH` is set. Otherwise it answers 501 with the command that changes it where the deployment keeps it (`store_command`):
 

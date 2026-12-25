@@ -31,7 +31,7 @@ import sys
 import threading
 import time
 import zlib
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -57,6 +57,7 @@ from scalo.resilience import (
 
 from ..outbound_tls import OutboundTls
 from ..settings import GitopsPackSettings, GitopsReadSettings, GitopsWriteSettings
+from .branch_history import BranchHeads, TrackedHistory
 from .dulwich_auth import (
     RedactingErrStream,
     authed_https_url,
@@ -669,6 +670,7 @@ class GitopsRepo:
         *,
         bound: Literal["read", "write"] = "write",
         fetch: bool = True,
+        heads: BranchHeads | None = None,
         only: Callable[[str], bool] | None = None,
         holds: Callable[[str, Callable[[], str]], bool] | None = None,
         unmerged: Callable[[str], None] | None = None,
@@ -693,6 +695,7 @@ class GitopsRepo:
                 carries on without the answer.
             fetch: False reads the branches this clone already holds and never
                 reaches the forge, for a caller an anonymous request can drive.
+            heads: The branches to look at, from :meth:`branch_heads`, instead of a new read.
             only: Picks the branches to read by name. None reads every one.
             holds: Picks the files to list by name and a call that reads one. A branch with
                 none is never compared with the tracked branch, which walks their history.
@@ -708,24 +711,9 @@ class GitopsRepo:
         """
         from dulwich.repo import Repo
 
-        if fetch and self._pushes():
-            with self._write_lock:
-                if bound == "write":
-                    result = self._write_op(
-                        "fetch", lambda errstream, timeout: self._fetch(errstream, timeout=timeout)
-                    )
-                else:
-                    result = self._remote_op(
-                        lambda errstream: self._fetch(errstream, timeout=self._read.timeout_seconds)
-                    )
-                self._scrub_remote()
-            refs = {ref: sha for ref, sha in result.refs.items() if sha is not None}
-            tracked = refs.get(b"refs/heads/" + self._branch.encode())
-        else:
-            # A clone that does not push commits to whichever branch it checked out.
-            with self._lock, Repo(str(self._path)) as repo:
-                refs = repo.get_refs()
-            tracked = refs.get(b"HEAD")
+        if heads is None:
+            heads = self.branch_heads(bound=bound, fetch=fetch)
+        refs, tracked = heads.refs, heads.tracked
         found: list[ReviewBranchFile] = []
         picked = {
             ref: head
@@ -745,35 +733,41 @@ class GitopsRepo:
                 found += _branch_changes(repo, ref, head, tracked, held, directory, holds)
         return found
 
-    def tracked_history(self, rel: str, *, since: str | None = None) -> Iterator[tuple[str, bool]]:
-        """Each content this clone's tracked branch has had at ``rel``, newest first.
-
-        Only the branch's own line of commits is read, never those a merge brought in.
+    def branch_heads(
+        self, *, bound: Literal["read", "write"] = "write", fetch: bool = True
+    ) -> BranchHeads:
+        """Every branch from one read: the remote's for a pushing clone, else this clone's own.
 
         Args:
-            rel: The repo-relative file.
-            since: A commit id on that line. None is before all of it.
+            bound: How a pushing clone's fetch waits on the forge
+                (:meth:`review_branch_files`).
+            fetch: False reads the branches this clone already holds.
 
-        Yields:
-            The content, empty for no file, and whether it was written after ``since``.
+        Returns:
+            The branches, whose objects this clone then has.
+
+        Raises:
+            GitopsUnavailableError: The forge stayed unreachable for the write budget.
+            GitopsRemoteError: The fetch failed.
         """
         from dulwich.repo import Repo
 
-        directory, _, name = rel.rpartition("/")
+        if fetch and self._pushes():
+            with self._write_lock:
+                refs = self._fetch_refs(write=bound == "write")
+            return BranchHeads(refs, refs.get(b"refs/heads/" + self._branch.encode()))
+        # A clone that does not push commits to whichever branch it checked out.
+        with self._lock, Repo(str(self._path)) as repo:
+            refs: dict[bytes, bytes] = dict(repo.get_refs().items())
+        return BranchHeads(refs, refs.get(b"HEAD"))
+
+    @contextmanager
+    def history(self, heads: BranchHeads) -> Generator[TrackedHistory]:
+        """The commits behind the tracked branch in *heads*, which keeps each one read."""
+        from dulwich.repo import Repo
+
         with Repo(str(self._path)) as repo:
-            commit_id = repo.get_refs().get(b"HEAD")
-            newer: tuple[bytes | None, bool] | None = None
-            after = True
-            while commit_id is not None and commit_id in repo:
-                after = after and commit_id.decode() != since
-                blob = _directory_blobs(repo, commit_id, directory).get(name.encode())
-                if newer is not None and newer[0] != blob:
-                    yield _text(repo[newer[0]]) if newer[0] else "", newer[1]
-                newer = blob, after
-                commit: Any = repo[commit_id]
-                commit_id = commit.parents[0] if commit.parents else None
-            if newer is not None:
-                yield _text(repo[newer[0]]) if newer[0] else "", newer[1]
+            yield TrackedHistory(repo, heads)
 
     def _authed_url(self) -> str:
         """Embed HTTPS credentials in the remote URL whenever a token is set.

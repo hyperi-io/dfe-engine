@@ -313,6 +313,7 @@ class TestBreakglassOnAReviewDeployment:
 
 
 # What happens after the first boot, and the password that works once the engine restarts.
+_BAD_DATE = "a: 2020-99-99\n"
 _FIRST, _SECOND, _HAND = (secrets.token_urlsafe(16) for _ in range(3))
 _RESTARTS = {
     "not-merged": (["change"], _FIRST),
@@ -340,6 +341,11 @@ _RESTARTS = {
     "hand-edit-while-it-waits": (["change", "hand-edit"], _FIRST),
     "hand-edit-once-closed": (["change", "hand-edit", "close"], _HAND),
     "hand-edit-once-merged": (["change", "merge-1", "hand-edit"], _HAND),
+    "beside-a-review-that-does-not-load": (["change", "break-a-review"], _FIRST),
+    "closed-beside-one-that-does-not-load": (["change", "close", "break-a-review"], None),
+    "main-does-not-load": (["change", "break-main"], _FIRST),
+    "main-corrected": (["change", "break-main", "correct-main"], _FIRST),
+    "main-corrected-and-closed": (["change", "break-main", "correct-main", "close"], None),
 }
 
 
@@ -362,6 +368,13 @@ class TestAReviewDeploymentRestarts:
             gc.set_key(breakglass.CLASS, breakglass.NAME, key, digest, "operator")
         else:
             gc.put(account_durability.ACCOUNTS_CLASS, username, doc, "operator", "rbac: merge")
+
+    @staticmethod
+    def _file(username: str) -> str:
+        """The deploy repo file *username*'s password is in."""
+        if username == breakglass.USERNAME:
+            return "governance/settings/auth.yaml"
+        return f"governance/rbac/accounts/{username}.yaml"
 
     @staticmethod
     def _close(app: FastAPI) -> None:
@@ -399,6 +412,13 @@ class TestAReviewDeploymentRestarts:
                         self._to_main(app, username, {**copies[-1], **edited})
                     elif step == "close":
                         self._close(app)
+                    elif step.startswith("break-"):
+                        branch = "dfe/another" if step == "break-a-review" else None
+                        repo, file = app.state.gitcrud.repo, self._file(username)
+                        good = (repo.path / file).read_text(encoding="utf-8")
+                        repo.publish({file: _BAD_DATE}, "edit", branch=branch)
+                    elif step == "correct-main":
+                        repo.publish({file: good}, "edit")
                     else:
                         self._to_main(app, username, copies[int(step.removeprefix("merge-"))])
 
@@ -429,6 +449,18 @@ class TestAReviewDeploymentRestarts:
             assert _logs_in(
                 client, username, MINTED_ADMIN if username == "admin" else MINTED_BREAKGLASS
             )
+
+    @pytest.mark.parametrize("username", ["admin", "breakglass"])
+    def test_an_empty_store_beside_a_main_that_does_not_load(self, tmp_path, username):
+        with _booted(_settings(tmp_path, gitops=True, env=PROD)) as (app, _):
+            app.state.gitcrud.repo.publish({self._file(username): _BAD_DATE}, "edit")
+
+        rebuilt = _settings(tmp_path, gitops=True, env=PROD, auth_sub="rebuilt-auth")
+        with _booted(rebuilt) as (app, client):
+            path = app.state.gitcrud.repo_path / self._file(username)
+            assert path.read_text(encoding="utf-8") == _BAD_DATE
+            assert _logs_in(client, "admin", MINTED_ADMIN)
+            assert _logs_in(client, "breakglass", MINTED_BREAKGLASS) is (username == "admin")
 
     @pytest.mark.parametrize("username", ["admin", "breakglass"])
     def test_turning_gitops_on_over_a_store_in_use(self, tmp_path, username):

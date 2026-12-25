@@ -33,6 +33,8 @@ otherwise put the old one back. The hydrate also keeps the later of the two copi
 session ends.
 """
 
+from functools import cache, lru_cache, partial
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, Field
@@ -41,10 +43,13 @@ from scalo.logger import logger
 from dfe_engine.auth import breakglass
 from dfe_engine.auth.accounts import Account, later_session_end
 from dfe_engine.auth.password_reviews import (
+    PASSWORD_STATE,
     PasswordFile,
-    keeps_live_password,
+    hash_at,
+    note_unreadable,
+    password_at_start,
+    password_on_main,
     review_branches,
-    waiting_branch,
 )
 from dfe_engine.gitcrud.auto_merge import resolve_state
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
@@ -57,7 +62,6 @@ from dfe_engine.gitcrud.routing import (
     route_write,
 )
 from dfe_engine.gitops.repo import GitopsRemoteError
-from dfe_engine.yaml_utils import yaml_load_string
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -65,6 +69,7 @@ if TYPE_CHECKING:
     from dfe_engine.auth.accounts import AccountStore
     from dfe_engine.gitcrud.engine import GitCrud
     from dfe_engine.gitcrud.forge import ForgeProvider
+    from dfe_engine.gitops.branch_history import BranchHeads
     from dfe_engine.gitops.repo import PublishResult
 
 # The gitcrud resource class for accounts (registry.py). rbac_prefix "governance",
@@ -81,8 +86,6 @@ _SESSION_STATE = (
     "blocked",
     "blocked_at",
 )
-# The fields one copy of an account takes from another along with its password.
-_PASSWORD_STATE = ("password_hash", "password_change_required", "seeded_password_hash")
 # One read-and-write, then one more when another write lands between the two.
 _SESSION_END_ATTEMPTS = 2
 
@@ -377,13 +380,15 @@ def steady_state(
         return _FILE_SHARE_STATE
 
     state = resolve_state(gc, environment=environment, mode=mode, warn=False)
+    committed, on_main = True, None  # an account is committed on the tracked branch
     try:
-        stored = gc.get(ACCOUNTS_CLASS, username)
+        on_main = gc.get(ACCOUNTS_CLASS, username).get("password_hash")
     except ResourceNotFoundError:
-        stored = None
+        committed = False
+    except Exception:
+        note_unreadable(gc.repo_path, gc.repo.branch, _account_rel(gc, username))
     live = account_store.get(username)
-    committed = stored is not None  # an account is committed on the tracked branch
-    merged = committed and live is not None and stored.get("password_hash") == live.password_hash
+    merged = live is not None and on_main == live.password_hash
     pending = None
     if committed and not merged and live is not None:
         pending = _open_review(gc, username, live.password_hash, forge=forge, fetch=False)
@@ -459,8 +464,8 @@ def remote_state(
     live = account_store.get(username)
     merged = False
     if content is not None and live is not None:
-        doc = yaml_load_string(content) or {}
-        merged = doc.get("password_hash") == live.password_hash
+        on_main = hash_at(gc, _password_file(username), gc.repo.branch, content)
+        merged = on_main == live.password_hash
     pending = None
     if not merged and live is not None:
         pending = _open_review(gc, username, live.password_hash, forge=forge, fetch=True)
@@ -508,6 +513,7 @@ def breakglass_state(
 def hydrate_from_deploy_repo(
     gc: GitCrud | None,
     account_store: AccountStore,
+    read_heads: Callable[[], BranchHeads] | None = None,
 ) -> int:
     """Restore the live store from the deploy repo on boot. Returns the count restored.
 
@@ -521,27 +527,44 @@ def hydrate_from_deploy_repo(
     (:func:`~dfe_engine.auth.accounts.later_session_end`), so a token it refused is
     not let back in, and that later end is committed back to the deploy repo. It also
     keeps its password while a review of that password is open
-    (:func:`~dfe_engine.auth.password_reviews.keeps_live_password`).
+    (:func:`~dfe_engine.auth.password_reviews.password_at_start`). *read_heads* reads the
+    deploy repo's branches, once for every account of a start.
+
+    A file that doesn't load is logged and leaves its account as it is.
     """
     if gc is None:
         return 0
+    if read_heads is None:
+        read_heads = cache(partial(gc.repo.branch_heads, bound="read"))
 
     restored = 0
     for name in gc.list(ACCOUNTS_CLASS):
         try:
+            live = account_store.get(name)
+        except Exception as exc:
+            logger.error(
+                "Left an account file that does not load as it is",
+                account=name,
+                error=type(exc).__name__,
+            )
+            continue
+        try:
             doc = gc.get(ACCOUNTS_CLASS, name)
+            durable = Account.model_validate({**doc, "username": name})
         except ResourceNotFoundError:
             continue
-        durable = Account.model_validate({**doc, "username": name})
-        live = account_store.get(name)
+        except Exception:
+            note_unreadable(gc.repo_path, gc.repo.branch, _account_rel(gc, name))
+            if live is not None:
+                account_store.unsettled[name] = live.password_hash
+            continue
         account = durable if live is None else later_session_end(durable, live)
         sessions_ended = account != durable
-        if (
-            live is not None
-            and live.password_hash != durable.password_hash
-            and keeps_live_password(gc, _password_file(name), live, account_store)
-        ):
-            account = account.model_copy(update={f: getattr(live, f) for f in _PASSWORD_STATE})
+        if live is not None and live.password_hash != durable.password_hash:
+            file = _password_file(name)
+            on_main = password_at_start(gc, file, live, account_store, read_heads)
+            kept = {field: getattr(live, field) for field in PASSWORD_STATE}
+            account = account.model_copy(update=kept if on_main is None else on_main)
         # The deploy repo is the durable authority, so it may hold a retired admin
         # the protected-name floor would otherwise refuse to write back disabled.
         account_store.put(account, allow_protected=True)
@@ -551,41 +574,48 @@ def hydrate_from_deploy_repo(
     return restored
 
 
+@lru_cache(maxsize=1024)
+def _note_unsettled(repo: Path, username: str, error: str) -> None:
+    """Log why a kept password is still unsettled, once for each reason."""
+    logger.error(
+        "Could not settle a kept password, and will try again",
+        repo=str(repo),
+        account=username,
+        error=error,
+    )
+
+
 def settle_kept_passwords(gc: GitCrud, account_store: AccountStore) -> None:
-    """Settle each password a start kept because the deploy repo's reviews couldn't be read.
+    """Settle each password a start kept because the deploy repo's copy couldn't be read.
 
     An account with no open review takes main's password, as it would have at the start.
-    One whose password has changed since is left as it is.
+    One whose password has changed since is left as it is. One that can't be settled is
+    kept for the next call.
     """
+    if not account_store.unsettled:
+        return
+    try:
+        heads = gc.repo.branch_heads(bound="read")
+    except GitopsRemoteError:
+        return
     for username, kept in list(account_store.unsettled.items()):
         try:
-            _settle_password(gc, account_store, username, kept)
-        except GitopsRemoteError:
-            return
+            _settle_password(gc, account_store, username, kept, heads)
         except Exception as exc:
-            logger.error(
-                "A kept password waits for the next start to settle",
-                account=username,
-                error=type(exc).__name__,
-            )
+            _note_unsettled(gc.repo_path, username, type(exc).__name__)
+            continue
         account_store.unsettled.pop(username, None)
 
 
-def _settle_password(gc: GitCrud, account_store: AccountStore, username: str, kept: str) -> None:
-    """Give *username* main's password, unless a review of the *kept* one is open."""
-    file = _password_file(username)
-    waiting = waiting_branch(gc, file, kept)
-    try:
-        in_repo = file.fields(gc.get(file.rbac_class, file.name))
-    except ResourceNotFoundError:
-        return
+def _settle_password(
+    gc: GitCrud, account_store: AccountStore, username: str, kept: str, heads: BranchHeads
+) -> None:
+    """Give *username* main's password, unless the *kept* one stays or has changed since."""
+    on_main = password_on_main(gc, _password_file(username), kept, heads)
     live = account_store.get(username)
-    if waiting or live is None or live.password_hash != kept:
+    if on_main is None or live is None or live.password_hash != kept:
         return
-    if in_repo.get("password_hash") in (None, "", kept):
-        return
-    update = {field: in_repo[field] for field in _PASSWORD_STATE if field in in_repo}
-    account_store.put(live.model_copy(update=update), allow_protected=True)
+    account_store.put(live.model_copy(update=on_main), allow_protected=True)
     logger.warning(
         "Took an account's password from the deploy repo: no review of the live one is open",
         account=username,
@@ -647,6 +677,19 @@ def _commit_session_state(gc: GitCrud, account: Account, actor: str) -> None:
         except ConcurrencyConflictError:
             continue
     raise RuntimeError("the deploy repo kept moving under the session end")
+
+
+def copy_loads(gc: GitCrud | None, username: str) -> bool:
+    """Whether the deploy repo's copy of *username* loads, or there is none to write over."""
+    if gc is None:
+        return True
+    try:
+        Account.model_validate({**gc.get(ACCOUNTS_CLASS, username), "username": username})
+    except ResourceNotFoundError:
+        return True
+    except Exception:
+        return False
+    return True
 
 
 def publish_direct(

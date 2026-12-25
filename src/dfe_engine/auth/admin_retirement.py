@@ -69,7 +69,8 @@ def is_retired(crud: GitCrud | None) -> bool:
         return False
     except Exception as exc:
         logger.warning(
-            "auth settings file is unreadable; the admin reads as not retired", error=str(exc)
+            "auth settings file is unreadable; the admin reads as not retired",
+            error=type(exc).__name__,
         )
         return False
     return bool(value)
