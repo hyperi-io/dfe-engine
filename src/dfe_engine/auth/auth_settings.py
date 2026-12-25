@@ -10,11 +10,14 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
+
+from scalo.logger import logger
 
 from dfe_engine.auth.password_reviews import note_unreadable
 from dfe_engine.gitcrud.engine import ResourceNotFoundError
-from dfe_engine.yaml_utils import yaml_load_string
+from dfe_engine.yaml_utils import yaml_fault, yaml_load_string
 
 if TYPE_CHECKING:
     from dfe_engine.gitcrud.engine import GitCrud
@@ -23,11 +26,14 @@ CLASS = "gov_settings"
 NAME = "auth"
 
 # The YAML 1.2 reader gives text for some of these unquoted, and for all of them quoted.
-_SWITCH_WORDS = {"true": True, "yes": True, "on": True, "false": False, "no": False, "off": False}
+_SWITCH_WORDS = {
+    **dict.fromkeys(("true", "yes", "on", "1"), True),
+    **dict.fromkeys(("false", "no", "off", "0"), False),
+}
 
 
 class AuthSettingsError(RuntimeError):
-    """No version of the auth settings file on the tracked branch loads."""
+    """The auth settings file in the deploy repo can't be used, for the reason the message gives."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,20 +51,27 @@ class RecoverySettings:
     admin_retired: bool = False
 
 
-def _switch(settings: dict[str, Any], key: str, default: bool) -> bool:
+@lru_cache(maxsize=16)
+def _note_unknown(key: str, reads_as: str) -> None:
+    """Log a setting whose value isn't one it takes, once for each key."""
+    logger.warning("An auth setting has a value it does not take", key=key, reads_as=reads_as)
+
+
+def _switch(settings: dict[str, Any], key: str, *, default: bool, strict: bool, name: str) -> bool:
+    """The switch *key*, or *strict* when its value isn't one it takes."""
     value = settings.get(key, default)
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str) and value.lower() in _SWITCH_WORDS:
-        return _SWITCH_WORDS[value.lower()]
-    raise ValueError(f"{key} is not a switch")
+    known = _SWITCH_WORDS.get(str(value).lower()) if isinstance(value, int | str) else None
+    if known is None:
+        _note_unknown(name, str(strict).lower())
+        return strict
+    return known
 
 
 def _parsed(doc: Any) -> RecoverySettings:
     """The settings in *doc*, an empty file's None included.
 
     Raises:
-        ValueError: *doc* or its break-glass section is not a mapping, or a switch is not a boolean or one of its words.
+        ValueError: *doc* is not a mapping.
     """
     doc = {} if doc is None else doc
     if not isinstance(doc, dict):
@@ -66,12 +79,17 @@ def _parsed(doc: Any) -> RecoverySettings:
     section = doc.get("breakglass")
     section = {} if section is None else section
     if not isinstance(section, dict):
-        raise ValueError("The break-glass settings are not a mapping")
+        _note_unknown("breakglass", "enabled: false")
+        section = {"enabled": False}
     digest = section.get("password_hash", "")
     return RecoverySettings(
-        breakglass_enabled=_switch(section, "enabled", True),
+        breakglass_enabled=_switch(
+            section, "enabled", default=True, strict=False, name="breakglass.enabled"
+        ),
         breakglass_hash=digest if isinstance(digest, str) else "",
-        admin_retired=_switch(doc, "admin_retired", False),
+        admin_retired=_switch(
+            doc, "admin_retired", default=False, strict=True, name="admin_retired"
+        ),
     )
 
 
@@ -102,6 +120,36 @@ def current(crud: GitCrud) -> RecoverySettings | None:
         return None
 
 
+def path(crud: GitCrud) -> str:
+    """The settings file's path in the deploy repo."""
+    cls = crud.resource_class(CLASS)
+    return f"{cls.directory}/{NAME}{cls.suffix}"
+
+
+def check_writable(crud: GitCrud) -> None:
+    """Refuse a write to the settings file while it doesn't load, asked before anything else is written.
+
+    Raises:
+        AuthSettingsError: The file doesn't load, or a break-glass setting would replace what it has.
+    """
+    fault = ""
+    try:
+        doc = crud.get(CLASS, NAME)
+    except ResourceNotFoundError:
+        return
+    except Exception:
+        text = (crud.repo_path / path(crud)).read_text(encoding="utf-8", errors="replace")
+        fault = yaml_fault(text)
+    else:
+        doc = {} if doc is None else doc
+        if not isinstance(doc, dict):
+            fault = "it is not a mapping"
+        elif not isinstance(doc.get("breakglass"), dict | None):
+            fault = "the value of breakglass is not a mapping"
+    if fault:
+        raise AuthSettingsError(f"{path(crud)} in the deploy repo can't be changed: {fault}")
+
+
 def read(crud: GitCrud) -> RecoverySettings:
     """The auth settings, or while the file doesn't load, the strictest of the versions before it that do.
 
@@ -111,13 +159,12 @@ def read(crud: GitCrud) -> RecoverySettings:
     settings = current(crud)
     if settings is not None:
         return settings
-    cls = crud.resource_class(CLASS)
-    path = f"{cls.directory}/{NAME}{cls.suffix}"
-    note_unreadable(crud.repo_path, crud.repo.branch, path)
+    file = path(crud)
+    note_unreadable(crud.repo_path, crud.repo.branch, file)
     with crud.repo.history(crud.repo.branch_heads(fetch=False)) as history:
-        versions = history.nearest_that_load(path, _load)
+        versions = history.nearest_that_load(file, _load)
     if not any(versions):
         raise AuthSettingsError(
-            f"{path} in the deploy repo does not load, nor does any version before it"
+            f"{file} in the deploy repo does not load, nor does any version before it"
         )
     return _strictest([version or RecoverySettings() for version in versions])

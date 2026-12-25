@@ -487,19 +487,65 @@ class TestAReviewDeploymentRestarts:
             assert not _logs_in(client, "breakglass", MINTED_BREAKGLASS)
             assert not _logs_in(client, "breakglass", _FIRST)
 
-    def test_no_hash_is_minted_into_settings_that_do_not_load(self, tmp_path):
+    @pytest.mark.parametrize("content", [_BAD_DATE, "breakglass: off\n"])
+    def test_no_hash_is_minted_into_settings_that_cannot_take_one(self, tmp_path, content):
         settings = _settings(tmp_path, gitops=True, env=PROD)
         repo = GitopsRepo(local_path=settings.gitops.local_path, push=False)
         repo.ensure()
         file = self._file("breakglass")
-        for content in ("admin_retired: false\n", _BAD_DATE):
-            repo.publish({file: content}, "edit")
+        for version in ("admin_retired: false\n", content):
+            repo.publish({file: version}, "edit")
 
         with _booted(settings) as (_, client):
             assert _logs_in(client, "admin", MINTED_ADMIN)
             assert not _logs_in(client, "breakglass", MINTED_BREAKGLASS)
 
-        assert (repo.path / file).read_text(encoding="utf-8") == _BAD_DATE
+        assert (repo.path / file).read_text(encoding="utf-8") == content
+
+    @pytest.mark.parametrize("route", ["/breakglass/reset-password", "/reset-password"])
+    @pytest.mark.parametrize(
+        ("content", "fault"),
+        [
+            (_BAD_DATE, "the value of a is not valid"),
+            ("a: 1\nb: [x\n", "line 3 is not valid"),
+            ("- a\n", "it is not a mapping"),
+            ("breakglass: off\n", "the value of breakglass is not a mapping"),
+        ],
+    )
+    def test_a_reset_is_refused_whole_beside_settings_that_cannot_take_it(
+        self, tmp_path, route, content, fault
+    ):
+        settings = _settings(tmp_path, gitops=True, env=PROD)
+        file = self._file("breakglass")
+        with _booted(settings) as (app, client):
+            app.state.gitcrud.repo.publish({file: content}, "edit")
+            before = app.state.account_store.get("breakglass")
+            own = route == "/reset-password"
+            body = {
+                "new_password": _FIRST,
+                **({"current_password": MINTED_BREAKGLASS} if own else {}),
+            }
+            headers = _headers(app, settings, "breakglass") if own else _alice(app, settings)
+
+            resp = client.post(f"{_ACCOUNTS}{route}", json=body, headers=headers)
+
+            assert resp.status_code == 503, resp.text
+            assert resp.json()["detail"] == f"{file} in the deploy repo can't be changed: {fault}"
+            assert app.state.account_store.get("breakglass") == before
+            assert (app.state.gitcrud.repo_path / file).read_text(encoding="utf-8") == content
+
+    def test_a_refused_sign_in_names_the_settings_file_that_does_not_load(self, tmp_path):
+        with _booted(_settings(tmp_path, gitops=True, env=PROD)) as (app, client):
+            breakglass.set_enabled(app.state.gitcrud, False, "operator")
+            app.state.gitcrud.repo.publish({self._file("breakglass"): _BAD_DATE}, "edit")
+
+            resp = _login(client, breakglass.USERNAME, MINTED_BREAKGLASS)
+
+        assert (resp.status_code, resp.json()["code"]) == (403, "breakglass_disabled")
+        assert resp.json()["detail"] == (
+            "The break-glass account is turned off, because "
+            f"{self._file('breakglass')} in the deploy repo could not be read."
+        )
 
     def test_a_start_stops_when_no_version_of_the_settings_loads(self, tmp_path):
         settings = _settings(tmp_path, gitops=True, env=PROD)

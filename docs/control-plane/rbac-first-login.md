@@ -24,9 +24,11 @@ breakglass:
 
 `DFE_ENGINE_AUTH_BREAKGLASS_PASSWORD` mints that hash on the first boot with none committed and is ignored afterwards. Clearing the hash on main brings that password back at the next start, so only `enabled: false` turns the account off. Gitops off means no hash and no break-glass account. Every attempt is audit-logged (`auth.breakglass.login`). With `enabled: false` the login answers `403 breakglass_disabled`, giving the setting and the file that turn the account back on.
 
-`enabled` and `admin_retired` take `true`, `yes` or `on`, and `false`, `no` or `off`. The file doesn't load with any other value there.
+`enabled` and `admin_retired` take `true`, `yes`, `on` or `1`, and `false`, `no`, `off` or `0`. With any other value there, `breakglass` is off or `admin` is retired and the log names the setting.
 
-When `governance/settings/auth.yaml` doesn't load, the engine takes these settings and the retirement of `admin` from the last version before it that does. A merge can leave several such versions, and the strictest setting wins: off or retired if one says so, and a hash only if they all have it. When no version loads, the engine stops at its start and names the file.
+When `governance/settings/auth.yaml` doesn't load, the engine takes these settings and the retirement of `admin` from the last version before it that does. A merge can leave several such versions, and the strictest setting wins: off or retired if one says so, and a hash only if they all have it. When no version loads, the engine stops at its start and names the file. A `breakglass` password change answers `503 service_unavailable` until the file is fixed.
+
+On the deploy repo's forge, turn on merge commits or squash merges and turn off every other merge method. Require a reviewer for every change to `governance/settings/auth.yaml`.
 
 ## Startup checks and setup-status
 

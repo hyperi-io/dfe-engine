@@ -40,7 +40,13 @@ from dfe_engine.api.password_change import PASSWORD_CHANGE_CLAIM
 from dfe_engine.api.v1.hyperdx import hyperdx_identity
 from dfe_engine.api.v1.oidc_login import TOKEN_COOKIE, token_cookie_secure
 from dfe_engine.api.write_turn import WRITE_TURN
-from dfe_engine.auth import account_durability, admin_retirement, breakglass, hyperdx_role
+from dfe_engine.auth import (
+    account_durability,
+    admin_retirement,
+    auth_settings,
+    breakglass,
+    hyperdx_role,
+)
 from dfe_engine.auth.accounts import Account
 from dfe_engine.auth.audit import (
     audit_account_change,
@@ -353,14 +359,15 @@ async def login(body: LoginRequest, request: Request, settings: Settings):
         # Only after the password passed, so a guesser gets the generic 401 and a failed
         # count, while the operator holding the password is told the switch is off.
         # Only a deploy repo can turn the account off, so there is one to name.
-        where = request.app.state.gitcrud.resource_class(breakglass.CLASS)
-        raise ProblemError(
-            403,
+        gc = request.app.state.gitcrud
+        where = f"{auth_settings.path(gc)} in the deploy repo"
+        detail = (
             "The break-glass account is turned off. To turn it back on, set "
-            f"{breakglass.KEY_ENABLED} to true in "
-            f"{where.directory}/{breakglass.NAME}{where.suffix} in the deploy repo.",
-            code="breakglass_disabled",
+            f"{breakglass.KEY_ENABLED} to true in {where}."
         )
+        if await run_blocking(auth_settings.current, gc) is None:
+            detail = f"The break-glass account is turned off, because {where} could not be read."
+        raise ProblemError(403, detail, code="breakglass_disabled")
     # After the password passed, as above, so only its holder learns the org is disabled.
     org_denied = org_session_denied(org=auth_ctx.org_id or "", request=request)
     if org_denied is not None:

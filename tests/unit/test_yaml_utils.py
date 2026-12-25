@@ -15,6 +15,7 @@ from scalo.metrics import create_metrics
 
 from dfe_engine.yaml_health import WRITE_FAILURES, YamlWriteMetrics, write_health
 from dfe_engine.yaml_utils import (
+    STORED_YAML_ERRORS,
     YamlLimitError,
     YamlWriteError,
     check_yaml_keeps,
@@ -22,6 +23,7 @@ from dfe_engine.yaml_utils import (
     literal_block,
     yaml_dump,
     yaml_dump_string,
+    yaml_fault,
     yaml_load,
     yaml_load_cached,
     yaml_load_scoped,
@@ -310,6 +312,24 @@ class TestTextIsCheckedBeforeAWrite:
 
         assert _failures(reported, "dump") == _failures(reported, "verify") == 0
         assert yaml_dump_string({"a": 1}) == "a: 1\n"
+
+
+@pytest.mark.parametrize(
+    ("content", "fault"),
+    [
+        ("a: 1\nb: 2020-99-99\n", "the value of b is not valid"),
+        ("a:\n  b:\n    c: !!int SECRET\n", "the value of c is not valid"),
+        ("a: 1\na: SECRET\n", "line 2 is not valid"),
+        ("a: 1\n<<<<<<< SECRET\n", "line 3 is not valid"),
+        ("a: SECRET\x01\n", "its content is not valid"),
+        ("- 2020-99-99\n", "its content is not valid"),
+    ],
+)
+def test_a_fault_names_the_key_or_line_and_no_value(content, fault):
+    with pytest.raises(STORED_YAML_ERRORS):
+        yaml_load_string(content)
+
+    assert yaml_fault(content) == fault
 
 
 class TestARefusedWriteIsReported:

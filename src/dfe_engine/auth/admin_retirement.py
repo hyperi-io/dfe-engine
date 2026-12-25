@@ -69,7 +69,11 @@ def set_retired(crud: GitCrud, actor: str) -> PublishResult:
 
     A fact sitting on an unmerged branch would let the next boot seed the admin
     again, so the write that the caller reports as done has to be on main.
+
+    Raises:
+        AuthSettingsError: The settings file doesn't load.
     """
+    auth_settings.check_writable(crud)
     message = build_message(
         CommitContext(ctype="rbac", scope=NAME, summary="retire the bootstrap admin", actor=actor)
     )

@@ -66,7 +66,7 @@ from dfe_engine.api.deps import (
 )
 from dfe_engine.api.v1.account_groups import check_group_changes, refuse_org_role_breach
 from dfe_engine.api.v1.auth import persist_session_end
-from dfe_engine.auth import account_durability, breakglass
+from dfe_engine.auth import account_durability, auth_settings, breakglass
 from dfe_engine.auth.account_durability import AccountGitState
 from dfe_engine.auth.accounts import (
     BCRYPT_MAX_PASSWORD_BYTES,
@@ -745,6 +745,9 @@ async def _reset_stored_password(
     if existing is None:
         raise ProblemError(404, f"Account '{username}' not found", code="not_found")
     _refuse_external(existing)
+    gc = getattr(request.app.state, "gitcrud", None)
+    if username == breakglass.USERNAME and gc is not None:
+        await run_blocking(auth_settings.check_writable, gc)
     if not await run_blocking(_write_new_password, store, existing, new_password):
         raise ProblemError(
             400,

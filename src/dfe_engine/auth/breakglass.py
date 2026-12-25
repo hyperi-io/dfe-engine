@@ -173,9 +173,12 @@ def seed(
     if read_heads is None:
         read_heads = partial(crud.repo.branch_heads, bound="read")
     digest = stored_hash(crud)
-    if not digest and mint_password and auth_settings.current(crud) is None:
-        logger.warning("Minted no break-glass password: the auth settings file does not load")
-    elif not digest and mint_password:
+    if not digest and mint_password:
+        try:
+            auth_settings.check_writable(crud)
+        except AuthSettingsError as exc:
+            logger.warning("Minted no break-glass password", error=str(exc))
+            return ""
         digest = mint_hash(crud, mint_password)
         # A read from before the mint has no hash on main.
         read_heads = partial(crud.repo.branch_heads, bound="read")

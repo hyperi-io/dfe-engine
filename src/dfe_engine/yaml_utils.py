@@ -31,7 +31,7 @@ from io import StringIO
 from pathlib import Path
 from typing import Any
 
-from ruamel.yaml import YAML, YAMLError
+from ruamel.yaml import YAML, MappingNode, YAMLError
 from ruamel.yaml.scalarstring import LiteralScalarString
 from scalo.logger import logger
 
@@ -351,6 +351,36 @@ def _verified_text(data: Any, target: str | None) -> str:
     if (parses := _scoped_parses.get()) is not None:
         parses[raw] = read  # Nothing else holds it, and every hit is copied.
     return text
+
+
+def yaml_fault(content: str) -> str:
+    """The key or line that stops *content* loading, with no value from it.
+
+    A parser's message can quote the content, and some of it is secret.
+    """
+    try:
+        yaml_load_string(content)
+    except Exception as exc:
+        if (mark := getattr(exc, "problem_mark", None)) is not None:
+            return f"line {mark.line + 1} is not valid"
+    where = "its content is not valid"
+    try:
+        node = YAML(typ="safe").compose(StringIO(content))
+        while isinstance(node, MappingNode):
+            node, where = _unbuildable(node) or (None, where)
+    except Exception:
+        return where
+    return where
+
+
+def _unbuildable(mapping: MappingNode) -> tuple[Any, str] | None:
+    """The first value in *mapping* that can't be built, and words for the key it is under."""
+    for key, value in mapping.value:
+        try:
+            YAML(typ="safe").constructor.construct_object(value, deep=True)
+        except Exception:
+            return value, f"the value of {key.value} is not valid"
+    return None
 
 
 def check_yaml_keeps(text: str) -> str:

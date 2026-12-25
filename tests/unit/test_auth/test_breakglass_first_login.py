@@ -534,9 +534,7 @@ class TestBreakGlassHash:
         assert breakglass.is_enabled(crud) is True
         assert breakglass.stored_hash(crud) == ""
 
-    @pytest.mark.parametrize(
-        "content", ["{{ not: yaml\n", "breakglass: off\n", "breakglass: false\n", "- a\n"]
-    )
+    @pytest.mark.parametrize("content", ["{{ not: yaml\n", "- a\n", _DOES_NOT_LOAD])
     @pytest.mark.parametrize("merged_into", [None, "main", "a clone that was behind"])
     def test_the_newest_settings_that_load_hold_behind_a_file_that_does_not(
         self, crud, content, merged_into
@@ -629,29 +627,57 @@ class TestBreakGlassHash:
             ("NO", False),
             ('"no"', False),
             ("'false'", False),
-            ("0", None),
-            ("1", None),
+            ("0", False),
+            ("1", True),
             ("", None),
             ("null", None),
             ("[]", None),
             ("''", None),
+            ("2", None),
             ("disabled", None),
             ("' no '", None),
         ],
     )
     @pytest.mark.parametrize("before", [True, False])
-    def test_a_switch_reads_as_its_word_and_any_other_value_keeps_the_settings_before(
+    def test_a_switch_reads_as_its_word_and_any_other_value_the_strict_way(
         self, crud, written, reads, before
     ):
-        word = str(before).lower()
-        for value in (word, written):
-            content = f"breakglass:\n  enabled: {value}\n"
+        for value in (str(before).lower(), written):
+            content = (
+                f"breakglass:\n  password_hash: a\n  enabled: {value}\nadmin_retired: {value}\n"
+            )
             crud.repo.publish({_AUTH_YAML: content}, "edit")
-        assert breakglass.is_enabled(crud) is (before if reads is None else reads)
 
-        for value in (word, written):
-            crud.repo.publish({_AUTH_YAML: f"admin_retired: {value}\n"}, "edit")
-        assert admin_retirement.is_retired(crud) is (before if reads is None else reads)
+        assert breakglass.is_enabled(crud) is (reads is True)
+        assert admin_retirement.is_retired(crud) is (reads is not False)
+        assert breakglass.stored_hash(crud) == "a"
+
+    def test_a_break_glass_section_that_is_no_mapping_turns_the_account_off(self, crud):
+        breakglass.set_enabled(crud, True, "tester")
+        crud.repo.publish({_AUTH_YAML: "breakglass: off\nadmin_retired: no\n"}, "edit")
+
+        assert breakglass.is_enabled(crud) is False
+        assert admin_retirement.is_retired(crud) is False
+
+    def test_an_unknown_value_is_logged_once_under_its_key_alone(self, crud, audit_events):
+        auth_settings._note_unknown.cache_clear()
+        crud.repo.publish({_AUTH_YAML: "breakglass:\n  enabled: sesame\n"}, "edit")
+
+        for _ in range(2):
+            assert breakglass.is_enabled(crud) is False
+
+        keys = [event["key"] for event in audit_events if "does not take" in event["event"]]
+        assert keys == ["breakglass.enabled"]
+        assert "sesame" not in str(audit_events)
+
+    def test_a_retirement_is_refused_beside_settings_that_do_not_load(self, crud):
+        crud.repo.publish({_AUTH_YAML: _DOES_NOT_LOAD}, "edit")
+        before = crud.head_revision()
+
+        with pytest.raises(auth_settings.AuthSettingsError, match=_AUTH_YAML):
+            admin_retirement.set_retired(crud, "tester")
+
+        assert crud.head_revision() == before
 
 
 # -- Two replicas, one deploy repo ----------------------------
