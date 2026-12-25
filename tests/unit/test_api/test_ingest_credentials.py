@@ -13,6 +13,7 @@ secret of every listener it is scoped to. A listener stays closed after its last
 credential goes, until an operator opens it.
 """
 
+import errno
 import functools
 import math
 import os
@@ -41,6 +42,7 @@ from dfe_engine.gitops.repo import (
 )
 from dfe_engine.governance import PolicyStore
 from dfe_engine.kube_health import KubeMetrics, kube_health
+from dfe_engine.orgs import token_listeners as listener_store
 from dfe_engine.orgs.home import PLAIN_FILE
 from dfe_engine.orgs.ingest_credentials import (
     SYNTHETIC_DATA_CREDENTIAL,
@@ -58,6 +60,7 @@ from dfe_engine.orgs.ingest_tokens import (
 from dfe_engine.orgs.registry import OrgRegistry
 from dfe_engine.orgs.token_listeners import PLAIN_FILE as LISTENERS_FILE
 from dfe_engine.orgs.token_listeners import TokenListenerStore
+from dfe_engine.secrets import SecretNameHeldError
 from dfe_engine.settings import IngestSettings
 from tests.support.accounts import session_token
 from tests.support.deploy_remote import seeded_remote
@@ -1541,6 +1544,35 @@ class TestTheMirrorSecret:
             _registries.clear()
 
 
+def _lands_during_the_revoke(monkeypatch, write: Callable[[], None]) -> None:
+    """Make *write* land once a delete has taken its token off, before its record goes."""
+    real = credentials_api._sync_tokens
+
+    def synced(request):
+        monkeypatch.setattr(credentials_api, "_sync_tokens", real)
+        real(request)
+        write()
+
+    monkeypatch.setattr(credentials_api, "_sync_tokens", synced)
+
+
+def _removed_at_the_unlink(monkeypatch) -> None:
+    """Have another writer take a credential's record just as this one removes it."""
+    real = Path.unlink
+
+    def unlink(self, *args, **kwargs):
+        if self.parent.name == "ingest-credentials" and self.suffix == ".yaml":
+            real(self)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+
+
+def _delete_and_create(client, headers):
+    assert _delete(client, headers).status_code == 200
+    return _create(client, headers, listeners=["http", "grpc"])
+
+
 @pytest.fixture
 def replica_b(client, api_settings) -> Generator[TestClient]:
     """A second engine on the same config and secrets directories, as another replica runs."""
@@ -1552,6 +1584,49 @@ def replica_b(client, api_settings) -> Generator[TestClient]:
 
 class TestTwoReplicasWritingOneCredential:
     """The write that loses touches nothing the winner wrote, its token above all."""
+
+    @pytest.mark.parametrize(
+        "theirs", [_rotate, _edit_off, _delete_and_create], ids=["rotate", "edit", "re-created"]
+    )
+    def test_a_write_made_during_a_deletes_revoke_is_kept(
+        self, client, app, admin_headers, orgs, replica_b, monkeypatch, theirs
+    ):
+        token = _create(client, admin_headers, listeners=["http"]).json()["token"]
+        won = {}
+
+        def b_writes() -> None:
+            won["resp"] = theirs(replica_b, admin_headers)
+            won["record"] = _record(app)
+
+        _lands_during_the_revoke(monkeypatch, b_writes)
+
+        lost = _delete(client, admin_headers)
+
+        assert won["resp"].is_success, won["resp"].text
+        assert lost.status_code == 409, lost.text
+        assert lost.json()["code"] == "conflict"
+        assert "off the receiver" in lost.json()["detail"]
+        assert _record(app) == won["record"]
+        assert token not in _bearer(app, "http")
+        if minted := won["resp"].json().get("token"):
+            assert minted in _bearer(app, "http")
+
+    @pytest.mark.parametrize("when", ["during-the-revoke", "at-the-unlink"])
+    def test_a_delete_that_finds_its_credential_gone_answers_as_a_repeat_does(
+        self, client, app, admin_headers, orgs, replica_b, monkeypatch, when
+    ):
+        etag = _create(client, admin_headers, listeners=["http"]).headers["ETag"]
+        if when == "during-the-revoke":
+            _lands_during_the_revoke(monkeypatch, lambda: _delete(replica_b, admin_headers))
+        else:
+            _removed_at_the_unlink(monkeypatch)
+
+        lost = _delete(client, admin_headers, etag=etag)
+        repeat = _delete(client, admin_headers, etag=etag)
+
+        assert (lost.status_code, lost.json()["code"]) == (404, "not_found"), lost.text
+        assert (repeat.status_code, repeat.json()["code"]) == (404, "not_found"), repeat.text
+        assert _record(app) is None
 
     @pytest.mark.parametrize(
         "mine", [_delete, _edit_off], ids=["delete", "edit-dropping-a-listener"]
@@ -2003,14 +2078,120 @@ def _record_will_not_go(monkeypatch) -> None:
     monkeypatch.setattr(Path, "unlink", unlink)
 
 
+def _deleted_names_stay_held(monkeypatch, app) -> None:
+    """Refuse every read of a deleted secret, as an AWS recovery window does."""
+    secrets = app.state.dfe_secrets
+    delete, held = secrets.delete, set()
+
+    def deleting(path):
+        delete(path)
+        held.add(path)
+
+    def reading(path, *, real):
+        if path in held:
+            raise SecretNameHeldError("aws", path, 7)
+        return real(path)
+
+    monkeypatch.setattr(secrets, "delete", deleting)
+    for name in ("get", "get_or_none"):
+        read = functools.partial(reading, real=getattr(secrets, name))
+        monkeypatch.setattr(secrets, name, read)
+
+
+def _list_read_fails(monkeypatch, gc: GitCrud | None, code: int) -> None:
+    """Fail every read of the stored closed-listener list with *code*."""
+    failure = OSError(code, os.strerror(code))
+    if gc is None:
+        monkeypatch.setattr(listener_store, "yaml_load", _raising(failure))
+        return
+    get = gc.get
+
+    def read(*args, **kwargs):
+        if kwargs.get("name") == listener_store.NAME:
+            raise failure
+        return get(*args, **kwargs)
+
+    monkeypatch.setattr(gc, "get", read)
+
+
+def _create_another(client, headers):
+    return _create(client, headers, name="more", listeners=["otlp"])
+
+
 class TestAWriteUnderAFailingBackend:
     """A rotate never strands its sender, and a delete never leaves a live token unrecorded."""
 
     @pytest.mark.parametrize("error", [SecretsError, RuntimeError])
-    @pytest.mark.parametrize("calls", [1, 2, math.inf], ids=["once", "twice", "outage"])
-    def test_a_delete_keeps_its_record_until_the_token_is_dead(
-        self, client, app, admin_headers, orgs, monkeypatch, calls, error
+    def test_an_edit_the_bearer_secrets_fail_after_says_so(
+        self, client, app, admin_headers, orgs, monkeypatch, error
     ):
+        _create(client, admin_headers, listeners=["http", "grpc"])
+        etag = client.get(f"{BASE}/agents", headers=admin_headers).headers["ETag"]
+        with monkeypatch.context() as patched:
+            failure = error("the secrets backend refused the write")
+            patched.setattr(credentials_api, "sync_bearer_tokens", _raising(failure))
+
+            resp = client.put(
+                f"{BASE}/agents",
+                json={"listeners": ["grpc", "otlp"]},
+                headers={**admin_headers, "If-Match": etag},
+            )
+
+        assert resp.status_code == 200, resp.text
+        assert "bearer secrets" in resp.json()["apps_sync_error"]
+        assert present(_record(app)).listeners == ["grpc", "otlp"]
+
+    @WHERE
+    @pytest.mark.parametrize(
+        ("write", "unreadable"),
+        [(_delete, 503), (_create_another, 409)],
+        ids=["delete", "create"],
+    )
+    @pytest.mark.parametrize(
+        ("code", "said", "after"),
+        [
+            (errno.EMFILE, "send the request again", "1"),
+            (errno.EIO, "send the request again", "1"),
+            (errno.EPERM, "ingest_listeners.yaml", None),
+        ],
+        ids=["too-many-files", "io-error", "not-permitted"],
+    )
+    def test_a_list_read_is_unreadable_only_where_it_stays_so(
+        self,
+        client,
+        app,
+        admin_headers,
+        orgs,
+        tmp_path,
+        monkeypatch,
+        where,
+        write,
+        unreadable,
+        code,
+        said,
+        after,
+    ):
+        gc = _wire(app, tmp_path) if where == "deploy-repo" else None
+        _create(client, admin_headers, listeners=["http"])
+        with monkeypatch.context() as patched:
+            _list_read_fails(patched, gc, code)
+
+            resp = write(client, admin_headers)
+
+        assert resp.status_code == (unreadable if after is None else 503), resp.text
+        assert said in resp.json()["detail"]
+        assert resp.headers.get("Retry-After") == after
+        assert _record(app) is not None
+        assert _record(app, "more") is None
+
+    @pytest.mark.parametrize("error", [SecretsError, RuntimeError])
+    @pytest.mark.parametrize("calls", [1, 2, math.inf], ids=["once", "twice", "outage"])
+    @pytest.mark.parametrize("held", [False, True], ids=["name-freed", "name-held"])
+    def test_a_delete_keeps_its_record_until_the_token_is_dead(
+        self, client, app, admin_headers, orgs, monkeypatch, held, calls, error
+    ):
+        if held:
+            _deleted_names_stay_held(monkeypatch, app)
         refused = 503 if error is SecretsError else 500
         first = 0
 

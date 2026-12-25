@@ -113,11 +113,14 @@ def listener_list_failure(exc: BaseException | None) -> tuple[str, int | None]:
     from dfe_engine.gitcrud.engine import ConcurrencyConflictError
     from dfe_engine.gitops.repo import GitopsRefusedError, GitopsRemoteError
     from dfe_engine.orgs.token_listeners import (
+        ListNotReadError,
         ListWriteRefusedError,
         NoDeployRepoError,
         UnreadableListenersError,
     )
 
+    if isinstance(exc, ListNotReadError):
+        return "The closed-listener list could not be read, so send the request again", 1
     if isinstance(exc, UnreadableListenersError | YAMLError):
         return LISTENERS_UNREADABLE_MESSAGE, None
     if isinstance(exc, NoDeployRepoError):
@@ -149,16 +152,16 @@ def listeners_problem(
     """503 for the closed-listener list failing, its own text logged and not sent.
 
     Args:
-        exc: The failure. A ``ListenersNotStoredError`` is judged on its cause.
+        exc: The failure. A ``ListenersNotStoredError`` is judged on its cause, a
+            ``ListNotReadError`` on itself.
         route: The route's template, for the log line.
         told: What the request did before it stopped, ahead of what to do about it.
         again: Asks for the request to be sent again, and is left out where a retry fails.
     """
-    from dfe_engine.orgs.token_listeners import ListenersNotStoredError
+    from dfe_engine.orgs.token_listeners import ListenersNotStoredError, ListNotReadError
 
-    reason, retry_after = listener_list_failure(
-        exc.__cause__ if isinstance(exc, ListenersNotStoredError) else exc
-    )
+    wraps = isinstance(exc, ListenersNotStoredError) and not isinstance(exc, ListNotReadError)
+    reason, retry_after = listener_list_failure(exc.__cause__ if wraps else exc)
     if retry_after is None:
         again = ""
     message = hide_backend_text(

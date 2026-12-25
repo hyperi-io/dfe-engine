@@ -50,6 +50,10 @@ class ListenersNotStoredError(RuntimeError):
     """The list does not hold the listeners a write is about to take a credential off."""
 
 
+class ListNotReadError(ListenersNotStoredError):
+    """The doc could not be read this time, for a reason that may pass."""
+
+
 class ListWriteRefusedError(RuntimeError):
     """The write of the list failed for a reason a retry does not clear."""
 
@@ -190,10 +194,14 @@ class TokenListenerStore:
             raise UnreadableListenersError(
                 f"The ingest-listeners doc cannot be loaded: {exc}"
             ) from exc
-        except OSError as exc:
+        except PermissionError as exc:
             # Not str(exc), which names the path and reaches the caller.
             raise UnreadableListenersError(
                 f"The ingest-listeners doc cannot be opened: {exc.strerror}"
+            ) from exc
+        except OSError as exc:
+            raise ListNotReadError(
+                f"The ingest-listeners doc was not read: {exc.strerror}"
             ) from exc
 
     def _write(

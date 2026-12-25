@@ -73,10 +73,12 @@ from dfe_engine.orgs.ingest_credentials import (
     CREDENTIAL_ID_PATTERN,
     SYNTHETIC_DATA_CREDENTIAL,
     CredentialChangedError,
+    CredentialGoneError,
     CredentialIdTakenError,
     CredentialNotRemovedError,
     IngestCredential,
     IngestListener,
+    RevokedCredentialChangedError,
 )
 from dfe_engine.orgs.ingest_tokens import (
     credential_secret_path,
@@ -158,8 +160,8 @@ class IngestCredentialWriteResponse(IngestCredentialResponse):
     )
     apps_sync_error: str | None = Field(
         default=None,
-        description="Why the app overlays were not brought into step, or after a rotate the "
-        "receiver's bearer secrets, if not",
+        description="Why the app overlays were not brought into step, or after an edit or a "
+        "rotate the receiver's bearer secrets, if not",
     )
 
 
@@ -183,6 +185,11 @@ _BEHIND_A_ROTATE = (
     "The token is rotated, but rewriting the receiver's bearer secrets failed, so until the "
     "next sync a listener may still take the old token or reject this one. The engine log has "
     "the reason"
+)
+_BEHIND_AN_EDIT = (
+    "The edit is stored, but rewriting the receiver's bearer secrets failed, so until the next "
+    "sync a listener it dropped may still take the token and one it added may reject it. The "
+    "engine log has the reason"
 )
 
 # -- Helpers -----------------------------------------------------------------
@@ -212,13 +219,18 @@ def _owned(registry: OrgRegistry, org: str, name: str) -> IngestCredential | Non
     return held if held is not None and held.org == org else None
 
 
+def _absent(org: str, name: str) -> ProblemError:
+    """404 ``not_found`` for a credential *org* does not own."""
+    return ProblemError(
+        404, f"Ingest credential '{name}' not found in org '{org}'", code="not_found"
+    )
+
+
 def _require_owned(registry: OrgRegistry, org: str, name: str) -> IngestCredential:
     """Raises: ProblemError: 404 ``not_found`` unless *org* owns a credential *name*."""
     held = _owned(registry, org, name)
     if held is None:
-        raise ProblemError(
-            404, f"Ingest credential '{name}' not found in org '{org}'", code="not_found"
-        )
+        raise _absent(org, name)
     return held
 
 
@@ -244,7 +256,7 @@ def _written(
         token=token,
         dry_run=dry_run,
         apps_synced=list(synced.changes) if synced is not None else [],
-        apps_sync_error=synced.error if synced is not None else behind,
+        apps_sync_error=behind or (synced.error if synced is not None else None),
     )
 
 
@@ -408,19 +420,34 @@ def _put(
     credential: IngestCredential,
     current: IngestCredential,
     preconditions: Preconditions,
-) -> None:
+) -> str | None:
     """Store *credential* where the stored one is still *current*, then rewrite the bearer secrets.
 
     *credential* names *current*'s token, so a rotate that lands first keeps its own: its
     record and new token stand, and this write changes nothing.
 
+    Returns:
+        None, or what to tell the caller when the bearer secrets were not rewritten.
+
     Raises:
-        ProblemError: 409 ``credential_id_taken`` when another org took the id first,
-            503 ``secrets_unavailable`` when the secrets backend refuses.
+        ProblemError: 409 ``credential_id_taken`` when another org took the id first.
         ProblemError: 412 or 409 ``conflict`` when another write changed or removed it since.
     """
     _store(request, credential, preconditions, current=current)
-    _sync_tokens(request)
+    try:
+        sync_bearer_tokens(
+            _registry(request),
+            _secrets(request),
+            getattr(request.app.state, "bearer_mirror", None),
+        )
+    except Exception as exc:  # the edit is stored, so a 503 would say it was not
+        logger.error(
+            "bearer secrets not rewritten after an edit",
+            ingest_id=credential.name,
+            error=str(exc),
+        )
+        return _BEHIND_AN_EDIT
+    return None
 
 
 def _drop_quietly(secrets: DfeSecrets, credential: IngestCredential) -> None:
@@ -587,6 +614,8 @@ def _delete(request: Request, credential: IngestCredential, preconditions: Preco
         ProblemError: 503 ``secrets_unavailable`` when the secrets backend or mirror
             refuses, or ``service_unavailable`` when the record cannot be removed.
         ProblemError: 412 or 409 ``conflict`` when another write changed or removed it since.
+        ProblemError: 409 ``conflict`` when it changed once its token was off, 404
+            ``not_found`` when it went.
         ListenersNotStoredError: Answered 503, its listeners could not be closed first.
     """
     try:
@@ -595,6 +624,15 @@ def _delete(request: Request, credential: IngestCredential, preconditions: Preco
             current=credential,
             revoke=functools.partial(_revoke, request, credential),
         )
+    except CredentialGoneError as exc:
+        raise _absent(credential.org, credential.name) from exc
+    except RevokedCredentialChangedError as exc:
+        raise ProblemError(
+            409,
+            "The ingest credential changed while it was being deleted, so it is kept, but the "
+            "token it had is off the receiver. Read it and send the delete again to remove it",
+            code=ErrorCode.CONFLICT,
+        ) from exc
     except (KeyError, CredentialChangedError) as exc:
         raise _changed_since_read(request, credential, preconditions) from exc
     except CredentialNotRemovedError as exc:
@@ -648,7 +686,8 @@ async def apply_ingest_credential(
     ``If-None-Match: *`` creates it and answers 201 with the token, once.
     ``If-Match: <etag>`` updates its orgs, default org and listeners and keeps its
     token, and answers 503, changing nothing, when it drops a listener the closed
-    list cannot record. A credential id is unique across every org, so creating one another org
+    list cannot record. Once the edit is stored it answers 200, and ``apps_sync_error``
+    says so where the bearer secrets were not rewritten. A credential id is unique across every org, so creating one another org
     holds answers 409 ``credential_id_taken``, as does the engine's own
     ``dfe-engine-synthetic-data``. A binding the receiver could not
     hold answers 422 ``invalid_binding`` with a field error for each problem. A write
@@ -694,10 +733,12 @@ async def apply_ingest_credential(
         )
         if dry_run:
             return _written(desired, dry_run=True)
-        await run_blocking(functools.partial(_put, request, desired, current, preconditions))
+        behind = await run_blocking(
+            functools.partial(_put, request, desired, current, preconditions)
+        )
         audit_resource_change(user.user_id, _RESOURCE, credential, "updated", {"org": org})
         synced = await run_blocking(functools.partial(reconcile_tenancy, request, user))
-        return _written(desired, dry_run=False, synced=synced)
+        return _written(desired, dry_run=False, synced=synced, behind=behind)
 
     if dry_run:
         return _written(desired, dry_run=True)
@@ -738,7 +779,8 @@ async def delete_ingest_credential(
     the delete answers 503 and the token stays live. The token is revoked before the
     credential goes, so any other 503 leaves the credential there to delete again. One
     another write got to first answers 412 where its ``If-Match`` no longer holds, else
-    409 ``conflict``, and changes nothing.
+    409 ``conflict``, and changes nothing. One changed after its token is off is kept and
+    answers 409, and one removed by then answers 404.
     """
     held = _require_owned(_registry(request), org, credential)
     preconditions.check(credential_etag(held))
