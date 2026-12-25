@@ -40,7 +40,7 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, assert_never
 
 from scalo.logger import logger
-from scalo.secrets import SecretsError, SecretsManager
+from scalo.secrets import SecretsManager
 
 from dfe_engine.kube_health import kube_health
 from dfe_engine.orgs.ingest_credentials import (

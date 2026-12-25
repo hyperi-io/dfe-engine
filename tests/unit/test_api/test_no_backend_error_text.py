@@ -126,8 +126,8 @@ class TestCentralHandlers:
         resp = self._client().get("/gitops")
 
         assert resp.status_code == 503
-        assert resp.json()["detail"] == GITOPS_UNAVAILABLE_MESSAGE
-        assert resp.headers["Retry-After"]
+        wait = resp.headers["Retry-After"]
+        assert resp.json()["detail"] == GITOPS_UNAVAILABLE_MESSAGE.format(seconds=wait)
         assert_hidden(resp.text)
         assert_logged(audit_events)
 
