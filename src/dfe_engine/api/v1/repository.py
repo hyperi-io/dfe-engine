@@ -24,6 +24,7 @@ import functools
 import json
 from collections.abc import Callable, Coroutine
 from datetime import datetime
+from threading import Lock
 from typing import Any, Literal
 
 from clickhouse_connect.driver.exceptions import ClickHouseError
@@ -86,6 +87,9 @@ class _ClickHouseRoute(APIRoute):
 
 
 router = APIRouter(prefix="/repository", tags=["Repository"], route_class=_ClickHouseRoute)
+
+# One per user who has patched preferences in this process.
+_PREFS_LOCKS: dict[str, Lock] = {}
 
 _VALID_SCOPES = ("system", "org", "group", "user")
 
@@ -301,30 +305,32 @@ def patch_preferences(
     removes a user-layer key (falling back to the inherited value).
     """
     store = _store(ch_client, settings)
-    current = store.get("user", user.user_id, _PREFS_NAMESPACE, _PREFS_KEY)
-    current_doc = (_decode_json(current) or {}) if current else {}
-    new_doc = json_merge_patch(current_doc, patch)
+    # Held from the read to the write, or two patches in flight drop one's keys.
+    with _PREFS_LOCKS.setdefault(user.user_id, Lock()):
+        current = store.get("user", user.user_id, _PREFS_NAMESPACE, _PREFS_KEY)
+        current_doc = (_decode_json(current) or {}) if current else {}
+        new_doc = json_merge_patch(current_doc, patch)
 
-    payload = json.dumps(new_doc, separators=(",", ":")).encode("utf-8")
-    if len(payload) > settings.repository.max_prefs_bytes:
-        raise ProblemError(
-            413,
-            f"Preferences exceed {settings.repository.max_prefs_bytes} bytes",
-            code="payload_too_large",
-        )
-    try:
-        meta = store.put(
-            "user",
-            user.user_id,
-            _PREFS_NAMESPACE,
-            _PREFS_KEY,
-            payload,
-            "application/json",
-            user.user_id,
-            if_match=if_match,
-        )
-    except ConflictError as exc:
-        return _precondition_failed(exc.current_etag)
+        payload = json.dumps(new_doc, separators=(",", ":")).encode("utf-8")
+        if len(payload) > settings.repository.max_prefs_bytes:
+            raise ProblemError(
+                413,
+                f"Preferences exceed {settings.repository.max_prefs_bytes} bytes",
+                code="payload_too_large",
+            )
+        try:
+            meta = store.put(
+                "user",
+                user.user_id,
+                _PREFS_NAMESPACE,
+                _PREFS_KEY,
+                payload,
+                "application/json",
+                user.user_id,
+                if_match=if_match,
+            )
+        except ConflictError as exc:
+            return _precondition_failed(exc.current_etag)
     return _effective_preferences(
         store, user, user_doc_override=new_doc, user_etag_override=meta["etag"]
     )

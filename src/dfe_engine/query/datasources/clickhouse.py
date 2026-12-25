@@ -98,14 +98,18 @@ class ClickHouseAdapter(DatasourceAdapter):
                     "ch_port": ch.port,
                     "ch_username": qv.restricted_user,
                     "ch_password": password,
-                    "ch_database": ch.database,
                     "ch_secure": ch.secure,
                     "ch_ca_cert": ch.ca_cert,
                 },
                 settings=settings,
+                database=ch.database,
             )
             # Connected now, so a server that cannot be reached is a 503 here.
-            manager.run_resilient(manager._live_client)
+            try:
+                manager.run_resilient(manager._live_client)
+            except Exception:
+                manager.close()
+                raise
             self._restricted_manager = manager
             self._restricted_client = manager.get_clickhouse_client()
 

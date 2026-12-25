@@ -294,8 +294,8 @@ class ClickHouseSettings(BaseModel):
         description=(
             "Reconnect budget and connect timeout for a read a console request waits on, "
             "so a server that cannot be reached answers 503 within it rather than within "
-            "resilience.budget_seconds. A query the server accepted keeps the driver's "
-            "read timeout."
+            "resilience.budget_seconds. A server that takes the connection, answering or "
+            "not, keeps the driver's read timeout."
         ),
     )
     reachability_interval_seconds: float = Field(

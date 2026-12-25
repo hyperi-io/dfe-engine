@@ -78,8 +78,8 @@ class TestDatesInJsonStayText:
             client.close()
 
     def test_through_the_view_readers_client(self, reader_settings):
-        client = ClickHouseAdapter("default").get_restricted_client(reader_settings)
+        adapter = ClickHouseAdapter("default")
         try:
-            assert _types(client) == {"String"}
+            assert _types(adapter.get_restricted_client(reader_settings)) == {"String"}
         finally:
-            client.close()
+            adapter.close()

@@ -7,7 +7,7 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """Hold the ClickHouse reads of a console request to the interactive budget.
 
-Every GET and HEAD is one. A route that reads through a POST depends on
+Every GET is one. A route that reads through a POST depends on
 :func:`read_under_budget`. Writes keep the data-plane budget.
 """
 
@@ -20,11 +20,9 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from dfe_engine.clickhouse.clickhouse_manager import console_read
 
-_READ_METHODS = frozenset({"GET", "HEAD"})
-
 
 class ConsoleReadMiddleware:
-    """Serve every GET and HEAD inside :func:`console_read`."""
+    """Serve every GET inside :func:`console_read`."""
 
     def __init__(self, app: ASGIApp, *, budget_seconds: float) -> None:
         self.app = app
@@ -32,7 +30,7 @@ class ConsoleReadMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Run the request under the budget where it only reads."""
-        if scope["type"] != "http" or scope["method"] not in _READ_METHODS:
+        if scope["type"] != "http" or scope["method"] != "GET":
             await self.app(scope, receive, send)
             return
         with console_read(self.budget_seconds):

@@ -1147,6 +1147,11 @@ def create_app(
     from dfe_engine.backing.observed import SizingCache
 
     app.state.observed_sizing = SizingCache()
+
+    from dfe_engine.clickhouse.clickhouse_manager import SharedAttempt
+
+    # Two first view requests build one executor between them.
+    app.state.view_build = SharedAttempt()
     app.state.seed_metrics = SeedMetrics(metrics_manager)
     app.state.oidc_sync_metrics = SyncMetrics(metrics_manager)
     app.state.oidc_login_metrics = LoginMetrics(metrics_manager)

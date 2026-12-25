@@ -7,6 +7,7 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """A short budget for a server that cannot be reached, and no other change."""
 
+import contextlib
 import socket
 import threading
 import time
@@ -90,12 +91,14 @@ def test_one_request_spends_the_budget_once() -> None:
 
 def test_a_read_starts_the_cloud_wake_and_does_not_wait_for_it() -> None:
     started, release = threading.Event(), threading.Event()
+    wakes: list[int] = []
 
     class _Service:
         def status(self):
             return SimpleNamespace(is_running=False, state="stopped")
 
         def start(self) -> None:
+            wakes.append(1)
             started.set()
             release.wait(30.0)
 
@@ -110,11 +113,31 @@ def test_a_read_starts_the_cloud_wake_and_does_not_wait_for_it() -> None:
         raise OperationalError("connection refused")
 
     try:
-        with console_read(_BUDGET), pytest.raises(ServiceUnavailable):
-            manager.run_resilient(op)
+        for _request in range(3):
+            with console_read(_BUDGET), pytest.raises(ServiceUnavailable):
+                manager.run_resilient(op)
         assert started.wait(10.0)
+        # One wake is in flight at a time, however many reads meet the outage.
+        assert len(wakes) == 1
     finally:
         release.set()
+
+
+def test_a_busy_server_is_asked_once_with_resilience_off() -> None:
+    clock = _Clock()
+    settings = _settings()
+    settings.clickhouse.resilience = ClickHouseResilienceSettings(enabled=False)
+    manager = ClickHouseManager(settings=settings, sleep=clock.sleep, now=clock.now)
+    calls: list[int] = []
+
+    def op() -> None:
+        calls.append(1)
+        raise DatabaseError(_RATE_LIMITED)
+
+    with console_read(_BUDGET), pytest.raises(DatabaseError):
+        manager.run_resilient(op)
+
+    assert len(calls) == 1
 
 
 @pytest.fixture
@@ -126,19 +149,30 @@ def silent_server():
         yield server.getsockname()[1]
 
 
+@pytest.mark.parametrize("readers", [1, 8], ids=["alone", "together"])
 def test_a_read_gives_up_on_a_server_that_never_answers_the_handshake(
-    silent_server: int,
+    silent_server: int, readers: int
 ) -> None:
     manager = ClickHouseManager(
         {"ch_host": "127.0.0.1", "ch_port": silent_server, "ch_secure": True},
         settings=_settings(),
     )
-    started = time.monotonic()
+    took: list[float] = []
 
-    try:
-        with console_read(_BUDGET), pytest.raises(ServiceUnavailable):
+    def read() -> None:
+        started = time.monotonic()
+        with console_read(_BUDGET), contextlib.suppress(ServiceUnavailable):
             manager.get_clickhouse_client().query("SELECT 1")
+        took.append(time.monotonic() - started)
+
+    threads = [threading.Thread(target=read, daemon=True) for _ in range(readers)]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60.0)
     finally:
         manager.close()
 
-    assert time.monotonic() - started < _BUDGET + 3.0
+    assert len(took) == readers
+    assert max(took) < _BUDGET + 1.5

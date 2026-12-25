@@ -13,6 +13,8 @@ merge-patch fast path with etags, and the scoped-object RBAC matrix
 (membership reads, owner writes, org-wildcard admins, 404-not-403 hiding).
 """
 
+import contextlib
+import threading
 from collections.abc import Iterator
 
 import jwt as pyjwt
@@ -147,6 +149,37 @@ class TestPreferences:
         resp = client.patch(PREFS, json={"a": 2}, headers={**user1, "If-Match": etag})
         assert resp.status_code == 200
         assert resp.json()["preferences"] == {"a": 2}
+
+    def test_two_patches_in_flight_keep_both_keys(
+        self, client: TestClient, fake_ch, api_settings, monkeypatch
+    ):
+        user1 = _headers(client.app, api_settings, "user1")
+        # Each read waits for the other, so unserialised patches both see the old doc.
+        meeting = threading.Barrier(2, timeout=1.0)
+        read = fake_ch.query
+
+        def meet(*args, **kwargs):
+            result = read(*args, **kwargs)
+            with contextlib.suppress(threading.BrokenBarrierError):
+                meeting.wait()
+            return result
+
+        monkeypatch.setattr(fake_ch, "query", meet)
+        answers: list[int] = []
+
+        def patch(body: dict) -> None:
+            answers.append(client.patch(PREFS, json=body, headers=user1).status_code)
+
+        first = threading.Thread(target=patch, args=({"a": 1},), daemon=True)
+        second = threading.Thread(target=patch, args=({"b": 2},), daemon=True)
+        first.start()
+        second.start()
+        first.join(30)
+        second.join(30)
+        monkeypatch.setattr(fake_ch, "query", read)
+
+        assert answers == [200, 200]
+        assert client.get(PREFS, headers=user1).json()["preferences"] == {"a": 1, "b": 2}
 
     def test_prefs_size_cap_413(self, client: TestClient, app, fake_ch, api_settings):
         app.state.settings.repository.max_prefs_bytes = 32

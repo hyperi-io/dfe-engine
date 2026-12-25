@@ -48,6 +48,7 @@ _BUDGET = 2.0
         (rules.router, "/from-hyperdx/validate", read_under_budget),
         (rulesV2.router, "/validate", read_under_budget),
         (rulesV2.router, "/preview", read_under_budget),
+        (rulesV2.router, "/run", read_under_budget),
         (schemas.router, "/{source_name}/promote-field", read_under_budget_on_dry_run),
     ],
     ids=[
@@ -60,6 +61,7 @@ _BUDGET = 2.0
         "search-validate",
         "validate-v2",
         "preview-v2",
+        "run-v2",
         "promote-field",
     ],
 )
@@ -104,16 +106,22 @@ _POSTS: list[tuple[str, dict[str, Any]]] = [
 ]
 
 
+def test_a_get_that_reads_clickhouse_takes_the_budget_too(client) -> None:
+    started = time.monotonic()
+
+    response = client.get("/api/v1/repository/preferences")
+
+    assert time.monotonic() - started < _BUDGET + 3.0
+    assert response.status_code == 503, response.text
+    assert response.json()["code"] == "service_unavailable"
+
+
 def test_each_post_that_reaches_clickhouse_answers_503_inside_the_budget(client) -> None:
     answers = []
     for path, body in _POSTS:
         started = time.monotonic()
         response = client.post(path, json=body)
         answers.append((path, response.status_code, time.monotonic() - started < _BUDGET + 3.0))
-    started = time.monotonic()
-    head = client.head("/api/v1/system/schema")
-    head_quick = time.monotonic() - started < _BUDGET + 3.0
 
     # validate has sqlglot to fall back on, so it answers where the others give 503.
     assert answers == [(path, 200 if "validate" in path else 503, True) for path, _ in _POSTS]
-    assert head_quick, head.status_code

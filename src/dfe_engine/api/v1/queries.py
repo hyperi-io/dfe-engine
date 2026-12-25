@@ -91,15 +91,23 @@ def _require_view_executor(request: Request, settings: Settings):
     startup reconcile, and ClickHouse may not be reachable when the app boots. A
     failed build is not kept, so the next request tries again.
     """
-    executor = getattr(request.app.state, "view_executor", None)
+    state = request.app.state
+    executor = getattr(state, "view_executor", None)
     if executor is not None:
         return executor
 
     from dfe_engine.query.datasources.clickhouse import RestrictedReaderUnavailableError
     from dfe_engine.query.executor import build_view_executor
 
+    def build():
+        if getattr(state, "view_executor", None) is None:
+            state.view_executor = build_view_executor(settings)
+        return state.view_executor
+
     try:
-        executor = build_view_executor(settings)
+        return state.view_build.run(
+            build, wait_seconds=settings.clickhouse.interactive_budget_seconds
+        )
     except RestrictedReaderUnavailableError as exc:
         raise ProblemError(503, str(exc), code="reader_unprovisioned") from exc
     except ServiceUnavailable:
@@ -111,8 +119,6 @@ def _require_view_executor(request: Request, settings: Settings):
             "Query engine not configured -- ClickHouse connection required",
             code="not_configured",
         ) from exc
-    request.app.state.view_executor = executor
-    return executor
 
 
 ViewExec = Annotated[Any, Depends(_require_view_executor)]

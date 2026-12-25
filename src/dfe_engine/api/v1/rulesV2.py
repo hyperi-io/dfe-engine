@@ -901,7 +901,10 @@ def _row_read_tenant_ids(request: Request, user: CurrentUser) -> list[str] | Non
 @router.post(
     "/run",
     response_model=RuleV2RunResponse,
-    dependencies=[Depends(require_action(scopes_dict["rule_validate"]))],
+    dependencies=[
+        Depends(require_action(scopes_dict["rule_validate"])),
+        Depends(read_under_budget),
+    ],
 )
 def run_rule_draft(
     body: RuleV2RunRequest,

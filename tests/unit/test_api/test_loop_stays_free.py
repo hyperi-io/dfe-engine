@@ -391,6 +391,13 @@ class TestWritesTakeTurns:
             name="second write",
             daemon=True,
         )
+        reads = [
+            threading.Thread(target=send, args=(path, "POST", path, body), daemon=True)
+            for path, body in (
+                ("/api/v1/rules/validate", {"sql": "SELECT * FROM dfe.main"}),
+                ("/api/v1/schemas/nosuch/promote-field?dry_run=true", {"json_path": "a"}),
+            )
+        ]
         first.start()
         try:
             assert park.entered.wait(timeout=_WAIT_SECONDS)
@@ -399,11 +406,17 @@ class TestWritesTakeTurns:
             assert park.touched_again.wait(timeout=_MUST_NOT_HAPPEN_SECONDS) is False
             # A read is not a write: it goes straight through while the first is parked.
             assert client.get("/api/v1/apps", headers=headers).status_code == 200
+            # So does a POST that only reads.
+            for read in reads:
+                read.start()
+            # Shorter than the park's own release, which would let a queued read finish.
+            join_or_fail(*reads, seconds=_WAIT_SECONDS)
         finally:
             park.release.set()
             join_or_fail(first, second, seconds=_FINISH_SECONDS)
 
-        assert results == {"first": 200, "second": 200}
+        assert (results.pop("first"), results.pop("second")) == (200, 200)
+        assert sorted(results.values()) == [200, 404]
         assert _sample(manager.metrics_text, WRITES_HELD, {"method": "PUT"}) == 1
 
 

@@ -322,7 +322,8 @@ The file is `values/<service>-<instance>-values.yaml`, and dfe-infra's git-files
 - Nothing on the data path or the hunt path calls it, so an API server that is down delays config changes and nothing else.
 - A write that names the revision it read in `If-Match` gets `409 Conflict` with the current document when that revision is stale. A write with no `If-Match` is not checked.
 - With no ClickHouse at start it waits up to 180 seconds for the schema bootstrap (`DFE_ENGINE_CLICKHOUSE_BOOTSTRAP_WAIT_SECONDS`), then serves with `/readyz` NotReady until ClickHouse answers.
-- Once ready, the pod stays ready through a ClickHouse outage. A console read answers 503 within `clickhouse.interactive_budget_seconds` when ClickHouse can't be reached. A query ClickHouse accepted runs to the driver's timeout.
+- Once ready, the pod stays ready through a ClickHouse outage. When ClickHouse can't be reached (the TCP connect or TLS handshake doesn't finish), a console read that needs it answers 503 `service_unavailable` within `clickhouse.interactive_budget_seconds`. A server that takes the connection and never answers runs to the driver's read timeout, as a slow query does.
+- During an outage some routes answer differently: app status 200 with `telemetry_unavailable`, app metrics 503 `metrics_unavailable`, a deploy plan 503 `clickhouse_unavailable` and the cost leaderboard 503 `not_available`.
 - The engine reports what it committed. Argo CD, and any approval gate, decides when it is live.
 
 ## Key metrics
