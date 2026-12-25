@@ -399,7 +399,7 @@ def _write_user(
 ) -> JSONResponse | None:
     """Write what a PUT or PATCH changes on *account* and audit it once, or return the refusal.
 
-    A disable is written first, so nothing the rest of the write meets can keep a leaver enabled.
+    A disable is written before the other changes.
     """
     store = request.app.state.account_store
     username = account.username
@@ -823,7 +823,7 @@ async def patch_user(user_id: str, user: CurrentUser, request: Request) -> Respo
     if unusable and enabled is not False:
         return scim_error(400, unusable, "invalidValue")
     if unusable:
-        # A 400 would keep a leaver enabled.
+        # A disable goes through without the changes that can't be made.
         logger.warning("SCIM sent a disable beside a change it can't make", account=user_id)
     if enabled is not None:
         # Recovery credentials before self-deactivate: admin/breakglass stay mutability 403.

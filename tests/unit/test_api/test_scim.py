@@ -431,7 +431,7 @@ class TestScimUsers:
         assert resp.status_code == 400, resp.text
         assert app.state.account_store.get("leaver") == before
 
-        # Beside a disable it is left out, because a 400 would keep a leaver enabled.
+        # A disable goes through without the changes that can't be made.
         off = {"path": "active", "value": False}
         for operations in ([off, operation], [operation, off]):
             app.state.account_store.update("leaver", enabled=True)

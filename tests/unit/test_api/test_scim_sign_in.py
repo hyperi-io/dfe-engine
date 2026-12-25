@@ -232,7 +232,7 @@ def test_nobody_joins_until_scim_is_bound_to_their_provider(
         ("fiona@example.com", "\ufb01ona@example.com"),
     ],
 )
-def test_a_lookalike_address_is_another_address(idp: Idp, stored: str, claimed: str):
+def test_addresses_compare_with_ascii_case_folding(idp: Idp, stored: str, claimed: str):
     user_id = idp.provision(entra_user(stored))
 
     assert idp.sign_in("s-2", claimed).status_code == 401

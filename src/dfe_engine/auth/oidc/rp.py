@@ -35,6 +35,7 @@ from scalo.logger import logger
 
 from dfe_engine.auth.oidc.credential_env import resolve_credential
 from dfe_engine.http_errors import describe_http_error
+from dfe_engine.names import ascii_fold
 from dfe_engine.outbound_tls import PUBLIC_SAAS, OutboundTls
 from dfe_engine.settings import AuthSettings
 
@@ -299,7 +300,7 @@ def merge_userinfo_claims(
             merged[claim] = value
     token_email = _claim_text(claims=id_token_claims, name="email")
     info_email = _claim_text(claims=userinfo_claims, name="email")
-    same_email = bool(token_email) and token_email.casefold() == info_email.casefold()
+    same_email = bool(token_email) and ascii_fold(token_email) == ascii_fold(info_email)
     if merged.get("email") != id_token_claims.get("email"):
         for claim in _EMAIL_PROOF_CLAIMS:
             merged.pop(claim, None)

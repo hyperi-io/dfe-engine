@@ -132,7 +132,7 @@ ACCOUNT_NAME_CASES: list[AccountNameCase] = [
     },
     {"id": "an_unknown_email_names_nobody", "identifier": KAZ, "stored": [], "expected": KAZ},
     {
-        "id": "a_lookalike_email_names_nobody",
+        "id": "emails_compare_with_ascii_case_folding",
         "identifier": "\u212aaz@corp.com",
         "stored": [make_account(email=KAZ, email_verified=True, username="kaz")],
         "expected": "\u212aaz@corp.com",

@@ -64,7 +64,7 @@ def validate_store_name(name: str) -> str:
 
 
 def ascii_fold(text: str) -> bytes:
-    """*text* with only its ASCII letters in lower case, so no lookalike equals an ASCII name or address."""
+    """*text* with its ASCII letters in lower case, the form names and addresses are compared in."""
     return text.encode(errors="surrogatepass").lower()
 
 
