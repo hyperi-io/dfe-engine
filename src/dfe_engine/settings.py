@@ -2081,6 +2081,19 @@ class GitopsSettings(BaseModel):
     read: GitopsReadSettings = Field(default_factory=GitopsReadSettings)
     write: GitopsWriteSettings = Field(default_factory=GitopsWriteSettings)
     pack: GitopsPackSettings = Field(default_factory=GitopsPackSettings)
+    attach_retry_seconds: float = Field(
+        default=10.0,
+        gt=0.0,
+        description=(
+            "The first wait before a deploy repo that could not be cloned at start is "
+            "tried again, seconds. It doubles after each failure."
+        ),
+    )
+    attach_retry_max_seconds: float = Field(
+        default=300.0,
+        gt=0.0,
+        description="The longest wait between those tries, seconds.",
+    )
 
 
 # Known placeholder JWT secret - fine for local dev, REJECTED in a production
@@ -3016,6 +3029,8 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_GITOPS_WRITE_FAILURE_WINDOW_SECONDS": "gitops.write.failure_window_seconds",
             "DFE_ENGINE_GITOPS_PACK_INTERVAL_SECONDS": "gitops.pack.interval_seconds",
             "DFE_ENGINE_GITOPS_CONVERGE_INTERVAL_SECONDS": "gitops.converge_interval_seconds",
+            "DFE_ENGINE_GITOPS_ATTACH_RETRY_SECONDS": "gitops.attach_retry_seconds",
+            "DFE_ENGINE_GITOPS_ATTACH_RETRY_MAX_SECONDS": "gitops.attach_retry_max_seconds",
         },
     ),
     (
