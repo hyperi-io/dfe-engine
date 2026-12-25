@@ -928,6 +928,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                 taken = await asyncio.to_thread(
                     start_from_stored_content, crud, tables_converged=state.converged
                 )
+                # The timer settles only what the app's own store lists.
+                app.state.account_store.unsettled.update(taken.stores[0].unsettled)
                 crud.repo.release()
         if state.transient:
             earlier = getattr(app.state, "schema_retry", None)

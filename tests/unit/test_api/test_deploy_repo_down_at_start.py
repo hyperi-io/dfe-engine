@@ -28,8 +28,8 @@ from fastapi.testclient import TestClient
 
 from dfe_engine.api.deps import _registries
 from dfe_engine.auth import auth_settings
-from dfe_engine.auth.accounts import AccountStore
-from dfe_engine.gitops.repo import GitopsUnavailableError
+from dfe_engine.auth.accounts import AccountStore, hash_password
+from dfe_engine.gitops.repo import GitopsRemoteError, GitopsRepo, GitopsUnavailableError
 from dfe_engine.settings import GitopsSettings, SeedOrg
 from dfe_engine.state_machines.setup import SetupContext
 from tests.support.accounts import admin_on_its_own_password
@@ -47,6 +47,7 @@ _NO_CLICKHOUSE = {
 _RETRY_SECONDS = 0.1
 _WITHIN_SECONDS = 30.0
 _NEW_PASSWORD = "a-password-set-during-the-outage-1"
+_OLD_PASSWORD = "a-password-from-before-the-outage-1"
 _BREAKGLASS_PASSWORD = "a-break-glass-password-1"
 _SOURCE = {
     "source": "lost-write",
@@ -143,6 +144,7 @@ def _engine(
         mode="solo",
         attach_retry_seconds=_RETRY_SECONDS,
         attach_retry_max_seconds=_RETRY_SECONDS,
+        converge_interval_seconds=_RETRY_SECONDS,
     )
     app = create_app_without_reauth(settings=settings)
     try:
@@ -248,6 +250,41 @@ def test_the_attach_does_what_start_does(tmp_path: Path):
     assert attached
     assert retention.json()["stored"] == 7, retention.text
     assert len(groups) == 2, groups
+
+
+@pytest.mark.parametrize("username", ["breakglass", "dana"])
+def test_a_password_the_attach_could_not_settle_is_settled_after_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, username: str
+):
+    def unreadable(*args: object, **kwargs: object) -> None:
+        raise GitopsRemoteError("no route to the forge")
+
+    AccountStore(tmp_path / "carried").create("dana", _NEW_PASSWORD)
+    dana = (tmp_path / "carried" / "dana.yaml").read_text(encoding="utf-8")
+    digest = hash_password(_NEW_PASSWORD)
+    files = {
+        "governance/settings/auth.yaml": f"breakglass:\n  password_hash: {digest}\n",
+        "governance/rbac/accounts/dana.yaml": dana,
+    }
+    with _engine(tmp_path) as (client, headers), monkeypatch.context() as away:
+        store = cast("FastAPI", client.app).state.account_store
+        store.create(username, _OLD_PASSWORD)
+        away.setattr(GitopsRepo, "review_branch_files", unreadable)
+        _bring_the_forge_up(tmp_path, files)
+        attached = _eventually(
+            lambda: client.get("/api/v1/sources", headers=headers).status_code == 200
+        )
+        _sign_in_as(client, username, _OLD_PASSWORD)
+
+        away.undo()
+        settled = _eventually(lambda: store.verify_password(username, _NEW_PASSWORD))
+        old = {"username": username, "password": _OLD_PASSWORD}
+        refused = client.post("/api/v1/auth/login", json=old)
+        _sign_in_as(client, username, _NEW_PASSWORD)
+
+    assert attached
+    assert settled
+    assert refused.status_code == 401, refused.text
 
 
 def test_a_write_that_meets_the_attach_waits_for_it_to_finish(tmp_path: Path):
