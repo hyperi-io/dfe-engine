@@ -8,6 +8,7 @@
 
 """Tests for POST/GET/PUT/DELETE /api/v1/auth/accounts endpoints."""
 
+import json
 import re
 import secrets
 
@@ -1316,6 +1317,31 @@ class TestOwnAccount:
             headers=viewer_headers,
         )
         assert resp.status_code == 422
+
+    @pytest.mark.parametrize("field", ["email", "phone", "name"])
+    @pytest.mark.parametrize("route", ["PUT /me", "PUT /viewer", "POST "])
+    @pytest.mark.parametrize("text", ["a\x85b", "a\ud800b"], ids=ascii)
+    def test_text_a_yaml_file_cannot_keep_is_refused(
+        self, app, client, admin_headers, viewer_headers, route, field, text
+    ):
+        method, path = route.split(" ")
+        body = {field: text}
+        if method == "POST":
+            new = {"username": "new", "password": "a-long-password", "groups": ["dfe-viewers"]}
+            body = {**new, "name": "New", **body}
+        headers = viewer_headers if path == "/me" else admin_headers
+        before = app.state.account_store.list()
+
+        resp = client.request(
+            method,
+            f"/api/v1/auth/accounts{path}",
+            content=json.dumps(body),
+            headers={**headers, "Content-Type": "application/json"},
+        )
+
+        assert resp.status_code == 422, resp.text
+        assert field in str(resp.json()["errors"])
+        assert app.state.account_store.list() == before
 
 
 class TestResetOwnPassword:

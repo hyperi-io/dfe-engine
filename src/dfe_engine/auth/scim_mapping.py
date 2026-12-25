@@ -31,6 +31,7 @@ SCIM face so downstream tooling can tell IdP-owned records apart.
 """
 
 import re
+from collections.abc import Iterable, Iterator
 from datetime import datetime
 from typing import TypedDict
 
@@ -43,6 +44,7 @@ from scim2_models import User as ScimUser
 from dfe_engine.auth.accounts import Account
 from dfe_engine.auth.groups import Group
 from dfe_engine.secrets import mint_value
+from dfe_engine.yaml_utils import check_yaml_keeps
 
 # Marker written to ``source_provider`` for anything the SCIM face provisions.
 SCIM_SOURCE_PROVIDER = "scim"
@@ -114,6 +116,52 @@ def active_flag(value: object) -> bool:
     raise ValueError("active must be true or false")
 
 
+def _states(values: Iterable[object]) -> set[bool]:
+    """The states *values* read as, leaving out each that :func:`active_flag` refuses."""
+    found = set()
+    for value in values:
+        try:
+            found.add(active_flag(value))
+        except ValueError:
+            continue
+    return found
+
+
+def _sent_values(body: dict) -> Iterator[tuple[str, object]]:
+    """Each attribute name or path a User or PatchOp *body* sets, with its value as sent."""
+    operations = next((v for k, v in body.items() if k.lower() == "operations"), None)
+    if operations is None:
+        yield from body.items()
+    for operation in operations if isinstance(operations, list) else []:
+        fields = {k.lower(): v for k, v in operation.items()} if isinstance(operation, dict) else {}
+        if str(fields.get("op")).lower() not in ("add", "replace"):
+            continue
+        path, value = str(fields.get("path") or ""), fields.get("value")
+        if isinstance(value, dict) and (not path.strip() or names_user_schema(path)):
+            yield from value.items()
+        else:
+            yield path, value
+
+
+def asks_only_to_disable(body: object) -> bool:
+    """Whether a User or PatchOp *body*, read as sent, gives ``active`` as false and nowhere as true.
+
+    It reads a body the parser refuses, so a person can be disabled by one.
+    """
+    clear: set[bool] = set()
+    unclear: set[bool] = set()
+    for name, value in _sent_values(body) if isinstance(body, dict) else ():
+        values = value if isinstance(value, list) else [value]
+        if names_active(name):
+            clear |= _states(values)
+        elif may_mean_active(name) or not name.strip() or names_user_schema(name):
+            nested = [
+                v for i in values if isinstance(i, dict) for k, v in i.items() if names_active(k)
+            ]
+            unclear |= _states([*values, *nested])
+    return clear == {False} and True not in unclear
+
+
 def take_emails(body: object) -> object:
     """Remove ``emails`` from a SCIM User *body* and return its value, None when absent.
 
@@ -142,6 +190,18 @@ def _text(name: str, value: object) -> str:
     if not isinstance(value, str) or not value.isprintable():
         raise ValueError(f"{name} must be text")
     return value
+
+
+def kept_text(name: str, value: str) -> str:
+    """The *value* of the attribute *name*.
+
+    Raises:
+        ValueError: The store can't keep it.
+    """
+    try:
+        return check_yaml_keeps(value)
+    except ValueError as exc:
+        raise ValueError(f"{name} {exc}") from exc
 
 
 def provisioned_email(emails: object, *, any_entry: bool = False) -> str | None:
@@ -253,12 +313,15 @@ def scim_user_to_account_fields(user: ScimUser) -> dict[str, object]:
     Returns:
         Dict with keys ``scim_user_name``, ``enabled``, ``external_id``,
         ``source_provider`` and, when present on the wire, ``password``.
+
+    Raises:
+        ValueError: The store can't keep the ``userName`` or ``externalId``.
     """
     fields: dict[str, object] = {
-        "scim_user_name": user.user_name,
+        "scim_user_name": kept_text("userName", user.user_name or ""),
         # SCIM active defaults to enabled when the IdP omits it.
         "enabled": True if user.active is None else bool(user.active),
-        "external_id": user.external_id or "",
+        "external_id": kept_text("externalId", user.external_id or ""),
         "source_provider": SCIM_SOURCE_PROVIDER,
     }
     if user.password:
@@ -318,11 +381,14 @@ def scim_group_to_group_fields(group: ScimGroup) -> ScimGroupFields:
         Dict with keys ``name``, ``members``, ``source_id`` and
         ``source_provider``. ``roles`` is not set by SCIM (IdPs do not manage
         DFE role bindings) - the caller supplies an empty default.
+
+    Raises:
+        ValueError: The store can't keep the ``externalId`` or a member.
     """
-    members = [value for m in (group.members or []) if (value := m.value)]
+    members = [kept_text("members", m.value) for m in (group.members or []) if m.value]
     return {
         "name": group.display_name,
         "members": members,
-        "source_id": group.external_id or "",
+        "source_id": kept_text("externalId", group.external_id or ""),
         "source_provider": SCIM_SOURCE_PROVIDER,
     }

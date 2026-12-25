@@ -197,6 +197,75 @@ def test_nobody_else_signs_in_to_it(idp: Idp, audit_events: list[dict], case: st
     assert idp.store.list() == before
 
 
+@pytest.mark.parametrize("content", ["", "# bob\n"])
+@pytest.mark.parametrize("subject", ["bob", "BOB", "s-1"])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_an_emptied_account_is_restored_before_its_owner_signs_in(
+    idp: Idp, audit_events: list[dict], content: str, subject: str, enabled: bool
+):
+    """``s-1`` is linked to bob by email. The others carry his name."""
+    idp.groups.create("staff", ["data_viewer"], members=["bob", "s-1"])
+    idp.store.create("bob", "", email=JANE, email_verified=True, source_provider="scim")
+    assert idp.landed("s-1", JANE)["username"] == "bob"
+    path = idp.store._dir / "bob.yaml"
+    idp.store.update("bob", enabled=enabled)
+    before = path.read_text()
+    path.write_text(content)
+
+    refused = idp.sign_in(subject, JANE if subject == "s-1" else _ELSE)
+
+    assert (refused.status_code, refused.json()["code"]) == (401, "account_emptied")
+    assert "administrator to restore it" in refused.json()["detail"]
+    assert _reasons(audit_events) == ["account_emptied"]
+    assert path.read_text() == content
+    path.write_text(before)
+    assert idp.sign_in("s-1", JANE).status_code == (200 if enabled else 401)
+
+
+# The damaged file, whose it is, what it holds and the answer to a first sign-in as Jane.
+_DAMAGED = {
+    "her_own_emptied": ("jane-example-com", "", (401, "account_emptied")),
+    "her_own_not_yaml": ("jane-example-com", "{not: [yaml", (401, "account_emptied")),
+    "her_email_under_another_name": (
+        "u-7",
+        "email: JANE@example.com\nenabled: [no]\n",
+        (401, "account_emptied"),
+    ),
+    "someone_elses_emptied": ("u-7", "", (503, "service_unavailable")),
+    "someone_elses_not_yaml": ("u-7", "{not: [yaml", (503, "service_unavailable")),
+    "someone_elses_email": (
+        "u-7",
+        f"email: {_ELSE}\nenabled: [no]\n",
+        (503, "service_unavailable"),
+    ),
+}
+
+
+@pytest.mark.parametrize("case", _DAMAGED)
+def test_a_first_sign_in_waits_while_a_damaged_account_may_be_theirs(
+    idp: Idp, audit_events: list[dict], case: str
+):
+    name, content, answer = _DAMAGED[case]
+    idp.groups.create("staff", ["data_viewer"], members=["s-1"])
+    for username, email in ((name, JANE), ("ann", "ann@example.com")):
+        idp.store.create(username, "", email=email, email_verified=True, source_provider="scim")
+    idp.groups.add_member("staff", "ann")
+    assert idp.landed("s-2", "ann@example.com")["username"] == "ann"
+    idp.store.update(name, enabled=False)
+    path = idp.store._dir / f"{name}.yaml"
+    before = path.read_text()
+    path.write_text(content)
+
+    refused = idp.sign_in("s-1", JANE)
+
+    assert (refused.status_code, refused.json()["code"]) == answer
+    assert _reasons(audit_events) == (["account_emptied"] if answer[0] == 401 else [])
+    assert idp.store.get("s-1") is None
+    assert idp.landed("s-2", "ann@example.com")["username"] == "ann"
+    path.write_text(before)
+    assert idp.sign_in("s-1", JANE).json()["code"] == "account_disabled"
+
+
 def test_the_first_subject_joins_and_every_later_one_is_refused(idp: Idp, audit_events: list[dict]):
     user_id = idp.provision(entra_user(JANE))
 

@@ -25,16 +25,20 @@ Usage::
 """
 
 import builtins
+import fcntl
 import hashlib
 import os
 import secrets
 import tempfile
+import threading
+import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 import bcrypt
 from pydantic import BaseModel, Field
@@ -240,6 +244,8 @@ class AccountStore:
         protected: The recovery credentials this store refuses to lock out
             (:mod:`dfe_engine.auth.protected_accounts`). Public so a caller can
             refuse a batch before applying any of it.
+        unsettled: The live password hash of each account a start kept it for because
+            the deploy repo's reviews couldn't be read, by username.
     """
 
     def __init__(self, accounts_dir: Path, *, admin_name: str = "") -> None:
@@ -248,7 +254,11 @@ class AccountStore:
         # Link records sit apart, so the accounts directory holds only people. Made on the first one.
         self._links = self._dir / "links"
         self.protected = resolve_floor(admin_name)
+        self.unsettled: dict[str, str] = {}
         self._ignores_case = _ignores_case(self._dir)
+        # Each account file's stamp when it was last read, and the account it held if it loads.
+        self._kept: dict[str, tuple[_Stamp | None, Account | None]] = {}
+        self._kept_lock = threading.Lock()
         _dummy_hash()
 
     # ------------------------------------------------------------------
@@ -335,9 +345,37 @@ class AccountStore:
                 return twin
         # case_twin reports only another case, so the exact name is looked up in both directories.
         name = self._path(username).name
-        if ((self._dir / name).exists()) or ((self._links / name).exists()):
+        if _holds_account(self._dir / name) or _holds_account(self._links / name):
             return username
         return None
+
+    def is_emptied(self, username: str) -> bool:
+        """Whether *username*'s account file is there with no account in it, once a create still writing it is done."""
+        if not VALID_NAME.match(username):
+            return False
+        name = self._path(username).name
+        for path in (self._dir / name, self._links / name):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    fcntl.flock(f, fcntl.LOCK_SH)
+                    if os.fstat(f.fileno()).st_nlink and not _holds_account(path):
+                        return True
+            except FileNotFoundError, NotADirectoryError:
+                continue
+        return False
+
+    def damaged(self) -> dict[str, str]:
+        """Each account whose file is empty or doesn't load, with the email the file still has, or an empty one."""
+        found: dict[str, str] = {}
+        for path in self._dir.glob("*.yaml"):
+            try:
+                self._read(path)
+            except FileNotFoundError:
+                if self.is_emptied(path.stem):
+                    found[path.stem] = ""
+            except Exception:
+                found[path.stem] = _email_left_in(path)
+        return found
 
     def put(self, account: Account, *, allow_protected: bool = False) -> Account:
         """Upsert a complete account (used to restore from the durable deploy repo).
@@ -398,11 +436,14 @@ class AccountStore:
         """
         return builtins.list(self.scan())
 
-    def scan(self) -> Iterator[Account]:
+    def scan(self, *, skip_unreadable: bool = False) -> Iterator[Account]:
         """Yield accounts one file at a time, so a caller that stops early reads no more.
 
         A file deleted between the directory listing and its read (a soft-delete
-        renames the account) is skipped, not raised.
+        renames the account) is skipped, not raised, and so is an empty one.
+
+        Args:
+            skip_unreadable: Log and skip a file that doesn't load, instead of raising.
 
         Yields:
             Each stored Account, ordered by filename.
@@ -410,9 +451,33 @@ class AccountStore:
         paths = [*self._dir.glob("*.yaml"), *self._links.glob("*.yaml")]
         for path in sorted(paths, key=_file_name):
             try:
-                yield self._read(path)
+                account = self._read_or_skip(path) if skip_unreadable else self._read(path)
             except FileNotFoundError:
                 continue
+            if account is not None:
+                yield account
+
+    def snapshot(self) -> builtins.list[Account]:
+        """The accounts :meth:`scan` yields, reading only the files changed since the last call.
+
+        Every file's stamp is checked on each call, so a change by another process on
+        this host shows at once. A file that doesn't load is logged and left out. The
+        accounts are shared between calls: read them only.
+        """
+        kept: dict[str, tuple[_Stamp | None, Account | None]] = {}
+        with self._kept_lock:
+            for entry in (*_yaml_entries(self._dir), *_yaml_entries(self._links)):
+                try:
+                    stamp = _stamp(entry)
+                    last = self._kept.get(entry.path)
+                    if stamp is None or last is None or last[0] != stamp:
+                        last = (stamp, self._read_or_skip(Path(entry.path)))
+                except FileNotFoundError:
+                    continue
+                kept[entry.path] = last
+            self._kept = kept
+        accounts = [kept[path][1] for path in sorted(kept, key=os.path.basename)]
+        return [account for account in accounts if account is not None]
 
     def update(self, username: str, *, allow_protected: bool = False, **fields: object) -> Account:
         """Update mutable fields on an existing account.
@@ -459,7 +524,11 @@ class AccountStore:
         self._write(path, account.model_copy(update={"last_login_at": _now()}))
 
     def reset_password(
-        self, username: str, new_password: str, *, change_required: bool = False
+        self,
+        username: str,
+        new_password: str,
+        *,
+        change_required: bool = False,
     ) -> None:
         """Replace the stored password hash with a fresh bcrypt hash.
 
@@ -606,7 +675,7 @@ class AccountStore:
         name = self._path(username).name
         for directory in (self._dir, self._links):
             path = directory / name
-            if not (path.exists()):
+            if not _holds_account(path):
                 continue
             # A case-blind filesystem opens bob.yaml for Bob, so the entry's own name must match.
             if self._ignores_case and name not in os.listdir(directory):
@@ -619,11 +688,34 @@ class AccountStore:
 
         The username is derived from the filename stem -- it is not stored
         inside the YAML body. Parses are reused while the file is unchanged
-        (:func:`yaml_load_cached`), so scanning N accounts costs N stats, not N parses.
+        (:func:`yaml_load_cached`), so scanning N accounts costs N reads, not N parses.
+
+        Raises:
+            FileNotFoundError: There is no file, or it holds nothing.
         """
-        data: dict = yaml_load_cached(path)
+        data: dict | None = yaml_load_cached(path)
+        if not data:
+            raise FileNotFoundError(path)
         data["username"] = path.stem
         return Account.model_validate(data)
+
+    def _read_or_skip(self, path: Path) -> Account | None:
+        """The account in *path*, or None and a log line for a file that doesn't load.
+
+        Raises:
+            FileNotFoundError: There is no file, or it holds nothing.
+        """
+        try:
+            return self._read(path)
+        except FileNotFoundError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Skipped an account file that does not load",
+                file=path.name,
+                error=type(exc).__name__,
+            )
+            return None
 
     def _write(self, path: Path, account: Account) -> None:
         """Persist an Account to YAML, omitting the username field, moving it from *path* when it became or stopped being a link record."""
@@ -635,26 +727,29 @@ class AccountStore:
             path.unlink(missing_ok=True)
 
     def _write_new(self, path: Path, account: Account) -> None:
-        """Persist a new Account to *path*, which the filesystem refuses if any file holds it.
+        """Persist a new Account to *path*, unless a file there already holds one.
 
-        Exclusive-create mode makes the existence check and the create one step, so of
-        two replicas creating one account at once exactly one succeeds.
+        The lock makes the check and the write one step, so of two replicas creating
+        one account at once exactly one succeeds. An empty file is what a create that
+        never finished leaves, so this one takes it over.
 
         Raises:
             FileExistsError: A file already holds *path*. It is left untouched.
         """
         text = yaml_dump_string(account.model_dump(exclude={"username"}), target=str(path))
         path.parent.mkdir(parents=True, exist_ok=True)
-        f = open(path, "x", encoding="utf-8", newline="\n")
-        try:
-            with f:
+        with _locked(path) as f:
+            if _holds_account(path):
+                raise FileExistsError(path)
+            try:
+                f.truncate(0)
                 f.write(text)
                 f.flush()
                 os.fsync(f.fileno())
-        except BaseException:
-            # A partial file would read as a broken account under this name.
-            path.unlink(missing_ok=True)
-            raise
+            except BaseException:
+                # A partial file would read as a broken account under this name.
+                path.unlink(missing_ok=True)
+                raise
 
 
 # Fields update() may change. username and password_hash are excluded (the
@@ -685,6 +780,63 @@ _UPDATABLE_FIELDS = (
 # ------------------------------------------------------------------
 # Module-level helpers
 # ------------------------------------------------------------------
+
+
+type _Stamp = tuple[int, int, int, int]
+
+_SETTLED_NS = 2_000_000_000
+"""How old a file's last change must be before its stamp is trusted, since two changes in one clock tick share a stamp."""
+
+
+def _stamp(entry: os.DirEntry[str]) -> _Stamp | None:
+    """What changes whenever the file *entry* does, or None while its last change is too recent to tell.
+
+    It has the change time, which the kernel sets on every write and rename and no caller can set back.
+    """
+    stat = entry.stat()
+    if time.time_ns() - stat.st_ctime_ns < _SETTLED_NS:
+        return None
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _yaml_entries(directory: Path) -> builtins.list[os.DirEntry[str]]:
+    """The YAML files in *directory*, none when it doesn't exist."""
+    try:
+        with os.scandir(directory) as entries:
+            return [entry for entry in entries if entry.name.endswith(".yaml")]
+    except FileNotFoundError:
+        return []
+
+
+def _holds_account(path: Path) -> bool:
+    """Whether *path* is a file with more than space, comments and ``---`` in it, even one that doesn't load."""
+    try:
+        return bool(yaml_load_cached(path))
+    except OSError:
+        return False
+    except Exception:
+        return True
+
+
+def _email_left_in(path: Path) -> str:
+    """The email in an account file that parses but is no valid account, else empty."""
+    try:
+        email = yaml_load_cached(path).get("email")
+    except Exception:
+        return ""
+    return email if isinstance(email, str) else ""
+
+
+@contextmanager
+def _locked(path: Path) -> Generator[TextIO]:
+    """*path* open for append under an exclusive lock, made if it isn't there."""
+    while True:
+        with open(path, "a", encoding="utf-8", newline="\n") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            # The file may have been deleted or replaced while this waited for the lock.
+            if os.fstat(f.fileno()).st_nlink:
+                yield f
+                return
 
 
 def _file_name(path: Path) -> str:

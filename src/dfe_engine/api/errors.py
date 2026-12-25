@@ -321,6 +321,7 @@ def install_exception_handlers(app: FastAPI) -> None:
     from dfe_engine.api.v1.scim import SCIM_ROOT, scim_error
     from dfe_engine.appmgmt.appconfig import SharedInstanceConflictError
     from dfe_engine.appmgmt.contract import RefusedConfigError
+    from dfe_engine.auth.auth_settings import AuthSettingsError
     from dfe_engine.auth.models import AuthenticationError, AuthorizationError
     from dfe_engine.auth.protected_accounts import ProtectedAccountError
     from dfe_engine.gitcrud.engine import ResourceNotFoundError
@@ -447,6 +448,10 @@ def install_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(RefusedConfigError)
     async def refused_config(_request: Request, exc: RefusedConfigError):
         return _answer(400, exc.code, str(exc), paths=exc.paths)
+
+    @app.exception_handler(AuthSettingsError)
+    async def auth_settings_unusable(_request: Request, exc: AuthSettingsError):
+        return _answer(503, ErrorCode.SERVICE_UNAVAILABLE, str(exc))
 
     # Any write path that would give a shared container an instance it cannot run.
     @app.exception_handler(SharedInstanceConflictError)
