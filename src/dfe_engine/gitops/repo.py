@@ -26,6 +26,7 @@ through.
 
 import math
 import re
+import shutil
 import stat
 import sys
 import threading
@@ -164,6 +165,10 @@ def _is_transient(exc: BaseException, *, outer: BaseException | None = None) -> 
     return False
 
 
+# Where a clone is made before it is moved into the tree.
+_CLONE_STAGING = ".clone-staging"
+# The held repo this context is taking up.
+_TAKING_UP: ContextVar[GitopsRepo | None] = ContextVar("dfe_gitops_taking_up", default=None)
 # The clones whose head this scope has already taken. None outside a scope.
 _READ_SCOPE: ContextVar[set[GitopsRepo] | None] = ContextVar("dfe_gitops_read_scope", default=None)
 
@@ -529,9 +534,11 @@ class GitopsRepo:
         pack: GitopsPackSettings | None = None,
         tls: OutboundTls = OutboundTls(),
         attach_retry_seconds: float = 10.0,
+        attach_retry_max_seconds: float = 300.0,
     ) -> None:
-        #: How often a clone that failed at start is tried again.
+        #: The first and longest waits between tries to take up a repo that failed at start.
         self.attach_retry_seconds = attach_retry_seconds
+        self.attach_retry_max_seconds = attach_retry_max_seconds
         self._path = Path(local_path)
         self._repo_url = repo_url
         # Minted once here because each context loads the trust store.
@@ -595,8 +602,8 @@ class GitopsRepo:
         self._auto_gc_left_on = False
         # The open batch() block's writes.
         self._batch: _Batch | None = None
-        # Set while ensure() clones, when .git is there and the tree is not.
-        self._cloning = False
+        # Set from a failed clone at start until the engine has taken the repo up.
+        self._held = False
 
     @property
     def path(self) -> Path:
@@ -605,20 +612,45 @@ class GitopsRepo:
 
     @property
     def attached(self) -> bool:
-        """Whether there is a tree to read and write. Always, with no remote to clone."""
+        """Whether the tree may be read and written. Always, with no remote to clone."""
         if not self._repo_url:
             return True
-        return not self._cloning and (self._path / ".git").exists()
+        if self._held and _TAKING_UP.get() is not self:
+            return False
+        # ensure() moves .git into place last, so it is there only with the whole tree.
+        return (self._path / ".git").exists()
 
-    def _require_clone(self) -> None:
-        """Stop an operation that would read or write a tree that is not there.
+    @property
+    def held(self) -> bool:
+        """Whether the engine is still waiting to take this repo up."""
+        return self._held
+
+    def hold(self) -> None:
+        """Answer every operation as not cloned until :meth:`release`."""
+        self._held = True
+
+    def release(self) -> None:
+        """Serve the repo."""
+        self._held = False
+
+    @contextmanager
+    def taking_up(self) -> Generator[None]:
+        """Let the caller, and threads that copy its context, work on a held repo."""
+        token = _TAKING_UP.set(self)
+        try:
+            yield
+        finally:
+            _TAKING_UP.reset(token)
+
+    def require_attached(self) -> None:
+        """Stop an operation that needs the deploy repo while there is none to serve.
 
         Raises:
-            GitopsUnavailableError: The deploy repo has not been cloned.
+            GitopsUnavailableError: The deploy repo is not cloned, or not yet taken up.
         """
         if self.attached:
             return
-        exc = GitopsUnavailableError("gitops deploy repo has not been cloned yet")
+        exc = GitopsUnavailableError("gitops deploy repo is not attached yet")
         exc.remote = redact_credentials(self._repo_url)
         exc.retry_after_seconds = math.ceil(self.attach_retry_seconds)
         raise exc
@@ -636,7 +668,7 @@ class GitopsRepo:
         """
         from dulwich.repo import Repo
 
-        self._require_clone()
+        self.require_attached()
         try:
             with Repo(str(self._path)) as repo:
                 return repo.head().decode()
@@ -661,7 +693,7 @@ class GitopsRepo:
         """
         if not self._repo_url:
             return None
-        self._require_clone()
+        self.require_attached()
         from dulwich.object_store import tree_lookup_path
         from dulwich.objects import Blob, Commit
         from dulwich.repo import Repo
@@ -732,7 +764,7 @@ class GitopsRepo:
         """
         from dulwich.repo import Repo
 
-        self._require_clone()
+        self.require_attached()
         if fetch and self._pushes():
             with self._write_lock:
                 if bound == "write":
@@ -955,7 +987,7 @@ class GitopsRepo:
         exc.retry_after_seconds = self._breaker_retry_after()
         return exc
 
-    def _scrub_remote(self) -> None:
+    def _scrub_remote(self, path: Path | None = None) -> None:
         """Rewrite the stored remote back to the credential-free URL.
 
         ``porcelain.clone`` persists the URL it cloned from, so a credentialed
@@ -970,7 +1002,7 @@ class GitopsRepo:
         if not self._repo_url.startswith(("http://", "https://")):
             return
         try:
-            scrub_remote_credentials(self._path, self._repo_url)
+            scrub_remote_credentials(path or self._path, self._repo_url)
         except Exception as exc:
             logger.warning(
                 "Could not scrub the gitops clone's stored credentials",
@@ -982,25 +1014,56 @@ class GitopsRepo:
         """Make the working tree present: clone, reuse, or init.
 
         Every path ends with dulwich's own gc switched off in the clone's config.
+
+        Raises:
+            GitopsRemoteError: The clone failed.
+            OSError: The clone already there cannot be opened.
         """
-        if (self._path / ".git").exists():
-            # A clone that died between writing .git/config and its own scrub would
-            # otherwise leave the token on disk for the life of the working tree.
-            self._scrub_remote()
-        elif self._repo_url:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            logger.info("Cloning gitops deploy repo", repo_url=self._repo_url)
-            self._cloning = True
-            try:
-                self._remote_op(self._clone)
+        with self._write_lock, self._lock:
+            if (self._path / ".git").exists():
+                self._require_openable()
+                # Credentials an older clone stored are taken out.
                 self._scrub_remote()
-            finally:
-                self._cloning = False
-        else:
-            self._path.mkdir(parents=True, exist_ok=True)
-            porcelain.init(str(self._path))
-        self._switch_off_auto_gc()
+            elif self._repo_url:
+                self._clone_into_place()
+            else:
+                self._path.mkdir(parents=True, exist_ok=True)
+                porcelain.init(str(self._path))
+            self._switch_off_auto_gc()
         return self._path
+
+    def _require_openable(self) -> None:
+        """Read the clone's config and HEAD, so one that cannot be read stops the caller."""
+        from dulwich.refs import HEADREF
+        from dulwich.repo import Repo
+
+        with Repo(str(self._path)) as repo:
+            repo.get_config()
+            repo.refs.read_ref(HEADREF)
+
+    def _clone_into_place(self) -> None:
+        """Clone beside the tree, then move it in with ``.git`` last.
+
+        The clone directory may be a mount point, which cannot be renamed over, so
+        the staging directory is inside it. A clone that fails, or a process killed
+        during one, leaves no ``.git`` there and the next call starts over.
+        """
+        staging = self._path / _CLONE_STAGING
+        shutil.rmtree(staging, ignore_errors=True)
+        self._path.mkdir(parents=True, exist_ok=True)
+        logger.debug("Cloning gitops deploy repo", repo_url=redact_credentials(self._repo_url))
+        try:
+            self._remote_op(lambda errstream: self._clone(errstream, staging))
+            self._scrub_remote(staging)
+            for entry in sorted(staging.iterdir(), key=lambda e: e.name == ".git"):
+                target = self._path / entry.name
+                if target.is_dir() and not target.is_symlink():
+                    shutil.rmtree(target)
+                else:
+                    target.unlink(missing_ok=True)
+                entry.rename(target)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
 
     def _switch_off_auto_gc(self) -> None:
         """Zero ``gc.auto`` and ``gc.autoPackLimit`` in the clone's own config.
@@ -1080,7 +1143,7 @@ class GitopsRepo:
         )
         return client.get_refs(as_path_bytes(host_path))
 
-    def _clone(self, errstream: RedactingErrStream) -> None:
+    def _clone(self, errstream: RedactingErrStream, target: Path) -> None:
         """Clone the tracked branch, with the HTTP(S) transport held to the write timeout.
 
         The clone runs before the engine serves anything, so a forge that stops
@@ -1094,7 +1157,7 @@ class GitopsRepo:
             pool_manager = self._bounded_pool(default_git_config(), self._write.timeout_seconds)
         porcelain.clone(
             url,
-            str(self._path),
+            str(target),
             branch=self._branch.encode(),
             errstream=errstream,
             # dulwich types clone's **kwargs as refspecs, but forwards pool_manager to the transport.
@@ -1166,7 +1229,11 @@ class GitopsRepo:
         this clone cannot reach, or one slower than the ``gitops.read`` timeout,
         leaves it serving what it already has, because a read must not fail on a
         forge blip.
+
+        Raises:
+            GitopsUnavailableError: The deploy repo is not attached.
         """
+        self.require_attached()
         pending = self._pending_remote_head()
         if pending is None:
             return False
@@ -1186,7 +1253,7 @@ class GitopsRepo:
         The ref advertisement runs BEFORE the lock is taken: a forge slow to answer
         would otherwise queue every reader behind one network call.
         """
-        self._require_clone()
+        self.require_attached()
         depth = getattr(self._reads, "depth", 0)
         # The outer block took the head already, and waiting here could deadlock.
         pending = self._pending_remote_head() if depth == 0 else None
@@ -1361,7 +1428,7 @@ class GitopsRepo:
         and the rest of the block goes into a second commit. A nested block joins the
         one already open.
         """
-        self._require_clone()
+        self.require_attached()
         with self._write_outcome():
             if self._batch is not None:
                 yield
@@ -1558,7 +1625,7 @@ class GitopsRepo:
         """
         from ..gitcrud.commit_policy import review_message
 
-        self._require_clone()
+        self.require_attached()
         if branch:
             message = review_message(message)
         # The tree lock is taken inside for the local work only, so a read waits for
@@ -1592,7 +1659,7 @@ class GitopsRepo:
         """
         if not self._repo_url:
             return PublishResult(changed=False)
-        self._require_clone()
+        self.require_attached()
         with self._write_outcome():
             remote_head = self._fetch_head(write=True)
             with self._lock:

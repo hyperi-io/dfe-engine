@@ -1,31 +1,47 @@
 #  Project:      dfe-engine
 #  File:         gitcrud/attach.py
-#  Purpose:      Clone a deploy repo that could not be cloned at start
+#  Purpose:      Take up a deploy repo that could not be cloned at start
 #  Language:     Python
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
-"""Keep trying the clone that failed at start, so the engine takes the deploy repo without a restart."""
+"""Retry a deploy repo that failed at start, so the engine takes it up without a restart."""
 
 import asyncio
+from collections.abc import Awaitable, Callable
 
 from scalo.logger import logger
 
+from dfe_engine.backoff import jittered
 from dfe_engine.gitops.repo import GitopsRepo
 
 
-async def until_cloned(repo: GitopsRepo) -> None:
-    """Return once *repo* is cloned, trying every ``attach_retry_seconds``."""
+async def until_done(
+    repo: GitopsRepo,
+    attempt: Callable[[], Awaitable[None]],
+    *,
+    sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
+) -> None:
+    """Return once *attempt* succeeds, waiting twice as long after each failure.
+
+    Args:
+        repo: The repo being taken up, which carries the first and longest waits.
+        attempt: Clones the repo and runs what start-up runs on it.
+        sleep: Waits the seconds it is given.
+    """
+    wait = repo.attach_retry_seconds
     reported = ""
     while True:
-        await asyncio.sleep(repo.attach_retry_seconds)
+        await sleep(jittered(wait))
         try:
-            await asyncio.to_thread(repo.ensure)
+            await attempt()
         except Exception as exc:  # the next try may get through, whatever this one met
-            # One line for each cause, not one for each try.
-            if str(exc) != reported:
-                reported = str(exc)
-                logger.warning("Deploy repo still not cloned", error=reported)
+            wait = min(wait * 2, repo.attach_retry_max_seconds)
+            cause = " ".join([*getattr(exc, "__notes__", []), str(exc)])
+            # One warning for each cause, and a quiet line for each repeat of it.
+            report = logger.warning if cause != reported else logger.debug
+            report("Deploy repo still not attached", error=cause)
+            reported = cause
             continue
-        logger.info("Deploy repo cloned")
+        logger.info("Deploy repo attached")
         return

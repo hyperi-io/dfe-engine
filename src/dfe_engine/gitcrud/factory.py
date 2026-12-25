@@ -51,11 +51,9 @@ def build_gitcrud(
         pack=gs.pack,
         tls=tls,
         attach_retry_seconds=gs.attach_retry_seconds,
+        attach_retry_max_seconds=gs.attach_retry_max_seconds,
     )
-    crud = GitCrud(repo)
-    if repo.attached:
-        seed_governance(repo)
-    return crud
+    return GitCrud(repo, wait_for_clone=True)
 
 
 def seed_governance(repo: GitopsRepo) -> None:

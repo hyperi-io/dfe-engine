@@ -2079,8 +2079,14 @@ class GitopsSettings(BaseModel):
         default=10.0,
         gt=0.0,
         description=(
-            "How often a deploy repo that could not be cloned at start is tried again, seconds."
+            "The first wait before a deploy repo that could not be cloned at start is "
+            "tried again, seconds. It doubles after each failure."
         ),
+    )
+    attach_retry_max_seconds: float = Field(
+        default=300.0,
+        gt=0.0,
+        description="The longest wait between those tries, seconds.",
     )
 
 
@@ -3016,6 +3022,8 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_GITOPS_WRITE_FAILURE_WINDOW_SECONDS": "gitops.write.failure_window_seconds",
             "DFE_ENGINE_GITOPS_PACK_INTERVAL_SECONDS": "gitops.pack.interval_seconds",
             "DFE_ENGINE_GITOPS_CONVERGE_INTERVAL_SECONDS": "gitops.converge_interval_seconds",
+            "DFE_ENGINE_GITOPS_ATTACH_RETRY_SECONDS": "gitops.attach_retry_seconds",
+            "DFE_ENGINE_GITOPS_ATTACH_RETRY_MAX_SECONDS": "gitops.attach_retry_max_seconds",
         },
     ),
     (
