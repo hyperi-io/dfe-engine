@@ -33,6 +33,7 @@ from .models import (
     DEFAULT_SERVICE_ROLES,
     DEFAULT_TIERS,
     GROUP_USER_PREFIX,
+    HUNT_RUNNER,
     META_ORGS_ID,
     META_TIERS_ID,
     TENANT_ROLE,
@@ -47,6 +48,8 @@ from .render import (
     ReplacingGrant,
     render_materialise,
     render_pinned_user,
+    render_rule_reads,
+    render_rule_role,
     render_service_role,
     render_service_user,
     render_tenant_axis,
@@ -267,6 +270,24 @@ class ChRbacReconciler:
         ).result_rows
         return [(r[0], r[1]) for r in rows]
 
+    def _rule_tables(self, org_tables: Collection[tuple[str, str]]) -> list[tuple[str, str]]:
+        """Those of ``org_tables`` a hunt rule may read: the data database's, on an engine a row policy filters."""
+        rows = self._client.query(
+            "SELECT name FROM system.tables WHERE database = {db:String} "
+            "AND (engine LIKE '%MergeTree' OR engine IN ('MaterializedView', 'Merge', 'View'))",
+            parameters={"db": self._database},
+        ).result_rows
+        readable = {(self._database, r[0]) for r in rows}
+        return [t for t in org_tables if t in readable]
+
+    def _fenced_tables(self) -> set[tuple[str, str]]:
+        """(db, table) for every table already holding its tenant policy."""
+        return {
+            (db, table)
+            for name, db, table in self._existing_row_policies()
+            if name == tenant_policy_name(db, table)
+        }
+
     def _existing_roles(self) -> set[str]:
         rows = self._client.query("SELECT name FROM system.roles").result_rows
         return {r[0] for r in rows}
@@ -359,13 +380,17 @@ class ChRbacReconciler:
         callers, so it names the statement up to any password hash and nothing more.
 
         A refused :class:`ReplacingGrant` is followed by its fallback, so the role is
-        left holding only the entries ClickHouse accepts.
+        left holding only the entries ClickHouse accepts. A grant whose ``after``
+        statements did not all go through is held back.
 
         Returns:
-            The statements that failed.
+            The statements that failed or were held back.
         """
         failed: set[str] = set()
         for stmt in stmts:
+            if not failed.isdisjoint(getattr(stmt, "after", ())):
+                failed.add(stmt)
+                continue
             try:
                 self._client.command(stmt)
             except Exception as exc:  # a bad statement must not abort the rest
@@ -443,6 +468,19 @@ class ChRbacReconciler:
                 stmts += render_service_user(r, service_hashes[r.name])
         return stmts
 
+    def _render_rule_role(
+        self,
+        service_roles: list[Any],
+        service_hashes: dict[str, str],
+        rule_tables: Collection[tuple[str, str]],
+        fenced: Collection[tuple[str, str]],
+    ) -> list[str]:
+        """The role a hunt rule runs under, or none while the runner has no minted user."""
+        runner = next((r for r in service_roles if r.name == HUNT_RUNNER), None)
+        if runner is None or not runner.mint_user or runner.name not in service_hashes:
+            return []
+        return render_rule_role(runner, database=self._database, tables=rule_tables, fenced=fenced)
+
     def render_all(
         self,
         *,
@@ -455,14 +493,19 @@ class ChRbacReconciler:
         group_hashes: dict[str, str],
         org_hashes: dict[str, str],
         deny_tables: list[tuple[str, str]] | None = None,
+        rule_tables: Collection[tuple[str, str]] = (),
+        fenced: Collection[tuple[str, str]] = (),
         existing_roles: Collection[str] | None = None,
         missing_roles: list[str] | None = None,
     ) -> list[str]:
         """Full ordered DDL (spec 7), pure given ``org_tables`` and the minted ``*_hashes``.
 
-        The order is tiers -> service roles -> tenant axis -> org users -> group users.
+        The order is tiers -> service roles -> tenant axis -> hunt rule role -> org users -> group users.
         Resolves ``{db}`` in the grants, so calling this directly on the seeds
         renders the same DDL ``reconcile`` applies.
+
+        ``rule_tables`` are the ``_org_id`` tables a hunt rule may read, and ``fenced``
+        every table holding its tenant policy before this run.
 
         ``existing_roles`` are the roles already on the server. With it, each user is
         granted only the roles that exist or that this render creates, so its
@@ -479,6 +522,7 @@ class ChRbacReconciler:
         default_analyst = _default_tier_name(tiers, "analyst")
         default_tier_role = role_name(default_analyst)
         stmts += render_tenant_axis(org_tables, deny_tables)
+        stmts += self._render_rule_role(service_roles, service_hashes, rule_tables, fenced)
         available = (
             None
             if existing_roles is None
@@ -572,6 +616,8 @@ class ChRbacReconciler:
             group_hashes=group_hashes,
             org_hashes=org_hashes,
             deny_tables=deny_tables,
+            rule_tables=self._rule_tables(org_tables),
+            fenced=self._fenced_tables(),
             existing_roles=self._existing_roles(),
             missing_roles=missing_roles,
         )
@@ -613,17 +659,24 @@ class ChRbacReconciler:
         return result
 
     def reconcile_service_roles(self, service_roles: list[Any]) -> ReconcileResult:
-        """Reconcile the service roles and their minted users alone.
+        """Reconcile the service roles, their minted users, and what a hunt rule runs under.
 
-        The service identities are least privilege for the engine's own workers,
-        not tenant fencing, so a deployment with tenant isolation off still gets
-        them. Touches no tier, org, group or row policy, and drops nothing.
+        The service identities are least privilege for the engine's own workers, so a
+        deployment with tenant isolation off still gets them. A hunt is held to its orgs
+        there too, so the data database's ``_org_id`` tables get their tenant policies,
+        which apply to nobody but a holder of the tenant role. Touches no tier, org or
+        group, and drops nothing.
         """
         result = ReconcileResult()
         service_roles = resolve_grant_databases(service_roles, self._database)
-        stmts = self._render_service_identities(
-            service_roles, self._service_hashes(service_roles, result)
+        hashes = self._service_hashes(service_roles, result)
+        stmts = self._render_service_identities(service_roles, hashes)
+        org_tables = self.discover_org_id_tables([self._database])
+        rule_role = self._render_rule_role(
+            service_roles, hashes, self._rule_tables(org_tables), self._fenced_tables()
         )
+        if rule_role:
+            stmts += render_tenant_axis(org_tables) + rule_role
         self._apply(stmts, result)
         result.statements = stmts
         if result.errors:
@@ -658,6 +711,8 @@ def fence_tables(
 
     ``tables`` limits the policies to those tables of the reconciler's database. None fences every table discovered. The tenant role and its system grants are applied either way, since a policy names the role.
 
+    Each fenced table a hunt rule may read is opened to the hunt rule role after its policy, so a hunt on a new source runs without waiting for a reconcile.
+
     ``with_unfenced`` adds to ``tables`` every table holding no tenant policy, so a fence that failed on one deploy is applied by the next.
     """
     reconciler = ChRbacReconciler(admin_client, database=database or None)
@@ -681,13 +736,18 @@ def fence_tables(
         deny_tables = [t for t in deny_tables if t in wanted]
 
     applied = 0
+    failed: set[str] = set()
     pending = render_tenant_axis(org_tables, deny_tables)
+    pending += render_rule_reads(reconciler._rule_tables(org_tables))
     while pending:
         stmt = pending.pop(0)
+        if not failed.isdisjoint(getattr(stmt, "after", ())):
+            continue
         try:
             admin_client.command(stmt)
             applied += 1
         except Exception as exc:
+            failed.add(stmt)
             logger.warning("tenant fence statement failed", statement=stmt[:60], error=str(exc))
             if isinstance(stmt, ReplacingGrant):
                 pending[:0] = stmt.fallback()
@@ -737,7 +797,7 @@ def reconcile_ch_service_roles(
     service_roles: list[Any] | None = None,
     provided_passwords: Mapping[str, str] | None = None,
 ) -> ReconcileResult:
-    """Reconcile the service roles and their users alone, defaulting to the seeded set.
+    """Reconcile the service roles, their users and the hunt rule role, defaulting to the seeded set.
 
     What app.py startup runs when tenant isolation is off, so the engine's workers
     still get their least-privilege identities.

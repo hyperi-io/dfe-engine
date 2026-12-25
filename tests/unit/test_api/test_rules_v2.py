@@ -556,13 +556,44 @@ def test_a_where_ending_in_a_line_comment_keeps_the_source_match(monkeypatch):
 
 
 def test_an_on_demand_run_is_held_to_the_callers_orgs(monkeypatch):
-    client = _ClickHouse()
-    monkeypatch.setattr(RuleCreationService, "_query_client", lambda self: client)
+    """Both statements go out as the hunt runner's user, under ClickHouse's org row policies."""
+    engine, runner = _ClickHouse(), _ClickHouse()
+    monkeypatch.setattr(RuleCreationService, "_query_client", lambda self: engine)
+    monkeypatch.setattr(RuleCreationService, "_rule_client", lambda self: runner)
 
-    result, _client = _run(client=client, tenant_ids=["acme"])
+    result, _client = _run(client=engine, tenant_ids=["acme"])
 
     assert result.sql_errors == []
-    assert all("'acme'" in sql for sql, _kwargs in client.ran)
+    assert engine.ran == []
+    ran = [(sql, sent["settings"]) for sql, sent in runner.ran]
+    assert ["'acme'" in sql for sql, _settings in ran] == [True, True]
+    assert {(sent["role"], sent["SQL_current_tenant_id"], sent["readonly"]) for _, sent in ran} == {
+        ("dfe_hunt_rule_role", "acme", 1)
+    }
+
+
+def test_an_on_demand_run_waits_for_the_hunt_runners_user(monkeypatch):
+    engine = _ClickHouse()
+    monkeypatch.setattr(RuleCreationService, "_query_client", lambda self: engine)
+    monkeypatch.setattr(RuleCreationService, "_rule_client", lambda self: None)
+
+    result, _client = _run(client=engine, tenant_ids=["acme"])
+
+    not_ready = "the hunt runner's ClickHouse user is not ready yet"
+    assert [error.message for error in result.sql_errors] == [f"The rule was not run: {not_ready}"]
+    assert not_ready in result.cost_estimate.warnings[0]
+    assert (result.results, engine.ran) == ([], [])
+
+
+def test_an_on_demand_run_over_every_org_runs_as_the_engine(monkeypatch):
+    engine, runner = _ClickHouse(), _ClickHouse()
+    monkeypatch.setattr(RuleCreationService, "_query_client", lambda self: engine)
+    monkeypatch.setattr(RuleCreationService, "_rule_client", lambda self: runner)
+
+    _run(client=engine, tenant_ids=None)
+
+    assert ["role" in sent["settings"] for _sql, sent in engine.ran] == [False, False]
+    assert runner.ran == []
 
 
 _DRIVER_ERROR = (

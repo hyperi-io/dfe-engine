@@ -93,7 +93,7 @@ def reconcile_from_stores(
 
 
 def reconcile_service_roles_from_settings(admin_client: Any, *, settings: Any) -> ReconcileResult:
-    """Reconcile the seeded service roles and their users, and nothing else.
+    """Reconcile the seeded service roles, their users and what a hunt rule runs under.
 
     Startup runs this in place of :func:`reconcile_from_stores` when tenant
     isolation is off. Shares the lock, because both mint the same identities.

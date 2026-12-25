@@ -37,6 +37,7 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import Any, Literal, Protocol
 
 import sqlglot
@@ -47,6 +48,7 @@ from scalo.logger import logger
 from scalo.resilience import ServiceUnavailable
 from sqlglot.errors import ParseError
 
+from dfe_engine.hunts.org_fence import rule_client, rule_settings
 from dfe_engine.hunts.rule_rewriter import (
     SELECT_STAR_WARNING,
     TIMESTAMP_COLUMNS,
@@ -498,6 +500,10 @@ def preview_failure_reason(
 # -- Service ------------------------------------------------
 
 
+class RuleClientUnavailableError(RuntimeError):
+    """There is no ClickHouse client to run a rule's statement on."""
+
+
 class RuleCreationService:
     """Orchestrates rule creation from a source and its detection, or from raw or HyperDX SQL.
 
@@ -511,7 +517,9 @@ class RuleCreationService:
         hunts: Hunt settings: the detection guard's thresholds and the load-time
             column the runner windows on. Defaults when omitted.
         ch_client: ClickHouse client for the parse check and the volume preview,
-            in place of the pooled one.
+            in place of the pooled ones.
+        rule_client: Connects as the hunt runner's user, for a statement running a rule
+            held to orgs. None from it says that user has no password yet.
         is_source: Whether a label names a registered source. A rule naming one
             that does not is refused. Omitted, no label is checked.
     """
@@ -525,6 +533,7 @@ class RuleCreationService:
         ch_config: dict[str, Any] | None = None,
         hunts: HuntsSettings | None = None,
         ch_client: ChQueryClient | None = None,
+        rule_client: Callable[[], ChQueryClient | None] | None = None,
         is_source: Callable[[str], bool] | None = None,
     ) -> None:
         self._rewriter = rewriter or RuleRewriter()
@@ -533,6 +542,7 @@ class RuleCreationService:
         self._ch_config = ch_config
         self._hunts = hunts or HuntsSettings()
         self._ch_client = ch_client
+        self._connect_rule_client = rule_client
         self._is_source = is_source
 
     # -- Public API ----------------------------------------
@@ -1274,6 +1284,36 @@ class RuleCreationService:
 
         return ClickHouseManager.get_instance().get_clickhouse_client()
 
+    def _rule_client(self) -> ChQueryClient | None:
+        """The client a rule held to orgs runs on, or None while the runner's user has no password."""
+        if self._ch_client is not None:
+            return self._ch_client
+        return self._connect_rule_client() if self._connect_rule_client else None
+
+    def run_rule(self, sql: str, tenant_ids: list[str] | None) -> Any:
+        """Run a read-only statement built from a rule's condition, within the preview's bounds.
+
+        Held to orgs, it runs as the hunt runner does, under ClickHouse's row policies.
+        None is a caller who may read every org, so it runs as the engine with no policy.
+
+        Args:
+            sql: The SELECT.
+            tenant_ids: The orgs the caller may read, or None for every org.
+
+        Raises:
+            RuleClientUnavailableError: There is no client to run it on.
+        """
+        bounds = preview_settings(self._hunts.detection_guard)
+        if tenant_ids is None:
+            client = self._query_client()
+            if client is None:
+                raise RuleClientUnavailableError("no ClickHouse is configured")
+            return client.query(sql, settings=bounds)
+        client = self._rule_client()
+        if client is None:
+            raise RuleClientUnavailableError("the hunt runner's ClickHouse user is not ready yet")
+        return client.query(sql, settings=bounds | rule_settings(tenant_ids))
+
     def _json_path_warnings(
         self, rule: Rule, where: WhereText, tenant_ids: list[str] | None
     ) -> list[str]:
@@ -1335,8 +1375,7 @@ class RuleCreationService:
 
         if tenant_ids is not None and not tenant_ids:
             return unmeasured("it may count no org's rows for this rule")
-        client = self._query_client()
-        if client is None:
+        if self._query_client() is None:
             return unmeasured("no ClickHouse is configured")
 
         sql = preview_sql(
@@ -1349,7 +1388,9 @@ class RuleCreationService:
         )
         started = time.monotonic()
         try:
-            rows = client.query(sql, settings=preview_settings(guard)).result_rows
+            rows = self.run_rule(sql, tenant_ids).result_rows
+        except RuleClientUnavailableError as exc:
+            return unmeasured(str(exc))
         except ServiceUnavailable:
             return unmeasured("ClickHouse could not be reached")
         except ClickHouseError as exc:
@@ -1395,6 +1436,7 @@ def service_from_settings(
 
     return RuleCreationService(
         ch_config=get_clickhouse_config(settings),
+        rule_client=partial(rule_client, settings),
         hunts=settings.hunts,
         data_database=settings.clickhouse.effective_data_database,
         is_source=is_source,

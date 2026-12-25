@@ -142,7 +142,7 @@ class _PeerFinishesFirst(ChCoordinator):
         return super().current_lease(hunt_id)
 
 
-def test_a_fire_a_peer_finishes_mid_tick_is_not_run_again(ch_client, dfe_db, tmp_path):
+def test_a_fire_a_peer_finishes_mid_tick_is_not_run_again(ch_client, hunt_client, dfe_db, tmp_path):
     """Runner B reads the watermark, runner A runs and releases the fire, then B claims it.
 
     B wins that claim fairly: the lease it sees is released. Only a second look at the
@@ -166,7 +166,7 @@ def test_a_fire_a_peer_finishes_mid_tick_is_not_run_again(ch_client, dfe_db, tmp
 
     coord_a = _coord(ch_client, dfe_db, "runner-a")
     coord_a.ensure_schema()
-    runner_a = HuntRunner(coord_a, HuntWorker(ch_client, coord_a), specs, cap=8)
+    runner_a = HuntRunner(coord_a, HuntWorker(hunt_client, coord_a), specs, cap=8)
     ran_a: list[int] = []
     coord_b = _PeerFinishesFirst(
         ch_client,
@@ -176,7 +176,7 @@ def test_a_fire_a_peer_finishes_mid_tick_is_not_run_again(ch_client, dfe_db, tmp
         monotonic=lambda: 0.0,
         before_first_lease_read=lambda: ran_a.append(runner_a.tick(now)),
     )
-    runner_b = HuntRunner(coord_b, HuntWorker(ch_client, coord_b), specs, cap=8)
+    runner_b = HuntRunner(coord_b, HuntWorker(hunt_client, coord_b), specs, cap=8)
 
     assert runner_b.tick(now) == 0
     assert ran_a == [1]
@@ -189,7 +189,7 @@ def test_a_fire_a_peer_finishes_mid_tick_is_not_run_again(ch_client, dfe_db, tmp
     assert detections == 3
 
 
-def test_a_rule_as_long_as_a_save_allows_runs(ch_client, dfe_db, tmp_path):
+def test_a_rule_as_long_as_a_save_allows_runs(ch_client, hunt_client, dfe_db, tmp_path):
     """A rule from a pasted list of addresses reaches ClickHouse inside its query size limit."""
     hunt = f"long_{uuid.uuid4().hex[:8]}"
     org = f"org-{uuid.uuid4().hex[:8]}"
@@ -207,6 +207,6 @@ def test_a_rule_as_long_as_a_save_allows_runs(ch_client, dfe_db, tmp_path):
     coord = _coord(ch_client, dfe_db)
     coord.ensure_schema()
 
-    assert HuntRunner(coord, HuntWorker(ch_client, coord), specs, cap=8).tick(now) == 1
+    assert HuntRunner(coord, HuntWorker(hunt_client, coord), specs, cap=8).tick(now) == 1
 
     assert read_run_status(ch_client, dfe_db, [hunt], now=now)[hunt].last_run_rows == 1

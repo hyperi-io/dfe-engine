@@ -1113,6 +1113,7 @@ def _with_source_table(sql: str, settings: Settings) -> str:
 
 def _rule_service(settings: Settings):
     """The creation service every rule check and save runs through."""
+    from dfe_engine.hunts.org_fence import rule_client
     from dfe_engine.hunts.rule_creation_service import RuleCreationService
     from dfe_engine.settings import HuntsSettings, get_clickhouse_config
 
@@ -1122,6 +1123,7 @@ def _rule_service(settings: Settings):
         hunts = HuntsSettings(lookup_databases=list(getattr(hunts, "lookup_databases", []) or []))
     return RuleCreationService(
         ch_config=get_clickhouse_config(settings) if clickhouse is not None else None,
+        rule_client=functools.partial(rule_client, settings) if clickhouse is not None else None,
         hunts=hunts,
         data_database=getattr(clickhouse, "effective_data_database", None),
     )
@@ -1570,7 +1572,7 @@ def _run_stored_rule(
 
     from dfe_engine.clickhouse.quoting import quote_identifier
     from dfe_engine.hunts.hunt_output import matching_rows, row_alias
-    from dfe_engine.hunts.rule_guard import preview_settings
+    from dfe_engine.hunts.rule_creation_service import RuleClientUnavailableError
 
     if rule is None:
         try:
@@ -1640,7 +1642,11 @@ def _run_stored_rule(
     sql = f"SELECT * FROM {inner} LIMIT {limit + 1}"  # noqa: S608 - quoted names, integer limit, the condition is the rule
     started = time.perf_counter()
     try:
-        result = client.query(sql, settings=preview_settings(service._hunts.detection_guard))
+        result = service.run_rule(sql, tenant_ids)
+    except RuleClientUnavailableError as exc:
+        return answer(
+            estimate=estimate, errors=[SqlValidationError(message=f"The rule was not run: {exc}")]
+        )
     except ServiceUnavailable:
         return answer(
             estimate=estimate,

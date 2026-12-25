@@ -77,6 +77,7 @@ from scalo.deployment.test_support.shared_service import labels as owned_labels
 
 from tests.support.accounts import session_token
 from tests.support.clickhouse_cleanup import drop_database_and_policies
+from tests.support.hunt_client import hunt_user
 from tests.support.producer_contract import in_ci
 
 # Current ClickHouse LTS line, and the version dfe-infra actually deploys
@@ -913,6 +914,22 @@ def dfe_db(ch_client):
             drop_database_and_policies(ch_client, db)
         except Exception:
             pass
+
+
+@pytest.fixture
+def hunt_params(ch_client, ch_params, dfe_db):
+    """The connection of a user that may run a hunt over ``dfe_db``, its tables fenced."""
+    with hunt_user(ch_client, ch_params, dfe_db) as params:
+        yield params
+
+
+@pytest.fixture
+def hunt_client(hunt_params):
+    """A real ClickHouse client connected as ``hunt_params``."""
+    import clickhouse_connect
+
+    with clickhouse_connect.get_client(**hunt_params) as client:
+        yield client
 
 
 @pytest.fixture

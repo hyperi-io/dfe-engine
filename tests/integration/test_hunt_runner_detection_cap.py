@@ -127,7 +127,9 @@ def _rule_hunt(tmp_path, db: str, where_clause: str, *orgs: str) -> tuple[str, s
     return hunt, rule_id
 
 
-def test_a_rule_over_the_cap_writes_the_cap_and_one_summary_row(ch_client, dfe_db, tmp_path):
+def test_a_rule_over_the_cap_writes_the_cap_and_one_summary_row(
+    ch_client, dfe_db, tmp_path, hunt_client
+):
     org = f"org-{uuid.uuid4().hex[:8]}"
     hunt, rule_id = _rule_hunt(tmp_path, dfe_db, f"_org_id = '{org}' AND _json.kind = 'flood'", org)
     fire = current_fire(hunt, _INTERVAL, int(time.time()))
@@ -138,7 +140,7 @@ def test_a_rule_over_the_cap_writes_the_cap_and_one_summary_row(ch_client, dfe_d
     handler_id = logger.add(captured.append, level="WARNING")
     try:
         manager, metrics = _metrics()
-        coord = _tick(ch_client, dfe_db, _specs(tmp_path), metrics, fire)
+        coord = _tick(hunt_client, dfe_db, _specs(tmp_path), metrics, fire)
     finally:
         logger.remove(handler_id)
 
@@ -163,7 +165,9 @@ def test_a_rule_over_the_cap_writes_the_cap_and_one_summary_row(ch_client, dfe_d
     assert _sample(manager, "dfe_hunt_detections_dropped_total", **labels) == 250.0
 
 
-def test_a_rule_under_the_cap_writes_every_match_and_no_summary(ch_client, dfe_db, tmp_path):
+def test_a_rule_under_the_cap_writes_every_match_and_no_summary(
+    ch_client, dfe_db, tmp_path, hunt_client
+):
     org = f"org-{uuid.uuid4().hex[:8]}"
     hunt, rule_id = _rule_hunt(tmp_path, dfe_db, f"_org_id = '{org}' AND _json.kind = 'flood'", org)
     fire = current_fire(hunt, _INTERVAL, int(time.time()))
@@ -173,7 +177,7 @@ def test_a_rule_under_the_cap_writes_every_match_and_no_summary(ch_client, dfe_d
     _land(ch_client, dfe_db, f"{org}-other", fire, 1)
 
     manager, metrics = _metrics()
-    coord = _tick(ch_client, dfe_db, _specs(tmp_path), metrics, fire)
+    coord = _tick(hunt_client, dfe_db, _specs(tmp_path), metrics, fire)
 
     assert _detections(ch_client, dfe_db, hunt) == (3, 0)
     assert coord.get_watermark(hunt) == fire
@@ -183,7 +187,7 @@ def test_a_rule_under_the_cap_writes_every_match_and_no_summary(ch_client, dfe_d
 
 
 def test_a_rule_that_matches_exactly_the_cap_drops_nothing_and_writes_no_summary(
-    ch_client, dfe_db, tmp_path
+    ch_client, dfe_db, tmp_path, hunt_client
 ):
     org = f"org-{uuid.uuid4().hex[:8]}"
     hunt, rule_id = _rule_hunt(tmp_path, dfe_db, f"_org_id = '{org}'", org)
@@ -191,14 +195,16 @@ def test_a_rule_that_matches_exactly_the_cap_drops_nothing_and_writes_no_summary
     _land(ch_client, dfe_db, org, fire, _SHIPPED_CAP)
 
     manager, metrics = _metrics()
-    _tick(ch_client, dfe_db, _specs(tmp_path), metrics, fire)
+    _tick(hunt_client, dfe_db, _specs(tmp_path), metrics, fire)
 
     assert _detections(ch_client, dfe_db, hunt) == (_SHIPPED_CAP, 0)
     labels = {"hunt_id": hunt, "rule_id": rule_id}
     assert _sample(manager, "dfe_hunt_detections_capped_total", **labels) == 0.0
 
 
-def test_a_flood_across_orgs_names_no_single_org_on_its_summary(ch_client, dfe_db, tmp_path):
+def test_a_flood_across_orgs_names_no_single_org_on_its_summary(
+    ch_client, dfe_db, tmp_path, hunt_client
+):
     """A summary counts every tenant's matches, so it must not sit under one of them."""
     marker = uuid.uuid4().hex[:8]
     orgs = (f"org-a-{marker}", f"org-b-{marker}")
@@ -208,7 +214,7 @@ def test_a_flood_across_orgs_names_no_single_org_on_its_summary(ch_client, dfe_d
         _land(ch_client, dfe_db, org, fire, 600)
 
     _manager, metrics = _metrics()
-    _tick(ch_client, dfe_db, _specs(tmp_path), metrics, fire)
+    _tick(hunt_client, dfe_db, _specs(tmp_path), metrics, fire)
 
     assert _detections(ch_client, dfe_db, hunt) == (_SHIPPED_CAP, 1)
     summary_rule, summary_org, body = _summary(ch_client, dfe_db, hunt)
@@ -217,7 +223,7 @@ def test_a_flood_across_orgs_names_no_single_org_on_its_summary(ch_client, dfe_d
 
 
 def test_a_count_the_server_refuses_leaves_the_capped_rows_and_advances(
-    ch_client, dfe_db, tmp_path
+    ch_client, dfe_db, tmp_path, hunt_client
 ):
     """The capped INSERT is committed, so a failed count must not hold the window."""
     org = f"org-{uuid.uuid4().hex[:8]}"
@@ -233,7 +239,7 @@ def test_a_count_the_server_refuses_leaves_the_capped_rows_and_advances(
     handler_id = logger.add(captured.append, level="ERROR")
     try:
         manager, metrics = _metrics()
-        coord = _tick(ch_client, dfe_db, specs, metrics, fire)
+        coord = _tick(hunt_client, dfe_db, specs, metrics, fire)
     finally:
         logger.remove(handler_id)
 
@@ -247,7 +253,9 @@ def test_a_count_the_server_refuses_leaves_the_capped_rows_and_advances(
     assert _sample(manager, "dfe_hunt_detections_capped_total", **labels) == 0.0
 
 
-def test_a_direct_query_hunt_is_run_as_written_and_not_capped(ch_client, dfe_db, tmp_path):
+def test_a_direct_query_hunt_is_run_as_written_and_not_capped(
+    ch_client, dfe_db, tmp_path, hunt_client
+):
     """A pre-compiled ``query`` carries its own SQL, so no LIMIT can be put into it."""
     org = f"org-{uuid.uuid4().hex[:8]}"
     hunt = f"direct_{uuid.uuid4().hex[:8]}"
@@ -275,6 +283,6 @@ def test_a_direct_query_hunt_is_run_as_written_and_not_capped(ch_client, dfe_db,
     _land(ch_client, dfe_db, org, fire, matched)
 
     _manager, metrics = _metrics()
-    _tick(ch_client, dfe_db, load_specs(hunts_dir), metrics, fire)
+    _tick(hunt_client, dfe_db, load_specs(hunts_dir), metrics, fire)
 
     assert _detections(ch_client, dfe_db, hunt) == (matched, 0)

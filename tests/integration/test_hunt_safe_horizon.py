@@ -36,6 +36,7 @@ from dfe_engine.hunts.worker import HuntWorker
 from dfe_engine.schema.applier import SchemaApplier
 from dfe_engine.schema.plan import render_one
 from tests.support.clickhouse_cleanup import drop_database_and_policies
+from tests.support.hunt_client import hunt_user
 from tests.support.recording_metrics import RecordingManager
 
 _INTERVAL = 60  # write_hunt's "* * * * *"
@@ -71,7 +72,8 @@ def cluster(three_replicas):
             writer.command(statement)
     reader.command(f"SYSTEM SYNC DATABASE REPLICA `{db}`")
     try:
-        yield db, writer, reader
+        with hunt_user(reader, three_replicas[2], db) as params:
+            yield db, writer, clickhouse_connect.get_client(**params)
     finally:
         reader.command(f"SYSTEM START FETCHES `{db}`.`main`")
         drop_database_and_policies(writer, db)

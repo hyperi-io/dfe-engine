@@ -50,6 +50,7 @@ class _RecordingClickHouse:
 def clickhouse(monkeypatch) -> _RecordingClickHouse:
     recording = _RecordingClickHouse()
     monkeypatch.setattr(RuleCreationService, "_query_client", lambda _self: recording)
+    monkeypatch.setattr(RuleCreationService, "_rule_client", lambda _self: recording)
     return recording
 
 
