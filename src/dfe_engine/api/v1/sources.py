@@ -1342,7 +1342,7 @@ def list_sources(
     result set. Remaining sources keep the requested sort. A caller held to its
     orgs does not see a fetcher source bound to another org.
     """
-    raw_sources = _readable_by_caller(
+    raw_sources = readable_by_caller(
         request, user, registry.list_sources(enabled_only=bool(enabled))
     )
 
@@ -1387,7 +1387,7 @@ def source_model_is_readable(source: Source, held: set[str] | None) -> bool:
     return source_is_readable(fetcher.org if fetcher else None, fetcher is not None, held)
 
 
-def _readable_by_caller(
+def readable_by_caller(
     request: Request, user: AuthContext, rows: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     """The source rows ``user`` may list: all of them, or those of the orgs it is held to.
@@ -1413,7 +1413,7 @@ def require_source_readable(
 ) -> None:
     """Refuse a read of the fetcher source ``name`` when it is bound to an org the caller lacks.
 
-    The rule :func:`_readable_by_caller` lists by. A name no source holds passes, so
+    The rule :func:`readable_by_caller` lists by. A name no source holds passes, so
     the handler answers it with its own 404. A stored source that can't be read is
     refused, because its org is unknown and the error quotes stored values.
 

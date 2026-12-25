@@ -49,6 +49,7 @@ from dfe_engine.api.deps import (
     Settings,
     get_clickhouse_client,
     held_tenant_ids,
+    refuse_unheld_orgs,
     refuse_unknown_orgs,
     registered_orgs,
     require_action,
@@ -536,7 +537,8 @@ class HuntExecution(BaseModel):
     status: str = Field(description="completed, or failed when the fire raised")
     rows_returned: int = Field(description="Rows the fire wrote. A failed fire is 0")
     error: str | None = Field(
-        default=None, description="Why the fire failed. Absent when it completed"
+        default=None,
+        description="Why the fire failed, or which rules a completed fire ran without. Absent otherwise",
     )
     execution_time_ms: float = Field(description="How long the fire took, in milliseconds")
     cost_window_minutes: int = Field(
@@ -851,11 +853,13 @@ def create_hunt(
 
     A production+team write is routed to a review branch instead of the branch the
     runner git-syncs, and the ``X-DFE-Review-Required`` header says so. 422
-    ``unknown_org`` when a customer names no registered org.
+    ``unknown_org`` when a customer names no registered org, and 403
+    ``org_not_granted`` when it names one the caller may not read.
     """
     if registry.name_exists(body.name):
         raise name_taken("Hunt", body.name, None)
     config = body.to_config_dict(hunt_name=body.name)
+    refuse_unheld_orgs(request, user, scopes_dict["hunt_write"], hunt_customers(config))
     _validate_hunt_config(config, settings, rules)
     _check_hunt_will_run(
         config, settings, rules, held_tenant_ids(request, user, scopes_dict["hunt_write"])
@@ -1016,7 +1020,8 @@ def update_hunt(
     A production+team write is routed to a review branch instead of the branch the
     runner git-syncs, and the ``X-DFE-Review-Required`` header says so. 422
     ``unknown_org`` when a customer names no registered org, 422 ``unknown_rule`` when a
-    rule newly named has no stored rule file.
+    rule newly named has no stored rule file. 403 ``org_not_granted`` when the edit
+    changes the customers and names one the caller may not read.
     """
     try:
         stored = registry.get(name)
@@ -1025,6 +1030,9 @@ def update_hunt(
 
     _refuse_new_rule_names(body.rules, stored)
     config = body.to_config_dict(hunt_name=name)
+    customers = hunt_customers(config)
+    if set(customers) != set(hunt_customers(stored)):
+        refuse_unheld_orgs(request, user, scopes_dict["hunt_write"], customers)
     config["rules"] = _rules_keeping_entries(body.rules, stored)
     if body.enabled is None and "enabled" in stored:
         config["enabled"] = stored["enabled"]

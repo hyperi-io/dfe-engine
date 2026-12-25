@@ -1162,6 +1162,27 @@ def held_orgs(request: Request, user: AuthContext, action: str) -> list[Any]:
     return [org for org in registered if org.name in reached]
 
 
+def refuse_unheld_orgs(
+    request: Request, user: AuthContext, action: str, names: Iterable[str]
+) -> None:
+    """Refuse a write naming an org the caller's ``action`` doesn't reach (:func:`held_orgs`).
+
+    An unregistered name gets the same answer, so the refusal never says which orgs exist.
+
+    Raises:
+        ProblemError: 403 ``org_not_granted`` naming every such org.
+    """
+    if not request.app.state.settings.auth.enabled or reads_every_org(request, user, action):
+        return
+    held = {org.name for org in held_orgs(request, user, action)}
+    unheld = [name for name in dict.fromkeys(names) if name and name not in held]
+    if unheld:
+        listed = ", ".join(f"'{name}'" for name in unheld)
+        reason = f"no role grants '{action}' over org {listed}"
+        audit_permission_denied(user.user_id, action, user.roles, reason)
+        raise ProblemError(403, f"Not an org you may read: {listed}", code="org_not_granted")
+
+
 def held_tenant_ids(request: Request, user: AuthContext, action: str) -> list[str] | None:
     """The tenant ids a caller's reads are held to, or None when it may read every org.
 
@@ -1292,6 +1313,18 @@ def require_action(action: str, *, scope: Scope | None = None):
     return _check
 
 
+def check_platform_action(request: Request, user: AuthContext, action: str) -> None:
+    """Handler-level form of :func:`require_platform_action`, for an action known only at request time.
+
+    Raises:
+        AuthorizationError: No platform role grants ``action`` at system scope.
+    """
+    if request.app.state.settings.auth.enabled and not reads_every_org(request, user, action):
+        reason = f"no role that reads across orgs grants '{action}' at scope 'system'"
+        audit_permission_denied(user.user_id, action, user.roles, reason)
+        raise AuthorizationError(f"Action '{action}' denied: {reason}")
+
+
 def require_platform_action(action: str):
     """FastAPI dependency factory: ``action`` held at system scope through a platform role.
 
@@ -1306,12 +1339,8 @@ def require_platform_action(action: str):
     async def _check(
         request: Request,
         user: AuthContext = Depends(get_current_user),
-        settings: DFESettings = Depends(get_app_settings),
     ) -> None:
-        if settings.auth.enabled and not reads_every_org(request, user, action):
-            reason = f"no role that reads across orgs grants '{action}' at scope 'system'"
-            audit_permission_denied(user.user_id, action, user.roles, reason)
-            raise AuthorizationError(f"Action '{action}' denied: {reason}")
+        check_platform_action(request, user, action)
 
     return _check
 
@@ -1397,6 +1426,18 @@ require_scim_group_reauth = require_reauth(kind="group", param="group_id")
 require_scim_user_reauth = require_reauth(kind="account", param="user_id")
 
 
+def check_own_org_action(request: Request, user: AuthContext, action: str) -> None:
+    """Handler-level form of :func:`require_own_org_action`, for an action known only at request time.
+
+    Raises:
+        AuthorizationError: No role grants ``action`` at system scope or at one of the caller's orgs.
+    """
+    if not allowed_at_system_or_own_org(request, user, action):
+        reason = f"no role grants '{action}' at scope 'system' or at any of the caller's orgs"
+        audit_permission_denied(user.user_id, action, user.roles, reason)
+        raise AuthorizationError(f"Action '{action}' denied: {reason}")
+
+
 def require_own_org_action(action: str):
     """FastAPI dependency factory: ``action`` held at system scope or at one of the caller's orgs.
 
@@ -1410,10 +1451,7 @@ def require_own_org_action(action: str):
         request: Request,
         user: AuthContext = Depends(get_current_user),
     ) -> None:
-        if not allowed_at_system_or_own_org(request, user, action):
-            reason = f"no role grants '{action}' at scope 'system' or at any of the caller's orgs"
-            audit_permission_denied(user.user_id, action, user.roles, reason)
-            raise AuthorizationError(f"Action '{action}' denied: {reason}")
+        check_own_org_action(request, user, action)
 
     return _check
 

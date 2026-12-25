@@ -57,6 +57,7 @@ from dfe_engine.api.deps import (
     allowed_at_system_or_own_org,
     get_clickhouse_client,
     held_tenant_ids,
+    reads_every_org,
     require_action,
 )
 from dfe_engine.api.errors import ErrorCode, empty_filter_refusal
@@ -576,7 +577,8 @@ class RuleExecution(BaseModel):
     status: str = Field(description="completed, or failed when the fire raised")
     rows_returned: int = Field(description="Rows the fire wrote. A failed fire is 0")
     error: str | None = Field(
-        default=None, description="Why the fire failed. Absent when it completed"
+        default=None,
+        description="Why the fire failed, or which rules a completed fire ran without. Absent otherwise",
     )
     execution_time_ms: float = Field(description="How long the fire took, in milliseconds")
     cost_window_minutes: int = Field(
@@ -943,7 +945,13 @@ def run_rule_draft(
     dependencies=[Depends(require_action(scopes_dict["rule_read"]))],
 )
 def list_rule_executions(
-    name: str, registry: RuleReg, hunts: HuntConfigReg, query: ListParams, settings: Settings
+    name: str,
+    registry: RuleReg,
+    hunts: HuntConfigReg,
+    query: ListParams,
+    settings: Settings,
+    user: CurrentUser,
+    request: Request,
 ) -> Page[RuleExecution]:
     """List the finished fires of the hunts that name this rule, newest first.
 
@@ -952,7 +960,7 @@ def list_rule_executions(
     estimate over its cost window. A fire runs every rule in its hunt together, so
     those figures are the fire's, and the rows themselves are not returned. A
     run-now that is still queued is not a fire yet. A rule no hunt names has an
-    empty list.
+    empty list, and so has a caller who may not list a hunt's own executions.
 
     503 is reserved for ClickHouse actually being unreachable.
     """
@@ -961,7 +969,8 @@ def list_rule_executions(
     except RuleNotFoundError:
         raise ProblemError(404, f"Rule '{name}' not found", code="not_found") from None
 
-    hunt_ids = sorted(hunts.hunt_names_referencing_rule(name))
+    shown = not settings.auth.enabled or reads_every_org(request, user, scopes_dict["hunt_read"])
+    hunt_ids = sorted(hunts.hunt_names_referencing_rule(name)) if shown else []
     start = decode_page_token(query) + query.skip
     if not hunt_ids:
         return Page[RuleExecution](items=[], next_page_token=None, total_size=0)

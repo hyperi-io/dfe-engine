@@ -43,7 +43,9 @@ without a database is read from the data database the caller passes.
 One refused rule leaves the whole hunt with nothing to run. Its rules share one
 watermark, so running the others would advance it past windows the refused rule
 never scanned. A hunt with nothing to run is a hard failure in the worker, which
-holds the watermark until every rule compiles.
+holds the watermark until every rule compiles. A rule refused only for naming the
+org column is the exception: it is skipped, the others run, and each fire records why.
+Once edited it starts at the hunt's watermark, so the windows it sat out are not read.
 
 Every statement reads only the rows whose ``_org_id`` is one of the tenant ids
 the hunt's ``customers`` resolved to (:mod:`~dfe_engine.hunts.customers`), as its
@@ -80,7 +82,7 @@ from dfe_engine.hunts.hunt_output import (
     row_alias,
 )
 from dfe_engine.hunts.hunt_spec import HuntStatement
-from dfe_engine.hunts.rule_guard import refuse_rule_condition
+from dfe_engine.hunts.rule_guard import org_column_refusal, refuse_rule_condition
 from dfe_engine.hunts.rule_model import ColumnLookup, transpile_cel
 from dfe_engine.hunts.rule_names import RuleNameError, rule_entries, rule_file
 from dfe_engine.hunts.rule_rewriter import RuleRewriter, strip_time_placeholder
@@ -262,6 +264,7 @@ def compile_hunt_queries(
     max_detections: int = MAX_DETECTIONS_PER_RUN,
     lookup_databases: Collection[str] = (),
     columns_of: ColumnLookup | None = None,
+    skipped: dict[str, str] | None = None,
 ) -> list[HuntStatement]:
     """Compile every rule the hunt names into one capped INSERT ... SELECT each.
 
@@ -280,9 +283,10 @@ def compile_hunt_queries(
         columns_of: Reads a source table's columns. A rule with a CEL filter and
             no SQL is transpiled again against the source the hunt binds it to, so
             a name that table has no column for reads from ``_json``.
+        skipped: Filled with each rule left out for naming the org column, and why.
 
     Returns:
-        The statements, in the hunt's own rule order. Empty when any named rule was
+        The statements, in the hunt's own rule order. Empty when any other rule was
         refused, and for a hunt naming no customer or one with no stored tenant ids.
 
     Raises:
@@ -312,6 +316,7 @@ def compile_hunt_queries(
     hunt_source = str(definition.get("global_source_table_name") or "")
     hunt_target = str(definition.get("global_target_table_name") or "")
 
+    left_out = skipped if skipped is not None else {}
     statements: list[HuntStatement] = []
     for entry in entries:
         rule_name = entry["rule_name"]
@@ -339,6 +344,8 @@ def compile_hunt_queries(
         refusal = refuse_rule_condition(where, lookup_databases=lookup_databases)
         if refusal is not None:
             logger.error(f"hunt {hunt_id}: rule '{rule_name}' refused: {refusal}")
+            if refusal == org_column_refusal():
+                left_out[rule_name] = refusal
             continue
 
         try:
@@ -367,6 +374,8 @@ def compile_hunt_queries(
             refusal = refuse_rule_condition(where, lookup_databases=lookup_databases)
             if refusal is not None:
                 logger.error(f"hunt {hunt_id}: rule '{rule_name}' refused: {refusal}")
+                if refusal == org_column_refusal():
+                    left_out[rule_name] = refusal
                 continue
 
         display_name = str(payload.get("display_name") or payload.get("name") or rule_name)
@@ -412,7 +421,9 @@ def compile_hunt_queries(
                 row=row_alias(where),
             )
         )
-    refused = Counter(str(entry["rule_name"]) for entry in entries)
+    refused = Counter(
+        str(entry["rule_name"]) for entry in entries if entry["rule_name"] not in left_out
+    )
     refused.subtract(statement.rule_id for statement in statements)
     if any(count > 0 for count in refused.values()):
         # Each refusal already logged its own ERROR, and this line names the consequence.

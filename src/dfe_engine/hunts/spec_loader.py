@@ -143,6 +143,7 @@ def _build_spec(
         logger.warning(f"skipping hunt {stem}: non-positive interval {interval_seconds}")
         return None
 
+    skipped: dict[str, str] = {}
     query = str(definition.get("query", "")).strip()
     if query:
         # A hunt YAML committed straight into the deploy repo never passes the API.
@@ -168,6 +169,7 @@ def _build_spec(
             max_detections=max_detections,
             lookup_databases=lookup_databases,
             columns_of=columns_of,
+            skipped=skipped,
         )
         customers = hunt_customers(definition)
         tenant_ids, unresolved = hunt_tenant_ids(definition)
@@ -176,6 +178,7 @@ def _build_spec(
         hunt_id=stem,
         interval_seconds=interval_seconds,
         queries=queries,
+        skipped_rules=skipped,
         customers=customers,
         tenant_ids=tenant_ids,
         unresolved_customers=unresolved,

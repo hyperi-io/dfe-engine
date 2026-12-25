@@ -28,6 +28,7 @@ from dfe_engine.api.deps import (
     CurrentUser,
     HuntConfigReg,
     RuleReg,
+    refuse_unheld_orgs,
     refuse_unknown_orgs,
     registered_orgs,
     require_action,
@@ -1082,9 +1083,11 @@ async def propagate(
     A production+team run commits each generated rule and hunt to its own review
     branch rather than the branch the hunt runner syncs. The report carries every
     branch and PR, and ``X-DFE-Review-Required`` says so on a run that completed
-    inline. 422 ``unknown_org`` when ``hunt_customers`` names no registered org.
+    inline. 422 ``unknown_org`` when ``hunt_customers`` names no registered org, and
+    403 ``org_not_granted`` when it names one the caller may not read.
     """
     options = body or PropagateRequest()
+    refuse_unheld_orgs(request, user, scopes_dict["sigma_write"], options.hunt_customers)
     refuse_unknown_orgs(request, options.hunt_customers)
     propagator = _propagator(request, rules, hunts, user.user_id)
     manager = _task_manager(request)

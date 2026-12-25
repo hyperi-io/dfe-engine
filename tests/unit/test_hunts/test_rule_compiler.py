@@ -339,6 +339,47 @@ def test_a_missing_rule_file_holds_the_whole_hunt(tmp_path: Path):
     assert [m.record["extra"]["rules"] for m in held] == [["absent"]]
 
 
+def _org_rule(tmp_path: Path, form: str) -> None:
+    """Store a rule on the org column, as SQL or as the CEL the source table's columns turn into it."""
+    rule = {"rule_id": "org", "name": "Org"}
+    rule |= {"where_clause": "_org_id = 'acme'"}
+    if form == "cel":
+        rule |= {"where_clause": "a = 1", "cel_filter": '_org_id == "acme"'}
+    (tmp_path / "org.yaml").write_text(yaml.safe_dump(rule), encoding="utf-8")
+
+
+@pytest.mark.parametrize("form", ["sql", "cel"])
+@pytest.mark.parametrize(
+    ("others", "ran"),
+    [
+        pytest.param(["present"], ["present"], id="its-sibling-runs"),
+        pytest.param(["present", "absent"], [], id="another-refusal-holds-the-hunt"),
+        pytest.param([], [], id="alone"),
+    ],
+)
+def test_a_rule_naming_the_org_column_is_skipped_alone(tmp_path: Path, form, others, ran):
+    _save_rule(tmp_path, rule_id="present", name="Present", where_clause="a = 1")
+    _org_rule(tmp_path, form)
+    skipped: dict[str, str] = {}
+
+    statements = compile_hunt_queries(
+        {
+            **resolved_customers("acme"),
+            "rules": ["org", *others],
+            "global_source_table_name": "dfe.main",
+        },
+        "h",
+        rules_dir=tmp_path,
+        default_target="dfe.detection",
+        columns_of=lambda _db, _table: {"a": "UInt8", "_org_id": "String"},
+        skipped=skipped,
+    )
+
+    assert [statement.rule_id for statement in statements] == ran
+    assert list(skipped) == ["org"]
+    assert "may not name _org_id" in skipped["org"]
+
+
 @pytest.mark.parametrize("escape", ["../outside", "ABSOLUTE"])
 def test_a_rule_name_that_leaves_the_rules_dir_compiles_nothing(tmp_path: Path, escape: str):
     # A real rule file sits one level above the rules dir, so the old join would compile it.
