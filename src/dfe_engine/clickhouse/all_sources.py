@@ -52,6 +52,8 @@ ALL_SOURCES_COLUMNS = (
     "_timestamp_load",
     "_timestamp",
     "_timestamp_received",
+    # A hunt stores this as the record it matched, and skips a record it has stored.
+    "_uuid",
     "_org_id",
     "_source",
     "_raw",

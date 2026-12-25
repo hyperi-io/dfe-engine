@@ -21,12 +21,14 @@ import uuid
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, TypedDict
 
 import clickhouse_connect
 import pytest
 from clickhouse_connect.driver.exceptions import DatabaseError
+from common.hunt_files import write_hunt, write_rule
 from dfe_schemas.clickhouse import PlatformProbe
 
 from dfe_engine.clickhouse.all_sources import (
@@ -41,6 +43,9 @@ from dfe_engine.clickhouse.role_catalogue import tenant_setting
 from dfe_engine.governance.ch.models import ChTier, tenant_policy_name
 from dfe_engine.governance.ch.reconciler import fence_tables
 from dfe_engine.governance.ch.render import render_pinned_user, render_tier
+from dfe_engine.hunts.ch_coordinator import ChCoordinator
+from dfe_engine.hunts.spec_loader import load_specs
+from dfe_engine.hunts.worker import HuntWorker
 from dfe_engine.hyperdx.dashboards import dashboard_files
 from dfe_engine.schema.phase import SchemaBootstrapState
 from dfe_engine.schema.schema_builder_v2 import SchemaBuilderV2
@@ -49,6 +54,7 @@ from dfe_engine.source.models import Source
 from tests.integration.conftest import _unavailable
 from tests.support.clickhouse_cleanup import drop_database_and_policies
 from tests.support.engine_stack import bootstrap_settings, deploy_source
+from tests.support.hunt_client import hunt_user
 
 pytestmark = [pytest.mark.integration, pytest.mark.own_clickhouse]
 
@@ -559,6 +565,39 @@ def test_a_column_a_member_lacks_reads_as_its_default(ch_client: Any, estate: Es
     observed = {row.pop("table"): row for row in result.named_results()}
 
     assert observed == DEFAULT_FILL_EXPECTED
+
+
+def test_a_hunt_over_all_sources_stores_each_match_once(
+    ch_client: Any, estate: Estate, tmp_path: Path
+):
+    """Its second fire re-reads the first one's window, so only the record ids keep the count."""
+    database = estate.database
+    _rebuild(client=ch_client, database=database, names=[MINIMAL, PASSTHROUGH])
+    write_rule(tmp_path / "rules", "any_record", "isNotNull(_json)")
+    write_hunt(
+        tmp_path / "hunts", "across", "any_record", database, source=ALL_SOURCES, customers=[ORG_A]
+    )
+    spec = load_specs(tmp_path / "hunts", rules_dir=tmp_path / "rules")["across"]
+    coord = ChCoordinator(ch_client, database=database, sleep=lambda _s: None)
+    coord.ensure_schema()
+    start = estate.anchor_ms // 1000 - 60
+
+    with (
+        hunt_user(ch_client, estate.params, database) as params,
+        clickhouse_connect.get_client(**params) as client,
+    ):
+        for fire in (start + 600, start + 660):
+            coord.set_watermark("across", start)
+            HuntWorker(client, coord).run(spec, fire)
+
+    stored = _rows(client=ch_client, sql=f"SELECT matched_uuid FROM `{database}`.detection")
+    members = " UNION ALL ".join(
+        f"SELECT _uuid FROM `{database}`.`{table}` WHERE _org_id = '{ORG_A}'"
+        for table in MEMBERS_EXPECTED
+    )
+    records = _rows(client=ch_client, sql=members)
+    assert len(records) == sum(ROW_COUNTS[table][ORG_A] for table in MEMBERS_EXPECTED)
+    assert sorted(stored) == sorted(records)
 
 
 # Pins a ClickHouse behaviour: IS NULL reads the `_raw.null` subcolumn, which a member without `_raw` fills with 0, while `_raw` itself reads NULL.
