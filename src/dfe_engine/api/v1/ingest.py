@@ -60,7 +60,7 @@ from dfe_engine.api.deps import (
     require_ingest_listeners_reauth,
     require_own_org_action,
 )
-from dfe_engine.api.errors import ErrorCode
+from dfe_engine.api.errors import ErrorCode, listener_list_failure
 from dfe_engine.api.review import ReviewFields, apply_routing_headers, review_fields
 from dfe_engine.api.v1.ingest_credentials import unreadable_listeners
 from dfe_engine.api.v1.orgs import reconcile_tenancy
@@ -91,6 +91,7 @@ from dfe_engine.ingest.store import (
 )
 from dfe_engine.orgs.ingest_credentials import BEARER_LISTENERS, IngestListener
 from dfe_engine.orgs.ingest_tokens import listeners_needing_token, listing_credentials
+from dfe_engine.orgs.registry import OrgRegistry
 from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.orgs.token_listeners import UnreadableListenersError
 from dfe_engine.services.source_routing import (
@@ -606,6 +607,10 @@ class IngestListenerResponse(BaseModel):
     credential_count: int = Field(
         description="Accepted ingest credentials that list it, the engine's own not counted"
     )
+    closed_reason: str | None = Field(
+        default=None,
+        description="Why every listener reads as closed, when the closed list cannot be read",
+    )
 
 
 class IngestListenerWriteResponse(IngestListenerResponse):
@@ -620,8 +625,20 @@ class IngestListenerWriteResponse(IngestListenerResponse):
     )
 
 
-def _listener(tenancy: Tenancy, listener: IngestListener) -> IngestListenerResponse:
+def _unread(registry: OrgRegistry) -> str | None:
+    """Why the closed list cannot be read, None when it can."""
+    try:
+        registry.token_listeners.get()
+    except Exception as exc:  # the same catch that closes every listener in Tenancy.read
+        return listener_list_failure(exc)[0]
+    return None
+
+
+def _listener(
+    tenancy: Tenancy, listener: IngestListener, *, closed_reason: str | None = None
+) -> IngestListenerResponse:
     return IngestListenerResponse(
+        closed_reason=closed_reason,
         name=listener,
         token_required=listener in listeners_needing_token(tenancy),
         credential_count=len(listing_credentials(tenancy, listener)),
@@ -635,8 +652,11 @@ def _listener(tenancy: Tenancy, listener: IngestListener) -> IngestListenerRespo
 )
 def list_ingest_listeners(request: Request, query: ListParams) -> Page[IngestListenerResponse]:
     """List the receiver's token listeners and which need one. Takes no filter or order_by."""
-    tenancy = Tenancy.read(request.app.state.org_registry)
-    return paginate([_listener(tenancy, name) for name in BEARER_LISTENERS], query)
+    registry = request.app.state.org_registry
+    tenancy = Tenancy.read(registry)
+    reason = _unread(registry)
+    listeners = [_listener(tenancy, name, closed_reason=reason) for name in BEARER_LISTENERS]
+    return paginate(listeners, query)
 
 
 def _open(

@@ -62,6 +62,10 @@ class OrgExistsError(ValueError):
     """An org with the name a create names is already stored."""
 
 
+class OrgChangedError(ValueError):
+    """The stored org moved while a write was waiting on the closed-listener list."""
+
+
 class OrgRegistry:
     """YAML-backed store for customer organisations.
 
@@ -130,11 +134,13 @@ class OrgRegistry:
                     error=str(exc),
                 )
 
-    def _credential_listing(self, credential: IngestCredential) -> frozenset[IngestListener]:
-        """Close the listeners *credential* lists, the engine's own credential closing none."""
-        if credential.name == SYNTHETIC_DATA_CREDENTIAL:
+    def _credential_listing(
+        self, credential: IngestCredential, added: frozenset[IngestListener]
+    ) -> frozenset[IngestListener]:
+        """Close the listeners a write *added* to *credential*, the engine's own closing none."""
+        if credential.name == SYNTHETIC_DATA_CREDENTIAL or not added:
             return frozenset()
-        return self.token_listeners.require(credential.listeners)
+        return self.token_listeners.require(added)
 
     def _credential_unlisting(
         self, credential: IngestCredential, listeners: frozenset[IngestListener]
@@ -146,21 +152,32 @@ class OrgRegistry:
         if org is not None and org.enabled:
             self.token_listeners.hold(listeners)
 
-    def hold_listeners(self, name: str) -> None:
+    def hold_listeners(
+        self, name: str, *, held: frozenset[IngestListener] = frozenset()
+    ) -> frozenset[IngestListener]:
         """Close every listener org *name*'s credentials list, before it is disabled or deleted.
 
+        Args:
+            name: The org.
+            held: Listeners the caller has confirmed, which are not asked for again.
+
+        Returns:
+            Every listener now confirmed, *held* included.
+
         Raises:
-            ListenersNotStoredError: The list could not be shown to hold them.
+            ListenersNotStoredError: The list could not be shown to hold the rest.
         """
         org = self.get(name)
         if org is None or not org.enabled:
-            return
-        self.token_listeners.hold(
+            return held
+        listed = frozenset(
             listener
             for credential in self.ingest_credentials.owned_by(name)
             if credential.name != SYNTHETIC_DATA_CREDENTIAL
             for listener in credential.listeners
         )
+        self.token_listeners.hold(listed - held)
+        return held | listed
 
     def create(
         self,
@@ -234,13 +251,16 @@ class OrgRegistry:
         """
         return [self._read(p) for p in sorted(self._dir.glob("*.yaml"))]
 
-    def update(self, name: str, **fields: object) -> Org:
+    def update(
+        self, name: str, *, held: frozenset[IngestListener] = frozenset(), **fields: object
+    ) -> Org:
         """Update mutable fields on an existing org.
 
         Permitted fields: ``display_name``, ``org_ids``, ``enabled``.
 
         Args:
             name: Org to update.
+            held: For a disable, the listeners the caller has confirmed closed.
             **fields: Fields to update.
 
         Returns:
@@ -250,6 +270,7 @@ class OrgRegistry:
             KeyError: If no org with *name* exists.
             HomeOrgError: If the update would disable your org.
             ListenersNotStoredError: If a disable's listeners could not be closed first.
+            OrgChangedError: If the org moved while a disable was closing them.
             ValueError: If the update's tenant ids collide with another org's
                 name or tenant ids, or one does not match ``TENANT_ID_PATTERN``.
         """
@@ -257,7 +278,7 @@ class OrgRegistry:
         if not path.exists():
             raise KeyError(name)
 
-        org = self._read(path)
+        org = before = self._read(path)
         self.refuse_home_update(after=org.model_copy(update=fields))
 
         new_org_ids = fields.get("org_ids")
@@ -279,16 +300,19 @@ class OrgRegistry:
         update_dict["updated_at"] = _now()
         org = Org.model_validate({**org.model_dump(), **update_dict})
         if not org.enabled:
-            self.hold_listeners(name)
+            self.hold_listeners(name, held=held)
+            if self.get(name) != before:
+                raise OrgChangedError(f"Org '{name}' changed")
         self._write(path, org)
         self._changed(name)
         return org
 
-    def delete(self, name: str) -> None:
+    def delete(self, name: str, *, held: frozenset[IngestListener] = frozenset()) -> None:
         """Remove an org, and the ingest credentials it owns with it.
 
         Args:
             name: Org to delete.
+            held: Listeners the caller has confirmed closed.
 
         Raises:
             KeyError: If no org with *name* exists.
@@ -301,7 +325,7 @@ class OrgRegistry:
         if not path.exists():
             raise KeyError(name)
         refuse_bound_delete(name, self.ingest_credentials)
-        self.hold_listeners(name)
+        self.hold_listeners(name, held=held)
         for credential in self.ingest_credentials.owned_by(name):
             self.ingest_credentials.delete(credential.name, hold=False)
         path.unlink()

@@ -18,6 +18,7 @@ from typing import Any, NoReturn
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from ruamel.yaml import YAMLError
 from scalo.api import ProblemError, problem_response
 from scalo.logger import logger
 from starlette.routing import BaseRoute
@@ -86,10 +87,77 @@ SECRETS_UNAVAILABLE_MESSAGE = (
 )
 GITOPS_UNAVAILABLE_MESSAGE = "The deploy repo is unreachable, retry after the Retry-After interval"
 LISTENERS_NOT_STORED_MESSAGE = (
-    "Nothing was changed, because the closed-listener list "
-    "(governance/settings/ingest_listeners.yaml) could not be stored in the deploy repo. Any "
-    "token this request would revoke stays live until the deploy repo is back, so retry then"
+    "Nothing was changed, and any token this request would revoke stays live."
 )
+LISTENERS_UNREADABLE_MESSAGE = (
+    "The closed-listener list cannot be read, so fix governance/settings/ingest_listeners.yaml"
+)
+NO_DEPLOY_REPO_MESSAGE = (
+    "The engine started without its deploy repo and needs a restart once the repo is reachable"
+)
+LIST_WRITE_REFUSED_MESSAGE = (
+    "The deploy repo refused the write of governance/settings/ingest_listeners.yaml"
+)
+
+
+def listener_list_failure(exc: BaseException | None) -> tuple[str, int | None]:
+    """What a caller can do about the closed-listener list failing with *exc*.
+
+    Returns:
+        The sentence to tell them, and the ``Retry-After`` seconds where trying again helps.
+    """
+    from dfe_engine.gitcrud.engine import ConcurrencyConflictError
+    from dfe_engine.gitops.repo import GitopsRemoteError
+    from dfe_engine.orgs.token_listeners import (
+        ListWriteRefusedError,
+        NoDeployRepoError,
+        UnreadableListenersError,
+    )
+
+    if isinstance(exc, UnreadableListenersError | YAMLError):
+        return LISTENERS_UNREADABLE_MESSAGE, None
+    if isinstance(exc, NoDeployRepoError):
+        return NO_DEPLOY_REPO_MESSAGE, None
+    if isinstance(exc, ListWriteRefusedError):
+        return LIST_WRITE_REFUSED_MESSAGE, None
+    if isinstance(exc, GitopsRemoteError):
+        return (
+            "The deploy repo is unreachable, so send the request again once it is back",
+            getattr(exc, "retry_after_seconds", 1),
+        )
+    if isinstance(exc, ConcurrencyConflictError):
+        return "The deploy repo kept changing under the write, so send the request again", 1
+    if isinstance(exc, OSError):
+        return "The closed-listener list could not be written, and the engine log says why", None
+    return (
+        "The deploy repo does not hold the closed-listener list yet, so send the request again",
+        1,
+    )
+
+
+def listeners_problem(exc: BaseException, *, route: str, told: str = "") -> ProblemError:
+    """503 for the closed-listener list failing, its own text logged and not sent.
+
+    Args:
+        exc: The failure. A ``ListenersNotStoredError`` is judged on its cause.
+        route: The route's template, for the log line.
+        told: What the request did before it stopped, ahead of what to do about it.
+    """
+    from dfe_engine.orgs.token_listeners import ListenersNotStoredError
+
+    reason, retry_after = listener_list_failure(
+        exc.__cause__ if isinstance(exc, ListenersNotStoredError) else exc
+    )
+    message = hide_backend_text(
+        f"{told} {reason}".strip(), exc, event="closed-listener list failed", route=route
+    )
+    return ProblemError(
+        503,
+        message,
+        code=ErrorCode.SERVICE_UNAVAILABLE,
+        headers={} if retry_after is None else {"Retry-After": str(retry_after)},
+        service="gitops",
+    )
 
 
 def hide_backend_text(
@@ -245,7 +313,11 @@ def install_exception_handlers(app: FastAPI) -> None:
     from dfe_engine.gitcrud.engine import ResourceNotFoundError
     from dfe_engine.gitops.repo import GitopsUnavailableError
     from dfe_engine.names import InvalidNameError
-    from dfe_engine.orgs.token_listeners import ListenersNotStoredError
+    from dfe_engine.orgs.token_listeners import (
+        ListenersNotStoredError,
+        ListWriteRefusedError,
+        NoDeployRepoError,
+    )
     from dfe_engine.secrets import SecretNameHeldError
 
     def is_scim(request: Request) -> bool:
@@ -323,14 +395,20 @@ def install_exception_handlers(app: FastAPI) -> None:
     # A write that would take a credential off a listener the list does not hold.
     @app.exception_handler(ListenersNotStoredError)
     async def listeners_not_stored(request: Request, exc: ListenersNotStoredError):
-        message = hide_backend_text(
-            LISTENERS_NOT_STORED_MESSAGE,
-            exc,
-            event="closed listeners not stored",
-            route=route_template(request.scope),
+        error = listeners_problem(
+            exc, route=route_template(request.scope), told=LISTENERS_NOT_STORED_MESSAGE
         )
-        headers = {"Retry-After": str(getattr(exc.__cause__, "retry_after_seconds", 1))}
-        return _answer(503, ErrorCode.SERVICE_UNAVAILABLE, message, headers, service="gitops")
+        return problem_response(error.problem, error.headers)
+
+    @app.exception_handler(ListWriteRefusedError)
+    async def list_write_refused(request: Request, exc: ListWriteRefusedError):
+        error = listeners_problem(exc, route=route_template(request.scope))
+        return problem_response(error.problem, error.headers)
+
+    @app.exception_handler(NoDeployRepoError)
+    async def no_deploy_repo(request: Request, exc: NoDeployRepoError):
+        error = listeners_problem(exc, route=route_template(request.scope))
+        return problem_response(error.problem, error.headers)
 
     # A provider's text can name paths, mounts and policies, so it reaches the log only.
     @app.exception_handler(SecretsError)

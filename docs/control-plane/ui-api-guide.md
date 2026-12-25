@@ -276,7 +276,10 @@ There is no progress stream: poll the operation, and read `metadata` for progres
 - An ingest credential `PUT` with `If-None-Match: *` mints the bearer token and returns it once. `If-Match` changes `orgs`, `default_org` and `listeners`. A binding the receiver could not hold answers `422 invalid_binding`.
 - An ingest credential update or delete that loses a race changes nothing and answers `412` when its own `If-Match` no longer matches, else `409 conflict` because another write won.
 - A listener stays closed after its last credential goes. A delete answers `closed_listeners`, and `dry_run` returns them without deleting. On `http` the engine's own synthetic-data token still gets in.
-- A credential delete, an edit that drops a listener, and an org disable or delete answer `503 service_unavailable` when the closed list can't be stored in the deploy repo. Nothing changes and the token stays live, so retry once the repo is back.
+- A credential delete, an edit that drops a listener, and an org disable or delete answer `503 service_unavailable` when the closed list can't be stored in the deploy repo. The `detail` says what to do, and `Retry-After` is sent only where a retry can work. A rotate, or an edit that keeps its listeners, never needs the list.
+- An org disable or delete stopped after its first check says what had already changed. Send it again.
+- An engine that started without its deploy repo needs a restart before it can write the list.
+- `GET /ingest/listeners` sets `closed_reason` on each listener when the list can't be read, which reads every one as closed.
 - A create that fails after closing a listener leaves it closed, and its error names the `open` call.
 - `open` needs `org:ingest_credentials:write` at system scope and a re-auth grant of kind `setting`, target `ingest_listeners`. It answers `409 listener_in_use` while a credential lists the listener.
 - A rotate returns the new token once. A rotate that loses a race answers the same: `412` on an `If-Match` it sent, else `409 conflict`.

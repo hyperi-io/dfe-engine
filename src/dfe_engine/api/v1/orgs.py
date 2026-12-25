@@ -62,7 +62,7 @@ from dfe_engine.api.deps import (
     require_action,
     require_org_reauth,
 )
-from dfe_engine.api.errors import backend_failure
+from dfe_engine.api.errors import ErrorCode, backend_failure, listeners_problem
 from dfe_engine.api.review import apply_review_headers, review_audit_detail
 from dfe_engine.api.v1.accounts import delete_org_accounts
 from dfe_engine.api.v1.api_keys import revoke_org_keys
@@ -74,6 +74,7 @@ from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud.routing import WriteOutcome
 from dfe_engine.orgs.available_ids import OrgIdDiscoveryError
 from dfe_engine.orgs.available_ids import available_org_ids as discover_available_org_ids
+from dfe_engine.orgs.ingest_credentials import IngestListener
 from dfe_engine.orgs.lifecycle import OrgLifecycleManager
 from dfe_engine.orgs.models import (
     MAX_ORG_DISPLAY_NAME_LENGTH,
@@ -87,13 +88,24 @@ from dfe_engine.orgs.models import (
 )
 from dfe_engine.orgs.registry import (
     OrgBoundError,
+    OrgChangedError,
     OrgRegistry,
     refuse_bound_delete,
 )
 from dfe_engine.orgs.tenant_scope import colliding_org, collision_refusal, org_tenant_ids
+from dfe_engine.orgs.token_listeners import ListenersNotStoredError
 
 if TYPE_CHECKING:
     from dfe_engine.api.v1.sources import AppsSync
+
+# What a cascade has changed by the time a listener added part way through stops it.
+_NOT_DELETED = (
+    "The org was not deleted, but its accounts, keys, providers and hunts were already changed. "
+    "Send the delete again."
+)
+_NOT_DISABLED = (
+    "The org was not disabled, but its hunts were already changed. Send the request again."
+)
 
 # Writes take turns with the hunt routes, whose hunts an org write rewrites.
 router = APIRouter(prefix="/orgs", tags=["Organisations"], dependencies=[WRITE_TURN])
@@ -387,7 +399,9 @@ async def update_org(
     so. An org's name is its identity, so it cannot be changed here.
 
     A disable first closes the listeners its ingest credentials list, and answers 503,
-    changing nothing, when the closed list cannot record them.
+    changing nothing, when the closed list cannot record them. A listener another write
+    adds after that check is confirmed last, so a 503 or 409 there says the org's hunts
+    were already changed.
     """
     registry: OrgRegistry = request.app.state.org_registry
     org, outcome = await run_blocking(
@@ -407,8 +421,9 @@ def _update_org(
     Raises:
         ProblemError: 404 ``not_found``, 409 ``home_org`` for an update that would
             disable your org, 409 ``conflict`` for a
-            tenant id another org holds, or 409 ``tenant_id_held`` for one a hunt
-            still reads for another org.
+            tenant id another org holds or an org that moved under a disable, or 409
+            ``tenant_id_held`` for one a hunt still reads for another org. 503 for a
+            listener added after the first check that could not be closed.
         ListenersNotStoredError: Answered 503, a disable whose listeners could not be
             closed first.
     """
@@ -439,10 +454,18 @@ def _update_org(
     tenant_ids = org_tenant_ids(after)
     if body.org_ids is not None:
         refuse_held_tenant_ids(hunts, name, tenant_ids)
+    held: frozenset[IngestListener] = frozenset()
     if not after.enabled:
-        registry.hold_listeners(name)
+        held = registry.hold_listeners(name)
+        if registry.get(name) != existing:
+            raise _org_moved(name)
     outcome = store_hunt_tenant_ids(hunts, name, tenant_ids, actor)
-    org = registry.update(name, **update_fields) if update_fields else existing
+    try:
+        org = registry.update(name, held=held, **update_fields) if update_fields else existing
+    except OrgChangedError as exc:
+        raise _org_moved(name, told=_NOT_DISABLED) from exc
+    except ListenersNotStoredError as exc:
+        raise listeners_problem(exc, route="/api/v1/orgs/{name}", told=_NOT_DISABLED) from exc
     # An org ID change moves which rows the org's users read, so every change is on record.
     changes = {
         field: {"after": value, "before": getattr(existing, field)}
@@ -479,10 +502,11 @@ async def delete_org(
     Your org cannot be deleted, nor can an org another org's ingest credential binds
     or a fetched source names: each answers 409. The listeners its ingest credentials
     list are closed first, and the delete answers 503, changing nothing, when the closed
-    list cannot record them.
+    list cannot record them. A listener another write adds after that check is confirmed
+    last, so a 503 there says what was already changed.
     """
     registry: OrgRegistry = request.app.state.org_registry
-    outcome = await run_blocking(
+    outcome, held = await run_blocking(
         functools.partial(_delete_hunts_first, registry, hunts, name, user.user_id)
     )
     # Everything bound to the org goes with it, and only after every refusal above.
@@ -495,14 +519,17 @@ async def delete_org(
     )
 
     lifecycle: OrgLifecycleManager = request.app.state.org_lifecycle
-    await lifecycle.delete_org(name, admin_id=user.user_id)
+    try:
+        await lifecycle.delete_org(name, admin_id=user.user_id, held=held)
+    except ListenersNotStoredError as exc:
+        raise listeners_problem(exc, route="/api/v1/orgs/{name}", told=_NOT_DELETED) from exc
     await run_blocking(functools.partial(reconcile_tenancy, request, user))
     apply_review_headers(response, outcome)
 
 
 def _delete_hunts_first(
     registry: OrgRegistry, hunts: Any, name: str, actor: str
-) -> WriteOutcome | None:
+) -> tuple[WriteOutcome | None, frozenset[IngestListener]]:
     """Refuse a delete the org's dependants forbid, then take its tenant ids out of its hunts.
 
     Raises:
@@ -510,6 +537,9 @@ def _delete_hunts_first(
             409 ``org_bound`` for one another org's ingest credential binds, or 409
             ``org_in_use`` for one a fetched source names.
         ListenersNotStoredError: Answered 503, its listeners could not be closed first.
+
+    Returns:
+        The hunt write, and the listeners confirmed closed.
     """
     if registry.get(name) is None:
         raise ProblemError(404, f"Org '{name}' not found", code="not_found")
@@ -521,8 +551,16 @@ def _delete_hunts_first(
     except OrgBoundError as exc:
         raise ProblemError(409, str(exc), code="org_bound") from exc
     refuse_org_named_by_sources(name)
-    registry.hold_listeners(name)
-    return store_hunt_tenant_ids(hunts, name, None, actor)
+    held = registry.hold_listeners(name)
+    return store_hunt_tenant_ids(hunts, name, None, actor), held
+
+
+def _org_moved(name: str, *, told: str = "") -> ProblemError:
+    """409 ``conflict`` for an org another write changed while a disable closed its listeners."""
+    moved = f"Org '{name}' changed while this request was writing it"
+    return ProblemError(
+        409, f"{told} {moved}" if told else f"{moved}, retry", code=ErrorCode.CONFLICT
+    )
 
 
 def refuse_org_named_by_sources(name: str) -> None:

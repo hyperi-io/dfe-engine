@@ -51,12 +51,20 @@ class ListenersNotStoredError(RuntimeError):
     """The list does not hold the listeners a write is about to take a credential off."""
 
 
+class ListWriteRefusedError(RuntimeError):
+    """The deploy repo refused the write of the list."""
+
+
+class NoDeployRepoError(RuntimeError):
+    """Gitops is on and this engine started without a clone, so the list is out of reach."""
+
+
 class TokenListenerStore:
     """The listeners that need a token, in the deploy repo or the config directory.
 
     With gitops on and no ``crud``, which is a clone that failed at startup, every call
-    raises ``GitopsUnavailableError``: a file under the config directory would not be
-    read once the deploy repo is back.
+    raises :class:`NoDeployRepoError` until the engine restarts: a file under the config
+    directory would not be read once it has a clone.
     """
 
     def __init__(
@@ -74,7 +82,7 @@ class TokenListenerStore:
 
         Raises:
             UnreadableListenersError: The doc holds something other than a list of listeners.
-            GitopsUnavailableError: The deploy repo was not cloned at startup.
+            NoDeployRepoError: The engine started without its deploy repo.
         """
         doc = self._doc()
         return frozenset() if doc is None else _listeners(doc)
@@ -94,7 +102,9 @@ class TokenListenerStore:
         Raises:
             UnreadableListenersError: The stored doc cannot be read, so it is not rewritten.
             ConcurrencyConflictError: The deploy repo kept moving under the write.
-            GitopsUnavailableError: The deploy repo is unreachable or refused the push.
+            GitopsUnavailableError: The deploy repo is unreachable.
+            ListWriteRefusedError: The deploy repo refused the write.
+            NoDeployRepoError: The engine started without its deploy repo.
         """
         added = self._write(actor=actor, add=frozenset(listeners), remove=frozenset())
         if added:
@@ -119,6 +129,8 @@ class TokenListenerStore:
         except (
             ConcurrencyConflictError,
             GitopsRemoteError,
+            ListWriteRefusedError,
+            NoDeployRepoError,
             OSError,
             UnreadableListenersError,
             YAMLError,
@@ -163,10 +175,9 @@ class TokenListenerStore:
         """The stored doc, None when there is none."""
         # Imported here: gitcrud loads settings, which loads the orgs package.
         from dfe_engine.gitcrud.engine import ResourceNotFoundError
-        from dfe_engine.gitops.repo import GitopsUnavailableError
 
         if self._detached:
-            raise GitopsUnavailableError("the deploy repo was not cloned at startup")
+            raise NoDeployRepoError("the deploy repo was not cloned at startup")
         try:
             if self._crud is not None:
                 return self._crud.get(cls_name=CLASS, name=NAME)
@@ -237,8 +248,7 @@ class TokenListenerStore:
             except GitopsUnavailableError:
                 raise
             except GitopsRemoteError as exc:
-                # A refused push answers as an unreachable forge does: nothing was stored.
-                raise GitopsUnavailableError(str(exc)) from exc
+                raise ListWriteRefusedError(str(exc)) from exc
             return held ^ wanted
 
 

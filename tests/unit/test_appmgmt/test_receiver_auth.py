@@ -37,6 +37,7 @@ from dfe_engine.settings import DFESettings, SecretsSettings
 from dfe_engine.source.models import Source
 from dfe_engine.yaml_utils import yaml_dump_string, yaml_load, yaml_load_string
 from tests.support.config_schema import definitions, type_mismatches, unread_keys
+from tests.support.present import present
 from tests.support.producer_contract import DFE_RECEIVER, producer_file
 
 from .conftest import FakeRegistry
@@ -311,6 +312,25 @@ class TestAClosedListener:
 
         assert opened == {"http"}
         assert _modes(settings, registry) == {**CLOSED, "server": "none"}
+
+    def test_a_disable_keeps_an_edit_made_while_it_waits(self, tmp_path, monkeypatch):
+        registry = _stored_orgs(tmp_path)
+        registry.ingest_credentials.put(AGENTS)
+        peer = OrgRegistry(tmp_path / "orgs")
+        real = registry.token_listeners.require
+
+        def waiting(*args, **kwargs):
+            done = real(*args, **kwargs)
+            peer.update("acme", org_ids=["acme-new"])
+            return done
+
+        monkeypatch.setattr(registry.token_listeners, "require", waiting)
+
+        with pytest.raises(ValueError, match="changed"):
+            registry.update("acme", enabled=False)
+
+        org = present(peer.get("acme"))
+        assert (org.enabled, org.org_ids) == (True, ["acme-new"])
 
     def test_it_is_stored_before_the_credential_is(self, tmp_path, settings, monkeypatch):
         registry = _stored_orgs(tmp_path)

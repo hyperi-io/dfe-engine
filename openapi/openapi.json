@@ -6734,7 +6734,7 @@
           "Organisations"
         ],
         "summary": "Update Org",
-        "description": "Update an organisation (admin only).\n\nThe org's tenant ids are stored afresh in every hunt naming it before the org is\nwritten, which also repairs a hunt holding stale ones. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says\nso. An org's name is its identity, so it cannot be changed here.\n\nA disable first closes the listeners its ingest credentials list, and answers 503,\nchanging nothing, when the closed list cannot record them.",
+        "description": "Update an organisation (admin only).\n\nThe org's tenant ids are stored afresh in every hunt naming it before the org is\nwritten, which also repairs a hunt holding stale ones. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says\nso. An org's name is its identity, so it cannot be changed here.\n\nA disable first closes the listeners its ingest credentials list, and answers 503,\nchanging nothing, when the closed list cannot record them. A listener another write\nadds after that check is confirmed last, so a 503 or 409 there says the org's hunts\nwere already changed.",
         "operationId": "orgs.apply",
         "parameters": [
           {
@@ -6847,7 +6847,7 @@
           "Organisations"
         ],
         "summary": "Delete Org",
-        "description": "Delete an organisation (admin only), and the ingest credentials it owns.\n\nEvery hunt naming the org loses its stored tenant ids first and keeps the name,\nso it fails as ``unknown_customers`` and holds its watermark until it is edited,\nrather than reading the rows the org left behind. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says so.\n\nYour org cannot be deleted, nor can an org another org's ingest credential binds\nor a fetched source names: each answers 409. The listeners its ingest credentials\nlist are closed first, and the delete answers 503, changing nothing, when the closed\nlist cannot record them.",
+        "description": "Delete an organisation (admin only), and the ingest credentials it owns.\n\nEvery hunt naming the org loses its stored tenant ids first and keeps the name,\nso it fails as ``unknown_customers`` and holds its watermark until it is edited,\nrather than reading the rows the org left behind. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says so.\n\nYour org cannot be deleted, nor can an org another org's ingest credential binds\nor a fetched source names: each answers 409. The listeners its ingest credentials\nlist are closed first, and the delete answers 503, changing nothing, when the closed\nlist cannot record them. A listener another write adds after that check is confirmed\nlast, so a 503 there says what was already changed.",
         "operationId": "orgs.delete",
         "parameters": [
           {
@@ -46706,6 +46706,18 @@
             "type": "integer",
             "title": "Credential Count",
             "description": "Accepted ingest credentials that list it, the engine's own not counted"
+          },
+          "closed_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Closed Reason",
+            "description": "Why every listener reads as closed, when the closed list cannot be read"
           }
         },
         "type": "object",
@@ -46740,6 +46752,18 @@
             "type": "integer",
             "title": "Credential Count",
             "description": "Accepted ingest credentials that list it, the engine's own not counted"
+          },
+          "closed_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Closed Reason",
+            "description": "Why every listener reads as closed, when the closed list cannot be read"
           },
           "dry_run": {
             "type": "boolean",

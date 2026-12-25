@@ -262,7 +262,7 @@ def mirror_bearer_tokens(entries: dict[str, str], mirror: SecretsManager) -> lis
 def _record_listed(registry: OrgRegistry, tenancy: Tenancy) -> None:
     """Store any listener an accepted credential lists and the stored list lacks. Never raises.
 
-    A credential write stores them itself. This catches an org enabled since, and a
+    A credential write stores those it adds. This catches an org enabled since, and a
     credential written while the deploy repo could not be.
     """
     missing = listeners_needing_token(tenancy) - tenancy.token_listeners

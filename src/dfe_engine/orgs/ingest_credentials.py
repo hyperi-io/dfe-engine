@@ -107,8 +107,8 @@ class IngestCredentialRegistry:
     Built by :class:`~dfe_engine.orgs.registry.OrgRegistry`, whose change listeners
     it calls after every write, so a listener sees credential and org writes alike.
     ``removed`` is called with each deleted credential as it was stored, after ``changed``.
-    ``listing`` is called with a credential before it is stored, and returns the
-    listeners it newly closed. ``unlisting`` is called with a stored credential and the
+    ``listing`` is called with a credential before it is stored and the listeners the
+    write adds to it, and returns those it newly closed. ``unlisting`` is called with a stored credential and the
     listeners a write is about to take it off, and raises to refuse the write.
     """
 
@@ -117,7 +117,7 @@ class IngestCredentialRegistry:
         directory: Path,
         changed: Callable[[str], None],
         removed: Callable[[IngestCredential], None],
-        listing: Callable[[IngestCredential], frozenset[IngestListener]],
+        listing: Callable[[IngestCredential, frozenset[IngestListener]], frozenset[IngestListener]],
         unlisting: Callable[[IngestCredential, frozenset[IngestListener]], None],
     ) -> None:
         self._dir = directory
@@ -155,7 +155,7 @@ class IngestCredentialRegistry:
         new: bool = False,
         current: IngestCredential | None = None,
     ) -> frozenset[IngestListener]:
-        """Create or replace *credential*, closing the listeners it lists first.
+        """Create or replace *credential*, closing the listeners it adds first.
 
         Args:
             credential: The credential to store.
@@ -167,8 +167,8 @@ class IngestCredentialRegistry:
 
         Raises:
             CredentialIdTakenError: Another org owns a credential with this id.
-            CredentialChangedError: ``new`` and one is stored, or the stored one is
-                not ``current``.
+            CredentialChangedError: ``new`` and one is stored, the stored one is not
+                ``current``, or it moved while the list was being written.
             ListenersNotStoredError: It takes the credential off a listener the list
                 could not be shown to hold. Nothing is written.
         """
@@ -181,10 +181,12 @@ class IngestCredentialRegistry:
         if held is not None:
             self._unlisting(held, frozenset(held.listeners) - frozenset(credential.listeners))
         record = credential.model_dump(mode="json", exclude={"name"})
+        added = frozenset(credential.listeners) - frozenset(held.listeners if held else ())
         # Written out first, so a disk that refuses the record closes nothing. It takes its
         # place after the list is stored, so a crash between the two leaves listeners closed.
         with yaml_staged(record, self._path(credential)) as place:
-            closed = self._listing(credential)
+            closed = self._listing(credential, added)
+            self._require_unmoved(credential.name, held)
             place()
         self._changed(credential.org)
         return closed
@@ -202,7 +204,8 @@ class IngestCredentialRegistry:
 
         Raises:
             KeyError: No credential has that id.
-            CredentialChangedError: The stored credential is not ``current``.
+            CredentialChangedError: The stored credential is not ``current``, or it
+                moved while the list was being written.
             ListenersNotStoredError: The list could not be shown to hold its listeners.
                 Nothing is removed.
         """
@@ -213,9 +216,19 @@ class IngestCredentialRegistry:
             raise CredentialChangedError(f"Ingest credential '{name}' changed")
         if hold:
             self._unlisting(held, frozenset(held.listeners))
+            self._require_unmoved(name, held)
         self._path(held).unlink()
         self._changed(held.org)
         self._removed(held)
+
+    def _require_unmoved(self, name: str, held: IngestCredential | None) -> None:
+        """Refuse a write another replica's beat while this one waited on the closed list.
+
+        Raises:
+            CredentialChangedError: The stored credential is no longer *held*.
+        """
+        if self.get(name) != held:
+            raise CredentialChangedError(f"Ingest credential '{name}' changed")
 
     def _path(self, credential: IngestCredential) -> Path:
         return self._dir / f"{credential.name}.yaml"
