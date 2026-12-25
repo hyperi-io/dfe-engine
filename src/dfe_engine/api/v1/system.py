@@ -91,6 +91,7 @@ from dfe_engine.schema.retention import (
 from dfe_engine.source.flow import runs_per_source_apps
 from dfe_engine.source.models import Source
 from dfe_engine.source.registry import SourceCoreResourceError, SourceNotFoundError
+from dfe_engine.source.type_registry import MAX_COLUMN_TEXT_LENGTH
 from dfe_engine.yaml_health import write_health
 
 router = APIRouter(prefix="/system", tags=["System"])
@@ -846,6 +847,7 @@ class SystemDefaultsPatch(BaseModel):
     )
     engine: str | None = Field(
         default=None,
+        max_length=MAX_COLUMN_TEXT_LENGTH,
         description="MergeTree-family variant. null clears it, so the deployment engine applies.",
     )
 

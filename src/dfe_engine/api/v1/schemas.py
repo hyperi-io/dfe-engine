@@ -572,7 +572,7 @@ SchemasList = Annotated[
     response_model=SchemaSummaryPage,
     dependencies=[Depends(require_action(scopes_dict["schema_read"]))],
 )
-async def list_schemas(
+def list_schemas(
     user: CurrentUser,
     registry: SchemaReg,
     query: SchemasList,
@@ -711,7 +711,7 @@ def get_schema_vocabulary(user: CurrentUser) -> SchemaVocabulary:
     response_model=MetaSchemaGetResponse,
     dependencies=[Depends(require_action(scopes_dict["schema_read"]))],
 )
-async def get_meta_schema(
+def get_meta_schema(
     schema_path: str,
     user: CurrentUser,
     registry: SchemaReg,
@@ -806,7 +806,7 @@ async def get_meta_schema(
     dependencies=[Depends(require_action(scopes_dict["schema_write"]))],
     status_code=status.HTTP_201_CREATED,
 )
-async def add_meta_schema_version(
+def add_meta_schema_version(
     schema_path: str,
     body: MetaSchemaAddVersionRequest,
     user: CurrentUser,
@@ -897,7 +897,7 @@ async def add_meta_schema_version(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_action(scopes_dict["schema_delete"]))],
 )
-async def delete_meta_schema_version(
+def delete_meta_schema_version(
     schema_path: str,
     version: str,
     user: CurrentUser,
@@ -968,7 +968,7 @@ async def delete_meta_schema_version(
     dependencies=[Depends(require_action(scopes_dict["schema_write"]))],
     status_code=status.HTTP_201_CREATED,
 )
-async def create_meta_schema(
+def create_meta_schema(
     schema_path: str,
     user: CurrentUser,
     registry: SchemaReg,
@@ -1042,7 +1042,7 @@ async def create_meta_schema(
     response_model=MetaSchemaVersionWriteResponse,
     dependencies=[Depends(require_action(scopes_dict["schema_write"]))],
 )
-async def update_meta_schema(
+def update_meta_schema(
     schema_path: str,
     body: MetaSchemaUpdateRequest,
     user: CurrentUser,
@@ -1130,7 +1130,7 @@ async def update_meta_schema(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_action(scopes_dict["schema_delete"]))],
 )
-async def delete_meta_schema(
+def delete_meta_schema(
     schema_path: str,
     user: CurrentUser,
     registry: SchemaReg,
@@ -1165,7 +1165,7 @@ async def delete_meta_schema(
     response_model_exclude_none=True,
     dependencies=[Depends(require_action(scopes_dict["schema_read"]))],
 )
-async def export_meta_schema(
+def export_meta_schema(
     schema_path: str,
     user: CurrentUser,
     registry: SchemaReg,
@@ -1219,7 +1219,7 @@ async def export_meta_schema(
     },
     dependencies=[Depends(require_action(scopes_dict["schema_write"]))],
 )
-async def import_meta_schema(
+def import_meta_schema(
     body: MetaSchemaExport,
     user: CurrentUser,
     registry: SchemaReg,
@@ -1312,7 +1312,7 @@ async def elastic_converter(
     "/{source_name}/columns",
     response_model=SourceSchemaColumnsResponse,
 )
-async def get_schema_columns(
+def get_schema_columns(
     source_name: str,
     request: Request,
     user: CurrentUser,
@@ -1791,7 +1791,7 @@ def _resolve_source_version(source, version, source_name):
     response_model=JsonPathsResponse,
     dependencies=[Depends(require_own_org_action(scopes_dict["schema_read"]))],
 )
-async def discover_json_paths(
+def discover_json_paths(
     source_name: str,
     request: Request,
     user: CurrentUser,
@@ -1904,7 +1904,7 @@ async def discover_json_paths(
     response_model=SampleRowsResponse,
     dependencies=[Depends(require_own_org_action(scopes_dict["schema_read"]))],
 )
-async def sample_source_rows(
+def sample_source_rows(
     source_name: str,
     request: Request,
     user: CurrentUser,
@@ -2006,7 +2006,7 @@ async def sample_source_rows(
     },
     dependencies=[Depends(require_action(scopes_dict["schema_write"]))],
 )
-async def promote_field(
+def promote_field(
     source_name: str,
     body: PromoteFieldRequest,
     request: Request,

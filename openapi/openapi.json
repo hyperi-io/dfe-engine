@@ -56658,7 +56658,8 @@
           "type": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 10000
               },
               {
                 "type": "null"
@@ -58306,6 +58307,7 @@
           },
           "engine": {
             "type": "string",
+            "maxLength": 10000,
             "title": "Engine",
             "description": "MergeTree-family engine VARIANT, optionally parameterised - e.g. MergeTree, ReplacingMergeTree, ReplacingMergeTree(version_col), SummingMergeTree(a, b). Declare the base variant only: the Replicated form every DFE table takes is added at DDL time, so do NOT prefix Replicated/Shared here. Empty (the default) means inherit the deployment default (clickhouse.default_engine, itself MergeTree unless overridden).",
             "default": ""
@@ -59968,7 +59970,8 @@
           "engine": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 10000
               },
               {
                 "type": "null"

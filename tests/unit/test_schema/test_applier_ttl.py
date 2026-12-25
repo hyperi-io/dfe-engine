@@ -344,6 +344,13 @@ _KEYWORD_NAMES = (
             id="tuple_fields_named_like_clauses",
         ),
         pytest.param(_KEYWORD_NAMES, lambda d: d.codecs, {}, id="no_codec_inside_a_type"),
+        pytest.param(
+            "CREATE TABLE t (`codec` String, `x` String DEFAULT codec CODEC(ZSTD(3)))\n"
+            "ENGINE = MergeTree ORDER BY x",
+            lambda d: d.codecs,
+            {"x": ("ZSTD",)},
+            id="codec_after_a_column_named_codec",
+        ),
     ],
 )
 def test_a_create_reads_as_it_declares(statement, read, expected):

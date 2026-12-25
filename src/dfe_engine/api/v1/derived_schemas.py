@@ -229,7 +229,7 @@ DerivedSchemasList = Annotated[
     response_model=Page[DerivedSchemaSummary],
     dependencies=[Depends(require_action(scopes_dict["schema_read"]))],
 )
-async def list_derived_schemas(
+def list_derived_schemas(
     user: CurrentUser,
     registry: DerivedSchemaReg,
     query: DerivedSchemasList,
@@ -246,7 +246,7 @@ async def list_derived_schemas(
     response_model=DerivedSchemaResponse,
     dependencies=[Depends(require_action(scopes_dict["schema_read"]))],
 )
-async def get_derived_schema(
+def get_derived_schema(
     schema_path: str,
     user: CurrentUser,
     registry: DerivedSchemaReg,
@@ -268,7 +268,7 @@ async def get_derived_schema(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_action(scopes_dict["schema_write"]))],
 )
-async def create_derived_schema(
+def create_derived_schema(
     schema_path: str,
     body: DerivedSchemaWriteRequest,
     user: CurrentUser,
@@ -302,7 +302,7 @@ async def create_derived_schema(
     response_model=DerivedSchemaResponse,
     dependencies=[Depends(require_action(scopes_dict["schema_write"]))],
 )
-async def update_derived_schema(
+def update_derived_schema(
     schema_path: str,
     body: DerivedSchemaWriteRequest,
     user: CurrentUser,
@@ -336,7 +336,7 @@ async def update_derived_schema(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_action(scopes_dict["schema_delete"]))],
 )
-async def delete_derived_schema(
+def delete_derived_schema(
     schema_path: str,
     user: CurrentUser,
     registry: DerivedSchemaReg,
