@@ -1781,6 +1781,25 @@ class TestTwoReplicasWritingOneCredential:
         assert _bearer(app, "http") == won["bearer"]
         assert _stored_tokens(app, "agents") == won["tokens"]
 
+    def test_an_edit_beaten_once_its_token_is_off_puts_the_winners_back(
+        self, client, app, admin_headers, orgs, replica_b, monkeypatch
+    ):
+        _create(client, admin_headers, listeners=["http"])
+        credentials = app.state.org_registry.ingest_credentials
+        revoking = credentials._revoking
+        won = {}
+
+        def beaten(credential) -> None:
+            won["token"] = _rotate(replica_b, admin_headers).json()["token"]
+            revoking(credential)
+
+        monkeypatch.setattr(credentials, "_revoking", beaten)
+
+        lost = _edit_off(client, admin_headers)
+
+        assert (lost.status_code, lost.json()["code"]) == (409, "conflict"), lost.text
+        assert _bearer(app, "http") == f"agents:{won['token']}\n"
+
     @pytest.mark.parametrize(
         "theirs",
         [_disable, _edit_off, _delete, _rotate],

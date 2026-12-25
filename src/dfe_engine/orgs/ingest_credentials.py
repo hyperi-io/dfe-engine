@@ -214,7 +214,12 @@ class IngestCredentialRegistry:
             with self._lock:
                 if dropped:
                     self._revoking(credential)
-                    self._require_unmoved(credential.name, held)
+                    try:
+                        self._require_unmoved(credential.name, held)
+                    except CredentialChangedError:
+                        # The revoke narrowed the other write's listeners too.
+                        self._changed(credential.org)
+                        raise
                 try:
                     place()
                 except OSError as exc:

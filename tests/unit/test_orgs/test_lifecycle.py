@@ -22,6 +22,7 @@ from scalo.secrets import SecretsError
 
 from dfe_engine.orgs.lifecycle import OrgLifecycleManager
 from dfe_engine.orgs.registry import OrgRegistry
+from tests.support.present import present
 from tests.unit.test_auth.factories import make_group_store
 
 
@@ -206,5 +207,5 @@ async def test_a_refused_delete_keeps_the_orgs_groups_and_members(registry, tmp_
     with pytest.raises(SecretsError):
         await manager.delete_org("acme", admin_id="admin")
 
-    members = groups.get("acme-viewers").members
+    members = present(groups.get("acme-viewers")).members
     assert (_group_shapes(store=groups), members) == (before, ["kim"])
