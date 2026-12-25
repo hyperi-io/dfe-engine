@@ -259,15 +259,18 @@ def mirror_bearer_tokens(entries: dict[str, str], mirror: SecretsManager) -> lis
     return written
 
 
-def _record_listed(registry: OrgRegistry, tenancy: Tenancy) -> None:
-    """Store any listener an accepted credential lists and the stored list lacks. Never raises.
+def _record_listed(registry: OrgRegistry) -> Tenancy:
+    """The orgs to write tokens for, once any listed listener the stored list lacks is stored.
 
     A credential write stores those it adds. This catches an org enabled since, and a
-    credential written while the deploy repo could not be.
+    credential written while the deploy repo could not be. The orgs are read again after
+    the store, so a write made while the deploy repo was waited on is kept. A list that
+    cannot be written is logged.
     """
+    tenancy = Tenancy.read(registry)
     missing = listeners_needing_token(tenancy) - tenancy.token_listeners
     if not missing:
-        return
+        return tenancy
     try:
         registry.token_listeners.require(missing)
     except Exception as exc:  # the bearer secrets must still be rewritten
@@ -276,6 +279,7 @@ def _record_listed(registry: OrgRegistry, tenancy: Tenancy) -> None:
             listeners=sorted(missing),
             error=str(exc),
         )
+    return Tenancy.read(registry)
 
 
 def sync_bearer_tokens(
@@ -296,8 +300,7 @@ def sync_bearer_tokens(
             first, so a refused mirror leaves it current and the next sync retries the mirror.
     """
     rewritten: set[str] = set()
-    tenancy = Tenancy.read(registry)
-    _record_listed(registry, tenancy)
+    tenancy = _record_listed(registry)
     entries = bearer_entries(accepted_credentials(tenancy), secrets)
     for listener, content in entries.items():
         path = bearer_secret_path(listener)

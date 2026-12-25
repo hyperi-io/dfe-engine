@@ -100,12 +100,11 @@ if TYPE_CHECKING:
 
 # What a cascade has changed by the time a listener added part way through stops it.
 _NOT_DELETED = (
-    "The org was not deleted, but its accounts, keys, providers and hunts were already changed. "
-    "Send the delete again."
+    "The org was not deleted, but its accounts, keys, providers and hunts were already changed."
 )
-_NOT_DISABLED = (
-    "The org was not disabled, but its hunts were already changed. Send the request again."
-)
+_DELETE_AGAIN = "Send the delete again."
+_NOT_DISABLED = "The org was not disabled, but any hunt naming it was already updated."
+_DISABLE_AGAIN = "Send the request again."
 
 # Writes take turns with the hunt routes, whose hunts an org write rewrites.
 router = APIRouter(prefix="/orgs", tags=["Organisations"], dependencies=[WRITE_TURN])
@@ -463,9 +462,11 @@ def _update_org(
     try:
         org = registry.update(name, held=held, **update_fields) if update_fields else existing
     except OrgChangedError as exc:
-        raise _org_moved(name, told=_NOT_DISABLED) from exc
+        raise _org_moved(name, told=f"{_NOT_DISABLED} {_DISABLE_AGAIN}") from exc
     except ListenersNotStoredError as exc:
-        raise listeners_problem(exc, route="/api/v1/orgs/{name}", told=_NOT_DISABLED) from exc
+        raise listeners_problem(
+            exc, route="/api/v1/orgs/{name}", told=_NOT_DISABLED, again=_DISABLE_AGAIN
+        ) from exc
     # An org ID change moves which rows the org's users read, so every change is on record.
     changes = {
         field: {"after": value, "before": getattr(existing, field)}
@@ -522,7 +523,9 @@ async def delete_org(
     try:
         await lifecycle.delete_org(name, admin_id=user.user_id, held=held)
     except ListenersNotStoredError as exc:
-        raise listeners_problem(exc, route="/api/v1/orgs/{name}", told=_NOT_DELETED) from exc
+        raise listeners_problem(
+            exc, route="/api/v1/orgs/{name}", told=_NOT_DELETED, again=_DELETE_AGAIN
+        ) from exc
     await run_blocking(functools.partial(reconcile_tenancy, request, user))
     apply_review_headers(response, outcome)
 

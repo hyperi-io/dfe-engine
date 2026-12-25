@@ -20,11 +20,10 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ruamel.yaml import YAMLError
 from scalo.logger import logger
 
 from dfe_engine.orgs.ingest_credentials import BEARER_LISTENERS, IngestListener
-from dfe_engine.yaml_utils import yaml_dump, yaml_load
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS, yaml_dump, yaml_load
 
 if TYPE_CHECKING:
     from dfe_engine.gitcrud.engine import GitCrud
@@ -44,7 +43,7 @@ _WRITE_ATTEMPTS = 5
 
 
 class UnreadableListenersError(ValueError):
-    """The stored doc holds something other than a list of listeners."""
+    """The stored doc cannot be loaded, or holds something other than a list of listeners."""
 
 
 class ListenersNotStoredError(RuntimeError):
@@ -52,7 +51,7 @@ class ListenersNotStoredError(RuntimeError):
 
 
 class ListWriteRefusedError(RuntimeError):
-    """The deploy repo refused the write of the list."""
+    """The write of the list failed for a reason a retry does not clear."""
 
 
 class NoDeployRepoError(RuntimeError):
@@ -103,7 +102,7 @@ class TokenListenerStore:
             UnreadableListenersError: The stored doc cannot be read, so it is not rewritten.
             ConcurrencyConflictError: The deploy repo kept moving under the write.
             GitopsUnavailableError: The deploy repo is unreachable.
-            ListWriteRefusedError: The deploy repo refused the write.
+            ListWriteRefusedError: The write failed and a retry would fail too.
             NoDeployRepoError: The engine started without its deploy repo.
         """
         added = self._write(actor=actor, add=frozenset(listeners), remove=frozenset())
@@ -127,13 +126,12 @@ class TokenListenerStore:
             self.require(wanted)
             self._confirm(wanted)
         except (
+            *STORED_YAML_ERRORS,
             ConcurrencyConflictError,
             GitopsRemoteError,
             ListWriteRefusedError,
             NoDeployRepoError,
             OSError,
-            UnreadableListenersError,
-            YAMLError,
         ) as exc:
             raise ListenersNotStoredError(str(exc)) from exc
 
@@ -149,7 +147,10 @@ class TokenListenerStore:
         crud = self._crud
         if crud is None or not self._pushes or not crud.repo.has_remote:
             return
-        doc = crud.get_remote(CLASS, NAME)
+        try:
+            doc = crud.get_remote(CLASS, NAME)
+        except STORED_YAML_ERRORS as exc:
+            raise UnreadableListenersError(f"The remote's doc cannot be loaded: {exc}") from exc
         if not doc or not wanted <= _listeners(doc):
             raise ListenersNotStoredError("the remote deploy repo does not hold them")
 
@@ -172,22 +173,23 @@ class TokenListenerStore:
         return self._write(actor=actor, add=frozenset(), remove=frozenset(listeners))
 
     def _doc(self) -> object | None:
-        """The stored doc, None when there is none."""
-        # Imported here: gitcrud loads settings, which loads the orgs package.
-        from dfe_engine.gitcrud.engine import ResourceNotFoundError
-
+        """The stored doc, None only when nothing is at its path."""
         if self._detached:
             raise NoDeployRepoError("the deploy repo was not cloned at startup")
+        path = self._path if self._crud is None else self._crud.repo.path / PLAIN_FILE
         try:
             if self._crud is not None:
                 return self._crud.get(cls_name=CLASS, name=NAME)
-            if not (self._path.is_file()):
-                return None
-            return yaml_load(source=self._path) or {}
-        except ResourceNotFoundError:
+            return yaml_load(source=path) or {}
+        except (FileNotFoundError, IsADirectoryError) as exc:
+            # A directory or a link out of the repo in its place is a list nobody can read.
+            if path.exists() or path.is_symlink():
+                raise UnreadableListenersError("The ingest-listeners doc is not a file") from exc
             return None
-        except YAMLError as exc:
-            raise UnreadableListenersError(f"The ingest-listeners doc is not YAML: {exc}") from exc
+        except STORED_YAML_ERRORS as exc:
+            raise UnreadableListenersError(
+                f"The ingest-listeners doc cannot be loaded: {exc}"
+            ) from exc
 
     def _write(
         self,
@@ -217,7 +219,7 @@ class TokenListenerStore:
         """As :meth:`_write`, conditional on the head read, so no replica's write is lost."""
         from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
         from dfe_engine.gitcrud.engine import ConcurrencyConflictError
-        from dfe_engine.gitops.repo import GitopsRemoteError, GitopsUnavailableError
+        from dfe_engine.gitops.repo import GitopsRemoteError
 
         summary = "require a token" if add else "open a listener"
         message = build_message(
@@ -245,9 +247,9 @@ class TokenListenerStore:
                     raise
                 attempt += 1
                 continue
-            except GitopsUnavailableError:
-                raise
             except GitopsRemoteError as exc:
+                if exc.transient:
+                    raise
                 raise ListWriteRefusedError(str(exc)) from exc
             return held ^ wanted
 

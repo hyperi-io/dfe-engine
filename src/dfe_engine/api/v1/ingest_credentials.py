@@ -83,6 +83,7 @@ from dfe_engine.orgs.ingest_tokens import (
     listeners_left_closed,
     mint_token,
     new_token_id,
+    resync_bearer_tokens,
     store_token,
     sync_bearer_tokens,
 )
@@ -505,7 +506,7 @@ def _mint(
     never touched. The token this write minted is dropped once the put-back has ended,
     unless the stored record still names it, as it does after a put-back that never
     landed. A put-back that fails raises in place of the caller's error. A rotate that
-    finishes drops the old token.
+    finishes drops the old token and writes the bearer secrets once more.
 
     Raises:
         ProblemError: 409 ``credential_id_taken`` when another org took the id first,
@@ -535,6 +536,10 @@ def _mint(
         raise
     if previous is not None:
         _drop_quietly(secrets, previous)
+        # Another replica may have put the old record back since the sync above.
+        resync_bearer_tokens(
+            _registry(request), secrets, getattr(request.app.state, "bearer_mirror", None)
+        )
 
 
 def _delete(request: Request, credential: IngestCredential, preconditions: Preconditions) -> None:

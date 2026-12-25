@@ -16,7 +16,12 @@ from dulwich.refs import Ref
 from dulwich.repo import Repo
 
 from dfe_engine.gitops import repo as repo_module
-from dfe_engine.gitops.repo import GitopsRemoteError, GitopsRepo, PublishResult
+from dfe_engine.gitops.repo import (
+    GitopsRefusedError,
+    GitopsRemoteError,
+    GitopsRepo,
+    PublishResult,
+)
 from dfe_engine.settings import GitopsReadSettings, GitopsWriteSettings
 from tests.support.present import present
 
@@ -454,7 +459,7 @@ def test_a_refused_ref_raises_instead_of_reporting_a_successful_push(tmp_path: P
     )
     assert present(result.ref_status)[Ref(b"HEAD")] is not None
 
-    with pytest.raises(GitopsRemoteError, match="refused"):
+    with pytest.raises(GitopsRefusedError, match="refused"):
         repo._raise_on_refused(result)
 
 

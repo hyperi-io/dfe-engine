@@ -219,6 +219,10 @@ class GitopsUnavailableError(GitopsRemoteError, ServiceUnavailable):
         self.retry_after_seconds = 1
 
 
+class GitopsRefusedError(GitopsRemoteError):
+    """The remote answered a push and refused a ref."""
+
+
 class GitopsDivergedError(GitopsRemoteError):
     """This clone holds a commit the remote branch does not, so it cannot fast-forward.
 
@@ -2029,7 +2033,7 @@ class GitopsRepo:
         caller as a success.
 
         Raises:
-            GitopsRemoteError: at least one ref carries a refusal.
+            GitopsRefusedError: at least one ref carries a refusal.
         """
         refused = sorted(
             f"{ref.decode()}: {status}"
@@ -2037,7 +2041,7 @@ class GitopsRepo:
             if status is not None
         )
         if refused:
-            raise GitopsRemoteError(
+            raise GitopsRefusedError(
                 redact_credentials("the remote refused the push -- " + "; ".join(refused))
             )
 

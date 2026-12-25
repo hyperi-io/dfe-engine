@@ -31,7 +31,12 @@ from dfe_engine.api.deps import _registries
 from dfe_engine.api.v1 import ingest_credentials as credentials_api
 from dfe_engine.api.v1 import orgs as orgs_api
 from dfe_engine.gitcrud import GitCrud, default_registry
-from dfe_engine.gitops.repo import GitopsRemoteError, GitopsRepo, GitopsUnavailableError
+from dfe_engine.gitops.repo import (
+    GitopsRefusedError,
+    GitopsRemoteError,
+    GitopsRepo,
+    GitopsUnavailableError,
+)
 from dfe_engine.governance import PolicyStore
 from dfe_engine.kube_health import KubeMetrics, kube_health
 from dfe_engine.orgs.home import PLAIN_FILE
@@ -654,13 +659,44 @@ REFUSALS = pytest.mark.parametrize(
     ("failure", "said", "retry_after"),
     [
         (GitopsUnavailableError("forge down"), "unreachable", "1"),
-        (GitopsRemoteError("the remote refused the push"), "refused the write", None),
+        (GitopsRefusedError("the remote refused the push"), "refused the write", None),
+        (GitopsRemoteError("unexpected http resp 401"), "a retry will not fix it", None),
     ],
-    ids=["forge-down", "push-refused"],
+    ids=["forge-down", "push-refused", "credential-rejected"],
 )
 
 UNREADABLE = "fix governance/settings/ingest_listeners.yaml"
 RESTART = "started without its deploy repo and needs a restart once the repo is reachable"
+NO_RETRY = "a retry will not fix it"
+NOT_DELETED = (
+    "The org was not deleted, but its accounts, keys, providers and hunts were already changed."
+)
+NOT_DISABLED = "The org was not disabled, but any hunt naming it was already updated."
+
+DAMAGE = pytest.mark.parametrize(
+    "damage",
+    [
+        b"token_required: http\n",
+        b"token_required: 2026-13-45\n",
+        b"token_required: !!int abc\n",
+        b"token_required: [\xff\xfe]\n",
+        None,
+    ],
+    ids=["not-a-list", "bad-date", "bad-int", "not-utf-8", "a-directory"],
+)
+WHERE = pytest.mark.parametrize("where", ["config-dir", "deploy-repo"])
+
+
+def _damage(app, tmp_path, where: str, damage: bytes | None) -> None:
+    """Put *damage* where the list is kept, ``None`` being a directory in its place."""
+    root = Path(app.state.settings.config_dir) if where == "config-dir" else tmp_path / "deploy"
+    doc = root / LISTENERS_FILE
+    doc.parent.mkdir(exist_ok=True, parents=True)
+    doc.unlink(missing_ok=True)
+    if damage is None:
+        doc.mkdir()
+    else:
+        doc.write_bytes(damage)
 
 
 def _rotate(client, headers):
@@ -712,9 +748,9 @@ def _hunt(client, headers) -> None:
 
 
 def _cut_after_the_hunts(
-    monkeypatch, app, bare: Path, *, adding: IngestListener | None = None
+    monkeypatch, app, cut: Callable[[], object], *, adding: IngestListener | None = None
 ) -> None:
-    """Take the forge away once the hunts are written, another replica first adding *adding*."""
+    """Run *cut* once the hunts are written, another replica first adding *adding*."""
     real = orgs_api.store_hunt_tenant_ids
 
     def then_cut(*args, **kwargs):
@@ -732,7 +768,7 @@ def _cut_after_the_hunts(
                 ),
                 new=True,
             )
-        bare.rename(bare.with_name("away.git"))
+        cut()
         return outcome
 
     monkeypatch.setattr(orgs_api, "store_hunt_tenant_ids", then_cut)
@@ -913,12 +949,15 @@ class TestAListenerStaysClosed:
 
         assert resp.status_code == 200, resp.text
 
+    @DAMAGE
+    @WHERE
     def test_a_delete_with_the_list_unreadable_says_to_fix_it(
-        self, client, app, admin_headers, orgs
+        self, client, app, admin_headers, orgs, tmp_path, where, damage
     ):
+        if where == "deploy-repo":
+            _wire(app, tmp_path)
         _create(client, admin_headers, listeners=["http"])
-        doc = Path(app.state.settings.config_dir) / LISTENERS_FILE
-        doc.write_text("token_requird: [http]\n", encoding="utf-8")
+        _damage(app, tmp_path, where, damage)
 
         deleted = _delete(client, admin_headers)
         listed = client.get(LISTENERS, headers=admin_headers).json()["items"]
@@ -929,6 +968,28 @@ class TestAListenerStaysClosed:
         assert "Retry-After" not in deleted.headers
         assert all(item["token_required"] for item in listed)
         assert all(UNREADABLE in item["closed_reason"] for item in listed)
+
+    @pytest.mark.parametrize(
+        ("read", "said"),
+        [
+            (lambda _rel: "token_required: 2026-13-45\n", UNREADABLE),
+            (_raising(GitopsRemoteError("unexpected http resp 401")), NO_RETRY),
+        ],
+        ids=["cannot-be-loaded", "credential-rejected"],
+    )
+    def test_a_delete_the_remote_list_stops_is_not_told_to_retry(
+        self, client, app, admin_headers, orgs, tmp_path, monkeypatch, read, said
+    ):
+        gc = _wire(app, tmp_path, remote=seeded_remote(tmp_path))
+        _create(client, admin_headers, listeners=["http"])
+        monkeypatch.setattr(gc.repo, "read_remote_file", read)
+
+        deleted = _delete(client, admin_headers)
+
+        assert deleted.status_code == 503, deleted.text
+        assert said in deleted.json()["detail"]
+        assert "again" not in deleted.json()["detail"]
+        assert "Retry-After" not in deleted.headers
 
     def test_a_readable_list_gives_no_reason(self, client, admin_headers, orgs):
         _create(client, admin_headers, listeners=["http"])
@@ -958,27 +1019,27 @@ class TestAListenerStaysClosed:
         _wire(app, tmp_path, remote=(bare, branch))
         _hunt(client, admin_headers)
         _create(client, admin_headers, listeners=["http"])
-        _cut_after_the_hunts(monkeypatch, app, bare)
+        _cut_after_the_hunts(monkeypatch, app, lambda: bare.rename(tmp_path / "away.git"))
 
         resp = revoke(client, admin_headers)
 
         assert resp.status_code == gone, resp.text
 
     @pytest.mark.parametrize(
-        ("revoke", "told"),
+        ("revoke", "changed", "again"),
         [
-            (
-                _delete_org,
-                "The org was not deleted, but its accounts, keys, providers and hunts were "
-                "already changed. Send the delete again.",
-            ),
-            (
-                _disable_with_new_ids,
-                "The org was not disabled, but its hunts were already changed. Send the "
-                "request again.",
-            ),
+            (_delete_org, NOT_DELETED, "Send the delete again."),
+            (_disable_with_new_ids, NOT_DISABLED, "Send the request again."),
         ],
         ids=["org-deleted", "org-disabled"],
+    )
+    @pytest.mark.parametrize(
+        ("failure", "retries"),
+        [
+            (GitopsUnavailableError("forge down"), True),
+            (GitopsRemoteError("unexpected http resp 401"), False),
+        ],
+        ids=["forge-down", "credential-rejected"],
     )
     def test_a_cascade_stopped_after_its_first_check_says_what_changed(
         self,
@@ -988,21 +1049,30 @@ class TestAListenerStaysClosed:
         orgs,
         tmp_path,
         monkeypatch,
-        certutil_rule,
         revoke,
-        told,
+        changed,
+        again,
+        failure,
+        retries,
     ):
-        bare, branch = seeded_remote(tmp_path)
-        _wire(app, tmp_path, remote=(bare, branch))
-        _hunt(client, admin_headers)
+        _wire(app, tmp_path)
         _create(client, admin_headers, listeners=["http"])
-        _cut_after_the_hunts(monkeypatch, app, bare, adding="grpc")
+        store = app.state.org_registry.token_listeners
+        _cut_after_the_hunts(
+            monkeypatch,
+            app,
+            lambda: monkeypatch.setattr(store, "require", _raising(failure)),
+            adding="grpc",
+        )
 
         resp = revoke(client, admin_headers)
 
         assert resp.status_code == 503, resp.text
-        assert resp.json()["detail"].startswith(told)
-        assert "Nothing was changed" not in resp.json()["detail"]
+        detail = resp.json()["detail"]
+        assert detail.startswith(f"{changed} {again}" if retries else changed)
+        assert (again in detail) is retries
+        assert ("Retry-After" in resp.headers) is retries
+        assert "Nothing was changed" not in detail
         assert client.get("/api/v1/orgs/acme", headers=admin_headers).json()["enabled"] is True
 
     def test_a_disable_is_409_when_the_org_s_ids_move_while_the_list_is_confirmed(
@@ -1119,20 +1189,24 @@ class TestAListenerStaysClosed:
         assert client.post(f"{LISTENERS}/http/open", headers=admin_headers).status_code == 200
         assert _mode(gc, "server") == "none"
 
+    @DAMAGE
+    @WHERE
     def test_an_unreadable_list_refuses_a_create_and_an_open(
-        self, client, app, admin_headers, orgs
+        self, client, app, admin_headers, orgs, tmp_path, where, damage
     ):
-        doc = Path(app.state.settings.config_dir) / LISTENERS_FILE
-        doc.parent.mkdir(exist_ok=True, parents=True)
-        doc.write_text("token_required: http\n", encoding="utf-8")
+        if where == "deploy-repo":
+            _wire(app, tmp_path)
+        _damage(app, tmp_path, where, damage)
 
         created = _create(client, admin_headers)
+        listed = client.get(LISTENERS, headers=admin_headers).json()["items"]
         previewed = client.post(f"{LISTENERS}/http/open?dry_run=true", headers=admin_headers)
         opened = client.post(f"{LISTENERS}/http/open", headers=admin_headers)
 
         for resp in (created, previewed, opened):
             assert resp.status_code == 409, resp.text
             assert resp.json()["code"] == "ingest_listeners_unreadable"
+        assert all(UNREADABLE in item["closed_reason"] for item in listed)
         assert client.get(f"{BASE}/agents", headers=admin_headers).status_code == 404
         assert _stored_tokens(app, "agents") == []
 
@@ -1499,6 +1573,51 @@ class TestTwoReplicasWritingOneCredential:
         assert client.get(f"{BASE}/agents", headers=admin_headers).json() == won["record"]
         assert _bearer(app, "http") == won["bearer"]
         assert _stored_tokens(app, "agents") == won["tokens"]
+
+    @pytest.mark.parametrize(
+        "theirs",
+        [_disable, _edit_off, _delete, _rotate],
+        ids=["org-disabled", "edit-off", "delete", "rotate"],
+    )
+    def test_a_sync_storing_the_list_writes_what_a_peer_left(
+        self, client, app, admin_headers, orgs, replica_b, monkeypatch, theirs
+    ):
+        _create(client, admin_headers, listeners=["http"])
+        app.state.org_registry.token_listeners.release(["http"], actor="test")
+        won = {}
+
+        def peer_writes() -> None:
+            won["resp"] = theirs(replica_b, admin_headers)
+            won["bearer"] = _bearer(app, "http")
+
+        _lands_during_the_list_write(monkeypatch, app, peer_writes)
+
+        resync_bearer_tokens(app.state.org_registry, app.state.dfe_secrets, None)
+
+        assert won["resp"].status_code == 200, won["resp"].text
+        assert _bearer(app, "http") == won["bearer"]
+
+    @pytest.mark.parametrize("listener", ["http", "grpc"], ids=["keeping", "moving"])
+    def test_a_rotate_leaves_its_old_token_dead_when_a_peer_puts_the_old_record_back(
+        self, client, app, admin_headers, orgs, monkeypatch, listener
+    ):
+        old = _create(client, admin_headers, listeners=["http"]).json()["token"]
+        stale = present(_record(app)).model_copy(update={"listeners": [listener]})
+        real = credentials_api._drop_quietly
+
+        def peer_writes_first(secrets, credential) -> None:
+            monkeypatch.setattr(credentials_api, "_drop_quietly", real)
+            # An edit read before the rotate lands, and is synced, while the old token is stored.
+            app.state.org_registry.ingest_credentials.put(stale, current=_record(app))
+            resync_bearer_tokens(app.state.org_registry, app.state.dfe_secrets, None)
+            real(secrets, credential)
+
+        monkeypatch.setattr(credentials_api, "_drop_quietly", peer_writes_first)
+
+        rotated = _rotate(client, admin_headers)
+
+        assert rotated.status_code == 200, rotated.text
+        assert old not in _bearer(app, "http") + _bearer(app, "grpc")
 
     def test_a_create_made_while_the_list_is_confirmed_is_kept(
         self, client, app, admin_headers, orgs, replica_b, monkeypatch
