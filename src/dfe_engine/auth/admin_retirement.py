@@ -58,7 +58,7 @@ def is_retired(crud: GitCrud | None) -> bool:
     if crud is None:
         return False
     try:
-        return bool(auth_settings.read(crud).get(KEY, False))
+        return auth_settings.read(crud).admin_retired
     except AuthSettingsError as exc:
         logger.warning("The admin reads as not retired", error=str(exc))
         return False

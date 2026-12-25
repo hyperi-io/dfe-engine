@@ -41,7 +41,7 @@ from scalo.logger import logger
 
 from dfe_engine.auth import auth_settings
 from dfe_engine.auth.accounts import Account, hash_password
-from dfe_engine.auth.auth_settings import CLASS, NAME, AuthSettingsError
+from dfe_engine.auth.auth_settings import CLASS, NAME, AuthSettingsError, RecoverySettings
 from dfe_engine.auth.password_reviews import PasswordFile, password_at_start
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
 from dfe_engine.gitops.repo import GitopsRemoteError
@@ -63,16 +63,16 @@ KEY_ENABLED = "breakglass.enabled"
 PASSWORD_FILE = PasswordFile(CLASS, NAME, section="breakglass")
 
 
-def _section(crud: GitCrud) -> dict:
-    """The break-glass settings, empty when no version of the settings file loads.
+def _settings(crud: GitCrud) -> RecoverySettings:
+    """The auth settings, the defaults when no version of the file loads.
 
     Fail-soft on purpose: a file broken on main while the engine runs must not 500 a login.
     """
     try:
-        return auth_settings.read(crud).get("breakglass") or {}
+        return auth_settings.read(crud)
     except AuthSettingsError as exc:
         logger.warning("No break-glass settings", error=str(exc))
-        return {}
+        return RecoverySettings()
 
 
 def _remote_hash(crud: GitCrud) -> str:
@@ -96,8 +96,7 @@ def stored_hash(crud: GitCrud | None) -> str:
     """The committed bcrypt hash, or empty when there is none."""
     if crud is None:
         return ""
-    value = _section(crud).get("password_hash", "")
-    return value if isinstance(value, str) else ""
+    return _settings(crud).breakglass_hash
 
 
 def published_hash(crud: GitCrud) -> str:
@@ -114,7 +113,7 @@ def is_enabled(crud: GitCrud | None) -> bool:
     """
     if crud is None:
         return True
-    return bool(_section(crud).get("enabled", True))
+    return _settings(crud).breakglass_enabled
 
 
 def set_enabled(crud: GitCrud, enabled: bool, actor: str) -> None:

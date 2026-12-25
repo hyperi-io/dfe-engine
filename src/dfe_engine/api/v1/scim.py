@@ -116,6 +116,7 @@ from dfe_engine.auth.scim_mapping import (
     generate_provisioning_password,
     group_to_scim_group,
     holds_active,
+    kept_text,
     may_mean_active,
     names_active,
     names_user_schema,
@@ -182,6 +183,8 @@ def scim_error(status_code: int, detail: str, scim_type: str | None = None) -> J
     Public because the app-level exception handlers answer a SCIM request in this
     envelope rather than the native one.
     """
+    # A detail can repeat a name the body sent, and a lone surrogate in one has no UTF-8 form.
+    detail = detail.encode("utf-8", "backslashreplace").decode("utf-8")
     # scim2-models fills `schemas` from `__schema__` in a before-validator ty cannot see.
     err = Error(status=status_code, detail=detail, scim_type=scim_type)  # ty: ignore[missing-argument]
     return JSONResponse(
@@ -465,8 +468,8 @@ def _refused_state(
     return None
 
 
-def _replacement(body: Any) -> tuple[ScimUser, str | None] | JSONResponse:
-    """The user a PUT *body* holds and its address, None when it names no ``emails``, or the refusal."""
+def _replacement(body: Any) -> tuple[dict[str, object], str | None] | JSONResponse:
+    """The account fields a PUT *body* holds and its address, None when it names no ``emails``, or the refusal."""
     try:
         _named_active(body)
         emails = take_emails(body)
@@ -477,7 +480,11 @@ def _replacement(body: Any) -> tuple[ScimUser, str | None] | JSONResponse:
         inbound = ScimUser.model_validate(body, scim_ctx=Context.RESOURCE_REPLACEMENT_REQUEST)
     except Exception as exc:
         return _invalid_body("User", exc)
-    return inbound, None if emails is None else address
+    try:
+        fields = scim_user_to_account_fields(inbound)
+    except ValueError as exc:
+        return scim_error(400, str(exc), "invalidValue")
+    return fields, None if emails is None else address
 
 
 def _patched(body: Any) -> tuple[bool | None, dict[str, str], bool] | JSONResponse:
@@ -725,13 +732,16 @@ async def create_user(user: CurrentUser, request: Request) -> Response:
         return _invalid_body("User", exc)
     if not inbound.user_name:
         return scim_error(400, "userName is required", "invalidValue")
+    try:
+        fields = scim_user_to_account_fields(inbound)
+    except ValueError as exc:
+        return scim_error(400, str(exc), "invalidValue")
 
     store = request.app.state.account_store
     user_name = inbound.user_name
     if _user_name_taken(store=store, user_name=user_name):
         return _user_exists(user_name)
 
-    fields = scim_user_to_account_fields(inbound)
     password = str(fields.get("password", ""))
     unstored = bool(password) and below_floor(password)
     password = generate_provisioning_password() if below_floor(password) else password
@@ -808,13 +818,12 @@ async def replace_user(user_id: str, user: CurrentUser, request: Request) -> Res
         logger.warning(_DISABLED_ALONE, account=user_id)
         enabled, updates = False, {}
     else:
-        inbound, address = read
-        fields = scim_user_to_account_fields(inbound)
+        fields, address = read
         enabled = bool(fields["enabled"])
         if address is None and store.protected.is_protected(user_id):
             address = existing.email
         updates = {
-            "scim_user_name": inbound.user_name or existing.provisioned_name,
+            "scim_user_name": fields["scim_user_name"] or existing.provisioned_name,
             "external_id": fields["external_id"],
             "email": address or "",
         }
@@ -1000,7 +1009,10 @@ async def create_group(user: CurrentUser, request: Request) -> Response:
 
     store = request.app.state.group_store
     account_store = request.app.state.account_store
-    fields = scim_group_to_group_fields(inbound)
+    try:
+        fields = scim_group_to_group_fields(inbound)
+    except ValueError as exc:
+        return scim_error(400, str(exc), "invalidValue")
     name = str(fields["name"])
     try:
         validate_store_name(name)
@@ -1058,7 +1070,10 @@ async def replace_group(group_id: str, user: CurrentUser, request: Request) -> R
     except Exception as exc:
         return _invalid_body("Group", exc)
 
-    fields = scim_group_to_group_fields(inbound)
+    try:
+        fields = scim_group_to_group_fields(inbound)
+    except ValueError as exc:
+        return scim_error(400, str(exc), "invalidValue")
     new_members = list(fields["members"])
     old = set(existing.members)
     new = set(new_members)
@@ -1149,6 +1164,11 @@ async def patch_group(group_id: str, user: CurrentUser, request: Request) -> Res
         return scim_error(400, str(exc), "noTarget")
     added = set(members) - set(group.members)
     removed = set(group.members) - set(members)
+    try:
+        for member in added:
+            kept_text("members", member)
+    except ValueError as exc:
+        return scim_error(400, str(exc), "invalidValue")
 
     # Checked before anything is written, so a refusal leaves the membership as it was.
     if added or removed:

@@ -323,6 +323,16 @@ def test_the_loop_answers_while_a_password_is_checked(seeded, monkeypatch, metho
     assert status in (401, 403), status
 
 
+def test_the_loop_answers_while_the_break_glass_switch_is_read(seeded, monkeypatch):
+    client, headers = seeded
+    park = _Park.on_function(auth.breakglass, "is_enabled", monkeypatch)
+    body = {"username": "breakglass", "password": "not-the-password"}
+
+    status = _assert_the_loop_answers(client, park, "POST", "/api/v1/auth/login", body, headers)
+
+    assert status == 401
+
+
 def test_the_loop_answers_while_the_source_catalogue_is_read(seeded, monkeypatch):
     """Polled by the Sources page, and its first read parses every installed catalogue file."""
     client, headers = seeded

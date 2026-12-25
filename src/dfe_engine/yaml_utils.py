@@ -353,6 +353,25 @@ def _verified_text(data: Any, target: str | None) -> str:
     return text
 
 
+def check_yaml_keeps(text: str) -> str:
+    """*text*, when it has a UTF-8 form and a YAML file gives it back unchanged.
+
+    Raises:
+        ValueError: *text* is not such a text.
+    """
+    data, stream = {"text": text}, StringIO()
+    try:
+        text.encode("utf-8")
+        _rt().dump(data, stream)
+        kept = yaml_load_string(stream.getvalue()) == data
+    except Exception:
+        _local.rt = None  # As in _verified_text: a failed dump leaves the document open.
+        kept = False
+    if not kept:
+        raise ValueError("must not contain a character that can't be stored, such as U+0085")
+    return text
+
+
 def contained_yaml_file(directory: str | Path, name: str) -> Path | None:
     """The file a store keeps *name* in, ``<directory>/<name>.yaml``, or None outside it.
 

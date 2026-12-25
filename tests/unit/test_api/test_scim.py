@@ -17,6 +17,7 @@ Covers:
   - discovery endpoints (ServiceProviderConfig / ResourceTypes / Schemas)
 """
 
+import json
 import secrets
 
 import pytest
@@ -44,6 +45,20 @@ USER_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:User"
 GROUP_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:Group"
 PATCH_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
 LIST_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:ListResponse"
+
+
+# U+0085 comes back from a YAML file as a space, and a lone surrogate has no UTF-8 form.
+_UNSTORABLE = ["a\x85b", "\x85", "a\ud800b"]
+
+
+def _send(client, headers, method: str, path: str, body: dict):
+    """Send *body* with its odd characters escaped, which the client's own JSON encoder refuses."""
+    return client.request(
+        method,
+        f"{BASE}{path}",
+        content=json.dumps(body),
+        headers={**headers, "Content-Type": "application/json"},
+    )
 
 
 # -- Pure mapper round-trips ----------------------------------
@@ -267,6 +282,46 @@ class TestScimUsers:
         query = {"filter": f'userName eq "{user_name}"'}
         found = client.get(f"{BASE}/Users", params=query, headers=admin_headers).json()
         assert [user["id"] for user in found["Resources"]] == [user_id]
+
+    @pytest.mark.parametrize("text", _UNSTORABLE, ids=ascii)
+    @pytest.mark.parametrize("field", ["userName", "externalId"])
+    @pytest.mark.parametrize("route", ["POST /Users", "PUT /Users/viewer", "PATCH /Users/viewer"])
+    def test_text_the_store_cannot_keep_is_an_invalid_value(
+        self, app, client, admin_headers, route, field, text
+    ):
+        method, path = route.split()
+        body = {"schemas": [USER_SCHEMA], "userName": "new", field: text}
+        if method == "PATCH":
+            operation = {"op": "replace", "path": field, "value": text}
+            body = {"schemas": [PATCH_SCHEMA], "Operations": [operation]}
+        before = app.state.account_store.list()
+
+        resp = _send(client, admin_headers, method, path, body)
+
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["scimType"] == "invalidValue"
+        assert field in resp.json()["detail"]
+        assert app.state.account_store.list() == before
+
+    @pytest.mark.parametrize("text", _UNSTORABLE, ids=ascii)
+    def test_a_put_that_disables_gets_past_text_the_store_cannot_keep(
+        self, app, client, admin_headers, text
+    ):
+        body = {"schemas": [USER_SCHEMA], "userName": "viewer", "externalId": text, "active": False}
+
+        resp = _send(client, admin_headers, "PUT", "/Users/viewer", body)
+
+        assert resp.status_code == 200, resp.text
+        account = present(app.state.account_store.get("viewer"))
+        assert (account.enabled, account.external_id) == (False, "")
+
+    def test_a_refusal_names_an_attribute_with_no_utf8_form(self, client, admin_headers):
+        body = {"schemas": [USER_SCHEMA], "userName": "new", "activex\ud800": "x"}
+
+        resp = _send(client, admin_headers, "POST", "/Users", body)
+
+        assert resp.status_code == 400, resp.text
+        assert "activex\\ud800" in resp.json()["detail"]
 
     @pytest.mark.parametrize("user_name", ["@@@", "a" * 129])
     def test_a_user_name_no_account_can_have_is_an_invalid_value(
@@ -1025,6 +1080,28 @@ class TestScimGroups:
         assert resp.json()["scimType"] == "invalidValue"
         assert resp.json()["detail"].startswith("displayName: name ")
         assert sorted(g.name for g in app.state.group_store.list()) == before
+
+    @pytest.mark.parametrize("text", _UNSTORABLE, ids=ascii)
+    @pytest.mark.parametrize("field", ["externalId", "members"])
+    @pytest.mark.parametrize(
+        "route", ["POST /Groups", "PUT /Groups/dfe-viewers", "PATCH /Groups/dfe-viewers"]
+    )
+    def test_text_the_store_cannot_keep_is_an_invalid_value(
+        self, app, client, admin_headers, route, field, text
+    ):
+        method, path = route.split()
+        value = [{"value": text}] if field == "members" else text
+        body = {"schemas": [GROUP_SCHEMA], "displayName": "new", field: value}
+        if method == "PATCH":
+            operation = {"op": "add", "path": "members", "value": [{"value": text}]}
+            body = {"schemas": [PATCH_SCHEMA], "Operations": [operation]}
+        before = app.state.group_store.list()
+
+        resp = _send(client, admin_headers, method, path, body)
+
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["scimType"] == "invalidValue"
+        assert app.state.group_store.list() == before
 
     def test_create_duplicate_group_returns_409(self, client, admin_headers):
         payload = {"schemas": [GROUP_SCHEMA], "displayName": "dup-group"}

@@ -78,37 +78,29 @@ class TrackedHistory:
         """The content of *blob*, empty for None."""
         return "" if blob is None else self._repo[blob].data.decode("utf-8", errors="replace")
 
-    def newest_that_loads[T](self, path: str, load: Callable[[str], T | None]) -> T | None:
-        """What *load* makes of the tracked branch's newest file at *path* that it doesn't answer None for.
+    def nearest_that_load[T](self, path: str, load: Callable[[str], T | None]) -> list[T | None]:
+        """What *load* makes of the file at *path* in the nearest commit where it answers, on each line of history back from the tracked head.
 
-        Behind a merge whose own file doesn't load, a version another parent has replaced is
-        passed over, and the first parent's comes first.
+        A line that ends before such a commit adds None. Each version is loaded once.
         """
         if self._heads.tracked is None:
-            return None
+            return []
         seen, queue = {self._heads.tracked}, deque([self._heads.tracked])
-        found: dict[bytes, T] = {}
+        by_blob: dict[bytes | None, T | None] = {None: None}
+        found: list[T | None] = []
         while queue:
             commit = queue.popleft()
             blob = self.blob(commit, path)
-            loaded = None if blob is None else load(self.text(blob))
-            if loaded is not None:
-                found[commit] = loaded
+            if blob not in by_blob:
+                by_blob[blob] = load(self.text(blob))
+            loaded, parents = by_blob[blob], self.parents(commit)
+            if loaded is not None or not parents:
+                found.append(loaded)
                 continue
-            unseen = [parent for parent in self.parents(commit) if parent not in seen]
+            unseen = [parent for parent in parents if parent not in seen]
             seen.update(unseen)
             queue += unseen
-        for commit, loaded in found.items():
-            if not any(self._replaced(commit, by, path) for by in found):
-                return loaded
-        return next(iter(found.values()), None)
-
-    def _replaced(self, commit: bytes, by: bytes, path: str) -> bool:
-        """Whether *by* has another version of the file, and *commit*'s is in its history."""
-        blob = self.blob(commit, path)
-        return blob != self.blob(by, path) and any(
-            blob == self.blob(older, path) for older in self.behind(by)
-        )
+        return found
 
     def _commit(self, commit: bytes) -> tuple[bytes, list[bytes]]:
         known = self._heads.commits.get(commit)

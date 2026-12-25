@@ -19,11 +19,8 @@ from pathlib import Path
 
 import pytest
 from dulwich import porcelain
-from dulwich.objects import Commit, ObjectID
-from dulwich.refs import HEADREF
-from dulwich.repo import Repo
 
-from dfe_engine.auth import account_durability, admin_retirement, breakglass
+from dfe_engine.auth import account_durability, admin_retirement, auth_settings, breakglass
 from dfe_engine.auth.accounts import AccountStore
 from dfe_engine.auth.bootstrap import (
     DefaultCredentialsError,
@@ -46,6 +43,7 @@ from dfe_engine.gitcrud.registry import default_registry
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.settings import LocalAuthSettings, SeedAccount, _get_env_overrides
 from dfe_engine.yaml_utils import yaml_load
+from tests.support.merge_commits import make_head_a_merge
 from tests.support.present import present
 
 MINTED_ADMIN = secrets.token_urlsafe(16)
@@ -53,6 +51,10 @@ MINTED_BREAKGLASS = secrets.token_urlsafe(16)
 MINTED_SEED = secrets.token_urlsafe(16)
 # The password an unset config issues to the admin.
 SHIPPED_DEFAULT = admin_account_password()
+
+
+_AUTH_YAML = "governance/settings/auth.yaml"
+_DOES_NOT_LOAD = "a: 2020-99-99\n"
 
 
 @pytest.fixture
@@ -540,22 +542,116 @@ class TestBreakGlassHash:
         self, crud, content, merged_into
     ):
         breakglass.set_enabled(crud, True, "tester")
-        behind = ObjectID(present(crud.head_revision()).encode())
+        behind = present(crud.head_revision())
         breakglass.set_enabled(crud, False, "tester")
         admin_retirement.set_retired(crud, "tester")
-        main = ObjectID(present(crud.head_revision()).encode())
-        crud.repo.publish({"governance/settings/auth.yaml": content}, "edit")
+        main = present(crud.head_revision())
+        crud.repo.publish({_AUTH_YAML: content}, "edit")
         if merged_into is not None:
             parents = [main, behind] if merged_into == "main" else [behind, main]
-            with Repo(str(crud.repo_path)) as repo:
-                merge = repo[repo.head()]
-                assert isinstance(merge, Commit)
-                merge.parents = parents
-                repo.object_store.add_object(merge)
-                repo.refs[repo.refs.follow(HEADREF)[0][-1]] = merge.id
+            make_head_a_merge(crud.repo_path, parents)
 
         assert breakglass.is_enabled(crud) is False
         assert admin_retirement.is_retired(crud) is True
+
+    @pytest.mark.parametrize("main_first", [True, False])
+    @pytest.mark.parametrize(
+        ("main", "merged", "expected"),
+        [
+            (
+                "breakglass: {enabled: false, password_hash: a}\nadmin_retired: true\n",
+                "breakglass: {enabled: true, password_hash: b}\n",
+                (False, "", True),
+            ),
+            (
+                "breakglass: {password_hash: a}\n",
+                "breakglass: {enabled: false, password_hash: a}\nadmin_retired: true\n",
+                (False, "a", True),
+            ),
+            ("breakglass: {password_hash: a}\n", "note: x\n", (True, "", False)),
+            (None, "breakglass: {password_hash: b}\n", (True, "", False)),
+        ],
+        ids=["all differ", "one hash", "no hash in one", "no file on main"],
+    )
+    def test_a_merge_that_does_not_load_takes_the_strictest_of_the_settings_behind_it(
+        self, crud, main, merged, expected, main_first
+    ):
+        parents = []
+        for content in (main, merged):
+            file = "README.md" if content is None else _AUTH_YAML
+            crud.repo.publish({file: content or "x\n"}, "edit")
+            parents.append(present(crud.head_revision()))
+        crud.repo.publish({_AUTH_YAML: _DOES_NOT_LOAD}, "merge")
+        make_head_a_merge(crud.repo_path, parents if main_first else parents[::-1])
+
+        assert (
+            breakglass.is_enabled(crud),
+            breakglass.stored_hash(crud),
+            admin_retirement.is_retired(crud),
+        ) == expected
+
+    def test_a_version_that_does_not_load_is_parsed_once_for_all_the_commits_that_have_it(
+        self, crud, monkeypatch
+    ):
+        breakglass.set_enabled(crud, False, "tester")
+        crud.repo.publish({_AUTH_YAML: _DOES_NOT_LOAD}, "edit")
+        for number in range(5):
+            crud.repo.publish({"README.md": f"{number}\n"}, "edit")
+        parsed = []
+        load = auth_settings.yaml_load_string
+        monkeypatch.setattr(
+            auth_settings,
+            "yaml_load_string",
+            lambda content: parsed.append(content) or load(content),
+        )
+
+        assert breakglass.is_enabled(crud) is False
+        assert parsed.count(_DOES_NOT_LOAD) == 1
+
+    @pytest.mark.parametrize(
+        ("written", "reads"),
+        [
+            ("true", True),
+            ("True", True),
+            ("on", True),
+            ("ON", True),
+            ("'on'", True),
+            ("yes", True),
+            ("Yes", True),
+            ('"yes"', True),
+            ("'True'", True),
+            ("false", False),
+            ("FALSE", False),
+            ("off", False),
+            ("Off", False),
+            ("'off'", False),
+            ("no", False),
+            ("NO", False),
+            ('"no"', False),
+            ("'false'", False),
+            ("0", None),
+            ("1", None),
+            ("", None),
+            ("null", None),
+            ("[]", None),
+            ("''", None),
+            ("disabled", None),
+            ("' no '", None),
+        ],
+    )
+    @pytest.mark.parametrize("before", [True, False])
+    def test_a_switch_reads_as_its_word_and_any_other_value_keeps_the_settings_before(
+        self, crud, written, reads, before
+    ):
+        word = str(before).lower()
+        for value in (word, written):
+            content = f"breakglass:\n  enabled: {value}\n"
+            crud.repo.publish({_AUTH_YAML: content}, "edit")
+        assert breakglass.is_enabled(crud) is (before if reads is None else reads)
+
+        for value in (word, written):
+            crud.repo.publish({_AUTH_YAML: f"admin_retired: {value}\n"}, "edit")
+        assert admin_retirement.is_retired(crud) is (before if reads is None else reads)
 
 
 # -- Two replicas, one deploy repo ----------------------------

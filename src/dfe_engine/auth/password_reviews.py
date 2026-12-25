@@ -188,9 +188,10 @@ class _HashesOnMain:
         return False
 
     def _mains_parent(self, commit: bytes, base: bytes | None) -> bytes:
-        """The parent main was at before *commit*: the first with *base* in its history.
+        """The parent main was at before *commit*: the first with *base* in its history, else the first.
 
-        A clone that was behind and pulled main has main as its second parent.
+        A clone cut before the review and behind main has main as its second parent when it
+        pulls. One cut after it has *base* in both, so its own parent counts as main's.
         """
         parents = self._history.parents(commit)
         if base is None or len(parents) == 1:

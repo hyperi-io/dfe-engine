@@ -44,6 +44,7 @@ from scim2_models import User as ScimUser
 from dfe_engine.auth.accounts import Account
 from dfe_engine.auth.groups import Group
 from dfe_engine.secrets import mint_value
+from dfe_engine.yaml_utils import check_yaml_keeps
 
 # Marker written to ``source_provider`` for anything the SCIM face provisions.
 SCIM_SOURCE_PROVIDER = "scim"
@@ -191,6 +192,18 @@ def _text(name: str, value: object) -> str:
     return value
 
 
+def kept_text(name: str, value: str) -> str:
+    """The *value* of the attribute *name*.
+
+    Raises:
+        ValueError: The store can't keep it.
+    """
+    try:
+        return check_yaml_keeps(value)
+    except ValueError as exc:
+        raise ValueError(f"{name} {exc}") from exc
+
+
 def provisioned_email(emails: object, *, any_entry: bool = False) -> str | None:
     """The address an account keeps of SCIM ``emails``: the primary, else the ``work`` one, else None. *any_entry* takes the first whatever its type.
 
@@ -300,12 +313,15 @@ def scim_user_to_account_fields(user: ScimUser) -> dict[str, object]:
     Returns:
         Dict with keys ``scim_user_name``, ``enabled``, ``external_id``,
         ``source_provider`` and, when present on the wire, ``password``.
+
+    Raises:
+        ValueError: The store can't keep the ``userName`` or ``externalId``.
     """
     fields: dict[str, object] = {
-        "scim_user_name": user.user_name,
+        "scim_user_name": kept_text("userName", user.user_name or ""),
         # SCIM active defaults to enabled when the IdP omits it.
         "enabled": True if user.active is None else bool(user.active),
-        "external_id": user.external_id or "",
+        "external_id": kept_text("externalId", user.external_id or ""),
         "source_provider": SCIM_SOURCE_PROVIDER,
     }
     if user.password:
@@ -365,11 +381,14 @@ def scim_group_to_group_fields(group: ScimGroup) -> ScimGroupFields:
         Dict with keys ``name``, ``members``, ``source_id`` and
         ``source_provider``. ``roles`` is not set by SCIM (IdPs do not manage
         DFE role bindings) - the caller supplies an empty default.
+
+    Raises:
+        ValueError: The store can't keep the ``externalId`` or a member.
     """
-    members = [value for m in (group.members or []) if (value := m.value)]
+    members = [kept_text("members", m.value) for m in (group.members or []) if m.value]
     return {
         "name": group.display_name,
         "members": members,
-        "source_id": group.external_id or "",
+        "source_id": kept_text("externalId", group.external_id or ""),
         "source_provider": SCIM_SOURCE_PROVIDER,
     }

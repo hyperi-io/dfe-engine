@@ -331,7 +331,7 @@ async def login(body: LoginRequest, request: Request, settings: Settings):
     breakglass_off = False
     if username == breakglass.USERNAME:
         gc = getattr(request.app.state, "gitcrud", None)
-        breakglass_off = not breakglass.is_enabled(gc)
+        breakglass_off = not await run_blocking(breakglass.is_enabled, gc)
         audit_breakglass_login(client_ip, not breakglass_off, "disabled" if breakglass_off else "")
 
     try:

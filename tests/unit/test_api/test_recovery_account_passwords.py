@@ -53,7 +53,9 @@ from dfe_engine.settings import (
     SourceSettings,
 )
 from tests.support.accounts import session_token
+from tests.support.merge_commits import make_head_a_merge
 from tests.support.orgs import name_your_org
+from tests.support.present import present
 from tests.support.reauth import waive_reauth
 
 MINTED_ADMIN = secrets.token_urlsafe(16)
@@ -464,17 +466,26 @@ class TestAReviewDeploymentRestarts:
             assert _logs_in(client, "breakglass", MINTED_BREAKGLASS)
 
     @pytest.mark.parametrize("auth_sub", ["auth", "rebuilt-auth"])
+    @pytest.mark.parametrize("merged", [False, True], ids=["edited", "merged"])
     def test_the_switch_and_the_retirement_hold_beside_settings_that_do_not_load(
-        self, tmp_path, auth_sub
+        self, tmp_path, auth_sub, merged
     ):
         with _booted(_settings(tmp_path, gitops=True, env=PROD)) as (app, _):
             admin_retirement.set_retired(app.state.gitcrud, "operator")
             breakglass.set_enabled(app.state.gitcrud, False, "operator")
-            app.state.gitcrud.repo.publish({self._file("breakglass"): _BAD_DATE}, "edit")
+            repo, file = app.state.gitcrud.repo, self._file("breakglass")
+            parents = [present(app.state.gitcrud.head_revision())]
+            if merged:
+                digest = hash_password(_FIRST, rounds=4)
+                repo.publish({file: f"breakglass: {{password_hash: {digest}}}\n"}, "edit")
+                parents.append(present(app.state.gitcrud.head_revision()))
+            repo.publish({file: _BAD_DATE}, "edit")
+            make_head_a_merge(repo.path, parents)
 
         with _booted(_settings(tmp_path, gitops=True, env=PROD, auth_sub=auth_sub)) as (_, client):
             assert not _logs_in(client, "admin", MINTED_ADMIN)
             assert not _logs_in(client, "breakglass", MINTED_BREAKGLASS)
+            assert not _logs_in(client, "breakglass", _FIRST)
 
     def test_no_hash_is_minted_into_settings_that_do_not_load(self, tmp_path):
         settings = _settings(tmp_path, gitops=True, env=PROD)

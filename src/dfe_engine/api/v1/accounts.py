@@ -101,6 +101,7 @@ from dfe_engine.auth.membership import (
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.names import VALID_NAME, InvalidNameError, StoreName
 from dfe_engine.orgs.role_groups import usable_org_admins
+from dfe_engine.yaml_utils import check_yaml_keeps
 
 router = APIRouter(prefix="/accounts", tags=["Accounts"])
 
@@ -237,9 +238,7 @@ class _ContactRequest(BaseModel):
     @field_validator("email", "phone", "name", check_fields=False)
     @classmethod
     def _reads_back(cls, value: str | None) -> str | None:
-        if value is not None and "\x85" in value:
-            raise ValueError("must not contain U+0085, which YAML reads back as a space")
-        return value
+        return None if value is None else check_yaml_keeps(value)
 
 
 class CreateAccountRequest(_ContactRequest):
