@@ -9,6 +9,7 @@ GET  /api/v1/auth/setup-status      -> Initial setup required? (public, pre-logi
 POST /api/v1/auth/setup/retire-admin -> Retire the bootstrap admin (admin, or itself)
 """
 
+import math
 import time
 from datetime import timedelta
 from typing import Annotated
@@ -36,6 +37,7 @@ from dfe_engine.api.deps import (
     session_accounts,
     throttled,
 )
+from dfe_engine.api.errors import ErrorCode
 from dfe_engine.api.password_change import PASSWORD_CHANGE_CLAIM
 from dfe_engine.api.v1.hyperdx import hyperdx_identity
 from dfe_engine.api.v1.oidc_login import TOKEN_COOKIE, token_cookie_secure
@@ -215,6 +217,7 @@ def _default_credentials(request: Request, settings: DFESettings) -> bool:
         getattr(request.app.state, "account_store", None),
         admin_account_name(local.admin_name),
         local.admin_password,
+        held=admin_retirement.sign_in_held(getattr(request.app.state, "gitcrud", None)),
     )
 
 
@@ -339,10 +342,16 @@ async def login(body: LoginRequest, request: Request, settings: Settings):
 
     gc = getattr(request.app.state, "gitcrud", None)
     admin_name = admin_account_name(settings.auth.local.admin_name)
-    if gc is not None and username == admin_name and not gc.repo.attached:
-        # Only the deploy repo says whether the admin is retired.
+    if gc is not None and username == admin_name and admin_retirement.sign_in_held(gc):
         audit_login_denied(username, "jwt", client_ip, "deploy_repo_not_cloned")
-        gc.repo.require_attached()
+        # Anyone may ask, so the answer leaves out the deploy repo's address.
+        seconds = math.ceil(gc.repo.next_attach_seconds)
+        raise ProblemError(
+            503,
+            f"This account can't sign in yet, retry in {seconds}s",
+            code=ErrorCode.SERVICE_UNAVAILABLE,
+            headers={"Retry-After": str(seconds)},
+        )
 
     # The break-glass account bypasses the IdP, so every attempt is audited.
     breakglass_off = False

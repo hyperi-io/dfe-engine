@@ -135,6 +135,8 @@ def admin_on_default_password(
     account_store: AccountStore | None,
     admin_name: str,
     admin_password: str,
+    *,
+    held: bool = False,
 ) -> bool:
     """Whether the local admin still logs in on the shipped default password, now.
 
@@ -144,21 +146,24 @@ def admin_on_default_password(
     whose owner has replaced its issued password, is off the default whatever
     config still says -- the reconcile does not issue that config value again. Both
     are fields the password-change path writes, so this is a store read, no bcrypt.
+    A store with no admin has a retired one, or one that waits for the deploy repo.
 
     Args:
         account_store: The live account store. None while bootstrap is in flight.
         admin_name: The local admin's username.
         admin_password: The configured admin password.
+        held: The admin can't sign in until the deploy repo is cloned
+            (:func:`~dfe_engine.auth.admin_retirement.sign_in_held`).
 
     Returns:
         True while the default opens the admin account.
     """
-    if not default_credentials_in_use(admin_password):
+    if held or not default_credentials_in_use(admin_password):
         return False
-    account = account_store.get(admin_name) if account_store is not None else None
-    if account is None:
+    if account_store is None:
         return True
-    if account.session_denied() is not None:
+    account = account_store.get(admin_name)
+    if account is None or account.session_denied() is not None:
         return False
     # Never issued a password, so the next boot issues config's.
     if not account.seeded_password_hash:
@@ -508,6 +513,7 @@ def _reconcile_seed_accounts(
                 groups=wanted_groups,
                 email=spec.email,
                 change_required=change_required,
+                allow_protected=account_store.protected.is_protected(spec.username),
             )
             seeded.append(spec.username)
             logger.info(f"Seeded named account '{spec.username}'")

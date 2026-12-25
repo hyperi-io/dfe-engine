@@ -39,6 +39,7 @@ from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 
 from dfe_engine.auth.models import AuthorizationError
+from dfe_engine.names import ascii_fold
 
 
 class ProtectedAccountError(AuthorizationError):
@@ -64,6 +65,11 @@ class ProtectedFloor:
     def is_protected(self, username: str) -> bool:
         """Whether *username* is a recovery credential."""
         return username in self.usernames
+
+    def matching(self, username: str) -> str | None:
+        """The recovery credential *username* is, or differs from in case alone."""
+        folded = ascii_fold(username)
+        return next((name for name in self.usernames if ascii_fold(name) == folded), None)
 
     def check_account_update(
         self,

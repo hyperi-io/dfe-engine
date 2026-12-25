@@ -11,6 +11,7 @@ import asyncio
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import pytest
 from dulwich import porcelain
@@ -126,6 +127,25 @@ def test_an_existing_clone_that_cannot_be_read_stops_the_caller(tmp_path: Path) 
             repo.ensure()
     finally:
         config.chmod(0o644)
+
+
+def test_a_failed_try_is_logged_each_time_its_cause_changes(
+    tmp_path: Path, audit_events: list[dict[str, Any]]
+) -> None:
+    causes = ["forge down", "forge down", "no password", "forge down"]
+    left = iter(causes)
+
+    async def attempt() -> None:
+        if (cause := next(left, None)) is not None:
+            raise GitopsRemoteError(cause)
+
+    async def sleep(_seconds: float) -> None:
+        return
+
+    asyncio.run(until_done(_repo(tmp_path, "unused"), attempt, sleep=sleep))
+
+    told = [e["error"] for e in audit_events if e["event"] == "Deploy repo still not attached"]
+    assert told == ["forge down", "no password", "forge down"]
 
 
 def test_the_wait_between_tries_doubles_to_the_longest(tmp_path: Path) -> None:

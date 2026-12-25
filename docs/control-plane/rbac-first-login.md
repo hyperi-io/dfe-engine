@@ -34,7 +34,7 @@ On the deploy repo's forge, turn on merge commits or squash merges and turn off 
 
 The engine will not start on an unset or default admin password unless `DFE_ENGINE_ENV` is a dev environment, the predicate gitops auto-merge gates on (`settings.is_dev_posture`), and the error gives the variable and the fix. A dev environment running the default reports `default_credentials: true` on setup-status, login and refresh, for the UI to banner and force a change. Each reads the admin account at the request, so the forced change clears it with no restart.
 
-A retired admin needs no password, and only the deploy repo says it's retired. So an engine that can't clone the repo starts without this check and makes it once the repo is cloned. Until the password is set, every request that needs the repo answers 503 and the log gives the variable.
+A retired admin needs no password, and only the deploy repo says it's retired. So an engine that can't clone the repo starts without this check, unless its account store has an enabled admin, and makes it once the repo is cloned. Until the password is set, every request that needs the repo answers 503 and the log gives the variable.
 
 Other repos copy the predicate `auth.bootstrap.default_credentials_in_use`: strip surrounding whitespace, then treat empty and `changeme` as the default. An exact comparison reads the `"changeme\n"` a Secret or `.env` line delivers as a minted password.
 

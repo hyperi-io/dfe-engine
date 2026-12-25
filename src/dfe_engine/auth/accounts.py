@@ -281,6 +281,7 @@ class AccountStore:
         external_id: str = "",
         scim_user_name: str = "",
         source_provider: str = "",
+        allow_protected: bool = False,
     ) -> Account:
         """Create a new account.
 
@@ -299,6 +300,7 @@ class AccountStore:
             external_id: The connector's ``externalId`` (:attr:`Account.external_id`).
             scim_user_name: The connector's ``userName`` (:attr:`Account.scim_user_name`).
             source_provider: The IdP or connector that owns the account, empty for a local one.
+            allow_protected: Create a recovery credential. Reserved for the paths that seed one.
 
         Returns:
             The newly created Account.
@@ -306,14 +308,15 @@ class AccountStore:
         Raises:
             AccountExistsError: An account is already stored under *username*,
                 including one another replica created at the same moment, or under
-                it in another case.
+                it in another case, or it is a recovery credential's.
             InvalidNameError: *username* is not a name an account can have.
             ValueError: bcrypt refuses *password*.
         """
         if not VALID_NAME.match(username):
             raise InvalidNameError(f"Invalid account name: {username!r}")
         path = self._path(username)
-        if (taken := self.taken_name(username)) is not None:
+        taken = self._stored_name(username) if allow_protected else self.taken_name(username)
+        if taken is not None:
             raise AccountExistsError(f"Account already exists: {taken}")
         account = _new_account(
             username,
@@ -337,7 +340,11 @@ class AccountStore:
         return account
 
     def taken_name(self, username: str) -> str | None:
-        """The stored account or link record a new account named *username* clashes with, matched ignoring case. An invalid name clashes with none."""
+        """The recovery credential, stored account or link record a new account named *username* clashes with, matched ignoring case. An invalid name clashes with none."""
+        return self.protected.matching(username) or self._stored_name(username)
+
+    def _stored_name(self, username: str) -> str | None:
+        """The stored account or link record named *username* ignoring case."""
         if not VALID_NAME.match(username):
             return None
         for directory in (self._dir, self._links):

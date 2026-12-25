@@ -30,6 +30,7 @@ from httpx2 import Response
 from dfe_engine.api.deps import _registries
 from dfe_engine.auth import auth_settings, breakglass
 from dfe_engine.auth.accounts import AccountStore, hash_password
+from dfe_engine.auth.bootstrap import DefaultCredentialsError
 from dfe_engine.gitops.repo import GitopsRemoteError, GitopsRepo, GitopsUnavailableError
 from dfe_engine.settings import GitopsSettings, SeedOrg
 from dfe_engine.state_machines.setup import SetupContext
@@ -155,7 +156,11 @@ def _engine(
     settings.auth.local.admin_password = admin_password
     if kept_admin:
         AccountStore(tmp_path / "auth" / "accounts").create(
-            "admin", ADMIN_PASSWORD, groups=["dfe-admins"], change_required=True
+            "admin",
+            ADMIN_PASSWORD,
+            allow_protected=True,
+            change_required=True,
+            groups=["dfe-admins"],
         )
     app = create_app_without_reauth(settings=settings)
     try:
@@ -172,6 +177,10 @@ def _engine(
 
 def _sign_in(client: TestClient, username: str, password: str = ADMIN_PASSWORD) -> Response:
     return client.post("/api/v1/auth/login", json={"username": username, "password": password})
+
+
+def _on_default_credentials(client: TestClient) -> bool:
+    return client.get("/api/v1/auth/setup-status").json()["default_credentials"]
 
 
 def _sign_in_as(client: TestClient, username: str, password: str) -> None:
@@ -216,12 +225,7 @@ def test_the_engine_takes_up_a_deploy_repo_that_appears_after_start(
 def test_what_needs_the_repo_answers_503_and_changes_nothing(tmp_path: Path):
     with _engine(tmp_path) as (client, headers):
         store = cast("FastAPI", client.app).state.account_store
-        body = {"username": "breakglass", "name": "B", "groups": ["dfe-viewers"]}
-        created = client.post(
-            "/api/v1/auth/accounts", headers=headers, json={**body, "password": _NEW_PASSWORD}
-        )
-        missing = store.get("breakglass") is None
-        store.create("breakglass", _BREAKGLASS_PASSWORD)
+        store.create("breakglass", _BREAKGLASS_PASSWORD, allow_protected=True)
         answers = [
             (method, path, body, client.request(method, path, headers=headers, json=body))
             for method, path, body in _NEEDS_THE_REPO
@@ -251,8 +255,10 @@ def test_what_needs_the_repo_answers_503_and_changes_nothing(tmp_path: Path):
     assert [r.status_code for r in answered] == [200, 200, 200]
     assert setup.status_code == 200, setup.text
     assert not can_retire
-    assert (created.status_code, missing) == (503, True), created.text
     assert (admin.status_code, "Retry-After" in admin.headers) == (503, True), admin.text
+    # Anyone may ask, so the answer has nothing about the deploy repo.
+    assert not {"service", "remote"} & admin.json().keys()
+    assert "forge" not in admin.text
     assert me.json()["name"] != "Changed In The Outage"
 
 
@@ -297,7 +303,7 @@ def test_a_password_the_attach_could_not_settle_is_settled_after_it(
     }
     with _engine(tmp_path) as (client, headers), monkeypatch.context() as away:
         store = cast("FastAPI", client.app).state.account_store
-        store.create(username, _OLD_PASSWORD)
+        store.create(username, _OLD_PASSWORD, allow_protected=True)
         away.setattr(GitopsRepo, "review_branch_files", unreadable)
         _bring_the_forge_up(tmp_path, files)
         attached = _eventually(
@@ -341,6 +347,7 @@ def test_the_admin_signs_in_once_the_repo_says_it_may(
         state = cast("FastAPI", client.app).state
         known = state.account_store.get("admin")
         before = _sign_in(client, "admin")
+        on_default = [_on_default_credentials(client)]
         _bring_the_forge_up(tmp_path, {"governance/settings/auth.yaml": content} if content else {})
         if after == 503:
             assert _eventually((tmp_path / "deploy" / ".git").exists)
@@ -348,10 +355,42 @@ def test_the_admin_signs_in_once_the_repo_says_it_may(
         else:
             assert _eventually(lambda: state.gitcrud.repo.attached)
         signed_in = _sign_in(client, "admin")
+        on_default.append(_on_default_credentials(client))
 
+    assert on_default == [False, False]
     assert (known is not None) is kept_admin
     assert before.status_code == 503, before.text
     assert signed_in.status_code == after, signed_in.text
+
+
+def test_a_start_with_no_password_for_an_admin_its_store_has_stops_before_the_clone(tmp_path: Path):
+    with pytest.raises(DefaultCredentialsError), _engine(tmp_path, admin_password=""):
+        pass
+
+
+@pytest.mark.parametrize("name", ["admin", "Admin", "ADMIN", "breakglass", "BreakGlass"])
+def test_no_account_takes_a_recovery_name_before_the_clone(tmp_path: Path, name: str):
+    with _engine(tmp_path, kept_admin=False) as (client, _):
+        app = cast("FastAPI", client.app)
+        app.state.account_store.create("ops", _NEW_PASSWORD, groups=["dfe-admins"])
+        app.state.group_store.add_member("dfe-admins", "ops")
+        token = session_token(app, app.state.settings, {"sub": "ops"})
+        created = client.post(
+            "/api/v1/auth/accounts",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "username": name,
+                "name": "N",
+                "groups": ["dfe-viewers"],
+                "password": _NEW_PASSWORD,
+            },
+        )
+        _bring_the_forge_up(tmp_path)
+        attached = _eventually(lambda: app.state.gitcrud.repo.attached)
+        _sign_in_as(client, "admin", ADMIN_PASSWORD)
+
+    assert created.status_code == 409, created.text
+    assert attached
 
 
 def test_a_write_that_meets_the_attach_waits_for_it_to_finish(tmp_path: Path):
@@ -388,6 +427,7 @@ def test_a_write_that_meets_the_attach_waits_for_it_to_finish(tmp_path: Path):
 def test_a_step_that_fails_at_attach_keeps_503_until_it_can_run(tmp_path: Path, name: str):
     bad = f"governance/settings/{name}.yaml"
     with _engine(tmp_path) as (client, headers):
+        uncloned = client.get("/api/v1/sources", headers=headers)
         remote = _bring_the_forge_up(tmp_path, {bad: "name: [unclosed\n"})
         cloned = _eventually((tmp_path / "deploy" / bad).exists)
         # Long enough for several more tries of the steps.
@@ -400,5 +440,7 @@ def test_a_step_that_fails_at_attach_keeps_503_until_it_can_run(tmp_path: Path, 
         )
 
     assert cloned
+    assert "The deploy repo is unreachable" in uncloned.json()["detail"]
     assert held.status_code == 503, held.text
+    assert "The deploy repo is cloned" in held.json()["detail"]
     assert attached

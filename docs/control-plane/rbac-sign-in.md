@@ -236,6 +236,8 @@ Each linked sign-in also has a small link record under the account store's `link
 
 ## Local accounts and role changes
 
+A new account can't take the local admin's name or `breakglass`, whatever the case.
+
 A local account signs in with its username, or with its email when exactly one local account holds that email vouched for, as linking counts it. A provisioned account with a password signs in with its `userName` as well. A stored account name always comes first. Failed sign-ins by email or `userName` count against the account name's throttle.
 
 For a local account the group files are the authority. The API routes keep the account's `groups` list in step, but that list grants nothing. A member removed from a group file in the live store loses that group's roles and orgs at its next engine request. That holds whether the API removed it, someone edited the file in the engine's auth directory, or dfe-infra's `authConfig.groupsConfigMap` value seeded a changed file in at pod start.

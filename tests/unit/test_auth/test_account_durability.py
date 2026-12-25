@@ -100,7 +100,7 @@ def test_disabled_publish_returns_none_and_file_share_state():
 
 def test_disabled_steady_state_is_durable(tmp_path):
     store = AccountStore(tmp_path / "accounts")
-    store.create("admin", "pw")
+    store.create("admin", "pw", allow_protected=True)
     state = ad.steady_state(None, store, "admin", environment=DEV, mode="solo")
     assert state == account_durability_file_share()
 

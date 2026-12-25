@@ -796,8 +796,8 @@ def _refuse_new_account(*, body: CreateAccountRequest, request: Request, user) -
     )
     store = request.app.state.account_store
     group_store = request.app.state.group_store
-    if store.get(body.username) is not None:
-        raise ProblemError(409, f"Account '{body.username}' already exists", code="conflict")
+    if (taken := store.taken_name(body.username)) is not None:
+        raise ProblemError(409, f"Account '{taken}' already exists", code="conflict")
     if body.email.strip():
         _refuse_taken_email(email=body.email, request=request, username=body.username)
     refuse_unknown_orgs(request, [body.org])
@@ -852,7 +852,6 @@ async def create_account(
     """Create a new local user account: an admin of an org other than yours creates it in that org only."""
     from dfe_engine.auth.membership import sync_group_members_for_account_groups_change
 
-    _require_deploy_repo(request, settings, body.username)
     store: AccountStore = request.app.state.account_store
     group_store = request.app.state.group_store
     conflict = ProblemError(409, f"Account '{body.username}' already exists", code="conflict")

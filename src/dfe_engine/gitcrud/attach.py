@@ -39,9 +39,8 @@ async def until_done(
             wait = min(wait * 2, repo.attach_retry_max_seconds)
             repo.next_attach_seconds = wait
             cause = " ".join([*getattr(exc, "__notes__", []), str(exc)])
-            # One warning for each cause, and a quiet line for each repeat of it.
-            report = logger.warning if cause != reported else logger.debug
-            report("Deploy repo still not attached", error=cause)
+            if cause != reported:
+                logger.warning("Deploy repo still not attached", error=cause)
             reported = cause
             continue
         logger.info("Deploy repo attached")
