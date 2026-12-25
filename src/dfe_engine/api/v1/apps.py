@@ -72,6 +72,7 @@ from dfe_engine.api import body_limits
 from dfe_engine.api.deps import (
     ClickHouseClient,
     CurrentUser,
+    InteractiveClickHouseClient,
     Settings,
     SourceReg,
     check_action,
@@ -2560,7 +2561,7 @@ def get_status(
     instance: str,
     user: CurrentUser,
     request: Request,
-    client: ClickHouseClient,
+    client: InteractiveClickHouseClient,
     process: str | None = None,
 ) -> StatusResponse:
     """Whether the instance, or a process deployed from its image, is reporting, and since when."""
@@ -2597,7 +2598,7 @@ def get_metrics(
     instance: str,
     user: CurrentUser,
     request: Request,
-    client: ClickHouseClient,
+    client: InteractiveClickHouseClient,
     process: str | None = None,
 ) -> MetricsResponse:
     """Throughput, CPU, memory and saturation for the instance or a process deployed from its image."""
@@ -2626,7 +2627,7 @@ def get_totals(
     instance: str,
     user: CurrentUser,
     request: Request,
-    client: ClickHouseClient,
+    client: InteractiveClickHouseClient,
     window_seconds: int = 3600,
     process: str | None = None,
 ) -> TotalsResponse:
@@ -2663,7 +2664,7 @@ def get_resource_series(
     instance: str,
     user: CurrentUser,
     request: Request,
-    client: ClickHouseClient,
+    client: InteractiveClickHouseClient,
     window_seconds: int = 3600,
     bucket_seconds: int = 60,
     process: str | None = None,

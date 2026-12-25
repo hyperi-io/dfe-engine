@@ -7,6 +7,7 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """End-to-end router behaviour against a real local deploy repo."""
 
+import time
 from dataclasses import replace
 
 import httpx
@@ -140,14 +141,14 @@ class TestCatalogue:
         self, client, app, admin_headers, tmp_path
     ):
         # A bare object has no execute(), so a status that queried the otel tables fails here.
-        from dfe_engine.api.deps import get_clickhouse_client
+        from dfe_engine.api.deps import get_interactive_clickhouse_client
 
         _wire(app, tmp_path)
-        app.dependency_overrides[get_clickhouse_client] = object
+        app.dependency_overrides[get_interactive_clickhouse_client] = object
         try:
             resp = client.get("/api/v1/apps/dfe-hyperdx/default/status", headers=admin_headers)
         finally:
-            app.dependency_overrides.pop(get_clickhouse_client)
+            app.dependency_overrides.pop(get_interactive_clickhouse_client)
 
         assert resp.status_code == 200, resp.text
         assert resp.json()["reporting"] is None
@@ -339,10 +340,8 @@ class TestArgoSync:
         assert (resp.status_code, resp.json()["sync"], len(seen)) == (200, None, 0)
 
     def test_telemetry_that_cannot_be_read_still_carries_argo_cds_verdict(
-        self, client, app, admin_headers, tmp_path, monkeypatch
+        self, client, app, admin_headers, tmp_path, monkeypatch, refusing_clickhouse
     ):
-        from dfe_engine.api.deps import get_clickhouse_client
-
         _wire(app, tmp_path, target="kubernetes")
         made = client.post(
             "/api/v1/apps/dfe-loader/instances", json={"instance": "main"}, headers=admin_headers
@@ -367,22 +366,18 @@ class TestArgoSync:
         )
         app.state.argo_service_account = account
 
-        class Down:
-            def execute(self, *args, **kwargs):
-                raise RuntimeError("clickhouse is down")
-
-        app.dependency_overrides[get_clickhouse_client] = Down
-        try:
-            resp = client.get("/api/v1/apps/dfe-loader/main/status", headers=admin_headers)
-        finally:
-            app.dependency_overrides.pop(get_clickhouse_client)
+        started = time.monotonic()
+        resp = client.get("/api/v1/apps/dfe-loader/main/status", headers=admin_headers)
+        elapsed = time.monotonic() - started
 
         assert resp.status_code == 200, resp.text
+        # The console gives up at 30 s, and the data-plane budget here is 60 s.
+        assert elapsed < 15, f"status took {elapsed:.1f}s against a refused connection"
         body = resp.json()
         assert body["reporting"] is None
         assert body["sync"]["status"] == "Synced"
         assert "telemetry tables could not be read" in body["telemetry_unavailable"]
-        assert "clickhouse is down" not in resp.text
+        assert "127.0.0.1" not in resp.text
 
     def test_a_read_that_keeps_failing_logs_once(
         self, client, app, admin_headers, tmp_path, monkeypatch, audit_events
