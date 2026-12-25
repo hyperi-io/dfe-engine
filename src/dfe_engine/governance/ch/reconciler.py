@@ -257,16 +257,18 @@ class ChRbacReconciler:
     def discover_tenant_reachable_tables(self, dbs: list[str]) -> list[tuple[str, str]]:
         """(db, table) for policy-applicable tables in the tenant-granted dbs.
 
-        Excludes views, dictionaries, temporaries and MV inner tables - a row
-        policy only attaches to a real table. The caller deny-policies whichever
-        of these carry no ``_org_id``.
+        Excludes plain views, which read as the caller, dictionaries, temporaries and
+        the inner tables of materialized views. A materialized view stays in, because it
+        reads its table as the view's definer and so past that table's policy. The caller
+        deny-policies whichever of these carry no ``_org_id``.
         """
         if not dbs:
             return []
         rows = self._client.query(
             "SELECT database, name FROM system.tables "
             "WHERE database IN {dbs:Array(String)} "
-            "AND engine NOT LIKE '%View%' AND engine != 'Dictionary' "
+            "AND (engine = 'MaterializedView' OR engine NOT LIKE '%View%') "
+            "AND engine != 'Dictionary' "
             "AND is_temporary = 0 AND name NOT LIKE '.inner%' "
             "ORDER BY database, name",
             parameters={"dbs": dbs},

@@ -109,7 +109,7 @@ Every registered org gets a ClickHouse user for that org alone, and that user is
 
 A platform identity does not hold the tenant role, so no policy targets it and it reads every row. RESTRICTIVE-only is deliberate. A PERMISSIVE policy would flip the table to default-deny for everyone. A holder of the tenant role with no pinned setting makes `getSetting` throw, so a bad grant fails closed.
 
-A tenant-reachable table with no `_org_id` column gets a `USING 0` policy, so a tenant reads nothing from it. The tables are found in `system.columns`.
+A tenant-reachable table with no `_org_id` column gets a `USING 0` policy, so a tenant reads nothing from it. A materialized view counts as a table here. The tables are found in `system.columns`.
 
 Adding an org adds one pinned user. The policy set does not change.
 

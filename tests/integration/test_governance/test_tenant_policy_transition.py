@@ -7,6 +7,8 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """Real-ClickHouse proof that the tenant fence follows a table's ``_org_id``.
 
+It covers every object of the shipped manifest that stores rows or names an org.
+
 Both policy kinds are named for the table, so a table that gains ``_org_id``
 already holds its deny policy under the name the tenant policy wants. Asserted on
 the server's own ``system.row_policies`` and on what a pinned tenant user reads.
@@ -20,6 +22,10 @@ import pytest
 from dfe_engine.governance.ch.models import ChTier, tenant_policy_name
 from dfe_engine.governance.ch.reconciler import fence_tables
 from dfe_engine.governance.ch.render import render_pinned_user, render_tier
+from dfe_engine.schema.phase import apply_plan
+from dfe_engine.schema.plan import build_plan
+from dfe_engine.settings import load_settings
+from tests.support.clickhouse_cleanup import drop_database_and_policies
 
 pytestmark = [pytest.mark.integration, pytest.mark.own_clickhouse]
 
@@ -160,3 +166,46 @@ def test_the_fence_leaves_a_database_no_tier_grants_alone(ch_client, world):
         assert _filter(ch_client, other) is None
     finally:
         ch_client.command(f"DROP DATABASE IF EXISTS {other}")
+
+
+@pytest.mark.parametrize("target", ["TO", "own storage"])
+def test_a_materialised_view_is_fenced_as_its_table_is(ch_client, ch_params, world, target):
+    db, tier = world["db"], world["tier"]
+    ch_client.command(f"CREATE TABLE {db}.target AS {db}.{TABLE}")
+    into = f"TO {db}.target" if target == "TO" else "ENGINE = MergeTree ORDER BY payload"
+    ch_client.command(
+        f"CREATE MATERIALIZED VIEW {db}.copied {into} AS SELECT payload FROM {db}.{TABLE}"
+    )
+    fence_tables(ch_client, tiers=[tier], database=db)
+    ch_client.command(f"INSERT INTO {db}.{TABLE} VALUES ('a'), ('b')")
+    _pin(ch_client, world, "orga")
+
+    assert _filter(ch_client, db, "copied") == "0"
+    assert _count_as(ch_params, world["user"], world["password"], f"{db}.copied") == 0
+    assert ch_client.query(f"SELECT count() FROM {db}.copied").result_rows == [(2,)]
+
+
+def test_the_fence_covers_every_shipped_object_that_holds_rows(ch_client):
+    """A plain view that names no org reads through to tables that hold their own policy."""
+    db = f"dfe_test_shipped_{uuid.uuid4().hex[:10]}"
+    settings = load_settings().model_copy(deep=True)
+    settings.clickhouse.data_database = db
+    tier = ChTier(name="shipped", kind="analyst", grants=[f"SELECT ON {db}.*"])
+    try:
+        apply_plan(ch_client, build_plan(settings=settings))
+        fence_tables(ch_client, tiers=[tier], database=db)
+
+        shipped = ch_client.query(
+            "SELECT name, engine, name IN (SELECT table FROM system.columns "
+            "WHERE database = {db:String} AND name = '_org_id') "
+            "FROM system.tables WHERE database = {db:String} AND name NOT LIKE '.inner%'",
+            parameters={"db": db},
+        ).result_rows
+        fenced = {name for name, _, _ in shipped if _filter(ch_client, db, name) is not None}
+    finally:
+        drop_database_and_policies(ch_client, db)
+
+    due = {name for name, engine, by_org in shipped if by_org or engine != "View"}
+    assert fenced == due
+    assert "MaterializedView" in {engine for _, engine, _ in shipped}
+    assert len({name for name in due if name.startswith("usage_")}) > 4
