@@ -86,6 +86,12 @@ _EMAIL_UNTRUSTED_MESSAGE = (
     "is trusted for. Ask a DFE administrator to trust your email domain on it."
 )
 
+# Says what fixes it without naming the account: the caller is unauthenticated.
+_ACCOUNT_EMPTIED_MESSAGE = (
+    "OIDC login refused: the file of the DFE account for this sign-in is empty. Ask a DFE "
+    "administrator to restore it."
+)
+
 # A subject here takes an API key's groups (api/deps.py), so no IdP may assert one.
 API_KEY_SUBJECT_PREFIX = "apikey:"
 
@@ -110,16 +116,22 @@ class JitIdentityCollisionError(AuthenticationError):
 
 
 class JitAccountUnavailableError(AuthenticationError):
-    """The IdP identity's own account is disabled or blocked.
+    """The IdP identity's own account is disabled or blocked, or its file is empty.
 
     Attributes:
         user_id: The IdP-asserted subject.
-        reason: ``account_disabled`` or ``account_blocked``.
+        reason: ``account_disabled``, ``account_blocked`` or ``account_emptied``.
     """
+
+    _MESSAGES = {
+        "account_blocked": "Account blocked",
+        "account_disabled": "Account disabled",
+        "account_emptied": _ACCOUNT_EMPTIED_MESSAGE,
+    }
 
     def __init__(self, user_id: str, reason: str) -> None:
         """Record the refused subject and why its account is unavailable."""
-        super().__init__("Account blocked" if reason == "account_blocked" else "Account disabled")
+        super().__init__(self._MESSAGES[reason])
         self.user_id = user_id
         self.reason = reason
 
@@ -308,7 +320,7 @@ class JitProvisioner:
         wanted_email = email.strip()
         wanted_name = name.strip()
 
-        key, existing = self._session_account(safe_name, user_id)
+        key, existing = self._session_account(safe_name, user_id, source_provider)
         stale_record = ""
         if (existing is not None) and (existing.is_link_record):
             self._require_same_identity(existing, user_id, source_provider)
@@ -518,7 +530,7 @@ class JitProvisioner:
         now = datetime.now(UTC).isoformat()
         listed = self._groups.list() if groups is None else groups
 
-        key, existing = self._session_account(safe_name, user_id)
+        key, existing = self._session_account(safe_name, user_id, source_provider)
         stale_record = ""
         if existing is not None:
             self._require_same_identity(existing, user_id, source_provider)
@@ -708,6 +720,9 @@ class JitProvisioner:
 
     def _linked_person(self, *, record: Account) -> Account | None:
         """The account the link record *record* binds, never a recovery credential."""
+        self._refuse_emptied(
+            record.linked_to, source_provider=record.source_provider, user_id=record.subject
+        )
         person = linked_person(record=record, store=self._accounts)
         if (person is None) or (person.username in self._protected):
             return None
@@ -858,7 +873,9 @@ class JitProvisioner:
         audit_jit_login_refused(user_id, source_provider, "protected_account")
         raise JitIdentityCollisionError(user_id, source_provider, "protected_account")
 
-    def _session_account(self, safe_name: str, user_id: str) -> tuple[str, Account | None]:
+    def _session_account(
+        self, safe_name: str, user_id: str, source_provider: str
+    ) -> tuple[str, Account | None]:
         """The account a session for *user_id* binds to, and the name it is stored under.
 
         The session looks the raw subject up before the sanitised one
@@ -866,11 +883,18 @@ class JitProvisioner:
         raw subject is the one this login reconciles. A stem-named shadow beside it
         would be a second account for one identity.
         """
-        if user_id != safe_name:
-            named = self._accounts.get(user_id)
+        for name in dict.fromkeys((user_id, safe_name)):
+            named = self._accounts.get(name)
             if named is not None:
-                return user_id, named
-        return safe_name, self._accounts.get(safe_name)
+                return name, named
+            self._refuse_emptied(name, source_provider=source_provider, user_id=user_id)
+        return safe_name, None
+
+    def _refuse_emptied(self, name: str, *, source_provider: str, user_id: str) -> None:
+        """Refuse a sign-in while its account *name* has an empty file, since what that held is unknown."""
+        if self._accounts.is_emptied(name):
+            audit_jit_login_refused(user_id, source_provider, "account_emptied")
+            raise JitAccountUnavailableError(user_id, "account_emptied")
 
     def _require_same_identity(self, existing: Account, user_id: str, source_provider: str) -> None:
         """Refuse when the stored account is not this IdP identity's own.

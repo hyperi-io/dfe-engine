@@ -21,8 +21,6 @@ Usage::
     auth = provider.authenticate("admin", "changeme")
 """
 
-from scalo.logger import logger
-
 from dfe_engine.auth.accounts import Account, AccountStore
 from dfe_engine.auth.groups import GroupStore
 from dfe_engine.auth.identity_links import link_candidates
@@ -87,16 +85,11 @@ class LocalAuthProvider:
     def _provisioned_as(self, user_name: str) -> str:
         """The one account with the SCIM ``userName`` *user_name*, ignoring ASCII case, else empty."""
         wanted = ascii_fold(user_name)
-        try:
-            named = [
-                account.username
-                for account in self._accounts.snapshot()
-                if account.scim_user_name and ascii_fold(account.scim_user_name) == wanted
-            ]
-        except Exception as exc:
-            # One unreadable account file must not lock out the accounts that sign in by name.
-            logger.warning("A sign-in could not read every account", error=type(exc).__name__)
-            return ""
+        named = [
+            account.username
+            for account in self._accounts.snapshot()
+            if account.scim_user_name and ascii_fold(account.scim_user_name) == wanted
+        ]
         return named[0] if len(named) == 1 else ""
 
     def authenticate(

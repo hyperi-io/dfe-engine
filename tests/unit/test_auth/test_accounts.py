@@ -303,10 +303,15 @@ def test_the_stores_annotations_can_be_read():
 # ---------------------------------------------------------------------------
 
 
-def test_one_of_many_creates_takes_over_an_empty_file(store, monkeypatch):
+_NO_ACCOUNT = ["", "\n", "# alice\n", "null\n", "---\n", "{}\n"]
+
+
+@pytest.mark.parametrize("content", _NO_ACCOUNT)
+def test_one_of_many_creates_takes_over_an_empty_file(store, monkeypatch, content):
     monkeypatch.setattr(accounts_module, "BCRYPT_ROUNDS", 4)
     path = store._dir / "alice.yaml"
-    path.touch()
+    path.write_text(content)
+    assert (store.get("alice"), store.list(), store.is_emptied("alice")) == (None, [], True)
     start = threading.Barrier(8)
 
     def create(number: int) -> str:

@@ -178,14 +178,33 @@ class TestAccountName:
         provider = LocalAuthProvider(account_store, group_store)
         assert provider.account_name(case["identifier"]) == case["expected"]
 
-    @pytest.mark.parametrize("identifier", ["viewer", "jane.doe"])
-    def test_an_unreadable_account_file_leaves_a_name_as_it_is(
-        self, stores: tuple[AccountStore, GroupStore], identifier: str
+    @pytest.mark.parametrize("content", ["{not: [yaml", "- a list\n", "enabled: maybe\n", ""])
+    @pytest.mark.parametrize("settled", [True, False])
+    def test_an_account_file_that_does_not_load_matches_nothing(
+        self,
+        stores: tuple[AccountStore, GroupStore],
+        monkeypatch: pytest.MonkeyPatch,
+        audit_events: list[dict],
+        content: str,
+        settled: bool,
     ):
+        if settled:
+            monkeypatch.setattr(accounts_module, "_SETTLED_NS", -(10**18))
         account_store, group_store = stores
-        (account_store._dir / "broken.yaml").write_text("{not: [yaml")
+        account_store.create("jane-doe", "", scim_user_name="jane.doe", email="jane@example.com")
+        (account_store._dir / "broken.yaml").write_text(content)
         provider = LocalAuthProvider(account_store, group_store)
-        assert provider.account_name(identifier) == identifier
+
+        names = ("viewer", "jane.doe", "jane@example.com", "no@example.com", "broken")
+        assert [provider.account_name(name) for name in names[:4]] == [
+            "viewer",
+            "jane-doe",
+            "jane-doe",
+            "no@example.com",
+        ]
+        logged = [event["file"] for event in audit_events if "file" in event]
+        assert set(logged) == ({"broken.yaml"} if content else set())
+        assert len(logged) == 1 or not settled or not content
 
 
 def _rewrite(store: AccountStore) -> None:

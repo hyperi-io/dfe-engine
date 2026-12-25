@@ -256,8 +256,8 @@ class AccountStore:
         self.protected = resolve_floor(admin_name)
         self.unsettled: dict[str, str] = {}
         self._ignores_case = _ignores_case(self._dir)
-        # Each account file's stamp when it was last read, and the account it held.
-        self._kept: dict[str, tuple[_Stamp | None, Account]] = {}
+        # Each account file's stamp when it was last read, and the account it held if it loads.
+        self._kept: dict[str, tuple[_Stamp | None, Account | None]] = {}
         self._kept_lock = threading.Lock()
         _dummy_hash()
 
@@ -349,6 +349,21 @@ class AccountStore:
             return username
         return None
 
+    def is_emptied(self, username: str) -> bool:
+        """Whether *username*'s account file is there with no account in it, once a create still writing it is done."""
+        if not VALID_NAME.match(username):
+            return False
+        name = self._path(username).name
+        for path in (self._dir / name, self._links / name):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    fcntl.flock(f, fcntl.LOCK_SH)
+                    if os.fstat(f.fileno()).st_nlink and not _holds_account(path):
+                        return True
+            except FileNotFoundError, NotADirectoryError:
+                continue
+        return False
+
     def put(self, account: Account, *, allow_protected: bool = False) -> Account:
         """Upsert a complete account (used to restore from the durable deploy repo).
 
@@ -423,39 +438,33 @@ class AccountStore:
         paths = [*self._dir.glob("*.yaml"), *self._links.glob("*.yaml")]
         for path in sorted(paths, key=_file_name):
             try:
-                account = self._read(path)
+                account = self._read_or_skip(path) if skip_unreadable else self._read(path)
             except FileNotFoundError:
                 continue
-            except Exception as exc:
-                if not skip_unreadable:
-                    raise
-                logger.warning(
-                    "Skipped an account file that does not load",
-                    file=path.name,
-                    error=type(exc).__name__,
-                )
-                continue
-            yield account
+            if account is not None:
+                yield account
 
     def snapshot(self) -> builtins.list[Account]:
         """The accounts :meth:`scan` yields, reading only the files changed since the last call.
 
         Every file's stamp is checked on each call, so a change by another process on
-        this host shows at once. The accounts are shared between calls: read them only.
+        this host shows at once. A file that doesn't load is logged and left out. The
+        accounts are shared between calls: read them only.
         """
-        kept: dict[str, tuple[_Stamp | None, Account]] = {}
+        kept: dict[str, tuple[_Stamp | None, Account | None]] = {}
         with self._kept_lock:
             for entry in (*_yaml_entries(self._dir), *_yaml_entries(self._links)):
                 try:
                     stamp = _stamp(entry)
                     last = self._kept.get(entry.path)
                     if stamp is None or last is None or last[0] != stamp:
-                        last = (stamp, self._read(Path(entry.path)))
+                        last = (stamp, self._read_or_skip(Path(entry.path)))
                 except FileNotFoundError:
                     continue
                 kept[entry.path] = last
             self._kept = kept
-        return [kept[path][1] for path in sorted(kept, key=os.path.basename)]
+        accounts = [kept[path][1] for path in sorted(kept, key=os.path.basename)]
+        return [account for account in accounts if account is not None]
 
     def update(self, username: str, *, allow_protected: bool = False, **fields: object) -> Account:
         """Update mutable fields on an existing account.
@@ -672,10 +681,28 @@ class AccountStore:
             FileNotFoundError: There is no file, or it holds nothing.
         """
         data: dict | None = yaml_load_cached(path)
-        if data is None:
+        if not data:
             raise FileNotFoundError(path)
         data["username"] = path.stem
         return Account.model_validate(data)
+
+    def _read_or_skip(self, path: Path) -> Account | None:
+        """The account in *path*, or None and a log line for a file that doesn't load.
+
+        Raises:
+            FileNotFoundError: There is no file, or it holds nothing.
+        """
+        try:
+            return self._read(path)
+        except FileNotFoundError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Skipped an account file that does not load",
+                file=path.name,
+                error=type(exc).__name__,
+            )
+            return None
 
     def _write(self, path: Path, account: Account) -> None:
         """Persist an Account to YAML, omitting the username field, moving it from *path* when it became or stopped being a link record."""
@@ -699,9 +726,10 @@ class AccountStore:
         text = yaml_dump_string(account.model_dump(exclude={"username"}), target=str(path))
         path.parent.mkdir(parents=True, exist_ok=True)
         with _locked(path) as f:
-            if os.fstat(f.fileno()).st_size:
+            if _holds_account(path):
                 raise FileExistsError(path)
             try:
+                f.truncate(0)
                 f.write(text)
                 f.flush()
                 os.fsync(f.fileno())
@@ -768,11 +796,13 @@ def _yaml_entries(directory: Path) -> builtins.list[os.DirEntry[str]]:
 
 
 def _holds_account(path: Path) -> bool:
-    """Whether *path* is a file with something in it."""
+    """Whether *path* is a file with more than space, comments and ``---`` in it, even one that doesn't load."""
     try:
-        return path.stat().st_size > 0
+        return bool(yaml_load_cached(path))
     except OSError:
         return False
+    except Exception:
+        return True
 
 
 @contextmanager
