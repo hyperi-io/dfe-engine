@@ -45,9 +45,9 @@ from ..clickhouse.function_guard import (
     refuse_calls_outside_the_row,
 )
 from ..clickhouse.quoting import quote_identifier
-from ..orgs.available_ids import ORG_ID_COLUMN
 from ..settings import LOOKUP_DATABASE_PATTERN, DetectionGuardSettings
 from .hunt_output import (
+    ORG_ID_COLUMN,
     UNSEEN_TOKEN,
     WINDOW_TOKEN,
     matching_rows,
@@ -434,12 +434,13 @@ def refuse_condition_escape(
     not read.
 
     An alias is refused too, since the statement around the condition names its own values.
-    So is the text of a placeholder the runner fills in. The org column is refused however
-    the condition reads it, since the hunt picks the orgs.
+    So is the text of a placeholder the runner fills in.
 
     A database in ``lookup_databases`` carries no org's rows, so a rule may read one
     of its tables after IN: ``x IN db.t``, ``x IN (db.t)``, or
     ``x IN (SELECT <columns> FROM db.t [WHERE <condition>])`` (:func:`_lookup_refusal`).
+
+    The org column is refused however the condition reads it, since the hunt picks the orgs.
 
     Args:
         where: The rule's detection WHERE, as it will run.
