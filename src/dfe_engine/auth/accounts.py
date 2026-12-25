@@ -25,16 +25,18 @@ Usage::
 """
 
 import builtins
+import fcntl
 import hashlib
 import os
 import secrets
 import tempfile
 import uuid
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 import bcrypt
 from pydantic import BaseModel, Field
@@ -335,7 +337,7 @@ class AccountStore:
                 return twin
         # case_twin reports only another case, so the exact name is looked up in both directories.
         name = self._path(username).name
-        if ((self._dir / name).exists()) or ((self._links / name).exists()):
+        if _holds_account(self._dir / name) or _holds_account(self._links / name):
             return username
         return None
 
@@ -398,11 +400,14 @@ class AccountStore:
         """
         return builtins.list(self.scan())
 
-    def scan(self) -> Iterator[Account]:
+    def scan(self, *, skip_unreadable: bool = False) -> Iterator[Account]:
         """Yield accounts one file at a time, so a caller that stops early reads no more.
 
         A file deleted between the directory listing and its read (a soft-delete
-        renames the account) is skipped, not raised.
+        renames the account) is skipped, not raised, and so is an empty one.
+
+        Args:
+            skip_unreadable: Log and skip a file that doesn't load, instead of raising.
 
         Yields:
             Each stored Account, ordered by filename.
@@ -410,9 +415,19 @@ class AccountStore:
         paths = [*self._dir.glob("*.yaml"), *self._links.glob("*.yaml")]
         for path in sorted(paths, key=_file_name):
             try:
-                yield self._read(path)
+                account = self._read(path)
             except FileNotFoundError:
                 continue
+            except Exception as exc:
+                if not skip_unreadable:
+                    raise
+                logger.warning(
+                    "Skipped an account file that does not load",
+                    file=path.name,
+                    error=type(exc).__name__,
+                )
+                continue
+            yield account
 
     def update(self, username: str, *, allow_protected: bool = False, **fields: object) -> Account:
         """Update mutable fields on an existing account.
@@ -606,7 +621,7 @@ class AccountStore:
         name = self._path(username).name
         for directory in (self._dir, self._links):
             path = directory / name
-            if not (path.exists()):
+            if not _holds_account(path):
                 continue
             # A case-blind filesystem opens bob.yaml for Bob, so the entry's own name must match.
             if self._ignores_case and name not in os.listdir(directory):
@@ -619,9 +634,14 @@ class AccountStore:
 
         The username is derived from the filename stem -- it is not stored
         inside the YAML body. Parses are reused while the file is unchanged
-        (:func:`yaml_load_cached`), so scanning N accounts costs N stats, not N parses.
+        (:func:`yaml_load_cached`), so scanning N accounts costs N reads, not N parses.
+
+        Raises:
+            FileNotFoundError: There is no file, or it holds nothing.
         """
-        data: dict = yaml_load_cached(path)
+        data: dict | None = yaml_load_cached(path)
+        if data is None:
+            raise FileNotFoundError(path)
         data["username"] = path.stem
         return Account.model_validate(data)
 
@@ -635,26 +655,28 @@ class AccountStore:
             path.unlink(missing_ok=True)
 
     def _write_new(self, path: Path, account: Account) -> None:
-        """Persist a new Account to *path*, which the filesystem refuses if any file holds it.
+        """Persist a new Account to *path*, unless a file there already holds one.
 
-        Exclusive-create mode makes the existence check and the create one step, so of
-        two replicas creating one account at once exactly one succeeds.
+        The lock makes the check and the write one step, so of two replicas creating
+        one account at once exactly one succeeds. An empty file is what a create that
+        never finished leaves, so this one takes it over.
 
         Raises:
             FileExistsError: A file already holds *path*. It is left untouched.
         """
         text = yaml_dump_string(account.model_dump(exclude={"username"}), target=str(path))
         path.parent.mkdir(parents=True, exist_ok=True)
-        f = open(path, "x", encoding="utf-8", newline="\n")
-        try:
-            with f:
+        with _locked(path) as f:
+            if os.fstat(f.fileno()).st_size:
+                raise FileExistsError(path)
+            try:
                 f.write(text)
                 f.flush()
                 os.fsync(f.fileno())
-        except BaseException:
-            # A partial file would read as a broken account under this name.
-            path.unlink(missing_ok=True)
-            raise
+            except BaseException:
+                # A partial file would read as a broken account under this name.
+                path.unlink(missing_ok=True)
+                raise
 
 
 # Fields update() may change. username and password_hash are excluded (the
@@ -685,6 +707,26 @@ _UPDATABLE_FIELDS = (
 # ------------------------------------------------------------------
 # Module-level helpers
 # ------------------------------------------------------------------
+
+
+def _holds_account(path: Path) -> bool:
+    """Whether *path* is a file with something in it."""
+    try:
+        return path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+@contextmanager
+def _locked(path: Path) -> Generator[TextIO]:
+    """*path* open for append under an exclusive lock, made if it isn't there."""
+    while True:
+        with open(path, "a", encoding="utf-8", newline="\n") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            # The file may have been deleted or replaced while this waited for the lock.
+            if os.fstat(f.fileno()).st_nlink:
+                yield f
+                return
 
 
 def _file_name(path: Path) -> str:

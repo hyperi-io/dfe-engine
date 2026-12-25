@@ -137,7 +137,7 @@ A person's first sign-in joins the account with their verified email ([Linked si
 - `emails` gives the account its primary address, else the `work` one. An address that isn't valid, or is in a special-use domain such as `.local`, is left out and logged.
 - `password` is kept on a create at 12 characters or more. A shorter one, such as the placeholder Okta sends, isn't stored, and the engine log and the audit event name the account. A `PUT` or `PATCH` never changes a password.
 
-A `PUT` clears an `emails` or `externalId` it leaves out. A `PATCH` stores `active`, `userName`, `externalId` and `emails`, and answers `200` to any other attribute without storing it. SCIM can't change the `userName` or email of the local admin or break-glass account. It leaves the email of an account another provider owns as it is.
+A `PUT` clears an `emails` or `externalId` it leaves out. A `PATCH` stores `active`, `userName`, `externalId` and `emails`, and answers `200` to any other attribute without storing it. Either one that turns a person off does so even where the engine can't use the rest of its body. SCIM can't change the `userName` or email of the local admin or break-glass account. It leaves the email of an account another provider owns as it is.
 
 **After upgrading an engine that already had a connector,** restart provisioning at the IdP once, so it sends every address again. An account has no email from SCIM until then.
 

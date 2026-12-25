@@ -166,13 +166,12 @@ def other_usable_admin_exists(
     The floor for deleting, deactivating or demoting an admin: someone other
     than the recovery credential can still run the deployment. The bootstrap
     admin counts while it can sign in, since until it is retired it is a normal
-    sign-in path.
+    sign-in path. An account whose file doesn't load can't sign in, so it never counts.
     """
     if account_store is None or group_store is None:
         return False
-    return _admin_remains(
-        account_store.scan(), group_store.list(), bindings=bindings, excluding=excluding
-    )
+    accounts = account_store.scan(skip_unreadable=True)
+    return _admin_remains(accounts, group_store.list(), bindings=bindings, excluding=excluding)
 
 
 def locks_out_last_admin(

@@ -9,6 +9,7 @@
 import pytest
 from pydantic import ValidationError
 
+from dfe_engine.auth.identity_links import trusted_email
 from dfe_engine.auth.oidc.models import GroupInfo, GroupResolutionConfig, OIDCProvider
 from dfe_engine.auth.oidc.registry import OIDCProviderRegistry
 
@@ -51,6 +52,25 @@ class TestOIDCProviderDefaults:
     def test_a_stored_provider_loads_its_trusted_domains_folded(self):
         provider = OIDCProvider.model_validate({"trusted_email_domains": ["Corp.COM ", "corp.com"]})
         assert provider.trusted_email_domains == ["corp.com"]
+
+    @pytest.mark.parametrize(
+        ("stored", "domain", "trusted"),
+        [
+            ("Corp.COM", "corp.com", True),
+            ("corp.com", "CORP.Com", True),
+            ("corp.com", "sub.corp.com", False),
+            ("strasse.example", "stra\u00dfe.example", False),
+            ("stra\u00dfe.example", "strasse.example", False),
+            ("kim.example", "\u212aim.example", False),
+            ("\u212aim.example", "kim.example", False),
+        ],
+    )
+    def test_trusted_domains_compare_with_ascii_case_folding(self, stored, domain, trusted):
+        domains = OIDCProvider.model_validate(
+            {"trusted_email_domains": [stored]}
+        ).trusted_email_domains
+        email = f"jane@{domain}"
+        assert trusted_email(email=email, email_verified=True, trusted_domains=domains) is trusted
 
 
 GOOGLE_SCOPES = (

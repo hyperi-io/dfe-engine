@@ -20,6 +20,7 @@ from dfe_engine.auth.accounts import (
     AccountStore,
     discard_created,
 )
+from dfe_engine.yaml_utils import YAMLError
 from tests.support.present import present
 
 # ---------------------------------------------------------------------------
@@ -300,6 +301,35 @@ def test_the_stores_annotations_can_be_read():
 # ---------------------------------------------------------------------------
 # AccountStore.list
 # ---------------------------------------------------------------------------
+
+
+def test_one_of_many_creates_takes_over_an_empty_file(store, monkeypatch):
+    monkeypatch.setattr(accounts_module, "BCRYPT_ROUNDS", 4)
+    path = store._dir / "alice.yaml"
+    path.touch()
+    start = threading.Barrier(8)
+
+    def create(number: int) -> str:
+        start.wait(timeout=10)
+        try:
+            return store.create("alice", "password123", name=str(number)).name
+        except AccountExistsError:
+            return ""
+
+    with ThreadPoolExecutor(8) as pool:
+        made = [name for name in pool.map(create, range(8)) if name]
+
+    assert made == [present(store.get("alice")).name]
+
+
+@pytest.mark.parametrize("content", ["{not: [yaml", "- a list\n", "enabled: maybe\n"])
+def test_scan_skips_an_unreadable_file_only_when_asked(store, content):
+    store.create("alice", "password123")
+    (store._dir / "aaa.yaml").write_text(content)
+
+    assert [a.username for a in store.scan(skip_unreadable=True)] == ["alice"]
+    with pytest.raises((ValueError, TypeError, YAMLError)):
+        store.list()
 
 
 class TestList:

@@ -28,6 +28,7 @@ from dfe_engine.auth.breakglass import USERNAME as BREAKGLASS
 from dfe_engine.auth.groups import Group
 from dfe_engine.auth.scim_mapping import (
     account_to_scim_user,
+    asks_only_to_disable,
     group_to_scim_group,
     scim_group_to_group_fields,
     scim_user_to_account_fields,
@@ -94,6 +95,42 @@ class TestMapperRoundTrips:
         assert fields["members"] == ["alice", "bob"]
         assert fields["source_id"] == "g-7"
         assert fields["source_provider"] == "scim"
+
+
+_OFF = {"op": "Replace", "path": "active", "value": "False"}
+_ON = {"op": "Replace", "path": "active", "value": True}
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ({"Operations": [_OFF]}, True),
+        ({"Operations": [None, 3, _OFF]}, True),
+        ({"operations": [{"OP": "add", "Path": f"{USER_SCHEMA}:active", "Value": False}]}, True),
+        ({"Operations": [{"op": "replace", "value": {"active": False, "name": "x"}}]}, True),
+        ({"active": False, "Active": "False"}, True),
+        ({"Operations": [_OFF, _ON]}, False),
+        ({"Operations": [_ON, _OFF]}, False),
+        ({"Operations": [_OFF, {"op": "replace", "value": [{"active": True}]}]}, False),
+        ({"Operations": [_OFF, {"op": "replace", "path": "active.value", "value": True}]}, False),
+        ({"active": False, USER_SCHEMA: {"active": True}}, False),
+        ({"Operations": [{**_OFF, "op": "Remove"}]}, False),
+        ({"Operations": [{**_OFF, "value": 0}]}, False),
+        ({"Operations": [{**_OFF, "path": "activeSince"}]}, False),
+        ({"Operations": [{**_OFF, "path": 'emails[type eq "work"].active'}]}, False),
+        ({"Operations": [{**_OFF, "path": "name", "value": {"active": False}}]}, False),
+        ({"Operations": "x", "active": False}, False),
+        ({"active": [True, False]}, False),
+        ({"active": False, "Active": True}, False),
+        ({"name": {"active": False}}, False),
+        ({"userName": "x"}, False),
+        ([_OFF], False),
+        ("active", False),
+        (None, False),
+    ],
+)
+def test_asks_only_to_disable(body: object, expected: bool):
+    assert asks_only_to_disable(body) is expected
 
 
 def _patch_leaver(client, headers, *operations: dict):
@@ -298,6 +335,20 @@ class TestScimUsers:
         assert retried.status_code == 201, retried.text
         account = healthy.get("scim-fault")
         assert (account.external_id, account.source_provider) == ("okta-7", "scim")
+
+    def test_an_empty_account_file_is_no_account(self, app, client, admin_headers):
+        store = app.state.account_store
+        (store._dir / "once.yaml").touch()
+        body = {"schemas": [USER_SCHEMA], "userName": "once"}
+
+        def send(method: str, path: str, json: object = None) -> int:
+            return client.request(
+                method, f"{BASE}/{path}", json=json, headers=admin_headers
+            ).status_code
+
+        assert [send("GET", "Users"), send("GET", "Users/once")] == [200, 404]
+        assert [send("POST", "Users", body), send("POST", "Users", body)] == [201, 409]
+        assert store.get("once").scim_user_name == "once"
 
     @pytest.mark.parametrize("active", [True, False])
     def test_a_create_is_one_write(self, app, client, admin_headers, active):
@@ -656,12 +707,89 @@ class TestScimUsers:
         assert resp.status_code == 400, resp.text
         assert store.get("leaver").enabled is False
 
-    def test_one_bad_operation_applies_none_of_them(self, app, client, admin_headers):
-        disable = {"path": "active", "value": False}
-        for bad in ({"path": "active", "value": "no"}, {"value": False}, {"path": "active.x"}):
-            resp = _patch_leaver(client, admin_headers, disable, bad)
-            assert resp.status_code == 400, resp.text
-            assert app.state.account_store.get("leaver").enabled is True
+    @pytest.mark.parametrize(
+        ("method", "rejected"),
+        [
+            ("PATCH", {"path": "active", "value": "no"}),
+            ("PATCH", {"path": "active", "value": 0}),
+            ("PATCH", {"op": "remove", "path": "active"}),
+            ("PATCH", {"path": "active.x"}),
+            ("PATCH", {"path": "activeSince", "value": "x"}),
+            ("PATCH", {"value": {"activeDirectoryId": "x"}}),
+            ("PATCH", {"value": False}),
+            ("PATCH", {"value": "x"}),
+            ("PATCH", {"op": "remove"}),
+            ("PATCH", {"op": "remove", "path": 'emails[value eq "o@x.com"]'}),
+            ("PUT", {"activeSince": "x"}),
+            ("PUT", {"emails": ["x"]}),
+            ("PUT", {"emails": [{"value": 1}]}),
+            ("PUT", {"phoneNumbers": "x"}),
+            ("PUT", {"schemas": "x"}),
+        ],
+    )
+    def test_a_rejected_body_still_disables(
+        self, app, client, admin_headers, audit_events, method, rejected
+    ):
+        store = app.state.account_store
+        before = self._mailed(app)
+
+        def send(active: bool, *, last: bool = False):
+            body = {"schemas": [USER_SCHEMA], "userName": "x", "active": active, **rejected}
+            if method == "PATCH":
+                operations = [{"op": "replace", "path": "active", "value": active}]
+                operations.insert(0 if last else 1, {"op": "replace", **rejected})
+                body = {"schemas": [PATCH_SCHEMA], "Operations": operations}
+            return client.request(method, f"{BASE}/Users/leaver", json=body, headers=admin_headers)
+
+        for last in (False, True):
+            refused = send(True, last=last)
+            assert refused.status_code == 400, refused.text
+            assert store.get("leaver") == before
+
+            resp = send(False, last=last)
+            assert (resp.status_code, resp.json()["active"]) == (200, False), resp.text
+            after = store.get("leaver")
+            changed = {"enabled", "disabled_at", "updated_at"}
+            changed |= {"session_epoch", "session_generation"}
+            assert after.enabled is False
+            assert after.model_dump(exclude=changed) == before.model_dump(exclude=changed)
+            store.put(before)
+        changes = [e["details"] for e in audit_events if e["event"] == "auth.account.updated"]
+        assert changes == [{"via": "scim", "fields": ["enabled"], "enabled": False}] * 2
+
+    @pytest.mark.parametrize("username", ["admin", "breakglass"])
+    def test_a_rejected_body_never_disables_a_recovery_account(
+        self, app, client, admin_headers, username
+    ):
+        store = app.state.account_store
+        if store.get(username) is None:
+            store.create(username, "p" * 14)
+        body = {"schemas": [USER_SCHEMA], "active": False, "emails": "x"}
+        resp = client.put(f"{BASE}/Users/{username}", json=body, headers=admin_headers)
+        assert resp.status_code == 403, resp.text
+        assert store.get(username).enabled is True
+
+    @pytest.mark.parametrize("form", ["put", "patch-path"])
+    @pytest.mark.parametrize("file", ["aaa.yaml", "zzz.yaml"])
+    @pytest.mark.parametrize("content", ["{not: [yaml", "enabled: maybe\n", "- a list\n"])
+    def test_an_admin_is_disabled_beside_an_account_file_that_does_not_load(
+        self, app, client, admin_headers, form, file, content
+    ):
+        store = app.state.account_store
+        store.create("leaver", "p" * 14)
+        app.state.group_store.add_member("dfe-admins", "leaver")
+        (store._dir / file).write_text(content)
+
+        client.request(
+            "PUT" if form == "put" else "PATCH",
+            f"{BASE}/Users/leaver",
+            json={"schemas": [USER_SCHEMA], "userName": "leaver", "active": False}
+            if form == "put"
+            else {"schemas": [PATCH_SCHEMA], "Operations": [_OFF]},
+            headers=admin_headers,
+        )
+
+        assert store.get("leaver").enabled is False
 
     @pytest.mark.parametrize("form", ["create", "put", "patch-value"])
     @pytest.mark.parametrize(

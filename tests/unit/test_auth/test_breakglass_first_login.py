@@ -724,6 +724,9 @@ class TestAnotherAdminExists:
         store.update("admin", enabled=False, allow_protected=True)
         store.update("breakglass", enabled=False, allow_protected=True)
         alice = store.get("alice")
+        # An admin whose file does not load can't sign in, so it never counts.
+        groups.add_member("dfe-admins", "aaa")
+        (store._dir / "aaa.yaml").write_text("{not: [yaml")
 
         assert admin_retirement.locks_out_last_admin(
             alice, store, groups, bindings={}, enabled=False

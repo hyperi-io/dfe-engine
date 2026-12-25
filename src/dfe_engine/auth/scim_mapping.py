@@ -31,6 +31,7 @@ SCIM face so downstream tooling can tell IdP-owned records apart.
 """
 
 import re
+from collections.abc import Iterable, Iterator
 from datetime import datetime
 from typing import TypedDict
 
@@ -112,6 +113,52 @@ def active_flag(value: object) -> bool:
     if isinstance(value, str) and value.lower() in _ACTIVE_WORDS:
         return _ACTIVE_WORDS[value.lower()]
     raise ValueError("active must be true or false")
+
+
+def _states(values: Iterable[object]) -> set[bool]:
+    """The states *values* read as, leaving out each that :func:`active_flag` refuses."""
+    found = set()
+    for value in values:
+        try:
+            found.add(active_flag(value))
+        except ValueError:
+            continue
+    return found
+
+
+def _sent_values(body: dict) -> Iterator[tuple[str, object]]:
+    """Each attribute name or path a User or PatchOp *body* sets, with its value as sent."""
+    operations = next((v for k, v in body.items() if k.lower() == "operations"), None)
+    if operations is None:
+        yield from body.items()
+    for operation in operations if isinstance(operations, list) else []:
+        fields = {k.lower(): v for k, v in operation.items()} if isinstance(operation, dict) else {}
+        if str(fields.get("op")).lower() not in ("add", "replace"):
+            continue
+        path, value = str(fields.get("path") or ""), fields.get("value")
+        if isinstance(value, dict) and (not path.strip() or names_user_schema(path)):
+            yield from value.items()
+        else:
+            yield path, value
+
+
+def asks_only_to_disable(body: object) -> bool:
+    """Whether a User or PatchOp *body*, read as sent, gives ``active`` as false and nowhere as true.
+
+    It reads a body the parser refuses, so a person can be disabled by one.
+    """
+    clear: set[bool] = set()
+    unclear: set[bool] = set()
+    for name, value in _sent_values(body) if isinstance(body, dict) else ():
+        values = value if isinstance(value, list) else [value]
+        if names_active(name):
+            clear |= _states(values)
+        elif may_mean_active(name) or not name.strip() or names_user_schema(name):
+            nested = [
+                v for i in values if isinstance(i, dict) for k, v in i.items() if names_active(k)
+            ]
+            unclear |= _states([*values, *nested])
+    return clear == {False} and True not in unclear
 
 
 def take_emails(body: object) -> object:
