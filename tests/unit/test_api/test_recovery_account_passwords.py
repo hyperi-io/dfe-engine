@@ -19,6 +19,7 @@ whoever copies the fixture next.
 
 import contextlib
 import secrets
+import time
 from collections.abc import Generator
 from pathlib import Path
 from typing import Literal
@@ -33,6 +34,7 @@ from dfe_engine.api.deps import _registries
 from dfe_engine.auth import account_durability, breakglass
 from dfe_engine.auth.accounts import hash_password, matches_digest
 from dfe_engine.gitcrud.forge import PullRequest
+from dfe_engine.gitops.repo import GitopsRemoteError, GitopsRepo
 from dfe_engine.secrets import build_secrets
 from dfe_engine.settings import (
     APISettings,
@@ -318,16 +320,31 @@ _RESTARTS = {
     "signed-out-everywhere": (["change", "sign-out"], _FIRST),
     "changed-twice": (["change", "change"], _SECOND),
     "merged": (["change", "merge-1"], _FIRST),
+    "merged-and-signed-out-everywhere": (["change", "merge-1", "sign-out"], _FIRST),
     "changed-again-after-the-merge": (["change", "merge-1", "change"], _SECOND),
     "the-first-of-two-merged": (["change", "change", "merge-1"], _SECOND),
-    "hand-edit": (["change", "hand-edit"], _HAND),
-    "hand-edit-after-two-changes": (["change", "change", "hand-edit"], _HAND),
-    "put-back-by-hand-once-merged": (["change", "merge-1", "restart", "merge-0"], None),
+    "closed": (["change", "close"], None),
+    "closed-after-a-restart": (["change", "restart", "close"], None),
+    "the-first-of-two-merged-and-the-second-closed": (
+        ["change", "change", "merge-1", "close"],
+        _FIRST,
+    ),
+    "rolled-back": (["change", "merge-1", "merge-0"], None),
+    "rolled-back-after-a-restart": (["change", "merge-1", "restart", "merge-0"], None),
+    "rolled-back-while-a-second-waits": (["change", "merge-1", "change", "merge-0"], None),
+    "the-first-of-two-rolled-back": (["change", "change", "merge-1", "merge-0"], None),
+    "changed-after-a-roll-back": (
+        ["change", "merge-1", "merge-0", "restart", "change"],
+        _SECOND,
+    ),
+    "hand-edit-while-it-waits": (["change", "hand-edit"], _FIRST),
+    "hand-edit-once-closed": (["change", "hand-edit", "close"], _HAND),
+    "hand-edit-once-merged": (["change", "merge-1", "hand-edit"], _HAND),
 }
 
 
 class TestAReviewDeploymentRestarts:
-    """A changed password stays changed, whether or not its review has merged."""
+    """A changed password holds while its review is open, and main's does from then on."""
 
     @staticmethod
     def _repo_copy(app: FastAPI, username: str) -> dict:
@@ -345,6 +362,14 @@ class TestAReviewDeploymentRestarts:
             gc.set_key(breakglass.CLASS, breakglass.NAME, key, digest, "operator")
         else:
             gc.put(account_durability.ACCOUNTS_CLASS, username, doc, "operator", "rbac: merge")
+
+    @staticmethod
+    def _close(app: FastAPI) -> None:
+        """Delete every review branch, merged or not."""
+        with Repo(str(app.state.gitcrud.repo_path)) as repo:
+            for ref in repo.get_refs():
+                if ref.startswith(b"refs/heads/dfe/"):
+                    del repo.refs[ref]
 
     @pytest.mark.parametrize("username", ["admin", "breakglass"])
     @pytest.mark.parametrize("case", _RESTARTS)
@@ -372,6 +397,8 @@ class TestAReviewDeploymentRestarts:
                     elif step == "hand-edit":
                         edited = {"password_hash": hash_password(_HAND, rounds=4)}
                         self._to_main(app, username, {**copies[-1], **edited})
+                    elif step == "close":
+                        self._close(app)
                     else:
                         self._to_main(app, username, copies[int(step.removeprefix("merge-"))])
 
@@ -404,47 +431,67 @@ class TestAReviewDeploymentRestarts:
             )
 
     @pytest.mark.parametrize("username", ["admin", "breakglass"])
-    def test_what_it_replaced_stays_in_the_live_store(self, tmp_path, username, audit_events):
+    def test_turning_gitops_on_over_a_store_in_use(self, tmp_path, username):
+        with _booted(_settings(tmp_path, gitops=False, env=PROD)):
+            pass
         settings = _settings(tmp_path, gitops=True, env=PROD)
         with _booted(settings) as (app, client):
             app.state.forge = _RecordingForge()
             headers = _alice(app, settings)
-            sent = [str(_reset(client, headers, username, new)) for new in (_FIRST, _SECOND)]
-            store = app.state.account_store
-            for path in (
-                f"{_ACCOUNTS}/{username}",
-                f"{_ACCOUNTS}/{username}/git-status",
-                _ACCOUNTS,
-                "/api/v1/auth/setup-status",
-                f"/api/v1/scim/v2/Users/{username}",
-            ):
-                answer = client.get(path, headers=headers)
-                assert answer.status_code == 200, answer.text
-                sent.append(answer.text)
-            repo = Repo(str(tmp_path / "deploy"))
-            blobs = b"".join(repo[sha].as_raw_string() for sha in repo.object_store)
-
-            replaced = store.get(username).replaced_hashes
-            assert len(replaced) == 2
-            sent += [str(audit_events), repr(store.get(username)), blobs.decode(errors="replace")]
-            for text in sent:
-                assert not [digest for digest in [*replaced, "replaced_hashes"] if digest in text]
-
-    def test_any_other_account_main_holds_keeps_its_new_password_too(self, tmp_path):
-        settings = _settings(tmp_path, gitops=True)
+            _reset(client, headers, username, _FIRST)
+            first = self._repo_copy(app, username)
+            _reset(client, headers, username, _SECOND)
+            self._to_main(app, username, first)
         with _booted(settings) as (app, client):
-            headers = _alice(app, settings)
-            self._to_main(app, "alice", self._repo_copy(app, "alice"))
-            _reset(client, headers, "alice", _FIRST)
+            assert _logs_in(client, username, _SECOND)
+            self._close(app)
         with _booted(settings) as (_, client):
-            assert _logs_in(client, "alice", _FIRST)
-            assert not _logs_in(client, "alice", MINTED_USER)
+            assert _logs_in(client, username, _FIRST)
+            assert not _logs_in(client, username, _SECOND)
 
-    def test_a_change_that_lands_on_main_records_nothing(self, tmp_path):
-        settings = _settings(tmp_path, gitops=True)
+    @pytest.mark.parametrize("username", ["admin", "breakglass"])
+    @pytest.mark.parametrize(
+        ("steps", "settled"),
+        [([], _FIRST), (["close"], None), (["close", "change"], _SECOND)],
+        ids=["open", "closed", "closed-and-changed-again"],
+    )
+    def test_a_start_that_cannot_read_the_reviews(
+        self, tmp_path, monkeypatch, audit_events, username, steps, settled
+    ):
+        """The live password holds, and settles without a restart once they can be read."""
+        settings = _settings(tmp_path, gitops=True, env=PROD)
+        settings.gitops.converge_interval_seconds = 0.1
         with _booted(settings) as (app, client):
-            _reset(client, _alice(app, settings), "admin", _FIRST)
-            assert app.state.account_store.get("admin").replaced_hashes == []
+            app.state.forge = _RecordingForge()
+            _reset(client, _alice(app, settings), username, _FIRST)
+
+        def unreadable(*args, **kwargs):
+            raise GitopsRemoteError("no route to the forge")
+
+        with monkeypatch.context() as away:
+            away.setattr(GitopsRepo, "review_branch_files", unreadable)
+            with _booted(settings) as (app, client):
+                app.state.forge = _RecordingForge()
+                store = app.state.account_store
+                assert _logs_in(client, username, _FIRST)
+                if "close" in steps:
+                    self._close(app)
+                if "change" in steps:
+                    _reset(client, _alice(app, settings), username, _SECOND)
+                time.sleep(0.5)
+                (warned,) = [e for e in audit_events if e.get("error") == "no route to the forge"]
+                assert (warned["account"], list(store.unsettled)) == (username, [username])
+
+                away.undo()
+                deadline = time.monotonic() + 20
+                while store.unsettled and time.monotonic() < deadline:
+                    time.sleep(0.05)
+
+                shipped = MINTED_ADMIN if username == "admin" else MINTED_BREAKGLASS
+                works = [
+                    p for p in (shipped, _FIRST, _SECOND) if store.verify_password(username, p)
+                ]
+                assert (store.unsettled, works) == ({}, [settled or shipped])
 
 
 # -- admin: its first password comes from the deployment ------

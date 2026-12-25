@@ -322,18 +322,6 @@ def test_one_of_many_creates_takes_over_an_empty_file(store, monkeypatch):
     assert made == [present(store.get("alice")).name]
 
 
-def test_replaced_hashes_are_bounded_and_keep_the_deploy_repos(store):
-    in_repo = store.create("alice", "password-first").password_hash
-    live = [in_repo]
-    for number in range(30):
-        store.reset_password("alice", f"password-{number}", repo_hash=in_repo)
-        live.append(present(store.get("alice")).password_hash)
-
-    alice = present(store.get("alice"))
-    assert len(alice.replaced_hashes) == 20
-    assert [h for h in live if alice.has_replaced(h)] == [in_repo, *live[-20:-1]]
-
-
 @pytest.mark.parametrize("content", ["{not: [yaml", "- a list\n", "enabled: maybe\n"])
 def test_scan_skips_an_unreadable_file_only_when_asked(store, content):
     store.create("alice", "password123")

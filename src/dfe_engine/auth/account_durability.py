@@ -40,6 +40,12 @@ from scalo.logger import logger
 
 from dfe_engine.auth import breakglass
 from dfe_engine.auth.accounts import Account, later_session_end
+from dfe_engine.auth.password_reviews import (
+    PasswordFile,
+    keeps_live_password,
+    review_branches,
+    waiting_branch,
+)
 from dfe_engine.gitcrud.auto_merge import resolve_state
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
 from dfe_engine.gitcrud.engine import ConcurrencyConflictError, ResourceNotFoundError
@@ -51,7 +57,7 @@ from dfe_engine.gitcrud.routing import (
     route_write,
 )
 from dfe_engine.gitops.repo import GitopsRemoteError
-from dfe_engine.yaml_utils import YAMLError, yaml_load_string
+from dfe_engine.yaml_utils import yaml_load_string
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -75,13 +81,8 @@ _SESSION_STATE = (
     "blocked",
     "blocked_at",
 )
-# What a live account keeps while the deploy repo holds a password hash it replaced.
-_PASSWORD_STATE = (
-    "password_hash",
-    "password_change_required",
-    "seeded_password_hash",
-    "replaced_hashes",
-)
+# The fields one copy of an account takes from another along with its password.
+_PASSWORD_STATE = ("password_hash", "password_change_required", "seeded_password_hash")
 # One read-and-write, then one more when another write lands between the two.
 _SESSION_END_ATTEMPTS = 2
 
@@ -400,29 +401,27 @@ def _open_review(
 ) -> AccountGitPending | None:
     """The unmerged review branch that carries *password_hash* for *username*, if any.
 
-    Both branch slug shapes (``dfe/governance/<user>/..`` and
-    ``dfe/governance/account-<user>/..``) match, because the branch is found by the
-    account file it changes, not by its name. With a *forge* the operator merges a PR
-    this layer cannot look up, so only the branch is named. Without one it also gets
-    the merge command. None when no branch holds the hash or the forge cannot be read.
+    With a *forge* the operator merges a PR this layer cannot look up, so only the
+    branch is named. Without one it also gets the merge command. None when no branch
+    holds the hash or the forge cannot be read.
     """
-    cls = gc.resource_class(ACCOUNTS_CLASS)
-    file_name = f"{username}{cls.suffix}"
     try:
-        changes = gc.repo.review_branch_files(cls.directory, bound="read", fetch=fetch)
+        branches = review_branches(gc, _password_file(username), password_hash, fetch=fetch)
     except GitopsRemoteError as exc:
         logger.warning("Review branches not read for the account", account=username, error=str(exc))
         return None
-    branch = None
-    for change in changes:
-        if change.name == file_name:
-            doc = yaml_load_string(change.content) or {}
-            if doc.get("password_hash") == password_hash:
-                branch = change.branch
-    if branch is None:
+    if not branches:
         return None
+    *_, branch = branches
     command = None if forge is not None else _cli_merge_command(gc, branch)
     return AccountGitPending(branch=branch, command=command)
+
+
+def _password_file(username: str) -> PasswordFile:
+    """Where the deploy repo keeps *username*'s password."""
+    if username == breakglass.USERNAME:
+        return breakglass.PASSWORD_FILE
+    return PasswordFile(ACCOUNTS_CLASS, username)
 
 
 def _account_rel(gc: GitCrud, username: str) -> str:
@@ -503,19 +502,6 @@ def breakglass_state(
     )
 
 
-def repo_password_hash(gc: GitCrud | None, username: str) -> str:
-    """The password hash the deploy repo's main holds for *username*, empty when it has none."""
-    if gc is None:
-        return ""
-    if username == breakglass.USERNAME:
-        return breakglass.stored_hash(gc)
-    try:
-        value = gc.get(ACCOUNTS_CLASS, username).get("password_hash")
-    except ResourceNotFoundError, YAMLError:
-        return ""
-    return value if isinstance(value, str) else ""
-
-
 # -- Boot hydration -------------------------------------------
 
 
@@ -534,8 +520,8 @@ def hydrate_from_deploy_repo(
     An account the live store still holds keeps the later of the two session ends
     (:func:`~dfe_engine.auth.accounts.later_session_end`), so a token it refused is
     not let back in, and that later end is committed back to the deploy repo. It also
-    keeps its password while the deploy repo holds one it replaced, as it does until the
-    review of a password change merges. Any other hash there wins and clears the record.
+    keeps its password while a review of that password is open
+    (:func:`~dfe_engine.auth.password_reviews.keeps_live_password`).
     """
     if gc is None:
         return 0
@@ -546,11 +532,15 @@ def hydrate_from_deploy_repo(
             doc = gc.get(ACCOUNTS_CLASS, name)
         except ResourceNotFoundError:
             continue
-        durable = Account.model_validate({**doc, "username": name, "replaced_hashes": []})
+        durable = Account.model_validate({**doc, "username": name})
         live = account_store.get(name)
         account = durable if live is None else later_session_end(durable, live)
         sessions_ended = account != durable
-        if live is not None and live.has_replaced(durable.password_hash):
+        if (
+            live is not None
+            and live.password_hash != durable.password_hash
+            and keeps_live_password(gc, _password_file(name), live, account_store)
+        ):
             account = account.model_copy(update={f: getattr(live, f) for f in _PASSWORD_STATE})
         # The deploy repo is the durable authority, so it may hold a retired admin
         # the protected-name floor would otherwise refuse to write back disabled.
@@ -559,6 +549,47 @@ def hydrate_from_deploy_repo(
             publish_session_end(gc, account, actor="dfe-engine")
         restored += 1
     return restored
+
+
+def settle_kept_passwords(gc: GitCrud, account_store: AccountStore) -> None:
+    """Settle each password a start kept because the deploy repo's reviews couldn't be read.
+
+    An account with no open review takes main's password, as it would have at the start.
+    One whose password has changed since is left as it is.
+    """
+    for username, kept in list(account_store.unsettled.items()):
+        try:
+            _settle_password(gc, account_store, username, kept)
+        except GitopsRemoteError:
+            return
+        except Exception as exc:
+            logger.error(
+                "A kept password waits for the next start to settle",
+                account=username,
+                error=type(exc).__name__,
+            )
+        account_store.unsettled.pop(username, None)
+
+
+def _settle_password(gc: GitCrud, account_store: AccountStore, username: str, kept: str) -> None:
+    """Give *username* main's password, unless a review of the *kept* one is open."""
+    file = _password_file(username)
+    waiting = waiting_branch(gc, file, kept)
+    try:
+        in_repo = file.fields(gc.get(file.rbac_class, file.name))
+    except ResourceNotFoundError:
+        return
+    live = account_store.get(username)
+    if waiting or live is None or live.password_hash != kept:
+        return
+    if in_repo.get("password_hash") in (None, "", kept):
+        return
+    update = {field: in_repo[field] for field in _PASSWORD_STATE if field in in_repo}
+    account_store.put(live.model_copy(update=update), allow_protected=True)
+    logger.warning(
+        "Took an account's password from the deploy repo: no review of the live one is open",
+        account=username,
+    )
 
 
 def publish_session_end(gc: GitCrud | None, account: Account, *, actor: str) -> None:

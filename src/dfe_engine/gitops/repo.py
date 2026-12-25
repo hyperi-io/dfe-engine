@@ -31,7 +31,7 @@ import sys
 import threading
 import time
 import zlib
-from collections.abc import Callable, Generator, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -293,6 +293,8 @@ class ReviewBranchFile:
     """The message of the branch's last commit that is no merge, which names who made it."""
     committed_at: int = field(default=0, compare=False)
     """When that commit was made, in seconds since the epoch."""
+    base: str | None = field(default=None, compare=False)
+    """The commit id of that merge base, None when the branches share no history."""
 
 
 # Every review branch gitcrud opens is named under this (gitcrud/routing.pr_branch_name).
@@ -491,6 +493,7 @@ def _branch_changes(
                 base_content=None if prior is None else _text(repo[prior]),
                 message=commit.message.decode("utf-8", errors="replace"),
                 committed_at=commit.commit_time,
+                base=None if base is None else base.decode(),
             )
         )
     return changed
@@ -741,6 +744,36 @@ class GitopsRepo:
                     unmerged(_branch_name(ref))
                 found += _branch_changes(repo, ref, head, tracked, held, directory, holds)
         return found
+
+    def tracked_history(self, rel: str, *, since: str | None = None) -> Iterator[tuple[str, bool]]:
+        """Each content this clone's tracked branch has had at ``rel``, newest first.
+
+        Only the branch's own line of commits is read, never those a merge brought in.
+
+        Args:
+            rel: The repo-relative file.
+            since: A commit id on that line. None is before all of it.
+
+        Yields:
+            The content, empty for no file, and whether it was written after ``since``.
+        """
+        from dulwich.repo import Repo
+
+        directory, _, name = rel.rpartition("/")
+        with Repo(str(self._path)) as repo:
+            commit_id = repo.get_refs().get(b"HEAD")
+            newer: tuple[bytes | None, bool] | None = None
+            after = True
+            while commit_id is not None and commit_id in repo:
+                after = after and commit_id.decode() != since
+                blob = _directory_blobs(repo, commit_id, directory).get(name.encode())
+                if newer is not None and newer[0] != blob:
+                    yield _text(repo[newer[0]]) if newer[0] else "", newer[1]
+                newer = blob, after
+                commit: Any = repo[commit_id]
+                commit_id = commit.parents[0] if commit.parents else None
+            if newer is not None:
+                yield _text(repo[newer[0]]) if newer[0] else "", newer[1]
 
     def _authed_url(self) -> str:
         """Embed HTTPS credentials in the remote URL whenever a token is set.

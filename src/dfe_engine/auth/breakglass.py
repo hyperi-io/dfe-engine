@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING
 from scalo.logger import logger
 
 from dfe_engine.auth.accounts import Account, hash_password
+from dfe_engine.auth.password_reviews import PasswordFile, keeps_live_password
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
 from dfe_engine.gitcrud.engine import ResourceNotFoundError
 
@@ -57,6 +58,7 @@ CLASS = "gov_settings"
 NAME = "auth"
 KEY_HASH = "breakglass.password_hash"
 KEY_ENABLED = "breakglass.enabled"
+PASSWORD_FILE = PasswordFile(CLASS, NAME, section="breakglass")
 
 
 def _settings_doc(crud: GitCrud) -> dict:
@@ -178,11 +180,12 @@ def seed(
         return ""
 
     account = account_store.get(USERNAME)
-    if account is not None and account.has_replaced(digest):
-        # The review of the live password has not merged, so main still holds the one before it.
+    if (
+        account is not None
+        and account.password_hash != digest
+        and keeps_live_password(crud, PASSWORD_FILE, account, account_store)
+    ):
         digest = account.password_hash
-    elif account is not None and account.replaced_hashes:
-        account = account_store.update(USERNAME, replaced_hashes=[])
     from dfe_engine.auth.bootstrap import seeded_account_email
 
     wanted = seeded_account_email(USERNAME, recovery_email)

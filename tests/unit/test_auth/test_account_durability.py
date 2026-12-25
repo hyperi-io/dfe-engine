@@ -20,7 +20,9 @@ from pathlib import Path
 import pytest
 from dulwich import porcelain
 from dulwich.objects import Commit
+from dulwich.refs import Ref
 from dulwich.repo import Repo
+from support.deploy_remote import seeded_remote
 
 from dfe_engine.auth import account_durability as ad
 from dfe_engine.auth import breakglass
@@ -477,6 +479,86 @@ def test_hydrate_writes_a_later_session_end_back_to_the_deploy_repo(tmp_path):
     ad.hydrate_from_deploy_repo(gc, rebuilt)
 
     assert present(rebuilt.get("admin")).session_marker() == ended.session_marker()
+
+
+# -- Hydration beside a review on the remote ------------------
+
+_REVIEW = "dfe/governance/account-admin/r1"
+
+
+def _merge_on(clone: Path, remote: Path, branch: str) -> None:
+    """Merge the review with a merge commit in another clone, and push main."""
+    who = b"t <t@t>"
+    porcelain.fetch(str(clone), str(remote))
+    head = present(porcelain.ls_remote(str(remote)).refs[Ref(f"refs/heads/{_REVIEW}".encode())])
+    porcelain.merge(str(clone), head, no_ff=True, author=who, committer=who)
+    porcelain.push(str(clone), str(remote), f"refs/heads/{branch}".encode())
+
+
+@pytest.mark.parametrize(
+    ("steps", "kept"),
+    [
+        ("nothing", True),
+        ("delete", False),
+        ("squash, delete", True),
+        ("squash, roll back", False),
+        ("squash, delete, roll back", False),
+        ("merge", True),
+        ("merge, roll back", False),
+        ("merge, delete, roll back", False),
+        ("change main", True),
+        ("change main, delete", False),
+        ("change main, roll back", False),
+        ("take the remote away", True),
+        ("delete, take the remote away", True),
+    ],
+)
+def test_hydrate_keeps_a_password_only_while_the_remote_has_its_review(tmp_path, steps, kept):
+    """This clone's own copy of the review branch is never deleted, and never counts."""
+    remote, branch = seeded_remote(tmp_path)
+
+    def clone(name: str) -> GitCrud:
+        path = str(tmp_path / name)
+        repo = GitopsRepo(local_path=path, repo_url=str(remote), branch=branch, push=True)
+        repo.ensure()
+        return GitCrud(repo)
+
+    def to_main(password_hash: str) -> None:
+        _publish_seed(other, _account(password_hash=password_hash))
+
+    engine, other = clone("engine"), clone("other")
+    to_main(_HASH_A)
+    live = _live(tmp_path, _account(password_hash=_HASH_B))
+    doc = _doc(_account(password_hash=_HASH_B))
+    engine.put(ad.ACCOUNTS_CLASS, "admin", doc, "admin", "rbac: change", branch=_REVIEW)
+    acts = {
+        "nothing": lambda: None,
+        "delete": lambda: porcelain.push(
+            str(other.repo_path), str(remote), f":refs/heads/{_REVIEW}".encode()
+        ),
+        "squash": lambda: to_main(_HASH_B),
+        "merge": lambda: _merge_on(other.repo_path, remote, branch),
+        "change main": lambda: to_main(_HASH_C),
+        "roll back": lambda: to_main(_HASH_A),
+        "take the remote away": lambda: remote.rename(tmp_path / "away.git"),
+    }
+    for step in steps.split(", "):
+        acts[step]()
+
+    ad.hydrate_from_deploy_repo(engine, live)
+
+    with Repo(str(engine.repo_path)) as repo:
+        assert f"refs/heads/{_REVIEW}".encode() in repo.get_refs()
+    assert (present(live.get("admin")).password_hash == _HASH_B) is kept
+    unread = "take the remote away" in steps
+    assert live.unsettled == ({"admin": _HASH_B} if unread else {})
+    ad.settle_kept_passwords(engine, live)
+    assert bool(live.unsettled) is unread
+    if unread:
+        (tmp_path / "away.git").rename(remote)
+        ad.settle_kept_passwords(engine, live)
+        settled = _HASH_A if "delete" in steps else _HASH_B
+        assert (present(live.get("admin")).password_hash, live.unsettled) == (settled, {})
 
 
 # -- A session end reaches the deploy repo --------------------

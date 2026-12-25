@@ -22,7 +22,7 @@ breakglass:
   enabled: true               # false locks the account out
 ```
 
-`DFE_ENGINE_AUTH_BREAKGLASS_PASSWORD` mints that hash on the first boot with none committed and is ignored afterwards. Gitops off means no hash and no break-glass account. Every attempt is audit-logged (`auth.breakglass.login`). With `enabled: false` the login answers `403 breakglass_disabled`, giving the setting and the file that turn the account back on.
+`DFE_ENGINE_AUTH_BREAKGLASS_PASSWORD` mints that hash on the first boot with none committed and is ignored afterwards. Clearing the hash on main brings that password back at the next start, so only `enabled: false` turns the account off. Gitops off means no hash and no break-glass account. Every attempt is audit-logged (`auth.breakglass.login`). With `enabled: false` the login answers `403 breakglass_disabled`, giving the setting and the file that turn the account back on.
 
 ## Startup checks and setup-status
 
@@ -45,7 +45,11 @@ A docker install published as one compose file has no checkout and so no `make`.
 - `admin`: the live account store and its whole account doc at `governance/rbac/accounts/<admin>.yaml`. With gitops off, the live account store alone.
 - `breakglass`: its bcrypt hash at `governance/settings/auth.yaml`, which every boot seeds the account from. With gitops off there is no `breakglass` account.
 
-A deployment that commits straight to main (dev, solo, auto-merge) is done at once. Production with `DFE_ENGINE_GITOPS_MODE=team` opens a review instead, and the response's `git.pending` holds the PR URL, or the merge command when no forge is configured. The new password holds across a restart while the review is open. An engine started on an empty auth directory takes the deploy repo's copy, so merge the review. A hash edited by hand on the deploy repo's main wins at the next start. `GET /auth/accounts/{username}/git-status` reports when it has merged.
+A deployment that commits straight to main (dev, solo, auto-merge) is done at once. Production with `DFE_ENGINE_GITOPS_MODE=team` opens a review instead, and the response's `git.pending` holds the PR URL, or the merge command when no forge is configured. `GET /auth/accounts/{username}/git-status` reports when it has merged.
+
+The new password holds across a restart while the review is open, which is until it merges or its branch is deleted. From then on main's hash applies at the next start, whether merged, edited by hand or put back by a `git revert`. A revert also overrides a review opened before it. An engine started on an empty auth directory takes main's copy.
+
+An engine that can't read the review branches at its start keeps the live password and logs a warning with the account. It checks again every `DFE_ENGINE_GITOPS_CONVERGE_INTERVAL_SECONDS` (60 by default) until it can.
 
 `POST /auth/accounts/{admin}/rotate-password` changes the value the deployment injects, not the live password. It writes the deployment's secret store when `DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD_SECRET_PATH` is set. Otherwise it answers 501 with the command that changes it where the deployment keeps it (`store_command`):
 

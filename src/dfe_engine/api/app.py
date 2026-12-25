@@ -780,6 +780,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
     if gitcrud is not None:
         from dfe_engine.api.v1.sources import converge_merged_deploys, retry_search_removals
+        from dfe_engine.auth.account_durability import settle_kept_passwords
         from dfe_engine.governance.ch.trigger import request_every
 
         loop = asyncio.get_running_loop()
@@ -787,6 +788,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         timed_pass = converge_merged_deploys if held else retry_search_removals
 
         def run_timed_pass() -> Any:
+            settle_kept_passwords(gitcrud, app.state.account_store)
             # On the app's loop, which owns the HyperDX client both passes write through.
             return asyncio.run_coroutine_threadsafe(timed_pass(app), loop).result()
 
