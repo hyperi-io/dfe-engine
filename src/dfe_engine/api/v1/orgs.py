@@ -169,6 +169,17 @@ class OrgResponse(BaseModel):
     updated_at: str
 
 
+class OrgUpdateResponse(OrgResponse):
+    """An org after an update, and what the apps still need."""
+
+    apps_sync_error: str | None = Field(
+        default=None, description="Why the app overlays were not brought into step, if not"
+    )
+    restart_required: list[str] = Field(
+        default_factory=list, description="One command per app that cannot take the change in place"
+    )
+
+
 class AvailableOrgIdsResponse(BaseModel):
     """The ``_org_id`` values found in the data database."""
 
@@ -376,7 +387,7 @@ async def refuse_org_id_clash(body: UpdateOrgRequest, name: str, request: Reques
 
 @router.put(
     "/{name}",
-    response_model=OrgResponse,
+    response_model=OrgUpdateResponse,
     dependencies=[
         Depends(require_action(scopes_dict["org_write"])),
         Depends(refuse_org_id_clash),
@@ -410,10 +421,15 @@ async def update_org(
     org, outcome = await run_blocking(
         functools.partial(_update_org, registry, hunts, name, body, user.user_id)
     )
+    synced = None
     if body.org_ids is not None or body.enabled is not None:
-        await run_blocking(functools.partial(reconcile_tenancy, request, user))
+        synced = await run_blocking(functools.partial(reconcile_tenancy, request, user))
     apply_review_headers(response, outcome)
-    return _org_response(org)
+    return OrgUpdateResponse(
+        **_org_response(org).model_dump(),
+        apps_sync_error=synced.error if synced is not None else None,
+        restart_required=synced.restart_required if synced is not None else [],
+    )
 
 
 def _update_org(

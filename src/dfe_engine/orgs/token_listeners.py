@@ -16,6 +16,7 @@ deploy repo's ``governance/settings/ingest_listeners.yaml``, else that path unde
 config directory.
 """
 
+import errno
 from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -40,6 +41,9 @@ ENGINE_ACTOR = "dfe-engine"
 
 # A commit from anyone else moves the head a conditional write was read at.
 _WRITE_ATTEMPTS = 5
+
+# A link loop, or a file where a directory belongs, which no retry clears.
+_LASTING_ERRNOS = frozenset({errno.ELOOP, errno.ENOTDIR})
 
 
 class UnreadableListenersError(ValueError):
@@ -171,19 +175,19 @@ class TokenListenerStore:
             return yaml_load(source=path) or {}
         except (FileNotFoundError, IsADirectoryError) as exc:
             # A directory or a link out of the repo in its place is a list nobody can read.
-            if path.exists() or path.is_symlink():
-                raise UnreadableListenersError("The ingest-listeners doc is not a file") from exc
-            return None
+            if _nothing_at(path):
+                return None
+            raise UnreadableListenersError("The ingest-listeners doc is not a file") from exc
         except STORED_YAML_ERRORS as exc:
             raise UnreadableListenersError(
                 f"The ingest-listeners doc cannot be loaded: {exc}"
             ) from exc
-        except PermissionError as exc:
-            # Not str(exc), which names the path and reaches the caller.
-            raise UnreadableListenersError(
-                f"The ingest-listeners doc cannot be opened: {exc.strerror}"
-            ) from exc
         except OSError as exc:
+            # Not str(exc), which names the path and reaches the caller.
+            if isinstance(exc, PermissionError) or exc.errno in _LASTING_ERRNOS:
+                raise UnreadableListenersError(
+                    f"The ingest-listeners doc cannot be opened: {exc.strerror}"
+                ) from exc
             raise ListNotReadError(
                 f"The ingest-listeners doc was not read: {exc.strerror}"
             ) from exc
@@ -249,6 +253,17 @@ class TokenListenerStore:
                     raise
                 raise ListWriteRefusedError(str(exc)) from exc
             return held ^ wanted
+
+
+def _nothing_at(path: Path) -> bool:
+    """Whether *path* is empty, which a link loop or a file among its parents is not."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
 
 
 def _listeners(doc: object) -> frozenset[IngestListener]:

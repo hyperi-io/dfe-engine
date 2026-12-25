@@ -22,7 +22,12 @@ from dfe_engine.auth.jwt_authority import JwtAuthority
 from dfe_engine.governance.ch.reconciler import ChRbacReconciler
 from dfe_engine.hunts.alert import AlertDestination, AlertDestinationRegistry
 from dfe_engine.orgs.ingest_credentials import IngestCredential
-from dfe_engine.orgs.ingest_tokens import bearer_entries, drop_token, store_token
+from dfe_engine.orgs.ingest_tokens import (
+    bearer_entries,
+    credential_secret_path,
+    drop_token,
+    store_token,
+)
 from dfe_engine.secrets import SecretNameHeldError, build_secrets, warn_on_aws_managed_key
 from dfe_engine.settings import DFESettings, SecretsSettings
 from tests.support.racing_stores import RacingSecrets
@@ -177,6 +182,7 @@ def test_a_deleted_token_held_for_the_window_leaves_the_bearer_secrets(aws):
     store_token(store, credential, "minted")
     drop_token(store, credential)
 
+    assert "DeletedDate" in _described(credential_secret_path(credential))
     assert bearer_entries([credential], store)["http"] == "\n"
 
 

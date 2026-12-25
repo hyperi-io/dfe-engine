@@ -334,15 +334,19 @@ def sync_bearer_tokens(
 
 def resync_bearer_tokens(
     registry: OrgRegistry, secrets: DfeSecrets, mirror: SecretsManager | None
-) -> None:
+) -> bool:
     """Bring the bearer secrets back into step with no credential write behind it. Never raises.
 
     A failure is logged and left to the next startup, reconcile or credential write.
+
+    Returns:
+        Whether the secrets now match the accepted credentials.
     """
     try:
         rewritten = sync_bearer_tokens(registry, secrets, mirror)
     except Exception as exc:  # the write behind the caller has landed, so its answer stands
         logger.warning("receiver bearer tokens not brought back into step", error=str(exc))
-        return
+        return False
     if rewritten:
         logger.info("receiver bearer tokens brought back into step", listeners=rewritten)
+    return True
