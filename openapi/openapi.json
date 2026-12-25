@@ -46456,6 +46456,14 @@
             ],
             "title": "Apps Sync Error",
             "description": "Why the app overlays were not brought into step, if not"
+          },
+          "restart_required": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Restart Required",
+            "description": "One command per app that cannot take the change in place"
           }
         },
         "type": "object",
@@ -46667,6 +46675,14 @@
             ],
             "title": "Apps Sync Error",
             "description": "Why the app overlays were not brought into step, or after an edit or a rotate the receiver's bearer secrets, if not"
+          },
+          "restart_required": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Restart Required",
+            "description": "One command per app that cannot take the change in place"
           }
         },
         "type": "object",
@@ -46789,6 +46805,14 @@
             ],
             "title": "Apps Sync Error",
             "description": "Why the app overlays were not brought into step, if not"
+          },
+          "restart_required": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Restart Required",
+            "description": "One command per app that cannot take the change in place"
           }
         },
         "type": "object",

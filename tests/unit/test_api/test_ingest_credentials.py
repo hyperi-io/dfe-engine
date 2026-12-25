@@ -33,6 +33,7 @@ from dfe_engine.api.app import _bootstrap_orgs
 from dfe_engine.api.deps import _registries
 from dfe_engine.api.v1 import ingest_credentials as credentials_api
 from dfe_engine.api.v1 import orgs as orgs_api
+from dfe_engine.appmgmt import appconfig
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitops.repo import (
     GitopsRefusedError,
@@ -551,6 +552,28 @@ def _wire(app, tmp_path, remote: tuple[Path, str] | None = None) -> GitCrud:
         message="test: deploy receiver",
     )
     return gc
+
+
+class TestAComposeWriteNamesTheRestart:
+    """The receiver reads a listener's auth mode at start, so the answer names the restart."""
+
+    def test_each_write_that_moves_the_mode_answers_with_the_command(
+        self, client, app, admin_headers, orgs, tmp_path
+    ):
+        gc = _wire(app, tmp_path)
+        app.state.settings.deployment.target = "docker"
+        app.state.settings.deployment.app_config_dir = str(tmp_path / "app-config")
+        appconfig.render_and_report(gc, app.state.settings)
+
+        created = _create(client, admin_headers, listeners=["grpc"]).json()
+        deleted = _delete(client, admin_headers).json()
+        previewed = client.post(f"{LISTENERS}/grpc/open?dry_run=true", headers=admin_headers)
+        opened = client.post(f"{LISTENERS}/grpc/open", headers=admin_headers).json()
+
+        assert "dfe-receiver" in " ".join(created["restart_required"])
+        assert deleted["restart_required"] == []
+        assert previewed.json()["restart_required"] == []
+        assert "dfe-receiver" in " ".join(opened["restart_required"])
 
 
 class TestTheReceiverFollows:

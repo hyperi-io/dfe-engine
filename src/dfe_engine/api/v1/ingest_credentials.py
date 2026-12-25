@@ -163,6 +163,9 @@ class IngestCredentialWriteResponse(IngestCredentialResponse):
         description="Why the app overlays were not brought into step, or after an edit or a "
         "rotate the receiver's bearer secrets, if not",
     )
+    restart_required: list[str] = Field(
+        default_factory=list, description="One command per app that cannot take the change in place"
+    )
 
 
 class IngestCredentialDeleteResponse(BaseModel):
@@ -178,6 +181,9 @@ class IngestCredentialDeleteResponse(BaseModel):
     )
     apps_sync_error: str | None = Field(
         default=None, description="Why the app overlays were not brought into step, if not"
+    )
+    restart_required: list[str] = Field(
+        default_factory=list, description="One command per app that cannot take the change in place"
     )
 
 
@@ -257,6 +263,7 @@ def _written(
         dry_run=dry_run,
         apps_synced=list(synced.changes) if synced is not None else [],
         apps_sync_error=behind or (synced.error if synced is not None else None),
+        restart_required=synced.restart_required if synced is not None else [],
     )
 
 
@@ -795,6 +802,7 @@ async def delete_ingest_credential(
         dry_run=False,
         apps_synced=list(synced.changes) if synced is not None else [],
         apps_sync_error=synced.error if synced is not None else None,
+        restart_required=synced.restart_required if synced is not None else [],
     )
 
 
