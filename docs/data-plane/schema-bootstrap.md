@@ -78,8 +78,7 @@ rebuilt.
 
 ## Readiness
 
-`/readyz` gains a `schema` check beside the ClickHouse ping. Ready means the last
-pass converged, or the phase is switched off and gates nothing. An `observed` pass is not ready: the holder may still be applying. A FAILED pass
+`/readyz` gains a `schema` check beside the ClickHouse ping, and both gate the first ready alone. A first ready needs a converged pass, or the phase switched off. An `observed` pass is not ready: the holder may still be applying. A FAILED first pass
 leaves the pod UP and NotReady with the cause on `GET /api/v1/system/schema`, so
 an operator reads it off the API rather than off a crash loop. `/livez` is never
 consulted -- the pod is not restarted out from under whoever is reading it.

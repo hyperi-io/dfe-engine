@@ -220,7 +220,7 @@ Paths are under `src/dfe_engine/`:
 
 - Multi-role user: a platform grant with `query:execute` reads as the platform user. Otherwise the caller must resolve to exactly one org, or gets `403 no_single_org` ([section 5.2](rbac-clickhouse.md#52-who-reads-as-whom)).
 - dfe-hyperdx unavailable: non-fatal. Org CRUD succeeds. Sync retried in background.
-- ClickHouse unavailable: `/readyz` reports NotReady as long as its ping fails. Liveness is untouched, so the pod is not restarted. The CH RBAC reconcile retries in the background ([section 6.2](rbac-orgs.md#62-org-creation-flow)).
+- ClickHouse unavailable: a pod that has been ready stays ready, so sign-in and settings keep working. A pod that has not yet reached ClickHouse stays NotReady. The CH RBAC reconcile retries in the background ([section 6.2](rbac-orgs.md#62-org-creation-flow)).
 - Unknown OIDC group: no linked group with a role so the sign-in is turned down with `401 no_role_granted` and no account is created ([section 2.1](rbac-sign-in.md#21-identity-resolution-chain)).
 - OIDC adapter failure: a login keeps the token's groups, else the account's stored ones and a refusal reads as no directory groups. A failed sync listing raises and changes no group ([section 4.3](rbac-oidc-providers.md#43-adapter-implementations)).
 - Default password in use: a dev `DFE_ENGINE_ENV` gets a warning at startup and `default_credentials: true` on setup-status. Any other `DFE_ENGINE_ENV`: the engine will not start ([section 3.5](rbac-first-login.md#35-first-login-the-two-seeded-accounts)).
