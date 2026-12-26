@@ -20,10 +20,12 @@ from pathlib import Path
 import pytest
 
 from dfe_engine.api.deps import _registries
+from dfe_engine.api.v1 import hunts
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.hunts.deploy_repo import DeployRepoStore
 from dfe_engine.hunts.rule_registry import RuleRegistry
+from dfe_engine.hunts.run_status import RunStatus
 
 pytestmark = pytest.mark.usefixtures("customer_orgs")
 
@@ -131,6 +133,18 @@ def test_a_hunt_shows_an_error_once_its_rule_is_deleted(client, admin_headers, a
     for shown in (detail, listed):
         assert shown["missing_rules"] == ["certutil"]
         assert "'certutil'" in shown["error"]
+
+
+def test_a_hunt_shows_why_its_newest_fire_failed(client, admin_headers, monkeypatch):
+    assert client.post("/api/v1/rules", json=_RULE, headers=admin_headers).status_code == 201
+    assert _create_hunt(client, admin_headers, "certutil").status_code == 201
+    run = RunStatus(hunt_id="windows_hunt", error="refused rule certutil")
+    monkeypatch.setattr(hunts, "_run_status_for", lambda *_args: {"windows_hunt": run})
+
+    detail = client.get("/api/v1/hunts/windows_hunt", headers=admin_headers).json()
+    [listed] = client.get("/api/v1/hunts", headers=admin_headers).json()["items"]
+
+    assert (detail["error"], listed["error"]) == ("refused rule certutil",) * 2
 
 
 def test_a_hunt_whose_rule_is_gone_can_still_be_edited_and_disabled(

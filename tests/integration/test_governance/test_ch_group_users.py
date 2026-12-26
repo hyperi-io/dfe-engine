@@ -25,12 +25,12 @@ import pytest
 from dfe_engine.auth.groups import Group
 from dfe_engine.governance.ch.bindings import derive_group_bindings
 from dfe_engine.governance.ch.models import (
-    TENANT_ROLE,
     ChServiceRole,
     ChTier,
     GroupChBinding,
     group_user_name,
     org_user_name,
+    tenant_role,
 )
 from dfe_engine.governance.ch.reconciler import ChRbacReconciler, ReconcileResult
 from dfe_engine.orgs.models import Org
@@ -331,7 +331,7 @@ class TestChangedGroups:
         assert w.rows_seen_by_group(viewers) == 2
 
         w.reconcile([pinned.model_copy(update={"roles": ["org_viewer", "data_analyst"]})])
-        assert TENANT_ROLE not in w.roles_held(group_user_name(viewers.name))
+        assert tenant_role() not in w.roles_held(group_user_name(viewers.name))
         assert w.rows_seen_by_group(viewers) == 5
 
 

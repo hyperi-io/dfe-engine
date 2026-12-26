@@ -19,6 +19,7 @@ LANDING_COLUMNS = {
     "_timestamp_load": "DateTime64(3, 'UTC')",
     "_timestamp": "DateTime64(3, 'UTC')",
     "_timestamp_received": "DateTime64(3, 'UTC')",
+    "_uuid": "Nullable(UUID)",
     "_org_id": "LowCardinality(String)",
     "_source": "LowCardinality(Nullable(String))",
     "_raw": "Nullable(String)",
@@ -29,6 +30,7 @@ MERGE_COLUMNS = [
     ("_timestamp_load", "DateTime64(3, 'UTC')"),
     ("_timestamp", "DateTime64(3, 'UTC')"),
     ("_timestamp_received", "DateTime64(3, 'UTC')"),
+    ("_uuid", "Nullable(UUID)"),
     ("_org_id", "LowCardinality(String)"),
     ("_source", "LowCardinality(Nullable(String))"),
     ("_raw", "Nullable(String)"),
@@ -360,7 +362,6 @@ MERGE_COLUMNS_CASES: list[MergeColumnsCase] = [
         "landing_columns": {
             **LANDING_COLUMNS,
             "_tags": "JSON",
-            "_uuid": "Nullable(UUID)",
         },
     },
 ]
@@ -376,7 +377,8 @@ MERGE_COLUMNS_REJECTS_CASES: list[MergeColumnsRejectsCase] = [
         "landing_columns": {},
         "message": (
             "landing table 'main' lacks the columns ['_timestamp_load', '_timestamp', "
-            "'_timestamp_received', '_org_id', '_source', '_raw', '_json'], which all_sources reads"
+            "'_timestamp_received', '_uuid', '_org_id', '_source', '_raw', '_json'], "
+            "which all_sources reads"
         ),
     },
 ]
@@ -412,7 +414,8 @@ MERGE_TABLE_DDL_CASES: list[MergeTableDdlCase] = [
         "expected_ddl": (
             "CREATE OR REPLACE TABLE `dfe`.`all_sources` ("
             "`_timestamp_load` DateTime64(3, 'UTC'), `_timestamp` DateTime64(3, 'UTC'), "
-            "`_timestamp_received` DateTime64(3, 'UTC'), `_org_id` LowCardinality(String), "
+            "`_timestamp_received` DateTime64(3, 'UTC'), `_uuid` Nullable(UUID), "
+            "`_org_id` LowCardinality(String), "
             "`_source` LowCardinality(Nullable(String)), `_raw` Nullable(String), "
             "`_json` JSON(max_dynamic_paths=2048)) "
             "ENGINE = Merge(`dfe`, '^(main|zeek)$')"

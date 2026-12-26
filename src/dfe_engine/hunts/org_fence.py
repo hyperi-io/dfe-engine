@@ -8,7 +8,7 @@
 """The second layer holding a hunt to its orgs, enforced by ClickHouse.
 
 A compiled statement names its orgs in its own WHERE. It also runs under
-:data:`~dfe_engine.governance.ch.models.HUNT_RULE_ROLE`, whose row policies return no
+:func:`~dfe_engine.governance.ch.models.hunt_rule_role`, whose row policies return no
 other org's row whatever the statement says. The role is active for a rule's own
 statement alone: the runner's bookkeeping keeps its default role, which reads every row.
 
@@ -20,10 +20,10 @@ from collections.abc import Collection
 from functools import lru_cache
 from typing import Any
 
-from dfe_engine.clickhouse.role_catalogue import TENANT_SETTING
+from dfe_engine.clickhouse.role_catalogue import tenant_setting
 from dfe_engine.governance.ch.models import (
-    HUNT_RULE_ROLE,
     HUNT_RUNNER,
+    hunt_rule_role,
     service_user_name,
     tenant_pin,
 )
@@ -44,12 +44,12 @@ def rule_settings(tenant_ids: Collection[str]) -> dict[str, str]:
     Raises:
         ValueError: When *tenant_ids* is empty, or an id cannot be pinned.
     """
-    return {"role": HUNT_RULE_ROLE, TENANT_SETTING: tenant_pin(tenant_ids)}
+    return {"role": hunt_rule_role(), tenant_setting(): tenant_pin(tenant_ids)}
 
 
 def require_rule_role(client: Any) -> None:
     """Raise ClickHouse's refusal unless *client*'s user may run a statement under the rule role."""
-    client.query("SELECT 1", settings={"role": HUNT_RULE_ROLE})
+    client.query("SELECT 1", settings={"role": hunt_rule_role()})
 
 
 @lru_cache(maxsize=2)

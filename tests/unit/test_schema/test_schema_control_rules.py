@@ -248,9 +248,9 @@ def test_the_two_renderers_agree_on_the_landing_table_indexes() -> None:
     definition must carry the same index or one of them is wrong about what the
     schema asked for.
     """
-    from dfe_engine.schema.schema_ddl import DDLGenerator
+    from dfe_engine.schema.plan import core_schemas_root
+    from dfe_engine.schema.schema_ddl import DDLConfig, DDLGenerator
     from dfe_engine.schema.schema_loader import SchemaLoader
-    from dfe_engine.schema.table_loader import load_table_config
     from dfe_engine.settings import load_settings
     from dfe_engine.source.type_registry import TypeRegistry
 
@@ -258,10 +258,13 @@ def test_the_two_renderers_agree_on_the_landing_table_indexes() -> None:
         return [line.strip().rstrip(",") for line in statement.splitlines() if "INDEX " in line]
 
     manifest = build_plan(settings=load_settings()).by_id("data.main").statements[0]
+    declared = SchemaLoader.load_version_entry(
+        core_schemas_root() / "tables/core/main.yaml", require_columns=False
+    )["table"]
     generated = DDLGenerator(TypeRegistry.default()).generate_create_table(
         "main",
         SchemaLoader.load_profile("timeseries"),
-        load_table_config("tables/core/main", "dfe"),
+        DDLConfig(db="dfe", extra_indexes=declared.get("indexes") or []),
     )
     assert indexes(manifest) == indexes(generated)
 
@@ -292,3 +295,25 @@ def test_the_engine_ships_no_file_the_wheel_already_ships() -> None:
         "the engine ships a file dfe-schemas already ships; delete the copy:\n  "
         + "\n  ".join(offending)
     )
+
+
+def test_the_default_ttl_followers_are_the_tables_that_declare_none() -> None:
+    """A table naming its TTL columns and no days takes the deployment's default."""
+    from dfe_engine.schema.plan import _manifest, core_schemas_root
+    from dfe_engine.schema.retention import default_followers
+    from dfe_engine.schema.schema_loader import SchemaLoader
+    from dfe_engine.settings import load_settings
+
+    root = core_schemas_root()
+    declares_none, declares_days = set(), set()
+    for obj in _manifest(root).by_kind(kind="table"):
+        table = SchemaLoader.load_version_entry(
+            root / f"{obj.defines}.yaml", require_columns=False
+        )["table"]
+        if table.get("ttl_days"):
+            declares_days.add(obj.id)
+        elif table.get("ttl_columns"):
+            declares_none.add(obj.id)
+
+    assert declares_days
+    assert default_followers(load_settings()) == declares_none

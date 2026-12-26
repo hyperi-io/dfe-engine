@@ -66,10 +66,10 @@ def test_the_reader_profile_carries_the_configured_budgets(budgets, rendered):
 
 def test_only_the_reader_changes():
     settings = DFESettings(env="dev", query_views=QueryViewSettings(max_rows_to_read=1))
-    from dfe_engine.governance.ch.models import DEFAULT_SERVICE_ROLES
+    from dfe_engine.governance.ch.models import default_service_roles
 
     others = [r for r in service_roles_for(settings) if r.name != "query_reader"]
-    assert others == [r for r in DEFAULT_SERVICE_ROLES if r.name != "query_reader"]
+    assert others == [r for r in default_service_roles() if r.name != "query_reader"]
 
 
 def test_a_reader_budget_of_zero_seconds_is_refused():

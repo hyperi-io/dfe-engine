@@ -77,7 +77,7 @@ from .hdx_sanitizer import (
     HdxSanitizer,
     split_time_window,
 )
-from .hunt_target_check import DETECTION_TABLE, missing_columns
+from .hunt_target_check import DETECTION_TABLE, missing_columns, refused_engine
 from .rule_condition import (
     MAX_CONDITION_SQL_BYTES,
     MAX_WHERE_BYTES,
@@ -844,8 +844,8 @@ class RuleCreationService:
     def target_error(self, database: str, table: str) -> str | None:
         """Why a hunt's results table cannot take what the runner inserts, or None.
 
-        Reads the table's columns from ``system.columns`` and compares them with the
-        INSERT's. An unreachable ClickHouse leaves the table unchecked.
+        Reads the table's engine, and its columns from ``system.columns`` to compare with
+        the INSERT's. An unreachable ClickHouse leaves the table unchecked.
 
         Args:
             database: The target's database.
@@ -855,6 +855,7 @@ class RuleCreationService:
         if client is None:
             return None
         try:
+            engine = refused_engine(client, database, table)
             missing = missing_columns(client, database, table)
         except SchemaApplyError as exc:
             logger.warning(f"columns of {database}.{table} unavailable, target not checked: {exc}")
@@ -863,9 +864,23 @@ class RuleCreationService:
             return (
                 f"{database}.{table} does not exist, so the runner has nowhere to write detections"
             )
+        if engine is not None:
+            return (
+                f"{database}.{table} has the {engine} engine, and the runner writes detections "
+                "only to a MergeTree table"
+            )
         if missing:
             return f"{database}.{table} lacks the columns the runner writes: {', '.join(missing)}"
         return None
+
+    def targets_error(self, targets: Iterable[tuple[str, str]]) -> str | None:
+        """Every reason :meth:`target_error` gives for ``targets``, or None when it gives none.
+
+        Args:
+            targets: The ``(database, table)`` pairs a hunt writes to.
+        """
+        reasons = [self.target_error(database, table) for database, table in targets]
+        return "; ".join(reason for reason in reasons if reason) or None
 
     def fence_targets(self, targets: Iterable[tuple[str, str]]) -> None:
         """Give each results table a hunt names its tenant policy now, not at the next reconcile.

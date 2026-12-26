@@ -15,7 +15,7 @@ definitions do not declare grants nothing, so it unfences nothing either.
 from types import SimpleNamespace
 
 from dfe_engine.auth.roles import RoleConfig, RoleDefinition
-from dfe_engine.clickhouse.role_catalogue import TENANT_SETTING
+from dfe_engine.clickhouse.role_catalogue import tenant_setting
 from dfe_engine.governance.ch.bindings import derive_group_bindings
 from dfe_engine.governance.ch.bootstrap import reconcile_from_stores
 from dfe_engine.governance.ch.models import group_user_name
@@ -122,6 +122,6 @@ def test_the_reconcile_pins_a_scoped_groups_user_to_its_orgs_tenant_ids(tmp_path
     )
 
     user = group_user_name("tenants")
-    pins = [stmt for stmt in client.executed if user in stmt and TENANT_SETTING in stmt]
+    pins = [stmt for stmt in client.executed if user in stmt and tenant_setting() in stmt]
     assert len(pins) == 1
     assert pins[0].endswith("= 't-acme-1,t-acme-2' READONLY")

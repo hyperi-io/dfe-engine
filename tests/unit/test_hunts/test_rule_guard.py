@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from dfe_engine.clickhouse.role_catalogue import TENANT_SETTING
+from dfe_engine.clickhouse.role_catalogue import tenant_setting
 from dfe_engine.hunts.rule_guard import (
     VolumeBand,
     VolumeMeasure,
@@ -240,10 +240,10 @@ CHANGES_A_SETTING = {
     "a quoted setting": "host = 'web' SETTINGS `max_threads` = 1",
 }
 NAMES_THE_TENANT_SETTING = {
-    "read": f"getSetting('{TENANT_SETTING}') = 'acme'",
-    "read in another case": f"getSetting('{TENANT_SETTING.lower()}') = 'acme'",
-    "a name": f"{TENANT_SETTING} = 'acme'",
-    "a quoted name": f"`{TENANT_SETTING}` = 'acme'",
+    "read": f"getSetting('{tenant_setting()}') = 'acme'",
+    "read in another case": f"getSetting('{tenant_setting().lower()}') = 'acme'",
+    "a name": f"{tenant_setting()} = 'acme'",
+    "a quoted name": f"`{tenant_setting()}` = 'acme'",
 }
 
 
@@ -253,7 +253,7 @@ NAMES_THE_TENANT_SETTING = {
     [
         *(pytest.param(sql, "SETTINGS", id=name) for name, sql in CHANGES_A_SETTING.items()),
         *(
-            pytest.param(sql, TENANT_SETTING, id=name)
+            pytest.param(sql, tenant_setting(), id=name)
             for name, sql in NAMES_THE_TENANT_SETTING.items()
         ),
     ],
@@ -276,7 +276,7 @@ def test_a_condition_may_not_carry_settings_whatever_else_it_holds(where, named,
         "_json.settings.theme = 'dark'",
         "_json.settings = 1 AND _json.os.settings LIKE '%x%'",
         "msg = 'SETTINGS x = 1' -- SETTINGS y = 1",
-        f"msg LIKE '%{TENANT_SETTING}%'",
+        f"msg LIKE '%{tenant_setting()}%'",
         "length(settings) > 1",
         "settings::String = 'x'",
     ],

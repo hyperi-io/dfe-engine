@@ -52,6 +52,8 @@ class RunStatus:
     """Epoch seconds the runner stopped the hunt after repeated resource-limit failures."""
     auto_disabled_reason: str = ""
     """The ClickHouse error category and code that tripped the auto-disable."""
+    error: str = ""
+    """Why the newest fire failed. Empty when it completed, or none has run."""
 
 
 def _query(database: str) -> str:
@@ -61,7 +63,8 @@ def _query(database: str) -> str:
         "SELECT h.hunt_id, coalesce(w.wm, 0), coalesce(l.lu, 0), "  # noqa: S608 - quoted configured database, ids bound
         "coalesce(s.overruns, 0), coalesce(s.aggressive, 0), "
         "coalesce(r.last_fire, 0), coalesce(r.rows_written, 0), coalesce(q.pending, 0), "
-        "toUnixTimestamp(tupleElement(d.disabled, 1)), coalesce(tupleElement(d.disabled, 2), '') "
+        "toUnixTimestamp(tupleElement(d.disabled, 1)), coalesce(tupleElement(d.disabled, 2), ''), "
+        "coalesce(r.failure, '') "
         "FROM (SELECT arrayJoin({ids:Array(String)}) AS hunt_id) h "
         "LEFT JOIN (SELECT hunt_id, argMax(watermark, updated) AS wm "
         f"FROM {db}.hunt_watermark GROUP BY hunt_id) w USING (hunt_id) "
@@ -77,12 +80,14 @@ def _query(database: str) -> str:
         "argMax((auto_disabled_at, auto_disabled_reason), updated) AS d "
         f"FROM {db}.hunt_state WHERE endsWith(hunt_id, {{mark:String}}) GROUP BY hunt_id)) "
         "d USING (hunt_id) "
-        "LEFT JOIN (SELECT hunt_id, max(fire) AS last_fire, "
-        "argMax(rows_written, fire) AS rows_written FROM ("
+        "LEFT JOIN (SELECT hunt_id, maxIf(fire, status = 'completed') AS last_fire, "
+        "argMaxIf(rows_written, fire, status = 'completed') AS rows_written, "
+        # A completed fire's error names the rules it ran without, so it isn't a failure.
+        "argMax(if(status = 'completed', '', error), fire) AS failure FROM ("
         "SELECT hunt_id, fire, argMax(status, updated) AS status, "
-        "argMax(rows_written, updated) AS rows_written "
+        "argMax(rows_written, updated) AS rows_written, argMax(error, updated) AS error "
         f"FROM {db}.hunt_run GROUP BY hunt_id, fire"
-        ") WHERE status = 'completed' GROUP BY hunt_id) r USING (hunt_id) "
+        ") WHERE status != 'requested' OR error != '' GROUP BY hunt_id) r USING (hunt_id) "
         f"LEFT JOIN (SELECT hunt_id, 1 AS pending FROM ({pending_runs_sql(db)}) "
         "GROUP BY hunt_id) q USING (hunt_id)"
     )
@@ -139,6 +144,7 @@ def read_run_status(ch: Any, database: str, hunt_ids: list[str], now: int) -> di
             run_requested=bool(row[7]),
             auto_disabled_at=int(row[8]) if row[8] else None,
             auto_disabled_reason=str(row[9] or ""),
+            error=str(row[10] or ""),
         )
     return status
 

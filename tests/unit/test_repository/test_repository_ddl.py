@@ -13,25 +13,18 @@ are the invariants a rendering must never break: the dedup key, the absence of a
 partition, and the one Replicated engine form with its version columns.
 """
 
-from dfe_engine.schema.schema_ddl import DDLGenerator
-from dfe_engine.schema.table_loader import load_table_spec
-from dfe_engine.source.type_registry import TypeRegistry
+from dfe_engine.schema.plan import reference_statement
 
 _DB = "dfe_internal"
-_REF = "tables/internal/repository"
 
 
 def _render() -> str:
-    spec = load_table_spec(_REF, _DB)
-    generator = DDLGenerator(TypeRegistry.default())
-    return generator.generate_create_table(
-        table_name=spec.name, columns=spec.columns, config=spec.config
-    )
+    return reference_statement("data.repository", data_database=_DB)
 
 
 def test_no_org_id_column() -> None:
     """No _org_id by design - keeps ChRbacReconciler _org_id discovery away."""
-    assert not any(col.name == "_org_id" for col in load_table_spec(_REF, _DB).columns)
+    assert "_org_id" not in _render()
 
 
 def test_no_partition_by() -> None:
@@ -52,5 +45,5 @@ def test_engine_and_key() -> None:
 
 
 def test_targets_the_internal_database() -> None:
-    """The table is qualified against whatever database the spec was built for."""
+    """The table is qualified against whatever database it is rendered for."""
     assert f"CREATE TABLE IF NOT EXISTS `{_DB}`.`repository`" in _render()

@@ -20,7 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from dfe_engine.governance.ch.models import TENANT_ROLE, meta_projection, org_user_name
+from dfe_engine.governance.ch.models import meta_projection, org_user_name, tenant_role
 from dfe_engine.schema.plan import render_one
 
 from .conftest import count_as, drop_safely
@@ -40,7 +40,7 @@ def reconciled_world(ch_client, ch_params, tmp_path):
     (gitops stays the source of truth), so it is left in place.
     """
     from dfe_engine.governance.ch.bindings import derive_group_bindings
-    from dfe_engine.governance.ch.models import DEFAULT_SERVICE_ROLES, ChTier
+    from dfe_engine.governance.ch.models import ChTier, default_service_roles
     from dfe_engine.governance.ch.reconciler import ChRbacReconciler
     from dfe_engine.secrets import build_secrets
     from dfe_engine.settings import SecretsSettings
@@ -155,7 +155,7 @@ def reconciled_world(ch_client, ch_params, tmp_path):
         secrets_dir.mkdir()
         store = build_secrets(SecretsSettings(provider="file", path=str(secrets_dir)))
         bindings = derive_group_bindings(groups, orgs)
-        otel_role = [r for r in DEFAULT_SERVICE_ROLES if r.name == "otel_reader"]
+        otel_role = [r for r in default_service_roles() if r.name == "otel_reader"]
         result = ChRbacReconciler(ch_client, secrets_store=store).reconcile(
             tiers=[tier], service_roles=otel_role, orgs=orgs, bindings=bindings
         )
@@ -332,7 +332,7 @@ class TestReconcilerPinsTheTenant:
         assert (
             ch_client.query(
                 "SELECT count() FROM system.roles WHERE name = %(r)s",
-                parameters={"r": TENANT_ROLE},
+                parameters={"r": tenant_role()},
             ).result_rows[0][0]
             == 1
         )

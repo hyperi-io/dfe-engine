@@ -40,23 +40,26 @@ def _naming(key: str) -> str:
 
 # ---- Data-scoping databases + grants (tenant isolation, spec 5.2) ----------
 #
-# Seed values an operator can edit. They name no database: see DB below.
+# Seed values an operator can edit. They name no database: see database_placeholder.
 
-DB = str(catalogue()["database_placeholder"])
-"""Placeholder for THE DFE database, resolved at reconcile time.
 
-Every table DFE writes lives in one database - the landing table, per-source
-tables, hunt output, the OTel telemetry tables and the engine's own state.
-Splitting them by purpose bought nothing: ClickHouse GRANT has no table-name
-wildcard, so a split only multiplies db-wide grants, and isolation is by ROW
-POLICY either way.
+def database_placeholder() -> str:
+    """Placeholder for THE DFE database, resolved at reconcile time.
 
-The NAME is never written here. This layer is pure config with no runtime
-settings, so a literal would silently ignore a deployment that sets
-``DFE_ENGINE_CLICKHOUSE_DATA_DATABASE`` and grant on a database it does not have. The
-reconciler substitutes ``clickhouse.effective_data_database`` (see
-``resolve_grant_databases``).
-"""
+    Every table DFE writes lives in one database - the landing table, per-source
+    tables, hunt output, the OTel telemetry tables and the engine's own state.
+    Splitting them by purpose bought nothing: ClickHouse GRANT has no table-name
+    wildcard, so a split only multiplies db-wide grants, and isolation is by ROW
+    POLICY either way.
+
+    The NAME is never written here. This layer is pure config with no runtime
+    settings, so a literal would silently ignore a deployment that sets
+    ``DFE_ENGINE_CLICKHOUSE_DATA_DATABASE`` and grant on a database it does not have. The
+    reconciler substitutes ``clickhouse.effective_data_database`` (see
+    ``resolve_grant_databases``).
+    """
+    return str(catalogue()["database_placeholder"])
+
 
 # ClickHouse's own introspection tables, granted to the platform reader so the
 # pre-canned ClickHouse dashboards (and an operator writing ad-hoc SQL) can ask
@@ -66,26 +69,28 @@ reconciler substitutes ``clickhouse.effective_data_database`` (see
 # `merge('system', '^metric_log')` SKIPS a table the user cannot read, so a
 # ClickHouse upgrade that rotates metric_log to metric_log_0 drops the older
 # history out of the charts until that name is added to the catalogue.
-CH_SYSTEM_TABLES = tuple(catalogue()["system_introspection_tables"])
-
-SYSTEM_INTROSPECTION_GRANTS = [f"SELECT ON system.{table}" for table in CH_SYSTEM_TABLES]
+def system_introspection_grants() -> list[str]:
+    """SELECT on each ClickHouse system table the platform reader may ask."""
+    return [f"SELECT ON system.{table}" for table in catalogue()["system_introspection_tables"]]
 
 
 # The only system tables a TENANT reaches. HyperDX builds its field list from
 # system.columns and detects server capabilities from the other three, so a
 # tenant that cannot read these renders an empty source rather than its data.
-TENANT_SYSTEM_TABLES = tuple(catalogue()["tenant"]["system_tables"])
+def tenant_system_grants() -> list[str]:
+    """SELECT on each system table a tenant may read."""
+    return [f"SELECT ON system.{table}" for table in catalogue()["tenant"]["system_tables"]]
 
-TENANT_SYSTEM_GRANTS = [f"SELECT ON system.{table}" for table in TENANT_SYSTEM_TABLES]
 
+def tenant_role() -> str:
+    """The ONE shared role the tenant row policies target.
 
-TENANT_ROLE = str(catalogue()["tenant"]["role"])
-"""The ONE shared role the tenant row policies target.
+    Held by every org-pinned user and by :func:`hunt_rule_role`. A user holding it reads only
+    the ``_org_id`` values named by its own pinned tenant setting. A user without it
+    is targeted by no policy and reads unrestricted.
+    """
+    return str(catalogue()["tenant"]["role"])
 
-Held by every org-pinned user and by :data:`HUNT_RULE_ROLE`. A user holding it reads only
-the ``_org_id`` values named by its own pinned tenant setting. A user without it
-is targeted by no policy and reads unrestricted.
-"""
 
 # The governance projection's database and tables, by manifest id. The engine's
 # schema phase creates them. The reconciler only writes rows into them.
@@ -115,16 +120,18 @@ def role_name(name: str) -> str:
 HUNT_RUNNER = "hunt_runner"
 """The service role the hunt runner connects as, by its catalogue name."""
 
-HUNT_RULE_ROLE = role_name("hunt_rule")
-"""The role a hunt rule's statement runs under, a non-default role of the runner's user.
 
-It holds the tenant role, so the tenant row policies apply to the statement, and it
-may SELECT only the tables that carry one.
-"""
+def hunt_rule_role() -> str:
+    """The role a hunt rule's statement runs under, a non-default role of the runner's user.
+
+    It holds the tenant role, so the tenant row policies apply to the statement, and it
+    may SELECT only the tables that carry one.
+    """
+    return role_name("hunt_rule")
 
 
 def tenant_pin(tenant_ids: Collection[str]) -> str:
-    """The :data:`~dfe_engine.clickhouse.role_catalogue.TENANT_SETTING` value holding a read to *tenant_ids*.
+    """The :func:`~dfe_engine.clickhouse.role_catalogue.tenant_setting` value holding a read to *tenant_ids*.
 
     Raises:
         ValueError: When there is no id, or an id is empty or holds a comma.
@@ -167,13 +174,14 @@ def group_user_name(group: str) -> str:
     return _naming("group_user").format(group=group)
 
 
-GROUP_USER_PREFIX = group_user_name("")
-"""What every derived group user name starts with. The drop sweep is scoped to it."""
+def group_user_prefix() -> str:
+    """What every derived group user name starts with. The drop sweep is scoped to it."""
+    return group_user_name("")
 
 
 def group_of_user(user: str) -> str | None:
     """The group a derived group user name was made from, or None for any other name."""
-    group = user.removeprefix(GROUP_USER_PREFIX)
+    group = user.removeprefix(group_user_prefix())
     return group if group and group_user_name(group) == user else None
 
 
@@ -321,7 +329,7 @@ def _service_role(entry: dict[str, Any]) -> ChServiceRole:
     """One service role. ``system_introspection`` expands to the declared grant list."""
     grants = list(entry.get("grants") or [])
     if entry.get("system_introspection"):
-        grants += SYSTEM_INTROSPECTION_GRANTS
+        grants += system_introspection_grants()
     return ChServiceRole(
         name=entry["name"],
         mint_user=bool(entry.get("mint_user", False)),
@@ -330,9 +338,11 @@ def _service_role(entry: dict[str, Any]) -> ChServiceRole:
     )
 
 
-DEFAULT_TIERS: list[ChTier] = [_tier(entry) for entry in catalogue()["tiers"]]
+def default_tiers() -> list[ChTier]:
+    """The seeded tiers."""
+    return [_tier(entry) for entry in catalogue()["tiers"]]
 
-# Fixed service identities (spec 5.3) - single, not tiered.
-DEFAULT_SERVICE_ROLES: list[ChServiceRole] = [
-    _service_role(entry) for entry in catalogue()["service_roles"]
-]
+
+def default_service_roles() -> list[ChServiceRole]:
+    """The seeded service identities (spec 5.3), single rather than tiered."""
+    return [_service_role(entry) for entry in catalogue()["service_roles"]]

@@ -13,6 +13,7 @@ diff, both of which are pure functions.
 """
 
 import hashlib
+import re
 from collections.abc import Generator
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -27,6 +28,7 @@ from dfe_engine.governance.ch.models import (
     ChTier,
     GroupChBinding,
     tenant_policy_name,
+    tenant_role,
 )
 from dfe_engine.governance.ch.reconciler import (
     ChRbacReconciler,
@@ -115,14 +117,18 @@ class _UsersClient(_FakeAdminClient):
 
 
 class _DiscoveringAdminClient(_FakeAdminClient):
-    """Records executed DDL. The fence's discovery finds ``ORG_TABLES`` carrying ``_org_id`` and ``REACHABLE_TABLES`` in the granted database, plus ``extra`` tables in both. ``held`` are the (name, database, table) policies already in ClickHouse."""
+    """Records executed DDL. The fence's discovery finds ``ORG_TABLES`` carrying ``_org_id`` and ``REACHABLE_TABLES`` in the granted database, plus ``extra`` tables in both. ``held`` are the (name, database, table) policies already in ClickHouse. They read ``setting``, which each user in ``pinned`` is pinned to."""
 
     def __init__(
         self,
         extra: list[tuple[str, str]] | None = None,
         held: list[tuple[str, str, str]] | None = None,
+        setting: str = "SQL_current_tenant_id",
+        pinned: tuple[str, ...] = (),
     ) -> None:
         super().__init__()
+        self._setting = setting
+        self._pinned = pinned
         self._extra = extra or []
         self._held = held or []
 
@@ -137,7 +143,15 @@ class _DiscoveringAdminClient(_FakeAdminClient):
         if "FROM system.tables" in sql:
             return SimpleNamespace(result_rows=REACHABLE_TABLES + self._extra)
         if "FROM system.row_policies" in sql:
-            return SimpleNamespace(result_rows=self._held)
+            using = f"has(splitByChar(',', getSetting('{self._setting}')), _org_id)"
+            return SimpleNamespace(
+                result_rows=[(*held, [tenant_role()], using) for held in self._held]
+            )
+        if "FROM system.settings_profile_elements" in sql:
+            pinned = self._setting in (parameters or {})["names"]
+            return SimpleNamespace(result_rows=[(user,) for user in self._pinned if pinned])
+        if "FROM system.users" in sql and "LIKE 'dfe_org_%'" in sql:
+            return SimpleNamespace(result_rows=[(user,) for user in self._pinned])
         return super().query(sql=sql, parameters=parameters)
 
 
@@ -587,6 +601,148 @@ class TestReconcileKeepsRulesFenced:
         assert about == ([] if refused else both)
 
 
+class _RenamedAdminClient(_DiscoveringAdminClient):
+    """A server whose tenant policies and one org user still name the role ``was_tenant``.
+
+    ``outsider`` adds a user no reconcile renders, who holds only that role. Each policy
+    follows the last statement that wrote it, and a statement holding ``refused`` fails.
+    """
+
+    def __init__(self, *, outsider: bool = False, refused: str = "") -> None:
+        super().__init__()
+        self._refused = refused
+        self.steps: list[tuple[str, list[tuple[str, str]]]] = []
+        self.policies = {
+            tenant_policy_name(db, table): (db, table, ["was_tenant"])
+            for db, table in REACHABLE_TABLES
+        }
+        self.holders = {"dfe_org_acme": ["was_tenant"]}
+        if outsider:
+            self.holders["by_hand"] = ["was_tenant"]
+
+    def query(self, sql: str, parameters: dict | None = None) -> SimpleNamespace:
+        if "FROM system.row_policies" in sql:
+            rows = [(n, *held, "0") for n, held in self.policies.items()]
+            return SimpleNamespace(result_rows=rows)
+        if "FROM system.role_grants" in sql:
+            rows = [(role, user, None) for user, held in self.holders.items() for role in held]
+            return SimpleNamespace(result_rows=rows)
+        return super().query(sql, parameters)
+
+    def command(self, stmt: str) -> None:
+        if self._refused and self._refused in stmt:
+            raise RuntimeError("Code: 497. DB::Exception: refused")
+        super().command(stmt)
+        names = re.findall(r"`([^`]+)`", stmt)
+        if stmt.startswith("ALTER ROW POLICY"):
+            policy, db, table, *roles = names
+            self.policies[policy] = (db, table, roles)
+        elif stmt.startswith("GRANT `") and "WITH REPLACE" in stmt:
+            *roles, user = names
+            self.holders[user] = roles
+        self.steps.append((stmt, self.unfiltered()))
+
+    def unfiltered(self) -> list[tuple[str, str]]:
+        """Each (user, table) where the user holds no role the table's policy names."""
+        return [
+            (user, table)
+            for user, held in self.holders.items()
+            for _db, table, named in self.policies.values()
+            if not set(held) & set(named)
+        ]
+
+
+class TestTenantRoleRename:
+    """A renamed tenant role takes over with no org user left unfiltered on the way."""
+
+    @pytest.mark.parametrize(
+        ("outsider", "refused", "moved", "retired"),
+        [
+            pytest.param(False, "", True, True, id="moved"),
+            pytest.param(True, "", True, False, id="still-held"),
+            pytest.param(False, "ON `dfe`.`main` AS", False, False, id="policy-refused"),
+        ],
+    )
+    def test_no_step_leaves_a_holder_unfiltered(self, tmp_path, outsider, refused, moved, retired):
+        client = _RenamedAdminClient(outsider=outsider, refused=refused)
+
+        ChRbacReconciler(
+            client,
+            secrets_store=build_secrets(SecretsSettings(provider="file", path=str(tmp_path))),
+            database="dfe",
+        ).reconcile(
+            tiers=[ChTier(name="t", kind="analyst", default=True, grants=["SELECT ON {db}.*"])],
+            service_roles=[],
+            orgs=[_org("acme", ["acme"])],
+            bindings=[],
+        )
+
+        assert [step for step in client.steps if step[1]] == []
+        granted = ["dfe_t_role", "dfe_tenant_role"] if moved else ["was_tenant"]
+        assert client.holders["dfe_org_acme"] == granted
+        assert ("DROP ROLE IF EXISTS `was_tenant`" in client.executed) is retired
+        named = ["dfe_tenant_role"] if retired else ["dfe_tenant_role", "was_tenant"]
+        for _db, table, roles in client.policies.values():
+            assert roles == (["was_tenant"] if f"`{table}`" in refused else named), table
+
+    def test_a_deploys_fence_keeps_naming_the_former_role(self):
+        client = _RenamedAdminClient()
+
+        fence_tables(client, database="dfe")
+
+        named = [roles for _db, _table, roles in client.policies.values()]
+        assert named == [["dfe_tenant_role", "was_tenant"]] * len(REACHABLE_TABLES)
+        assert not [stmt for stmt in client.executed if "DROP ROLE" in stmt]
+
+
+def _full_run(client: _FakeAdminClient) -> list[str]:
+    """The errors of a full reconcile that renders no user."""
+    reconciler = ChRbacReconciler(client, database="dfe")
+    return reconciler.reconcile(tiers=[], service_roles=[], orgs=[], bindings=[]).errors
+
+
+def _service_run(client: _FakeAdminClient) -> list[str]:
+    """The errors of the service-only reconcile, whose runner has a password."""
+    runner = ChServiceRole(name="hunt_runner", mint_user=True, grants=["INSERT ON {db}.*"])
+    given = {"hunt_runner": "given-by-deploy"}
+    reconciler = ChRbacReconciler(client, database="dfe", provided_passwords=given)
+    return reconciler.reconcile_service_roles([runner]).errors
+
+
+def _fence_run(client: _FakeAdminClient) -> list[str]:
+    """A deploy's fence, which reports no error of its own."""
+    fence_tables(client, database="dfe")
+    return []
+
+
+@pytest.mark.parametrize("run", [_full_run, _service_run, _fence_run])
+@pytest.mark.parametrize("pinned", [("dfe_org_acme",), ()], ids=["pinned users", "none pinned"])
+def test_a_renamed_tenant_setting_waits_for_the_users_pinned_to_the_old_one(run, pinned):
+    """``zeek`` has no policy yet, so it is denied rather than left open while the run is refused.
+
+    No org is registered, so the full run still drops the pinned user as an offboarded one.
+    """
+    held = [(tenant_policy_name(db, t), db, t) for db, t in ORG_TABLES if t != "zeek"]
+    client = _DiscoveringAdminClient(held=held, setting="SQL_former", pinned=pinned)
+
+    errors = run(client)
+
+    altered = [stmt for stmt in client.executed if stmt.startswith("ALTER ROW POLICY")]
+    if not pinned:
+        assert errors == []
+        assert any("SQL_current_tenant_id" in stmt and "`main`" in stmt for stmt in altered)
+        return
+    assert not [stmt for stmt in client.executed if "getSetting" in stmt]
+    drops = ["DROP USER IF EXISTS `dfe_org_acme`"] if run is _full_run else []
+    assert [stmt for stmt in client.executed if "USER" in stmt] == drops
+    assert [stmt for stmt in altered if "`zeek`" in stmt and "USING 0" in stmt]
+    assert not [stmt for stmt in altered if any(f"`{t}`" in stmt for _, _, t in held)]
+    if run is not _fence_run:
+        (error,) = errors
+        assert "SQL_former" in error
+        assert "SQL_current_tenant_id" in error
+
+
 class TestReconcileServiceRoles:
     """The service-only reconcile that runs when tenant isolation is off."""
 
@@ -869,10 +1025,10 @@ class TestTenantGrantedDbs:
         Resolved first: the seeds carry the {db} placeholder, and it is the
         resolved grants the reconciler parses.
         """
-        from dfe_engine.governance.ch.models import DEFAULT_TIERS
+        from dfe_engine.governance.ch.models import default_tiers
         from dfe_engine.governance.ch.reconciler import resolve_grant_databases
 
-        assert "dfe" in _tenant_granted_dbs(resolve_grant_databases(DEFAULT_TIERS, "dfe"))
+        assert "dfe" in _tenant_granted_dbs(resolve_grant_databases(default_tiers(), "dfe"))
 
 
 class TestRenderAll:
@@ -934,7 +1090,7 @@ class TestRenderAll:
         a fenced org user sees every source table automatically. The org user is
         confined by the tenant role + pin plus the otel deny policy, NOT by a
         narrowed grant."""
-        from dfe_engine.governance.ch.models import DEFAULT_SERVICE_ROLES, DEFAULT_TIERS
+        from dfe_engine.governance.ch.models import default_service_roles, default_tiers
 
         orgs = [_org("acme", ["acme"])]
         bindings = [
@@ -942,8 +1098,8 @@ class TestRenderAll:
             GroupChBinding(group="soc", org="acme"),  # org-scoped -> fenced
         ]
         stmts = _rec().render_all(
-            tiers=DEFAULT_TIERS,
-            service_roles=DEFAULT_SERVICE_ROLES,
+            tiers=default_tiers(),
+            service_roles=default_service_roles(),
             orgs=orgs,
             bindings=bindings,
             org_tables=[("dfe", "default")],

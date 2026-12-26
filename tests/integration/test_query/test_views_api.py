@@ -25,7 +25,7 @@ from dfe_engine.api.app import create_app
 from dfe_engine.api.deps import _registries
 from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
 from dfe_engine.governance.ch.bootstrap import TENANT_ISOLATION_ENV
-from dfe_engine.governance.ch.models import DEFAULT_SERVICE_ROLES
+from dfe_engine.governance.ch.models import default_service_roles
 from dfe_engine.settings import (
     APISettings,
     AuthSettings,
@@ -77,7 +77,7 @@ def _settings(tmp_path: Path, ch_params: dict) -> DFESettings:
 @pytest.fixture
 def stack(ch_params, ch_client, tmp_path, monkeypatch):
     """The engine API with tenant isolation off, over a table and two parameterised views."""
-    service_users = {r.user() for r in DEFAULT_SERVICE_ROLES}
+    service_users = {r.user() for r in default_service_roles()}
     taken = {
         r[0]
         for r in ch_client.query("SELECT name FROM system.users").result_rows
@@ -87,7 +87,7 @@ def stack(ch_params, ch_client, tmp_path, monkeypatch):
         pytest.skip(f"refusing to reconcile: service users already exist here: {sorted(taken)}")
 
     monkeypatch.setenv(TENANT_ISOLATION_ENV, "false")
-    for role in DEFAULT_SERVICE_ROLES:
+    for role in default_service_roles():
         monkeypatch.delenv(f"DFE_ENGINE_CLICKHOUSE_{role.name.upper()}_PASSWORD", raising=False)
     monkeypatch.delenv("DFE_ENGINE_QUERY_VIEWS_RESTRICTED_PASSWORD", raising=False)
 
@@ -133,7 +133,7 @@ def stack(ch_params, ch_client, tmp_path, monkeypatch):
         ch_client.command(f"DROP VIEW IF EXISTS `{DATA_DB}`.`{who_view}`")
         ch_client.command(f"DROP VIEW IF EXISTS `{DATA_DB}`.`{leak_view}`")
         ch_client.command(f"DROP TABLE IF EXISTS {table} SYNC")
-        for role in DEFAULT_SERVICE_ROLES:
+        for role in default_service_roles():
             ch_client.command(f"DROP USER IF EXISTS `{role.user()}`")
             ch_client.command(f"DROP ROLE IF EXISTS `{role.role()}`")
             ch_client.command(f"DROP SETTINGS PROFILE IF EXISTS `{role.profile()}`")

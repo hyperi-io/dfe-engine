@@ -61,6 +61,7 @@ from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud.routing import WriteOutcome
+from dfe_engine.governance.actions import hunt_as_written
 from dfe_engine.hunts.alert_hunt_link import delete_destinations_owned_by_hunt
 from dfe_engine.hunts.customers import CUSTOMER_TENANT_IDS, hunt_customers
 from dfe_engine.hunts.hunt_config_registry import (
@@ -187,7 +188,7 @@ def _validate_hunt_config(
 
 
 def _runnable_rules(
-    config: dict[str, Any], settings: Any, rules: Any
+    config: dict[str, Any], settings: Any, directory: Any
 ) -> list[tuple[str, str, RuleTables]]:
     """Each stored rule the hunt names, with its WHERE and its tables as the runner resolves them.
 
@@ -196,7 +197,6 @@ def _runnable_rules(
     """
     data_database = settings.clickhouse.effective_data_database
     rewriter = RuleRewriter()
-    directory = _rules_dir(settings, rules)
     runnable: list[tuple[str, str, RuleTables]] = []
     for entry in config.get("rules", []):
         name = str(entry["rule_name"])
@@ -224,6 +224,25 @@ def _runnable_rules(
     return runnable
 
 
+def hunt_targets(
+    config: dict[str, Any], settings: Any, rules_dir: Any
+) -> dict[tuple[str, str], None]:
+    """Each ``(database, table)`` a rule of the hunt writes detections to, once, in rule order.
+
+    An entry naming no rule is left out, since a hunt read from the deploy repo can hold one.
+
+    Args:
+        config: The hunt, each of its rules a mapping or a bare rule name.
+        settings: The engine settings.
+        rules_dir: The directory the runner reads rule files from.
+    """
+    rules = hunt_as_written(config).get("rules")
+    entries = rules if isinstance(rules, list) else []
+    named = [entry for entry in entries if isinstance(entry, dict) and "rule_name" in entry]
+    runnable = _runnable_rules({**config, "rules": named}, settings, rules_dir)
+    return dict.fromkeys((tables.target_db, tables.target_table) for _, _, tables in runnable)
+
+
 def _check_hunt_will_run(
     config: dict[str, Any], settings: Any, rules: Any, tenant_ids: list[str] | None
 ) -> None:
@@ -240,18 +259,14 @@ def _check_hunt_will_run(
             ``invalid_sql`` for a rule ClickHouse cannot run.
     """
     service = service_from_settings(settings)
-    runnable = _runnable_rules(config, settings, rules)
-    targets = dict.fromkeys((tables.target_db, tables.target_table) for _, _, tables in runnable)
-    reasons = [
-        reason for database, table in targets if (reason := service.target_error(database, table))
-    ]
-    if reasons:
-        raise ProblemError(
-            422, "Hunt not saved: " + "; ".join(reasons), code=ErrorCode.INVALID_TARGET
-        )
+    rules_dir = _rules_dir(settings, rules)
+    targets = hunt_targets(config, settings, rules_dir)
+    refusal = service.targets_error(targets)
+    if refusal:
+        raise ProblemError(422, f"Hunt not saved: {refusal}", code=ErrorCode.INVALID_TARGET)
     service.fence_targets(targets)
     problems: list[dict[str, Any]] = []
-    for name, where, tables in runnable:
+    for name, where, tables in _runnable_rules(config, settings, rules_dir):
         for error in service.check_stored(
             tables.source_db, tables.source_table, where, tenant_ids=tenant_ids
         ):
@@ -340,7 +355,7 @@ class HuntSummary(BaseModel):
     )
     error: str = Field(
         default="",
-        description="Why the runner cannot fire the hunt; empty when nothing stops it",
+        description="Why the runner cannot fire the hunt, or why its newest fire failed. Empty otherwise",
     )
 
 
@@ -491,7 +506,7 @@ class HuntDetailResponse(_HuntConfigFields):
     )
     error: str = Field(
         default="",
-        description="Why the runner cannot fire the hunt; empty when nothing stops it",
+        description="Why the runner cannot fire the hunt, or why its newest fire failed. Empty otherwise",
     )
 
     @classmethod
@@ -712,7 +727,7 @@ def _hunt_row_to_summary(
         auto_disabled_at=run.auto_disabled_at,
         auto_disabled_reason=run.auto_disabled_reason,
         missing_rules=missing,
-        error=_unreadable_rule_error(missing) if missing else "",
+        error=_unreadable_rule_error(missing) if missing else run.error,
     )
 
 
@@ -806,8 +821,9 @@ def list_hunts(
 
     Run state comes from ONE ClickHouse read across every listed hunt: the watermark
     (last run), the lease (running now), hunt_state (too aggressive) and hunt_run
-    (rows the last run wrote). Next due is derived, not stored. A hunt naming a rule
-    with no stored rule file carries ``missing_rules`` and an ``error``.
+    (rows the last run wrote, and the ``error`` of a newest fire that failed). Next due is
+    derived, not stored. A hunt naming a rule with no stored rule file carries
+    ``missing_rules`` and an ``error``.
     """
     raw = registry.list_hunts()
     if rule is not None:
@@ -976,7 +992,7 @@ def get_hunt(
 
     Each rule item carries the stored rule's description. A hunt naming a rule with
     no stored rule file carries ``missing_rules`` and an ``error``, and that item's
-    description is absent.
+    description is absent. Any other ``error`` is why the hunt's newest fire failed.
     """
     try:
         config = registry.get(name)
@@ -992,6 +1008,7 @@ def get_hunt(
     if run is not None:
         detail.auto_disabled_at = run.auto_disabled_at
         detail.auto_disabled_reason = run.auto_disabled_reason
+        detail.error = detail.error or run.error
     return detail
 
 

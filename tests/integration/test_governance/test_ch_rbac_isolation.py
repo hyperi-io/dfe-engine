@@ -30,7 +30,7 @@ import uuid
 
 import pytest
 
-from dfe_engine.governance.ch.models import TENANT_ROLE, tenant_policy_name
+from dfe_engine.governance.ch.models import tenant_policy_name, tenant_role
 from dfe_engine.governance.ch.render import render_pinned_user, render_tenant_axis
 
 from .conftest import count_as, drop_safely
@@ -136,7 +136,7 @@ def tenant_world(ch_client, ch_params):
             for stmt in render_pinned_user(u_nopin, _PW_HASH, tier_role=tier_role, org_ids=[]):
                 ch_client.command(stmt)
             # The misconfiguration case: tenant role granted, no pin.
-            ch_client.command(f"GRANT {TENANT_ROLE} TO {u_nopin}")
+            ch_client.command(f"GRANT {tenant_role()} TO {u_nopin}")
             # Granted roles must be DEFAULT so they are active on login (else the
             # row policy that targets the role would not apply).
             for u in users:

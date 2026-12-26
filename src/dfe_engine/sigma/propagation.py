@@ -385,6 +385,27 @@ class SigmaPropagator:
         outcome = self._hunts.save(hunt_name, config, created_by=self._actor)
         return hunt_name, outcome
 
+    def stored_hunts(self) -> dict[str, dict[str, Any]]:
+        """Each stored hunt a run would bind rules into, by name, bar a disabled one.
+
+        The run leaves the results tables of a stored hunt as they are.
+        """
+        sources: set[str] = set()
+        for sigma_id in self._selection.list_selected():
+            try:
+                sources.update(self._sources_for(self._catalog.get_rule(sigma_id)))
+            except ResourceNotFoundError:
+                continue
+        stored: dict[str, dict[str, Any]] = {}
+        for name in map(sigma_hunt_name, sorted(sources)):
+            try:
+                hunt = self._hunts.get(name)
+            except HuntConfigNotFoundError:
+                continue
+            if hunt.get("enabled", True) is not False:
+                stored[name] = hunt
+        return stored
+
     # -- orchestration --
 
     def propagate(
