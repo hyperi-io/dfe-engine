@@ -11,9 +11,19 @@
 Uses the shared conftest fixtures (client, admin_headers, viewer_headers).
 """
 
-from __future__ import annotations
+import errno
+from contextlib import contextmanager
 
 import pytest
+from fastapi.testclient import TestClient
+
+from dfe_engine.api.deps import _registries
+from dfe_engine.auth.groups import GroupStore
+from dfe_engine.auth.membership import sync_account_groups_for_membership_change
+from dfe_engine.settings import SeedOrg
+from tests.support.accounts import session_token
+from tests.support.present import present
+from tests.support.reauth import create_app_without_reauth
 
 # ---------------------------------------------------------------------------
 # POST /api/v1/orgs
@@ -437,6 +447,127 @@ class TestDeleteOrg:
         )
         resp = client.delete("/api/v1/orgs/acme", headers=viewer_headers)
         assert resp.status_code == 403
+
+    def test_a_recreated_org_takes_no_admin_its_delete_could_not_remove(
+        self, client, app, admin_headers, api_settings, monkeypatch
+    ):
+        client.post("/api/v1/orgs", json={"name": "acme"}, headers=admin_headers)
+        app.state.account_store.create("kim", "pw-kim-2026-long")
+        app.state.group_store.add_member("acme-admins", "kim")
+        sync_account_groups_for_membership_change(
+            app.state.account_store, "acme-admins", added=["kim"]
+        )
+        token = session_token(app, api_settings, {"sub": "kim"})
+        kim = {"Authorization": f"Bearer {token}"}
+        assert client.get("/api/v1/auth/accounts", headers=kim).status_code == 200
+
+        with monkeypatch.context() as patched:
+            _group_writes_fail(patched, "acme-admins")
+            gone = client.delete("/api/v1/orgs/acme", headers=admin_headers)
+            stuck = client.post("/api/v1/orgs", json={"name": "acme"}, headers=admin_headers)
+            absent = client.get("/api/v1/orgs/acme", headers=admin_headers)
+        made = client.post("/api/v1/orgs", json={"name": "acme"}, headers=admin_headers)
+
+        assert client.get("/api/v1/auth/accounts", headers=kim).status_code == 403
+        assert present(app.state.group_store.get("acme-admins")).members == []
+        assert made.status_code == 201, made.text
+        assert gone.status_code == 500, gone.text
+        assert "The org is deleted" in gone.json()["detail"]
+        assert "acme-admins" in gone.json()["detail"]
+        assert stuck.status_code == 503, stuck.text
+        assert "not created" in stuck.json()["detail"]
+        assert absent.status_code == 404
+
+
+def test_a_seeded_org_takes_no_admin_left_from_before(api_settings):
+    api_settings.orgs.seed_orgs = [SeedOrg(name="acme")]
+    app = create_app_without_reauth(settings=api_settings)
+    with TestClient(app):
+        app.state.account_store.create("kim", "pw-kim-2026-long")
+        app.state.group_store.add_member("acme-admins", "kim")
+        app.state.api_key_store.create("left", groups=["acme-admins"])
+        # A delete that stopped after the record went.
+        app.state.org_registry.delete("acme")
+    _registries.clear()
+
+    app = create_app_without_reauth(settings=api_settings)
+    with TestClient(app):
+        seeded = app.state.org_registry.get("acme")
+        members = present(app.state.group_store.get("acme-admins")).members
+        key = app.state.api_key_store.get("left")
+    _registries.clear()
+
+    assert (seeded is not None, members, key) == (True, [], None)
+
+
+@contextmanager
+def _group_unloadable(app, name: str):
+    """Damage group *name*'s file, and put it back after."""
+    path = app.state.group_store._path(name)
+    kept = path.read_text(encoding="utf-8")
+    path.write_text("members: [", encoding="utf-8")
+    yield
+    path.write_text(kept, encoding="utf-8", newline="\n")
+
+
+def test_a_delete_over_a_group_file_that_does_not_load_changes_nothing(client, app, admin_headers):
+    client.post("/api/v1/orgs", json={"name": "acme"}, headers=admin_headers)
+    client.put(
+        "/api/v1/orgs/acme/ingest-credentials/agents",
+        json={"listeners": ["http"]},
+        headers={**admin_headers, "If-None-Match": "*"},
+    )
+    app.state.api_key_store.create("bound", groups=["acme-viewers"], org="acme")
+
+    with _group_unloadable(app, "acme-admins"):
+        refused = client.delete("/api/v1/orgs/acme", headers=admin_headers)
+        kept = (
+            client.get("/api/v1/orgs/acme", headers=admin_headers).status_code,
+            app.state.org_registry.ingest_credentials.get("agents") is not None,
+            app.state.api_key_store.get("bound") is not None,
+        )
+    gone = client.delete("/api/v1/orgs/acme", headers=admin_headers)
+
+    assert (refused.status_code, kept) == (503, (200, True, True))
+    assert "nothing changed" in refused.json()["detail"]
+    assert gone.status_code == 204, gone.text
+
+
+def test_a_create_over_a_group_file_that_does_not_load_makes_nothing(client, app, admin_headers):
+    client.post("/api/v1/orgs", json={"name": "acme"}, headers=admin_headers)
+    # A delete that stopped after the record went.
+    app.state.org_registry.delete("acme")
+
+    with _group_unloadable(app, "acme-admins"):
+        refused = client.post("/api/v1/orgs", json={"name": "acme"}, headers=admin_headers)
+        absent = client.get("/api/v1/orgs/acme", headers=admin_headers)
+    made = client.post("/api/v1/orgs", json={"name": "acme"}, headers=admin_headers)
+
+    assert (refused.status_code, absent.status_code, made.status_code) == (503, 404, 201)
+
+
+def test_an_org_name_differing_only_in_case_from_a_stored_group_is_a_conflict(
+    client, app, admin_headers
+):
+    client.post("/api/v1/orgs", json={"name": "Acme"}, headers=admin_headers)
+
+    resp = client.post("/api/v1/orgs", json={"name": "acme"}, headers=admin_headers)
+
+    assert (resp.status_code, resp.json()["code"]) == (409, "conflict")
+    assert "'Acme-admins'" in resp.json()["detail"]
+    assert app.state.org_registry.get("acme") is None
+
+
+def _group_writes_fail(monkeypatch, name: str) -> None:
+    """Fail every update of group *name*, as a full disk would."""
+    real = GroupStore.update
+
+    def update(self, group, **fields):
+        if group == name:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(self, group, **fields)
+
+    monkeypatch.setattr(GroupStore, "update", update)
 
 
 # ---------------------------------------------------------------------------

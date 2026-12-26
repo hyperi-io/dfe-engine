@@ -36,7 +36,7 @@ that mints it.
 """
 
 import secrets as random_tokens
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any, assert_never
 
 from scalo.logger import logger
@@ -291,14 +291,22 @@ def _record_listed(registry: OrgRegistry) -> Tenancy:
 
 
 def sync_bearer_tokens(
-    registry: OrgRegistry, secrets: DfeSecrets, mirror: SecretsManager | None = None
+    registry: OrgRegistry,
+    secrets: DfeSecrets,
+    mirror: SecretsManager | None = None,
+    *,
+    change: Callable[[Tenancy], Tenancy] | None = None,
 ) -> list[str]:
     """Rewrite each listener's bearer secret that no longer matches the accepted credentials.
+
+    One sync runs at a time, on ``registry.bearer_lock``.
 
     Args:
         registry: The org registry holding the credentials.
         secrets: The secrets interface.
         mirror: The mirror Secret's manager, None when no mirror is configured.
+        change: What a write is about to do to the stored records, to take its tokens
+            off before it lands.
 
     Returns:
         The listeners whose secret, or mirror Secret key, was rewritten.
@@ -308,16 +316,19 @@ def sync_bearer_tokens(
             first, so a refused mirror leaves it current and the next sync retries the mirror.
     """
     rewritten: set[str] = set()
-    tenancy = _record_listed(registry)
-    entries = bearer_entries(accepted_credentials(tenancy), secrets)
-    for listener, content in entries.items():
-        path = bearer_secret_path(listener)
-        if secrets.get_or_none(path) == content:
-            continue
-        secrets.put(path, content)
-        rewritten.add(listener)
-    if mirror is not None:
-        rewritten.update(mirror_bearer_tokens(entries, mirror))
+    with registry.bearer_lock:
+        tenancy = _record_listed(registry)
+        if change is not None:
+            tenancy = change(tenancy)
+        entries = bearer_entries(accepted_credentials(tenancy), secrets)
+        for listener, content in entries.items():
+            path = bearer_secret_path(listener)
+            if secrets.get_or_none(path) == content:
+                continue
+            secrets.put(path, content)
+            rewritten.add(listener)
+        if mirror is not None:
+            rewritten.update(mirror_bearer_tokens(entries, mirror))
     return [listener for listener in BEARER_LISTENERS if listener in rewritten]
 
 

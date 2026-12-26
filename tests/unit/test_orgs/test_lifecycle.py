@@ -14,13 +14,19 @@ Per-org ClickHouse isolation moved to governance.ch.ChRbacReconciler (row
 policies on _org_id), so the lifecycle manager no longer touches ClickHouse.
 """
 
+import asyncio
+import errno
 import json
+import threading
 
 import httpx
 import pytest
+from scalo.secrets import SecretsError
 
+from dfe_engine.auth.groups import GroupStore
 from dfe_engine.orgs.lifecycle import OrgLifecycleManager
 from dfe_engine.orgs.registry import OrgRegistry
+from tests.support.present import present
 from tests.unit.test_auth.factories import make_group_store
 
 
@@ -179,6 +185,27 @@ async def test_create_org_makes_its_admin_and_viewer_groups(registry, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_a_create_whose_groups_fail_can_be_sent_again(registry, tmp_path, monkeypatch):
+    groups = make_group_store(directory=tmp_path / "groups")
+    manager = OrgLifecycleManager(registry, group_store=groups, hyperdx_client=None)
+    real = GroupStore.create
+
+    def full(self, name, *args, **kwargs):
+        if name == "acme-viewers":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(self, name, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(GroupStore, "create", full)
+        with pytest.raises(OSError, match="No space left"):
+            await manager.create_org("acme", admin_id="admin")
+
+    await manager.create_org("acme", admin_id="admin")
+
+    assert sorted(_group_shapes(store=groups)) == ["acme-admins", "acme-viewers"]
+
+
+@pytest.mark.asyncio
 async def test_delete_org_drops_its_groups_and_keeps_anothers(registry, tmp_path):
     groups = make_group_store(directory=tmp_path / "groups")
     manager = OrgLifecycleManager(registry, group_store=groups, hyperdx_client=None)
@@ -188,3 +215,51 @@ async def test_delete_org_drops_its_groups_and_keeps_anothers(registry, tmp_path
     await manager.delete_org("acme", admin_id="admin")
     left = (sorted(_group_shapes(store=groups)), registry.get("acme"))
     assert left == (["globex-admins", "globex-viewers"], None)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_delete_keeps_the_orgs_groups_and_members(registry, tmp_path, monkeypatch):
+    groups = make_group_store(directory=tmp_path / "groups")
+    manager = OrgLifecycleManager(registry, group_store=groups, hyperdx_client=None)
+    await manager.create_org("acme", admin_id="admin")
+    groups.add_member("acme-viewers", "kim")
+    before = _group_shapes(store=groups)
+
+    def refuse(*_args, **_kwargs):
+        raise SecretsError("the secrets backend refused")
+
+    monkeypatch.setattr(registry, "delete", refuse)
+    with pytest.raises(SecretsError):
+        await manager.delete_org("acme", admin_id="admin")
+
+    members = present(groups.get("acme-viewers")).members
+    assert (_group_shapes(store=groups), members) == (before, ["kim"])
+
+
+@pytest.mark.asyncio
+async def test_create_org_waits_for_a_secret_sync_off_the_event_loop(registry, manager):
+    def sync() -> None:
+        with registry.bearer_lock:
+            pass
+
+    registry.on_change(sync)
+    holding, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with registry.bearer_lock:
+            holding.set()
+            # Bounded, so a create that blocks the loop fails here instead of hanging.
+            release.wait(5)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    holding.wait(5)
+
+    created = asyncio.create_task(manager.create_org("acme", admin_id="admin"))
+    await asyncio.sleep(0)
+    waiting = not created.done()
+    release.set()
+    org = await created
+    holder.join(5)
+
+    assert (waiting, org.name) == (True, "acme")

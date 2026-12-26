@@ -77,9 +77,9 @@ from dfe_engine.orgs.ingest_credentials import (
     CredentialChangedError,
     CredentialGoneError,
     CredentialIdTakenError,
-    CredentialNotRemovedError,
     IngestCredential,
     IngestListener,
+    RecordNotChangedError,
     RevokedCredentialChangedError,
 )
 from dfe_engine.orgs.ingest_tokens import (
@@ -196,7 +196,7 @@ _BEHIND_A_ROTATE = (
 )
 _BEHIND_AN_EDIT = (
     "The edit is stored, but rewriting the receiver's bearer secrets failed, so until the next "
-    "sync a listener it dropped may still take the token and one it added may reject it. The "
+    "sync a listener it added may reject the token. The "
     "engine log has the reason"
 )
 
@@ -444,6 +444,9 @@ def _put(
         ProblemError: 412 or 409 ``conflict`` when another write changed or removed it since.
     """
     _store(request, credential, preconditions, current=current)
+    # An edit that only drops listeners wrote the bearer secrets before the record.
+    if set(credential.listeners) < set(current.listeners):
+        return None
     try:
         sync_bearer_tokens(
             _registry(request),
@@ -667,7 +670,8 @@ def _delete(
         ) from exc
     except (KeyError, CredentialChangedError) as exc:
         raise _changed_since_read(request, credential, preconditions) from exc
-    except CredentialNotRemovedError as exc:
+    except RecordNotChangedError as exc:
+        # The token's own secret is dropped by now, so no later sync writes it back.
         raise backend_failure(
             503,
             ErrorCode.SERVICE_UNAVAILABLE,
@@ -718,8 +722,9 @@ async def apply_ingest_credential(
     ``If-None-Match: *`` creates it and answers 201 with the token, once.
     ``If-Match: <etag>`` updates its orgs, default org and listeners and keeps its
     token, and answers 503, changing nothing, when it drops a listener the closed
-    list cannot record. Once the edit is stored it answers 200, and ``apps_sync_error``
-    says so where the bearer secrets were not rewritten. A credential id is unique across every org, so creating one another org
+    list cannot record or the token cannot be taken off. Once the edit is stored it
+    answers 200, and ``apps_sync_error`` says so where the bearer secrets were not
+    rewritten. A credential id is unique across every org, so creating one another org
     holds answers 409 ``credential_id_taken``, as does the engine's own
     ``dfe-engine-synthetic-data``. A binding the receiver could not
     hold answers 422 ``invalid_binding`` with a field error for each problem. A write
