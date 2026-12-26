@@ -817,12 +817,14 @@ def _listener(
     closed_reason: str | None = None,
     restart_required: list[str] | None = None,
     receiver_in_step: bool = True,
+    restart_command: str | None = None,
 ) -> IngestListenerResponse:
     holders = _covering(listing_credentials(tenancy, listener))
     return IngestListenerResponse(
         closed_reason=closed_reason,
         restart_required=restart_required or [],
         receiver_in_step=receiver_in_step,
+        restart_command=restart_command,
         name=listener,
         token_required=listener in listeners_needing_token(tenancy),
         credential_count=len(holders),
@@ -855,7 +857,8 @@ def list_ingest_listeners(request: Request, query: ListParams) -> Page[IngestLis
             closed_reason=reason,
             restart_required=waiting.get(name),
             receiver_in_step=name not in missed,
-        ).model_copy(update={"restart_command": command})
+            restart_command=command,
+        )
         for name in BEARER_LISTENERS
     ]
     return paginate(listeners, query)
@@ -894,6 +897,7 @@ def _write_listener(
                 token_required=close,
                 credential_count=len(holders),
                 credentials=_covering(holders),
+                restart_command=_restart_command(request.app.state.settings),
             )
         write = registry.token_listeners.require if close else registry.token_listeners.release
         write([listener], actor=actor)
@@ -907,7 +911,8 @@ def _write_listener(
         ) from exc
     except (ListNotReadError, ListWriteRefusedError, GitopsRemoteError, OSError) as exc:
         raise _not_saved(request, exc) from exc
-    return _listener(Tenancy.read(registry), listener)
+    command = _restart_command(request.app.state.settings)
+    return _listener(Tenancy.read(registry), listener, restart_command=command)
 
 
 _LISTENER_WRITE = [

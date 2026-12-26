@@ -1384,14 +1384,19 @@ class TestAListenerStaysClosed:
         ("target", "command"),
         [("docker", "make apply SERVICES=dfe-receiver"), ("kubernetes", None)],
     )
-    def test_the_list_names_the_command_that_restarts_the_receiver(
+    def test_the_list_and_a_write_name_the_command_that_restarts_the_receiver(
         self, client, app, admin_headers, orgs, target, command
     ):
         app.state.settings.deployment.target = target
 
         listed = client.get(LISTENERS, headers=admin_headers).json()["items"]
+        url = f"{LISTENERS}/http/close"
+        previewed = client.post(f"{url}?dry_run=true", headers=admin_headers).json()
+        written = client.post(url, headers=admin_headers).json()
 
         assert {item["restart_command"] for item in listed} == {command}
+        assert previewed["restart_command"] == command
+        assert written["restart_command"] == command
 
     def test_a_receiver_config_that_cannot_be_read_is_not_said_to_agree(
         self, client, app, admin_headers, orgs, tmp_path, monkeypatch
