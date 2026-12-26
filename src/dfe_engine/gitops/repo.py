@@ -215,6 +215,7 @@ class GitopsUnavailableError(GitopsRemoteError, ServiceUnavailable):
 
     Attributes:
         remote: The deploy repo URL, credentials stripped.
+        cloned: The repo is cloned, and the engine hasn't been able to start from it.
         retry_after_seconds: How long a caller should wait before trying again.
     """
 
@@ -222,6 +223,7 @@ class GitopsUnavailableError(GitopsRemoteError, ServiceUnavailable):
         super().__init__(message, transient=True)
         self.waking = waking
         self.remote = ""
+        self.cloned = False
         self.retry_after_seconds = 1
 
 
@@ -672,6 +674,7 @@ class GitopsRepo:
             return
         exc = GitopsUnavailableError("gitops deploy repo is not attached yet")
         exc.remote = redact_credentials(self._repo_url)
+        exc.cloned = (self._path / ".git").exists()
         exc.retry_after_seconds = math.ceil(self.next_attach_seconds)
         raise exc
 

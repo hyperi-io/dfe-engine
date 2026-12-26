@@ -131,6 +131,8 @@ class SetupContext:
     default_engine: str = "MergeTree"
     # The deploy repo says the bootstrap admin is retired: not seeded, stays disabled.
     admin_retired: bool = False
+    # The bootstrap admin can't sign in until the deploy repo is cloned.
+    admin_held: bool = False
     # A deploy repo is configured, so a retirement has somewhere durable to be recorded.
     gitops_enabled: bool = False
     # auth.source_provider_bindings, which decide the groups an IdP-owned account holds.
@@ -197,6 +199,7 @@ class SetupContext:
             default_engine=default_engine,
             default_ttl_days=default_ttl_days,
             admin_retired=admin_retirement.is_retired(stored),
+            admin_held=admin_retirement.sign_in_held(gitcrud),
             gitops_enabled=stored is not None,
             provider_bindings=dict(
                 _attr_path(state, "settings", "auth", "source_provider_bindings") or {}
@@ -463,7 +466,10 @@ def default_credentials(ctx: SetupContext) -> bool:
     so the admin's own change clears both at once.
     """
     return admin_on_default_password(
-        ctx.account_store, ctx.bootstrap_admin_name, ctx.bootstrap_admin_password
+        ctx.account_store,
+        ctx.bootstrap_admin_name,
+        ctx.bootstrap_admin_password,
+        held=ctx.admin_held,
     )
 
 

@@ -44,7 +44,7 @@ MINTED_ADMIN_PASSWORD = "a-minted-admin-password"
 def ctx(tmp_path: Path, monkeypatch) -> SetupContext:
     """A freshly bootstrapped deployment: seeded admin, nothing else configured."""
     accounts = AccountStore(tmp_path / "accounts")
-    accounts.create("admin", "changeme", groups=["dfe-admins"])
+    accounts.create("admin", "changeme", groups=["dfe-admins"], allow_protected=True)
     groups = GroupStore(tmp_path / "groups")
     groups.create("dfe-admins", ["admin"], members=["admin"])
     groups.create("dfe-viewers", ["viewer"])
@@ -156,7 +156,9 @@ def test_the_break_glass_account_does_not_count_as_the_first_user(ctx):
     operator-created identity, so a deployment holding only admin and it still
     has nobody to attribute work to.
     """
-    ctx.account_store.create(BREAKGLASS_USERNAME, "a-recovery-password", groups=["dfe-admins"])
+    ctx.account_store.create(
+        BREAKGLASS_USERNAME, "a-recovery-password", groups=["dfe-admins"], allow_protected=True
+    )
     present(ctx.group_store).add_member("dfe-admins", BREAKGLASS_USERNAME)
 
     assert STEP_FIRST_USER not in SETUP_MACHINE.evaluate(ctx).completed_steps
@@ -258,7 +260,13 @@ def test_default_credentials_clears_once_the_password_is_minted(ctx):
 def _issued_admin(tmp_path: Path) -> SetupContext:
     """The admin as the boot reconcile leaves it: the configured default, issued."""
     accounts = AccountStore(tmp_path / "issued")
-    accounts.create("admin", admin_account_password(), groups=["dfe-admins"], change_required=True)
+    accounts.create(
+        "admin",
+        admin_account_password(),
+        groups=["dfe-admins"],
+        change_required=True,
+        allow_protected=True,
+    )
     return SetupContext(account_store=accounts)
 
 
@@ -300,7 +308,7 @@ def test_context_takes_the_bootstrap_credential_from_settings(tmp_path):
 
 def test_context_carries_the_deploy_kind_and_fetch_command(tmp_path):
     accounts = AccountStore(tmp_path / "accounts")
-    accounts.create("admin", "changeme", groups=["dfe-admins"])
+    accounts.create("admin", "changeme", groups=["dfe-admins"], allow_protected=True)
     local = SimpleNamespace(
         admin_name="",
         admin_password="",

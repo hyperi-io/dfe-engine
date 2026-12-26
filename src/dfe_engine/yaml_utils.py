@@ -385,7 +385,7 @@ def _verified_text(data: Any, target: str | None) -> str:
 
 
 def yaml_fault(content: str) -> str:
-    """The key or line that stops *content* loading, with no value from it.
+    """The key or line that stops *content* loading, with no value from it, or empty when it loads.
 
     A parser's message can quote the content, and some of it is secret.
     """
@@ -394,6 +394,8 @@ def yaml_fault(content: str) -> str:
     except Exception as exc:
         if (mark := getattr(exc, "problem_mark", None)) is not None:
             return f"line {mark.line + 1} is not valid"
+    else:
+        return ""
     where = "its content is not valid"
     try:
         node = YAML(typ="safe").compose(StringIO(content))

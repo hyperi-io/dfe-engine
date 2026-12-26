@@ -21,6 +21,7 @@ whoever copies the fixture next.
 """
 
 import contextlib
+import errno
 import re
 import secrets
 import subprocess
@@ -46,6 +47,7 @@ from dfe_engine.auth import account_durability, admin_retirement, breakglass, re
 from dfe_engine.auth.accounts import hash_password, matches_digest
 from dfe_engine.auth.auth_settings import AuthSettingsError
 from dfe_engine.auth.reauth import REAUTH_HEADER
+from dfe_engine.gitcrud.engine import GitCrud
 from dfe_engine.gitcrud.forge import ForgeError, PullRequest
 from dfe_engine.gitops.repo import GitopsRefusedError, GitopsRemoteError, GitopsRepo
 from dfe_engine.secrets import build_secrets
@@ -552,6 +554,42 @@ class TestAReviewDeploymentRestarts:
             assert resp.json()["detail"] == f"{file} in the deploy repo can't be changed: {fault}"
             assert app.state.account_store.get("breakglass") == before
             assert (app.state.gitcrud.repo_path / file).read_text(encoding="utf-8") == content
+
+    @pytest.mark.parametrize(
+        ("error", "why"),
+        [
+            (PermissionError(errno.EACCES, "Permission denied"), "Permission denied"),
+            (TimeoutError("held by another writer"), "TimeoutError"),
+            (GitopsRemoteError("https://forge.example"), "the deploy repo's remote did not answer"),
+        ],
+        ids=["os", "lock", "remote"],
+    )
+    def test_a_reset_says_why_settings_that_load_were_not_read(
+        self, tmp_path, monkeypatch, error, why
+    ):
+        settings = _settings(tmp_path, gitops=True, env=PROD)
+        with _booted(settings) as (app, client):
+            before = app.state.account_store.get("breakglass")
+            headers = _alice(app, settings)
+            read = GitCrud._read_doc
+
+            def fail(crud, cls, name):
+                if name == "auth":
+                    raise error
+                return read(crud, cls, name)
+
+            monkeypatch.setattr(GitCrud, "_read_doc", fail)
+            resp = client.post(
+                f"{_ACCOUNTS}/breakglass/reset-password",
+                json={"new_password": _FIRST},
+                headers=headers,
+            )
+
+            assert resp.status_code == 503, resp.text
+            assert resp.json()["detail"] == (
+                f"{self._file('breakglass')} in the deploy repo can't be read right now: {why}"
+            )
+            assert app.state.account_store.get("breakglass") == before
 
     def test_a_refused_sign_in_names_the_settings_file_that_does_not_load(self, tmp_path):
         with _booted(_settings(tmp_path, gitops=True, env=PROD)) as (app, client):

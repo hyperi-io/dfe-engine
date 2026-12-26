@@ -818,7 +818,7 @@ class TestScimUsers:
     ):
         store = app.state.account_store
         if store.get(username) is None:
-            store.create(username, "p" * 14)
+            store.create(username, "p" * 14, allow_protected=True)
         body = {"schemas": [USER_SCHEMA], "active": False, "emails": "x"}
         resp = client.put(f"{BASE}/Users/{username}", json=body, headers=admin_headers)
         assert resp.status_code == 403, resp.text

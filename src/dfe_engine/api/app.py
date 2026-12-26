@@ -15,6 +15,7 @@ import functools
 from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI, Request
@@ -131,8 +132,6 @@ def _log_rules_without_sources(source_registry: Any) -> None:
 
 def _build_org_registry(app: FastAPI, settings: DFESettings) -> None:
     """Build the org registry and where your org is named."""
-    from pathlib import Path
-
     from dfe_engine.orgs.home import HomeOrgStore
     from dfe_engine.orgs.registry import OrgRegistry
     from dfe_engine.orgs.token_listeners import TokenListenerStore
@@ -254,12 +253,38 @@ def _named_step(name: str) -> Generator[None]:
         raise
 
 
+def _check_local_admin(crud: Any, settings: DFESettings, *, accounts_dir: Path | None) -> None:
+    """Refuse the shipped admin password outside a dev posture, unless the admin is retired.
+
+    Args:
+        crud: The deploy repo, or None when it isn't cloned or gitops is off.
+        settings: The engine's settings.
+        accounts_dir: The live accounts while the deploy repo isn't cloned. With no enabled
+            admin there, whether it is retired can't be told and the check waits.
+
+    Raises:
+        AuthSettingsError: The auth settings are there, and no version of them loads.
+        DefaultCredentialsError: No admin password was minted.
+    """
+    from dfe_engine.auth import auth_settings
+    from dfe_engine.auth.accounts import AccountStore
+    from dfe_engine.auth.bootstrap import admin_account_name, require_admin_password
+
+    local = settings.auth.local
+    retired = crud is not None and auth_settings.read(crud).admin_retired
+    if accounts_dir is not None:
+        admin = AccountStore(accounts_dir).get(admin_account_name(local.admin_name))
+        retired = admin is None or not admin.enabled
+    require_admin_password(local.admin_password, settings.env, retired=retired)
+
+
 def _start_from_stored_content(
     app: FastAPI,
     settings: DFESettings,
     crud: Any,
     *,
     accounts: Callable[..., tuple[Any, ...]],
+    accounts_dir: Path,
     seed_core: Callable[..., None],
     tables_converged: bool,
     source_registry: Any,
@@ -271,13 +296,15 @@ def _start_from_stored_content(
     """
     from dfe_engine.orgs.role_groups import ensure_org_role_groups
 
+    awaiting_repo = crud is None and app.state.gitcrud is not None
+    with _named_step("local admin"):
+        _check_local_admin(crud, settings, accounts_dir=accounts_dir if awaiting_repo else None)
+    if awaiting_repo:
+        logger.warning("The local admin can't sign in until the deploy repo is cloned")
     if crud is not None:
-        from dfe_engine.auth import auth_settings
         from dfe_engine.gitcrud.factory import seed_governance
         from dfe_engine.gitops.support_drift import log_support_drift
 
-        with _named_step("auth settings"):
-            auth_settings.read(crud)  # Raises when no version loads, before anything is written.
         with _named_step("governance settings"):
             seed_governance(crud.repo)
         # SUPPORT-DRIFT: name every component the deploy repo's pins.yaml moves
@@ -307,7 +334,7 @@ def _start_from_stored_content(
             reconciled, transforms = _compile_deploy_repo(app, settings, crud, source_registry)
 
     with _named_step("accounts"):
-        stores = accounts(gitcrud=crud)
+        stores = accounts(gitcrud=crud, awaiting_repo=awaiting_repo)
     # Seeded orgs skip the lifecycle, so every org's admin and viewer groups are made here.
     group_store = stores[1]
     with _named_step("org role groups"):
@@ -354,7 +381,6 @@ def _keep_bearer_tokens_in_step(app: FastAPI) -> None:
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     """Application lifespan: bootstrap registries on startup, cleanup on shutdown."""
     import asyncio
-    from pathlib import Path
 
     settings: DFESettings = app.state.settings
     health: HealthManager = app.state.health_manager
@@ -566,16 +592,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
     group_metrics = GroupMetrics(app.state.metrics_manager)
 
-    # Refuse to start on the shipped admin password outside a dev posture, unless
-    # the operator has retired the admin -- then an absent password is the point.
-    from dfe_engine.auth import admin_retirement
-    from dfe_engine.auth.bootstrap import require_admin_password, require_hashable_passwords
+    from dfe_engine.auth.bootstrap import require_hashable_passwords
 
-    require_admin_password(
-        settings.auth.local.admin_password,
-        settings.env,
-        retired=admin_retirement.is_retired(cloned),
-    )
     require_hashable_passwords(
         settings.auth.local.admin_password, settings.auth.local.seed_accounts
     )
@@ -596,6 +614,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         app,
         settings,
         accounts=accounts,
+        accounts_dir=auth_dir / "accounts",
         seed_core=seed_core,
         source_registry=source_registry,
     )

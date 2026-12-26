@@ -65,6 +65,11 @@ def is_retired(crud: GitCrud | None) -> bool:
         return False
 
 
+def sign_in_held(crud: GitCrud | None) -> bool:
+    """Whether the local admin waits for a deploy repo that isn't cloned, as only the repo has its retirement."""
+    return crud is not None and not crud.repo.attached
+
+
 def set_retired(crud: GitCrud, actor: str) -> PublishResult:
     """Commit the retirement fact. Direct, never routed through a review PR.
 

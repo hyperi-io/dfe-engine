@@ -228,7 +228,15 @@ Trust a domain only on a provider whose directory you control. An IdP that lets 
 
 Each linked sign-in also has a small link record under the account store's `links/` directory, named after the sign-in, which points at its account so a returning sign-in finds it in one read. An account's `identities` lists its linked sign-ins. `DELETE /api/v1/auth/accounts/{username}/identities/{key}` unlinks one, ends every session of the account and leaves the sign-in an account of its own. Deleting the account deletes its links, and deleting a provider unlinks every sign-in through it. Creating or editing an account refuses an email another linkable account holds (`409 email_taken`). Other accounts that share an email are left as they are.
 
+## Sign-in while the deploy repo can't be read
+
+- **The local admin** gets `503 service_unavailable` with a `Retry-After` until the deploy repo is cloned, because only the repo says whether the account is retired. A first install creates the account then.
+- **`breakglass`** can sign in with its password while the engine can't read `governance/settings/auth.yaml`, whatever `enabled` says there. That covers a repo that isn't cloned yet and a file with no version that loads. Where an earlier version loads, its `enabled` holds. An engine started on an empty auth directory has no `breakglass` account until the repo is cloned.
+- **Every other local account** signs in as usual.
+
 ## Local accounts and role changes
+
+A new account can't take the local admin's name or `breakglass`, whatever the letter case. If the store already has the admin's name in another letter case, the engine starts without a local admin and the log names the account to delete. The next start creates the admin. A seed account in the config with such a name stops the start.
 
 A local account signs in with its username, or with its email when exactly one local account holds that email vouched for, as linking counts it. A provisioned account with a password signs in with its `userName` as well. A stored account name always comes first. Failed sign-ins by email or `userName` count against the account name's throttle.
 

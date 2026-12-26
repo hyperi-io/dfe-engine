@@ -64,14 +64,16 @@ PASSWORD_FILE = PasswordFile(CLASS, NAME, section="breakglass")
 
 
 def _settings(crud: GitCrud) -> RecoverySettings:
-    """The auth settings, the defaults when no version of the file loads or there is no clone yet.
+    """The auth settings, the defaults when no version of the file loads.
 
-    Fail-soft on purpose: neither a file broken on main while the engine runs nor a forge
-    that was down at start must fail a login.
+    Fail-soft on purpose: a file broken on main while the engine runs must not 500 a login.
+
+    Raises:
+        GitopsUnavailableError: The deploy repo isn't cloned.
     """
     try:
         return auth_settings.read(crud)
-    except (AuthSettingsError, GitopsUnavailableError) as exc:
+    except AuthSettingsError as exc:
         logger.warning("No break-glass settings", error=str(exc))
         return RecoverySettings()
 
@@ -81,9 +83,14 @@ def _remote_hash(crud: GitCrud) -> str:
 
     Fail-soft: an unreachable remote must not stop a boot, and reading it as absent only
     costs a mint.
+
+    Raises:
+        GitopsUnavailableError: The deploy repo isn't cloned.
     """
     try:
         section = crud.get_remote(CLASS, NAME).get("breakglass")
+    except GitopsUnavailableError:
+        raise
     except Exception as exc:
         # Only the forge's own error is free of the file's content.
         error = str(exc) if isinstance(exc, GitopsRemoteError) else type(exc).__name__
@@ -110,11 +117,15 @@ def is_enabled(crud: GitCrud | None) -> bool:
 
     An absent setting leaves the recovery path open -- the account still needs its
     password, and failing closed here would remove the very escape hatch this account
-    exists to be.
+    exists to be. So does a deploy repo that isn't cloned yet.
     """
     if crud is None:
         return True
-    return _settings(crud).breakglass_enabled
+    try:
+        return _settings(crud).breakglass_enabled
+    except GitopsUnavailableError as exc:
+        logger.warning("Break-glass reads as enabled", error=str(exc))
+        return True
 
 
 def set_enabled(crud: GitCrud, enabled: bool, actor: str) -> None:
@@ -195,6 +206,10 @@ def seed(
     if read_heads is None:
         read_heads = partial(crud.repo.branch_heads, bound="read")
     digest = stored_hash(crud)
+    if not digest and account is not None:
+        # Lists the account while main's file can't say whether its password was replaced.
+        on_main = password_at_start(crud, PASSWORD_FILE, account, account_store, read_heads)
+        digest = on_main["password_hash"] if on_main is not None else ""
     if not digest and mint_password:
         try:
             auth_settings.check_writable(crud)
