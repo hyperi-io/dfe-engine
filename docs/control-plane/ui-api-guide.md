@@ -259,6 +259,7 @@ There is no progress stream: poll the operation, and read `metadata` for progres
 | `/orgs/{org}/ingest-credentials[/{credential}]` | list, get, apply, delete | An org's ingest credentials |
 | `/orgs/{org}/ingest-credentials/{credential}/rotate` | POST | Mint a new token in place of the old one |
 | `/ingest/listeners` | list | Which receiver listeners need a token, and how many credentials hold one |
+| `/ingest/listeners/{listener}/close` | POST | Make a listener need a token |
 | `/ingest/listeners/{listener}/open` | POST | Open a closed listener no credential lists |
 | `/rules` | POST | Create hunt rule |
 | `/rules/validate` | POST | Validate rule |
@@ -287,7 +288,9 @@ There is no progress stream: poll the operation, and read `metadata` for progres
 - Until the deploy repo is cloned, a write that needs the list answers `503` with `Retry-After`.
 - `GET /ingest/listeners` sets `closed_reason` on each listener when the list can't be read, which reads every one as closed.
 - A create that fails after closing a listener leaves it closed, and its error names the `open` call.
-- `open` needs `org:ingest_credentials:write` at system scope and a re-auth grant of kind `setting`, target `ingest_listeners`. It answers `409 listener_in_use` while a credential lists the listener.
+- A listener is every org's, so an operator closes it before an org's admin adds a credential to it. Below system scope, an apply that lists an open listener answers `409 listener_open` and changes nothing.
+- A caller holding `org:ingest_credentials:write` at system scope also closes a listener by applying a credential that lists it.
+- `close` and `open` need `org:ingest_credentials:write` at system scope and a re-auth grant of kind `setting`, target `ingest_listeners`. `open` answers `409 listener_in_use` while a credential lists the listener.
 - A rotate returns the new token once. One that stands although the receiver's bearer secrets were not rewritten answers `200` with the token and says so in `apps_sync_error`. A rotate that loses a race answers the same: `412` on an `If-Match` it sent, else `409 conflict`.
 
 `/rules/import` writes nothing and `/rules/preview` checks the condition as a save would and writes nothing. `/system/version` feeds the console footer. `/system/deployment` also says whether compiled routing reaches the running apps. It is what a pane must not guess. `/deployment/admin-links` returns each admin UI's name, purpose, URL and `up`, `down` or `unknown`. It is for `admin` and `infra_admin` only (`deployment:admin_links:read`).

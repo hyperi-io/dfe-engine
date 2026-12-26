@@ -154,6 +154,7 @@ routes = [
   { old = "GET /api/v1/ingest/compat-profiles", status = "unchanged" },
   { old = "GET /api/v1/ingest/compat-profiles/{profile}", status = "unchanged" },
   { old = "GET /api/v1/ingest/listeners", status = "unchanged" },
+  { old = "POST /api/v1/ingest/listeners/{listener}/close", status = "unchanged" },
   { old = "POST /api/v1/ingest/listeners/{listener}/open", status = "unchanged" },
   { old = "GET /api/v1/ingest/rules", status = "unchanged" },
   { old = "POST /api/v1/ingest/rules/order", status = "unchanged" },

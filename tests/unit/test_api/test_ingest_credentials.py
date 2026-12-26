@@ -48,6 +48,7 @@ from dfe_engine.orgs import ingest_tokens
 from dfe_engine.orgs import token_listeners as listener_store
 from dfe_engine.orgs.home import PLAIN_FILE
 from dfe_engine.orgs.ingest_credentials import (
+    BEARER_LISTENERS,
     SYNTHETIC_DATA_CREDENTIAL,
     IngestCredential,
     IngestListener,
@@ -392,7 +393,9 @@ class TestBindingAnotherOrg:
         assert resp.status_code == 403, resp.text
         assert client.get(f"{BASE}/agents", headers=admin_headers).json()["orgs"] == ["acme"]
 
-    def test_an_org_admin_may_bind_its_own_org(self, client, acme_admin):
+    def test_an_org_admin_may_bind_its_own_org(self, client, admin_headers, acme_admin):
+        _close(client, admin_headers)
+
         resp = _create(client, acme_admin)
 
         assert resp.status_code == 201, resp.text
@@ -697,6 +700,12 @@ LISTENERS = "/api/v1/ingest/listeners"
 def _delete(client, headers, name="agents", etag="", query=""):
     etag = etag or client.get(f"{BASE}/{name}", headers=headers).headers["ETag"]
     return client.delete(f"{BASE}/{name}{query}", headers={**headers, "If-Match": etag})
+
+
+def _close(client, headers, *names: str) -> None:
+    for name in names or BEARER_LISTENERS:
+        resp = client.post(f"{LISTENERS}/{name}/close", headers=headers)
+        assert resp.status_code == 200, resp.text
 
 
 def _listeners(client, headers) -> dict[str, tuple[bool, int]]:
@@ -1305,8 +1314,9 @@ class TestAListenerStaysClosed:
         listed = client.get(LISTENERS, headers=admin_headers).json()["items"]
         previewed = client.post(f"{LISTENERS}/http/open?dry_run=true", headers=admin_headers)
         opened = client.post(f"{LISTENERS}/http/open", headers=admin_headers)
+        shut = client.post(f"{LISTENERS}/http/close", headers=admin_headers)
 
-        for resp in (created, previewed, opened):
+        for resp in (created, previewed, opened, shut):
             assert resp.status_code == 409, resp.text
             assert resp.json()["code"] == "ingest_listeners_unreadable"
         assert all(UNREADABLE in item["closed_reason"] for item in listed)
@@ -1327,6 +1337,96 @@ class TestAListenerStaysClosed:
         resp = client.post(f"{LISTENERS}/http/open", headers=acme_admin)
 
         assert resp.status_code == 403
+
+
+class TestClosingAListener:
+    """Every org's senders share a listener, so only a caller at system scope closes one."""
+
+    @pytest.mark.parametrize("query", ["", "?dry_run=true"])
+    def test_an_org_admin_s_create_leaves_an_open_one_open(
+        self, client, app, admin_headers, acme_admin, query
+    ):
+        _close(client, admin_headers, "grpc")
+
+        resp = client.put(
+            f"{BASE}/agents{query}",
+            json={"listeners": ["grpc", "http"]},
+            headers={**acme_admin, **CREATE},
+        )
+
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["code"] == "listener_open"
+        assert f"{LISTENERS}/http/close" in resp.json()["detail"]
+        assert "grpc/close" not in resp.json()["detail"]
+        assert client.get(f"{BASE}/agents", headers=admin_headers).status_code == 404
+        assert _stored_tokens(app, "agents") == []
+        assert _listeners(client, admin_headers)["http"] == (False, 0)
+
+    def test_an_org_admin_s_edit_cannot_add_an_open_one(self, client, admin_headers, acme_admin):
+        _close(client, admin_headers, "grpc")
+        created = _create(client, acme_admin, listeners=["grpc"])
+        assert created.status_code == 201, created.text
+
+        added = client.put(
+            f"{BASE}/agents",
+            json={"listeners": ["grpc", "http"]},
+            headers={**acme_admin, "If-Match": created.headers["ETag"]},
+        )
+        kept = client.put(
+            f"{BASE}/agents",
+            json={"listeners": ["grpc"]},
+            headers={**acme_admin, "If-Match": created.headers["ETag"]},
+        )
+
+        assert added.status_code == 409, added.text
+        assert added.json()["code"] == "listener_open"
+        assert kept.status_code == 200, kept.text
+        assert _listeners(client, admin_headers)["http"] == (False, 0)
+
+    def test_an_org_admin_adds_one_after_the_close(self, client, admin_headers, acme_admin):
+        _close(client, admin_headers, "http")
+
+        resp = _create(client, acme_admin, listeners=["http"])
+
+        assert resp.status_code == 201, resp.text
+        assert _listeners(client, admin_headers)["http"] == (True, 1)
+
+    def test_a_close_reaches_the_receiver_and_an_open_undoes_it(
+        self, client, app, admin_headers, orgs, tmp_path
+    ):
+        gc = _wire(app, tmp_path)
+
+        previewed = client.post(f"{LISTENERS}/http/close?dry_run=true", headers=admin_headers)
+        before = _listeners(client, admin_headers)["http"]
+        closed = client.post(f"{LISTENERS}/http/close", headers=admin_headers)
+        again = client.post(f"{LISTENERS}/http/close", headers=admin_headers)
+
+        assert previewed.json()["dry_run"] is True
+        assert previewed.json()["token_required"] is True
+        assert before == (False, 0)
+        assert closed.json()["token_required"] is True, closed.text
+        assert closed.json()["apps_synced"]
+        assert again.status_code == 200, again.text
+        assert _mode(gc, "server") == "bearer"
+        assert client.post(f"{LISTENERS}/http/open", headers=admin_headers).status_code == 200
+        assert _mode(gc, "server") == "none"
+
+    def test_one_a_credential_lists_stays_closed(self, client, admin_headers, orgs):
+        _create(client, admin_headers, listeners=["http"])
+
+        resp = client.post(f"{LISTENERS}/http/close", headers=admin_headers)
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["credential_count"] == 1
+
+    @pytest.mark.parametrize("who", ["viewer_headers", "acme_admin"])
+    def test_only_a_caller_at_system_scope_closes_one(self, client, request, admin_headers, who):
+        headers = request.getfixturevalue(who)
+
+        resp = client.post(f"{LISTENERS}/http/close", headers=headers)
+
+        assert resp.status_code == 403, resp.text
+        assert _listeners(client, admin_headers)["http"] == (False, 0)
 
 
 class TestYourOrg:
