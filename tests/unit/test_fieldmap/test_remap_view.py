@@ -80,14 +80,14 @@ def test_source_column_alias():
 
 def test_json_derived_extract_and_cast():
     ddl = build_remap_view_ddl(_ecs_def(), db="dfe", table_name="filebeat_aws")
-    assert "CAST(assumeNotNull(_json).`event.action` AS Nullable(String)) AS `event.action`" in ddl
-    assert "toUInt16OrNull(toString(assumeNotNull(_json).`source.port`)) AS `source.port`" in ddl
+    assert "CAST(_json.`event.action` AS Nullable(String)) AS `event.action`" in ddl
+    assert "toUInt16OrNull(toString(_json.`source.port`)) AS `source.port`" in ddl
     assert "`host_name` AS `host.name`" in ddl
     # include_source_columns default True -> keep base cols
     assert "    *," in ddl or "    *\n" in ddl
 
 
-_P = "assumeNotNull(_json).`p`"
+_P = "_json.`p`"
 
 
 @pytest.mark.parametrize(

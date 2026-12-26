@@ -32,6 +32,7 @@ open (IdPs probe them before presenting a token). Responses use the SCIM
 media type and the SCIM error envelope.
 """
 
+import functools
 import hashlib
 import json
 import re
@@ -42,6 +43,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
+from scalo.concurrency import run_blocking
 from scalo.logger import logger
 from scim2_models import (
     AuthenticationScheme,
@@ -70,6 +72,7 @@ from dfe_engine.api.deps import (
     CurrentUser,
     ReauthGrant,
     accept_connector_key,
+    clear_deleted_group,
     is_own_account,
     provider_bindings,
     refuse_without_grant,
@@ -759,6 +762,9 @@ async def create_user(user: CurrentUser, request: Request) -> Response:
                 request=request,
                 user=user,
             )
+            # Off the event loop, ahead of the create, which would clear them on it.
+            if store.deletes.claimed({name}):
+                await run_blocking(functools.partial(store.claim, {name}))
             try:
                 # One write, so a crash leaves no half-made account.
                 created = store.create(
@@ -1031,6 +1037,9 @@ async def create_group(user: CurrentUser, request: Request) -> Response:
     refusal = org_role_refusal(group=Group(name=name), members=members, request=request)
     if refusal is not None:
         return scim_error(400, refusal, "invalidValue")
+    # Off the event loop, ahead of the create, which would clear them on it.
+    if store.deletes.claimed({name}):
+        await run_blocking(functools.partial(store.finish_delete, name))
     # create() decides, not get(): get() reports a stored group that does not load as absent.
     try:
         group = store.create(name, roles=[], description="", members=members)
@@ -1227,6 +1236,7 @@ async def delete_group(group_id: str, user: CurrentUser, request: Request) -> Re
         store.remove_member(group_id, username)
     sync_account_groups_for_membership_change(account_store, group_id, removed=members)
     store.delete(group_id)
+    await run_blocking(functools.partial(clear_deleted_group, request.app.state, group_id))
     request_ch_rbac_reconcile(request.app.state)
     details = _audit_details(
         members=members, source_id=group.source_id, source_provider=group.source_provider

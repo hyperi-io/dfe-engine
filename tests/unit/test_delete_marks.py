@@ -1,0 +1,90 @@
+#  Project:      dfe-engine
+#  File:         tests/unit/test_delete_marks.py
+#  Purpose:      What counts as a delete's mark, and that one is on disk before the delete
+#  Language:     Python
+#
+#  License:      BUSL-1.1
+#  Copyright:    (c) 2026 HYPERI PTY LIMITED
+
+import os
+import stat
+from pathlib import Path
+
+import pytest
+
+from dfe_engine import delete_marks as delete_marks_module
+from dfe_engine.delete_marks import DeleteMarks, MarkNotStoredError, SavedObjectsLeftError
+
+
+def _junk(records: Path) -> None:
+    """Everything that can turn up in the marks folder and is no mark."""
+    folder = records / ".deleting"
+    folder.mkdir(exist_ok=True)
+    (folder / ".nfs0001").touch()
+    (folder / "Folder").mkdir()
+    (folder / "Bad").write_bytes(b"\xff\xfe")
+    (folder / "Link").symlink_to(records / "nowhere")
+    (folder / "Sealed").touch()
+    (folder / "Sealed").chmod(0)
+
+
+@pytest.fixture
+def marks(tmp_path: Path):
+    marks = DeleteMarks(tmp_path)
+    with marks.marking("acme", ["t-acme"]):
+        pass
+    _junk(tmp_path)
+    yield marks
+    (tmp_path / ".deleting" / "Sealed").chmod(0o600)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file of any mode")
+def test_only_a_mark_is_listed_and_each_other_entry_is_logged_once(marks, monkeypatch):
+    warned: list[str] = []
+    errors: list[str] = []
+    for level, seen in (("warning", warned), ("error", errors)):
+        monkeypatch.setattr(
+            delete_marks_module.logger,
+            level,
+            lambda _message, seen=seen, **fields: seen.append(Path(fields["path"]).name),
+        )
+
+    for _ in range(2):
+        assert marks.names() == ["acme"]
+        # A record's name holds that record, whatever became of the file.
+        assert marks.claimed({"t-acme"}) == ["acme"]
+        assert marks.claimed({"Bad"}) == ["Bad"]
+        assert marks.claimed({"Sealed", "Folder", "Link", "gamma"}) == ["Folder", "Link", "Sealed"]
+
+    assert warned == [".nfs0001"]
+    assert sorted(errors) == ["Bad", "Folder", "Link", "Sealed"]
+    for name in ("Folder", "Bad", "Sealed", "Link"):
+        with pytest.raises(SavedObjectsLeftError), marks.held(name):
+            pass
+    with marks.held(".nfs0001") as lines:
+        assert lines is None
+
+
+def test_a_mark_and_its_folder_are_synced(tmp_path: Path, monkeypatch):
+    synced: list[bool] = []
+    real = os.fsync
+
+    def fsync(fd: int) -> None:
+        synced.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+
+    with DeleteMarks(tmp_path).marking("acme"):
+        assert False in synced
+        assert True in synced
+
+
+def test_a_mark_the_disk_will_not_sync_stops_the_delete(tmp_path: Path, monkeypatch):
+    def fsync(_fd: int) -> None:
+        raise OSError(5, "I/O error")
+
+    monkeypatch.setattr(os, "fsync", fsync)
+
+    with pytest.raises(MarkNotStoredError), DeleteMarks(tmp_path).marking("acme"):
+        pass

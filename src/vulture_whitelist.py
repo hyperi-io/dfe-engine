@@ -37,7 +37,15 @@ _.clickhouse_host, _.config_schema, _.consumer_group, _.copy_directives, _.core_
 _.create_table, _.deploy_target, _.desired_partitions, _.desired_replication_factor
 _.directory_setting, _.editable, _.expires_in, _.execution_id, _.explain_queries
 _.field_count, _.groups_skipped, _.sigma_field
-_.has_schema, _.header_fields, _.highest, _.highest_7d, _.highest_7d_label, _.hunt_count
+(
+    _.has_fetcher,
+    _.has_schema,
+    _.header_fields,
+    _.highest,
+    _.highest_7d,
+    _.highest_7d_label,
+    _.hunt_count,
+)
 _.json_column, _.landed_in_default, _.mapping_count, _.member_count
 (
     _.min_interval_seconds,
@@ -84,12 +92,11 @@ _.waking_budget_seconds
 _.DEPRECATED, _.GIT_TOKEN, _.HYPERSEC, _.PAUSED, _.RANDOM, _.SOURCE, _.STOPPED, _.USAGE
 
 # pySigma's TextQueryBackend reads these class attributes and calls these methods by name.
-_.backend_processing_pipeline, _.cidr_expression, _.convert_condition_field_eq_val_str
-_.correlation_methods, _.escape_and_quote_field, _.finalize_query_default
+_.correlation_methods, _.finalize_query_default, _.finish_query, _.formats
 
 # Reached by Python or a library through a protocol or hook.
 _.__getattr__, _._rendering_index, _._shape_only, _.context_settings, _.default_flow_style
-_.external_topics, _.preserve_quotes, _.show
+_.external_topics, _.log_errors, _.preserve_quotes, _.show
 
 # Declared by a base class for its subclasses to implement or fill.
 _.healthcheck, _.Output
@@ -114,9 +121,7 @@ _.add_verify_key_pem, _.candidate_fields
 _.FORK_ACCEPTS
 _.get_version, _.list_adapters
 _.load_plan, _.protocol_paths, _.query_names, _.read_payload, _.save_plan
+_.write_batches
 
 # Registry entries the schema vocabulary route reads through pydantic from_attributes.
 _.retired_names, _.retired_attributes, _.ch_overrides
-
-# The Sigma compiler reads a source's column types through this.
-_.source_column_types

@@ -15,6 +15,7 @@ PUT  /api/v1/ingest/compat                      -> apply them
 GET  /api/v1/ingest/compat-profiles             -> list the stored profiles
 GET  /api/v1/ingest/compat-profiles/{profile}   -> get one
 GET  /api/v1/ingest/listeners                   -> which listeners need a token
+POST /api/v1/ingest/listeners/{listener}/close  -> make one need a token
 POST /api/v1/ingest/listeners/{listener}/open   -> open a closed one
 
 The receiver's rules are compiled from the sources and the profiles they bind,
@@ -30,10 +31,11 @@ Reads need ``source:read`` at system scope or in one of the caller's orgs, write
 not hold are left out of the list. The bindings and profiles are the deployment's
 own and shared by every source, so any reader sees them.
 
-A listener needs a bearer token from the first ingest credential that lists it, and
-stays that way after the last one goes, until it is opened here. Reads need
-``org:read`` and ``open`` needs ``org:ingest_credentials:write``, both at system
-scope, because a listener is the whole deployment's.
+A listener needs a bearer token once it is closed here, and stays that way until it
+is opened here. Only a caller at system scope closes one, so an org's admin adds an
+ingest credential to a listener after that. Reads need ``org:read``, and ``close``
+and ``open`` need ``org:ingest_credentials:write``, all at system scope, because a
+listener is the whole deployment's.
 """
 
 import functools
@@ -52,10 +54,12 @@ from scalo.api import (
     paginate,
 )
 from scalo.concurrency import run_blocking
+from scalo.logger import logger
 
 from dfe_engine.api.deps import (
     CurrentUser,
     SourceReg,
+    get_interactive_clickhouse_client,
     require_action,
     require_ingest_listeners_reauth,
     require_own_org_action,
@@ -71,6 +75,8 @@ from dfe_engine.api.v1.sources import (
     source_model_is_readable,
 )
 from dfe_engine.api.write_turn import WRITE_TURN
+from dfe_engine.appmgmt import appconfig
+from dfe_engine.appmgmt.operations import OperationalReader
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud import ConcurrencyConflictError
@@ -90,8 +96,12 @@ from dfe_engine.ingest.store import (
     profile_etag,
 )
 from dfe_engine.orgs.ingest_credentials import BEARER_LISTENERS, IngestListener
-from dfe_engine.orgs.ingest_tokens import listeners_needing_token, listing_credentials
-from dfe_engine.orgs.registry import OrgRegistry
+from dfe_engine.orgs.ingest_tokens import (
+    listeners_needing_token,
+    listing_credentials,
+    unreadable_listed,
+)
+from dfe_engine.orgs.registry import OrgRegistry, UnreadableOrgError
 from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.orgs.token_listeners import UnreadableListenersError
 from dfe_engine.services.source_routing import (
@@ -611,6 +621,12 @@ class IngestListenerResponse(BaseModel):
         default=None,
         description="Why every listener reads as closed, when the closed list cannot be read",
     )
+    restart_required: list[str] = Field(
+        default_factory=list,
+        description="One command per app still to restart before this listener behaves as "
+        "token_required says. Set until the app reports a start since the change. Empty "
+        "where a chart restarts it",
+    )
 
 
 class IngestListenerWriteResponse(IngestListenerResponse):
@@ -637,11 +653,48 @@ def _unread(registry: OrgRegistry) -> str | None:
     return None
 
 
+def _started(settings: Any, telemetry_name: str) -> float | None:
+    """When the app reporting as *telemetry_name* last started, None where that can't be read."""
+    try:
+        client = get_interactive_clickhouse_client(settings)
+        database = settings.clickhouse.effective_data_database
+        return OperationalReader(client, database).status(telemetry_name).started_epoch
+    except Exception as exc:  # whatever stops the read, the restart can't be confirmed
+        logger.warning("app start not read", app=telemetry_name, error=str(exc))
+        return None
+
+
+def _awaiting_restart(settings: Any) -> dict[IngestListener, list[str]]:
+    """The command each listener still waits on, forgetting those a later start has taken."""
+    recorded = appconfig.listener_restarts(settings)
+    started = {
+        name: _started(settings, name)
+        for name in {restart.telemetry_name for restart in recorded.values()}
+    }
+    waiting: dict[IngestListener, list[str]] = {}
+    taken: list[IngestListener] = []
+    for listener, restart in recorded.items():
+        start = started[restart.telemetry_name]
+        # Whole seconds, which is all an app's start time may carry.
+        if start is not None and start >= int(restart.since):
+            taken.append(listener)
+        else:
+            waiting[listener] = [restart.command]
+    if taken:
+        appconfig.drop_listener_restarts(settings, taken)
+    return waiting
+
+
 def _listener(
-    tenancy: Tenancy, listener: IngestListener, *, closed_reason: str | None = None
+    tenancy: Tenancy,
+    listener: IngestListener,
+    *,
+    closed_reason: str | None = None,
+    restart_required: list[str] | None = None,
 ) -> IngestListenerResponse:
     return IngestListenerResponse(
         closed_reason=closed_reason,
+        restart_required=restart_required or [],
         name=listener,
         token_required=listener in listeners_needing_token(tenancy),
         credential_count=len(listing_credentials(tenancy, listener)),
@@ -658,14 +711,18 @@ def list_ingest_listeners(request: Request, query: ListParams) -> Page[IngestLis
     registry = request.app.state.org_registry
     tenancy = Tenancy.read(registry)
     reason = _unread(registry)
-    listeners = [_listener(tenancy, name, closed_reason=reason) for name in BEARER_LISTENERS]
+    waiting = _awaiting_restart(request.app.state.settings)
+    listeners = [
+        _listener(tenancy, name, closed_reason=reason, restart_required=waiting.get(name))
+        for name in BEARER_LISTENERS
+    ]
     return paginate(listeners, query)
 
 
-def _open(
-    request: Request, listener: IngestListener, *, actor: str, dry_run: bool
+def _write_listener(
+    request: Request, listener: IngestListener, *, actor: str, close: bool, dry_run: bool
 ) -> IngestListenerResponse:
-    """Drop *listener* from the closed list.
+    """Add *listener* to the closed list where *close*, else drop it from the list.
 
     Raises:
         ProblemError: 409 ``listener_in_use`` while an accepted credential lists it,
@@ -675,7 +732,9 @@ def _open(
     registry = request.app.state.org_registry
     tenancy = Tenancy.read(registry)
     holders = listing_credentials(tenancy, listener)
-    if holders:
+    if not close and listener in unreadable_listed(tenancy):
+        raise UnreadableOrgError(sorted(tenancy.unreadable))
+    if holders and not close:
         named = ", ".join(f"'{c.name}' of org '{c.org}'" for c in holders)
         raise ProblemError(
             409,
@@ -687,26 +746,83 @@ def _open(
         # Read first, so a dry run answers as the write would.
         registry.token_listeners.get()
         if dry_run:
-            return IngestListenerResponse(name=listener, token_required=False, credential_count=0)
-        registry.token_listeners.release([listener], actor=actor)
+            return IngestListenerResponse(
+                name=listener, token_required=close, credential_count=len(holders)
+            )
+        write = registry.token_listeners.require if close else registry.token_listeners.release
+        write([listener], actor=actor)
     except UnreadableListenersError as exc:
         raise unreadable_listeners(exc) from exc
     except ConcurrencyConflictError as exc:
         raise ProblemError(
             409,
-            "The deploy repo changed while the listener was being opened, retry",
+            "The deploy repo changed while the closed listeners were being stored, retry",
             code=ErrorCode.CONFLICT,
         ) from exc
     return _listener(Tenancy.read(registry), listener)
 
 
+_LISTENER_WRITE = [
+    Depends(require_action(scopes_dict["org_ingest_credentials_write"])),
+    Depends(require_ingest_listeners_reauth),
+]
+
+
+async def _listener_write(
+    request: Request,
+    listener: IngestListener,
+    *,
+    user: CurrentUser,
+    close: bool,
+    dry_run: bool,
+) -> IngestListenerWriteResponse:
+    """Close or open *listener*, then bring the apps into step."""
+    written = await run_blocking(
+        functools.partial(
+            _write_listener,
+            request,
+            listener,
+            actor=user.user_id,
+            close=close,
+            dry_run=dry_run,
+        )
+    )
+    stored = written.model_dump(exclude={"restart_required"})
+    if dry_run:
+        return IngestListenerWriteResponse(**stored, dry_run=True)
+    change = "closed" if close else "opened"
+    audit_resource_change(user.user_id, "ingest_listener", listener, change)
+    synced = await run_blocking(functools.partial(reconcile_tenancy, request, user))
+    return IngestListenerWriteResponse(
+        **stored,
+        dry_run=False,
+        apps_synced=list(synced.changes) if synced is not None else [],
+        apps_sync_error=synced.error if synced is not None else None,
+        restart_required=synced.restart_required if synced is not None else [],
+    )
+
+
+@router.post(
+    "/listeners/{listener}/close",
+    response_model=IngestListenerWriteResponse,
+    dependencies=_LISTENER_WRITE,
+)
+async def close_ingest_listener(
+    listener: IngestListener, user: CurrentUser, request: Request, dry_run: DryRun
+) -> IngestListenerWriteResponse:
+    """Make a listener take only requests with a token, from every org's senders.
+
+    An org's admin can add an ingest credential to it from then. A sender without a
+    token gets 401 once the receiver has the change. Closing a closed listener changes
+    nothing.
+    """
+    return await _listener_write(request, listener, user=user, close=True, dry_run=dry_run)
+
+
 @router.post(
     "/listeners/{listener}/open",
     response_model=IngestListenerWriteResponse,
-    dependencies=[
-        Depends(require_action(scopes_dict["org_ingest_credentials_write"])),
-        Depends(require_ingest_listeners_reauth),
-    ],
+    dependencies=_LISTENER_WRITE,
     responses={409: {"description": "listener_in_use: an ingest credential still lists it"}},
 )
 async def open_ingest_listener(
@@ -717,17 +833,4 @@ async def open_ingest_listener(
     Only a listener no accepted ingest credential lists can be opened. A record it then
     takes lands under the default tenant id. Opening an open listener changes nothing.
     """
-    opened = await run_blocking(
-        functools.partial(_open, request, listener, actor=user.user_id, dry_run=dry_run)
-    )
-    if dry_run:
-        return IngestListenerWriteResponse(**opened.model_dump(), dry_run=True)
-    audit_resource_change(user.user_id, "ingest_listener", listener, "opened")
-    synced = await run_blocking(functools.partial(reconcile_tenancy, request, user))
-    return IngestListenerWriteResponse(
-        **opened.model_dump(),
-        dry_run=False,
-        apps_synced=list(synced.changes) if synced is not None else [],
-        apps_sync_error=synced.error if synced is not None else None,
-        restart_required=synced.restart_required if synced is not None else [],
-    )
+    return await _listener_write(request, listener, user=user, close=False, dry_run=dry_run)

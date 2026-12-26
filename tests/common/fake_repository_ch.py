@@ -9,8 +9,8 @@
 """In-memory stand-in for ClickHouseClientWrapper covering RepositoryStore SQL.
 
 Implements exactly what the store issues: the presence read ``ensure_schema``
-makes, the INSERT-with-data path, and the two SELECT shapes (get by key vs list
-a namespace). SELECT honours ReplacingMergeTree(updated_at, is_deleted) FINAL
+makes, the INSERT-with-data path, and the three SELECT shapes (get by key, list a
+namespace, every key of a scope). SELECT honours ReplacingMergeTree(updated_at, is_deleted) FINAL
 semantics: latest updated_at wins per key (last insert wins on ties, matching
 ClickHouse merge behaviour), tombstones hide the row.
 
@@ -112,7 +112,7 @@ class FakeRepositoryCH:
                 continue
             if row["scope_id"] != params["scope_id"]:
                 continue
-            if row["namespace"] != params["namespace"]:
+            if "namespace" in params and row["namespace"] != params["namespace"]:
                 continue
             if "key" in params and row["key"] != params["key"]:
                 continue
@@ -124,6 +124,9 @@ class FakeRepositoryCH:
 
     def _select(self, params: dict[str, Any]) -> list[tuple]:
         live = self._live_rows(params)
+        if "namespace" not in params:
+            # RepositoryStore._SCOPE_SQL column order
+            return [(r["namespace"], r["key"], r["updated_at"]) for r in live]
         if "key" in params:
             # RepositoryStore._GET_SQL column order
             return [

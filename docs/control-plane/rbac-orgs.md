@@ -8,6 +8,16 @@ This page is sections 6 and 7 of [rbac.md](rbac.md), kept under those numbers so
 
 YAML-backed CRUD via `OrgRegistry`, one file per org in `orgs/` under `DFE_CONFIG_DIR` (`src/dfe_engine/api/app.py`).
 
+An org file that does not load leaves its org out, and the engine logs one error naming the file. A file lacking any of `display_name`, `org_ids`, `enabled`, `created_at` or `updated_at` does not load. The other orgs work and readiness is unchanged. Until the file is fixed:
+
+- The org's accounts and API keys are refused with `401 org_unreadable`.
+- Every ingest credential naming the org loses its token on the receiver, and the listeners it lists stay closed.
+- A group claiming an org that can't be told gets no ClickHouse user, and HyperDX gives no connection to a caller in such a group.
+- A write or delete that needs the file answers `503` naming it, and changes nothing. That includes creating any org and changing another org's `org_ids`, because tenant ids are checked across orgs.
+- The boot seed creates no org.
+
+Org files declaring one tenant id are treated the same way, every one of them, because their rows can't be told apart. One error names them, and the fix is in the files.
+
 ### 6.2 Org Creation Flow
 
 `POST /api/v1/orgs` stores the org's tenant ids in its hunts, creates the org and its `<org>-admins` and `<org>-viewers` groups, then reconciles ClickHouse RBAC and asks dfe-hyperdx for a team (`src/dfe_engine/api/v1/orgs.py`, `src/dfe_engine/orgs/lifecycle.py`).
@@ -67,7 +77,10 @@ A reconcile that raises, ClickHouse unreachable being the usual cause, is logged
 A hunt stores the tenant ids each of its customer orgs resolved to, because the hunt runner reads the deploy repo and the org registry is not in it. `POST /api/v1/orgs`, and `PUT` and `DELETE` on `/api/v1/orgs/{name}`, store the org's tenant ids afresh in every hunt naming it, as one deploy-repo commit, before the org itself is written. A hunt write that fails leaves the org as it was, so the same request can be sent again, and a `PUT` with nothing changed repairs a hunt holding stale ids.
 
 - Delete: the hunt keeps the org's name and loses its ids, so it fails as `unknown_customers` and holds its watermark until someone edits it.
-- Groups: the delete removes the org's providers and accounts and revokes its API keys, takes `<org>-admins` and `<org>-viewers` off every other key, then drops both groups. A key that named no other group is revoked. A create does the same for whatever an earlier org of the name left, and a group file that does not load stops the delete or create with `503`.
+- Bound records: the delete removes the org's providers and accounts and revokes its API keys, takes `<org>-admins` and `<org>-viewers` off every other key, then drops both groups and their ClickHouse passwords, with the org's own. A key that named no other group is revoked, and provider ids come off keys as names do. A group written by hand for the org is the operator's to remove.
+- Saved objects: the delete also clears what `/repository` holds under the org's name, its tenant ids and its two groups. Deleting a group or an account clears its own, and an org update clears what was saved under a tenant id it drops, unless another org holds that id. While ClickHouse can't be reached the change still succeeds and stays marked, and the engine finishes it once ClickHouse answers. Until then a create, update or first sign-in that takes the name or one of the ids answers `503`. No org's saved objects are cleared while any org file does not load, and a delete whose ClickHouse password stays is held the same way. A mark that can't be read holds the account, group or organisation its file is named for, and the server log names it. While an organisation's mark can't be read, no organisation takes a tenant id its record doesn't already hold, so a create answers `503`. Fix the file. Removing it instead leaves what the `repository` table of the data database holds under the deleted name and ids, so clear those rows first: no route clears a whole scope.
+- A create removes whatever an earlier org of the name left, its ingest tokens included. The boot seed writes a missing org back with what is stored under its name and logs one warning with the counts. Where an unfinished delete held the seeded org's name or a tenant id, the seed first removes what it left, and creates nothing while it can't.
+- A group file that does not load stops the delete or create with `503`. So does an API key, account or sign-in provider file, for any delete and for a create it may name. The key list and revoke answer `503` for any damaged key file.
 - Rename: an org's name is its identity, so `PUT` cannot change it.
 - Review: production with `DFE_ENGINE_GITOPS_MODE=team` puts the hunt change on one review branch, the org answer has the `X-DFE-Review-Required` header, and the runner keeps the old ids until it is merged.
 

@@ -51,8 +51,9 @@ import copy
 import os
 import shutil
 import stat
-from collections.abc import Callable
-from dataclasses import dataclass
+import time
+from collections.abc import Callable, Iterable
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +61,7 @@ from scalo.logger import logger
 
 from dfe_engine.gitcrud import GitCrud
 from dfe_engine.gitcrud.engine import ResourceNotFoundError, del_path, get_path, set_path
+from dfe_engine.orgs.ingest_credentials import LISTENER_SECTIONS, IngestListener
 from dfe_engine.yaml_utils import (
     YAMLError,
     deep_merge,
@@ -235,6 +237,78 @@ class RenderedApp:
         if not self.restart_required:
             return ""
         return RESTART_HINT.format(command=self.apply_command.format(service=self.container))
+
+
+# Kept beside the rendered apps: the listener changes the receiver takes only at a restart.
+_LISTENER_RESTARTS_FILE = ".listener-restarts.yaml"
+
+
+@dataclass(frozen=True, slots=True)
+class ListenerRestart:
+    """A change to whether a listener needs a token, not yet taken by a restart."""
+
+    since: float
+    """When the changed config was rendered, as a Unix time."""
+
+    command: str
+    """What applies it."""
+
+    telemetry_name: str
+    """The name the receiver reports under, whose start time says whether it has restarted."""
+
+
+def listener_restarts(settings: Any) -> dict[IngestListener, ListenerRestart]:
+    """The restarts recorded for the receiver's listeners, none where no chart is stood in for."""
+    if not enabled(settings):
+        return {}
+    path = _out_root(settings) / _LISTENER_RESTARTS_FILE
+    try:
+        held = yaml_load(path) if path.is_file() else None
+        return {name: ListenerRestart(**entry) for name, entry in (held or {}).items()}
+    except (OSError, YAMLError, TypeError, AttributeError) as exc:
+        logger.warning("listener restarts not read", path=str(path), error=str(exc))
+        return {}
+
+
+def drop_listener_restarts(settings: Any, listeners: Iterable[IngestListener]) -> None:
+    """Forget the recorded restarts of *listeners*, once the receiver has taken them."""
+    held = listener_restarts(settings)
+    for listener in listeners:
+        held.pop(listener, None)
+    _write_listener_restarts(_out_root(settings), held)
+
+
+def _write_listener_restarts(out_root: Path, held: dict[IngestListener, ListenerRestart]) -> None:
+    """Store *held*. A directory that refuses it costs the report, never the render."""
+    path = out_root / _LISTENER_RESTARTS_FILE
+    try:
+        _atomic_write(path, yaml_dump_string({name: asdict(r) for name, r in held.items()}))
+    except OSError as exc:
+        _report_unwritable(path.name, out_root, exc)
+
+
+def _auth_modes(rendered: str) -> dict[IngestListener, str]:
+    """Each bearer listener's auth mode in a rendered receiver config."""
+    try:
+        loaded = yaml_load_string(rendered)
+    except YAMLError:  # an unreadable previous render shows no listener closed
+        loaded = None
+    config = loaded if isinstance(loaded, dict) else {}
+    return {
+        listener: get_path(config, f"{section}.auth.mode", default="none")
+        for listener, section in LISTENER_SECTIONS.items()
+    }
+
+
+def _record_listener_restarts(
+    settings: Any, previous: str, rendered: str, restart: ListenerRestart
+) -> None:
+    """Keep *restart* for each listener whose auth mode this render moved."""
+    before, after = _auth_modes(previous), _auth_modes(rendered)
+    moved = [listener for listener in LISTENER_SECTIONS if before[listener] != after[listener]]
+    if moved:
+        held = listener_restarts(settings) | dict.fromkeys(moved, restart)
+        _write_listener_restarts(_out_root(settings), held)
 
 
 def enabled(settings: Any) -> bool:
@@ -939,7 +1013,7 @@ def _render_one(
     )
     # A new instance has no container yet, so the deployer creates one rather
     # than restarting anything: `up` reads the index this render just wrote.
-    return RenderedApp(
+    result = RenderedApp(
         service=app.service,
         instance=instance.instance if instance is not None else "",
         directory=app_dir,
@@ -950,6 +1024,13 @@ def _render_one(
         created=per_instance and first_write,
         apply_command=apply_command(settings),
     )
+    if restart and previous is not None and app.routing_compiler == "receiver":
+        name = reporting_name(instance, settings) if instance is not None else app.service
+        pending = ListenerRestart(
+            since=time.time(), command=result.restart_hint, telemetry_name=name
+        )
+        _record_listener_restarts(settings, previous, rendered, pending)
+    return result
 
 
 _ABSENT = object()

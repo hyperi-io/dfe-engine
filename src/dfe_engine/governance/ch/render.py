@@ -155,6 +155,14 @@ def render_service_role(role_def: ChServiceRole) -> list[str]:
     return stmts
 
 
+def render_bare_user(user: str, pw_hash: str) -> str:
+    """DDL for a user holding no role or grant, created only where it is absent."""
+    return (
+        f"CREATE USER IF NOT EXISTS {quote_identifier(user)} "
+        f"IDENTIFIED WITH sha256_hash BY {quote_literal(pw_hash)}"
+    )
+
+
 def render_service_user(role_def: ChServiceRole, pw_hash: str) -> list[str]:
     """DDL for a minted service USER (``mint_user``): create + grant its role.
 
@@ -403,7 +411,9 @@ def render_pinned_user(
     return stmts
 
 
-def render_materialise(orgs: list[Any], tiers: list[Any]) -> list[str]:
+def render_materialise(
+    orgs: list[Any], tiers: list[Any], *, keep_orgs: Collection[str] = ()
+) -> list[str]:
     """DML projecting the gitops SoT into the read-only CH meta tables (spec 9).
 
     The two tables are declared in dfe-schemas and created by the engine's schema
@@ -414,6 +424,8 @@ def render_materialise(orgs: list[Any], tiers: list[Any]) -> list[str]:
     The inserts come first so a run stopped part way leaves the previous rows. The
     tables are ``ReplacingMergeTree(updated_at)``, so a re-inserted name keeps its
     newest row once parts merge, and a reader wanting the merged view uses ``FINAL``.
+
+    ``keep_orgs`` names orgs whose files do not load, whose rows stay as they were.
 
     A literal CREATE here would pin ``ReplacingMergeTree(updated)`` with no
     ``ON CLUSTER``, and on a cluster the tables would land on whichever replica
@@ -436,7 +448,7 @@ def render_materialise(orgs: list[Any], tiers: list[Any]) -> list[str]:
             f"INSERT INTO {tiers_table} (name, kind, is_default) VALUES "  # noqa: S608 - manifest table, every value escaped by quote_literal
             f"({quote_literal(t.name)}, {quote_literal(t.kind)}, {1 if t.default else 0})"
         )
-    stmts.append(_delete_unlisted(orgs_table, [o.name for o in orgs]))
+    stmts.append(_delete_unlisted(orgs_table, [*(o.name for o in orgs), *keep_orgs]))
     stmts.append(_delete_unlisted(tiers_table, [t.name for t in tiers]))
     return stmts
 

@@ -67,12 +67,9 @@ def test_a_stored_definition_reads_json_paths_and_columns():
     )
 
     assert "CREATE OR REPLACE VIEW `default`.`windows-audit_sigma` AS" in ddl
-    assert "toUInt32OrNull(toString(assumeNotNull(_json).`EventID`)) AS `EventID`" in ddl
+    assert "toUInt32OrNull(toString(_json.`EventID`)) AS `EventID`" in ddl
     # The table has no process_command_line column, so the field reads from _json.
-    assert (
-        "CAST(assumeNotNull(_json).`process.command_line` AS Nullable(String)) AS `CommandLine`"
-        in ddl
-    )
+    assert "CAST(_json.`process.command_line` AS Nullable(String)) AS `CommandLine`" in ddl
     assert "`process_name` AS `Image`" in ddl
     assert ddl.rstrip().endswith("FROM `default`.`windows-audit`;")
 

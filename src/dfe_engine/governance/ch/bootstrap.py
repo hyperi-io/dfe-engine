@@ -82,13 +82,18 @@ def reconcile_from_stores(
     from dfe_engine.secrets import build_secrets
 
     with _RECONCILE_LOCK:
-        orgs = org_registry.list() if org_registry is not None else []
+        orgs, unreadable = (
+            org_registry.snapshot() if org_registry is not None else ([], frozenset())
+        )
         groups = group_store.list() if group_store is not None else []
         return reconcile_ch_rbac(
             admin_client,
             secrets_store=build_secrets(settings.secrets),
             orgs=orgs,
-            bindings=derive_group_bindings(groups, orgs, role_config=role_config),
+            bindings=derive_group_bindings(
+                groups, orgs, role_config=role_config, unreadable=unreadable
+            ),
+            unreadable_orgs=sorted(unreadable),
             service_roles=service_roles_for(settings),
             provided_passwords=provided_service_passwords(),
         )
