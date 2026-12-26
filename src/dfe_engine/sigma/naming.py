@@ -29,6 +29,7 @@ import dataclasses
 import functools
 from collections.abc import Callable, Iterable, Mapping, Sequence
 
+from sigma.conditions import ConditionAND
 from sigma.plugins import InstalledSigmaPlugins
 from sigma.processing.conditions import LogsourceCondition, RuleProcessingCondition
 from sigma.processing.pipeline import ProcessingItem, ProcessingPipeline
@@ -37,8 +38,9 @@ from sigma.processing.transformations import (
     FieldMappingTransformation,
     FieldPrefixMappingTransformation,
 )
-from sigma.rule import SigmaLogSource
-from sigma.types import SigmaFieldReference
+from sigma.processing.transformations.base import FieldMappingTransformationBase
+from sigma.rule import SigmaDetection, SigmaDetectionItem, SigmaLogSource
+from sigma.types import SigmaExists, SigmaFieldReference, SigmaNull, SigmaType
 
 from dfe_engine.fieldmap.models import LogSources, Renames
 from dfe_engine.source.models import LogSource
@@ -118,6 +120,46 @@ def _spare_own(item: ProcessingItem) -> None:
     )
 
 
+def _tests_absence(value: SigmaType) -> bool:
+    return isinstance(value, SigmaNull) or (isinstance(value, SigmaExists) and not value.exists)
+
+
+def _join_absences(item: ProcessingItem) -> None:
+    """Have a test for absence pass only where each of a field's new names lacks it.
+
+    A rename to several names tests each and joins them with OR, which holds for a value
+    and not for its absence.
+    """
+    rename = item.transformation
+    if not isinstance(rename, FieldMappingTransformationBase):
+        return
+    rename_item = rename.apply_detection_item
+
+    def apply_detection_item(
+        detection_item: SigmaDetectionItem,
+    ) -> SigmaDetection | SigmaDetectionItem | None:
+        absent = [value for value in detection_item.value if _tests_absence(value)]
+        if not absent:
+            return rename_item(detection_item)
+        others = [value for value in detection_item.value if not _tests_absence(value)]
+        parts = [
+            dataclasses.replace(detection_item, value=values, auto_modifiers=False)
+            for values in (absent, others)
+            if values
+        ]
+        renamed = [rename_item(part) for part in parts]
+        if all(done is None for done in renamed):
+            return None
+        if isinstance(absence := renamed[0], SigmaDetection):
+            absence.item_linking = ConditionAND
+        joined = [done or part for done, part in zip(renamed, parts, strict=True)]
+        if len(joined) == 1:
+            return joined[0]
+        return SigmaDetection(joined, item_linking=detection_item.value_linking)
+
+    rename.apply_detection_item = apply_detection_item
+
+
 def lower_logsource(logsource: SigmaLogSource) -> SigmaLogSource:
     """Return the log source in lower case.
 
@@ -166,8 +208,11 @@ def renaming_for(
             whole += _renaming(step, listed)
         elif isinstance(step, str):
             whole += _named(step, standard)
-    for item in whole.items[first:] if held else ():
+    for number, item in enumerate(whole.items):
         if not isinstance(item, ProcessingItem):
+            continue
+        _join_absences(item)
+        if not held or number < first:
             continue
         _spare_own(item)
         if isinstance(added := item.transformation, AddConditionTransformation):

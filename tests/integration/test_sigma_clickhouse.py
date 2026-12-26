@@ -36,8 +36,12 @@ from dfe_engine.hunts.schedule import current_fire
 from dfe_engine.hunts.spec_loader import load_specs
 from dfe_engine.hunts.worker import HuntWorker
 from dfe_engine.sigma.batch_sql import write_batches
-from dfe_engine.sigma.condition import rule_condition
-from dfe_engine.sigma.propagation import build_binding_rule, convert_detection_to_where
+from dfe_engine.sigma.condition import AllOf, rule_condition
+from dfe_engine.sigma.propagation import (
+    bind_rule,
+    build_binding_rule,
+    convert_detection_to_where,
+)
 from dfe_engine.sigma.rule_fields import RuleFields
 from dfe_engine.source.models import FieldTarget
 
@@ -253,6 +257,62 @@ def test_an_auditd_argument_is_read_from_the_record_or_its_list(ch_client, dfe_d
 
     found = {row[0] for row in result.result_rows}
     assert (found, converted.missing) == ({"execve", "syscall"}, [])
+
+
+ARGUMENT_ROWS = {
+    "in_the_list": {"process": {"args": ["chmod"]}},
+    "in_the_record": {"auditd": {"log": {"a0": "chmod"}}},
+    "in_neither": {"auditd": {"log": {"record_type": "SYSCALL"}}},
+}
+HELD = {"in_the_list", "in_the_record"}
+
+
+@pytest.mark.parametrize("batched", [False, True], ids=["alone", "in_a_batch"])
+@pytest.mark.parametrize(
+    ("selection", "condition", "found"),
+    [
+        ({"a0": None}, "selection", {"in_neither"}),
+        ({"a0|exists": False}, "selection", {"in_neither"}),
+        ({"a0|exists": True}, "selection", HELD),
+        ({"a0": None}, "not selection", HELD),
+        ({"a0|exists": True}, "not selection", {"in_neither"}),
+        ({"a0": [None, "chmod"]}, "selection", HELD | {"in_neither"}),
+    ],
+)
+def test_an_argument_is_absent_only_where_neither_place_has_it(
+    ch_client, dfe_db, selection, condition, found, batched
+):
+    for case, row in ARGUMENT_ROWS.items():
+        event = {"event": {"dataset": "auditd.log"}} | row
+        ch_client.insert(
+            f"{dfe_db}.main", [[case, json.dumps(event)]], column_names=["_org_id", "_json"]
+        )
+    names = FieldMapRegistry("").get_map("ecs")
+    fields = RuleFields(
+        {"_json": "JSON"}, standard="ecs", steps=names.sigma, mapped=names.mappings, own={}
+    )
+    rule = {
+        "title": "t",
+        "logsource": {"product": "linux", "service": "auditd"},
+        "detection": {"selection": selection, "condition": condition},
+    }
+    table = f"`{dfe_db}`.main"
+    if batched:
+        bound = bind_rule(rule, fields)
+        done = write_batches(
+            {"r": AllOf((bound.log_source, bound.condition))},
+            fields,
+            events=table,
+            keep=["_org_id"],
+            most_bytes=2**18,
+        )
+        [query] = done.queries
+        sql = f"SELECT _org_id FROM ({query.sql})"
+    else:
+        where = convert_detection_to_where(rule, fields).where
+        sql = f"SELECT _org_id FROM {table} WHERE ({where})"
+
+    assert {row[0] for row in ch_client.query(sql).result_rows} == found
 
 
 @pytest.mark.parametrize("batched", [False, True], ids=["alone", "in_a_batch"])

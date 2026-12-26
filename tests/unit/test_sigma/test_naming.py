@@ -5,7 +5,15 @@ from pydantic import ValidationError
 from sigma.rule import SigmaRule
 
 from dfe_engine.fieldmap.models import LogSources
-from dfe_engine.sigma.condition import AllOf, AnyOf, Number, Text, rule_condition
+from dfe_engine.sigma.condition import (
+    AllOf,
+    AnyOf,
+    Missing,
+    Not,
+    Number,
+    Text,
+    rule_condition,
+)
 from dfe_engine.sigma.naming import (
     Renames,
     UnknownMappingError,
@@ -23,7 +31,7 @@ LINUX = [
 STANDARD = {"windows": ["ecs_windows"], "linux": LINUX, "*": [Renames(fields={"act": "action"})]}
 
 
-def _rule(product: str | None, detection: dict[str, str], **logsource: str) -> SigmaRule:
+def _rule(product: str | None, detection: dict | list, **logsource: str) -> SigmaRule:
     source = logsource | ({"product": product} if product else {}) or {"category": "any"}
     return SigmaRule.from_dict(
         {
@@ -64,6 +72,32 @@ def test_a_rule_reads_the_standards_names(product, logsource, field, named):
 
 
 CIM = {"windows": ["splunk_windows", "splunk_cim", Renames(prefixes={"Registry.": ""})]}
+
+
+def _value(name: str, value: str) -> Text:
+    return Text(name, (value,))
+
+
+NEITHER = AllOf((Missing("x"), Missing("y")))
+EITHER_HOLDS = AnyOf((Not(Missing("x")), Not(Missing("y"))))
+EITHER_IS_V = AnyOf((_value("x", "v"), _value("y", "v")))
+
+
+@pytest.mark.parametrize(
+    ("detection", "tree"),
+    [
+        ({"a0": "v"}, EITHER_IS_V),
+        ({"a0": None}, NEITHER),
+        ({"a0|exists": False}, NEITHER),
+        ({"a0|exists": True}, EITHER_HOLDS),
+        ({"a0": [None, "v"]}, AnyOf((NEITHER, EITHER_IS_V))),
+        ([{"a0": None}, {"c": None}], AnyOf((NEITHER, Missing("c")))),
+    ],
+)
+def test_a_field_of_two_names_is_absent_only_where_both_are(detection, tree):
+    steps = {"*": [Renames(fields={"a0": ["x", "y"]})]}
+    rule = _rule("linux", detection, category="any")
+    assert rule_condition(rule, renaming_for(steps, "linux", standard="ours")) == tree
 
 
 @pytest.mark.parametrize(
