@@ -64,6 +64,7 @@ from .dulwich_auth import (
     RedactingErrStream,
     authed_https_url,
     redact_credentials,
+    remove_reflogs,
     scrub_remote_credentials,
 )
 from .dulwich_transport import (
@@ -1060,6 +1061,17 @@ class GitopsRepo:
                 error=redact_credentials(str(exc)),
             )
 
+    def _remove_reflogs(self) -> None:
+        """Delete the clone's reflogs, whatever its remote is now. Best-effort, as the scrub is."""
+        try:
+            remove_reflogs(self._path)
+        except OSError as exc:
+            logger.warning(
+                "Could not delete the gitops clone's reflogs, which may hold a deploy token",
+                path=str(self._path),
+                error=str(exc),
+            )
+
     def ensure(self) -> Path:
         """Make the working tree present: clone, reuse, or init.
 
@@ -1081,6 +1093,7 @@ class GitopsRepo:
             else:
                 self._path.mkdir(parents=True, exist_ok=True)
                 porcelain.init(str(self._path))
+            self._remove_reflogs()
             self._switch_off_auto_gc()
         return self._path
 

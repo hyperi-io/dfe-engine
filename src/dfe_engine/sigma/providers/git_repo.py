@@ -32,6 +32,7 @@ from dfe_engine.gitops.dulwich_auth import (
     RedactingErrStream,
     authed_https_url,
     redact_credentials,
+    remove_reflogs,
     scrub_remote_credentials,
 )
 from dfe_engine.gitops.dulwich_transport import (
@@ -120,7 +121,12 @@ class GitRepoProvider(SigmaProvider):
             self._scrub_credentials(url)
             return
         local.parent.mkdir(parents=True, exist_ok=True)
-        logger.info("sigma git provider: cloning", provider=self.name, url=url, branch=branch)
+        logger.info(
+            "sigma git provider: cloning",
+            provider=self.name,
+            url=redact_credentials(url),
+            branch=branch,
+        )
         pool = None
         if context is not None:
             pool = pool_manager(default_git_config(), base_url=url, context=context)
@@ -135,11 +141,8 @@ class GitRepoProvider(SigmaProvider):
             )
         except Exception as exc:
             raise RuntimeError(redact_credentials(str(exc))) from None
-        # porcelain.clone persists the cloned URL (incl the username:token@ auth
-        # _authed_url embedded) into the cache clone's .git/config on disk under
-        # config_dir/.sigma-cache - readable by any co-located sidecar/volume
-        # snapshot. Scrub it back to the bare URL (fetch re-supplies auth each
-        # call), mirroring GitopsRepo._scrub_remote_credentials.
+        # porcelain.clone persists the URL it cloned from, credentials included, where any
+        # co-located sidecar or volume snapshot can read it. Each fetch re-supplies them.
         self._scrub_credentials(url)
 
     @staticmethod
@@ -156,15 +159,14 @@ class GitRepoProvider(SigmaProvider):
             return fetch_url(repo, authed, pool, errstream.progress)
 
     def _scrub_credentials(self, bare_url: str) -> None:
-        """Rewrite remote.origin.url back to the credential-free URL after a clone.
+        """Take the clone URL's credentials off disk: remote.origin.url and the reflogs.
 
         Shared scrub (see GitopsRepo). Best-effort here - a cache clone that keeps
         its credential is a hardening miss, not a sync failure.
         """
-        if not self._secret():
-            return
         try:
             scrub_remote_credentials(self._clone_path, bare_url)
+            remove_reflogs(self._clone_path)
         except Exception:  # scrubbing is best-effort hardening, never fatal
             logger.warning(
                 "sigma git provider: could not scrub clone credentials", provider=self.name
