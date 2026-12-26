@@ -52735,18 +52735,25 @@
               "$ref": "#/components/schemas/_Name"
             },
             "type": "object",
-            "minProperties": 1,
             "title": "Fields",
             "description": "Sigma field -> the standard's field, or several"
+          },
+          "prefixes": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "$ref": "#/components/schemas/_Name"
+            },
+            "type": "object",
+            "title": "Prefixes",
+            "description": "Start of a field's name -> what replaces it"
           }
         },
         "additionalProperties": false,
         "type": "object",
-        "required": [
-          "fields"
-        ],
         "title": "Renames",
-        "description": "Sigma field names and the standard's, for the rules of one log source.\n\nA field with several names is tested under each of them."
+        "description": "Sigma field names and the standard's, for the rules of one log source.\n\nA field with several names is tested under each of them. Whole names are renamed\nbefore the starts of names."
       },
       "ResetPasswordRequest": {
         "properties": {

@@ -12,9 +12,9 @@ Usage:
 """
 
 from collections.abc import Mapping
-from typing import Annotated, Any
+from typing import Annotated, Any, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from dfe_engine.source.models import STANDARD_NAME_PATTERN, FieldTarget, validate_source_name
 
@@ -27,7 +27,8 @@ type _Name = Annotated[str, Field(min_length=1, pattern=r"\S")]
 class Renames(BaseModel):
     """Sigma field names and the standard's, for the rules of one log source.
 
-    A field with several names is tested under each of them.
+    A field with several names is tested under each of them. Whole names are renamed
+    before the starts of names.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -35,8 +36,17 @@ class Renames(BaseModel):
     category: str | None = Field(default=None, description="Only rules of this Sigma category")
     service: str | None = Field(default=None, description="Only rules of this Sigma service")
     fields: Mapping[_Name, _Name | Annotated[tuple[_Name, ...], Field(min_length=1)]] = Field(
-        min_length=1, description="Sigma field -> the standard's field, or several"
+        default_factory=dict, description="Sigma field -> the standard's field, or several"
     )
+    prefixes: Mapping[_Name, str] = Field(
+        default_factory=dict, description="Start of a field's name -> what replaces it"
+    )
+
+    @model_validator(mode="after")
+    def _renames_something(self) -> Self:
+        if not self.fields and not self.prefixes:
+            raise ValueError("a step needs fields or prefixes")
+        return self
 
 
 class FieldMap(BaseModel):

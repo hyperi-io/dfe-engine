@@ -15,6 +15,7 @@ the name of a mapping an installed pySigma package holds, or the renames themsel
       - fields: {User: user.name}
       - category: process_creation
         fields: {Image: process.executable}
+      - prefixes: {Processes.: ""}
 
 Steps apply in order. ``"*"`` serves the products not listed. No steps means the rule's
 names are the standard's.
@@ -27,7 +28,11 @@ from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from sigma.plugins import InstalledSigmaPlugins
 from sigma.processing.conditions import LogsourceCondition, RuleProcessingCondition
 from sigma.processing.pipeline import ProcessingItem, ProcessingPipeline
-from sigma.processing.transformations import AddConditionTransformation, FieldMappingTransformation
+from sigma.processing.transformations import (
+    AddConditionTransformation,
+    FieldMappingTransformation,
+    FieldPrefixMappingTransformation,
+)
 
 from dfe_engine.fieldmap.models import Renames
 
@@ -62,11 +67,15 @@ def _renaming(step: Renames, product: str | None) -> ProcessingPipeline:
     names: dict[str | None, str | list[str]] = {
         k: v if isinstance(v, str) else list(v) for k, v in step.fields.items()
     }
+    prefixes: dict[str | None, str | list[str]] = dict(step.prefixes)
     source: list[RuleProcessingCondition] = []
     if product or step.category or step.service:
         source.append(LogsourceCondition(step.category, product, step.service))
+    renames = [FieldMappingTransformation(names), FieldPrefixMappingTransformation(prefixes)]
     return ProcessingPipeline(
-        items=[ProcessingItem(FieldMappingTransformation(names), rule_conditions=source)]
+        items=[
+            ProcessingItem(rename, rule_conditions=source) for rename in renames if rename.mapping
+        ]
     )
 
 
@@ -113,6 +122,16 @@ def renaming_for(
     return whole
 
 
+def _later_names(name: str, later: Iterable[ProcessingItem]) -> set[str]:
+    """Return *name* and every name the *later* steps may give it."""
+    names = {name}
+    for item in later:
+        if isinstance(rename := item.transformation, FieldMappingTransformation):
+            for new in map(rename.apply_field_name, tuple(names)):
+                names.update([new] if isinstance(new, str) else new or ())
+    return names
+
+
 def leave_out_unreadable(pipeline: ProcessingPipeline, fields: Container[str]) -> set[str]:
     """Take out the log source tests a pipeline adds on fields a source lacks.
 
@@ -124,10 +143,15 @@ def leave_out_unreadable(pipeline: ProcessingPipeline, fields: Container[str]) -
     """
     kept: list[ProcessingItem] = []
     dropped: set[str] = set()
-    for item in pipeline.items:
+    for number, item in enumerate(pipeline.items, 1):
         added = item.transformation
         if isinstance(added, AddConditionTransformation):
-            absent = {name for name in added.conditions if name not in fields}
+            later = pipeline.items[number:]
+            absent = {
+                name
+                for name in added.conditions
+                if not any(new in fields for new in _later_names(name, later))
+            }
             dropped |= absent
             added.conditions = {k: v for k, v in added.conditions.items() if k not in absent}
             if not added.conditions:

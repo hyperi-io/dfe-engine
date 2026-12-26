@@ -54,6 +54,34 @@ def test_a_rule_reads_the_standards_names(product, logsource, field, named):
     assert _fields(rule_condition(rule, pipeline)) == named
 
 
+CIM = {"windows": ["splunk_windows", "splunk_cim", Renames(prefixes={"Registry.": ""})]}
+
+
+@pytest.mark.parametrize(
+    ("fields", "tested", "left_out"),
+    [
+        (
+            {"registry_key_name", "action"},
+            {"registry_key_name", "action"},
+            {"source"},
+        ),
+        (
+            {"registry_key_name"},
+            {"registry_key_name"},
+            {"Registry.action", "source"},
+        ),
+    ],
+)
+def test_a_test_the_mapping_adds_is_kept_when_a_later_step_gives_it_a_field(
+    fields, tested, left_out
+):
+    pipeline = renaming_for(CIM, "windows", standard="ours")
+    dropped = leave_out_unreadable(pipeline, fields)
+    rule = _rule("windows", {"TargetObject": "x"}, category="registry_delete")
+    assert _fields(rule_condition(rule, pipeline)) == tested
+    assert dropped == left_out
+
+
 def test_one_pipeline_leaves_nothing_behind_for_the_next_rule():
     for _ in range(2):
         rule = _rule("windows", {"Image": "x"}, service="sysmon")
@@ -81,7 +109,16 @@ def test_a_mapping_name_is_never_opened_as_a_file(tmp_path):
         renaming_for({"windows": [str(path)]}, "windows", standard="ours")
 
 
-@pytest.mark.parametrize("bad", [{}, {"fields": {}}, {"fields": {"a": "b"}, "template": "x"}])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {},
+        {"fields": {}},
+        {"prefixes": {}},
+        {"prefixes": {"": "x."}},
+        {"fields": {"a": "b"}, "template": "x"},
+    ],
+)
 def test_renames_take_field_names_alone(bad):
     with pytest.raises(ValidationError):
         Renames.model_validate(bad)
