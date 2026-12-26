@@ -14,10 +14,8 @@ the build and deploy functions the source deploy endpoint runs, with the maps th
 installed dfe-schemas seeds, and then ask the server what it created.
 """
 
-import hashlib
 import json
 import threading
-import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -36,16 +34,16 @@ from dfe_engine.fieldmap.remap_view import (
     build_remap_view_ddl,
 )
 from dfe_engine.governance.ch import reconciler
-from dfe_engine.governance.ch.models import ChTier, tenant_policy_name
-from dfe_engine.governance.ch.reconciler import fence_tables
-from dfe_engine.governance.ch.render import render_pinned_user, render_tier
+from dfe_engine.governance.ch.models import ChTier, org_user_name, tenant_policy_name
 from dfe_engine.schema.schema_builder_v2 import SchemaBuilderV2
 from dfe_engine.schema.schema_loader import resolve_registry_path
+from dfe_engine.secrets import build_secrets
 from dfe_engine.settings import (
     ClickHouseSettings,
     DFESettings,
     FieldMapSettings,
     SchemasSettings,
+    SecretsSettings,
     SourceSettings,
 )
 from dfe_engine.source.deployment import (
@@ -551,7 +549,7 @@ def test_an_org_reads_its_own_rows_alone_while_a_converge_makes_each_view(
     tmp_path, ch_client, manager_client, ch_params, source_database, seeded_maps, monkeypatch
 ):
     """Read as the org after every statement: a view made first, one made again, one replaced."""
-    db, user, password = source_database, "dfe_test_view_reader", uuid.uuid4().hex
+    db = source_database
     names = {standard: f"people_{standard}" for standard in ("ecs", "cim", "sigma")}
     views = [{"standard": standard} for standard in names]
     source = _deployed_source(manager_client, db, tmp_path, seeded_maps, "people", views)
@@ -561,17 +559,16 @@ def test_an_org_reads_its_own_rows_alone_while_a_converge_makes_each_view(
         [["ann", "orga"], ["bob", "orgb"]],
         column_names=["user_name", "_org_id"],
     )
-    fence_tables(ch_client, database=db, tables=["people"], with_unfenced=True)
+    store = build_secrets(SecretsSettings(provider="file", path=str(tmp_path / "secrets")))
     tier = ChTier(name="viewreader", kind="analyst", grants=[f"SELECT ON {db}.*"])
-    pw_hash = hashlib.sha256(password.encode()).hexdigest()
-    pinned = render_pinned_user(user, pw_hash, tier_role=tier.role(), org_ids=["orga"])
-    for statement in [*render_tier(tier), *pinned]:
-        ch_client.command(statement)
+    org = SimpleNamespace(name="orga", org_ids=["orga"])
+    minted = reconciler.ChRbacReconciler(ch_client, secrets_store=store, database=db)
+    assert minted.reconcile(tiers=[tier], service_roles=[], orgs=[org], bindings=[]).errors == []
     reader = clickhouse_connect.get_client(
         host=ch_params["host"],
         port=ch_params["port"],
-        username=user,
-        password=password,
+        username=org_user_name("orga"),
+        password=store.get("ch/orgs/orga"),
         secure=ch_params["secure"],
     )
 
