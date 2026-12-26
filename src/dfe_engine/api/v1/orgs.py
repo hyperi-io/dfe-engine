@@ -308,6 +308,8 @@ def _create_hunts_first(
     """
     if registry.get(body.name) is not None:
         raise ProblemError(409, f"Org '{body.name}' already exists", code="conflict")
+    # Ahead of every write: the new org's tenant ids are checked against every org's.
+    registry.require_readable()
     other = colliding_org(body.name, body.org_ids, registry.list())
     if other is not None:
         raise _collision(name=body.name, org_ids=body.org_ids, other=other)
@@ -519,6 +521,7 @@ def _update_org(
     except HomeOrgError as exc:
         raise ProblemError(409, str(exc), code="home_org") from exc
     if body.org_ids is not None:
+        registry.require_readable()
         other = colliding_org(name, body.org_ids, registry.list())
         if other is not None:
             raise _collision(name=name, org_ids=body.org_ids, other=other)

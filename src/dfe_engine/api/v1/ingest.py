@@ -96,8 +96,12 @@ from dfe_engine.ingest.store import (
     profile_etag,
 )
 from dfe_engine.orgs.ingest_credentials import BEARER_LISTENERS, IngestListener
-from dfe_engine.orgs.ingest_tokens import listeners_needing_token, listing_credentials
-from dfe_engine.orgs.registry import OrgRegistry
+from dfe_engine.orgs.ingest_tokens import (
+    listeners_needing_token,
+    listing_credentials,
+    unreadable_listed,
+)
+from dfe_engine.orgs.registry import OrgRegistry, UnreadableOrgError
 from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.orgs.token_listeners import UnreadableListenersError
 from dfe_engine.services.source_routing import (
@@ -728,6 +732,8 @@ def _write_listener(
     registry = request.app.state.org_registry
     tenancy = Tenancy.read(registry)
     holders = listing_credentials(tenancy, listener)
+    if not close and listener in unreadable_listed(tenancy):
+        raise UnreadableOrgError(sorted(tenancy.unreadable))
     if holders and not close:
         named = ", ".join(f"'{c.name}' of org '{c.org}'" for c in holders)
         raise ProblemError(

@@ -174,7 +174,11 @@ class OrgLifecycleManager:
         removed: list[str],
     ) -> Org:
         with self._lock:
-            if self._registry.get(name) is None and self._stores is not None:
+            absent = self._registry.get(name) is None
+            if absent:
+                # Ahead of any write: the create checks every org's tenant ids.
+                self._registry.require_readable()
+            if absent and self._stores is not None:
                 # An earlier org of this name may have left records the new one would take.
                 clear_earlier_org(
                     actor=actor, org=name, removed_providers=removed, stores=self._stores

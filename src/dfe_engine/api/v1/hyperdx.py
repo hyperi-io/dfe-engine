@@ -46,6 +46,7 @@ from dfe_engine.api.deps import (
     CurrentUser,
     Settings,
     allowed_at_system_or_own_org,
+    claims_unreadable_org,
     held_orgs,
     reads_every_org,
     require_action,
@@ -141,7 +142,7 @@ def _resolve_identity(request: Request, user) -> ConnectionIdentity | _Refusal:
 
     # A held caller reads as exactly one registered org, held as every org-held read holds it.
     matched = held_orgs(request, user, scopes_dict["query_execute"])
-    if len(matched) != 1:
+    if len(matched) != 1 or claims_unreadable_org(request, user):
         return _Refusal("no_single_org", "caller does not resolve to exactly one org")
 
     org = matched[0]

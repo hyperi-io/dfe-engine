@@ -153,10 +153,29 @@ def listing_credentials(tenancy: Tenancy, listener: IngestListener) -> list[Inge
     ]
 
 
+def _accepted_listed(tenancy: Tenancy) -> frozenset[IngestListener]:
+    """The listeners an accepted credential lists."""
+    return frozenset(
+        listener for listener in BEARER_LISTENERS if listing_credentials(tenancy, listener)
+    )
+
+
+def unreadable_listed(tenancy: Tenancy) -> frozenset[IngestListener]:
+    """The listeners listed by a credential naming an org whose file does not load."""
+    return frozenset(
+        listener
+        for credential in tenancy.credentials
+        if credential.name != SYNTHETIC_DATA_CREDENTIAL and tenancy.touches_unreadable(credential)
+        for listener in credential.listeners
+    )
+
+
 def listeners_needing_token(tenancy: Tenancy) -> frozenset[IngestListener]:
-    """The listeners stored as closed, and those an accepted credential lists."""
-    listed = (listener for listener in BEARER_LISTENERS if listing_credentials(tenancy, listener))
-    return tenancy.token_listeners.union(listed)
+    """The listeners stored as closed, and those a credential lists.
+
+    A credential whose token is refused only because an org file does not load still counts.
+    """
+    return tenancy.token_listeners | _accepted_listed(tenancy) | unreadable_listed(tenancy)
 
 
 def listeners_left_closed(tenancy: Tenancy, credential: IngestCredential) -> list[IngestListener]:
@@ -231,9 +250,14 @@ def bearer_entries(credentials: Iterable[IngestCredential], secrets: DfeSecrets)
 
 
 def accepted_credentials(tenancy: Tenancy) -> list[IngestCredential]:
-    """The credentials the receiver accepts: those whose owning org is registered and enabled."""
+    """The credentials the receiver accepts: those whose owning org is registered and enabled.
+
+    One naming an org whose file does not load is refused.
+    """
     enabled = {org.name for org in tenancy.orgs if org.enabled}
-    return [c for c in tenancy.credentials if c.org in enabled]
+    return [
+        c for c in tenancy.credentials if c.org in enabled and not tenancy.touches_unreadable(c)
+    ]
 
 
 def mirror_bearer_tokens(entries: dict[str, str], mirror: SecretsManager) -> list[str]:
@@ -276,7 +300,8 @@ def _record_listed(registry: OrgRegistry) -> Tenancy:
     cannot be written is logged.
     """
     tenancy = Tenancy.read(registry)
-    missing = listeners_needing_token(tenancy) - tenancy.token_listeners
+    # Not those of an unreadable org, which must be as they were once its file is fixed.
+    missing = _accepted_listed(tenancy) - tenancy.token_listeners
     if not missing:
         return tenancy
     try:

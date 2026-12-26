@@ -8,6 +8,14 @@ This page is sections 6 and 7 of [rbac.md](rbac.md), kept under those numbers so
 
 YAML-backed CRUD via `OrgRegistry`, one file per org in `orgs/` under `DFE_CONFIG_DIR` (`src/dfe_engine/api/app.py`).
 
+An org file that does not load leaves its org out, and the engine logs one error naming the file. The other orgs work and readiness is unchanged. Until the file is fixed:
+
+- The org's accounts and API keys are refused with `401 org_unreadable`.
+- Every ingest credential naming the org loses its token on the receiver, and the listeners it lists stay closed.
+- A group claiming an org that can't be told gets no ClickHouse user, and HyperDX gives no connection to a caller in such a group.
+- A write or delete that needs the file answers `503` naming it, and changes nothing. That includes creating any org and changing another org's `org_ids`, because tenant ids are checked across orgs.
+- The boot seed creates no org.
+
 ### 6.2 Org Creation Flow
 
 `POST /api/v1/orgs` stores the org's tenant ids in its hunts, creates the org and its `<org>-admins` and `<org>-viewers` groups, then reconciles ClickHouse RBAC and asks dfe-hyperdx for a team (`src/dfe_engine/api/v1/orgs.py`, `src/dfe_engine/orgs/lifecycle.py`).

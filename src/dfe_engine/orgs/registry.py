@@ -31,6 +31,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ruamel.yaml.error import YAMLError
 from scalo.logger import logger
 
 from dfe_engine.orgs.ingest_credentials import (
@@ -68,6 +69,21 @@ class OrgChangedError(ValueError):
     """The stored org moved while a write was waiting on the closed-listener list."""
 
 
+class UnreadableOrgError(RuntimeError):
+    """A request needs an org file that does not load.
+
+    Not a ``ValueError`` or ``KeyError``, which callers read as a bad request or an absent org.
+    """
+
+    def __init__(self, names: builtins.list[str]) -> None:
+        files = ", ".join(f"'{name}.yaml'" for name in names)
+        super().__init__(f"Org file {files} does not load")
+
+
+# What reading and validating an org file raises. An empty file raises TypeError.
+_LOAD_ERRORS = (OSError, RecursionError, TypeError, ValueError, YAMLError)
+
+
 class OrgRegistry:
     """YAML-backed store for customer organisations.
 
@@ -101,6 +117,8 @@ class OrgRegistry:
         self.token_listeners = TokenListenerStore(config_dir=self._dir.parent, crud=None)
         # Where your org is named. None leaves the registry with no org of its own.
         self.home: HomeOrgStore | None = None
+        # The files reported as not loading, so each is logged once until it loads again.
+        self._reported: set[str] = set()
 
     # ------------------------------------------------------------------
     # Public API
@@ -245,8 +263,10 @@ class OrgRegistry:
         if re.fullmatch(ORG_NAME_PATTERN, name) is None:
             raise ValueError(f"Invalid org name: {name!r}")
         path = self._path(name)
-        if path.exists():
+        if self.get(name) is not None:
             raise OrgExistsError(f"Org already exists: {name}")
+        # Its tenant ids are checked against every org's.
+        self.require_readable()
         if UNASSIGNED_ORG_ID in (name, *(org_ids or [])):
             raise ValueError(UNASSIGNED_REFUSAL)
         other = colliding_org(name, org_ids or [], self.list())
@@ -275,22 +295,46 @@ class OrgRegistry:
 
         Returns:
             Org if found, None otherwise.
+
+        Raises:
+            UnreadableOrgError: Its file does not load.
         """
         try:
             path = self._path(name)
         except KeyError:
             return None
-        if not path.exists():
-            return None
-        return self._read(path)
+        return self._load(path)
 
     def list(self) -> builtins.list[Org]:
-        """Return all orgs in the store.
+        """Return the orgs whose files load.
 
         Returns:
             List of Org objects (sorted by filename).
         """
-        return [self._read(p) for p in sorted(self._dir.glob("*.yaml"))]
+        return self.snapshot()[0]
+
+    def snapshot(self) -> tuple[builtins.list[Org], frozenset[str]]:
+        """The orgs whose files load, and the names of those whose files do not, in one read."""
+        orgs: builtins.list[Org] = []
+        unreadable: set[str] = set()
+        for path in sorted(self._dir.glob("*.yaml")):
+            try:
+                org = self._load(path)
+            except UnreadableOrgError:
+                unreadable.add(path.stem)
+                continue
+            if org is not None:
+                orgs.append(org)
+        return orgs, frozenset(unreadable)
+
+    def unreadable(self) -> frozenset[str]:
+        """The names of the orgs whose files do not load."""
+        return self.snapshot()[1]
+
+    def require_readable(self) -> None:
+        """Raise ``UnreadableOrgError`` while any org file does not load."""
+        if names := self.unreadable():
+            raise UnreadableOrgError(sorted(names))
 
     def update(
         self, name: str, *, held: frozenset[IngestListener] = frozenset(), **fields: object
@@ -318,16 +362,17 @@ class OrgRegistry:
                 name or tenant ids, or one does not match ``TENANT_ID_PATTERN``.
         """
         path = self._path(name)
-        if not path.exists():
+        before = self._load(path)
+        if before is None:
             raise KeyError(name)
-
-        org = before = self._read(path)
+        org = before
         self.refuse_home_update(after=org.model_copy(update=fields))
 
         new_org_ids = fields.get("org_ids")
         if isinstance(new_org_ids, list) and UNASSIGNED_ORG_ID in new_org_ids:
             raise ValueError(UNASSIGNED_REFUSAL)
         if isinstance(new_org_ids, list):
+            self.require_readable()
             other = colliding_org(name, new_org_ids, self.list())
             if other is not None:
                 raise ValueError(collision_refusal(name=name, org_ids=new_org_ids, other=other)[0])
@@ -386,7 +431,7 @@ class OrgRegistry:
         """
         self.refuse_home_delete(name=name)
         path = self._path(name)
-        if not path.exists():
+        if self.get(name) is None:
             raise KeyError(name)
         refuse_bound_delete(name, self.ingest_credentials)
         self.hold_listeners(name, held=held)
@@ -468,15 +513,34 @@ class OrgRegistry:
             raise KeyError(name)
         return path
 
-    def _read(self, path: Path) -> Org:
-        """Load an Org from a YAML file.
+    def _load(self, path: Path) -> Org | None:
+        """Load an Org from a YAML file, None when there is no file.
 
         The name is derived from the filename stem -- it is not stored
         inside the YAML body.
+
+        Raises:
+            UnreadableOrgError: The file is there and does not load.
         """
-        data: dict = yaml_load_cached(path)
-        data["name"] = path.stem
-        return Org.model_validate(data)
+        try:
+            data: dict = yaml_load_cached(path)
+            data["name"] = path.stem
+            org = Org.model_validate(data)
+        except _LOAD_ERRORS as exc:
+            # A link to nothing is a broken file, not an org that was never there.
+            if isinstance(exc, FileNotFoundError) and not path.is_symlink():
+                return None
+            if path.name not in self._reported:
+                self._reported.add(path.name)
+                # The class alone: a parse error's text can quote the file.
+                logger.error(
+                    "org file does not load, so its org is skipped until it is fixed",
+                    file=str(path),
+                    error_type=type(exc).__name__,
+                )
+            raise UnreadableOrgError([path.stem]) from exc
+        self._reported.discard(path.name)
+        return org
 
     def _write(self, path: Path, org: Org) -> None:
         """Persist an Org to YAML, omitting the name field."""

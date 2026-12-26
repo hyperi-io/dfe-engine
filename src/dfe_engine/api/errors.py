@@ -339,6 +339,7 @@ def install_exception_handlers(app: FastAPI) -> None:
     from dfe_engine.gitops.repo import GitopsUnavailableError
     from dfe_engine.names import InvalidNameError
     from dfe_engine.orgs.ingest_credentials import RecordNotChangedError
+    from dfe_engine.orgs.registry import UnreadableOrgError
     from dfe_engine.orgs.token_listeners import (
         ListenersNotStoredError,
         ListWriteRefusedError,
@@ -442,6 +443,18 @@ def install_exception_handlers(app: FastAPI) -> None:
             f"{exc}. Fix the file, then send the request again.",
             exc,
             event="API key file not loadable",
+            route=route_template(request.scope),
+        )
+        return problem_response(error.problem, error.headers)
+
+    @app.exception_handler(UnreadableOrgError)
+    async def unreadable_org_file(request: Request, exc: UnreadableOrgError):
+        error = backend_failure(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            f"{exc}. Fix the file, then send the request again.",
+            exc,
+            event="org file not loadable",
             route=route_template(request.scope),
         )
         return problem_response(error.problem, error.headers)

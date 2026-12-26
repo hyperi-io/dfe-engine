@@ -93,7 +93,17 @@ def seed_orgs(
     """
     created = []
     for seed in seeds:
-        if registry.get(seed.name) is not None:
+        unreadable = registry.unreadable()
+        # Never written over: the registry has reported the file.
+        if seed.name in unreadable or registry.get(seed.name) is not None:
+            continue
+        if unreadable:
+            logger.warning(
+                "organisation not seeded: an org file does not load, so its tenant ids "
+                "can't be checked",
+                org=seed.name,
+                unreadable=sorted(unreadable),
+            )
             continue
         if (clash := _case_clash(name=seed.name, registry=registry, stores=stores)) is not None:
             logger.error(

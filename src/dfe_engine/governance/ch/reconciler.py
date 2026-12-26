@@ -439,7 +439,14 @@ class ChRbacReconciler:
                 continue
             result.forgotten.append(f"group/{group}")
 
-    def _materialise(self, orgs: list[Any], tiers: list[Any], result: ReconcileResult) -> list[str]:
+    def _materialise(
+        self,
+        orgs: list[Any],
+        tiers: list[Any],
+        result: ReconcileResult,
+        *,
+        keep_orgs: Collection[str] = (),
+    ) -> list[str]:
         """The projection DML, or none while the projection tables are not on the server.
 
         The schema phase creates them, and it may be off or not yet converged. A write
@@ -455,7 +462,7 @@ class ChRbacReconciler:
         if missing:
             result.projection_missing = missing
             return []
-        return render_materialise(orgs, tiers)
+        return render_materialise(orgs, tiers, keep_orgs=keep_orgs)
 
     def _open_late_tables(
         self,
@@ -598,6 +605,7 @@ class ChRbacReconciler:
         service_roles: list[Any],
         orgs: list[Any],
         bindings: list[Any],
+        unreadable_orgs: Collection[str] = (),
     ) -> ReconcileResult:
         """Discover, mint, render, apply, and drop-stale, idempotently."""
         result = ReconcileResult()
@@ -663,7 +671,7 @@ class ChRbacReconciler:
             bindings=bindings,
             rule_role_exists=HUNT_RULE_ROLE in existing_roles,
         )
-        materialise = self._materialise(orgs, tiers, result)
+        materialise = self._materialise(orgs, tiers, result, keep_orgs=unreadable_orgs)
 
         failed = self._apply(stmts + drops + materialise, result)
         self._forget_dropped_groups(
@@ -800,6 +808,7 @@ def reconcile_ch_rbac(
     service_roles: list[Any] | None = None,
     bindings: list[Any] | None = None,
     provided_passwords: Mapping[str, str] | None = None,
+    unreadable_orgs: Collection[str] = (),
 ) -> ReconcileResult:
     """The one entry point to reconcile the CH-RBAC config into ClickHouse.
 
@@ -818,6 +827,7 @@ def reconcile_ch_rbac(
         service_roles=service_roles if service_roles is not None else DEFAULT_SERVICE_ROLES,
         orgs=orgs or [],
         bindings=bindings or [],
+        unreadable_orgs=unreadable_orgs,
     )
 
 

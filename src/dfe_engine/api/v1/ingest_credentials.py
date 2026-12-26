@@ -96,7 +96,7 @@ from dfe_engine.orgs.ingest_tokens import (
     store_token,
     sync_bearer_tokens,
 )
-from dfe_engine.orgs.registry import OrgRegistry
+from dfe_engine.orgs.registry import OrgRegistry, UnreadableOrgError
 from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.orgs.token_listeners import UnreadableListenersError
 from dfe_engine.secrets import DfeSecrets
@@ -294,7 +294,10 @@ def _desired(
     """
     orgs = spec.orgs if spec.orgs is not None else [org]
     default_org = spec.default_org if spec.default_org is not None else org
-    known = {registered.name for registered in registry.list()}
+    listed, unreadable = registry.snapshot()
+    if broken := sorted(unreadable.intersection(orgs)):
+        raise UnreadableOrgError(broken)
+    known = {registered.name for registered in listed}
     errors: list[FieldError] = []
     for index, bound in enumerate(orgs):
         if bound not in known:

@@ -49,6 +49,7 @@ from dfe_engine.auth.roles import RoleConfig
 from dfe_engine.auth.sessions import session_ended
 from dfe_engine.gitcrud.retention import effective_settings
 from dfe_engine.http_errors import describe_http_error, failure_reference
+from dfe_engine.orgs.registry import UnreadableOrgError
 from dfe_engine.orgs.role_groups import org_role_groups_held
 from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.orgs.tenant_scope import org_tenant_ids, resolve_orgs
@@ -647,11 +648,14 @@ def session_accounts(request: Request, user_id: str) -> tuple[Any, Any]:
 
 
 def org_session_denied(*, org: str, request: Request) -> tuple[str, str] | None:
-    """``(code, message)`` when *org* is a registered org that is disabled, else None."""
+    """``(code, message)`` when *org* is a registered org that is disabled or does not load, else None."""
     registry = getattr(request.app.state, "org_registry", None)
     if (not (org)) or (registry is None):
         return None
-    record = registry.get(org)
+    try:
+        record = registry.get(org)
+    except UnreadableOrgError:
+        return "org_unreadable", "Your organisation's file does not load, so you can't sign in"
     if (record is None) or (record.enabled):
         return None
     return "org_disabled", "Your organisation is disabled"
@@ -1090,6 +1094,20 @@ def registered_orgs(request: Request) -> list[Any]:
     return list(org_registry.list()) if org_registry is not None else []
 
 
+def unreadable_orgs(request: Request) -> frozenset[str]:
+    """The names of the orgs whose files do not load."""
+    org_registry = getattr(request.app.state, "org_registry", None)
+    return org_registry.unreadable() if org_registry is not None else frozenset()
+
+
+def claims_unreadable_org(request: Request, user: AuthContext) -> bool:
+    """Whether one of *user*'s orgs can't be told, while an org file does not load."""
+    if not unreadable_orgs(request):
+        return False
+    orgs = registered_orgs(request)
+    return not all(resolve_orgs([marker], orgs) for marker in user.org_ids)
+
+
 def request_tenancy(request: Request) -> Tenancy:
     """The orgs and ingest credentials as they are now, for a compile this request runs."""
     return Tenancy.read(request.app.state.org_registry)
@@ -1104,7 +1122,11 @@ def refuse_unknown_orgs(request: Request, names: Iterable[str]) -> None:
 
     Raises:
         ProblemError: 422 ``unknown_org`` naming every unregistered org.
+        UnreadableOrgError: Answered 503, a named org's file does not load.
     """
+    names = list(names)
+    if broken := sorted(unreadable_orgs(request).intersection(names)):
+        raise UnreadableOrgError(broken)
     known = {org.name for org in registered_orgs(request)}
     unknown = [name for name in dict.fromkeys(names) if name and name not in known]
     if unknown:

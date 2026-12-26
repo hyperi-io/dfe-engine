@@ -285,6 +285,7 @@ There is no progress stream: poll the operation, and read `metadata` for progres
 - An org disable or delete stopped after its first check says what had already changed. Send it again once the cause in the `detail` is cleared.
 - An org delete whose admin and viewer groups cannot be removed answers `500` and says the org is gone. A create under that name removes them first, and answers `503` when it cannot.
 - An org delete where a file of those groups, or an API key, account or sign-in provider file, does not load answers `503` and changes nothing.
+- `GET /orgs` leaves out an org whose file does not load, and a write that needs the file answers `503` naming it.
 - Until the deploy repo is cloned, a write that needs the list answers `503` with `Retry-After`.
 - `GET /ingest/listeners` sets `closed_reason` on each listener when the list can't be read, which reads every one as closed.
 - On a deployment that renders the app config itself, `GET /ingest/listeners` sets `restart_required` on a listener whose change the receiver takes only at a restart. It clears once the receiver's telemetry reports a start after the change. With no telemetry it stays set.

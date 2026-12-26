@@ -692,7 +692,9 @@ def _replaceable_home(request: Request, store: HomeOrgStore) -> str | None:
     except ValueError as exc:
         logger.warning("your-organisation doc is unreadable, a PUT replaces it", error=str(exc))
         return None
-    if (name is not None) and (request.app.state.org_registry.get(name) is None):
+    registry = request.app.state.org_registry
+    # A named org whose file does not load is still named.
+    if (name is not None) and (name not in registry.unreadable()) and (registry.get(name) is None):
         logger.warning("your-organisation doc names an org no longer registered", org=name)
         return None
     return name
@@ -708,7 +710,10 @@ def _home_store(request: Request) -> HomeOrgStore:
 
 def _your_organisation(*, name: str | None, request: Request) -> YourOrganisation:
     """*name* and its display name, as the registry holds it now."""
-    org = request.app.state.org_registry.get(name) if name is not None else None
+    registry = request.app.state.org_registry
+    org = None
+    if name is not None and name not in registry.unreadable():
+        org = registry.get(name)
     return YourOrganisation(display_name=org.display_name if org is not None else None, name=name)
 
 
