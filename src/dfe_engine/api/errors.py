@@ -335,6 +335,7 @@ def install_exception_handlers(app: FastAPI) -> None:
     from dfe_engine.auth.auth_settings import AuthSettingsError
     from dfe_engine.auth.models import AuthenticationError, AuthorizationError
     from dfe_engine.auth.protected_accounts import ProtectedAccountError
+    from dfe_engine.fieldmap.registry import FieldMapFileError
     from dfe_engine.gitcrud.engine import ResourceNotFoundError
     from dfe_engine.gitops.repo import GitopsUnavailableError
     from dfe_engine.names import InvalidNameError
@@ -382,6 +383,10 @@ def install_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(TaskCapacityError)
     async def task_capacity(_request: Request, exc: TaskCapacityError):
         return _answer(429, ErrorCode.TOO_MANY_TASKS, str(exc))
+
+    @app.exception_handler(FieldMapFileError)
+    async def field_map_file(request: Request, exc: FieldMapFileError):
+        return _answer(422, ErrorCode.VALIDATION_ERROR, str(exc))
 
     @app.exception_handler(SourceUnreadableError)
     async def source_unreadable(request: Request, exc: SourceUnreadableError):

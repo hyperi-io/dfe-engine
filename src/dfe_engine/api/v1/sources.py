@@ -2590,7 +2590,8 @@ async def _execute_source_deploy(
     )
     if isinstance(applied, SchemaDeployResult):
         return applied
-    source, version_id, result, views, statements_applied, db, ttl_change, columns_added = applied
+    source, version_id, result, views, statements_applied, db, ttl_change = applied[:7]
+    columns_added, views_skipped = applied.columns_added, applied.views_skipped
     await _rebuild_all_sources(registry=registry, settings=settings, sources=[name])
 
     # Off the event loop: the admin calls block for their full timeout when no
@@ -2623,6 +2624,7 @@ async def _execute_source_deploy(
         applied=True,
         create_table=result.create_table_ddl,
         views=views,
+        views_skipped=list(views_skipped),
         validation_errors=[],
         statements_applied=statements_applied,
         topics_ensured=topics.ensured,
@@ -3087,6 +3089,7 @@ class _AppliedSchema(NamedTuple):
     database: str
     ttl_change: TtlChange | None
     columns_added: tuple[str, ...] = ()
+    views_skipped: tuple[str, ...] = ()
 
 
 def _record_source_deploy(
@@ -3341,6 +3344,13 @@ def _apply_source_schema(
             planned, applied = _plan_and_apply_ddl(
                 builder, source, version_id, result, ch=ch, db=db, name=name, platform=platform
             )
+            # Under the DDL's lease: a view converge must not read the views as they were.
+            SourceDeploymentStore.from_settings(settings).save_live_views(
+                source,
+                version_id,
+                applied=planned.views,
+                columns=[column.name for column in result.columns],
+            )
     except SchemaLockBusyError as exc:
         raise ProblemError(
             503,
@@ -3364,7 +3374,15 @@ def _apply_source_schema(
         logger.warning("Tenant fence not applied after deploying", source=name, error=str(exc))
 
     return _AppliedSchema(
-        source, version_id, result, views, applied, db, planned.ttl_change, planned.columns_added
+        source,
+        version_id,
+        result,
+        dict(planned.views),
+        applied,
+        db,
+        planned.ttl_change,
+        planned.columns_added,
+        tuple(sorted(set(views) - set(planned.views))),
     )
 
 

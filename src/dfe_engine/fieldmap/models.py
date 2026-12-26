@@ -1,7 +1,8 @@
 """Field map model -- Pydantic model for standard-to-DFE field mappings.
 
-A FieldMap defines how fields from a detection/analytics standard
-(Sigma, ECS, CIM) map to DFE ClickHouse column names.
+A FieldMap defines where each field of a naming standard (Sigma, ECS, CIM, or one
+an operator adds) is read from on a DFE table: a column, a path inside ``_json``,
+or both.
 
 Usage:
     from dfe_engine.fieldmap.models import FieldMap
@@ -10,17 +11,11 @@ Usage:
     fm_dict = fm.to_yaml_dict()
 """
 
-from __future__ import annotations
-
-import re
 from typing import Any
 
 from pydantic import BaseModel, Field, field_validator
 
-# ``\Z``, not ``$``: ``$`` also matches before a trailing newline.
-_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]*\Z")
-
-KNOWN_STANDARDS = frozenset({"sigma", "ecs", "cim", "ocsf"})
+from dfe_engine.source.models import STANDARD_NAME_PATTERN, FieldTarget, validate_source_name
 
 DEFAULT_MAP_NAME = "_default"
 
@@ -38,10 +33,10 @@ class FieldMap(BaseModel):
         description: Human-readable description.
         inherits: Reference to base map (e.g. "_default"). Declarative
             -- the resolver does not auto-fetch, caller is responsible.
-        mappings: Dict of standard_field -> dfe_column_name.
+        mappings: Dict of standard_field -> column name, or a FieldTarget.
     """
 
-    standard: str = Field(..., description="Standard identifier (sigma, ecs, cim)")
+    standard: str = Field(..., description="Standard identifier (sigma, ecs, cim, ...)")
     source: str | None = Field(
         default=None,
         description="Source name, or None for the default map",
@@ -55,31 +50,25 @@ class FieldMap(BaseModel):
         default=None,
         description="Reference to base map (declarative)",
     )
-    mappings: dict[str, str] = Field(
+    mappings: dict[str, str | FieldTarget] = Field(
         default_factory=dict,
-        description="standard_field -> dfe_column_name",
+        description="standard_field -> column name, or {column, json_path, type}",
     )
 
     @field_validator("standard")
     @classmethod
     def _validate_standard(cls, v: str) -> str:
         v = v.lower()
-        if not _NAME_PATTERN.match(v):
+        if not STANDARD_NAME_PATTERN.match(v):
             raise ValueError(f"Standard '{v}' must match [a-z][a-z0-9_]*")
         return v
 
     @field_validator("source")
     @classmethod
     def _validate_source(cls, v: str | None) -> str | None:
-        """Hold ``source`` to the one source-name rule, not a second copy of it.
-
-        Imported lazily because ``source.models`` reads ``KNOWN_STANDARDS`` from
-        here, so a module-level import would close the cycle.
-        """
+        """Hold ``source`` to the one source-name rule, not a second copy of it."""
         if v is None:
             return None
-        from dfe_engine.source.models import validate_source_name
-
         return validate_source_name(v.lower())
 
     @property

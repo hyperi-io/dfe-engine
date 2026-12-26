@@ -741,9 +741,26 @@ class TestSourceView:
     def test_standard_forced_lowercase(self):
         assert SourceView(standard="ECS").standard == "ecs"
 
-    def test_unknown_standard_rejected(self):
-        with pytest.raises(ValueError, match="Unknown view standard"):
-            SourceView(standard="splunk_cim_v9")
+    @pytest.mark.parametrize("standard", ["splunk_cim_v9", "acme", None])
+    def test_any_standard_name_or_none_is_a_view(self, standard):
+        assert SourceView(standard=standard).standard == standard
+
+    @pytest.mark.parametrize("standard", ["", "9lives", "a-b", "a b", "ecs\n"])
+    def test_a_name_no_map_directory_could_have_is_rejected(self, standard):
+        with pytest.raises(ValueError, match="standard"):
+            SourceView(standard=standard)
+
+    @pytest.mark.parametrize(
+        "override", [{"field_map": "pinned"}, {"custom_mappings": {"User": "user_name"}}]
+    )
+    def test_overrides_need_the_standard_they_are_written_in(self, override):
+        with pytest.raises(ValueError, match="must name its standard"):
+            SourceView(**override)
+
+    @pytest.mark.parametrize("target", [{}, {"type": "String"}, {"column": "a", "extra": 1}])
+    def test_a_field_target_that_reads_nothing_known_is_rejected(self, target):
+        with pytest.raises(ValueError):
+            SourceView(standard="ecs", custom_mappings={"user.name": target})
 
 
 # ---------------------------------------------------------------------------
