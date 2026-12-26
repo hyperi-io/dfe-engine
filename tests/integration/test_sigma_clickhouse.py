@@ -164,6 +164,8 @@ def _where_for(fixture: str, standard: str = "sigma") -> str:
 def _elastic(payload: dict[str, str | int]) -> dict:
     """The event as Elastic nests it, from the security channel."""
     event: dict = {"winlog": {"channel": "Security"}}
+    if payload.get("Initiated") == "true":
+        payload = payload | {"Initiated": "egress"}
     for name, value in payload.items():
         *outer, last = ELASTIC_NAMES[name].split(".")
         at = event
