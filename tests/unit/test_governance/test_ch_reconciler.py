@@ -147,9 +147,10 @@ class _DiscoveringAdminClient(_FakeAdminClient):
             return SimpleNamespace(result_rows=ORG_TABLES + self._extra)
         if "FROM system.tables" in sql:
             tables = REACHABLE_TABLES + self._extra
-            if "dbs" not in (parameters or {}):
+            dbs = (parameters or {}).get("dbs")
+            if dbs is None:
                 return SimpleNamespace(result_rows=tables)
-            fenced = [(*t, int(t[0] in parameters["dbs"])) for t in tables]
+            fenced = [(*t, int(t[0] in dbs)) for t in tables]
             return SimpleNamespace(result_rows=fenced + [(*t, 0) for t in self._unreachable])
         if "FROM system.row_policies" in sql:
             using = f"has(splitByChar(',', getSetting('{self._setting}')), _org_id)"
