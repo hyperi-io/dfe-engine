@@ -151,7 +151,7 @@ def _join_absences(item: ProcessingItem) -> None:
         if all(done is None for done in renamed):
             return None
         if isinstance(absence := renamed[0], SigmaDetection):
-            absence.item_linking = ConditionAND
+            renamed[0] = SigmaDetection(absence.detection_items, item_linking=ConditionAND)
         joined = [done or part for done, part in zip(renamed, parts, strict=True)]
         if len(joined) == 1:
             return joined[0]
