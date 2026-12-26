@@ -16,7 +16,7 @@ EXISTS`` / computed diff for drops), so a second run is a no-op.
 
 import hashlib
 import re
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -293,27 +293,26 @@ class ChRbacReconciler:
         ).result_rows
         return [(r[0], r[1]) for r in rows]
 
-    def discover_tenant_reachable_tables(self, dbs: list[str]) -> list[tuple[str, str]]:
-        """(db, table) for policy-applicable tables in the tenant-granted dbs.
+    def discover_tables(self, dbs: list[str]) -> dict[tuple[str, str], bool]:
+        """Every (db, table) outside the system databases, and whether tenants need a policy on it.
 
-        Excludes dictionaries, temporaries and each plain view that reads as its caller. A
+        That is each table in ``dbs``, the tenant-granted ones, a row policy applies to. It
+        leaves out dictionaries, temporaries and each plain view that reads as its caller. A
         view that reads as its definer, or with no check, reads past its table's policy, so
         it needs one of its own, as a materialized view does. The inner table a materialized
         view stores in is a table like any other. The caller deny-policies whichever of
         these carry no ``_org_id``.
         """
-        if not dbs:
-            return []
         rows = self._client.query(
-            "SELECT database, name FROM system.tables "
-            "WHERE database IN {dbs:Array(String)} "
+            "SELECT database, name, database IN {dbs:Array(String)} "
             "AND (engine != 'View' "
             "OR match(create_table_query, 'SQL SECURITY (DEFINER|NONE)')) "
             "AND engine != 'Dictionary' AND is_temporary = 0 "
+            "FROM system.tables WHERE database NOT IN {skip:Array(String)} "
             "ORDER BY database, name",
-            parameters={"dbs": dbs},
+            parameters={"dbs": dbs, "skip": _SKIP_DBS},
         ).result_rows
-        return [(r[0], r[1]) for r in rows]
+        return {(r[0], r[1]): bool(r[2]) for r in rows}
 
     def _rule_tables(self, org_tables: Collection[tuple[str, str]]) -> list[tuple[str, str]]:
         """Those of ``org_tables`` a hunt rule may read: the data database's, on an engine a row policy filters."""
@@ -372,18 +371,16 @@ class ChRbacReconciler:
     def _existing_row_policies(self) -> list[tuple[str, str, str]]:
         return [(name, db, table) for name, db, table, _, _ in self._tenant_policies()]
 
-    def _droppable_policies(self) -> list[tuple[str, str, str]]:
-        """(short_name, database, table) of each tenant policy a reconcile may find stale.
+    @staticmethod
+    def _droppable_policies(
+        policies: Iterable[tuple[str, str, str, list[str], str]],
+        made: Collection[tuple[str, str]],
+    ) -> list[tuple[str, str, str]]:
+        """(short_name, database, table) of each of ``policies`` a reconcile may find stale.
 
-        A deploy puts a table's policy in before the table, so one that names a table not made
-        yet is left. It holds a later table of that name as well.
+        A deploy puts a table's policy in before the table, so one that names a table not in
+        ``made`` is left. It holds a later table of that name as well.
         """
-        policies = self._tenant_policies()
-        rows = self._client.query(
-            "SELECT database, name FROM system.tables WHERE database IN {held:Array(String)}",
-            parameters={"held": sorted({db for _, db, *_ in policies})},
-        ).result_rows
-        made = {(r[0], r[1]) for r in rows}
         return [
             (name, db, table)
             for name, db, table, roles, _ in policies
@@ -820,12 +817,14 @@ class ChRbacReconciler:
         tiers = resolve_grant_databases(tiers, self._database)
         service_roles = resolve_grant_databases(service_roles, self._database)
         # Read before the tables, so the policy of a source deployed meanwhile is never one to drop.
-        existing_policies = self._droppable_policies()
-        # Reachable tables first, so one made between the two reads is never taken for a table with no _org_id.
-        reachable = self.discover_tenant_reachable_tables(_tenant_granted_dbs(tiers))
+        policies = self._tenant_policies()
+        # One list says which tables exist and which need a policy, so a replica that lags can close a table for one run and never open it.
+        # It comes before the _org_id list, so a table made in between isn't taken for one without the column.
+        tables = self.discover_tables(_tenant_granted_dbs(tiers))
+        existing_policies = self._droppable_policies(policies, tables)
         org_tables = self.discover_org_id_tables()
         org_set = set(org_tables)
-        deny_tables = [t for t in reachable if t not in org_set]
+        deny_tables = [t for t, fenced in tables.items() if fenced and t not in org_set]
         if deny_tables:
             logger.info(
                 "tenant deny-policy over non-_org_id tables in granted dbs",
@@ -991,7 +990,7 @@ def fence_tables(
     reconciler = ChRbacReconciler(admin_client, database=database or None)
     resolved = resolve_grant_databases(list(tiers or default_tiers()), reconciler._database)
     granted = _tenant_granted_dbs(resolved)
-    reachable = reconciler.discover_tenant_reachable_tables(granted)
+    reachable = [t for t, fenced in reconciler.discover_tables(granted).items() if fenced]
     org_tables = reconciler.discover_org_id_tables(granted)
     org_set = set(org_tables)
     deny_tables = [t for t in reachable if t not in org_set]

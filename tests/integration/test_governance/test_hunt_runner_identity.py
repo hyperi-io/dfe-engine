@@ -23,6 +23,7 @@ role catalogue's 1.1.0 sets it. No mocks: a real ClickHouse and a real file stor
 import json
 import time
 import uuid
+from collections.abc import Collection
 from types import SimpleNamespace
 
 import clickhouse_connect
@@ -423,7 +424,7 @@ def test_a_rule_reads_a_new_table_only_once_it_is_fenced(runner_world, ch_client
 
 
 @pytest.mark.parametrize("runner_world", ["isolated"], indirect=True)
-@pytest.mark.parametrize("after", ["discover_tenant_reachable_tables", "discover_org_id_tables"])
+@pytest.mark.parametrize("after", ["discover_tables", "discover_org_id_tables"])
 def test_a_source_deployed_during_a_reconcile_is_fenced_and_readable(
     runner_world, ch_client, monkeypatch, after
 ):
@@ -431,7 +432,7 @@ def test_a_source_deployed_during_a_reconcile_is_fenced_and_readable(
     db, client, reconciler = runner_world.db, runner_world.runner, runner_world.reconciler
     listed = getattr(reconciler, after)
 
-    def deploy(*dbs: list[str]) -> list[tuple[str, str]]:
+    def deploy(*dbs: list[str]) -> Collection[tuple[str, str]]:
         monkeypatch.setattr(reconciler, after, listed)
         found = listed(*dbs)
         ch_client.command(f"CREATE TABLE `{db}`.late AS `{db}`.main")

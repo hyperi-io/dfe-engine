@@ -28,6 +28,7 @@ from dfe_engine.governance.ch.models import (
     ChServiceRole,
     ChTier,
     GroupChBinding,
+    default_tiers,
     tenant_policy_name,
     tenant_role,
 )
@@ -145,8 +146,11 @@ class _DiscoveringAdminClient(_FakeAdminClient):
         if "FROM system.columns" in sql:
             return SimpleNamespace(result_rows=ORG_TABLES + self._extra)
         if "FROM system.tables" in sql:
-            every = self._unreachable if "held" in (parameters or {}) else []
-            return SimpleNamespace(result_rows=REACHABLE_TABLES + self._extra + every)
+            tables = REACHABLE_TABLES + self._extra
+            if "dbs" not in (parameters or {}):
+                return SimpleNamespace(result_rows=tables)
+            fenced = [(*t, int(t[0] in parameters["dbs"])) for t in tables]
+            return SimpleNamespace(result_rows=fenced + [(*t, 0) for t in self._unreachable])
         if "FROM system.row_policies" in sql:
             using = f"has(splitByChar(',', getSetting('{self._setting}')), _org_id)"
             return SimpleNamespace(
@@ -600,6 +604,34 @@ class TestReconcileKeepsRulesFenced:
         executed = self._reconcile(_Ahead())
 
         assert (f"DROP ROW POLICY IF EXISTS `{name}` ON `dfe`.`coming`" in executed) is dropped
+
+    def test_a_replica_that_lags_after_the_first_read_drops_no_policy(self):
+        """The first list of tables has the table, and each later read answers from a replica without it."""
+
+        class _Behind(_DiscoveringAdminClient):
+            listed = False
+
+            def query(self, sql: str, parameters: dict | None = None) -> SimpleNamespace:
+                answer = super().query(sql, parameters)
+                if "FROM system.columns" in sql or ("FROM system.tables" in sql and self.listed):
+                    rows = [row for row in answer.result_rows if tuple(row[:2]) != lagging]
+                    return SimpleNamespace(result_rows=rows)
+                self.listed = self.listed or "FROM system.tables" in sql
+                return answer
+
+        lagging = ORG_TABLES[0]
+        name = tenant_policy_name(*lagging)
+        client = _Behind(held=[(name, *lagging)])
+        ChRbacReconciler(client, database="dfe").reconcile(
+            tiers=default_tiers(), service_roles=[], orgs=[], bindings=[]
+        )
+
+        about = [
+            s for s in client.executed if f"ROW POLICY `{name}`" in s or f"EXISTS `{name}`" in s
+        ]
+        assert about
+        assert not [s for s in about if s.startswith("DROP")]
+        assert all("USING 0" in s for s in about)
 
     @pytest.mark.parametrize("refused", ["", "REVOKE SELECT"], ids=["revoked", "revoke-refused"])
     def test_a_dropped_policy_takes_the_rule_roles_read_with_it(self, refused):
