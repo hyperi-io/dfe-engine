@@ -140,7 +140,9 @@ def test_a_field_on_neither_the_table_nor_json_is_named():
     fields = _fields(table, own={"User": "gone"})
     source = {"product": "linux", "category": "process_creation"}
     missing = _where(fields, detection, **source).missing
-    assert missing == ["process.working_directory", "user.name"]
+    # The process entry's list form is left out too: no column has a first item.
+    listed = ["event.category[0]", "event.type[0]"]
+    assert missing == [*listed, "process.working_directory", "user.name"]
     with pytest.raises(NoReadableFieldError, match="working_directory"):
         _where(fields, {"CurrentDirectory": "y"}, **source)
 
@@ -261,7 +263,53 @@ ENTRIES = [
 )
 def test_a_log_source_is_a_test_of_its_own(logsource, test):
     rule = SigmaLogSource(**logsource)
-    assert log_source_test(ENTRIES, rule, {"channel", "code", "signed"}) == test
+    found, _ = log_source_test(ENTRIES, [], rule, {"channel", "code", "signed"})
+    assert found == test
+
+
+def test_an_alternative_left_out_names_the_field_it_needed():
+    rule = SigmaLogSource(category="either")
+    assert log_source_test(ENTRIES, [], rule, {"channel"}) == (_channel("b"), {"gone"})
+
+
+def _entry(channel: str, category: str | None = None, service: str | None = None) -> LogSource:
+    return LogSource(category=category, service=service, where=[{"channel": channel}])
+
+
+FACETS = [_entry("cat", "c"), _entry("svc", service="s"), _entry("pair", "c", "s")]
+# A source declaring a facet holds that one's events alone.
+DECLARED_CATEGORY = LogSource(category="c", where=[])
+DECLARED_SERVICE = LogSource(service="s", where=[])
+
+
+@pytest.mark.parametrize(
+    ("source", "test"),
+    [
+        pytest.param([], _channel("pair"), id="the_standards_pair"),
+        pytest.param(
+            [_entry("mine", "c")],
+            AllOf((_channel("mine"), _channel("svc"))),
+            id="the_sources_category",
+        ),
+        pytest.param(
+            [_entry("mine", service="s")],
+            AllOf((_channel("cat"), _channel("mine"))),
+            id="the_sources_service",
+        ),
+        pytest.param([_entry("mine", "c", "s")], _channel("mine"), id="the_sources_pair"),
+        pytest.param([DECLARED_CATEGORY], _channel("svc"), id="a_declared_category"),
+        pytest.param([DECLARED_CATEGORY, DECLARED_SERVICE], Constant(True), id="both_declared"),
+    ],
+)
+def test_the_sources_entries_win_for_every_facet_they_cover(source, test):
+    rule = SigmaLogSource(category="c", service="s")
+    assert log_source_test(FACETS, source, rule, {"channel"}) == (test, set())
+
+
+def test_a_facet_only_a_pair_covers_is_refused_where_the_source_covers_the_other():
+    rule = SigmaLogSource(category="c", service="s")
+    with pytest.raises(UnboundLogSourceError, match="no log source entry for service 's'"):
+        log_source_test([_entry("pair", "c", "s")], [DECLARED_CATEGORY], rule, {"channel"})
 
 
 @pytest.mark.parametrize(
@@ -278,7 +326,7 @@ def test_a_log_source_is_a_test_of_its_own(logsource, test):
 )
 def test_a_log_source_the_source_cant_tell_apart_is_refused_by_name(logsource, says):
     with pytest.raises(UnboundLogSourceError, match=says):
-        log_source_test(ENTRIES, SigmaLogSource(**logsource), {"channel", "code"})
+        log_source_test(ENTRIES, [], SigmaLogSource(**logsource), {"channel", "code"})
 
 
 PROCESS_RULE = {"product": "windows", "category": "process_creation"}
@@ -389,6 +437,94 @@ def test_the_sources_own_mapping_reads_wherever_the_field_is_tested(
     log_sources = [events] if standard == "cim" else []
     fields = _fields(table, standard, mapped={}, own=own, log_sources=log_sources)
     assert read in _where(fields, detection, **PROCESS_RULE).where
+
+
+@pytest.mark.parametrize(
+    ("standard", "own", "read"),
+    [
+        pytest.param("ecs", {}, ".`event.code`", id="unmapped"),
+        pytest.param("ecs", {"EventID": "my_eid"}, "`my_eid`", id="by_its_sigma_name"),
+        pytest.param("ecs", {"event.code": "my_eid"}, "`my_eid`", id="by_the_standards_name"),
+        pytest.param("sigma", {"EventID": "my_eid"}, "`my_eid`", id="the_names_coincide"),
+    ],
+)
+def test_a_log_source_test_reads_through_the_sources_own_mapping(standard, own, read):
+    fields = _fields({"my_eid": "String"} | JSON, standard, own=own)
+    assert read in _where(fields, {"CommandLine": "x"}, **PROCESS_RULE).log_source
+
+
+DIRECTION = {"category": "network_connection", "product": "linux"}
+PLACED = {"Initiated": "way", "network.direction": "way"}
+
+
+@pytest.mark.parametrize(
+    ("standard", "table", "mapped", "own", "read"),
+    [
+        pytest.param("sigma", {"way": "String"}, PLACED, {}, "(`way`) = 'egress'", id="placed"),
+        pytest.param(
+            "sigma",
+            {"way": "String"},
+            PLACED,
+            {"Initiated": "way"},
+            "(`way`) = 'egress'",
+            id="a_copy_putting_it_in_the_same_place",
+        ),
+        pytest.param(
+            "sigma",
+            {"way": "String", "raw": "String"},
+            PLACED,
+            {"Initiated": "raw"},
+            "(`raw`) = 'true'",
+            id="mapped_somewhere_else",
+        ),
+        pytest.param("sigma", JSON, {"Custom": "c"}, {}, ".`Initiated`", id="a_field_nothing_maps"),
+        pytest.param(
+            "sigma", JSON, PLACED, {}, "'true'", id="a_table_without_the_column_the_map_names"
+        ),
+        pytest.param("ecs", JSON, {}, {}, "'egress'", id="a_field_the_standard_renames"),
+        pytest.param(
+            "ecs",
+            {"way": "String"},
+            PLACED,
+            {"Initiated": "way"},
+            "(`way`) = 'egress'",
+            id="ecs_same_place",
+        ),
+        pytest.param(
+            "ecs",
+            {"way": "String", "raw": "String"},
+            PLACED,
+            {"Initiated": "raw"},
+            "(`raw`) = 'true'",
+            id="ecs_somewhere_else",
+        ),
+    ],
+)
+def test_a_value_is_translated_only_where_the_standards_map_puts_the_field(
+    standard, table, mapped, own, read
+):
+    fields = _fields(table, standard, mapped=mapped, own=own, log_sources=[NETWORK])
+    where = _where(fields, {"Initiated": "true"}, **DIRECTION).condition
+    assert read.lower() in where.lower()
+
+
+NETWORK = LogSource(category="network_connection", where=[])
+
+
+@pytest.mark.parametrize(
+    ("own", "refused"),
+    [({}, True), ({"User": "account"}, False), ({"User": "user_name"}, True)],
+    ids=["unmapped", "mapped_somewhere_else", "mapped_where_the_standard_puts_it"],
+)
+def test_a_lost_value_is_refused_unless_the_source_holds_the_field_elsewhere(own, refused):
+    table = dict.fromkeys(("account", "user_name", "winlog_channel", "event_code"), "String")
+    fields = _fields(table, mapped={"user.name": "user_name"}, own=own)
+    detection = {"User|contains": "AUTHORI"}
+    if refused:
+        with pytest.raises(UnknownValueError, match="don't hold User"):
+            _where(fields, detection, **PROCESS_RULE)
+    else:
+        assert "`account`" in _where(fields, detection, **PROCESS_RULE).condition
 
 
 @pytest.mark.parametrize("name", ["tags.sigma:id", "sigma:id"])

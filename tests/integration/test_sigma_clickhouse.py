@@ -167,6 +167,16 @@ EXPECTED: dict[str, set[str]] = {
 }
 
 
+# A row each fixture finds, sent again as another channel or event code than its log source's.
+OUTSIDE: dict[str, tuple[str, dict[str, str | int]]] = {
+    "certutil_decode.yml": ("decode_by_image", {"Channel": "Security", "EventID": 4689}),
+    "regini_ads.yml": ("regini_stream", {"Channel": "Application", "EventID": 4688}),
+    "schtasks_change.yml": ("schtasks_change_temp", {"Channel": SYSMON, "EventID": 5}),
+    "wscript_outbound.yml": ("script_to_public_ipv4", {"Channel": SYSMON, "EventID": 22}),
+    "replay_attack.yml": ("replay_attack_event", {"Channel": "System"}),
+}
+
+
 def _where_for(fixture: str, standard: str = "sigma") -> str:
     """The WHERE condition propagation generates for a vendored rule."""
     rule = SigmaCollection.from_yaml((FIXTURES / fixture).read_text(encoding="utf-8")).rules[0]
@@ -194,8 +204,11 @@ def _elastic(payload: dict[str, str | int]) -> dict:
 @pytest.mark.parametrize("standard", ["sigma", "ecs"])
 @pytest.mark.parametrize("fixture", sorted(EXPECTED))
 def test_a_sigmahq_rule_matches_exactly_the_rows_it_describes(ch_client, dfe_db, fixture, standard):
-    for case, row in ROWS.items():
-        payload = LOG_SOURCE_EVENT[fixture] | row
+    rows = {case: LOG_SOURCE_EVENT[fixture] | row for case, row in ROWS.items()}
+    found, elsewhere = OUTSIDE[fixture]
+    assert found in EXPECTED[fixture]
+    rows["outside_its_log_source"] = elsewhere | ROWS[found]
+    for case, payload in rows.items():
         event = _elastic(payload) if standard == "ecs" else payload
         ch_client.insert(
             f"{dfe_db}.main", [[case, json.dumps(event)]], column_names=["_org_id", "_json"]
@@ -207,23 +220,32 @@ def test_a_sigmahq_rule_matches_exactly_the_rows_it_describes(ch_client, dfe_db,
     assert {row[0] for row in result.result_rows} == EXPECTED[fixture], where
 
 
-# Initiated, destination address, destination port.
+# Sysmon event code, Initiated, destination address, destination port.
 CONNECTIONS = {
-    "to_callback_port": ("true", "93.184.216.34", 4444),
-    "accepted_on_callback_port": ("false", "93.184.216.34", 4444),
-    "to_https": ("true", "93.184.216.34", 443),
-    "to_private_address": ("true", "10.1.2.3", 4444),
+    "to_callback_port": (3, "true", "93.184.216.34", 4444),
+    "accepted_on_callback_port": (3, "false", "93.184.216.34", 4444),
+    "to_https": (3, "true", "93.184.216.34", 443),
+    "to_private_address": (3, "true", "10.1.2.3", 4444),
+    # A DNS lookup and a process start, matching the rule in every field it tests.
+    "a_dns_event": (22, "true", "93.184.216.34", 4444),
+    "a_process_event": (1, "true", "93.184.216.34", 4444),
+}
+# What the ECS parser writes for each event code.
+LINUX_EVENTS = {
+    1: {"category": ["process"], "type": ["start"]},
+    3: {"category": ["network"], "type": ["start", "connection", "protocol"]},
+    22: {"category": ["network"], "type": ["connection", "protocol", "info"]},
 }
 
 
-def _connection(standard: str, initiated: str, address: str, port: int) -> dict:
+def _connection(standard: str, code: int, initiated: str, address: str, port: int) -> dict:
     """A connection as Sysmon for Linux writes it, or as the ECS parser does."""
     if standard == "sigma":
-        sysmon = {"Channel": "Linux-Sysmon/Operational", "EventID": 3, "Initiated": initiated}
+        sysmon = {"Channel": "Linux-Sysmon/Operational", "EventID": code, "Initiated": initiated}
         return sysmon | {"DestinationIp": address, "DestinationPort": port}
     event = _elastic({"Initiated": initiated, "DestinationIp": address})
     event["destination"]["port"] = port
-    return event | {"event": {"category": ["network"], "type": ["start", "connection"]}}
+    return event | {"event": LINUX_EVENTS[code]}
 
 
 @pytest.mark.parametrize("standard", ["sigma", "ecs"])

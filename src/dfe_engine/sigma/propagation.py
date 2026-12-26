@@ -175,7 +175,7 @@ def bind_rule(rule_dict: dict[str, Any], fields: RuleFields) -> BoundRule:
     # A renaming may rewrite the rule's log source, so it is read first.
     logsource = rule.logsource
     renaming = fields.renaming(logsource)
-    scope = fields.log_source(logsource)
+    scope, dropped = fields.log_source(logsource)
     bound = bind(rule_condition(rule, renaming), fields)
     missing = sorted(unmarked(name) or name for name in bound.missing)
     if isinstance(bound.condition, Constant):
@@ -185,11 +185,18 @@ def bind_rule(rule_dict: dict[str, Any], fields: RuleFields) -> BoundRule:
         raise NoReadableFieldError(
             f"the source has no field for {gone}, which the rule leaves events out by"
         )
-    return BoundRule(scope, bound.condition, missing)
+    return BoundRule(scope, bound.condition, sorted({*missing, *dropped}))
 
 
-def convert_detection_to_where(rule_dict: dict[str, Any], fields: RuleFields) -> Converted:
+def convert_detection_to_where(
+    rule_dict: dict[str, Any], fields: RuleFields, *, title: str | None = None
+) -> Converted:
     """Write a Sigma rule as ClickHouse conditions over a source's table.
+
+    Args:
+        rule_dict: The rule, as the catalogue holds it.
+        fields: How to read each of the source's fields.
+        title: The title the rule is stored under, where it isn't the rule's own.
 
     Raises:
         SigmaError: The rule doesn't parse, or holds something no condition can say.

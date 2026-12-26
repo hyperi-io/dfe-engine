@@ -138,6 +138,24 @@ def test_a_field_of_two_names_is_tested_under_those_the_source_has(has, detectio
     assert rule_condition(rule, pipeline) == tree
 
 
+@pytest.mark.parametrize(
+    ("has", "tree"),
+    [
+        ({"x", "y"}, EITHER_IS_V),
+        ({"x"}, _value("x", "v")),
+    ],
+    ids=["both", "the_later_name"],
+)
+def test_a_name_a_later_step_renames_is_not_dropped_first(has, tree):
+    """``Registry.x`` is no field itself, and becomes ``x`` by the step after."""
+    steps = {
+        "*": [Renames(fields={"a0": ["Registry.x", "y"]}), Renames(prefixes={"Registry.": ""})]
+    }
+    rule = _rule("linux", {"a0": "v"}, category="any")
+    pipeline = renaming_for(steps, "linux", standard="ours", fields=has)
+    assert rule_condition(rule, pipeline) == tree
+
+
 # The values step follows the rename in the data, and applies before it all the same.
 DIRECTION = {
     "*": [
@@ -222,7 +240,6 @@ REFUSED = {"*": [Values(refused={"Details": ["DWORD"], "User": ["\\", "authori"]
     [
         {"Details": "dword (0x00000001)"},
         {"Details|contains": ["x", "DWORD"]},
-        {"Details|re": "DWORD.*"},
         {"User|contains": "AUTHORI"},
         {"User|endswith": "\\SYSTEM"},
         {"User|windash|contains": " -authori"},
@@ -240,8 +257,21 @@ def test_a_text_the_events_never_hold_is_refused_by_name(detection):
 
 @pytest.mark.parametrize(
     "detection",
+    [{"Details|re": "D.ORD"}, {"User|re": "svc"}, {"Gone|re": "x"}],
+)
+def test_a_regex_on_a_field_that_loses_values_is_refused_by_name(detection):
+    rule = _rule("linux", detection, category="any")
+    field = next(iter(detection)).partition("|")[0]
+    with pytest.raises(UnknownValueError, match=f"every {field} value, so no regex can test it"):
+        rule_condition(rule, renaming_for(REFUSED, "linux", standard="ours"))
+
+
+@pytest.mark.parametrize(
+    "detection",
     [
         {"Details": "(Empty)"},
+        # An escaped wildcard is the character itself, with no backslash in it.
+        {"User": "a\\*b"},
         {"Details|contains": "powershell"},
         {"User": "root"},
         {"User": None},

@@ -103,15 +103,18 @@ class SigmaSourceMapper:
         sigma = self._sigma_view(source) or SourceView(standard="sigma")
         standard = sigma.rule_standard or self._standard()
         view = source.view_for(standard, default_standard=self._standard())
+        mapped = view_mappings(view or SourceView(standard=standard), standard, source.source, maps)
+        # The sigma view holds the source's own mappings, so they place nothing.
+        default = SourceView(standard=standard)
+        places = view_mappings(default, standard, "", maps) if standard == "sigma" else mapped
         return RuleFields(
             self._column_types(source),
             standard=standard,
             steps=maps.rule_steps(standard),
-            mapped=view_mappings(
-                view or SourceView(standard=standard), standard, source.source, maps
-            ),
+            mapped=mapped,
             own=view_mappings(sigma, "sigma", source.source, maps, shipped=False),
             log_sources=[*_declared(sigma), *sigma.log_sources],
+            places=places,
         )
 
     def get_sources_for_logsource(

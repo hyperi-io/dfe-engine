@@ -7,8 +7,9 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """Turn a Sigma rule's log source into a test of its own.
 
-The entries are data: the naming standard's, then the source's. A rule naming a category and
-a service takes the entry holding both, and otherwise needs one for each.
+The entries are data, the naming standard's and the source's, and the source's win for every
+facet they cover. A rule naming a category and a service takes the entry holding both, and
+otherwise needs one for each.
 """
 
 from collections.abc import Callable, Container, Sequence
@@ -51,56 +52,65 @@ def _both(tests: list[Node]) -> Node:
 
 def _entry_test(
     entry: LogSource, label: str, fields: Container[str], read: Callable[[str], str]
-) -> Node:
+) -> tuple[Node, set[str]]:
     if not entry.where:
-        return Constant(True)
+        return Constant(True), set()
     # An alternative testing a field the source lacks matches none of its events.
-    readable = [tests for tests in entry.where if all(read(name) in fields for name in tests)]
+    absent = {name for tests in entry.where for name in tests if read(name) not in fields}
+    readable = [tests for tests in entry.where if absent.isdisjoint(tests)]
     if not readable:
-        absent = sorted(
-            {name for tests in entry.where for name in tests if read(name) not in fields}
-        )
         raise UnboundLogSourceError(
-            f"the source has no field {', '.join(absent)}, which tells {label} apart"
+            f"the source has no field {', '.join(sorted(absent))}, which tells {label} apart"
         )
-    return _either([_both([_is(read(k), v) for k, v in tests.items()]) for tests in readable])
+    said = [_both([_is(read(k), v) for k, v in tests.items()]) for tests in readable]
+    return _either(said), absent
 
 
 def log_source_test(
-    entries: Sequence[LogSource],
+    standard: Sequence[LogSource],
+    source: Sequence[LogSource],
     logsource: SigmaLogSource,
     fields: Container[str],
     *,
     read: Callable[[str], str] = str,
-) -> Node:
+) -> tuple[Node, set[str]]:
     """Return the test of which events a log source means.
 
     Args:
-        entries: The log source entries, a later one replacing an earlier one.
+        standard: The naming standard's entries, a later one replacing an earlier one.
+        source: The source's entries, which replace the standard's.
         logsource: The rule's log source.
         fields: The fields the source has.
         read: The name each field an entry tests is read by.
 
     Returns:
-        The test, or true for every event where the rule names no category or service.
+        The test, or true for every event where the rule names no category or service, and
+        the fields of the alternatives left out because the source lacks them.
 
     Raises:
         UnboundLogSourceError: No entry holds a category or service the rule names, or the
             source lacks a field in every alternative of one.
     """
-    held = {_key(entry.category, entry.service): entry for entry in entries}
+    theirs = {_key(entry.category, entry.service): entry for entry in standard}
+    own = {_key(entry.category, entry.service): entry for entry in source}
+    held = theirs | own
     category, service = _key(logsource.category, logsource.service)
-    if category and service and (category, service) in held:
-        label = f"category {category!r} of service {service!r}"
-        return _entry_test(held[category, service], label, fields, read)
+    keys = [key for key in ((category, None), (None, service)) if any(key)]
+    pair = (category, service)
+    if len(keys) == 2 and (pair in own or (pair in theirs and own.keys().isdisjoint(keys))):
+        keys = [pair]
     tests: list[Node] = []
-    for facet, value, key in (
-        ("category", category, (category, None)),
-        ("service", service, (None, service)),
-    ):
-        if value is None:
-            continue
+    dropped: set[str] = set()
+    for key in keys:
+        named = [
+            f"{name} {value!r}"
+            for name, value in zip(("category", "service"), key, strict=True)
+            if value
+        ]
+        label = " of ".join(named)
         if (entry := held.get(key)) is None:
-            raise UnboundLogSourceError(f"no log source entry for {facet} {value!r}")
-        tests.append(_entry_test(entry, f"{facet} {value!r}", fields, read))
-    return _both(tests)
+            raise UnboundLogSourceError(f"no log source entry for {label}")
+        test, absent = _entry_test(entry, label, fields, read)
+        tests.append(test)
+        dropped |= absent
+    return _both(tests), dropped
