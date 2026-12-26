@@ -47660,6 +47660,30 @@
         "description": "A page of the audit log, with the cursor for the next page."
       },
       "LogSource": {
+        "anyOf": [
+          {
+            "properties": {
+              "category": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "category"
+            ]
+          },
+          {
+            "properties": {
+              "service": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "service"
+            ]
+          }
+        ],
         "properties": {
           "category": {
             "anyOf": [
@@ -47720,7 +47744,8 @@
                 }
               },
               "propertyNames": {
-                "minLength": 1
+                "minLength": 1,
+                "pattern": "\\S"
               },
               "type": "object",
               "minProperties": 1

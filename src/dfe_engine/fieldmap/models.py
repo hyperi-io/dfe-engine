@@ -29,17 +29,27 @@ DEFAULT_MAP_NAME = "_default"
 type _Name = Annotated[str, Field(min_length=1, pattern=r"\S")]
 
 
-class Renames(BaseModel):
+class _Scoped(BaseModel):
+    """A step for the rules of one log source, matched whatever its case."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    category: str | None = Field(default=None, description="Only rules of this Sigma category")
+    service: str | None = Field(default=None, description="Only rules of this Sigma service")
+
+    @field_validator("category", "service")
+    @classmethod
+    def _lower(cls, v: str | None) -> str | None:
+        return None if v is None else v.lower()
+
+
+class Renames(_Scoped):
     """Sigma field names and the standard's, for the rules of one log source.
 
     A field with several names is tested under each of them. Whole names are renamed
     before the starts of names.
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    category: str | None = Field(default=None, description="Only rules of this Sigma category")
-    service: str | None = Field(default=None, description="Only rules of this Sigma service")
     fields: Mapping[_Name, _Name | Annotated[tuple[_Name, ...], Field(min_length=1)]] = Field(
         default_factory=dict, description="Sigma field -> the standard's field, or several"
     )
@@ -54,7 +64,7 @@ class Renames(BaseModel):
         return self
 
 
-class Values(BaseModel):
+class Values(_Scoped):
     """Where the standard's events hold other values than a Sigma rule writes.
 
     A rule is rejected when it tests a field of ``values`` for a value not listed, or a
@@ -62,10 +72,6 @@ class Values(BaseModel):
     apply before any field is renamed.
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    category: str | None = Field(default=None, description="Only rules of this Sigma category")
-    service: str | None = Field(default=None, description="Only rules of this Sigma service")
     values: Mapping[_Name, Annotated[Mapping[_Name, _Name], Field(min_length=1)]] = Field(
         default_factory=dict,
         description="Sigma field -> the value a rule writes -> the events' value",
@@ -151,6 +157,11 @@ class FieldMap(BaseModel):
         if v is None:
             return None
         return validate_source_name(v.lower())
+
+    @field_validator("sigma")
+    @classmethod
+    def _lower_products(cls, v: dict[str, list[Any]]) -> dict[str, list[Any]]:
+        return {product.lower(): steps for product, steps in v.items()}
 
     @model_validator(mode="after")
     def _only_a_default_renames_rules(self) -> Self:

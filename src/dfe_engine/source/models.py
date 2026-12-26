@@ -1349,6 +1349,15 @@ _LogSourceValue = str | int | bool
 _LogSourceValues = _LogSourceValue | Annotated[list[_LogSourceValue], Field(min_length=1)]
 
 
+def _log_source_rules(schema: dict[str, Any]) -> None:
+    """Say in the schema what the validators check: a facet, and no blank field name."""
+    schema["anyOf"] = [
+        {"required": [facet], "properties": {facet: {"type": "string", "minLength": 1}}}
+        for facet in ("category", "service")
+    ]
+    schema["properties"]["where"]["items"]["propertyNames"] = {"minLength": 1, "pattern": r"\S"}
+
+
 class LogSource(BaseModel):
     """Which of a source's events one Sigma log source means.
 
@@ -1357,7 +1366,7 @@ class LogSource(BaseModel):
     means every event.
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, json_schema_extra=_log_source_rules)
 
     category: str | None = Field(default=None, description="Sigma logsource category")
     service: str | None = Field(default=None, description="Sigma logsource service")

@@ -4,6 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from dfe_engine.fieldmap.models import FieldMap
+from dfe_engine.source.models import LogSource
 
 # ---------------------------------------------------------------
 # Helpers
@@ -156,3 +157,21 @@ class TestFieldMapProperties:
     def test_is_default_false(self):
         fm = _make_field_map(source="windows-audit")
         assert fm.is_default is False
+
+
+def test_a_sigma_step_and_its_product_are_read_in_lower_case():
+    steps = [
+        {"category": "Network_Connection", "values": {"Initiated": {"true": "egress"}}},
+        {"service": "AuditD", "fields": {"a0": "x"}},
+    ]
+    found = FieldMap.model_validate({"standard": "ours", "sigma": {"Windows": steps}}).sigma
+
+    [values, renames] = found["windows"]
+    assert (values.category, renames.service) == ("network_connection", "auditd")
+
+
+def test_the_log_source_schema_says_what_the_model_checks():
+    schema = LogSource.model_json_schema()
+
+    assert [each["required"] for each in schema["anyOf"]] == [["category"], ["service"]]
+    assert schema["properties"]["where"]["items"]["propertyNames"]["pattern"] == r"\S"
