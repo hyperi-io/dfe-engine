@@ -47,7 +47,7 @@ ELASTIC_NAMES = {
     "Image": "process.executable",
     "OriginalFileName": "process.pe.original_file_name",
     "CommandLine": "process.command_line",
-    "Initiated": "winlog.event_data.Initiated",
+    "Initiated": "network.direction",
     "DestinationIp": "destination.ip",
     "EventID": "event.code",
 }

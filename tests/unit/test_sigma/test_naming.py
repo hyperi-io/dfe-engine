@@ -4,6 +4,7 @@ import pytest
 from pydantic import ValidationError
 from sigma.rule import SigmaRule
 
+from dfe_engine.fieldmap.registry import FieldMapRegistry
 from dfe_engine.sigma.condition import AllOf, AnyOf, Text, rule_condition
 from dfe_engine.sigma.naming import Renames, UnknownMappingError, leave_out_unreadable, renaming_for
 
@@ -52,6 +53,24 @@ def test_a_rule_reads_the_standards_names(product, logsource, field, named):
     rule = _rule(product, {field: "x"}, **logsource)
     pipeline = renaming_for(STANDARD, product, standard="ours")
     assert _fields(rule_condition(rule, pipeline)) == named
+
+
+@pytest.mark.parametrize(
+    ("category", "field", "named"),
+    [
+        ("process_creation", "CommandLine", "process"),
+        ("process_creation", "ParentImage", "parent_process_path"),
+        ("registry_set", "TargetObject", "registry_key_name"),
+        ("file_event", "TargetFilename", "file_path"),
+        ("network_connection", "DestinationPort", "dest_port"),
+    ],
+)
+def test_the_shipped_cim_names_leave_out_the_dataset(category, field, named):
+    shipped = FieldMapRegistry("").get_map("cim")
+    rule = _rule("windows", {field: "x"}, category=category)
+    assert _fields(
+        rule_condition(rule, renaming_for(shipped.sigma, "windows", standard="cim"))
+    ) == {named}
 
 
 CIM = {"windows": ["splunk_windows", "splunk_cim", Renames(prefixes={"Registry.": ""})]}
