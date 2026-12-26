@@ -62,8 +62,8 @@ from dfe_engine.hunts.rule_names import rule_entries
 from dfe_engine.hunts.rule_registry import RuleNotFoundError, RuleRegistry
 from dfe_engine.orgs.tenant_scope import tenant_ids_by_org
 from dfe_engine.sigma.catalog import SigmaCatalogStore, SigmaSelectionStore, as_text
-from dfe_engine.sigma.condition import Constant, bind, rule_condition
-from dfe_engine.sigma.naming import unmarked
+from dfe_engine.sigma.condition import Constant, Node, bind, rule_condition
+from dfe_engine.sigma.naming import lower_logsource, unmarked
 from dfe_engine.sigma.plain_sql import write_condition
 from dfe_engine.sigma.rule_fields import RuleFields
 from dfe_engine.sigma.source_mapper import SigmaSourceMapper
@@ -110,10 +110,45 @@ class NoReadableFieldError(ValueError):
     """A rule without its missing fields matches no event, or every one."""
 
 
-def convert_detection_to_where(
-    rule_dict: dict[str, Any], fields: RuleFields
-) -> tuple[str, list[str]]:
-    """Write a Sigma rule as a ClickHouse condition over a source's table.
+@dataclass(frozen=True, slots=True)
+class BoundRule:
+    """A Sigma rule bound to a source's table, its log source test apart.
+
+    Attributes:
+        log_source: The events the rule's log source means, true for every one.
+        condition: What the rule itself tests.
+        missing: The fields the rule tests that the source lacks.
+    """
+
+    log_source: Node
+    condition: Node
+    missing: list[str]
+
+
+@dataclass(frozen=True, slots=True)
+class Converted:
+    """A bound rule as SQL.
+
+    Attributes:
+        log_source: The log source test, empty where the log source means every event.
+        condition: The rule's own condition.
+        missing: The fields the rule tests that the source lacks.
+    """
+
+    log_source: str
+    condition: str
+    missing: list[str]
+
+    @property
+    def where(self) -> str:
+        """The WHERE clause of the rule run by itself."""
+        if not self.log_source:
+            return self.condition
+        return f"({self.log_source} AND {self.condition})"
+
+
+def bind_rule(rule_dict: dict[str, Any], fields: RuleFields) -> BoundRule:
+    """Bind a Sigma rule to a source's table.
 
     A test on a field the source lacks is false, as on an event without that field.
 
@@ -122,20 +157,48 @@ def convert_detection_to_where(
         fields: How to read each of the source's fields.
 
     Returns:
-        The condition, and the fields the rule tests that the source lacks.
+        The log source test, the rule's condition and the fields the source lacks.
 
     Raises:
         SigmaError: The rule doesn't parse, or holds something no condition can say.
         UnknownMappingError: The source's naming standard doesn't cover the rule's product.
+        UnboundLogSourceError: The source can't say which events the log source means.
         NoReadableFieldError: Without its missing fields the rule matches nothing,
             or everything.
     """
     rule = SigmaRule.from_dict(rule_dict)
-    bound = bind(rule_condition(rule, fields.renaming(rule.logsource.product)), fields)
+    rule.logsource = lower_logsource(rule.logsource)
+    # A renaming may rewrite the rule's log source, so it is read first.
+    logsource = rule.logsource
+    renaming = fields.renaming(logsource)
+    scope = fields.log_source(logsource)
+    bound = bind(rule_condition(rule, renaming), fields)
     missing = sorted(unmarked(name) or name for name in bound.missing)
     if isinstance(bound.condition, Constant):
         raise NoReadableFieldError(f"the source has no field for {', '.join(missing)}")
-    return write_condition(bound.condition, fields), missing
+    return BoundRule(scope, bound.condition, missing)
+
+
+def convert_detection_to_where(rule_dict: dict[str, Any], fields: RuleFields) -> Converted:
+    """Write a Sigma rule as ClickHouse conditions over a source's table.
+
+    Raises:
+        SigmaError: The rule doesn't parse, or holds something no condition can say.
+        ValueError: The source can't run the rule, for any reason :func:`bind_rule` gives.
+    """
+    bound = bind_rule(rule_dict, fields)
+    scope = bound.log_source
+    return Converted(
+        "" if isinstance(scope, Constant) else write_condition(scope, fields),
+        write_condition(bound.condition, fields),
+        bound.missing,
+    )
+
+
+def _with_requirement(error: str, rule_dict: dict[str, Any]) -> str:
+    """Add what a rule says its log source needs, such as an audit setting."""
+    needs = (rule_dict.get("logsource") or {}).get("definition")
+    return f"{error}; the rule says it needs: {' '.join(str(needs).split())}" if needs else error
 
 
 def sigma_level(rule_dict: dict[str, Any]) -> str:
@@ -507,7 +570,7 @@ class SigmaPropagator:
                 try:
                     if source not in fields_by_source:
                         fields_by_source[source] = self._mapper.get_rule_fields(source)
-                    where, missing = convert_detection_to_where(
+                    converted = convert_detection_to_where(
                         doc.get("rule", {}) or {}, fields_by_source[source]
                     )
                 except Exception as exc:  # one unconvertible rule must not sink the run
@@ -517,13 +580,14 @@ class SigmaPropagator:
                         source=source,
                         error=str(exc),
                     )
+                    error = _with_requirement(str(exc), doc.get("rule", {}) or {})
                     report.failed.append(
-                        {"sigma_rule_id": sigma_id, "source": source, "error": str(exc)}
+                        {"sigma_rule_id": sigma_id, "source": source, "error": error}
                     )
                     continue
                 rid = binding_rule_id(sigma_id, source)
                 status, outcome = self._apply_binding(
-                    sigma_id, doc, source, where, missing, force=force
+                    sigma_id, doc, source, converted.where, converted.missing, force=force
                 )
                 routing.record(outcome)
                 if status == "created":

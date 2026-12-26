@@ -1,0 +1,106 @@
+#  Project:      dfe-engine
+#  File:         sigma/log_source.py
+#  Purpose:      Which of a source's events a Sigma rule's log source means
+#  Language:     Python
+#
+#  License:      BUSL-1.1
+#  Copyright:    (c) 2026 HYPERI PTY LIMITED
+"""Turn a Sigma rule's log source into a test of its own.
+
+The entries are data: the naming standard's, then the source's. A rule naming a category and
+a service takes the entry holding both, and otherwise needs one for each.
+"""
+
+from collections.abc import Callable, Container, Sequence
+
+from sigma.rule import SigmaLogSource
+
+from dfe_engine.sigma.condition import AllOf, AnyOf, Constant, Node, Number, Text, Truth
+from dfe_engine.source.models import LogSource
+
+
+class UnboundLogSourceError(ValueError):
+    """A source can't say which of its events a rule's log source means."""
+
+
+def _key(category: str | None, service: str | None) -> tuple[str | None, str | None]:
+    return (category.lower() if category else None, service.lower() if service else None)
+
+
+def _is(field: str, value: str | int | bool | list[str | int | bool]) -> Node:
+    match value:
+        case list():
+            return _either([_is(field, item) for item in value])
+        case bool():
+            return Truth(field, value)
+        case int():
+            return Number(field, "=", value)
+    return Text(field, (value,))
+
+
+def _either(tests: list[Node]) -> Node:
+    return tests[0] if len(tests) == 1 else AnyOf(tuple(tests))
+
+
+def _both(tests: list[Node]) -> Node:
+    kept = [test for test in tests if not isinstance(test, Constant)]
+    if not kept:
+        return Constant(True)
+    return kept[0] if len(kept) == 1 else AllOf(tuple(kept))
+
+
+def _entry_test(
+    entry: LogSource, label: str, fields: Container[str], read: Callable[[str], str]
+) -> Node:
+    if not entry.where:
+        return Constant(True)
+    # An alternative testing a field the source lacks matches none of its events.
+    readable = [tests for tests in entry.where if all(read(name) in fields for name in tests)]
+    if not readable:
+        absent = sorted(
+            {name for tests in entry.where for name in tests if read(name) not in fields}
+        )
+        raise UnboundLogSourceError(
+            f"the source has no field {', '.join(absent)}, which tells {label} apart"
+        )
+    return _either([_both([_is(read(k), v) for k, v in tests.items()]) for tests in readable])
+
+
+def log_source_test(
+    entries: Sequence[LogSource],
+    logsource: SigmaLogSource,
+    fields: Container[str],
+    *,
+    read: Callable[[str], str] = str,
+) -> Node:
+    """Return the test of which events a log source means.
+
+    Args:
+        entries: The log source entries, a later one replacing an earlier one.
+        logsource: The rule's log source.
+        fields: The fields the source has.
+        read: The name each field an entry tests is read by.
+
+    Returns:
+        The test, or true for every event where the rule names no category or service.
+
+    Raises:
+        UnboundLogSourceError: No entry holds a category or service the rule names, or the
+            source lacks a field in every alternative of one.
+    """
+    held = {_key(entry.category, entry.service): entry for entry in entries}
+    category, service = _key(logsource.category, logsource.service)
+    if category and service and (category, service) in held:
+        label = f"category {category!r} of service {service!r}"
+        return _entry_test(held[category, service], label, fields, read)
+    tests: list[Node] = []
+    for facet, value, key in (
+        ("category", category, (category, None)),
+        ("service", service, (None, service)),
+    ):
+        if value is None:
+            continue
+        if (entry := held.get(key)) is None:
+            raise UnboundLogSourceError(f"no log source entry for {facet} {value!r}")
+        tests.append(_entry_test(entry, f"{facet} {value!r}", fields, read))
+    return _both(tests)

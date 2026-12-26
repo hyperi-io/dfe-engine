@@ -16,7 +16,12 @@ from typing import Annotated, Any, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from dfe_engine.source.models import STANDARD_NAME_PATTERN, FieldTarget, validate_source_name
+from dfe_engine.source.models import (
+    STANDARD_NAME_PATTERN,
+    FieldTarget,
+    LogSource,
+    validate_source_name,
+)
 
 DEFAULT_MAP_NAME = "_default"
 
@@ -49,6 +54,14 @@ class Renames(BaseModel):
         return self
 
 
+class LogSources(BaseModel):
+    """Which of a source's events each Sigma log source means, in the standard's names."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    log_sources: tuple[LogSource, ...] = Field(..., min_length=1)
+
+
 class FieldMap(BaseModel):
     """A mapping from a detection/analytics standard's fields to DFE columns.
 
@@ -63,8 +76,9 @@ class FieldMap(BaseModel):
         inherits: Reference to base map (e.g. "_default"). Declarative
             -- the resolver does not auto-fetch, caller is responsible.
         mappings: Dict of standard_field -> column name, or a FieldTarget.
-        sigma: How a Sigma rule's fields are renamed to this standard's, by the rule's
-            product. Only the default map of a standard is read for it.
+        sigma: How a Sigma rule's fields are renamed to this standard's, and which events
+            each log source means, by the rule's product. Only the default map of a
+            standard is read for it.
     """
 
     standard: str = Field(..., description="Standard identifier (sigma, ecs, cim, ...)")
@@ -85,11 +99,12 @@ class FieldMap(BaseModel):
         default_factory=dict,
         description="standard_field -> column name, or {column, json_path, type}",
     )
-    sigma: dict[str, list[str | Renames]] = Field(
+    sigma: dict[str, list[str | Renames | LogSources]] = Field(
         default_factory=dict,
         description=(
             "Sigma product ('*' for the rest) -> the steps that rename a rule's fields to this "
-            "standard's, each a mapping an installed pySigma package holds or the renames"
+            "standard's, each a mapping an installed pySigma package holds or the renames, and "
+            "the events each of its log sources means"
         ),
     )
 

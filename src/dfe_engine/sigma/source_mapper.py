@@ -19,11 +19,17 @@ from typing import TYPE_CHECKING
 
 from dfe_engine.fieldmap.resolver import view_mappings
 from dfe_engine.sigma.rule_fields import RuleFields
-from dfe_engine.source.models import FieldTarget, Source, SourceView
+from dfe_engine.source.models import FieldTarget, LogSource, Source, SourceView
 from dfe_engine.source.reader import SourceReader
 
 if TYPE_CHECKING:
     from dfe_engine.fieldmap.registry import FieldMapRegistry
+
+
+def _declared(view: SourceView) -> list[LogSource]:
+    """A source declaring a category or a service holds that one's events alone."""
+    facets = [(view.category, None), (None, view.service)]
+    return [LogSource(category=c, service=s, where=[]) for c, s in facets if c or s]
 
 
 class SigmaSourceMapper:
@@ -100,6 +106,7 @@ class SigmaSourceMapper:
                 view or SourceView(standard=standard), standard, source.source, maps
             ),
             own=view_mappings(sigma, "sigma", source.source, maps, with_default=False),
+            log_sources=[*_declared(sigma), *sigma.log_sources],
         )
 
     def get_sources_for_logsource(

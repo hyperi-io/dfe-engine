@@ -206,11 +206,11 @@ def _queried_expression() -> str:
     """The expression a Sigma hunt filters on, read off the condition it runs."""
     rule = {
         "title": "Contract",
-        "logsource": {"category": "test", "product": "test"},
+        "logsource": {"product": "test"},
         "detection": {"selection": {"message|contains": "needle"}, "condition": "selection"},
     }
     fields = RuleFields({"message": "String"}, standard="sigma", steps={"*": []}, mapped={}, own={})
-    where, _ = convert_detection_to_where(rule, fields)
+    where = convert_detection_to_where(rule, fields).where
     return where.removeprefix("ifNull(").split(" LIKE ", 1)[0].replace("`", "")
 
 

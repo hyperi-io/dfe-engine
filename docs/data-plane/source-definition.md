@@ -133,6 +133,9 @@ views:
   - standard: sigma
     field_map: sigma/windows            # FieldMap registry pin ("standard/name" or bare name)
     taxonomy: windows                   # Sigma logsource product binding (sigma views only)
+    log_sources:                        # Which events a Sigma log source means here (sigma.md)
+      - category: process_creation
+        where: []                       # Every event of this table
     rule_standard: ecs                  # Naming its rules follow (sigma views only), unset = fieldmap.default_standard
     custom_mappings:                    # Per-source overrides (win over field_map)
       CommandLine: command_line

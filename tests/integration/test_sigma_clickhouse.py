@@ -46,7 +46,19 @@ ELASTIC_NAMES = {
     "CommandLine": "process.command_line",
     "Initiated": "winlog.event_data.Initiated",
     "DestinationIp": "destination.ip",
+    "Channel": "winlog.channel",
     "EventID": "event.code",
+}
+
+SYSMON = "Microsoft-Windows-Sysmon/Operational"
+PROCESS_EVENT: dict[str, str | int] = {"Channel": "Security", "EventID": 4688}
+# The events each fixture's log source means, which every row takes.
+LOG_SOURCE_EVENT: dict[str, dict[str, str | int]] = {
+    "certutil_decode.yml": PROCESS_EVENT,
+    "regini_ads.yml": PROCESS_EVENT,
+    "schtasks_change.yml": PROCESS_EVENT,
+    "wscript_outbound.yml": {"Channel": SYSMON, "EventID": 3},
+    "replay_attack.yml": {"Channel": "Security"},
 }
 
 DECODE = "certutil.exe -decode in.b64 out.exe"
@@ -155,12 +167,12 @@ def _where_for(fixture: str, standard: str = "sigma") -> str:
     fields = RuleFields(
         {"_json": "JSON"}, standard=standard, steps=names.sigma, mapped=names.mappings, own={}
     )
-    return convert_detection_to_where(rule.to_dict(), fields)[0]
+    return convert_detection_to_where(rule.to_dict(), fields).where
 
 
 def _elastic(payload: dict[str, str | int]) -> dict:
-    """The event as Elastic nests it, from the security channel."""
-    event: dict = {"winlog": {"channel": "Security"}}
+    """The event as Elastic nests it."""
+    event: dict = {}
     for name, value in payload.items():
         *outer, last = ELASTIC_NAMES[name].split(".")
         at = event
@@ -173,7 +185,8 @@ def _elastic(payload: dict[str, str | int]) -> dict:
 @pytest.mark.parametrize("standard", ["sigma", "ecs"])
 @pytest.mark.parametrize("fixture", sorted(EXPECTED))
 def test_a_sigmahq_rule_matches_exactly_the_rows_it_describes(ch_client, dfe_db, fixture, standard):
-    for case, payload in ROWS.items():
+    for case, row in ROWS.items():
+        payload = LOG_SOURCE_EVENT[fixture] | row
         event = _elastic(payload) if standard == "ecs" else payload
         ch_client.insert(
             f"{dfe_db}.main", [[case, json.dumps(event)]], column_names=["_org_id", "_json"]
@@ -187,7 +200,8 @@ def test_a_sigmahq_rule_matches_exactly_the_rows_it_describes(ch_client, dfe_db,
 
 def test_a_plain_value_matches_whatever_its_case(ch_client, dfe_db):
     """OriginalFileName is a plain value in certutil_decode.yml, so 'certutil.exe' must match."""
-    payload = {"Image": r"C:\temp\r.exe", "OriginalFileName": "certutil.exe", "CommandLine": DECODE}
+    row = {"Image": r"C:\temp\r.exe", "OriginalFileName": "certutil.exe", "CommandLine": DECODE}
+    payload = PROCESS_EVENT | row
     ch_client.insert(
         f"{dfe_db}.main",
         [["lowercase_name", json.dumps(payload)]],
@@ -213,7 +227,11 @@ AUDITD_ROWS = {
 
 
 def test_an_auditd_argument_is_read_from_the_record_or_its_list(ch_client, dfe_db):
-    for case, event in AUDITD_ROWS.items():
+    events: dict[str, dict] = {
+        case: {"event": {"dataset": "auditd.log"}} | row for case, row in AUDITD_ROWS.items()
+    }
+    events["another_dataset"] = AUDITD_ROWS["syscall"] | {"event": {"dataset": "system.syslog"}}
+    for case, event in events.items():
         ch_client.insert(
             f"{dfe_db}.main", [[case, json.dumps(event)]], column_names=["_org_id", "_json"]
         )
@@ -226,11 +244,12 @@ def test_an_auditd_argument_is_read_from_the_record_or_its_list(ch_client, dfe_d
         "logsource": {"product": "linux", "service": "auditd"},
         "detection": {"selection": {"a0": "chmod", "a1": "+x"}, "condition": "selection"},
     }
-    where, missing = convert_detection_to_where(rule, fields)
+    converted = convert_detection_to_where(rule, fields)
 
-    result = ch_client.query(f"SELECT _org_id FROM `{dfe_db}`.main WHERE ({where})")
+    result = ch_client.query(f"SELECT _org_id FROM `{dfe_db}`.main WHERE ({converted.where})")
 
-    assert ({row[0] for row in result.result_rows}, missing) == ({"execve", "syscall"}, [])
+    found = {row[0] for row in result.result_rows}
+    assert (found, converted.missing) == ({"execve", "syscall"}, [])
 
 
 def test_a_rule_reads_only_its_own_paths_of_the_event(ch_client, dfe_db):
@@ -296,10 +315,10 @@ def test_a_sigmahq_rule_runs_as_a_hunt_over_the_sources_table(
 
     fire = current_fire(hunt, 60, int(time.time()))
     landed = datetime.fromtimestamp(fire - 1, UTC)
-    for payload in (ROWS["decode_by_image"], ROWS["decode_other_binary"]):
+    for row in (ROWS["decode_by_image"], ROWS["decode_other_binary"]):
         ch_client.insert(
             f"{dfe_db}.main",
-            [[landed, landed, marker, json.dumps(payload)]],
+            [[landed, landed, marker, json.dumps(row | PROCESS_EVENT)]],
             column_names=["_timestamp_load", "_timestamp", "_org_id", "_json"],
         )
     specs = load_specs(tmp_path / "hunts", rules_dir=tmp_path / "rules")

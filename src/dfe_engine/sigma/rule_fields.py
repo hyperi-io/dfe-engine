@@ -18,15 +18,25 @@ that has the name is read:
 Only a table without ``_json`` can say that a field is missing.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 from sigma.processing.pipeline import ProcessingPipeline
+from sigma.rule import SigmaLogSource
 
 from dfe_engine.clickhouse.quoting import quote_identifier
 from dfe_engine.fieldmap.remap_view import JSON_COLUMN, LIST_ITEM, json_text
-from dfe_engine.sigma.naming import Steps, leave_out_unreadable, renaming_for, unmarked
+from dfe_engine.sigma.condition import Node
+from dfe_engine.sigma.log_source import log_source_test
+from dfe_engine.sigma.naming import (
+    Steps,
+    drop_added_tests,
+    log_sources_for,
+    marked,
+    renaming_for,
+    unmarked,
+)
 from dfe_engine.sigma.plain_sql import Column
-from dfe_engine.source.models import FieldTarget
+from dfe_engine.source.models import FieldTarget, LogSource
 
 
 def text_column(name: str, ch_type: str) -> Column:
@@ -71,6 +81,7 @@ class RuleFields:
         steps: Mapping[str, Steps],
         mapped: Mapping[str, str | FieldTarget],
         own: Mapping[str, str | FieldTarget],
+        log_sources: Sequence[LogSource] = (),
     ) -> None:
         """Describe the source.
 
@@ -80,22 +91,40 @@ class RuleFields:
             steps: How a rule's fields are renamed to that standard, by Sigma product.
             mapped: Where each of the standard's fields is.
             own: Where this source keeps the Sigma fields it maps itself.
+            log_sources: The source's log source entries, which replace the standard's.
         """
         self._table = table
         self._standard = standard
         self._steps = steps
         self._mapped = mapped
         self._own = own
+        self._log_sources = log_sources
 
-    def renaming(self, product: str | None) -> ProcessingPipeline:
-        """Return the renaming for the rules of one product.
+    def renaming(self, logsource: SigmaLogSource) -> ProcessingPipeline:
+        """Return the renaming for the rules of one log source.
 
         Raises:
             UnknownMappingError: The standard doesn't cover the product.
         """
-        renaming = renaming_for(self._steps, product, standard=self._standard, own=self._own)
-        leave_out_unreadable(renaming, self)
+        renaming = renaming_for(
+            self._steps, logsource.product, standard=self._standard, own=self._own
+        )
+        if logsource.category or logsource.service:
+            drop_added_tests(renaming)
         return renaming
+
+    def log_source(self, logsource: SigmaLogSource) -> Node:
+        """Return the test of which events *logsource* means on this source.
+
+        Raises:
+            UnboundLogSourceError: No entry says, or the source lacks a field one tests.
+        """
+        entries = [*log_sources_for(self._steps, logsource.product), *self._log_sources]
+        return log_source_test(entries, logsource, self, read=self._as_mapped)
+
+    def _as_mapped(self, name: str) -> str:
+        """Return the name that reads a field the source maps itself through its mapping."""
+        return marked(name) if name in self._own else name
 
     def __contains__(self, name: object) -> bool:
         """Whether the source has the field. No table holds the whole event's text (None)."""

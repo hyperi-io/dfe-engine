@@ -47,6 +47,7 @@ COLUMNS = {
     "process_executable": "String",
     "event_code": "UInt32",
     "process_command_line": "String",
+    "winlog_channel": "String",
 }
 
 
@@ -83,14 +84,14 @@ def env(tmp_path):
     )
 
 
-def _add_windows_source(env, name: str = "windows-audit") -> None:
+def _add_windows_source(env, name: str = "windows-audit", **view) -> None:
     env.sources.save_source(
         {
             "source": name,
             "enabled": True,
             "match": {"field": "tags.collector.type", "value": name},
             "schema": {"engine": "MergeTree"},
-            "views": [{"standard": "sigma", "taxonomy": "windows"}],
+            "views": [{"standard": "sigma", "taxonomy": "windows"} | view],
         }
     )
 
@@ -139,7 +140,8 @@ def test_a_rule_no_field_of_the_source_answers_fails_for_that_source(env):
     _add_windows_source(env)
     _import_and_select(env, _rule_yaml(), _ID)
 
-    report = _propagator(env, columns={"process_command_line": "String"}).propagate()
+    columns = {name: kind for name, kind in COLUMNS.items() if name != "process_executable"}
+    report = _propagator(env, columns=columns).propagate()
 
     assert report.failed == [
         {
@@ -149,6 +151,54 @@ def test_a_rule_no_field_of_the_source_answers_fails_for_that_source(env):
         }
     ]
     assert not report.created
+
+
+@pytest.mark.parametrize(
+    ("category", "columns", "error"),
+    [
+        (
+            "file_access",
+            COLUMNS,
+            "no log source entry for category 'file_access'; "
+            "the rule says it needs: Audit object access",
+        ),
+        (
+            "process_creation",
+            {"process_executable": "String"},
+            "the source has no field event.code, winlog.channel, which tells category "
+            "'process_creation' apart; the rule says it needs: Audit object access",
+        ),
+    ],
+)
+def test_a_log_source_the_source_cant_tell_is_refused_by_name(env, category, columns, error):
+    _add_windows_source(env)
+    needs = f"category: {category}\n    definition: 'Audit object\n        access'"
+    text = _rule_yaml().replace("category: process_creation", needs)
+    _import_and_select(env, text, _ID)
+
+    report = _propagator(env, columns=columns).propagate()
+
+    assert [each["error"] for each in report.failed] == [error]
+    assert not report.created
+
+
+@pytest.mark.parametrize(
+    "view",
+    [
+        {"log_sources": [{"category": "process_creation", "where": []}]},
+        {"category": "process_creation"},
+    ],
+    ids=["an_entry", "a_declared_category"],
+)
+def test_a_source_of_one_event_type_pays_for_no_log_source_test(env, view):
+    _add_windows_source(env, **view)
+    _import_and_select(env, _rule_yaml(), _ID)
+
+    report = _propagator(env, columns={"process_executable": "String"}).propagate()
+
+    [rid] = report.created
+    where = env.rules.get(rid).where_clause
+    assert where == "ifNull(lower(`process_executable`) LIKE '%\\\\\\\\certutil.exe', 0)"
 
 
 def test_binding_rule_id_is_deterministic_and_source_scoped():
@@ -181,6 +231,8 @@ def test_propagate_creates_a_binding_over_the_sources_table(env):
     assert rule.source_table == "windows-audit"
     assert rule.source == "windows-audit"
     assert "lower(`process_executable`) LIKE" in rule.where_clause
+    assert "lower(`winlog_channel`) = 'security'" in rule.where_clause
+    assert "`event_code`) = '4688'" in rule.where_clause
     assert rule.sigma_rule_id == _ID
     assert rule.severity == "high"
     assert rule.sigma_provenance["source"] == "windows-audit"

@@ -4,8 +4,17 @@ import pytest
 from pydantic import ValidationError
 from sigma.rule import SigmaRule
 
-from dfe_engine.sigma.condition import AllOf, AnyOf, Text, rule_condition
-from dfe_engine.sigma.naming import Renames, UnknownMappingError, leave_out_unreadable, renaming_for
+from dfe_engine.fieldmap.models import LogSources
+from dfe_engine.sigma.condition import AllOf, AnyOf, Number, Text, rule_condition
+from dfe_engine.sigma.naming import (
+    Renames,
+    UnknownMappingError,
+    drop_added_tests,
+    log_sources_for,
+    renaming_for,
+    unmarked,
+)
+from dfe_engine.source.models import LogSource
 
 LINUX = [
     Renames(fields={"User": "user.name"}),
@@ -28,7 +37,7 @@ def _rule(product: str | None, detection: dict[str, str], **logsource: str) -> S
 def _fields(node: object) -> set[str | None]:
     if isinstance(node, (AllOf, AnyOf)):
         return set().union(*map(_fields, node.children))
-    assert isinstance(node, Text)
+    assert isinstance(node, (Text, Number))
     return {node.field}
 
 
@@ -58,28 +67,76 @@ CIM = {"windows": ["splunk_windows", "splunk_cim", Renames(prefixes={"Registry."
 
 
 @pytest.mark.parametrize(
-    ("fields", "tested", "left_out"),
+    ("products", "category", "field", "named"),
     [
-        (
-            {"registry_key_name", "action"},
-            {"registry_key_name", "action"},
-            {"source"},
+        (STANDARD, "process_creation", "Image", {"process.executable"}),
+        (CIM, "registry_delete", "TargetObject", {"registry_key_name"}),
+    ],
+)
+def test_the_log_source_tests_a_mapping_adds_can_be_taken_out(products, category, field, named):
+    pipeline = renaming_for(products, "windows", standard="ours")
+    drop_added_tests(pipeline)
+    rule = _rule("windows", {field: "x"}, category=category, service="sysmon")
+    assert _fields(rule_condition(rule, pipeline)) == named
+
+
+@pytest.mark.parametrize(
+    ("steps", "own", "detection", "logsource", "read"),
+    [
+        pytest.param(
+            CIM["windows"],
+            ["Image"],
+            {"Image": "x"},
+            {"category": "process_creation"},
+            {("Image", True)},
+            id="a_field_check_of_a_package",
         ),
-        (
-            {"registry_key_name"},
-            {"registry_key_name"},
-            {"Registry.action", "source"},
+        pytest.param(
+            ["splunk_windows"],
+            ["source"],
+            {"Image": "x"},
+            {"service": "security"},
+            {("source", True), ("Image", False)},
+            id="a_field_the_package_adds",
+        ),
+        pytest.param(
+            [Renames(prefixes={"Proc": ""})],
+            ["Processes.user"],
+            {"Processes.user": "x"},
+            {"category": "any"},
+            {("Processes.user", True)},
+            id="a_later_prefix",
         ),
     ],
 )
-def test_a_test_the_mapping_adds_is_kept_when_a_later_step_gives_it_a_field(
-    fields, tested, left_out
-):
-    pipeline = renaming_for(CIM, "windows", standard="ours")
-    dropped = leave_out_unreadable(pipeline, fields)
-    rule = _rule("windows", {"TargetObject": "x"}, category="registry_delete")
-    assert _fields(rule_condition(rule, pipeline)) == tested
-    assert dropped == left_out
+def test_a_field_the_source_maps_itself_is_left_as_it_is(steps, own, detection, logsource, read):
+    pipeline = renaming_for({"windows": steps}, "windows", standard="ours", own=own)
+    names = _fields(rule_condition(_rule("windows", detection, **logsource), pipeline))
+    fields = map(str, names)
+    assert {(unmarked(f) or f, unmarked(f) is not None) for f in fields} == read
+
+
+SOURCES = LogSources(log_sources=[{"category": "process_creation", "where": []}])
+
+
+@pytest.mark.parametrize(
+    ("products", "product", "held"),
+    [
+        ({"windows": ["ecs_windows", SOURCES]}, "windows", ["process_creation"]),
+        ({"*": [SOURCES]}, "linux", ["process_creation"]),
+        ({"windows": [SOURCES]}, "linux", []),
+        ({"*": [SOURCES], "linux": []}, "linux", []),
+        ({"windows": [SOURCES]}, "Windows", ["process_creation"]),
+    ],
+)
+def test_the_log_sources_a_product_takes(products, product, held):
+    assert [entry.category for entry in log_sources_for(products, product)] == held
+
+
+def test_a_log_source_step_renames_nothing():
+    rule = _rule("linux", {"User": "x"}, category="process_creation")
+    pipeline = renaming_for({"linux": [SOURCES]}, "linux", standard="ours")
+    assert _fields(rule_condition(rule, pipeline)) == {"User"}
 
 
 def test_one_pipeline_leaves_nothing_behind_for_the_next_rule():
@@ -125,15 +182,20 @@ def test_renames_take_field_names_alone(bad):
 
 
 @pytest.mark.parametrize(
-    ("fields", "tested", "left_out"),
+    "bad",
     [
-        ({"process.executable", "winlog.channel"}, {"process.executable", "winlog.channel"}, set()),
-        ({"process.executable"}, {"process.executable"}, {"winlog.channel"}),
+        {"where": []},
+        {"category": "a"},
+        {"category": "a", "where": [{}]},
+        {"category": "a", "where": [{" ": 1}]},
+        {"category": "a", "where": [{"f": []}]},
+        {"category": "a", "where": [{"f": 1.5}]},
+        {"category": "a", "where": [{"f": {"g": 1}}]},
+        {"category": "a", "where": [], "condition": "x"},
     ],
 )
-def test_a_log_source_test_on_a_field_the_source_lacks_is_left_out(fields, tested, left_out):
-    pipeline = renaming_for(STANDARD, "windows", standard="ours")
-    dropped = leave_out_unreadable(pipeline, fields)
-    rule = _rule("windows", {"Image": "x"}, service="sysmon")
-    assert _fields(rule_condition(rule, pipeline)) == tested
-    assert dropped == left_out
+def test_a_log_source_entry_takes_field_values_alone(bad):
+    with pytest.raises(ValidationError):
+        LogSource.model_validate(bad)
+    with pytest.raises(ValidationError):
+        LogSources.model_validate({"log_sources": [bad]})

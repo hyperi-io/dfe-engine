@@ -252,10 +252,29 @@ A field the source doesn't have reads as absent, and the binding lists it in `mi
 - A rule whose product the source's naming standard has no renaming for.
 - A correlation rule, which is a whole query and not a condition.
 - A keyword rule (`- needle`), because no column holds the whole event as text.
+- A rule whose log source the source can't tell apart. The error ends with the rule's `definition` where it has one, such as an audit setting it needs.
 
-### Which field a rule reads
+## Which events a log source means
 
-A source follows one naming standard: `rule_standard` on its `sigma` view, else the deployment's `fieldmap.default_standard`, which ships as `ecs`. The standard's default field map says how a rule's fields are renamed to it, by the rule's product (dfe-schemas `docs/registries.md`). Another standard is a change of data, not of code.
+A rule's `logsource` names a `category`, a `service` or both. The standard's default field map says which events each one means (`log_sources`), and propagation ANDs that test into the rule. A source's `sigma` view adds or replaces entries:
+
+```yaml
+views:
+  - standard: sigma
+    taxonomy: windows
+    log_sources:
+      - category: process_creation
+        where:
+          - {winlog.channel: Microsoft-Windows-Sysmon/Operational, event.code: 1}
+```
+
+`where` lists alternatives, each a map of field to a value or a list of values, in the naming standard's field names. An empty `where` takes every event. A view that declares its own `category` or `service` holds those events alone, so its rules take no test for that one.
+
+A rule naming both takes the entry holding both, else one for each. It is rejected when there is no entry, or when the source lacks a field in every alternative of one. A test the pySigma mapping adds for the same log source is left out, because the entry replaces it. The `ecs` and `sigma` maps list entries and `cim` lists none.
+
+## Which field a rule reads
+
+A source follows one naming standard: `rule_standard` on its `sigma` view, else the deployment's `fieldmap.default_standard`, which ships as `ecs`. The standard's default field map says how a rule's fields are renamed to it, by the rule's product ([dfe-schemas registries](https://github.com/hyperi-io/dfe-schemas/blob/main/docs/registries.md)). Another standard is a change of data, not of code.
 
 The first of these that has the renamed field is read:
 

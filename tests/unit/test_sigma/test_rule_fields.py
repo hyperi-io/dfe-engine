@@ -7,23 +7,36 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """Where a rule's fields are read from, and the renaming data the standards ship with."""
 
+import json
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
+from sigma.rule import SigmaLogSource
 
 import dfe_engine.sigma
+from dfe_engine.clickhouse.quoting import quote_literal
 from dfe_engine.fieldmap.registry import FieldMapRegistry, known_standards
+from dfe_engine.sigma.condition import AllOf, AnyOf, Constant, Number, Text, Truth
+from dfe_engine.sigma.log_source import UnboundLogSourceError, log_source_test
 from dfe_engine.sigma.naming import UnknownMappingError
-from dfe_engine.sigma.propagation import NoReadableFieldError, convert_detection_to_where
+from dfe_engine.sigma.propagation import (
+    Converted,
+    NoReadableFieldError,
+    convert_detection_to_where,
+)
 from dfe_engine.sigma.rule_fields import RuleFields
-from dfe_engine.source.models import FieldTarget
+from dfe_engine.source.models import FieldTarget, LogSource
+from tests.support.clickhouse_local import clickhouse_local
 
 SHIPPED = FieldMapRegistry("")
 JSON = {"_json": "JSON"}
 
 
-def _fields(table: dict[str, str], standard: str = "ecs", mapped=None, own=None) -> RuleFields:
+def _fields(
+    table: dict[str, str], standard: str = "ecs", mapped=None, own=None, log_sources=()
+) -> RuleFields:
     found = SHIPPED.get_map(standard)
     return RuleFields(
         table,
@@ -31,10 +44,11 @@ def _fields(table: dict[str, str], standard: str = "ecs", mapped=None, own=None)
         steps=found.sigma,
         mapped=found.mappings if mapped is None else mapped,
         own=own or {},
+        log_sources=log_sources,
     )
 
 
-def _where(fields: RuleFields, detection: dict, **logsource: str) -> tuple[str, list[str]]:
+def _where(fields: RuleFields, detection: dict | list, **logsource: str) -> Converted:
     rule = {
         "title": "t",
         "logsource": logsource,
@@ -83,11 +97,9 @@ def _where(fields: RuleFields, detection: dict, **logsource: str) -> tuple[str, 
 @pytest.mark.parametrize("product", ["windows", "linux", "macos"])
 def test_a_field_is_read_from_the_first_place_that_has_it(product, table, mapped, own, read):
     fields = _fields(table, mapped=mapped, own=own)
-    where, missing = _where(
-        fields, {"CommandLine": "x"}, product=product, category="process_creation"
-    )
-    assert read in where
-    assert missing == []
+    converted = _where(fields, {"CommandLine": "x"}, product=product, category="process_creation")
+    assert read in converted.condition
+    assert converted.missing == []
 
 
 @pytest.mark.parametrize(
@@ -104,24 +116,23 @@ def test_a_field_is_read_from_the_first_place_that_has_it(product, table, mapped
 )
 def test_one_item_of_a_list_is_read_by_its_position(table, read):
     fields = _fields(table | {"known": "String"}, "sigma")
-    where, missing = _where(fields, [{"process.args[1]": "x"}, {"known": "y"}], product="linux")
-    assert (read in where) if read else missing[0] == "process.args[1]"
+    converted = _where(fields, [{"process.args[1]": "x"}, {"known": "y"}], product="linux")
+    assert (read in converted.where) if read else converted.missing[0] == "process.args[1]"
 
 
 def test_a_field_on_neither_the_table_nor_json_is_named():
-    table = {"process_command_line": "String"}
+    table = dict.fromkeys(("process_command_line", "event_category", "event_type"), "String")
     detection = [{"CommandLine": "x"}, {"CurrentDirectory": "y"}, {"User": "z"}]
     fields = _fields(table, own={"User": "gone"})
-    _, missing = _where(fields, detection, product="linux", category="process_creation")
-    assert missing == ["User", "process.working_directory"]
+    source = {"product": "linux", "category": "process_creation"}
+    assert _where(fields, detection, **source).missing == ["User", "process.working_directory"]
     with pytest.raises(NoReadableFieldError, match="working_directory"):
-        _where(fields, {"CurrentDirectory": "y"}, product="linux", category="process_creation")
+        _where(fields, {"CurrentDirectory": "y"}, **source)
 
 
 def test_a_source_with_the_rules_names_reads_them_as_they_are():
     fields = _fields(JSON, "sigma", mapped={})
-    where, _ = _where(fields, {"eventName": "x"}, product="aws", service="cloudtrail")
-    assert ".`eventName`" in where
+    assert ".`eventName`" in _where(fields, {"eventName": "x"}, product="aws").where
 
 
 def test_a_product_the_standard_leaves_out_is_an_error():
@@ -129,12 +140,249 @@ def test_a_product_the_standard_leaves_out_is_an_error():
         _where(_fields(JSON), {"eventName": "x"}, product="aws", service="cloudtrail")
 
 
-def test_the_channel_a_rule_names_is_tested_only_where_the_source_has_it():
-    detection = {"EventID": 4624}
-    source = {"product": "windows", "service": "security"}
-    assert "winlog.channel" in _where(_fields(JSON), detection, **source)[0]
-    where, missing = _where(_fields({"event_code": "String"}), detection, **source)
-    assert ("channel" in where, missing) == (False, [])
+SYSMON = "Microsoft-Windows-Sysmon/Operational"
+
+
+def _channel(value: str) -> Text:
+    return Text("channel", (value,))
+
+
+def _event(channel: str, code: int) -> AllOf:
+    return AllOf((_channel(channel), Number("code", "=", code)))
+
+
+PROCESS = AnyOf((_event("sysmon", 1), _event("Security", 4688)))
+ENTRIES = [
+    LogSource(
+        category="process_creation",
+        where=[{"channel": "sysmon", "code": 1}, {"channel": "Security", "code": 4688}],
+    ),
+    LogSource(service="security", where=[{"channel": "Security"}]),
+    LogSource(category="process_creation", service="own", where=[{"channel": "own"}]),
+    LogSource(category="all", where=[]),
+    LogSource(category="lists", where=[{"code": [1, "two"], "signed": True}]),
+    LogSource(category="either", where=[{"gone": "a"}, {"channel": "b"}]),
+    LogSource(category="neither", where=[{"gone": "a", "channel": "b"}, {"lost": 1}]),
+]
+
+
+@pytest.mark.parametrize(
+    ("logsource", "test"),
+    [
+        ({"category": "process_creation"}, PROCESS),
+        ({"category": "Process_Creation", "product": "windows"}, PROCESS),
+        (
+            {"category": "process_creation", "service": "security"},
+            AllOf((PROCESS, _channel("Security"))),
+        ),
+        ({"category": "process_creation", "service": "own"}, _channel("own")),
+        ({"category": "all"}, Constant(True)),
+        ({"category": "all", "service": "security"}, _channel("Security")),
+        (
+            {"category": "lists"},
+            AllOf(
+                (
+                    AnyOf((Number("code", "=", 1), Text("code", ("two",)))),
+                    Truth("signed", True),
+                )
+            ),
+        ),
+        ({"category": "either"}, _channel("b")),
+        ({"product": "windows"}, Constant(True)),
+    ],
+)
+def test_a_log_source_is_a_test_of_its_own(logsource, test):
+    rule = SigmaLogSource(**logsource)
+    assert log_source_test(ENTRIES, rule, {"channel", "code", "signed"}) == test
+
+
+@pytest.mark.parametrize(
+    ("logsource", "says"),
+    [
+        ({"category": "file_access"}, "no log source entry for category 'file_access'"),
+        ({"service": "sysmon"}, "no log source entry for service 'sysmon'"),
+        (
+            {"category": "process_creation", "service": "sysmon"},
+            "no log source entry for service 'sysmon'",
+        ),
+        ({"category": "neither"}, "no field gone, lost, which tells category 'neither'"),
+    ],
+)
+def test_a_log_source_the_source_cant_tell_apart_is_refused_by_name(logsource, says):
+    with pytest.raises(UnboundLogSourceError, match=says):
+        log_source_test(ENTRIES, SigmaLogSource(**logsource), {"channel", "code"})
+
+
+PROCESS_RULE = {"product": "windows", "category": "process_creation"}
+
+
+@pytest.mark.parametrize(
+    ("table", "log_sources", "reads"),
+    [
+        pytest.param(
+            JSON,
+            [],
+            [".`winlog.channel`", ".`event.code`", "'4688'", SYSMON.lower()],
+            id="the_standards",
+        ),
+        pytest.param(
+            {"winlog_channel": "String", "event_code": "UInt16"} | JSON,
+            [],
+            ["lower(`winlog_channel`)", "toString(`event_code`) = '1'"],
+            id="columns",
+        ),
+        pytest.param(
+            JSON,
+            [LogSource(category="process_creation", where=[{"kind": "exec"}])],
+            [".`kind`", "'exec'"],
+            id="the_source_replaces_it",
+        ),
+        pytest.param(
+            {"process_command_line": "String"},
+            [LogSource(category="process_creation", where=[])],
+            [],
+            id="one_table_for_the_events",
+        ),
+    ],
+)
+def test_the_log_source_test_is_kept_apart_from_the_rules_own(table, log_sources, reads):
+    fields = _fields(table, log_sources=log_sources)
+    converted = _where(fields, {"CommandLine": "x"}, **PROCESS_RULE)
+    assert all(read in converted.log_source for read in reads)
+    assert bool(converted.log_source) == bool(reads)
+    assert "channel" not in converted.condition
+    assert converted.where == (
+        f"({converted.log_source} AND {converted.condition})" if reads else converted.condition
+    )
+
+
+@pytest.mark.parametrize(
+    ("table", "logsource", "says"),
+    [
+        (JSON, {"product": "windows", "category": "file_access"}, "category 'file_access'"),
+        (JSON, {"product": "windows", "service": "nothing"}, "service 'nothing'"),
+        ({"process_command_line": "String", "event_code": "String"}, PROCESS_RULE, "winlog.chan"),
+    ],
+)
+def test_a_rule_whose_log_source_the_source_cant_tell_is_refused(table, logsource, says):
+    with pytest.raises(UnboundLogSourceError, match=says):
+        _where(_fields(table), {"CommandLine": "x"}, **logsource)
+
+
+def test_a_package_test_no_entry_replaces_refuses_the_rule():
+    logsource = {"product": "windows", "category": "registry_delete"}
+    with pytest.raises(UnboundLogSourceError, match="category 'registry_delete'"):
+        _where(_fields(JSON, "cim"), {"TargetObject": "x"}, **logsource)
+
+
+def test_a_rule_left_with_only_its_log_source_test_is_refused():
+    table = dict.fromkeys(("winlog_channel", "event_code"), "String")
+    rule = {
+        "title": "t",
+        "logsource": PROCESS_RULE,
+        "detection": {"selection": {"User": "x"}, "condition": "not selection"},
+    }
+    with pytest.raises(NoReadableFieldError, match=r"user\.name"):
+        convert_detection_to_where(rule, _fields(table, mapped={}))
+
+
+def test_a_log_source_in_capitals_reads_as_the_same_one():
+    capitals = {"product": "Windows", "category": "Process_Creation"}
+    fields = _fields(JSON)
+    detection = {"CommandLine": "x"}
+    assert _where(fields, detection, **capitals) == _where(fields, detection, **PROCESS_RULE)
+
+
+@pytest.mark.parametrize(
+    ("standard", "table", "own", "detection", "read"),
+    [
+        pytest.param(
+            "sigma",
+            {"my_eid": "String", "Channel": "String", "CommandLine": "String"},
+            {"EventID": "my_eid"},
+            {"CommandLine": "x"},
+            "`my_eid` = '1'",
+            id="a_field_the_log_source_tests",
+        ),
+        pytest.param(
+            "cim",
+            {"our_image": "String"},
+            {"Image": "our_image"},
+            {"Image": "x"},
+            "`our_image`",
+            id="a_package_that_checks_field_names",
+        ),
+    ],
+)
+def test_the_sources_own_mapping_reads_wherever_the_field_is_tested(
+    standard, table, own, detection, read
+):
+    events = LogSource(category="process_creation", where=[])
+    log_sources = [events] if standard == "cim" else []
+    fields = _fields(table, standard, mapped={}, own=own, log_sources=log_sources)
+    assert read in _where(fields, detection, **PROCESS_RULE).where
+
+
+@pytest.mark.parametrize("name", ["tags.sigma:id", "sigma:id"])
+def test_no_field_name_is_taken_for_one_the_source_maps(name):
+    fields = _fields(JSON, "sigma", mapped={})
+    assert f".`{name}`" in _where(fields, {name: "x"}, product="aws").where
+
+
+EVENTS = [
+    ("sysmon_1", SYSMON, "1"),
+    ("sysmon_case", SYSMON.upper(), 1),
+    ("security_4688", "Security", 4688),
+    ("sysmon_3", SYSMON, 3),
+    ("security_1", "Security", 1),
+    ("no_code", "Security", None),
+    ("no_channel", None, 1),
+]
+
+
+def _column_row(name: str, channel: str | None, code: str | int | None) -> str:
+    held = quote_literal(channel) if channel else "NULL"
+    return f"({quote_literal(name)}, {held}, {code or 'NULL'}, 'x')"
+
+
+def _json_row(name: str, channel: str | None, code: str | int | None) -> str:
+    event: dict = {"process": {"command_line": "x"}}
+    if channel:
+        event["winlog"] = {"channel": channel}
+    if code:
+        event["event"] = {"code": code}
+    return f"({quote_literal(name)}, {quote_literal(json.dumps(event))})"
+
+
+@pytest.mark.parametrize(
+    ("table", "row"),
+    [
+        pytest.param(
+            {
+                "id": "String",
+                "winlog_channel": "Nullable(String)",
+                "event_code": "Nullable(UInt16)",
+                "process_command_line": "String",
+            },
+            _column_row,
+            id="columns",
+        ),
+        pytest.param({"id": "String", "_json": "JSON"}, _json_row, id="json"),
+    ],
+)
+def test_a_process_rule_reads_sysmon_1_and_security_4688_alone(table, row):
+    converted = _where(_fields(table), {"CommandLine": "x"}, **PROCESS_RULE)
+    declared = ", ".join(f"{name} {ch_type}" for name, ch_type in table.items())
+    rows = ", ".join(row(*event) for event in EVENTS)
+    query = f"SELECT id FROM VALUES('{declared}', {rows}) WHERE {converted.where} ORDER BY id"
+    done = subprocess.run(
+        [*clickhouse_local(), "--query", query],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+    )
+    assert done.stdout.split() == ["security_4688", "sysmon_1", "sysmon_case"]
 
 
 @pytest.mark.parametrize(
@@ -153,15 +401,15 @@ def test_the_channel_a_rule_names_is_tested_only_where_the_source_has_it():
 )
 def test_the_elastic_names_a_rules_fields_get(product, service, field, name):
     source = {"service": service} if service else {"category": "file_event"}
-    where, _ = _where(_fields(JSON, mapped={}), {field: "x"}, product=product, **source)
-    assert f".`{name}`" in where
+    converted = _where(_fields(JSON, mapped={}), {field: "x"}, product=product, **source)
+    assert f".`{name}`" in converted.condition
 
 
 @pytest.mark.parametrize("standard", sorted(known_standards()))
 def test_every_mapping_a_standard_names_is_installed(standard):
     fields = _fields(JSON, standard)
     for product in SHIPPED.get_map(standard).sigma:
-        assert fields.renaming(product) is not None
+        assert fields.renaming(SigmaLogSource(product=product)) is not None
 
 
 def test_no_code_here_names_a_field_of_a_standard():
