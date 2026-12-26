@@ -121,10 +121,12 @@ def _get_source_mapper(request: Request):
             "SourceRegistry not configured - required for Sigma mappings",
             code="not_configured",
         )
+    settings = request.app.state.settings
     return SigmaSourceMapper(
         source_registry=source_registry,
         field_map_registry=_registries.get("fieldmap"),
-        column_types=partial(source_column_types, settings=request.app.state.settings),
+        default_standard=settings.fieldmap.default_standard,
+        column_types=partial(source_column_types, settings=settings),
     )
 
 

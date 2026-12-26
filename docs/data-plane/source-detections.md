@@ -253,7 +253,7 @@ FROM {db}.{source}
 
 The base schema stays ClickHouse-native, and the mapping is per-source because
 different sources map differently. A view costs no storage. People query it.
-Converted rules read the table, by the same mapping.
+Converted rules read the table, by the source's own mappings first ([sigma.md](sigma.md#which-field-a-rule-reads)).
 
 ```yaml
 # In the source definition (a views entry with standard: sigma)

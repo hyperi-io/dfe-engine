@@ -57,6 +57,7 @@ from dfe_engine.hunts.hunt_config_registry import (
     HuntConfigRegistry,
     default_display_name,
 )
+from dfe_engine.hunts.rule_condition import MAX_WHERE_BYTES
 from dfe_engine.hunts.rule_model import Rule
 from dfe_engine.hunts.rule_names import rule_entries
 from dfe_engine.hunts.rule_registry import RuleNotFoundError, RuleRegistry
@@ -107,7 +108,7 @@ def _where_hash(where_clause: str) -> str:
 
 
 class NoReadableFieldError(ValueError):
-    """A rule without its missing fields matches no event, or every one."""
+    """A rule can't do without the fields its source lacks."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,7 +151,8 @@ class Converted:
 def bind_rule(rule_dict: dict[str, Any], fields: RuleFields) -> BoundRule:
     """Bind a Sigma rule to a source's table.
 
-    A test on a field the source lacks is false, as on an event without that field.
+    A test on a field the source lacks is false, as on an event without that field, so an
+    ``or`` goes on without it. A rule that would then match more is refused.
 
     Args:
         rule_dict: The rule, as the catalogue holds it.
@@ -163,8 +165,8 @@ def bind_rule(rule_dict: dict[str, Any], fields: RuleFields) -> BoundRule:
         SigmaError: The rule doesn't parse, or holds something no condition can say.
         UnknownMappingError: The source's naming standard doesn't cover the rule's product.
         UnboundLogSourceError: The source can't say which events the log source means.
-        NoReadableFieldError: Without its missing fields the rule matches nothing,
-            or everything.
+        NoReadableFieldError: Without its missing fields the rule matches nothing, or
+            more than it says.
     """
     rule = SigmaRule.from_dict(rule_dict)
     rule.logsource = lower_logsource(rule.logsource)
@@ -176,6 +178,11 @@ def bind_rule(rule_dict: dict[str, Any], fields: RuleFields) -> BoundRule:
     missing = sorted(unmarked(name) or name for name in bound.missing)
     if isinstance(bound.condition, Constant):
         raise NoReadableFieldError(f"the source has no field for {', '.join(missing)}")
+    if bound.widened:
+        gone = ", ".join(sorted(unmarked(name) or name for name in bound.widened))
+        raise NoReadableFieldError(
+            f"the source has no field for {gone}, which the rule leaves events out by"
+        )
     return BoundRule(scope, bound.condition, missing)
 
 
@@ -184,20 +191,25 @@ def convert_detection_to_where(rule_dict: dict[str, Any], fields: RuleFields) ->
 
     Raises:
         SigmaError: The rule doesn't parse, or holds something no condition can say.
-        ValueError: The source can't run the rule, for any reason :func:`bind_rule` gives.
+        ValueError: The source can't run the rule, for any reason :func:`bind_rule` gives,
+            or the condition is longer than a hunt can run.
     """
     bound = bind_rule(rule_dict, fields)
     scope = bound.log_source
-    return Converted(
+    converted = Converted(
         "" if isinstance(scope, Constant) else write_condition(scope, fields),
         write_condition(bound.condition, fields),
         bound.missing,
     )
+    if (size := len(converted.where.encode())) > MAX_WHERE_BYTES:
+        raise ValueError(f"the condition is {size} bytes, and a hunt can run {MAX_WHERE_BYTES}")
+    return converted
 
 
 def _with_requirement(error: str, rule_dict: dict[str, Any]) -> str:
     """Add what a rule says its log source needs, such as an audit setting."""
-    needs = (rule_dict.get("logsource") or {}).get("definition")
+    logsource = rule_dict.get("logsource")
+    needs = logsource.get("definition") if isinstance(logsource, dict) else None
     return f"{error}; the rule says it needs: {' '.join(str(needs).split())}" if needs else error
 
 
@@ -377,6 +389,8 @@ class SigmaPropagator:
     def _sources_for(self, doc: dict[str, Any]) -> list[str]:
         """Source labels a sigma rule's logsource maps to (via SigmaSourceMapper)."""
         logsource = (doc.get("rule", {}) or {}).get("logsource", {}) or {}
+        if not isinstance(logsource, dict):
+            return []
         matches = self._mapper.get_sources_for_logsource(
             product=logsource.get("product") or None,
             category=logsource.get("category") or None,

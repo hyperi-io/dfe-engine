@@ -178,7 +178,9 @@ def _json_accessor(json_path: str) -> str:
         raise RemapViewError("empty json_path")
     if item := LIST_ITEM.fullmatch(json_path):
         items = f"{JSON_COLUMN}.{quote_identifier(item['name'])}"
-        return f"dynamicElement({items}, 'Array(Nullable(String))')[{int(item['item']) + 1}]"
+        found = f"dynamicElement({items}, 'Array(Nullable(String))')[{int(item['item']) + 1}]"
+        # Dynamic, as every other path is, because a NULL string fails a CAST to String.
+        return f"CAST({found} AS Dynamic)"
     return f"{JSON_COLUMN}.{quote_identifier(json_path)}"
 
 
@@ -208,6 +210,21 @@ def json_text(json_path: str) -> str:
         RemapViewError: The path is empty or holds a backtick.
     """
     return _json_typed(_json_accessor(json_path), None)
+
+
+def json_missing(json_path: str) -> str:
+    """SQL for whether the event has nothing at a path inside ``_json``.
+
+    A path that holds an object has no value of its own, only paths below it.
+
+    Raises:
+        RemapViewError: The path is empty or holds a backtick.
+    """
+    text = json_text(json_path)
+    if LIST_ITEM.fullmatch(json_path):
+        return f"({text} IS NULL)"
+    below = f"{JSON_COLUMN}.^{quote_identifier(json_path)}"
+    return f"({text} IS NULL AND toString({below}) = '{{}}')"
 
 
 def _column_select_expr(col: RemapColumn) -> str:

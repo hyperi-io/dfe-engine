@@ -219,6 +219,7 @@ class TestTheQuerySideReadsTheSameVocabulary:
 
     @pytest.mark.xfail(
         strict=True,
+        raises=AssertionError,
         reason=(
             "the renderers index the bare column and a hunt filters on a folded one, so the "
             "index prunes nothing: dfe-engine#496 settles which expression both use"

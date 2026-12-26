@@ -17,17 +17,19 @@ from sigma.types import SpecialChars
 
 from dfe_engine.clickhouse.quoting import quote_literal
 from dfe_engine.sigma.batch_sql import write_batches
-from dfe_engine.sigma.condition import AllOf, AnyOf, Not, Number, Regex, SameAs, Text
+from dfe_engine.sigma.condition import AllOf, AnyOf, Not, Number, Place, Regex, SameAs, Text
 from dfe_engine.sigma.plain_sql import Column, write_condition
 from tests.support.clickhouse_local import clickhouse_local
 
 ANY, ONE = SpecialChars.WILDCARD_MULTI, SpecialChars.WILDCARD_SINGLE
 FIELDS = ("a", "b", "c", "d")
+PLACES: tuple[Place, ...] = ("whole", "start", "end", "anywhere")
 TYPES = dict.fromkeys(FIELDS, "Nullable(String)") | {"d": "Array(String)"}
 COLUMNS: dict[str | None, Column] = {name: Column(name, many=name == "d") for name in FIELDS}
 WORDS = [
     *("a", "s", "k", "ask", "x.exe", "\\ask.exe", "\\S", "$", "\\", "é", "É-", "7", "443"),
     *("\n", "a\n", "%_", "' ", "sk\\", "ß", "\u01c5", "kapal\u0131", "\u00f6i", "\u03c2", "?" * 3),
+    "x{60}y",
 ]
 FILL = [
     "",
@@ -56,6 +58,9 @@ REGEXES = [
     r"x(^a|s)",
     r"[\s-_]x",
     "(?i)\u00f6",
+    r"[^]a]s",
+    r"x\{60\}y",
+    "(x{60}y|k)$",
 ]
 
 
@@ -67,7 +72,7 @@ def _test(random: Random):
     if roll < 0.15:
         return Number(name, "=", random.choice([7, 443]))
     if roll < 0.2:
-        place = random.choice(["whole", "start", "end", "anywhere"])
+        place = random.choice(PLACES)
         return SameAs(name, random.choice(FIELDS), place, cased=random.random() < 0.2)
     ends = [(word,), (ANY, word), (word, ANY), (ANY, word, ANY), (ANY, word, ONE), (word, ANY, "e")]
     return Text(name, random.choice(ends), cased=random.random() < 0.2)

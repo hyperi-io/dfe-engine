@@ -1260,6 +1260,7 @@ class SourceRegistry:
             return
         settings = get_settings().fieldmap
         known = known_standards(settings.fieldmaps_dir)
+        for_rules = known_standards(settings.fieldmaps_dir, with_default=True)
         seen: set[str] = set()
         for view in version.views:
             standard = view.standard or settings.default_standard
@@ -1273,10 +1274,10 @@ class SourceRegistry:
                     f"source {source.source!r}: two views resolve to standard {standard!r}"
                 )
             seen.add(standard)
-            if view.rule_standard and view.rule_standard not in known:
+            if view.rule_standard and view.rule_standard not in for_rules:
                 raise SourceValidationError(
-                    f"source {source.source!r}: no field map for rule standard "
-                    f"{view.rule_standard!r}. Known: {', '.join(sorted(known))}"
+                    f"source {source.source!r}: no default field map for rule standard "
+                    f"{view.rule_standard!r}. Known: {', '.join(sorted(for_rules))}"
                 )
 
     def _validate_flow(self, source: Source) -> None:

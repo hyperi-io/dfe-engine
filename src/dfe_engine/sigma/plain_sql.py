@@ -13,7 +13,7 @@ right before it is quick. No test here can throw on a value it doesn't expect.
 """
 
 from dataclasses import dataclass
-from ipaddress import IPv4Address, IPv6Address
+from ipaddress import IPv4Address, IPv6Address, IPv6Network
 from typing import Protocol
 
 from sigma.types import SpecialChars
@@ -34,11 +34,15 @@ from dfe_engine.sigma.condition import (
     Truth,
 )
 
-_ELEMENT = "x"
+_ELEMENT, _OTHER = "__e", "__o"
+"""Lambda arguments, which no column may share a name with."""
 _LIKE_SPECIAL = str.maketrans({"\\": "\\\\", "%": "\\%", "_": "\\_"})
 _LIKE_WILDCARD = {SpecialChars.WILDCARD_MULTI: "%", SpecialChars.WILDCARD_SINGLE: "_"}
 _LOWER_LEAVES = ("\u017f\u212a", "sk")
 """The long s and the Kelvin sign, which a match that ignores case takes for s and k."""
+
+_MAPPED = IPv6Network("::ffff:0:0/96")
+"""Where an IPv6 column holds IPv4 addresses."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,10 +53,13 @@ class Column:
         text: SQL for the field as a string, NULL where the event has none. With
             *many* it is an array of strings.
         many: Whether the field holds a list, which passes a test on any one value.
+        missing: SQL for whether the event has no such field, where a NULL *text*
+            doesn't say so.
     """
 
     text: str
     many: bool = False
+    missing: str | None = None
 
 
 class Columns(Protocol):
@@ -83,6 +90,8 @@ def write_condition(condition: Node, columns: Columns) -> str:
             return f"({joint.join(write_condition(child, columns) for child in children)})"
         case Missing(name):
             column = columns[name]
+            if column.missing:
+                return column.missing
             return f"empty({column.text})" if column.many else f"({column.text} IS NULL)"
         case SameAs():
             return _same(condition, columns)
@@ -132,7 +141,10 @@ def _test(node: Text | Regex | Number | Truth | Network, text: str) -> str:
             return f"lower({text}) IN {('true', '1') if value else ('false', '0')}"
         case Network(_, first, last):
             low, high = (f"toIPv6({quote_literal(_as_v6(end))})" for end in (first, last))
-            return f"toIPv6OrNull({text}) BETWEEN {low} AND {high}"
+            inside = f"toIPv6OrNull({text}) BETWEEN {low} AND {high}"
+            # ClickHouse maps an IPv4 address into IPv6, so ::/0 would take it.
+            holds_mapped = first.version == 6 and first <= _MAPPED[0] and last >= _MAPPED[-1]
+            return f"({inside} AND NOT isIPv4String({text}))" if holds_mapped else inside
 
 
 def _as_v6(address: IPv4Address | IPv6Address) -> str:
@@ -164,7 +176,7 @@ def _same(node: SameAs, columns: Columns) -> str:
     held = [columns[name] for name in (node.field, node.other)]
     one, other = (
         _folded(element if column.many else column.text, cased=node.cased, ascii_only=False)
-        for element, column in zip(("x", "y"), held, strict=True)
+        for element, column in zip((_ELEMENT, _OTHER), held, strict=True)
     )
     test = {
         "whole": f"{one} = {other}",
@@ -173,7 +185,7 @@ def _same(node: SameAs, columns: Columns) -> str:
         "anywhere": f"position({one}, {other}) > 0",
     }[node.place]
     test = f"ifNull({test}, 0)"
-    for element, column in zip(("x", "y"), held, strict=True):
+    for element, column in zip((_ELEMENT, _OTHER), held, strict=True):
         if column.many:
             test = f"arrayExists({element} -> {test}, {column.text})"
     return test

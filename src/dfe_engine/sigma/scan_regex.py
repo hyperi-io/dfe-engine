@@ -31,6 +31,8 @@ _COUNTED = re.compile(r"\{\s*(\d+)\s*(?:,\s*(\d*)\s*)?\}")
 
 _FLAGS = re.compile(r"(?:\(\?[is]*(?:-s)?\))*")
 _MEMBER = r"\\[^A-Za-z0-9\s]|\\[dwstnrf]|[^\[\]\\]"
+_COUNT = r"(?:0|[1-9]\d{0,2})"
+"""RE2 takes a count with a zero in front of it, or one past 1,000, as plain text."""
 _TOKEN = re.compile(
     rf"""
       (?P<open>\((?:\?:)?)
@@ -38,9 +40,9 @@ _TOKEN = re.compile(
     | (?P<either>\|)
     | (?P<start>\^)
     | (?P<edge>\$|\\[bB])
-    | (?P<repeat>(?:[*+?]|\{{(?P<low>\d+)(?P<comma>,(?P<high>\d*))?\}})\??)
+    | (?P<repeat>(?:[*+?]|\{{(?P<low>{_COUNT})(?P<comma>,(?P<high>{_COUNT})?)?\}})\??)
     | (?P<atom>
-          \[\^?(?:{_MEMBER})+\]
+          \[(?:\^(?!\]))?(?!\^\])(?:{_MEMBER})+\]
         | \\[^A-Za-z0-9\s]
         | \\[dDwWsStnrf]
         | [^\\\[(){{}}*+?|^$]
@@ -52,11 +54,7 @@ _NEGATED = re.compile(r"\[\^|\\[DWS]")
 """A set by what it leaves out, which ClickHouse before 26.12 matches too freely."""
 _NO_SPACE = r"[^\t\n\f\r ]"
 _SET_MEMBER = re.compile(r"\\[^A-Za-z0-9\s]|\\[a-zA-Z]|.", re.DOTALL)
-_KINDS = {
-    r"\s": r"\t\n\f\r ",
-    r"\S": r"\S\x0b",
-    **{kind: kind for kind in (r"\d", r"\D", r"\w", r"\W")},
-}
+_KINDS = {r"\s": r"\t\n\f\r ", r"\d": r"\d", r"\w": r"\w"}
 """The classes a set may hold. Vectorscan counts a vertical tab as a space and RE2 doesn't."""
 _FOLDS_TO_ASCII = "\u017f\u212a"
 """The long s and the Kelvin sign, which RE2 takes for s and k when case is ignored."""
@@ -118,6 +116,7 @@ def scan_pattern(pattern: str) -> Scan | None:
     outer: list[_Group] = []
     last: int | None = None
     exact = single = True
+    repeatable = False
     runs, either = [""], False
     while at < len(pattern):
         token = _TOKEN.match(pattern, at)
@@ -162,8 +161,6 @@ def scan_pattern(pattern: str) -> Scan | None:
         else:
             exact &= not (_NEGATED.match(text) or (caseless and text.startswith("[")))
             spelled = _spelled_out(text, caseless=caseless)
-            if spelled is None:
-                return None
             char = text[1:] if text[0] == "\\" and not text[1:].isalpha() else text
             if outer or len(char) > 1 or text == "." or has_cased_letter_outside_ascii(char):
                 runs.append("")
@@ -195,7 +192,7 @@ def _states(atom: str) -> int:
     """Return how many states Vectorscan takes at most for *atom*."""
     if atom == "." or _NEGATED.match(atom) or (atom.startswith("[") and not atom.isascii()):
         return _WIDE
-    return 1
+    return 1 if atom[0] in "[\\" else len(atom.encode())
 
 
 def _repeat(token: re.Match[str], group: int | None) -> tuple[str, int]:
@@ -216,8 +213,8 @@ def _repeat(token: re.Match[str], group: int | None) -> tuple[str, int]:
     return "+" if low else "*", 1
 
 
-def _spelled_out(atom: str, *, caseless: bool) -> str | None:
-    """Return *atom* as Vectorscan has to be told it to find all RE2 does, or None."""
+def _spelled_out(atom: str, *, caseless: bool) -> str:
+    """Return *atom* as Vectorscan has to be told it to find all RE2 does."""
     match atom:
         case "]":
             return r"\]"
@@ -230,7 +227,7 @@ def _spelled_out(atom: str, *, caseless: bool) -> str | None:
     return _spelled_out_set(atom, caseless=caseless) if atom.startswith("[") else atom
 
 
-def _spelled_out_set(atom: str, *, caseless: bool) -> str | None:
+def _spelled_out_set(atom: str, *, caseless: bool) -> str:
     """Return a set with its members one by one, a plain ``-`` told apart from a range."""
     negated = atom.startswith("[^")
     members = _SET_MEMBER.findall(atom[2 if negated else 1 : -1])
@@ -238,9 +235,6 @@ def _spelled_out_set(atom: str, *, caseless: bool) -> str | None:
     while members:
         low = members.pop(0)
         if low in _KINDS:
-            # Case ignored, RE2 leaves the long s and the Kelvin sign out of \W.
-            if negated and caseless and low == r"\W":
-                return None
             written.append(_KINDS[low])
         elif len(members) > 1 and members[0] == "-":
             written.append(f"{_member(low)}-{_member(members[1])}")

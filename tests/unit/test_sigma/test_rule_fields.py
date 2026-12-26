@@ -17,6 +17,7 @@ from sigma.rule import SigmaLogSource
 
 import dfe_engine.sigma
 from dfe_engine.clickhouse.quoting import quote_literal
+from dfe_engine.fieldmap.models import LogSources, Renames
 from dfe_engine.fieldmap.registry import FieldMapRegistry, known_standards
 from dfe_engine.sigma.condition import AllOf, AnyOf, Constant, Number, Text, Truth
 from dfe_engine.sigma.log_source import UnboundLogSourceError, log_source_test
@@ -48,7 +49,7 @@ def _fields(
     )
 
 
-def _where(fields: RuleFields, detection: dict | list, **logsource: str) -> Converted:
+def _where(fields: RuleFields, detection: dict | list[dict], **logsource: str) -> Converted:
     rule = {
         "title": "t",
         "logsource": logsource,
@@ -92,6 +93,13 @@ def _where(fields: RuleFields, detection: dict | list, **logsource: str) -> Conv
             "`ours`",
             id="the_source_maps_it",
         ),
+        pytest.param(
+            {"process_command_line": "String"} | JSON,
+            None,
+            {"CommandLine": "gone"},
+            "`process_command_line`",
+            id="the_source_maps_it_to_no_column",
+        ),
     ],
 )
 @pytest.mark.parametrize("product", ["windows", "linux", "macos"])
@@ -103,19 +111,25 @@ def test_a_field_is_read_from_the_first_place_that_has_it(product, table, mapped
 
 
 @pytest.mark.parametrize(
-    ("table", "read"),
+    ("table", "mapped", "read"),
     [
-        (JSON, "dynamicElement(_json.`process.args`, 'Array(Nullable(String))')[2]"),
-        ({"process_args": "Array(String)"} | JSON, "arrayElementOrNull(`process_args`, 2)"),
+        (JSON, {}, "dynamicElement(_json.`process.args`, 'Array(Nullable(String))')[2]"),
+        ({"process_args": "Array(String)"} | JSON, {}, "arrayElementOrNull(`process_args`, 2)"),
         (
             {"process_args": "Array(LowCardinality(String))"},
+            {},
             "arrayElementOrNull(`process_args`, 2)",
         ),
-        ({"process_args": "String"}, None),
+        (
+            {"argv": "Array(String)"} | JSON,
+            {"process.args": "argv"},
+            "arrayElementOrNull(`argv`, 2)",
+        ),
+        ({"process_args": "String"}, {}, None),
     ],
 )
-def test_one_item_of_a_list_is_read_by_its_position(table, read):
-    fields = _fields(table | {"known": "String"}, "sigma")
+def test_one_item_of_a_list_is_read_by_its_position(table, mapped, read):
+    fields = _fields(table | {"known": "String"}, "sigma", mapped=mapped)
     converted = _where(fields, [{"process.args[1]": "x"}, {"known": "y"}], product="linux")
     assert (read in converted.where) if read else converted.missing[0] == "process.args[1]"
 
@@ -125,7 +139,8 @@ def test_a_field_on_neither_the_table_nor_json_is_named():
     detection = [{"CommandLine": "x"}, {"CurrentDirectory": "y"}, {"User": "z"}]
     fields = _fields(table, own={"User": "gone"})
     source = {"product": "linux", "category": "process_creation"}
-    assert _where(fields, detection, **source).missing == ["User", "process.working_directory"]
+    missing = _where(fields, detection, **source).missing
+    assert missing == ["process.working_directory", "user.name"]
     with pytest.raises(NoReadableFieldError, match="working_directory"):
         _where(fields, {"CurrentDirectory": "y"}, **source)
 
@@ -412,8 +427,30 @@ def test_every_mapping_a_standard_names_is_installed(standard):
         assert fields.renaming(SigmaLogSource(product=product)) is not None
 
 
+def _names_of(standard: str) -> set[str]:
+    """Every field name the standard's data holds."""
+    found = SHIPPED.get_map(standard)
+    names = set(found.mappings)
+    for step in [step for steps in found.sigma.values() for step in steps]:
+        if isinstance(step, Renames):
+            for held in step.fields.values():
+                names.update([held] if isinstance(held, str) else held)
+        elif isinstance(step, LogSources):
+            names.update(f for e in step.log_sources for tests in e.where for f in tests)
+    return names
+
+
+def test_the_fields_a_rule_reads_are_the_ones_the_data_names():
+    entry = LogSource(category="process_creation", where=[{"zz.kind": "zz"}])
+    steps = {"*": [Renames(fields={"Image": "zz.image"}), LogSources(log_sources=[entry])]}
+    fields = RuleFields(JSON, standard="ours", steps=steps, mapped={}, own={})
+    converted = _where(fields, {"Image": "x"}, category="process_creation")
+    assert ".`zz.image`" in converted.condition
+    assert ".`zz.kind`" in converted.log_source
+
+
 def test_no_code_here_names_a_field_of_a_standard():
-    names = {name for each in known_standards() for name in SHIPPED.get_map(each).mappings}
+    names = {name for each in known_standards() for name in _names_of(each)}
     dotted = re.compile("|".join(rf"['\"]{re.escape(n)}['\"]" for n in names if "." in n))
     [folder] = dfe_engine.sigma.__path__
     found = {

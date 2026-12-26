@@ -24,7 +24,7 @@ from sigma.processing.pipeline import ProcessingPipeline
 from sigma.rule import SigmaLogSource
 
 from dfe_engine.clickhouse.quoting import quote_identifier
-from dfe_engine.fieldmap.remap_view import JSON_COLUMN, LIST_ITEM, json_text
+from dfe_engine.fieldmap.remap_view import JSON_COLUMN, LIST_ITEM, json_missing, json_text
 from dfe_engine.sigma.condition import Node
 from dfe_engine.sigma.log_source import log_source_test
 from dfe_engine.sigma.naming import (
@@ -97,7 +97,7 @@ class RuleFields:
         self._standard = standard
         self._steps = steps
         self._mapped = mapped
-        self._own = own
+        self._own = {name: target for name, target in own.items() if self._at(target)}
         self._log_sources = log_sources
 
     def renaming(self, logsource: SigmaLogSource) -> ProcessingPipeline:
@@ -138,24 +138,35 @@ class RuleFields:
         return found
 
     def _find(self, name: str) -> Column | None:
-        if (sigma_name := unmarked(name)) is not None:
+        if (sigma_name := unmarked(name)) in self._own:
             return self._at(self._own[sigma_name])
         if name in self._mapped and (found := self._at(self._mapped[name])):
             return found
         item = LIST_ITEM.fullmatch(name)
-        plain = item["name"] if item else name
+        plain, position = (item["name"], int(item["item"])) if item else (name, None)
+        if item and plain in self._mapped:
+            if found := self._at(self._mapped[plain], position):
+                return found
         for column in (plain, plain.replace(".", "_")):
             if column in self._table:
-                found = text_column(column, self._table[column])
-                return found if item is None else _item(found, int(item["item"]))
+                return self._column(column, position)
         return self._inside(name)
 
-    def _at(self, target: str | FieldTarget) -> Column | None:
+    def _at(self, target: str | FieldTarget, position: int | None = None) -> Column | None:
         if isinstance(target, str):
             target = FieldTarget(column=target)
         if target.column and target.column in self._table:
-            return text_column(target.column, self._table[target.column])
-        return self._inside(target.json_path) if target.json_path else None
+            return self._column(target.column, position)
+        if not target.json_path:
+            return None
+        item = "" if position is None else f"[{position}]"
+        return self._inside(f"{target.json_path}{item}")
+
+    def _column(self, name: str, position: int | None) -> Column | None:
+        found = text_column(name, self._table[name])
+        return found if position is None else _item(found, position)
 
     def _inside(self, path: str) -> Column | None:
-        return Column(json_text(path)) if JSON_COLUMN in self._table else None
+        if JSON_COLUMN not in self._table:
+            return None
+        return Column(json_text(path), missing=json_missing(path))

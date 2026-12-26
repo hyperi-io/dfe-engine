@@ -629,7 +629,7 @@ def _fetch_samples(
     sub = json_subcolumn(path)
     where = f"{sub} IS NOT NULL"
     if match_sql:
-        where += f" AND {match_sql}"
+        where += f" AND ({match_sql})"
     sql = (
         f"SELECT DISTINCT toString({sub}) AS value FROM {table} "  # noqa: S608 - table quoted by qualified_table, path refuses backticks, values bound
         f"WHERE {where} ORDER BY rand() LIMIT {{n:UInt32}}"

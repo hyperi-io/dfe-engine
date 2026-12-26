@@ -1029,4 +1029,22 @@ def test_source_column_types_names_each_columns_clickhouse_type(schemas_dir):
 
     assert types["src_ip"] == "Nullable(IPv6)"
     assert types["event_id"] == "Nullable(Int64)"
-    assert "_timestamp_load" in types
+    assert {"_timestamp_load", "_json"} <= types.keys()
+
+
+def test_a_column_the_loader_leaves_empty_is_not_one_of_a_sources_types(schemas_dir):
+    yaml_dump({"columns": [{"name": "message", "type": "text"}]}, schemas_dir / "base.yaml")
+    yaml_dump(
+        {
+            "current": "1.0.0",
+            "versions": {"1.0.0": {"select": [{"name": "message"}], "capture_json": False}},
+        },
+        schemas_dir / "narrow.yaml",
+    )
+    settings = DFESettings(env="dev", schemas=SchemasSettings(schemas_dir=str(schemas_dir)))
+    source = _make_source(meta_schema="base.yaml", derived_schema="narrow.yaml")
+
+    types = source_column_types(source, settings=settings)
+
+    assert "_json" not in types
+    assert "message" in types

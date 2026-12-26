@@ -46,6 +46,7 @@ SELECTIONS = {
     "null": {"User": None},
     "v4 range": {"Address|cidr": "10.0.0.0/8"},
     "v6 range": {"Address|cidr": "fd00::/8"},
+    "any v6 address": {"Address|cidr": "::/0"},
     "regex": {"Command|re": r"^cmd\.exe\s+/c"},
     "regex, dot and line break": {"Command|re": "a.b"},
     "regex, case ignored": {"Command|re|i": "WHOAMI$"},
@@ -149,6 +150,19 @@ def test_no_value_makes_a_test_throw(value):
     assert set(_ask(asked, row=quote_literal(value))) <= {0, 1}
 
 
+def test_an_ipv4_address_is_in_no_ipv6_range():
+    columns: dict[str | None, Column] = {"Address": Column("s")}
+    asked = [write_condition(rule_condition(_rule({"Address|cidr": "::/0"})), columns)]
+    assert _ask(asked, row="'192.0.2.3'") == [0]
+    assert _ask(asked, row="'2001:db8::1'") == [1]
+
+
+def test_a_list_is_compared_with_a_column_of_any_name():
+    columns: dict[str | None, Column] = {"Args": Column("a", many=True), "x": Column("x")}
+    asked = [write_condition(rule_condition(_rule({"Args|fieldref": "x"})), columns)]
+    assert _ask(asked, "a Array(String), x String", "['one'], 'two'") == [0]
+
+
 def test_a_v4_range_finds_an_address_an_ipv6_column_holds():
     columns: dict[str | None, Column] = {"Address": Column("toString(a)")}
     asked = [write_condition(rule_condition(_rule(SELECTIONS["v4 range"])), columns)]
@@ -157,20 +171,26 @@ def test_a_v4_range_finds_an_address_an_ipv6_column_holds():
 
 
 @pytest.mark.parametrize(
-    ("condition", "fields", "left", "missing"),
+    ("condition", "fields", "left", "missing", "widened"),
     [
-        ("selection", {"A", "B"}, "whole", set()),
-        ("selection", {"A"}, Text("A", ("1",)), {"B"}),
-        ("selection", set(), Constant(False), {"A", "B"}),
-        ("not selection", set(), Constant(True), {"A", "B"}),
-        ("not selection", {"B"}, Not(Text("B", ("2",))), {"A"}),
+        ("selection", {"A", "B"}, "whole", set(), set()),
+        ("selection", {"A"}, Text("A", ("1",)), {"B"}, set()),
+        ("selection", set(), Constant(False), {"A", "B"}, set()),
+        ("not selection", set(), Constant(True), {"A", "B"}, {"A", "B"}),
+        ("not selection", {"B"}, Not(Text("B", ("2",))), {"A"}, {"A"}),
     ],
 )
-def test_a_field_the_source_lacks_is_settled(condition, fields, left, missing):
+def test_a_field_the_source_lacks_is_settled(condition, fields, left, missing, widened):
     tree = rule_condition(_rule([{"A": "1"}, {"B": "2"}], condition))
     bound = bind(tree, fields)
     assert bound.condition == (tree if left == "whole" else left)
-    assert bound.missing == missing
+    assert (bound.missing, bound.widened) == (missing, widened)
+
+
+@pytest.mark.parametrize(("condition", "widened"), [("selection", {"A"}), ("not selection", set())])
+def test_a_null_test_on_a_field_the_source_lacks_widens_a_rule(condition, widened):
+    bound = bind(rule_condition(_rule({"A": None}, condition)), {"B"})
+    assert (bound.missing, bound.widened) == ({"A"}, widened)
 
 
 def test_a_source_with_no_event_text_is_blind_to_keywords():
@@ -190,9 +210,14 @@ def test_two_conditions_match_on_either():
     "selection",
     [
         pytest.param({"Time|minute": 5}, id="part_of_a_time"),
+        pytest.param({"Time|hour|gte": 22}, id="limit_on_part_of_a_time"),
         pytest.param({"User|expand": "%admins%"}, id="unfilled_placeholder"),
     ],
 )
 def test_what_a_hunt_cannot_say_is_an_error(selection):
     with pytest.raises(SigmaError):
         rule_condition(_rule(selection))
+
+
+def test_a_number_as_a_keyword_is_searched_as_its_text():
+    assert rule_condition(_rule([4624])) == rule_condition(_rule(["4624"]))

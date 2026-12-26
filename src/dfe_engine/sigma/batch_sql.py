@@ -41,11 +41,12 @@ from dataclasses import dataclass, field, replace
 import re2
 from sigma.types import SpecialChars
 
-from dfe_engine.clickhouse.quoting import quote_literal
+from dfe_engine.clickhouse.quoting import quote_identifier, quote_literal
 from dfe_engine.sigma.condition import (
     AllOf,
     AnyOf,
     Constant,
+    Missing,
     Node,
     Not,
     Number,
@@ -55,7 +56,13 @@ from dfe_engine.sigma.condition import (
     Test,
     Text,
 )
-from dfe_engine.sigma.plain_sql import Column, Columns, file_name, folds_ascii, write_condition
+from dfe_engine.sigma.plain_sql import (
+    Column,
+    Columns,
+    file_name,
+    folds_ascii,
+    write_condition,
+)
 from dfe_engine.sigma.scan_regex import scan_pattern
 
 _MOST_WAYS = 64
@@ -75,6 +82,9 @@ _EVERYDAY = (
     "/applications/",
 )
 """Ordinary events are full of these, so a text found inside one tells little."""
+
+_COUNT = re.compile(r"\{\d")
+"""ClickHouse takes ``{60}`` for a repeat too long to scan for, even once it is quoted."""
 
 _LEAST_TEXT = 3
 """A shorter text hits so often that it slows the scan it is in."""
@@ -218,8 +228,9 @@ def write_batches(
     Raises:
         ValueError: A column in *keep* has a name the query uses itself.
     """
-    if taken := _ALIASES.intersection(keep):
+    if taken := {name for name in keep if name in _ALIASES or name.startswith("__")}:
         raise ValueError(f"the query uses these names itself: {', '.join(sorted(taken))}")
+    kept = tuple(map(quote_identifier, keep))
     done = Batches()
     for key, condition in conditions.items():
         if isinstance(condition, Constant):
@@ -230,7 +241,7 @@ def write_batches(
     def write(keys: tuple[str, ...]) -> bool:
         """Add the query for *keys* when it is short enough."""
         query = _Query(columns, [conditions[key] for key in keys])
-        sql = query.write(events, keep)
+        sql = query.write(events, kept)
         fits = len(sql.encode()) <= most_bytes and query.numbered <= _MOST_NUMBERS
         if fits:
             done.queries.append(Batch(keys, sql))
@@ -309,20 +320,25 @@ class _Fields:
     def __init__(self, columns: Columns) -> None:
         self._from = columns
         self.names: dict[str | None, str] = {}
+        self._missing: dict[str, str] = {}
 
     def __getitem__(self, name: str | None) -> Column:
         alias = self.names.setdefault(name, f"__f{len(self.names)}")
-        return replace(self._from[name], text=alias)
+        return replace(self._from[name], text=alias, missing=None)
 
     def read(self) -> list[str]:
         """Return the SQL that reads each field used so far from the source."""
-        return [f"{self._from[name].text} AS {alias}" for name, alias in self.names.items()]
+        texts = ((self._from[name].text, alias) for name, alias in self.names.items())
+        return [f"{sql} AS {alias}" for sql, alias in (*texts, *self._missing.items())]
 
     def sql(self, node: Node) -> str:
         """Return *node* in the reference form, over the short names."""
         used: dict[str | None, Column] = {}
         for test in _tests(node):
             used[test.field] = self[test.field]
+            if isinstance(test, Missing) and (sql := self._from[test.field].missing):
+                alias = self._missing.setdefault(sql, f"__m{len(self._missing)}")
+                used[test.field] = replace(used[test.field], missing=alias)
             if isinstance(test, SameAs):
                 used[test.other] = self[test.other]
         return write_condition(node, used)
@@ -445,6 +461,7 @@ def _plain(present: str, test: Text) -> _Plain | None:
         test.cased
         or not folds_ascii(literal)
         or "\0" in literal
+        or _COUNT.search(literal)
         or not _LEAST_TEXT <= len(literal.encode()) <= _MOST_STATES
     ):
         return None
@@ -469,9 +486,7 @@ def _text_pattern(test: Text) -> str | None:
     if len(literal.encode()) + wildcards * _WILDCARD_STATES > _MOST_STATES:
         return None
     parts = [
-        "".join(map(_escaped, part if test.cased else part.lower()))
-        if isinstance(part, str)
-        else _WILDCARD[part]
+        _escaped(part if test.cased else part.lower()) if isinstance(part, str) else _WILDCARD[part]
         for part in test.parts
         if part
     ]
@@ -482,8 +497,9 @@ def _text_pattern(test: Text) -> str | None:
     return "^" * head + body + "$" * tail
 
 
-def _escaped(char: str) -> str:
-    return f"\\{char}" if char in r"\.^$*+?()[]{}|" else char
+def _escaped(text: str) -> str:
+    """Return *text* as a pattern that finds it."""
+    return "".join(f"\\{c}" if c in r"\.^$*+?()[]{}|" else c for c in text)
 
 
 def _commonness(key: _Key) -> float:
@@ -577,7 +593,7 @@ class _Query:
         ways_in: dict[_Scan, _Group | None] = {}
         for key in late:
             ways = []
-            if len(key.holds.encode()) >= _LEAST_TEXT:
+            if len(key.holds.encode()) >= _LEAST_TEXT and not _COUNT.search(key.holds):
                 ways.append(frozenset({_Plain(key.subject, key.holds)}))
             known = [group for group in rarest[key] if group is not None]
             if len(known) == len(rarest[key]):

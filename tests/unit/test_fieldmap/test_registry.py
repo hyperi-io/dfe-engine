@@ -251,6 +251,15 @@ class TestShippedMaps:
         assert shipped.get_map("sigma").mappings == {"Custom": "custom_col"}
         assert shipped.operator_map_exists("sigma") is True
 
+    def test_an_operators_map_keeps_the_shipped_renames_until_it_has_its_own(self, shipped):
+        steps = shipped.get_map("ecs").sigma
+        shipped.save_map(_make_field_map(standard="ecs", mappings={"Custom": "custom_col"}))
+        assert shipped.rule_steps("ecs") == steps != {}
+
+        own = {"windows": [{"fields": {"Image": "exe"}}]}
+        shipped.save_map({"standard": "ecs", "sigma": own})
+        assert list(shipped.rule_steps("ecs")) == ["windows"]
+
     def test_deleting_the_operators_file_brings_the_shipped_one_back(self, shipped):
         shipped.save_map(_make_field_map(mappings={"Custom": "custom_col"}))
         shipped.delete_map("sigma")

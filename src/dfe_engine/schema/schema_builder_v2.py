@@ -530,7 +530,8 @@ def source_column_types(
     """Column name -> ClickHouse type for a source's table, as its schema declares them.
 
     Reads the deployed version, or *source_version*. A table deployed before a schema
-    change keeps the type it was created with.
+    change keeps the type it was created with. ``_json`` and ``_raw`` are left out where
+    dfe-loader is told not to fill them.
 
     Raises:
         SchemaBuildError: The version is not on the source, or a schema file is unreadable.
@@ -545,4 +546,15 @@ def source_column_types(
         **inherited_builder_kwargs(settings),
     )
     columns = builder.load_columns_for_source_version(source, source_version=source_version)
-    return {column.name: builder.column_type(column) for column in columns}
+    types = {column.name: builder.column_type(column) for column in columns}
+    snap = source.versions[source_version or source.runtime_version_id()]
+    schema = snap.effective_schema()
+    if schema.derived_schema:
+        filled = SchemaLoader.load_derived_capture(
+            builder.resolve_derived_path(schema.derived_schema),
+            version=schema.derived_schema_version,
+        )
+        for switch, column in (("capture_json", "_json"), ("capture_raw", "_raw")):
+            if not filled[switch]:
+                types.pop(column, None)
+    return types
