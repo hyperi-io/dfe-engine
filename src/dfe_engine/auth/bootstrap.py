@@ -162,7 +162,12 @@ def admin_on_default_password(
         return False
     if account_store is None:
         return True
-    account = account_store.get(admin_name)
+    try:
+        account = account_store.get(admin_name)
+    except Exception as exc:
+        # setup-status answers before login, and a record that doesn't load can't sign in.
+        logger.warning("The local admin's record doesn't load", error=type(exc).__name__)
+        return False
     if account is None or account.session_denied() is not None:
         return False
     # Never issued a password, so the next boot issues config's.
@@ -288,7 +293,8 @@ def bootstrap_auth(
         Tuple of (AccountStore, GroupStore, APIKeyStore, RoleStore, RoleConfig).
 
     Raises:
-        ValueError: A configured seed account has a recovery account's name in another letter case.
+        ValueError: A configured seed account has a recovery account's name in another
+            letter case, or names the break-glass account.
     """
     from dfe_engine.auth import account_durability
 
@@ -392,7 +398,15 @@ def bootstrap_auth(
 
 
 def _refuse_misspelt_seeds(account_store: AccountStore, seed_accounts: list[SeedAccount]) -> None:
+    from dfe_engine.auth.breakglass import USERNAME as BREAKGLASS_USERNAME
+
     for spec in seed_accounts:
+        # Its password is the hash in the deploy repo, never one config holds.
+        if spec.username == BREAKGLASS_USERNAME:
+            raise ValueError(
+                f"auth.local.seed_accounts names '{BREAKGLASS_USERNAME}', the break-glass "
+                "account: remove it"
+            )
         name = account_store.protected.matching(spec.username)
         if name not in (None, spec.username):
             raise ValueError(

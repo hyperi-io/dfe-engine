@@ -25,6 +25,7 @@ through.
 """
 
 import math
+import os
 import re
 import shutil
 import stat
@@ -79,6 +80,7 @@ if TYPE_CHECKING:
     import urllib3
     from dulwich.client import FetchPackResult, LsRemoteResult, SendPackResult
     from dulwich.config import Config
+    from dulwich.objects import Commit
 
 T = TypeVar("T")
 
@@ -199,11 +201,13 @@ class GitopsRemoteError(RuntimeError):
     Attributes:
         transient: Whether another attempt could succeed -- a timeout, a refused or
             reset connection, a 5xx -- rather than a failure retrying cannot fix.
+        unconfirmed: A push went out and whether the remote holds it isn't known.
     """
 
     def __init__(self, message: str, *, transient: bool = False) -> None:
         super().__init__(message)
         self.transient = transient
+        self.unconfirmed = False
 
 
 class GitopsUnavailableError(GitopsRemoteError, ServiceUnavailable):
@@ -831,7 +835,7 @@ class GitopsRepo:
         from dulwich.repo import Repo
 
         self.require_attached()
-        if fetch and self._pushes():
+        if fetch and self.pushes():
             with self._write_lock:
                 refs = self._fetch_refs(write=bound == "write")
             return BranchHeads(refs, refs.get(b"refs/heads/" + self._branch.encode()))
@@ -1348,7 +1352,7 @@ class GitopsRepo:
         batch = self._batch
         if batch is not None and batch.owner == threading.get_ident():
             return None
-        if not self._pushes():
+        if not self.pushes():
             return None
         scope = _READ_SCOPE.get()
         if scope is not None:
@@ -1504,7 +1508,7 @@ class GitopsRepo:
                 yield
                 return
             # Taken once here, because no read or write inside the block refreshes.
-            remote_head = self._fetch_head(write=True) if self._pushes() else None
+            remote_head = self._fetch_head(write=True) if self.pushes() else None
             with self._lock:
                 self._settle_onto(remote_head)
                 self._batch = _Batch(message=message, owner=threading.get_ident())
@@ -1540,7 +1544,7 @@ class GitopsRepo:
                 return PublishResult(changed=False)
             with self._discarding_on_failure(batch.artifacts):
                 sha = self._commit(batch.commit_message())
-            self._pushing = self._pushes()
+            self._pushing = self.pushes()
         written = sorted([*batch.artifacts, *batch.deletions])
         return self._push_tracked(
             sha,
@@ -1766,7 +1770,7 @@ class GitopsRepo:
             self._split_batch()
 
         # The write goes on the remote's head, never on whatever this clone last saw.
-        refs = self._fetch_refs(write=True) if self._pushes() else None
+        refs = self._fetch_refs(write=True) if self.pushes() else None
         tracked = None if refs is None else refs.get(b"refs/heads/" + self._branch.encode())
         with self._lock:
             self._settle_onto(tracked)
@@ -1800,7 +1804,7 @@ class GitopsRepo:
                 side_ref = f"refs/heads/{branch}".encode()
                 porcelain.update_ref(str(self._path), side_ref, sha_str.encode())
             else:
-                self._pushing = self._pushes()
+                self._pushing = self.pushes()
 
         if branch:
             if create_only:
@@ -1904,11 +1908,12 @@ class GitopsRepo:
     ) -> PublishResult:
         """Push a tracked-branch commit, re-applying the write once if the remote moved.
 
-        A refused push is re-applied only when the remote's history lacks the commit.
-        When it holds it, the push landed and only its answer was lost, and a peer may
-        already have written on top: re-applying would revert that write. A write
-        conditional on ``expected_head`` is never re-applied: the moved remote is a
-        conflict, and this clone is left on the remote's head without the commit.
+        A push that fails is settled by asking the remote whether it holds the commit.
+        When it does, the push landed and only its answer was lost, and a peer may
+        already have written on top: re-applying would revert that write. When it
+        doesn't, the commit is taken off this clone, so no read serves what the
+        deploy repo never took. A write conditional on ``expected_head`` is never
+        re-applied: the moved remote is a conflict.
 
         Caller holds the writer lock and not the tree lock, so reads carry on over
         the committed tree while the push is in flight.
@@ -1917,53 +1922,37 @@ class GitopsRepo:
             GitopsHeadMovedError: The push was refused and the write is conditional.
             GitopsFileExistsError: The push was refused, and the commit that beat it holds
                 the file a ``create_only`` write was to make.
+            GitopsRemoteError: The push failed and the remote doesn't show the commit.
         """
-        if not self._pushes():
+        if not self.pushes():
             logger.info(
                 "Published gitops artifacts", commit=sha_str, files=len(written), pushed=False
             )
             return PublishResult(changed=True, files=written, commit_sha=sha_str)
         refspec = f"refs/heads/{self._branch}".encode()
         try:
-            try:
-                self._push_refspec(refspec)
-            except GitopsUnavailableError:
-                # The forge stayed unreachable for the whole budget, so a re-fetch
-                # would only spend another one before failing the same way.
-                raise
-            except GitopsRemoteError as exc:
-                remote_head = self._fetch_head(write=True)
-                reapplied: tuple[str | None, list[str]] | None = None
+            beaten = self._push_commit(refspec, sha_str)
+            if beaten is not None:
                 with self._lock:
-                    if remote_head is not None and self._descends(remote_head, sha_str.encode()):
-                        self._move_onto(remote_head, discard_local=False)
-                        logger.info(
-                            "Gitops push had landed; took the remote head past it",
-                            commit=sha_str,
-                            remote=remote_head.decode(),
-                        )
-                    elif self._move_onto(remote_head, discard_local=True):
-                        # The remote moved between the fetch and the push without this
-                        # commit, so it is orphaned: a conditional write is a conflict
-                        # now, and any other is re-applied on the new head.
+                    # A conditional write is a conflict once the remote has moved. Any
+                    # other, or one rejected over a ref another push held, is made again.
+                    self._require_head(expected_head)
+                    if create_only:
+                        self._require_absent(artifacts)
+                    logger.warning(
+                        "Gitops push rejected; re-applying the write on the remote head",
+                        error=str(beaten),
+                    )
+                    sha, written = self._stage_and_commit(artifacts, deletions, message)
+                if sha is None:
+                    logger.info("Gitops repo unchanged after the remote caught up")
+                    return PublishResult(changed=False, files=written)
+                sha_str = sha
+                beaten = self._push_commit(refspec, sha_str)
+                if beaten is not None:
+                    with self._lock:
                         self._require_head(expected_head)
-                        if create_only:
-                            self._require_absent(artifacts)
-                        logger.warning(
-                            "Gitops push rejected; re-applying the write on the remote head",
-                            error=str(exc),
-                        )
-                        reapplied = self._stage_and_commit(artifacts, deletions, message)
-                    else:
-                        # A push the remote rejected for any other reason stays an error.
-                        raise
-                if reapplied is not None:
-                    sha, written = reapplied
-                    if sha is None:
-                        logger.info("Gitops repo unchanged after the remote caught up")
-                        return PublishResult(changed=False, files=written)
-                    sha_str = sha
-                    self._push_refspec(refspec)
+                    raise beaten
         finally:
             self._pushing = False
 
@@ -1975,7 +1964,67 @@ class GitopsRepo:
         )
         return PublishResult(changed=True, files=written, commit_sha=sha_str, pushed=True)
 
-    def _pushes(self) -> bool:
+    def _push_commit(self, refspec: bytes, sha: str) -> GitopsRemoteError | None:
+        """Push commit *sha* to the tracked branch, or leave this clone without it.
+
+        Returns:
+            None once the remote holds the commit. The push's error when the remote
+            answered without it, and the clone is on the remote's head for the write to
+            be made again.
+
+        Raises:
+            GitopsRemoteError: The push went unanswered, or the remote can't be asked,
+                and it doesn't show the commit.
+        """
+        try:
+            self._push_refspec(refspec)
+        except GitopsRemoteError as exc:
+            unanswered = isinstance(exc, GitopsUnavailableError)
+            try:
+                # An unanswered push has spent the write budget, so it is asked once.
+                remote_head = self._fetch_head(write=not unanswered)
+            except GitopsRemoteError:
+                remote_head = None
+            with self._lock:
+                if remote_head is not None and self._descends(remote_head, sha.encode()):
+                    self._move_onto(remote_head, discard_local=False)
+                    logger.info(
+                        "Gitops push had landed; took the remote head past it",
+                        commit=sha,
+                        remote=remote_head.decode(),
+                    )
+                    return None
+                self._take_back(sha, remote_head)
+            if unanswered or remote_head is None:
+                exc.unconfirmed = not isinstance(exc, GitopsRefusedError)
+                raise
+            return exc
+        return None
+
+    def _take_back(self, sha: str, remote_head: bytes | None) -> None:
+        """Take commit *sha*, which the remote doesn't show, off this clone.
+
+        The clone moves to *remote_head*, else to the commit's parent. A repo's first
+        commit has neither, so its branch and files go. Caller holds the writer lock,
+        then the tree lock.
+        """
+        from dulwich.refs import Ref
+        from dulwich.repo import Repo
+
+        with Repo(str(self._path)) as repo:
+            parents = cast("Commit", repo[sha.encode()]).parents
+            base = remote_head or (parents[0] if parents else None)
+            if base is None:
+                index = repo.open_index()
+                for path in list(index):
+                    (self._path / os.fsdecode(path)).unlink(missing_ok=True)
+                    del index[path]
+                index.write()
+                del repo.refs[Ref(b"refs/heads/" + self._branch.encode())]
+                return
+        self._move_onto(base, discard_local=True)
+
+    def pushes(self) -> bool:
         """Whether this clone pushes to a remote, and so writes on the remote's head."""
         return self._push and bool(self._repo_url)
 
@@ -2226,6 +2275,31 @@ class GitopsRepo:
         porcelain.update_ref(repo_path, tracked_ref, base_head.encode())
         porcelain.reset(repo_path, "hard", base_head.encode())
 
+    def _asked_refs(self) -> dict[bytes, bytes] | None:
+        """Every ref the remote holds, or None when it can't be asked."""
+        try:
+            return self._fetch_refs(write=False)
+        except GitopsRemoteError:
+            return None
+
+    def delete_review_branch(self, branch: str) -> None:
+        """Delete review *branch*, on the remote for a pushing clone and then here.
+
+        Raises:
+            GitopsRemoteError: The remote didn't take the delete.
+        """
+        with self._write_lock:
+            if self.pushes():
+                try:
+                    self._push_refspec(f":refs/heads/{branch}".encode())
+                except GitopsRemoteError:
+                    # Only the answer may be lost, so the remote says whether it kept it.
+                    refs = self._asked_refs()
+                    if refs is None or f"refs/heads/{branch}".encode() in refs:
+                        raise
+            with self._lock:
+                porcelain.branch_delete(str(self._path), branch)
+
     def _push_new_review_branch(
         self, sha_str: str, branch: str, written: list[str]
     ) -> PublishResult:
@@ -2252,8 +2326,17 @@ class GitopsRepo:
         """Push only the side branch a review commit was moved onto."""
         side_ref = f"refs/heads/{branch}".encode()
         pushed = False
-        if self._pushes():
-            self._push_refspec(side_ref + b":" + side_ref)
+        if self.pushes():
+            try:
+                self._push_refspec(side_ref + b":" + side_ref)
+            except GitopsUnavailableError as exc:
+                # Only the answer may be lost, so the remote says whether it has the branch.
+                refs = self._asked_refs()
+                if refs is None or refs.get(side_ref) != sha_str.encode():
+                    with self._lock:
+                        porcelain.branch_delete(str(self._path), branch)
+                    exc.unconfirmed = True
+                    raise
             pushed = True
 
         logger.info(

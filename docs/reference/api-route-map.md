@@ -6,17 +6,17 @@ One row per operation in the app's spec, which holds every operation a deploymen
 
 ## Summary
 
-The 338 operations, by what happens to each:
+The 342 operations, by what happens to each:
 
 | Status | Operations | Meaning |
 | --- | ---: | --- |
 | moved | 88 | A new path, method or both |
 | merged into | 10 | Folded into the operation **New** names |
 | unchanged | 48 | Same method and path |
-| frozen | 51 | Kept as it is |
+| frozen | 55 | Kept as it is |
 | decide | 141 | Not placed yet: see its question |
 | removed | 0 | Gone, with nothing in its place |
-| total | 338 | - |
+| total | 342 | - |
 
 ## Questions
 
@@ -521,7 +521,7 @@ Protocol surface: token issue, OIDC or SCIM (RFC 7644) fixes its format.
 <details>
 <summary>Frozen operations under protocol</summary>
 
-The 27 frozen operations keep their paths:
+The 31 frozen operations keep their paths:
 
 | Operation | Operation id | CLI | Consumers |
 | --- | --- | --- | --- |
@@ -534,6 +534,10 @@ The 27 frozen operations keep their paths:
 | `GET /auth/oidc/{provider}/login` | `auth.oidc.login.list` | `dfe auth oidc login list` | ui 3, infra 1 |
 | `GET /auth/permissions` | `auth.permissions.list` | `dfe auth permissions list` | ui 2 |
 | `POST /auth/reauth` | `auth.reauth` | `dfe auth reauth` | ui 10, docker 1 |
+| `POST /auth/recovery/admin` | `auth.recovery.admin` | `dfe auth recovery admin` | 0 |
+| `POST /auth/recovery/login` | `auth.recovery.login` | `dfe auth recovery login` | 0 |
+| `GET /auth/recovery/tokens` | `auth.recovery.token-status` | `dfe auth recovery token-status` | 0 |
+| `POST /auth/recovery/tokens` | `auth.recovery.issue-tokens` | `dfe auth recovery issue-tokens` | 0 |
 | `POST /auth/refresh` | `auth.refresh` | `dfe auth refresh` | ui 5 |
 | `GET /auth/setup-status` | `auth.setup-status.list` | `dfe auth setup-status list` | ui 6, infra 5, docker 2 |
 | `POST /auth/setup/retire-admin` | `auth.setup.retire-admin` | `dfe auth setup retire-admin` | infra 1, docker 1 |

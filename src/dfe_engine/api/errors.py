@@ -24,6 +24,7 @@ from scalo.logger import logger
 from starlette.routing import BaseRoute
 
 from dfe_engine.api.middleware.access_log import route_template
+from dfe_engine.auth.accounts import AccountFileError
 from dfe_engine.http_errors import failure_reference, referenced
 from dfe_engine.log_limit import LineLimit
 from dfe_engine.source.registry import SourceUnreadableError
@@ -55,6 +56,7 @@ class ErrorCode:
     SECRETS_UNAVAILABLE = "secrets_unavailable"
     UNRESOLVED_REFERENCE = "unresolved_reference"
     TOO_MANY_TASKS = "too_many_tasks"
+    DEPLOY_REPO_BUSY = "deploy_repo_busy"
 
 
 def empty_filter_refusal(result: Any) -> ProblemError | None:
@@ -336,8 +338,12 @@ def install_exception_handlers(app: FastAPI) -> None:
     from dfe_engine.auth.models import AuthenticationError, AuthorizationError
     from dfe_engine.auth.protected_accounts import ProtectedAccountError
     from dfe_engine.fieldmap.registry import FieldMapFileError
-    from dfe_engine.gitcrud.engine import ResourceNotFoundError
-    from dfe_engine.gitops.repo import GitopsUnavailableError
+    from dfe_engine.gitcrud.engine import DeployRepoBusyError, ResourceNotFoundError
+    from dfe_engine.gitops.repo import (
+        GitopsRefusedError,
+        GitopsRemoteError,
+        GitopsUnavailableError,
+    )
     from dfe_engine.names import InvalidNameError
     from dfe_engine.orgs.ingest_credentials import RecordNotChangedError
     from dfe_engine.orgs.registry import UnreadableOrgError
@@ -384,6 +390,11 @@ def install_exception_handlers(app: FastAPI) -> None:
     async def task_capacity(_request: Request, exc: TaskCapacityError):
         return _answer(429, ErrorCode.TOO_MANY_TASKS, str(exc))
 
+    # A conditional write lost to other writers on every attempt, so nothing was written.
+    @app.exception_handler(DeployRepoBusyError)
+    async def deploy_repo_busy(_request: Request, exc: DeployRepoBusyError):
+        return _answer(503, ErrorCode.DEPLOY_REPO_BUSY, str(exc), {"Retry-After": "1"})
+
     @app.exception_handler(FieldMapFileError)
     async def field_map_file(request: Request, exc: FieldMapFileError):
         return _answer(422, ErrorCode.VALIDATION_ERROR, str(exc))
@@ -407,6 +418,29 @@ def install_exception_handlers(app: FastAPI) -> None:
                 route=route_template(request.scope),
             )
         return _answer(503, ErrorCode.SERVICE_UNAVAILABLE, message, waking=waking)
+
+    # A protected branch or a missing permission, which sending the request again won't fix.
+    @app.exception_handler(GitopsRefusedError)
+    async def gitops_refused(request: Request, exc: GitopsRefusedError):
+        message = hide_backend_text(
+            "The deploy repo refused the engine's push. Check that the engine's git "
+            "identity can push to it. The engine log says why.",
+            exc,
+            event="deploy repo refused a push",
+            route=route_template(request.scope),
+        )
+        return _answer(503, ErrorCode.SERVICE_UNAVAILABLE, message, service="gitops")
+
+    # Any other failure to use the remote: rejected credentials, a missing repo, a diverged clone.
+    @app.exception_handler(GitopsRemoteError)
+    async def gitops_remote_failed(request: Request, exc: GitopsRemoteError):
+        message = hide_backend_text(
+            "The engine can't use the deploy repo. The engine log says why.",
+            exc,
+            event="deploy repo operation failed",
+            route=route_template(request.scope),
+        )
+        return _answer(503, ErrorCode.SERVICE_UNAVAILABLE, message, service="gitops")
 
     # Starlette matches the most derived handler, so this wins over ServiceUnavailable.
     @app.exception_handler(GitopsUnavailableError)
@@ -524,6 +558,20 @@ def install_exception_handlers(app: FastAPI) -> None:
         if is_scim(request):
             return scim_error(422, message)
         return _answer(422, ErrorCode.VALIDATION_ERROR, message)
+
+    # Its own handler, so neither this line nor the server's traceback can quote the file.
+    @app.exception_handler(AccountFileError)
+    async def account_file_unreadable(request: Request, exc: AccountFileError):
+        logger.error(
+            "Unhandled exception",
+            method=request.method,
+            route=route_template(request.scope),
+            error=str(exc),
+        )
+        message = "An unexpected error occurred"
+        if is_scim(request):
+            return scim_error(500, message)
+        return _answer(500, ErrorCode.INTERNAL_ERROR, message)
 
     # Registered here, not by scalo, so a SCIM client gets the RFC 7644 envelope.
     @app.exception_handler(Exception)

@@ -232,14 +232,19 @@ def _break_glass_git_state(
         return AccountGitState(
             enabled=True, auto_merge=False, committed=False, merged=False, pending=None
         )
-    return steady_state(
-        gitcrud,
-        account_store,
-        admin_name,
-        environment=settings.env,
-        mode=settings.gitops.mode,
-        forge=getattr(state, "forge", None),
-    )
+    try:
+        return steady_state(
+            gitcrud,
+            account_store,
+            admin_name,
+            environment=settings.env,
+            mode=settings.gitops.mode,
+            forge=getattr(state, "forge", None),
+        )
+    except Exception as exc:
+        # setup-status answers before login, so one damaged record leaves this part out.
+        logger.warning("The local admin's git state wasn't read", error=type(exc).__name__)
+        return None
 
 
 # -- Response models ------------------------------------------
@@ -441,7 +446,7 @@ def _home_org(ctx: SetupContext) -> Org | None:
 
 
 def _has_real_user(ctx: SetupContext) -> bool:
-    """True once an enabled account other than the seeded pair holds a system-scope admin group.
+    """True once an account that may sign in, other than the seeded pair, holds a system-scope admin group.
 
     Local or external (OIDC/JIT/SCIM-provisioned) both count -- the step is
     about having a real identity, not about how it authenticates. It holds the
@@ -458,8 +463,8 @@ def _has_real_user(ctx: SetupContext) -> bool:
         return False
     seeded = {ctx.bootstrap_admin_name, BREAKGLASS_USERNAME}
     groups = ctx.group_store.list()
-    for account in ctx.account_store.scan():
-        if (not account.enabled) or (account.username in seeded):
+    for account in ctx.account_store.scan(skip_unreadable=True):
+        if account.session_denied() is not None or account.username in seeded:
             continue
         if admin_retirement.account_holds_system_admin(
             account, groups, bindings=ctx.provider_bindings

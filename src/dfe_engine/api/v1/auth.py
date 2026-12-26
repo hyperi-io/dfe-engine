@@ -12,7 +12,7 @@ POST /api/v1/auth/setup/retire-admin -> Retire the bootstrap admin (admin, or it
 import math
 import time
 from datetime import timedelta
-from typing import Annotated
+from typing import Annotated, NamedTuple
 
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, Field
@@ -39,15 +39,17 @@ from dfe_engine.api.deps import (
 )
 from dfe_engine.api.errors import ErrorCode
 from dfe_engine.api.password_change import PASSWORD_CHANGE_CLAIM
+from dfe_engine.api.recovery_session import RECOVERY_CLAIM
 from dfe_engine.api.v1.hyperdx import hyperdx_identity
 from dfe_engine.api.v1.oidc_login import TOKEN_COOKIE, token_cookie_secure
-from dfe_engine.api.write_turn import WRITE_TURN
+from dfe_engine.api.write_turn import WRITE_TURN, write_turn
 from dfe_engine.auth import (
     account_durability,
     admin_retirement,
     auth_settings,
     breakglass,
     hyperdx_role,
+    recovery_tokens,
 )
 from dfe_engine.auth.accounts import Account
 from dfe_engine.auth.audit import (
@@ -59,7 +61,7 @@ from dfe_engine.auth.audit import (
 from dfe_engine.auth.bootstrap import admin_account_name, admin_on_default_password
 from dfe_engine.auth.local_provider import LocalAuthProvider
 from dfe_engine.auth.login_throttle import LoginThrottle
-from dfe_engine.auth.models import AuthenticationError, ScopedGrant, held_grants
+from dfe_engine.auth.models import AuthContext, AuthenticationError, ScopedGrant, held_grants
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.auth.reauth import (
     REAUTH_HEADER,
@@ -149,6 +151,12 @@ class TokenResponse(BaseModel):
         "admin the deployment minted. The token works, but every route answers 403 "
         "password_change_required until POST /api/v1/auth/accounts/reset-password.",
     )
+    recovery_session: bool = Field(
+        default=False,
+        description="True for a break-glass or recovery-token session. It holds no "
+        "roles, and every route but POST /api/v1/auth/recovery/admin and "
+        "POST /api/v1/auth/logout answers 403 recovery_session.",
+    )
 
 
 class UserResponse(BaseModel):
@@ -231,14 +239,19 @@ def _token_data(
     *,
     change_required: bool,
     role_config: RoleConfig,
+    recovery: bool = False,
 ) -> dict:
     """The claims a session token carries for this account.
 
     ``grants`` are ``roles`` with the scope the group files bind each at, which is
     what the fork's role claim is decided on. A token on an issued password carries
     no standing and says so in ``PASSWORD_CHANGE_CLAIM``: dfe-hyperdx admits a
-    claim-less token to its default team, so it refuses one carrying that claim.
+    claim-less token to its default team, so it refuses one carrying that claim. A
+    recovery session's token carries no standing either, and says so in
+    ``RECOVERY_CLAIM``.
     """
+    if recovery:
+        return recovery_token_data(sub, role_config)
     if change_required:
         return {
             "sub": sub,
@@ -259,13 +272,65 @@ def _token_data(
     }
 
 
-async def persist_session_end(request: Request, account: Account, *, actor: str) -> None:
+def recovery_token_data(sub: str, role_config: RoleConfig) -> dict:
+    """The claims of a break-glass or recovery-token session: no roles, groups or orgs."""
+    return {
+        "sub": sub,
+        "roles": [],
+        "groups": [],
+        "org_ids": [],
+        hyperdx_role.CLAIM: hyperdx_role.role_claim([], role_config),
+        RECOVERY_CLAIM: True,
+    }
+
+
+class SessionEnd(NamedTuple):
+    """What ending the caller's sessions did.
+
+    Attributes:
+        ended: Whether this call ended one. A token session is ended by one caller alone.
+        published: Whether the deploy repo holds the end, so a replica that reads it
+            refuses the session too.
+    """
+
+    ended: bool
+    published: bool
+
+
+async def end_caller_sessions(request: Request, user: AuthContext) -> SessionEnd:
+    """End every session of the caller's account, and say so in the audit trail and the deploy repo.
+
+    A recovery-token session has no account, so its token's session is cleared in the deploy repo instead.
+
+    Returns:
+        What ended, and whether the deploy repo has it.
+    """
+    if user.user_id.startswith(recovery_tokens.SUBJECT_PREFIX):
+        gc = getattr(request.app.state, "gitcrud", None)
+        if gc is None:
+            return SessionEnd(ended=False, published=False)
+        token_id = user.user_id.removeprefix(recovery_tokens.SUBJECT_PREFIX)
+        ended = await run_blocking(recovery_tokens.end_session, gc, token_id, user.user_id)
+        return SessionEnd(ended=ended, published=True)
+    account = bound_account(request, user.user_id)
+    if account is None:
+        return SessionEnd(ended=False, published=False)
+    stored = request.app.state.account_store.end_sessions(account.username)
+    audit_account_change(user.user_id, account.username, "sessions_ended")
+    published = await persist_session_end(request, stored, actor=user.user_id)
+    return SessionEnd(ended=True, published=published)
+
+
+async def persist_session_end(request: Request, account: Account, *, actor: str) -> bool:
     """Commit *account*'s ended sessions to the deploy repo, which the next boot restores from.
 
     A commit and a push, so it runs on a worker thread.
+
+    Returns:
+        Whether the deploy repo's copy of the account carries the end.
     """
     gc = getattr(request.app.state, "gitcrud", None)
-    await run_blocking(account_durability.publish_session_end, gc, account, actor=actor)
+    return await run_blocking(account_durability.publish_session_end, gc, account, actor=actor)
 
 
 def _mint(
@@ -396,7 +461,9 @@ async def login(body: LoginRequest, request: Request, settings: Settings):
 
     # The bound account's groups decide, as on every request: the provider sees members only, never linked sign-ins or the org-role rule.
     live = resolve_live_grants_for_user(request, auth_ctx.user_id)
-    roles = live.roles
+    # Break-glass opens a recovery session, which holds no roles whatever its groups say.
+    recovery = auth_ctx.user_id == breakglass.USERNAME
+    roles = [] if recovery else live.roles
 
     # The password is exchanged for a token here, so this is the login the
     # audit trail counts - not the per-request token check in get_current_user.
@@ -412,6 +479,7 @@ async def login(body: LoginRequest, request: Request, settings: Settings):
         live.org_ids,
         change_required=change_required,
         role_config=get_role_config(request),
+        recovery=recovery,
     )
     now = int(time.time())
     # Stamped with the record the password was checked against, never a later read.
@@ -433,6 +501,7 @@ async def login(body: LoginRequest, request: Request, settings: Settings):
         roles=data["roles"],
         default_credentials=_default_credentials(request, settings),
         password_change_required=change_required,
+        recovery_session=recovery,
     )
 
 
@@ -521,11 +590,12 @@ async def logout(user: CurrentUser, request: Request, settings: Settings) -> Res
     this one included, and the engine's login cookie is cleared. A peer that
     verifies engine tokens by signature alone still accepts one until it expires.
     """
-    account = bound_account(request, user.user_id)
-    if account is not None:
-        ended = request.app.state.account_store.end_sessions(account.username)
-        audit_account_change(user.user_id, account.username, "sessions_ended")
-        await persist_session_end(request, ended, actor=user.user_id)
+    if user.recovery_session:
+        # An admin being made with this session is finished first.
+        async with write_turn(request):
+            await end_caller_sessions(request, user)
+    else:
+        await end_caller_sessions(request, user)
     response = Response(status_code=204)
     response.delete_cookie(
         TOKEN_COOKIE, secure=token_cookie_secure(settings), httponly=True, samesite="lax"

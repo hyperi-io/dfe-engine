@@ -33,6 +33,7 @@ otherwise put the old one back. The hydrate also keeps the later of the two copi
 session ends.
 """
 
+import shlex
 from functools import cache, lru_cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -40,13 +41,14 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel, Field
 from scalo.logger import logger
 
-from dfe_engine.auth import breakglass
+from dfe_engine.auth import breakglass, recovery_tokens
 from dfe_engine.auth.accounts import Account, later_session_end
 from dfe_engine.auth.password_reviews import (
     PASSWORD_STATE,
     PasswordFile,
     hash_at,
     note_unreadable,
+    open_reviews,
     password_at_start,
     password_on_main,
     review_branches,
@@ -54,6 +56,7 @@ from dfe_engine.auth.password_reviews import (
 from dfe_engine.gitcrud.auto_merge import resolve_state
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
 from dfe_engine.gitcrud.engine import ConcurrencyConflictError, ResourceNotFoundError
+from dfe_engine.gitcrud.forge import ForgeError
 from dfe_engine.gitcrud.routing import (
     ReviewRequiredError,
     WriteOutcome,
@@ -160,9 +163,16 @@ def is_local_admin(username: str, admin_name: str) -> bool:
 
 
 def _cli_merge_command(gc: GitCrud, branch: str) -> str:
-    """Git commands the operator runs in the deploy-repo clone to merge a branch."""
-    base = gc.repo.branch
-    return f"git fetch && git switch {base} && git merge --no-ff {branch} && git push"
+    """Git commands that merge a review branch, run in any clone of the deploy repo.
+
+    Where the engine doesn't push, the branch is in its own clone alone, so they are run there.
+    """
+    # The branch can end in the caller's X-Request-ID, and an operator pastes this into a shell.
+    base, branch = shlex.quote(gc.repo.branch), shlex.quote(branch)
+    if not gc.repo.pushes():
+        return f"git switch {base} && git merge --no-ff {branch}"
+    merge = f"git merge --no-ff origin/{branch}"
+    return f"git fetch && git switch {base} && git pull --ff-only && {merge} && git push"
 
 
 def _commit_message(username: str, summary: str, actor: str, request_id: str) -> str:
@@ -252,14 +262,18 @@ def publish_breakglass_hash(
     message = _commit_message(breakglass.USERNAME, summary, actor, request_id)
 
     def _write(branch: str) -> PublishResult:
-        return gc.set_key(
-            breakglass.CLASS,
-            breakglass.NAME,
-            breakglass.KEY_HASH,
-            digest,
-            actor,
-            message=message,
-            branch=branch,
+        # Neither main nor a review branch takes an auth.yaml older than a peer's change.
+        return gc.retry_on_conflict(
+            lambda: gc.set_key(
+                breakglass.CLASS,
+                breakglass.NAME,
+                breakglass.KEY_HASH,
+                digest,
+                actor,
+                message=message,
+                base_revision=gc.head_revision(),
+                branch=branch,
+            )
         )
 
     return _route(
@@ -274,6 +288,76 @@ def publish_breakglass_hash(
         request_id=request_id,
         write=_write,
     )
+
+
+class ReviewNotOpenedError(ForgeError):
+    """The forge wouldn't open the review for a new token set, so no token was handed out.
+
+    Attributes:
+        leftover: The review branches that couldn't be deleted, each holding a set nobody
+            was shown.
+    """
+
+    def __init__(self, message: str, *, leftover: list[str]) -> None:
+        super().__init__(message)
+        self.leftover = leftover
+
+
+def publish_recovery_tokens(
+    gc: GitCrud,
+    forge: ForgeProvider | None,
+    *,
+    environment: str,
+    mode: str,
+    write: Callable[[str], PublishResult],
+    summary: str,
+    actor: str,
+    request_id: str = "",
+) -> WriteOutcome:
+    """Route a new recovery token set as a break-glass hash change is routed.
+
+    Direct to main in dev/solo, a review PR in production+team, a review branch and
+    the merge command when that posture has no forge. So a stolen admin session on a
+    reviewed deployment mints no live token until someone merges the review.
+
+    Raises:
+        ReviewNotOpenedError: The pull request can't be opened. The review branch is
+            deleted first, since nobody was handed its tokens.
+    """
+    pushed: list[str] = []
+
+    def _write(branch: str) -> PublishResult:
+        res = write(branch)
+        if branch and res.changed:
+            pushed.append(landed_on(res, branch))
+        return res
+
+    try:
+        return _route(
+            gc,
+            forge,
+            environment=environment,
+            mode=mode,
+            username="recovery-tokens",
+            summary=summary,
+            what="a new recovery token set",
+            actor=actor,
+            request_id=request_id,
+            write=_write,
+        )
+    except ForgeError as refused:
+        leftover = []
+        for branch in pushed:
+            try:
+                gc.repo.delete_review_branch(branch)
+            except GitopsRemoteError as exc:
+                leftover.append(branch)
+                logger.warning(
+                    "Review branch left behind for a token set nobody was handed",
+                    branch=branch,
+                    error=str(exc),
+                )
+        raise ReviewNotOpenedError(str(refused), leftover=leftover) from refused
 
 
 def _route(
@@ -418,6 +502,30 @@ def _open_review(
     if not branches:
         return None
     *_, branch = branches
+    command = None if forge is not None else _cli_merge_command(gc, branch)
+    return AccountGitPending(branch=branch, command=command)
+
+
+def recovery_token_review(
+    gc: GitCrud, issued_at: str, *, forge: ForgeProvider | None
+) -> AccountGitPending | None:
+    """The open review that would put a new recovery token set on main, the latest issued of several.
+
+    None when none waits, and when the review branches can't be read.
+
+    Args:
+        gc: The deploy repo.
+        issued_at: When main's set was issued, empty when it has none. An older set isn't new.
+        forge: With one, the review is a pull request, so no merge command is given.
+    """
+    try:
+        waiting = open_reviews(gc, recovery_tokens.SET_FILE, lambda found: found > issued_at)
+    except GitopsRemoteError as exc:
+        logger.warning("Review branches not read for the recovery tokens", error=str(exc))
+        return None
+    if not waiting:
+        return None
+    branch = max(waiting, key=waiting.__getitem__)
     command = None if forge is not None else _cli_merge_command(gc, branch)
     return AccountGitPending(branch=branch, command=command)
 
@@ -622,7 +730,7 @@ def _settle_password(
     )
 
 
-def publish_session_end(gc: GitCrud | None, account: Account, *, actor: str) -> None:
+def publish_session_end(gc: GitCrud | None, account: Account, *, actor: str) -> bool:
     """Commit *account*'s ended sessions onto the deploy repo's copy (best-effort).
 
     The boot hydrate puts that copy back over the live store, so a session end that
@@ -630,13 +738,16 @@ def publish_session_end(gc: GitCrud | None, account: Account, *, actor: str) -> 
     written, straight to main on every posture: it only takes access away, and a
     password change still under review stays on its review branch. An account the
     deploy repo does not carry is never restored, so nothing is written for it.
+
+    Returns:
+        Whether the deploy repo's copy of the account carries the end.
     """
     if gc is None:
-        return
+        return False
     # The clone's own tree answers for the account cheaply, so another account's
     # session end never waits on the forge.
     if not (gc.repo_path / _account_rel(gc, account.username)).is_file():
-        return
+        return False
     try:
         _commit_session_state(gc, account, actor)
     except Exception as exc:  # durability is best-effort, never fail the caller
@@ -645,6 +756,8 @@ def publish_session_end(gc: GitCrud | None, account: Account, *, actor: str) -> 
             account=account.username,
             error=str(exc),
         )
+        return False
+    return True
 
 
 def _commit_session_state(gc: GitCrud, account: Account, actor: str) -> None:
