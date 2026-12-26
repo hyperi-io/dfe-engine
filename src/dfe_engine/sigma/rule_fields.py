@@ -107,7 +107,11 @@ class RuleFields:
             UnknownMappingError: The standard doesn't cover the product.
         """
         renaming = renaming_for(
-            self._steps, logsource.product, standard=self._standard, own=self._own
+            self._steps,
+            logsource.product,
+            standard=self._standard,
+            own=self._own,
+            fields=self,
         )
         if logsource.category or logsource.service:
             drop_added_tests(renaming)

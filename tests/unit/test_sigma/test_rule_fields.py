@@ -155,6 +155,33 @@ def test_a_product_the_standard_leaves_out_is_an_error():
         _where(_fields(JSON), {"eventName": "x"}, product="aws", service="cloudtrail")
 
 
+def _two_names(table: dict[str, str]) -> Converted:
+    """Leave events out by a0, which is read as x or y."""
+    steps = {"*": [Renames(fields={"a0": ["x", "y"]})]}
+    rule = {
+        "title": "t",
+        "logsource": {"product": "linux"},
+        "detection": {
+            "selection": {"k": "1"},
+            "filter": {"a0": "v"},
+            "condition": "selection and not filter",
+        },
+    }
+    fields = RuleFields(table, standard="ours", steps=steps, mapped={}, own={})
+    return convert_detection_to_where(rule, fields)
+
+
+@pytest.mark.parametrize("name", ["x", "y"])
+def test_one_of_two_names_is_enough_to_leave_events_out_by(name):
+    converted = _two_names({"k": "String", name: "String"})
+    assert (f"`{name}`" in converted.condition, converted.missing) == (True, [])
+
+
+def test_a_rule_leaving_events_out_by_a_field_under_neither_name_is_refused():
+    with pytest.raises(NoReadableFieldError, match="x, y"):
+        _two_names({"k": "String"})
+
+
 SYSMON = "Microsoft-Windows-Sysmon/Operational"
 
 

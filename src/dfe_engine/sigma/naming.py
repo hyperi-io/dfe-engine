@@ -27,9 +27,10 @@ the rule's names are the standard's. A ``log_sources`` step renames nothing.
 import copy
 import dataclasses
 import functools
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 
 from sigma.conditions import ConditionAND
+from sigma.correlations import SigmaCorrelationRule
 from sigma.plugins import InstalledSigmaPlugins
 from sigma.processing.conditions import LogsourceCondition, RuleProcessingCondition
 from sigma.processing.pipeline import ProcessingItem, ProcessingPipeline
@@ -38,8 +39,8 @@ from sigma.processing.transformations import (
     FieldMappingTransformation,
     FieldPrefixMappingTransformation,
 )
-from sigma.processing.transformations.base import FieldMappingTransformationBase
-from sigma.rule import SigmaDetection, SigmaDetectionItem, SigmaLogSource
+from sigma.processing.transformations.base import FieldMappingTransformationBase, Transformation
+from sigma.rule import SigmaDetection, SigmaDetectionItem, SigmaLogSource, SigmaRule
 from sigma.types import SigmaExists, SigmaFieldReference, SigmaNull, SigmaType
 
 from dfe_engine.fieldmap.models import LogSources, Renames
@@ -124,40 +125,66 @@ def _tests_absence(value: SigmaType) -> bool:
     return isinstance(value, SigmaNull) or (isinstance(value, SigmaExists) and not value.exists)
 
 
-def _join_absences(item: ProcessingItem) -> None:
-    """Have a test for absence pass only where each of a field's new names lacks it.
+def _rename_under_names(item: ProcessingItem, spread: list[SigmaDetection]) -> None:
+    """Keep what a rename to several names says, which is one field under each of them.
 
-    A rename to several names tests each and joins them with OR, which holds for a value
-    and not for its absence.
+    A test for absence passes only where every name lacks the field, so those are joined
+    with AND and not with OR. Every set of names is added to *spread*.
     """
     rename = item.transformation
     if not isinstance(rename, FieldMappingTransformationBase):
         return
     rename_item = rename.apply_detection_item
 
+    def renamed(
+        detection_item: SigmaDetectionItem, linking: type[ConditionAND] | None = None
+    ) -> SigmaDetection | SigmaDetectionItem | None:
+        done = rename_item(detection_item)
+        if isinstance(done, SigmaDetection):
+            if linking:
+                done = SigmaDetection(done.detection_items, item_linking=linking)
+            spread.append(done)
+        return done
+
     def apply_detection_item(
         detection_item: SigmaDetectionItem,
     ) -> SigmaDetection | SigmaDetectionItem | None:
         absent = [value for value in detection_item.value if _tests_absence(value)]
         if not absent:
-            return rename_item(detection_item)
+            return renamed(detection_item)
         others = [value for value in detection_item.value if not _tests_absence(value)]
         parts = [
-            dataclasses.replace(detection_item, value=values, auto_modifiers=False)
-            for values in (absent, others)
+            (dataclasses.replace(detection_item, value=values, auto_modifiers=False), linking)
+            for values, linking in ((absent, ConditionAND), (others, None))
             if values
         ]
-        renamed = [rename_item(part) for part in parts]
-        if all(done is None for done in renamed):
+        done = [renamed(part, linking) for part, linking in parts]
+        if all(each is None for each in done):
             return None
-        if isinstance(absence := renamed[0], SigmaDetection):
-            renamed[0] = SigmaDetection(absence.detection_items, item_linking=ConditionAND)
-        joined = [done or part for done, part in zip(renamed, parts, strict=True)]
+        joined = [each or part for each, (part, _) in zip(done, parts, strict=True)]
         if len(joined) == 1:
             return joined[0]
         return SigmaDetection(joined, item_linking=detection_item.value_linking)
 
     rename.apply_detection_item = apply_detection_item
+
+
+@dataclasses.dataclass
+class _HeldNames(Transformation):
+    """Test a field with several names under those the source has, where it has any."""
+
+    spread: list[SigmaDetection]
+    fields: Container[str]
+
+    def apply(self, rule: SigmaRule | SigmaCorrelationRule) -> None:
+        for detection in self.spread:
+            if held := [part for part in detection.detection_items if self._holds(part)]:
+                detection.detection_items = held
+
+    def _holds(self, part: SigmaDetection | SigmaDetectionItem) -> bool:
+        if isinstance(part, SigmaDetection):
+            return any(map(self._holds, part.detection_items))
+        return part.field in self.fields
 
 
 def lower_logsource(logsource: SigmaLogSource) -> SigmaLogSource:
@@ -179,6 +206,7 @@ def renaming_for(
     *,
     standard: str,
     own: Iterable[str] = (),
+    fields: Container[str] | None = None,
 ) -> ProcessingPipeline:
     """Return the renaming of one product's rules to a standard.
 
@@ -187,6 +215,8 @@ def renaming_for(
         product: The rule's product, or None when it names none.
         standard: The standard's name, for the error.
         own: The Sigma fields the source maps itself, which are left out of the renaming.
+        fields: The fields the source has. A field with several names is tested under
+            those of them it has, or under them all where it has none. None tests them all.
 
     Returns:
         A new pipeline, because applying one leaves its state behind.
@@ -208,15 +238,18 @@ def renaming_for(
             whole += _renaming(step, listed)
         elif isinstance(step, str):
             whole += _named(step, standard)
+    spread: list[SigmaDetection] = []
     for number, item in enumerate(whole.items):
         if not isinstance(item, ProcessingItem):
             continue
-        _join_absences(item)
+        _rename_under_names(item, spread)
         if not held or number < first:
             continue
         _spare_own(item)
         if isinstance(added := item.transformation, AddConditionTransformation):
             added.conditions = {held.get(k, k): v for k, v in added.conditions.items()}
+    if fields is not None:
+        whole += ProcessingPipeline(items=[ProcessingItem(_HeldNames(spread, fields))])
     return whole
 
 

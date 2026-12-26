@@ -101,6 +101,24 @@ def test_a_field_of_two_names_is_absent_only_where_both_are(detection, tree):
 
 
 @pytest.mark.parametrize(
+    ("has", "detection", "tree"),
+    [
+        ({"y"}, {"a0": "v"}, _value("y", "v")),
+        ({"y"}, {"a0": None}, Missing("y")),
+        ({"y"}, {"a0|exists": True}, Not(Missing("y"))),
+        ({"x", "y"}, {"a0": "v"}, EITHER_IS_V),
+        (set(), {"a0": "v"}, EITHER_IS_V),
+    ],
+    ids=["one", "one_null", "one_exists", "both", "neither"],
+)
+def test_a_field_of_two_names_is_tested_under_those_the_source_has(has, detection, tree):
+    steps = {"*": [Renames(fields={"a0": ["x", "y"]})]}
+    rule = _rule("linux", detection, category="any")
+    pipeline = renaming_for(steps, "linux", standard="ours", fields=has)
+    assert rule_condition(rule, pipeline) == tree
+
+
+@pytest.mark.parametrize(
     ("products", "category", "field", "named"),
     [
         (STANDARD, "process_creation", "Image", {"process.executable"}),
