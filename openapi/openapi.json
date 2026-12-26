@@ -44210,6 +44210,9 @@
                     "$ref": "#/components/schemas/Renames"
                   },
                   {
+                    "$ref": "#/components/schemas/Values"
+                  },
+                  {
                     "$ref": "#/components/schemas/LogSources"
                   }
                 ]
@@ -44218,7 +44221,7 @@
             },
             "type": "object",
             "title": "Sigma",
-            "description": "Sigma product ('*' for the rest) -> the steps that rename a rule's fields to this standard's, each a mapping an installed pySigma package holds or the renames, and the events each of its log sources means"
+            "description": "Sigma product ('*' for the rest) -> the steps that rename a rule's fields to this standard's, each a mapping an installed pySigma package holds or the renames, the values its events hold and the events each of its log sources means"
           }
         },
         "type": "object",
@@ -62144,6 +62147,60 @@
         ],
         "title": "ValidationResult",
         "description": "Whether a service config is valid, and its errors."
+      },
+      "Values": {
+        "properties": {
+          "category": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Category",
+            "description": "Only rules of this Sigma category"
+          },
+          "service": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Service",
+            "description": "Only rules of this Sigma service"
+          },
+          "values": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "$ref": "#/components/schemas/_Name"
+              },
+              "propertyNames": {
+                "$ref": "#/components/schemas/_Name"
+              },
+              "type": "object",
+              "minProperties": 1
+            },
+            "propertyNames": {
+              "$ref": "#/components/schemas/_Name"
+            },
+            "type": "object",
+            "minProperties": 1,
+            "title": "Values",
+            "description": "Sigma field -> the value a rule writes -> the events' value"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "values"
+        ],
+        "title": "Values",
+        "description": "The values a Sigma rule writes and the ones the standard's events hold instead.\n\nA rule testing a field listed here for any other value is rejected. Values are\nlooked up whatever their case, and before any field is renamed."
       },
       "ValuesResponse": {
         "properties": {
