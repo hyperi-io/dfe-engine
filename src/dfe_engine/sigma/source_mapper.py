@@ -19,11 +19,27 @@ from typing import TYPE_CHECKING
 
 from dfe_engine.fieldmap.resolver import view_mappings
 from dfe_engine.sigma.rule_fields import RuleFields
-from dfe_engine.source.models import FieldTarget, Source, SourceView
+from dfe_engine.source.models import FieldTarget, LogSource, Source, SourceView
 from dfe_engine.source.reader import SourceReader
 
 if TYPE_CHECKING:
     from dfe_engine.fieldmap.registry import FieldMapRegistry
+
+
+def _covers(view: SourceView, category: str | None, service: str | None) -> bool:
+    """Whether a source declares a rule's category or service, or has an entry for it."""
+    wanted = {(category, None), (None, service), (category, service)} - {(None, None)}
+    return any(
+        (entry.category and entry.category.lower(), entry.service and entry.service.lower())
+        in wanted
+        for entry in [*_declared(view), *view.log_sources]
+    )
+
+
+def _declared(view: SourceView) -> list[LogSource]:
+    """A source declaring a category or a service holds that one's events alone."""
+    facets = [(view.category, None), (None, view.service)]
+    return [LogSource(category=c, service=s, where=[]) for c, s in facets if c or s]
 
 
 class SigmaSourceMapper:
@@ -97,14 +113,18 @@ class SigmaSourceMapper:
         sigma = self._sigma_view(source) or SourceView(standard="sigma")
         standard = sigma.rule_standard or self._standard()
         view = source.view_for(standard, default_standard=self._standard())
+        mapped = view_mappings(view or SourceView(standard=standard), standard, source.source, maps)
+        # The sigma view holds the source's own mappings, so they place nothing.
+        default = SourceView(standard=standard)
+        places = view_mappings(default, standard, "", maps) if standard == "sigma" else mapped
         return RuleFields(
             self._column_types(source),
             standard=standard,
             steps=maps.rule_steps(standard),
-            mapped=view_mappings(
-                view or SourceView(standard=standard), standard, source.source, maps
-            ),
+            mapped=mapped,
             own=view_mappings(sigma, "sigma", source.source, maps, shipped=False),
+            log_sources=[*_declared(sigma), *sigma.log_sources],
+            places=places,
         )
 
     def get_sources_for_logsource(
@@ -127,6 +147,9 @@ class SigmaSourceMapper:
         rule. A source with no declared category/service keeps product-only
         behaviour.
 
+        A rule naming no product goes to the sources that declare its category or
+        service, or have their own log source entry for it.
+
         Args:
             product: Sigma product (e.g. 'windows', 'linux').
             category: Sigma category (e.g. 'process_creation').
@@ -135,17 +158,21 @@ class SigmaSourceMapper:
         Returns:
             List of matching Source models.
         """
+        category, service = category and category.lower(), service and service.lower()
         matches: list[Source] = []
         for source in self._source_registry.get_all_sources(enabled_only=True):
             sig = self._sigma_view(source)
-            if sig is None or not (product and sig.taxonomy):
+            if sig is None:
                 continue
-            if sig.taxonomy.lower() != product.lower():
+            if product:
+                if not sig.taxonomy or sig.taxonomy.lower() != product.lower():
+                    continue
+            elif not _covers(sig, category, service):
                 continue
             # Narrow by any facet the source declares. A None facet matches any.
-            if category and sig.category and sig.category.lower() != category.lower():
+            if category and sig.category and sig.category.lower() != category:
                 continue
-            if service and sig.service and sig.service.lower() != service.lower():
+            if service and sig.service and sig.service.lower() != service:
                 continue
             matches.append(source)
 

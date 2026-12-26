@@ -231,7 +231,11 @@ def _column_select_expr(col: RemapColumn) -> str:
     """Render one column to a ``<expr> AS `<field>``` SELECT term."""
     alias = _safe_ident(col.field, what="field")
     if col.is_json_derived:
-        expr = _json_typed(_json_accessor(col.json_path or ""), col.type)
+        accessor = _json_accessor(col.json_path or "")
+        expr = _json_typed(accessor, col.type)
+        if LIST_ITEM.fullmatch(col.json_path or ""):
+            # A plain string type would read an item the list lacks as ''.
+            expr = f"if(isNull({accessor}), NULL, {expr})"
     else:
         expr = f"`{_safe_ident(col.source_column or '', what='source_column')}`"
         if col.type:

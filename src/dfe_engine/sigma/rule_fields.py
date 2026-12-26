@@ -10,7 +10,7 @@
 A rule's fields are renamed to the naming standard the source follows. The first of these
 that has the name is read:
 
-1. what the source maps itself, which is not renamed at all
+1. what the source maps itself somewhere the standard doesn't, which is not renamed at all
 2. the column or ``_json`` path the standard's field map gives
 3. a column of that name, or of that name with its dots as underscores
 4. the same path inside ``_json``
@@ -18,15 +18,26 @@ that has the name is read:
 Only a table without ``_json`` can say that a field is missing.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 from sigma.processing.pipeline import ProcessingPipeline
+from sigma.rule import SigmaLogSource
 
 from dfe_engine.clickhouse.quoting import quote_identifier
 from dfe_engine.fieldmap.remap_view import JSON_COLUMN, LIST_ITEM, json_missing, json_text
-from dfe_engine.sigma.naming import Steps, leave_out_unreadable, renaming_for, unmarked
+from dfe_engine.sigma.condition import Node
+from dfe_engine.sigma.log_source import log_source_test
+from dfe_engine.sigma.naming import (
+    Steps,
+    log_sources_for,
+    marked,
+    renamed_to,
+    renaming_for,
+    unmarked,
+    values_fields,
+)
 from dfe_engine.sigma.plain_sql import Column
-from dfe_engine.source.models import FieldTarget
+from dfe_engine.source.models import FieldTarget, LogSource
 
 
 def text_column(name: str, ch_type: str) -> Column:
@@ -71,6 +82,8 @@ class RuleFields:
         steps: Mapping[str, Steps],
         mapped: Mapping[str, str | FieldTarget],
         own: Mapping[str, str | FieldTarget],
+        log_sources: Sequence[LogSource] = (),
+        places: Mapping[str, str | FieldTarget] | None = None,
     ) -> None:
         """Describe the source.
 
@@ -80,22 +93,84 @@ class RuleFields:
             steps: How a rule's fields are renamed to that standard, by Sigma product.
             mapped: Where each of the standard's fields is.
             own: Where this source keeps the Sigma fields it maps itself.
+            log_sources: The source's log source entries, which replace the standard's.
+            places: Where the standard's map puts its fields, where *mapped* also holds
+                the source's own.
         """
         self._table = table
         self._standard = standard
         self._steps = steps
         self._mapped = mapped
         self._own = {name: target for name, target in own.items() if self._at(target)}
+        self._log_sources = log_sources
+        self._places = mapped if places is None else places
+        self._names: dict[tuple[str | None, ...], dict[str, list[str]]] = {}
 
-    def renaming(self, product: str | None) -> ProcessingPipeline:
-        """Return the renaming for the rules of one product.
+    def renaming(self, logsource: SigmaLogSource) -> ProcessingPipeline:
+        """Return the renaming for the rules of one log source.
 
         Raises:
             UnknownMappingError: The standard doesn't cover the product.
         """
-        renaming = renaming_for(self._steps, product, standard=self._standard, own=self._own)
-        leave_out_unreadable(renaming, self)
-        return renaming
+        names = self._renamed(logsource)
+        # A field no step renames and the map doesn't place is read as the rule writes it.
+        as_written = {
+            field
+            for field in values_fields(self._steps, logsource.product)
+            if names[field] == [field]
+            and not (field in self._places and self._at(self._places[field]))
+        }
+        return renaming_for(
+            self._steps,
+            logsource.product,
+            standard=self._standard,
+            own=self._moved(logsource),
+            fields=self,
+            as_written=as_written,
+        )
+
+    def log_source(self, logsource: SigmaLogSource) -> tuple[Node, set[str]]:
+        """Return the test of which events *logsource* means on this source.
+
+        Returns:
+            The test, and the fields of the alternatives left out of it.
+
+        Raises:
+            UnboundLogSourceError: No entry says, or the source lacks a field one tests.
+        """
+        names = self._renamed(logsource)
+        # An entry names the standard's fields, which the source may map by the Sigma name.
+        through = {
+            name: field for field in self._moved(logsource) for name in [field, *names[field]]
+        }
+        return log_source_test(
+            log_sources_for(self._steps, logsource.product),
+            self._log_sources,
+            logsource,
+            self,
+            read=lambda name: marked(through[name]) if name in through else name,
+        )
+
+    def _renamed(self, logsource: SigmaLogSource) -> dict[str, list[str]]:
+        """Return the standard's names for the fields mapped here or given other values."""
+        key = (logsource.category, logsource.product, logsource.service)
+        if key not in self._names:
+            fields = sorted({*self._own, *values_fields(self._steps, logsource.product)})
+            self._names[key] = (
+                renamed_to(self._steps, logsource, fields, standard=self._standard)
+                if fields
+                else {}
+            )
+        return self._names[key]
+
+    def _moved(self, logsource: SigmaLogSource) -> list[str]:
+        """Return the fields the source keeps where the standard doesn't put them."""
+        names = self._renamed(logsource)
+        return [
+            field
+            for field, target in self._own.items()
+            if self._at(target) not in [self._read(name, self._places) for name in names[field]]
+        ]
 
     def __contains__(self, name: object) -> bool:
         """Whether the source has the field. No table holds the whole event's text (None)."""
@@ -111,12 +186,16 @@ class RuleFields:
     def _find(self, name: str) -> Column | None:
         if (sigma_name := unmarked(name)) in self._own:
             return self._at(self._own[sigma_name])
-        if name in self._mapped and (found := self._at(self._mapped[name])):
+        return self._read(name, self._mapped)
+
+    def _read(self, name: str, places: Mapping[str, str | FieldTarget]) -> Column | None:
+        """Read a field where *places* puts it, else under its own name."""
+        if name in places and (found := self._at(places[name])):
             return found
         item = LIST_ITEM.fullmatch(name)
         plain, position = (item["name"], int(item["item"])) if item else (name, None)
-        if item and plain in self._mapped:
-            if found := self._at(self._mapped[plain], position):
+        if item and plain in places:
+            if found := self._at(places[plain], position):
                 return found
         for column in (plain, plain.replace(".", "_")):
             if column in self._table:

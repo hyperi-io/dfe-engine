@@ -48,6 +48,7 @@ COLUMNS = {
     "process_executable": "String",
     "event_code": "UInt32",
     "process_command_line": "String",
+    "winlog_channel": "String",
 }
 
 
@@ -88,7 +89,7 @@ SIGMA_VIEW = {"standard": "sigma", "taxonomy": "windows"}
 
 
 def _add_windows_source(
-    env, name: str = "windows-audit", views: Sequence[dict[str, str]] = (SIGMA_VIEW,)
+    env, name: str = "windows-audit", views: Sequence[dict] = (SIGMA_VIEW,)
 ) -> None:
     env.sources.save_source(
         {
@@ -145,10 +146,13 @@ def test_a_rule_follows_the_standard_its_source_names(env):
     _add_windows_source(env, views=[SIGMA_VIEW | {"rule_standard": "sigma"}])
     _import_and_select(env, _rule_yaml(), _ID)
 
-    report = _propagator(env, columns={"Image": "String"}).propagate()
+    columns = dict.fromkeys(("Image", "Channel", "EventID"), "String")
+    report = _propagator(env, columns=columns).propagate()
 
     [created] = report.created
-    assert "lower(`Image`) LIKE" in env.rules.get(created).where_clause
+    where = env.rules.get(created).where_clause
+    assert "lower(`Image`) LIKE" in where
+    assert "`EventID` = '4688'" in where
 
 
 def test_a_rule_whose_logsource_is_no_mapping_reaches_no_source(env):
@@ -157,14 +161,43 @@ def test_a_rule_whose_logsource_is_no_mapping_reaches_no_source(env):
     rule = env.catalog.get_rule(_ID)["rule"] | {"logsource": "windows"}
     env.catalog.edit_rule(_ID, rule, actor="tester")
 
-    assert _propagator(env).propagate().skipped_no_source == [_ID]
+    assert _propagator(env).propagate().skipped_no_source == [_unsourced("windows")]
+
+
+def _unsourced(logsource: object) -> dict:
+    return {"sigma_rule_id": _ID, "logsource": logsource, "reason": "no source declares it"}
+
+
+@pytest.mark.parametrize(
+    ("view", "takes"),
+    [
+        ({"category": "process_creation"}, True),
+        ({"log_sources": [{"category": "Process_Creation", "where": []}]}, True),
+        ({"category": "webserver"}, False),
+        ({}, False),
+    ],
+    ids=["declares_it", "has_an_entry_for_it", "declares_another", "declares_nothing"],
+)
+def test_a_rule_naming_no_product_goes_to_the_sources_declaring_its_log_source(env, view, takes):
+    _add_windows_source(env, views=[SIGMA_VIEW | {"rule_standard": "sigma"} | view])
+    text = _rule_yaml().replace("    product: windows\n", "")
+    assert "product:" not in text
+    _import_and_select(env, text, _ID)
+
+    columns = dict.fromkeys(("Image", "Channel", "EventID"), "String")
+    report = _propagator(env, columns=columns).propagate()
+
+    assert report.created == ([binding_rule_id(_ID, "windows-audit")] if takes else [])
+    skipped = [] if takes else [_unsourced({"category": "process_creation"})]
+    assert (report.skipped_no_source, report.failed) == (skipped, [])
 
 
 def test_a_rule_no_field_of_the_source_answers_fails_for_that_source(env):
     _add_windows_source(env)
     _import_and_select(env, _rule_yaml(), _ID)
 
-    report = _propagator(env, columns={"process_command_line": "String"}).propagate()
+    columns = {name: kind for name, kind in COLUMNS.items() if name != "process_executable"}
+    report = _propagator(env, columns=columns).propagate()
 
     assert report.failed == [
         {
@@ -174,6 +207,54 @@ def test_a_rule_no_field_of_the_source_answers_fails_for_that_source(env):
         }
     ]
     assert not report.created
+
+
+@pytest.mark.parametrize(
+    ("category", "columns", "error"),
+    [
+        (
+            "file_access",
+            COLUMNS,
+            "no log source entry for category 'file_access'; "
+            "the rule says it needs: Audit object access",
+        ),
+        (
+            "process_creation",
+            {"process_executable": "String"},
+            "the source has no field event.code, winlog.channel, which tells category "
+            "'process_creation' apart; the rule says it needs: Audit object access",
+        ),
+    ],
+)
+def test_a_log_source_the_source_cant_tell_is_refused_by_name(env, category, columns, error):
+    _add_windows_source(env)
+    needs = f"category: {category}\n    definition: 'Audit object\n        access'"
+    text = _rule_yaml().replace("category: process_creation", needs)
+    _import_and_select(env, text, _ID)
+
+    report = _propagator(env, columns=columns).propagate()
+
+    assert [each["error"] for each in report.failed] == [error]
+    assert not report.created
+
+
+@pytest.mark.parametrize(
+    "view",
+    [
+        {"log_sources": [{"category": "process_creation", "where": []}]},
+        {"category": "process_creation"},
+    ],
+    ids=["an_entry", "a_declared_category"],
+)
+def test_a_source_of_one_event_type_pays_for_no_log_source_test(env, view):
+    _add_windows_source(env, views=[SIGMA_VIEW | view])
+    _import_and_select(env, _rule_yaml(), _ID)
+
+    report = _propagator(env, columns={"process_executable": "String"}).propagate()
+
+    [rid] = report.created
+    where = env.rules.get(rid).where_clause
+    assert where == "ifNull(lower(`process_executable`) LIKE '%\\\\\\\\certutil.exe', 0)"
 
 
 def test_binding_rule_id_is_deterministic_and_source_scoped():
@@ -206,6 +287,8 @@ def test_propagate_creates_a_binding_over_the_sources_table(env):
     assert rule.source_table == "windows-audit"
     assert rule.source == "windows-audit"
     assert "lower(`process_executable`) LIKE" in rule.where_clause
+    assert "lower(`winlog_channel`) = 'security'" in rule.where_clause
+    assert "`event_code`) = '4688'" in rule.where_clause
     assert rule.sigma_rule_id == _ID
     assert rule.severity == "high"
     assert rule.sigma_provenance["source"] == "windows-audit"
@@ -249,6 +332,37 @@ def test_deselect_then_repropagate_reports_stale_binding(env):
     assert summary["drift"] is True  # stale folds into drift for the review surface
 
 
+def test_a_binding_that_now_fails_runs_on_and_is_listed_with_why(env):
+    _add_windows_source(env)
+    _import_and_select(env, _rule_yaml(), _ID)
+    _propagator(env).propagate()
+    rid = binding_rule_id(_ID, "windows-audit")
+    before = env.rules.get(rid).where_clause
+
+    columns = {name: kind for name, kind in COLUMNS.items() if name != "process_executable"}
+    report = _propagator(env, columns=columns).propagate()
+
+    [stale] = report.stale_bindings
+    assert (stale["rule_id"], stale["source"]) == (rid, "windows-audit")
+    assert stale["reason"] == f"the rule now fails: {report.failed[0]['error']}"
+    assert env.rules.get(rid).where_clause == before
+
+
+def test_the_title_a_binding_is_stored_under_is_the_one_checked(env):
+    _add_windows_source(env)
+    _import_and_select(env, _rule_yaml(), _ID)
+    doc = env.catalog.get_rule(_ID)
+    GitCrud(env.gc.repo, sigma_registry()).put(
+        RULES_CLASS, _ID, doc | {"title": "In {window}"}, "tester", message="retitle"
+    )
+
+    report = _propagator(env).propagate()
+
+    [failed] = report.failed
+    assert "{window}" in failed["error"]
+    assert not report.created
+
+
 def test_propagate_skips_rule_with_no_matching_source(env):
     # source taxonomy 'linux' does not match the rule's product 'windows'
     env.sources.save_source(
@@ -264,7 +378,9 @@ def test_propagate_skips_rule_with_no_matching_source(env):
 
     report = _propagator(env).propagate()
     assert report.created == []
-    assert report.skipped_no_source == [_ID]
+    assert report.skipped_no_source == [
+        _unsourced({"category": "process_creation", "product": "windows"})
+    ]
 
 
 def test_propagate_records_failed_for_unconvertible_rule(env):
@@ -295,6 +411,50 @@ def test_propagate_records_failed_for_unconvertible_rule(env):
     assert report.created == []
     assert len(report.failed) == 1
     assert report.failed[0]["sigma_rule_id"] == _ID
+
+
+def _detection(selection: dict) -> dict:
+    return {"detection": {"sel": selection, "condition": "sel"}}
+
+
+@pytest.mark.parametrize(
+    ("change", "says"),
+    [
+        (_detection({"Image|re": "a(?!b)"}), "invalid perl operator"),
+        (_detection({"Image|re|expand": "%admins%"}), "placeholder"),
+        (_detection({"Image|contains": "{window}"}), "{window}"),
+        (_detection({"Image": "{unseen}"}), "{unseen}"),
+        (_detection({"Image": "{timestamp_condition}"}), "{timestamp_condition}"),
+        ({"title": "In {window}"}, "{window}"),
+        ({"logsource": {"product": 1}}, "logsource product isn't text"),
+    ],
+    ids=["regex", "placeholder", "window", "unseen", "time", "title", "logsource"],
+)
+def test_a_rule_a_hunt_couldnt_run_fails_by_name_and_the_run_goes_on(env, change, says):
+    _add_windows_source(env)
+    _import_and_select(env, _rule_yaml(), _ID)
+    bad = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
+    rule = {
+        "title": "Bad",
+        "id": bad,
+        "logsource": {"category": "process_creation", "product": "windows"},
+        **_detection({"Image": "x"}),
+    } | change
+    GitCrud(env.gc.repo, sigma_registry()).put(
+        RULES_CLASS,
+        bad,
+        {"id": bad, "title": rule["title"], "rule": rule},
+        "tester",
+        message="seed",
+    )
+    env.selection.select(bad, actor="tester")
+
+    report = _propagator(env).propagate()
+
+    assert report.created == [binding_rule_id(_ID, "windows-audit")]
+    [failed] = report.failed
+    assert (failed["sigma_rule_id"], says in failed["error"]) == (bad, True), failed
+    assert not env.rules.exists(binding_rule_id(bad, "windows-audit"))
 
 
 # -- Task A: drift is honoured -------------------------------

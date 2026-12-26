@@ -39,7 +39,7 @@ from pydantic import ValidationError
 from scalo.config import DirectoryConfigStore
 from scalo.logger import logger
 
-from dfe_engine.fieldmap.models import DEFAULT_MAP_NAME, FieldMap, Renames
+from dfe_engine.fieldmap.models import DEFAULT_MAP_NAME, FieldMap, LogSources, Renames, Values
 from dfe_engine.source.models import STANDARD_NAME_PATTERN
 from dfe_engine.yaml_utils import yaml_dump, yaml_load
 
@@ -278,7 +278,7 @@ class FieldMapRegistry:
                 f"field map {table}.yaml, key {'.'.join(loc) or '(the whole file)'}: {worst['msg']}"
             ) from exc
 
-    def rule_steps(self, standard: str) -> dict[str, list[str | Renames]]:
+    def rule_steps(self, standard: str) -> dict[str, list[str | Renames | Values | LogSources]]:
         """How a Sigma rule's fields are renamed to *standard*, by the rule's product.
 
         An operator's default map that leaves ``sigma`` out takes the shipped map's.

@@ -247,7 +247,7 @@ pySigma parses the rule, and `condition.py` takes each test while its value is s
 - A list inside `_json` is compared as one text, `['a','b']`. `|contains` finds a value in it, unless the value holds a backslash or a quote, which that text escapes. A whole-value test doesn't find one.
 - `|cidr` finds an IPv4 address in an IPv4, IPv6 or text column.
 
-A field the source doesn't have reads as absent, and the binding lists it in `missing_fields`. A `_json` path is never listed, because only an event can say whether it's there. These go in the report as `failed`, with the source:
+A field the source doesn't have reads as absent, and the binding lists it in `missing_fields`, as it does a field of a log source alternative left out for it. A `_json` path is never listed, because only an event can say whether it's there. These go in the report as `failed`, with the source:
 
 - A rule that matches nothing, or everything, once its missing fields are gone.
 - A rule that would match more without a field, such as one it leaves events out by (`selection and not filter`).
@@ -256,17 +256,48 @@ A field the source doesn't have reads as absent, and the binding lists it in `mi
 - A rule whose product the source's naming standard has no renaming for.
 - A correlation rule, which is a whole query and not a condition.
 - A keyword rule (`- needle`), because no column holds the whole event as text.
+- A rule whose log source the source can't tell apart. The error ends with the rule's `definition` where it has one, such as an audit setting it needs.
 
-### Which field a rule reads
+A rule goes to the sources whose `sigma` view names its product. A rule with no product goes to the sources that declare its category or service, or have their own entry for it. A rule no source takes is listed in `skipped_no_source` with its log source.
 
-A source follows one naming standard: `rule_standard` on its `sigma` view, else the deployment's `fieldmap.default_standard`, which ships as `ecs`. The standard's default field map says how a rule's fields are renamed to it, by the rule's product (dfe-schemas `docs/registries.md`). Another standard is a change of data, not of code.
+A binding the run didn't bind, such as one whose rule now fails, keeps running as it was. The report lists it in `stale_bindings` with the reason, and deleting it stops it.
+
+## Which events a log source means
+
+A rule's `logsource` names a `category`, a `service` or both. The standard's default field map says which events each one means (`log_sources`), and propagation ANDs that test into the rule. A source's `sigma` view adds or replaces entries:
+
+```yaml
+views:
+  - standard: sigma
+    taxonomy: windows
+    log_sources:
+      - category: process_creation
+        where:
+          - {winlog.channel: Microsoft-Windows-Sysmon/Operational, event.code: 1}
+```
+
+`where` lists alternatives, each a map of field to a value or a list of values, in the naming standard's field names. An empty `where` takes every event. A view that declares its own `category` or `service` is an entry with no test for it.
+
+The source's entries win for every facet they cover. A rule naming both takes the source's entry for the pair, else each facet from the source where it has one and from the standard where it doesn't, else the standard's pair, else its two single entries.
+
+A rule is rejected when there is no entry, or when the source lacks a field in every alternative of one. A field that resolves only to a path inside `_json` counts as there, because only an event can say. A log source test the pySigma mapping adds is left out, because the entries replace it. The `ecs` and `sigma` maps list entries and `cim` lists none.
+
+## Which field a rule reads
+
+A source follows one naming standard: `rule_standard` on its `sigma` view, else the deployment's `fieldmap.default_standard`, which ships as `ecs`. The standard's default field map says how a rule's fields are renamed to it, by the rule's product ([dfe-schemas registries](https://github.com/hyperi-io/dfe-schemas/blob/main/docs/registries.md)). Another standard is a change of data, not of code.
+
+Where an event holds other words than the rule writes, the field map says which. Sysmon's `Initiated: 'true'` is read as `egress`, and a rule testing a value the map has no word for is rejected. This applies only where the field is read where the standard's map puts it, so a field kept elsewhere, or one nothing maps, is read as the rule writes it.
+
+A map also lists what its events never hold, such as a `DWORD` in `Details` under `ecs`. A rule looking for it, or testing that field with a regex, is rejected unless the source keeps the field elsewhere.
 
 The first of these that has the renamed field is read:
 
-1. What the source's `sigma` view maps itself, which is not renamed at all.
+1. What the source maps itself somewhere the standard's map doesn't put the field, which is not renamed at all: its `sigma` view's `custom_mappings`, then its own `sigma` field map, then the operator's `sigma/_default` map. That last one applies to every source, whatever its standard.
 2. The column or `_json` path the standard's field map gives.
 3. A column of that name, or of that name with its dots as underscores (`process_command_line`).
 4. The same path inside `_json`.
+
+A log source test reads its fields the same way, through the source's mapping of the Sigma name or the standard's.
 
 A source that keeps the product's own names, such as raw CloudTrail, takes `rule_standard: sigma`. Its rules read the fields as they are written.
 

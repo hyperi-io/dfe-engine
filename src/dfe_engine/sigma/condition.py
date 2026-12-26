@@ -178,6 +178,8 @@ def _parts(value: SigmaString) -> tuple[Part, ...]:
 
 def _pattern(value: SigmaRegularExpression) -> str:
     """Return the pattern with its flags, ``.`` not matching a line break unless asked."""
+    if value.regexp.contains_placeholder():
+        raise SigmaPlaceholderError(f"'{value.regexp}' holds a placeholder nothing has filled in")
     on = "".join(sorted(value.sigma_to_re_flag[flag] for flag in value.flags))
     off = "" if SigmaRegularExpressionFlag.DOTALL in value.flags else "-s"
     return f"(?{on}{off}){value.regexp}"
