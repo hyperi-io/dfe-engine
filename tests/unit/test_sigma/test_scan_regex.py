@@ -1,0 +1,106 @@
+#  Project:      dfe-engine
+#  File:         tests/unit/test_sigma/test_scan_regex.py
+#  Purpose:      The scan pattern of a regular expression never misses what match() finds
+#  Language:     Python
+#
+#  License:      BUSL-1.1
+#  Copyright:    (c) 2026 HYPERI PTY LIMITED
+"""Rewritten patterns and the originals, run on a real ClickHouse over awkward text."""
+
+import json
+import subprocess
+from random import Random
+
+import pytest
+import re2
+
+from dfe_engine.clickhouse.quoting import quote_literal
+from dfe_engine.sigma.scan_regex import scan_pattern
+from tests.support.clickhouse_local import clickhouse_local
+
+PIECES = [
+    *("a", "b", "k", "s", ".", r"\.", r"\\", " ", "-", "é", "]"),
+    *(r"\d", r"\D", r"\w", r"\W", r"\s", r"\S", r"\b", r"\t"),
+    *("[ab]", "[^a]", r"[^\s]", r"[\w.-]", "[a-k]", r"[^\\/]"),
+]
+REPEATS = ["", "", "", "", "*", "+", "?", "{2}", "{1,3}", "{2,}", "{1,64}", "{60,}", "+?"]
+TEXT = [
+    *("a", "b", "k", "s", "A", "K", "S", ".", "\\", "/", " ", "-", "]", "7", "é", "É"),
+    *("\t", "\n", "\r", "\x0b", "\x0c", "\0", "\u00a0", "\u212a", "\u017f", "\U0001f600", "\u2013"),
+]
+WRITTEN = [
+    r"a\Sb",
+    r"^\S+$",
+    r"(^a{4}$)|(^b{8}$)",
+    r"\bkeys\b",
+    r"^x[{1,20}]$",
+    r"(?:\.|\b){4}",
+    r"a.{0,5}(?:/c|/r).+b]::\(",
+    r"(k[l˪]m|s)(\\|\"|\s|$)",
+    r"\\[^\\]{1,256}$",
+]
+
+
+def _pattern(random: Random) -> str:
+    parts = [random.choice(PIECES) + random.choice(REPEATS) for _ in range(random.randint(1, 5))]
+    if random.random() < 0.3:
+        at = random.randrange(len(parts))
+        parts[at] = f"({parts[at]}|{random.choice(PIECES)}){random.choice(REPEATS)}"
+    body = "".join(parts)
+    head = random.choice(["(?-s)", "(?i-s)", "(?s)"])
+    return head + random.choice(["", "", "^"]) + body + random.choice(["", "", "$"])
+
+
+def _valid(pattern: str) -> bool:
+    try:
+        re2.compile(pattern)
+    except re2.error:
+        return False
+    return True
+
+
+def test_the_scan_finds_all_that_match_does():
+    random = Random(7)
+    made = [f"(?-s){p}" for p in WRITTEN] + [_pattern(random) for _ in range(600)]
+    scans = {p: scan for p in made if _valid(p) and (scan := scan_pattern(p))}
+    texts = ["".join(random.choices(TEXT, k=random.randint(1, 80))) for _ in range(400)]
+    texts += [f"a{odd}b" for odd in TEXT] + ["aaaa", "b" * 8, "x{", "x" * 70, "keys", "km "]
+    raw = "".join(f"\\x{byte:02x}" for byte in b"a\xffb \xc3 keys")
+    subjects = [*map(quote_literal, texts), f"'{raw}'"]
+    wanted = ", ".join(
+        f"arrayExists(x -> match(x, {quote_literal(p)}) AND NOT"
+        f" has(multiMatchAllIndices(x, [{quote_literal(scan)}, 'never']), 1), t)"
+        for p, scan in scans.items()
+    )
+    query = f"SELECT [{wanted}] FROM (SELECT materialize([{', '.join(subjects)}]) AS t)"
+    done = subprocess.run(
+        [*clickhouse_local(), "--format=JSONCompactEachRow"],
+        input=query,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr[:2000]
+    missed = [p for p, miss in zip(scans, json.loads(done.stdout)[0], strict=True) if miss]
+    assert missed == []
+    assert len(scans) > 300
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        ".*",
+        "a?",
+        r"\b",
+        "(?m)^a$",
+        r"\pL",
+        "[[:alpha:]]",
+        "(?i:a)",
+        "a{50}" * 11,
+        r"\x41",
+        "^x[{1,60}]$",
+    ],
+)
+def test_a_pattern_the_scan_cant_be_trusted_with_has_none(pattern):
+    assert scan_pattern(pattern) is None

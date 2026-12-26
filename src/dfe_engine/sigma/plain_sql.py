@@ -83,6 +83,11 @@ def write_condition(condition: Node, columns: Mapping[str | None, Column]) -> st
     return f"ifNull({_test(condition, column.text)}, 0)"
 
 
+def folds_ascii(value: str) -> bool:
+    """Return whether folding ASCII letters alone is enough to compare with *value*."""
+    return value.isascii() or not any(c.lower() != c.upper() for c in value if not c.isascii())
+
+
 def _folded(text: str, *, cased: bool, ascii_only: bool) -> str:
     if cased:
         return text
@@ -113,7 +118,7 @@ def _as_v6(address: IPv4Address | IPv6Address) -> str:
 
 def _text(node: Text, text: str) -> str:
     plain = [part for part in node.parts if isinstance(part, str)]
-    subject = _folded(text, cased=node.cased, ascii_only="".join(plain).isascii())
+    subject = _folded(text, cased=node.cased, ascii_only=folds_ascii("".join(plain)))
     if len(plain) == len(node.parts):
         operator, value = "=", "".join(plain)
     else:

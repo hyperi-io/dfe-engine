@@ -62,6 +62,10 @@ type Leaf = tuple[Any, bool]
 """One test of a rule, and whether the event should pass it."""
 
 
+type Query = tuple[Sequence[int], str]
+"""The rules a query answers, and SQL giving (rule counted from 1, _rule, _case) a hit."""
+
+
 @dataclass(frozen=True, slots=True)
 class Case:
     """One made event and pySigma's verdict on it.
@@ -300,17 +304,26 @@ def _load(judged: Sequence[Sequence[Case]], names: Sequence[str]) -> Iterator[st
     yield f"SELECT {_LOADED}, [toUInt32(count())] FROM events"
 
 
+def one_query_each(conditions: Sequence[str | None]) -> list[Query]:
+    """Return a query a rule from each rule's WHERE condition, None where none compiled."""
+    return [
+        ([r], f"SELECT 1 AS rule, _rule, _case FROM events WHERE _rule = {r} AND ({condition})")
+        for r, condition in enumerate(conditions)
+        if condition is not None
+    ]
+
+
 def score(
     judged: Sequence[Sequence[Case]],
-    conditions: Sequence[str | None],
+    queries: Sequence[Query],
     clickhouse: Sequence[str],
     store: Path,
 ) -> list[Score]:
-    """Run each rule's condition over its own cases and compare with the verdicts.
+    """Run the queries and compare what each rule finds in its own cases with the verdicts.
 
     Args:
         judged: The cases, one list a rule.
-        conditions: The compiled WHERE condition of each rule, None where none compiled.
+        queries: The compiled rules, a rule in at most one. They read the ``events`` view.
         clickhouse: The argv prefix that runs clickhouse-local.
         store: A folder for ClickHouse's files that no other run uses.
 
@@ -324,9 +337,8 @@ def score(
     script = [
         *_load(judged, names),
         *(
-            f"SELECT {r}, groupArray(_case) FROM events WHERE _rule = {r} AND ({condition})"
-            for r, condition in enumerate(conditions)
-            if condition is not None
+            f"SELECT {n}, groupArray((_rule, _case)) FROM ({sql}) WHERE {list(rules)}[rule] = _rule"
+            for n, (rules, sql) in enumerate(queries)
         ),
     ]
     done = subprocess.run(
@@ -337,13 +349,14 @@ def score(
         errors="replace",
         check=False,
     )
-    hits = {row[0]: set(row[1]) for row in map(json.loads, done.stdout.splitlines())}
-    if hits.pop(_LOADED, None) != {sum(map(len, judged))}:
+    answers = {row[0]: row[1] for row in map(json.loads, done.stdout.splitlines())}
+    if answers.pop(_LOADED, None) != [sum(map(len, judged))]:
         raise RuntimeError(f"clickhouse-local didn't load the events: {done.stderr[:2000]}")
-    return [
-        _compare(rule, hits.get(r), compiled=conditions[r] is not None)
-        for r, rule in enumerate(judged)
-    ]
+    compiled = {r for rules, _ in queries for r in rules}
+    hits: dict[int, set[int]] = {r: set() for n in answers for r in queries[n][0]}
+    for rule, case in itertools.chain.from_iterable(answers.values()):
+        hits[rule].add(case)
+    return [_compare(rule, hits.get(r), compiled=r in compiled) for r, rule in enumerate(judged)]
 
 
 def _compare(rule: Sequence[Case], hits: set[int] | None, *, compiled: bool) -> Score:

@@ -13,7 +13,7 @@ import pytest
 from sigma.rule import SigmaRule
 
 from tests.support.clickhouse_local import clickhouse_local
-from tests.support.sigma_proof import Case, cases, score
+from tests.support.sigma_proof import Case, cases, one_query_each, score
 
 RULE: dict[str, Any] = {
     "title": "RunDLL32 spawning Explorer",
@@ -54,7 +54,7 @@ def scored(tmp_path_factory):
     made = _made(RULE["detection"])
     scores = score(
         [made] * len(conditions),
-        list(conditions.values()),
+        one_query_each(list(conditions.values())),
         clickhouse_local(),
         tmp_path_factory.mktemp("proof") / "store",
     )

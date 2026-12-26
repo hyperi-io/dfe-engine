@@ -66,6 +66,8 @@ dependencies = [
     "certifi>=2026.11.20",
     "anyio>=4.16.0",
     "python-dotenv>=1.2.4",
+    "pysigma-backend-elasticsearch>=2.3.0,<3",
+    "pysigma-backend-splunk>=3.3.0,<4",
 ]
 
 [project.urls]

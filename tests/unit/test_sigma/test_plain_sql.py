@@ -15,10 +15,11 @@ from sigma.exceptions import SigmaError
 from sigma.rule import SigmaRule
 
 from dfe_engine.clickhouse.quoting import quote_identifier, quote_literal
+from dfe_engine.sigma.batch_sql import write_batches
 from dfe_engine.sigma.condition import AnyOf, Constant, Not, Text, bind, rule_condition
 from dfe_engine.sigma.plain_sql import Column, write_condition
 from tests.support.clickhouse_local import clickhouse_local
-from tests.support.sigma_proof import RAW, cases, score
+from tests.support.sigma_proof import RAW, cases, one_query_each, score
 
 SELECTIONS = {
     "plain": {"Command": "whoami"},
@@ -92,15 +93,35 @@ def scored(tmp_path_factory):
         for condition in ("selection", "other and not selection")
     }
     judged = [cases(rule) for rule in rules.values()]
-    conditions = [write_condition(rule_condition(rule), EveryField()) for rule in rules.values()]
-    store = tmp_path_factory.mktemp("plain") / "store"
-    return dict(zip(rules, score(judged, conditions, clickhouse_local(), store), strict=True))
+    trees = [rule_condition(rule) for rule in rules.values()]
+    done = write_batches(
+        {str(n): tree for n, tree in enumerate(trees)},
+        EveryField(),
+        events="events",
+        keep=("_rule", "_case"),
+        most_bytes=4 * 1024,
+    )
+    count = len(done.queries)
+    assert (count > 1, done.refused) == (True, {})
+    queries = {
+        "alone": one_query_each([write_condition(tree, EveryField()) for tree in trees]),
+        "in batches": [([int(key) for key in b.rules], b.sql) for b in done.queries],
+    }
+    store = tmp_path_factory.mktemp("plain")
+    return {
+        (form, *rule): result
+        for form, asked in queries.items()
+        for rule, result in zip(
+            rules, score(judged, asked, clickhouse_local(), store / form), strict=True
+        )
+    }
 
 
+@pytest.mark.parametrize("form", ["alone", "in batches"])
 @pytest.mark.parametrize("condition", ["selection", "other and not selection"])
 @pytest.mark.parametrize("name", SELECTIONS)
-def test_finds_what_the_matcher_finds(scored, name, condition):
-    result = scored[name, condition]
+def test_finds_what_the_matcher_finds(scored, form, name, condition):
+    result = scored[form, name, condition]
     assert (result.missed, result.false, result.error, result.exercised) == ([], [], None, True)
 
 
