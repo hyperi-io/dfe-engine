@@ -258,7 +258,7 @@ the `assumeNotNull(_json).path` idiom (as text or a declared type). Identifiers 
 are validated (`_safe_ident` / `_safe_type` / parens-balance) so a definition
 cannot inject into the DDL.
 
-There are no stock ECS to Sigma or CIM to Sigma maps yet, so every source maps its own fields.
+A source that lists `sigma` in its `views` has its columns resolved by the [field mapping layer](field-mapping.md) instead. dfe-schemas ships that layer's default Sigma map, `registries/field-maps/sigma/_default.yaml`. It maps the Sigma names of Windows, macOS, Zeek and Kubernetes events to ECS columns, taken from pySigma's ECS pipelines. A field with an ECS target that depends on the rule's logsource (`CommandLine`, `User`, `OriginalFileName`) isn't in it and needs a source map.
 
 ## API + RBAC
 
