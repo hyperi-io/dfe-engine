@@ -29,7 +29,6 @@ from dfe_engine.hunts.schedule import (
     learned_offsets,
     next_due,
     phase_offset,
-    restore_hash_offsets,
 )
 
 
@@ -111,44 +110,6 @@ def test_learned_offsets_keep_only_hunts_whose_interval_is_unchanged():
     }
     schedule = {"same": (600, 123), "changed": (600, 45), "gone": (600, 7)}
     assert learned_offsets(schedule, specs) == {"same": 123}
-
-
-class _ScheduleClient:
-    """A client answering read_schedule from a fixed table and recording inserts."""
-
-    def __init__(self, rows: list[tuple[str, int, int]]) -> None:
-        self._rows = rows
-        self.inserted: list[list] = []
-
-    def query(self, sql: str, **_kwargs):
-        # The insert settings probe reads system.settings, which holds no schedule rows.
-        rows = [(0,)] if "system.settings" in sql else [(h, i, o, 1) for h, i, o in self._rows]
-        return type("R", (), {"result_rows": rows})()
-
-    def insert(self, _table: str, rows: list[list], **_kwargs) -> None:
-        self.inserted.extend(rows)
-
-    def command(self, *_args, **_kwargs) -> None:
-        pass
-
-
-@pytest.mark.parametrize(
-    ("rows", "want_rewritten"),
-    [
-        pytest.param([], [], id="empty_table_stays_empty"),
-        pytest.param([("a", 600, phase_offset("a", 600))], [], id="hash_rows_untouched"),
-        pytest.param(
-            [("a", 600, phase_offset("a", 600) + 1), ("b", 600, phase_offset("b", 600))],
-            [["a", 600, phase_offset("a", 600), 1]],
-            id="only_the_learned_row_is_rewritten",
-        ),
-        pytest.param([("t", 0, 5)], [], id="a_tombstone_interval_is_skipped"),
-    ],
-)
-def test_restoring_the_hash_rewrites_only_rows_that_differ(rows, want_rewritten):
-    client = _ScheduleClient(rows)
-    assert restore_hash_offsets(client, "dfe") == len(want_rewritten)
-    assert client.inserted == want_rewritten
 
 
 def test_due_query_is_stable_sql_for_a_database():

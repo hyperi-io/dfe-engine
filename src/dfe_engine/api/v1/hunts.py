@@ -48,6 +48,7 @@ from dfe_engine.api.deps import (
     OptionalRuleReg,
     Settings,
     get_clickhouse_client,
+    get_interactive_clickhouse_client,
     held_tenant_ids,
     refuse_unheld_orgs,
     refuse_unknown_orgs,
@@ -85,7 +86,9 @@ from dfe_engine.hunts.run_status import (
     read_hunt_executions,
     read_run_status,
 )
-from dfe_engine.hunts.schedule import next_due, read_schedule
+from dfe_engine.hunts.schedule import next_due, phase_offset, read_schedule
+from dfe_engine.hunts.schedule_mode import ScheduleMode, stored_mode
+from dfe_engine.hunts.smoothing import load_flatness
 from dfe_engine.hunts.spec_loader import interval_seconds_for
 from dfe_engine.hunts.validator import HuntValidator, UnknownRuleError
 from dfe_engine.names import HuntName, InvalidNameError, validate_rule_name
@@ -663,13 +666,18 @@ def _enabled_flag(value: Any) -> bool:
     return value is None or value is True
 
 
-def _learned_offsets(settings: DFESettings) -> dict[str, tuple[int, int]]:
-    """The offsets ``hunt_schedule`` holds, read once per listing when smoothing is on.
+def current_schedule_mode(request: Request) -> ScheduleMode:
+    """How hunts are scheduled now, as committed to the deploy repo."""
+    return stored_mode(getattr(request.app.state, "gitcrud", None)).mode
+
+
+def _learned_offsets(settings: DFESettings, mode: ScheduleMode) -> dict[str, tuple[int, int]]:
+    """The offsets ``hunt_schedule`` holds, read once per listing while the leveller is on.
 
     Best-effort like the run state: an unreadable table leaves every next_due on
     its hash offset rather than failing the page.
     """
-    if not settings.hunts.smoothing.enabled:
+    if mode is not ScheduleMode.AUTO_LEVEL:
         return {}
     try:
         client, db = _data_database_client(settings)
@@ -677,6 +685,30 @@ def _learned_offsets(settings: DFESettings) -> dict[str, tuple[int, int]]:
     except Exception as exc:
         logger.warning("hunt schedule offsets unavailable", error=str(exc))
         return {}
+
+
+def schedule_flatness(settings: DFESettings, mode: ScheduleMode) -> tuple[float | None, int]:
+    """How flat the load is with the hunts fired as *mode* fires them, and the hunts costed.
+
+    Best-effort: (None, 0) where ClickHouse cannot answer.
+    """
+    fraction = settings.hunts.phase_spread_fraction
+    try:
+        client = get_interactive_clickhouse_client(settings)
+        db = settings.clickhouse.effective_data_database
+        published = read_schedule(client, db)
+        if mode is not ScheduleMode.AUTO_LEVEL:
+            published = {
+                hunt_id: (interval, phase_offset(hunt_id, interval, fraction))
+                for hunt_id, (interval, _) in published.items()
+                if interval > 0
+            }
+        return load_flatness(
+            client, db, published, settings=settings.hunts.smoothing, fraction=fraction
+        )
+    except Exception as exc:
+        logger.warning("hunt load flatness unavailable", error=str(exc))
+        return None, 0
 
 
 def _next_due(
@@ -812,6 +844,7 @@ def list_hunts(
     user: CurrentUser,
     settings: Settings,
     query: HuntsList,
+    request: Request,
     rule: str | None = Query(
         None,
         description="Only the hunts whose rules include this rule, by its exact name",
@@ -837,7 +870,7 @@ def list_hunts(
     now = int(time.time())
     status = _run_status_for(settings, [row["name"] for row in raw], now)
     fraction = settings.hunts.phase_spread_fraction
-    learned = _learned_offsets(settings)
+    learned = _learned_offsets(settings, current_schedule_mode(request))
     rules_dir = _rules_dir(settings, rules)
     summaries = [
         _hunt_row_to_summary(row, status.get(row["name"]), now, fraction, learned, rules_dir)

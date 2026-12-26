@@ -518,8 +518,8 @@ class ChCoordinator:
     def schedule_offsets(self) -> dict[str, tuple[int, int]]:
         """Every enabled hunt's ``(interval_seconds, phase_offset)`` from ``hunt_schedule``.
 
-        The offsets KEDA scales on, read by the runner when smoothing is on so both
-        fire a hunt at the same second.
+        The offsets KEDA scales on, read by the runner while the auto leveller is on so
+        both fire a hunt at the same second.
         """
         return read_schedule(self._ch, self._db)
 

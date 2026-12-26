@@ -29,7 +29,13 @@ from dfe_engine.gitcrud.commit_policy import (
     message_actor,
 )
 from dfe_engine.gitcrud.forge import ForgeError, PullRequest
-from dfe_engine.gitcrud.routing import MergedReview, ReviewRequiredError, route_write
+from dfe_engine.gitcrud.routing import (
+    MergedReview,
+    ReviewRequiredError,
+    WriteOutcome,
+    WritePosture,
+    route_write,
+)
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.governance import ActionDef, ActionStore, VarChange
 from tests.support.present import present
@@ -189,6 +195,23 @@ def test_prod_team_refused_without_forge(wired):
     with pytest.raises(ResourceNotFoundError):
         gc.get("helmvars", "receiver-default")
     assert _remote_main(bare) == main_before
+    assert _remote_refs(bare) == ["HEAD", "refs/heads/main"]
+
+
+def test_a_held_write_with_no_forge_that_changes_nothing_names_no_branch(wired):
+    gc, bare = wired
+    _set_helm(gc, 10)("")
+
+    outcome = WritePosture(environment="production", mode="team").route(
+        gc=gc,
+        cls_name="helmvars",
+        name="receiver-default",
+        actor="alice",
+        title="cfg(receiver-default): set",
+        write=_set_helm(gc, 10),
+    )
+
+    assert outcome == WriteOutcome(changed=False)
     assert _remote_refs(bare) == ["HEAD", "refs/heads/main"]
 
 

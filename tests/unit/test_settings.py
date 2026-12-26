@@ -829,7 +829,6 @@ class TestEnvOverrides:
                 "900",
                 900,
             ),
-            ("hunts.smoothing.enabled", "HUNTS_SMOOTHING_ENABLED", False, "true", True),
             ("hunts.smoothing.cycle_seconds", "HUNTS_SMOOTHING_CYCLE_SECONDS", 300.0, "60", 60.0),
             ("hunts.smoothing.bucket_seconds", "HUNTS_SMOOTHING_BUCKET_SECONDS", 30, "10", 10),
             ("hunts.smoothing.window_days", "HUNTS_SMOOTHING_WINDOW_DAYS", 7, "3", 3),

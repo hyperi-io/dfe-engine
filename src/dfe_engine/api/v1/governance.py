@@ -16,6 +16,12 @@ POST /api/v1/governance/admin/actions/validate  -> check a def + diff, no commit
 POST/PUT/DELETE /api/v1/governance/admin/actions[/{name}]   -> CRUD defs (governance:write)
 POST/DELETE     /api/v1/governance/admin/policies[/{name}]  -> CRUD policies (governance:write)
 
+GET /api/v1/governance/hunt-schedule            -> schedule mode + load flatness (hunt:read)
+PUT /api/v1/governance/hunt-schedule            -> choose the mode (governance:write)
+
+The hunt schedule pair reads and writes one engine-wide setting, so both take a platform
+role: a change moves every org's hunts.
+
 Operators get curated actions via `action:invoke:<name>`. Raw class CRUD stays with
 admins (governance:write). Everything commits to gitops via the engine.
 """
@@ -25,31 +31,57 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, Field
-from scalo.api import DryRun, ListParams, Page, ProblemError, paginate
+from scalo.api import (
+    DryRun,
+    ListParams,
+    Page,
+    PreconditionHeaders,
+    ProblemError,
+    etag_of,
+    paginate,
+)
+from scalo.logger import logger
 
 from dfe_engine.api.deps import (
     CurrentUser,
+    OptionalHuntConfigReg,
     Settings,
     check_action,
     is_action_allowed,
     live_role_config,
     require_action,
+    require_platform_action,
 )
 from dfe_engine.api.errors import ErrorCode, backend_failure
-from dfe_engine.api.review import apply_review_headers
+from dfe_engine.api.review import (
+    ReviewFields,
+    apply_review_headers,
+    review_audit_detail,
+)
 from dfe_engine.api.v1.backing_services import SCALE_DOWN_REFUSAL, guard_action_change
 from dfe_engine.api.v1.gitops import may_read_resource
 from dfe_engine.api.v1.helm import has_override
-from dfe_engine.api.v1.hunts import hunt_targets
+from dfe_engine.api.v1.hunts import hunt_targets, schedule_flatness
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.appmgmt import contract
 from dfe_engine.auth import AuthContext, AuthorizationError
 from dfe_engine.auth.audit import audit_permission_denied, audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud import GitCrud, ResourceNotFoundError
-from dfe_engine.gitcrud.commit_policy import CommitPolicyError, validate_name
+from dfe_engine.gitcrud.commit_policy import (
+    CommitContext,
+    CommitPolicyError,
+    build_message,
+    validate_name,
+)
 from dfe_engine.gitcrud.registry import UnknownResourceClassError
-from dfe_engine.gitcrud.routing import ReviewRequiredError, WriteOutcome, route_write
+from dfe_engine.gitcrud.routing import (
+    ReviewRequiredError,
+    WriteOutcome,
+    WritePosture,
+    route_write,
+)
+from dfe_engine.gitops.repo import GitopsRemoteError
 from dfe_engine.governance import (
     ActionDef,
     ActionForbiddenError,
@@ -62,7 +94,12 @@ from dfe_engine.governance import (
     ProtectedVarError,
 )
 from dfe_engine.governance.actions import HUNT_CLASS, Told
+from dfe_engine.hunts.deploy_repo import DeployRepoStore, PendingDoc
 from dfe_engine.hunts.rule_creation_service import service_from_settings
+from dfe_engine.hunts.schedule_mode import CLASS as SCHEDULE_CLASS
+from dfe_engine.hunts.schedule_mode import KEY as SCHEDULE_KEY
+from dfe_engine.hunts.schedule_mode import NAME as SCHEDULE_NAME
+from dfe_engine.hunts.schedule_mode import ScheduleMode, StoredMode, mode_of, stored_mode
 from dfe_engine.source.flow import stage_instance_ceiling
 
 router = APIRouter(prefix="/governance", tags=["Governed Ops: Actions"], dependencies=[WRITE_TURN])
@@ -695,3 +732,194 @@ def reconcile_ch_rbac_endpoint(
         # The dfe_meta tables not on the server, so the projection was left unwritten.
         "projection_missing": result.projection_missing,
     }
+
+
+class HuntScheduleState(ReviewFields):
+    """How hunts are scheduled, and how flat the load that makes is."""
+
+    mode: ScheduleMode = Field(
+        description=(
+            "simple: each hunt fires at a fixed point inside its interval. auto_level: a beta "
+            "that moves those points to spread the load"
+        )
+    )
+    mode_error: str | None = Field(
+        default=None,
+        description=(
+            "Why the stored settings file was not used, which makes the mode simple until a "
+            "PUT rewrites it. Null when it reads cleanly or there is none"
+        ),
+    )
+    pending_mode: ScheduleMode | None = Field(
+        default=None,
+        description=(
+            "The mode a change waiting for review would set, on review_branch. Null when "
+            "nothing is waiting"
+        ),
+    )
+    flatness: float | None = Field(
+        default=None,
+        description=(
+            "Peak over mean of the hunt load across one cycle of the intervals, 1.0 when flat. "
+            "Null on a PUT answer, when no hunt has a measured cost or ClickHouse cannot answer"
+        ),
+    )
+    costed_hunts: int = Field(default=0, description="Hunts whose measured cost flatness covers")
+    would_change: bool | None = Field(
+        default=None, description="On a dry run, whether the PUT would write. Null otherwise"
+    )
+
+
+class HuntScheduleRequest(BaseModel):
+    """Body for choosing how hunts are scheduled."""
+
+    mode: ScheduleMode
+
+
+def _pending_schedule(request: Request) -> PendingDoc | None:
+    """The newest review branch that changes the settings file, None when none does."""
+    gc = getattr(request.app.state, "gitcrud", None)
+    if gc is None:
+        return None
+    settings = request.app.state.settings
+    store = DeployRepoStore(gc, SCHEDULE_CLASS, environment=settings.env, mode=settings.gitops.mode)
+    wanted = store.branch_name_of(SCHEDULE_NAME)
+    try:
+        waiting = store.pending(
+            bound="read",
+            only=lambda branch: store.branch_resource(branch) == wanted,
+            holds=lambda name, _read: name == SCHEDULE_NAME,
+        )
+    except GitopsRemoteError as exc:
+        logger.warning("hunt schedule review branches unreadable", error=str(exc))
+        return None
+    return max(waiting, key=lambda doc: doc.committed_at, default=None)
+
+
+def _schedule_state(request: Request, stored: StoredMode) -> HuntScheduleState:
+    """*stored* and the change waiting on it, without the load figures."""
+    state = HuntScheduleState(mode=stored.mode, mode_error=stored.error)
+    waiting = _pending_schedule(request)
+    if waiting is not None:
+        state.pending_mode = mode_of(waiting.doc)
+        state.review_required = True
+        state.review_branch = waiting.branch
+    return state
+
+
+def _schedule_etag(mode: ScheduleMode) -> str:
+    """The entity-tag the schedule answers with, which follows the committed mode."""
+    return etag_of({"schedule_mode": mode.value})
+
+
+@router.get(
+    "/hunt-schedule",
+    response_model=HuntScheduleState,
+    dependencies=[Depends(require_platform_action(scopes_dict["hunt_read"]))],
+)
+def get_hunt_schedule(
+    user: CurrentUser, request: Request, response: Response, settings: Settings
+) -> HuntScheduleState:
+    """How hunts are scheduled and how flat the load is.
+
+    Each hunt's next run is ``next_due`` on the hunts list. Without a deploy repo the mode
+    is simple.
+    """
+    stored = stored_mode(getattr(request.app.state, "gitcrud", None))
+    state = _schedule_state(request, stored)
+    state.flatness, state.costed_hunts = schedule_flatness(settings, state.mode)
+    response.headers["ETag"] = _schedule_etag(state.mode)
+    return state
+
+
+@router.put(
+    "/hunt-schedule",
+    response_model=HuntScheduleState,
+    dependencies=[Depends(require_platform_action(scopes_dict["governance_write"]))],
+    responses={
+        412: {"description": "A precondition failed: the mode changed since it was read"},
+        428: {"description": "precondition_required: send If-Match"},
+        503: {"description": "not_configured: this engine has no deploy repo"},
+    },
+)
+def put_hunt_schedule(
+    body: HuntScheduleRequest,
+    user: CurrentUser,
+    request: Request,
+    response: Response,
+    settings: Settings,
+    hunts: OptionalHuntConfigReg,
+    preconditions: PreconditionHeaders,
+    dry_run: DryRun,
+) -> HuntScheduleState:
+    """Choose how every org's hunts are scheduled, as one audited commit.
+
+    The runner and next_due follow without a restart. A production+team write goes to a
+    review branch: ``mode`` then stays as it was, ``pending_mode`` names the change and the
+    ``X-DFE-Review-Required`` header is set. A broken settings file is written afresh.
+    ``If-Match`` takes the ETag of the GET. The answer carries no ``flatness``.
+    503 ``not_configured`` without a deploy repo.
+    """
+    gc = _gitcrud(request)
+    summary = f"hunt schedule mode {body.mode.value}"
+    message = build_message(
+        CommitContext(
+            ctype="rbac",
+            scope=SCHEDULE_NAME,
+            summary=summary,
+            actor=user.user_id,
+            role=scopes_dict["governance_write"],
+        )
+    )
+    posture = WritePosture.from_settings(settings, forge=getattr(request.app.state, "forge", None))
+
+    def _attempt() -> tuple[bool, WriteOutcome | None]:
+        with gc.reading():
+            stored = stored_mode(gc)
+            base = gc.head_revision()
+        preconditions.check(_schedule_etag(stored.mode))
+        # The stored file alone says whether this writes, whatever waits for review.
+        unchanged = stored.error is None and body.mode is stored.mode
+        if unchanged or dry_run:
+            return unchanged, None
+
+        def _write(branch: str):
+            target, value = (SCHEDULE_CLASS, SCHEDULE_NAME), body.mode.value
+            guard = (user.user_id, message, base, branch)
+            if stored.error:
+                return gc.put(*target, {SCHEDULE_KEY: value}, *guard)
+            return gc.set_key(*target, SCHEDULE_KEY, value, *guard)
+
+        return unchanged, posture.route(
+            gc=gc,
+            cls_name=SCHEDULE_CLASS,
+            name=SCHEDULE_NAME,
+            actor=user.user_id,
+            title=f"rbac({SCHEDULE_NAME}): {summary}",
+            write=_write,
+        )
+
+    unchanged, outcome = gc.retry_on_conflict(_attempt)
+    if outcome is not None:
+        if outcome.changed:
+            audit_resource_change(
+                user.user_id,
+                "governance",
+                "hunt-schedule",
+                "updated",
+                {"mode": body.mode.value} | (review_audit_detail(outcome) or {}),
+            )
+        apply_review_headers(response, outcome)
+        if not outcome.review_required and hunts is not None:
+            # A runner scaled to zero publishes nothing, so the engine moves the schedule KEDA reads.
+            hunts.republish()
+    state = _schedule_state(request, stored_mode(gc))
+    response.headers["ETag"] = _schedule_etag(state.mode)
+    if dry_run:
+        state.would_change = not unchanged
+    if outcome is not None and outcome.review_required:
+        state.pending_mode = body.mode
+        state.review_required = True
+        state.pr_url = outcome.pr_url
+        state.review_branch = outcome.branch
+    return state

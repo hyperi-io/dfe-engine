@@ -36255,6 +36255,258 @@
         }
       }
     },
+    "/api/v1/governance/hunt-schedule": {
+      "get": {
+        "tags": [
+          "Governed Ops: Actions"
+        ],
+        "summary": "Get Hunt Schedule",
+        "description": "How hunts are scheduled and how flat the load is.\n\nEach hunt's next run is ``next_due`` on the hunts list. Without a deploy repo the mode\nis simple.",
+        "operationId": "governance.hunt-schedule.get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HuntScheduleState"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "description": "The current entity-tag, for If-Match",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "governance",
+          "resource": "hunt-schedule",
+          "hierarchy": [
+            "governance",
+            "hunt-schedule"
+          ],
+          "verb": "get",
+          "read_only": true,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "hunt:read"
+        }
+      },
+      "put": {
+        "tags": [
+          "Governed Ops: Actions"
+        ],
+        "summary": "Put Hunt Schedule",
+        "description": "Choose how every org's hunts are scheduled, as one audited commit.\n\nThe runner and next_due follow without a restart. A production+team write goes to a\nreview branch: ``mode`` then stays as it was, ``pending_mode`` names the change and the\n``X-DFE-Review-Required`` header is set. A broken settings file is written afresh.\n``If-Match`` takes the ETag of the GET. The answer carries no ``flatness``.\n503 ``not_configured`` without a deploy repo.",
+        "operationId": "governance.hunt-schedule.apply",
+        "parameters": [
+          {
+            "name": "dry_run",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Validate and report the change without committing it",
+              "default": false,
+              "title": "Dry Run"
+            },
+            "description": "Validate and report the change without committing it"
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The current ETag: the write fails with 412 if it has changed",
+              "title": "If-Match"
+            },
+            "description": "The current ETag: the write fails with 412 if it has changed"
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`*` to create: the write fails with 412 if the resource exists",
+              "title": "If-None-Match"
+            },
+            "description": "`*` to create: the write fails with 412 if the resource exists"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HuntScheduleRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HuntScheduleState"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "A precondition failed: the mode changed since it was read",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "precondition_required: send If-Match",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "not_configured: this engine has no deploy repo",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "governance",
+          "resource": "hunt-schedule",
+          "hierarchy": [
+            "governance",
+            "hunt-schedule"
+          ],
+          "verb": "apply",
+          "read_only": false,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "governance:write"
+        }
+      }
+    },
     "/api/v1/gitops/auto-merge": {
       "get": {
         "tags": [
@@ -45868,6 +46120,116 @@
         ],
         "title": "HuntRunQueued",
         "description": "Response from queueing an ad-hoc hunt run."
+      },
+      "HuntScheduleRequest": {
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/ScheduleMode"
+          }
+        },
+        "type": "object",
+        "required": [
+          "mode"
+        ],
+        "title": "HuntScheduleRequest",
+        "description": "Body for choosing how hunts are scheduled."
+      },
+      "HuntScheduleState": {
+        "properties": {
+          "review_required": {
+            "type": "boolean",
+            "title": "Review Required",
+            "description": "True when production+team sent the write to a review branch: main is unchanged and the apps follow once the branch is merged",
+            "default": false
+          },
+          "pr_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pr Url",
+            "description": "The review PR, where a forge is configured to open one"
+          },
+          "review_branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review Branch",
+            "description": "The branch carrying the write, while it awaits review"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/ScheduleMode",
+            "description": "simple: each hunt fires at a fixed point inside its interval. auto_level: a beta that moves those points to spread the load"
+          },
+          "mode_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode Error",
+            "description": "Why the stored settings file was not used, which makes the mode simple until a PUT rewrites it. Null when it reads cleanly or there is none"
+          },
+          "pending_mode": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScheduleMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The mode a change waiting for review would set, on review_branch. Null when nothing is waiting"
+          },
+          "flatness": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Flatness",
+            "description": "Peak over mean of the hunt load across one cycle of the intervals, 1.0 when flat. Null on a PUT answer, when no hunt has a measured cost or ClickHouse cannot answer"
+          },
+          "costed_hunts": {
+            "type": "integer",
+            "title": "Costed Hunts",
+            "description": "Hunts whose measured cost flatness covers",
+            "default": 0
+          },
+          "would_change": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Would Change",
+            "description": "On a dry run, whether the PUT would write. Null otherwise"
+          }
+        },
+        "type": "object",
+        "required": [
+          "mode"
+        ],
+        "title": "HuntScheduleState",
+        "description": "How hunts are scheduled, and how flat the load that makes is."
       },
       "HuntSummary": {
         "properties": {
@@ -55906,6 +56268,15 @@
         ],
         "title": "ScalingResponse",
         "description": "An instance's scaling dials, or why it cannot be scaled."
+      },
+      "ScheduleMode": {
+        "type": "string",
+        "enum": [
+          "simple",
+          "auto_level"
+        ],
+        "title": "ScheduleMode",
+        "description": "How the hunt runner places each rate hunt inside its interval."
       },
       "SchemaColumn-Input": {
         "properties": {
