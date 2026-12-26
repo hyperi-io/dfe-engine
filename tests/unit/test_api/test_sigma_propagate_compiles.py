@@ -5,11 +5,10 @@
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
-"""POST /sigma/propagate writes a rule and hunt over ``<data db>.{source}_sigma``.
+"""POST /sigma/propagate writes a rule and hunt over ``<data db>.<source>``.
 
-The hunt runner reads a source as ``database.table``. A propagated rule that named
-the view with no database, over a source whose label carries ``-``, compiled to
-nothing, so every propagated hunt ran empty. No live ClickHouse.
+The hunt runner reads a source as ``database.table``. A rule that names no database,
+over a source with ``-`` in its name, compiles to nothing. No live ClickHouse.
 """
 
 import pytest
@@ -19,6 +18,7 @@ from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.hunts.schedule_publish import spec_sources
 from dfe_engine.hunts.spec_loader import load_specs
+from tests.support.meta_schemas import write_meta_schema
 
 pytestmark = pytest.mark.usefixtures("customer_orgs")
 
@@ -54,12 +54,13 @@ def _propagate(client, app, headers, tmp_path) -> None:
     )
     # A dev posture, so the catalogue and selection writes land on main, not a review branch.
     app.state.settings.env = "dev"
+    schema = write_meta_schema(schemas_dir=_registries["meta_schema"]._directory, name="windows")
     _registries["source"].save_source(
         {
             "source": "windows-audit",
             "enabled": True,
             "match": {"field": "tags.collector.type", "value": "windows-audit"},
-            "schema": {"engine": "MergeTree"},
+            "schema": {"meta_schema": schema, "engine": "MergeTree"},
             "views": [
                 {
                     "standard": "sigma",

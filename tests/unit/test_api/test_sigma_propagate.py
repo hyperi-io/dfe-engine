@@ -22,6 +22,7 @@ from dfe_engine.hunts.deploy_repo import DeployRepoStore
 from dfe_engine.hunts.hunt_config_registry import HuntConfigRegistry
 from dfe_engine.hunts.rule_registry import RuleRegistry
 from tests.support.held_callers import caller_in_group, define_role
+from tests.support.meta_schemas import write_meta_schema
 from tests.support.results_tables import INSERT_COLUMNS
 
 pytestmark = pytest.mark.usefixtures("customer_orgs")
@@ -46,12 +47,13 @@ def _wire_gitcrud(app, tmp_path):
 
 
 def _add_windows_source(name: str = "windows-audit") -> None:
+    schema = write_meta_schema(schemas_dir=_registries["meta_schema"]._directory, name="windows")
     _registries["source"].save_source(
         {
             "source": name,
             "enabled": True,
             "match": {"field": "tags.collector.type", "value": name},
-            "schema": {"engine": "MergeTree"},
+            "schema": {"meta_schema": schema, "engine": "MergeTree"},
             "views": [
                 {
                     "standard": "sigma",
