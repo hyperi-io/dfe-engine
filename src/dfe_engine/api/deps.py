@@ -153,12 +153,10 @@ def bootstrap_registries(
             config_directory=settings.services.config_yaml_dir
         )
 
-    if settings.fieldmap.fieldmaps_dir:
-        from dfe_engine.fieldmap.registry import FieldMapRegistry
+    # With no operator directory the shipped maps still load, read-only.
+    from dfe_engine.fieldmap.registry import FieldMapRegistry
 
-        _registries["fieldmap"] = FieldMapRegistry(
-            field_maps_directory=settings.fieldmap.fieldmaps_dir
-        )
+    _registries["fieldmap"] = FieldMapRegistry(field_maps_directory=settings.fieldmap.fieldmaps_dir)
 
     # The hunt runner reads hunts and rules off a git-sync of the deploy repo, so
     # with gitops on they are governed there rather than in a directory only the

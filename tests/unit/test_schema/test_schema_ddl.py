@@ -62,11 +62,6 @@ class TestQuotedIdentifiers:
         add = gen.generate_alter_add_column("dfe-alerts", column)
         assert add.startswith("ALTER TABLE `{db}`.`dfe-alerts` ")
 
-    def test_a_hyphenated_table_quotes_the_view_and_its_from(self, gen: DDLGenerator):
-        ddl = gen.generate_view("dfe-alerts", {"EventID": "event_id"}, "sigma")
-        assert "CREATE OR REPLACE VIEW `{db}`.`dfe-alerts_sigma`" in ddl
-        assert "FROM `{db}`.`dfe-alerts`;" in ddl
-
     def test_a_plain_name_is_quoted_too(self, gen: DDLGenerator):
         """One shape, no branch: the name that does not need quoting gets it anyway."""
         ddl = gen.generate_create_table("filebeat", _basic_columns())
@@ -254,7 +249,6 @@ class TestGenerateCreateTable:
             gen.generate_create_table("t", cols),
             gen.generate_alter_add_column("t", cols[0]),
             *gen.generate_alter_add_indexes("t", cols[3]),
-            gen.generate_view("t", {"user.name": "user_name"}, "ecs"),
         ]
         for statement in statements:
             assert "ON CLUSTER" not in statement, statement
@@ -846,80 +840,6 @@ class TestAlterTable:
         ddl = gen.generate_alter_add_column("filebeat", col)
         assert "ALTER TABLE `{db}`.`filebeat` ADD COLUMN IF NOT EXISTS" in ddl
         assert "`new_field` Nullable(String)" in ddl
-
-
-# -- Standard Views (generic) -----------------------------------------
-
-
-class TestGenerateView:
-    def test_generic_view_with_suffix(self, gen: DDLGenerator):
-        mappings = {"source.ip": "source_ip", "user.name": "user_name"}
-        ddl = gen.generate_view("syslog", mappings, "ecs")
-        assert "CREATE OR REPLACE VIEW `{db}`.`syslog_ecs` AS" in ddl
-        assert "`source_ip` AS `source.ip`" in ddl
-        assert "`user_name` AS `user.name`" in ddl
-        assert "FROM `{db}`.`syslog`" in ddl
-
-    def test_cim_suffix(self, gen: DDLGenerator):
-        ddl = gen.generate_view("t", {"src_ip": "source_ip"}, "cim")
-        assert "t_cim" in ddl
-
-    def test_sigma_via_generic(self, gen: DDLGenerator):
-        """generate_view with suffix='sigma' matches generate_sigma_view output."""
-        mappings = {"EventID": "event_id"}
-        via_generic = gen.generate_view("t", mappings, "sigma")
-        via_sigma = gen.generate_sigma_view("t", mappings)
-        assert via_generic == via_sigma
-
-    def test_unsafe_mapping_identifiers_rejected(self, gen: DDLGenerator):
-        """A backtick/control char in a mapping cannot splice SQL into the view.
-
-        custom_mappings are settable by a source_write user - the sink must
-        refuse identifiers that would break out of backtick quoting.
-        """
-        from dfe_engine.schema.schema_ddl import DDLGenerationError
-
-        hostile = [
-            {"User": "x` , (SELECT * FROM secrets) AS `y"},  # quote breakout
-            {"User`; DROP TABLE t; --": "user_name"},  # hostile standard field
-            {"User": "col name"},  # whitespace
-            {"User": ""},  # empty
-        ]
-        for mappings in hostile:
-            with pytest.raises(DDLGenerationError):
-                gen.generate_view("t", mappings, "sigma")
-
-
-# -- Sigma View ------------------------------------------------------
-
-
-class TestSigmaView:
-    def test_basic_sigma_view(self, gen: DDLGenerator):
-        mappings = {
-            "SourceIP": "source_ip",
-            "User": "user_name",
-            "EventID": "event_id",
-        }
-        ddl = gen.generate_sigma_view("windows-audit", mappings)
-        assert "CREATE OR REPLACE VIEW `{db}`.`windows-audit_sigma` AS" in ddl
-        assert "`event_id` AS `EventID`" in ddl
-        assert "`source_ip` AS `SourceIP`" in ddl
-        assert "`user_name` AS `User`" in ddl
-        assert "FROM `{db}`.`windows-audit`" in ddl
-
-    def test_sigma_view_includes_star(self, gen: DDLGenerator):
-        ddl = gen.generate_sigma_view("t", {"X": "x"})
-        assert "*" in ddl
-
-    def test_sigma_view_empty_mappings(self, gen: DDLGenerator):
-        ddl = gen.generate_sigma_view("t", {})
-        assert "SELECT\n    *" in ddl
-
-    def test_sigma_view_custom_db(self, gen: DDLGenerator):
-        cfg = DDLConfig(db="mydb")
-        ddl = gen.generate_sigma_view("t", {"X": "x"}, cfg)
-        assert "`mydb`.`t_sigma`" in ddl
-        assert "FROM `mydb`.`t`" in ddl
 
 
 # -- DDLConfig -------------------------------------------------------

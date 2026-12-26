@@ -15,10 +15,10 @@ Usage:
     column = merged.get("CommandLine", "CommandLine")
 """
 
-from collections.abc import Collection
 from typing import TYPE_CHECKING
 
 from dfe_engine.fieldmap.models import FieldMap
+from dfe_engine.source.models import FieldTarget, SourceView
 
 if TYPE_CHECKING:
     from dfe_engine.fieldmap.registry import FieldMapRegistry
@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 def resolve_field_map(
     default_map: FieldMap | None = None,
     source_map: FieldMap | None = None,
-) -> dict[str, str]:
+) -> dict[str, str | FieldTarget]:
     """Resolve a field map by merging default + source-specific maps.
 
     Priority: source_map > default_map.
@@ -40,7 +40,7 @@ def resolve_field_map(
     Returns:
         Merged dict of standard_field -> dfe_column_name.
     """
-    merged: dict[str, str] = {}
+    merged: dict[str, str | FieldTarget] = {}
 
     if default_map is not None:
         merged.update(default_map.mappings)
@@ -57,7 +57,7 @@ def resolve_registry_mappings(
     source_name: str | None = None,
     *,
     field_map: str | None = None,
-) -> dict[str, str]:
+) -> dict[str, str | FieldTarget]:
     """Resolve the two-tier registry mappings for a standard + source.
 
     Convenience over :func:`resolve_field_map`: loads the default and
@@ -106,27 +106,26 @@ def resolve_registry_mappings(
     return resolve_field_map(default_map, source_map)
 
 
-def split_by_columns(
-    mappings: dict[str, str],
-    columns: Collection[str],
-) -> tuple[dict[str, str], dict[str, str]]:
-    """Split *mappings* by whether each target column exists on the table.
+def view_mappings(
+    view: SourceView,
+    standard: str,
+    source_name: str,
+    registry: FieldMapRegistry | None,
+) -> dict[str, str | FieldTarget]:
+    """The mappings a source's view renders from.
 
-    ClickHouse refuses a whole view (code 47) when any one of its columns is
-    missing, and a default map names far more columns than any single table holds,
-    so a view is rendered from the usable part only.
+    The registry's two tiers are the base and the view's inline ``custom_mappings``
+    win per field. Without a registry only the inline ones apply.
 
-    Args:
-        mappings: Resolved standard_field -> column_name mappings.
-        columns: Column names the view's table carries.
+    ``standard`` is the view's own, or the deployment's default when it names none.
 
-    Returns:
-        ``(usable, dropped)``: the mappings whose target is in *columns*, and the rest.
+    Raises:
+        FieldMapError: The view's ``field_map`` pin names another standard.
     """
-    available = set(columns)
-    usable: dict[str, str] = {}
-    dropped: dict[str, str] = {}
-    for standard_field, column_name in mappings.items():
-        target = usable if column_name in available else dropped
-        target[standard_field] = column_name
-    return usable, dropped
+    mappings: dict[str, str | FieldTarget] = {}
+    if registry is not None:
+        mappings = resolve_registry_mappings(
+            registry, standard, source_name, field_map=view.field_map
+        )
+    mappings.update(view.custom_mappings)
+    return mappings

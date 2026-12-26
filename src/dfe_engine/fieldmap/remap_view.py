@@ -1,30 +1,27 @@
 #  Project:      dfe-engine
 #  File:         fieldmap/remap_view.py
-#  Purpose:      Standard-agnostic remap-view model + DDL (Sigma / ECS / CIM / ...)
+#  Purpose:      The one builder of naming-standard views over a source's table
 #  Language:     Python
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
-"""Standard-agnostic remap views over a source's landing table.
+"""Naming-standard views over a source's landing table.
 
-A remap view is a ClickHouse ``VIEW`` over ONE source's table that re-projects the
-source's PHYSICAL columns as the field names of a naming standard (Sigma, ECS,
-Splunk CIM, ... - the same pattern for every standard). The view is named
-``{table}_{standard}``.
+A view is a ClickHouse ``VIEW`` over ONE source's table that re-projects it as the
+field names of a naming standard (Sigma, ECS, Splunk CIM, OCSF, or one an operator
+adds). It is named ``{table}_{standard}``.
 
-Each column maps a standard ``field`` (the alias the view exposes) to EITHER a real
-table column (``source_column``) OR a dotted path inside the source's ``_json``
-column (``json_path``, extracted with the dynamic-subcolumn idiom
-``assumeNotNull(_json).`path```), read as text or as a declared ClickHouse type.
-One engine now serves every standard, so an ECS or CIM view gets the same
-json-path + cast capability Sigma had - the importer stays PHYSICAL and the
-standard naming is a read-time view (see the elastic importer + the ECS/CIM/Sigma
-default maps under dfe-schemas ``registries/field-maps/``).
+:func:`build_source_view_ddl` takes the resolved field map and the table's columns.
+A field reads its column when the table has it, else a dotted path inside ``_json``
+when the map gives one (``assumeNotNull(_json).`path```, as text or a declared
+type), else it is left out.
 """
 
 import re
+from collections.abc import Collection, Mapping
 
 from pydantic import BaseModel, Field, field_validator, model_validator
+from scalo.logger import logger
 
 from dfe_engine.clickhouse.function_guard import (
     CallNotPermittedError,
@@ -32,6 +29,7 @@ from dfe_engine.clickhouse.function_guard import (
 )
 from dfe_engine.clickhouse.quoting import quote_identifier, quote_literal
 from dfe_engine.schema.schema_ddl import unsafe_ident_reason
+from dfe_engine.source.models import STANDARD_NAME_PATTERN, FieldTarget
 from dfe_engine.source.type_registry import MAX_COLUMN_TEXT_LENGTH
 
 # Standard JSON column name across all schema profiles. The canonical constant
@@ -39,9 +37,6 @@ from dfe_engine.source.type_registry import MAX_COLUMN_TEXT_LENGTH
 # literal here (as in sampling/clickhouse_reader) to avoid a service-layer import
 # from the fieldmap package - keep the two in step if the column is ever renamed.
 JSON_COLUMN = "_json"
-
-# ``\Z``, not ``$``: ``$`` also matches before a trailing newline.
-_STANDARD_RE = re.compile(r"^[a-z][a-z0-9_]*\Z")
 
 # Declared types a JSON-derived column reads with ClickHouse's to<T>OrNull, bare or Nullable.
 _NUMERIC = r"U?Int(?:8|16|32|64|128|256)|Float32|Float64"
@@ -123,14 +118,9 @@ class RemapViewDefinition(BaseModel):
     @classmethod
     def _validate_standard(cls, v: str) -> str:
         v = v.lower()
-        if not _STANDARD_RE.match(v):
+        if not STANDARD_NAME_PATTERN.match(v):
             raise ValueError(f"standard {v!r} must match [a-z][a-z0-9_]*")
         return v
-
-    @property
-    def json_derived_columns(self) -> list[RemapColumn]:
-        """The subset of columns extracted from ``_json``."""
-        return [c for c in self.columns if c.is_json_derived]
 
 
 # -- DDL generation ------------------------------------------
@@ -259,3 +249,95 @@ def build_remap_view_ddl(
         f"SELECT\n    {body}\n"
         f"FROM {quoted_db}.{quoted_table};\n"
     )
+
+
+# -- One source's view ---------------------------------------
+
+
+def remap_columns(
+    mappings: Mapping[str, str | FieldTarget],
+    table_columns: Collection[str],
+    *,
+    view_name: str,
+    include_source_columns: bool = True,
+) -> list[RemapColumn]:
+    """The columns a view over a table holding *table_columns* can carry, by field name.
+
+    One column that is not on the table makes ClickHouse refuse the whole view, so a
+    field with neither its column nor a readable ``_json`` path is left out and
+    logged. A view alias that equals a table column hides that column, so a ``_json``
+    fallback named like one is left out too.
+
+    Args:
+        mappings: Resolved standard_field -> column name or field target.
+        table_columns: Column names on the view's table.
+        view_name: The view the mappings are for, named in the log lines.
+        include_source_columns: Whether the view also selects the table's columns.
+    """
+    available = set(table_columns)
+    columns: list[RemapColumn] = []
+    dropped: dict[str, str] = {}
+    for field, target in sorted(mappings.items()):
+        if isinstance(target, str):
+            column, json_path, ch_type = target, None, None
+        else:
+            column, json_path, ch_type = target.column, target.json_path, target.type
+        hides = include_source_columns and field in available
+        if column and column in available:
+            if hides and field != column:
+                logger.debug(f"View {view_name!r}: {field!r} hides the table's own column")
+            columns.append(RemapColumn(field=field, source_column=column, type=ch_type))
+        elif json_path and JSON_COLUMN in available and not hides:
+            columns.append(RemapColumn(field=field, json_path=json_path, type=ch_type))
+        else:
+            dropped[field] = column or f"{JSON_COLUMN}.{json_path}"
+    if dropped:
+        logger.debug(
+            f"View {view_name!r}: left out {len(dropped)} of {len(mappings)} fields the table "
+            f"can't answer: {dropped}"
+        )
+    if mappings and not columns:
+        logger.info(
+            f"View {view_name!r} not rendered: none of its {len(mappings)} fields "
+            "can be read from the table"
+        )
+    return columns
+
+
+def build_source_view_ddl(
+    standard: str,
+    table_name: str,
+    mappings: Mapping[str, str | FieldTarget],
+    table_columns: Collection[str],
+    *,
+    db: str = "{db}",
+    include_source_columns: bool = True,
+) -> str | None:
+    """The ``{table}_{standard}`` view DDL, or None when no field can be read.
+
+    Args:
+        standard: The naming standard.
+        table_name: The source's table.
+        mappings: Resolved standard_field -> column name or field target.
+        table_columns: Column names on the table.
+        db: Target database, or the ``{db}`` placeholder the deployer substitutes.
+        include_source_columns: Also select the table's own columns.
+
+    Raises:
+        RemapViewError: An identifier, json_path or declared type fails validation.
+    """
+    columns = remap_columns(
+        mappings,
+        table_columns,
+        view_name=f"{table_name}_{standard}",
+        include_source_columns=include_source_columns,
+    )
+    if not columns:
+        return None
+    definition = RemapViewDefinition(
+        standard=standard,
+        source_name=table_name,
+        columns=columns,
+        include_source_columns=include_source_columns,
+    )
+    return build_remap_view_ddl(definition, db=db)
