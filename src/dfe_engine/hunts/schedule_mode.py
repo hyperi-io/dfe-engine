@@ -45,8 +45,8 @@ class StoredMode:
     error: str | None = None
 
 
-_reported: str | None = None
-"""The fault last logged, so each is logged once however often the file is read."""
+_last = StoredMode()
+"""The settings last read: each fault is logged once, and a checkout that has gone keeps them."""
 
 
 def mode_of(doc: object) -> ScheduleMode:
@@ -72,7 +72,7 @@ def read_settings(root: Path) -> StoredMode:
     A missing file is the simple schedule. A file that can't be read, holds no mapping
     or names no known mode is the simple schedule too, logged as an error.
     """
-    global _reported
+    global _last
     stored = default_registry().get(CLASS)
     name = f"{stored.directory}/{NAME}{stored.suffix}"
     found, cause = StoredMode(), None
@@ -86,16 +86,17 @@ def read_settings(root: Path) -> StoredMode:
         fault = _fault(doc)
         found = StoredMode(mode_of(doc), None if fault is None else f"{name} {fault}")
     except FileNotFoundError:
-        pass
+        if not root.is_dir():  # a checkout swapped away is not a missing file
+            return _last
     except Exception as exc:  # OSError, a decode error, or ruamel's parser errors
         found, cause = StoredMode(error=f"{name} can't be read as YAML"), str(exc)
-    if found.error and found.error != _reported:
+    if found.error and found.error != _last.error:
         logger.error(
             "hunt schedule settings file not used; hunts run on the simple schedule",
             reason=found.error,
             cause=cause,
         )
-    _reported = found.error
+    _last = found
     return found
 
 

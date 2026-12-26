@@ -776,8 +776,8 @@ class HuntScheduleRequest(BaseModel):
     mode: ScheduleMode
 
 
-def _pending_schedule(request: Request, current: ScheduleMode) -> PendingDoc | None:
-    """The newest review branch that would change the mode, None when there is none to show."""
+def _pending_schedule(request: Request) -> PendingDoc | None:
+    """The newest review branch that changes the settings file, None when none does."""
     gc = getattr(request.app.state, "gitcrud", None)
     if gc is None:
         return None
@@ -793,14 +793,13 @@ def _pending_schedule(request: Request, current: ScheduleMode) -> PendingDoc | N
     except GitopsRemoteError as exc:
         logger.warning("hunt schedule review branches unreadable", error=str(exc))
         return None
-    changing = [doc for doc in waiting if mode_of(doc.doc) not in (mode_of(doc.base), current)]
-    return max(changing, key=lambda doc: doc.committed_at, default=None)
+    return max(waiting, key=lambda doc: doc.committed_at, default=None)
 
 
 def _schedule_state(request: Request, stored: StoredMode) -> HuntScheduleState:
     """*stored* and the change waiting on it, without the load figures."""
     state = HuntScheduleState(mode=stored.mode, mode_error=stored.error)
-    waiting = _pending_schedule(request, stored.mode)
+    waiting = _pending_schedule(request)
     if waiting is not None:
         state.pending_mode = mode_of(waiting.doc)
         state.review_required = True
@@ -879,13 +878,10 @@ def put_hunt_schedule(
             stored = stored_mode(gc)
             base = gc.head_revision()
         preconditions.check(_schedule_etag(stored.mode))
-        already = (
-            stored.error is None
-            and body.mode is stored.mode
-            and _pending_schedule(request, stored.mode) is None
-        )
-        if already or dry_run:
-            return already, None
+        # The stored file alone says whether this writes, whatever waits for review.
+        unchanged = stored.error is None and body.mode is stored.mode
+        if unchanged or dry_run:
+            return unchanged, None
 
         def _write(branch: str):
             target, value = (SCHEDULE_CLASS, SCHEDULE_NAME), body.mode.value
@@ -894,7 +890,7 @@ def put_hunt_schedule(
                 return gc.put(*target, {SCHEDULE_KEY: value}, *guard)
             return gc.set_key(*target, SCHEDULE_KEY, value, *guard)
 
-        return already, posture.route(
+        return unchanged, posture.route(
             gc=gc,
             cls_name=SCHEDULE_CLASS,
             name=SCHEDULE_NAME,
@@ -903,7 +899,7 @@ def put_hunt_schedule(
             write=_write,
         )
 
-    already, outcome = gc.retry_on_conflict(_attempt)
+    unchanged, outcome = gc.retry_on_conflict(_attempt)
     if outcome is not None:
         if outcome.changed:
             audit_resource_change(
@@ -920,7 +916,7 @@ def put_hunt_schedule(
     state = _schedule_state(request, stored_mode(gc))
     response.headers["ETag"] = _schedule_etag(state.mode)
     if dry_run:
-        state.would_change = not already
+        state.would_change = not unchanged
     if outcome is not None and outcome.review_required:
         state.pending_mode = body.mode
         state.review_required = True

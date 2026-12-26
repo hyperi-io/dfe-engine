@@ -21,6 +21,7 @@ import pytest
 
 from dfe_engine.hunts import schedule_publish
 from dfe_engine.hunts.hunt_config_registry import HuntConfigNotFoundError, HuntConfigRegistry
+from dfe_engine.hunts.schedule_mode import ScheduleMode
 from dfe_engine.hunts.schedule_publish import StoredHuntSchedule
 from dfe_engine.settings import ClickHouseSettings, DFESettings, HuntsSettings
 from dfe_engine.yaml_utils import yaml_dump_string
@@ -210,7 +211,8 @@ def test_the_tree_is_held_for_the_hunt_files_and_never_for_clickhouse(tmp_path, 
         held["columns"].append(tree.locked())
         return {"_json"}
 
-    def write(_client, _db, specs, _settings, **_mode):
+    def write(_client, _db, specs, _settings, *, mode):
+        assert mode is ScheduleMode.SIMPLE
         held["write"].append(tree.locked())
         published.update(specs)
 
@@ -239,7 +241,7 @@ def test_an_outage_is_logged_when_it_starts_and_when_it_ends(tmp_path, monkeypat
 
     schedule = StoredHuntSchedule(DFESettings(env="test"), client=Client, rules_dir=tmp_path)
     monkeypatch.setattr(
-        "dfe_engine.hunts.schedule_publish.publish_hunt_schedule", lambda *_a, **_kw: 0
+        "dfe_engine.hunts.schedule_publish.publish_hunt_schedule", lambda *_a, mode: 0
     )
     for _ in range(3):
         schedule._run(hunts)

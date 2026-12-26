@@ -12,7 +12,9 @@ from dulwich.objects import Commit
 from dulwich.refs import local_branch_name
 from dulwich.repo import Repo
 
+from dfe_engine.api import deps
 from dfe_engine.gitcrud.forge import ForgeError
+from dfe_engine.hunts import schedule_publish
 from tests.support.accounts import session_token
 from tests.support.org_groups import seed_org_group
 from tests.unit.test_api.test_auto_merge_api import (
@@ -262,3 +264,74 @@ def test_a_dry_run_says_whether_the_put_would_write_and_writes_nothing(
     assert (other["mode"], other["would_change"]) == ("simple", True)
     assert (same["mode"], same["would_change"]) == ("simple", False)
     assert gc.list("gov_settings") == []
+
+
+def test_a_waiting_review_is_shown_and_a_put_of_the_stored_mode_writes_nothing(
+    client, app, admin_headers, tmp_path
+):
+    _gc, bare = _wire_gitcrud_remote(app, tmp_path, None)
+    held = _choose(client, admin_headers, "auto_level").json()
+    with Repo(str(bare)) as repo:
+        refs = sorted(repo.get_refs())
+
+    dry = _choose(client, admin_headers, "simple", dry_run="true").json()
+    real = _choose(client, admin_headers, "simple")
+
+    assert dry["would_change"] is False
+    assert "X-DFE-Review-Required" not in real.headers
+    assert real.json()["review_branch"] == held["review_branch"]
+    assert real.json()["pending_mode"] == "auto_level"
+    with Repo(str(bare)) as repo:
+        assert sorted(repo.get_refs()) == refs
+
+
+def test_a_held_repair_of_a_bad_file_shows_as_waiting(client, app, admin_headers, tmp_path):
+    gc, _bare = _wire_gitcrud_remote(app, tmp_path, None)
+    gc.repo.publish({"governance/settings/hunts.yaml": "schedule_mode: sideways\n"}, "a hand edit")
+
+    held = _choose(client, admin_headers, "simple").json()
+    seen = client.get(URL, headers=admin_headers).json()
+
+    assert seen["mode_error"] is not None
+    assert (seen["pending_mode"], seen["review_branch"]) == ("simple", held["review_branch"])
+
+
+@pytest.mark.parametrize(
+    ("posture", "hunts_folder", "want"),
+    [
+        pytest.param("direct", True, ["auto_level"], id="direct_once_in_the_new_mode"),
+        pytest.param("held", True, [], id="held_publishes_nothing"),
+        pytest.param("direct", False, [], id="no_hunts_folder_publishes_nothing"),
+    ],
+)
+def test_a_put_publishes_the_schedule_only_where_the_runner_would_read_it(
+    client, app, admin_headers, tmp_path, monkeypatch, posture, hunts_folder, want
+):
+    if posture == "direct":
+        gc, forge = _solo(app, tmp_path), None
+    else:
+        forge = _RecordingForge()
+        gc, _bare = _wire_gitcrud_remote(app, tmp_path, forge)
+    if hunts_folder:
+        gc.repo.publish({"config/hunts/.keep": ""}, "a hunts folder")
+
+    class _ClickHouse:
+        def query(self, _sql):
+            pass
+
+    published: list[str] = []
+
+    def _publish(_client, _db, _specs, _settings, *, mode):
+        published.append(mode.value)
+        return 0
+
+    monkeypatch.setattr(schedule_publish, "publish_hunt_schedule", _publish)
+    monkeypatch.setattr(deps, "get_interactive_clickhouse_client", lambda _settings: _ClickHouse())
+    # The engine's own wiring, which is what gives each publish the stored mode.
+    deps.bootstrap_registries(app.state.settings, gitcrud=gc, forge=forge)
+
+    put = _choose(client, admin_headers, "auto_level")
+    deps._registries["hunt_schedule"].close()
+
+    assert put.status_code == 200, put.text
+    assert published == want

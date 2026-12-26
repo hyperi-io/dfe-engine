@@ -185,18 +185,16 @@ class _SchedulePublisher:
     A runner that cannot publish still runs its hunts, so a refused connection, a
     refused user or a server out of capacity leaves the publish owed and ``retry``
     tries it again on each tick until it gets through. Any other failure ends the
-    process, as it does at the connect.
+    process, as it does at the connect, unless a change of mode asked for the publish.
 
     Args:
         ch: the raw ClickHouse client.
         db: the data database holding the schedule.
         settings: the engine settings, for the offset fraction.
-        mode: the schedule mode now, which says whether learned offsets are kept.
+        mode: the schedule mode at start, which says whether learned offsets are kept.
     """
 
-    def __init__(
-        self, ch: Any, db: str, settings: DFESettings, mode: Callable[[], ScheduleMode]
-    ) -> None:
+    def __init__(self, ch: Any, db: str, settings: DFESettings, mode: ScheduleMode) -> None:
         self._ch = ch
         self._db = db
         self._settings = settings
@@ -204,32 +202,35 @@ class _SchedulePublisher:
         self._specs: Mapping[str, HuntSpec] | None = None
         self._owed: Mapping[str, HuntSpec] | None = None
         self._down = False
+        self._fatal = True
 
     def publish(self, specs: Mapping[str, HuntSpec]) -> None:
         """Publish *specs*, replacing any publish still owed."""
         self._specs = specs
-        self._owed = specs
+        self._owed, self._fatal = specs, True
         self.retry()
 
-    def republish(self) -> None:
-        """Publish the last specs again, as after a change of schedule mode."""
+    def republish(self, mode: ScheduleMode) -> None:
+        """Publish the last specs under *mode*. Any failure is owed, as the fires come first."""
+        self._mode = mode
         if self._specs is not None:
-            self.publish(self._specs)
+            self._owed, self._fatal = self._specs, False
+            self.retry()
 
     def retry(self) -> None:
         """Publish what is owed, if anything is, leaving it owed while ClickHouse cannot answer."""
         if self._owed is None:
             return
         try:
-            publish_hunt_schedule(self._ch, self._db, self._owed, self._settings, mode=self._mode())
+            publish_hunt_schedule(self._ch, self._db, self._owed, self._settings, mode=self._mode)
         except Exception as exc:
             reason = unavailable_reason(exc)
-            if reason is None:
+            if reason is None and self._fatal:
                 raise
             if not self._down:
                 logger.warning(
                     "hunt_schedule not published, retrying on each tick",
-                    reason=reason,
+                    reason=reason or "error",
                     error=str(exc),
                 )
             self._down = True
@@ -297,7 +298,7 @@ class _Leveller:
                 )
             else:
                 logger.info("hunts run on the simple schedule", mode=mode.value)
-            self._publisher.republish()
+            self._publisher.republish(mode)
         return self._smoother if levelling else None
 
 
@@ -351,7 +352,7 @@ def run(
     # Outlives each rebuild below, so a reload does not restart a failing hunt's back-off.
     failures = HuntFailures.from_settings(settings.hunts)
     mode = checkout_mode(hunt_dir)
-    publisher = _SchedulePublisher(ch, db, settings, mode)
+    publisher = _SchedulePublisher(ch, db, settings, mode())
     # Outlives each rebuild too, so a reload does not reset the cycle clock or the lease.
     leveller = _Leveller(
         mode,
@@ -362,7 +363,6 @@ def run(
             settings=settings.hunts.smoothing,
             fraction=settings.hunts.phase_spread_fraction,
             metrics=obs,
-            levelling=lambda: mode() is ScheduleMode.AUTO_LEVEL,
         ),
         publisher,
         obs,

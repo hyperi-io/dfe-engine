@@ -24,7 +24,7 @@ memory, so an operator can see the model and the server agree.
 """
 
 import socket
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -243,7 +243,6 @@ class PhaseSmoother:
             bound a learned offset keeps to.
         metrics: The runner's instrument set.
         holder: The lease holder name, the pod's hostname by default.
-        levelling: Whether the leveller is still chosen, asked before a move is written.
     """
 
     def __init__(
@@ -256,9 +255,7 @@ class PhaseSmoother:
         fraction: float,
         metrics: HuntRunnerMetrics | None = None,
         holder: str | None = None,
-        levelling: Callable[[], bool] = lambda: True,
     ) -> None:
-        self._levelling = levelling
         self._ch = ch
         self._db = database
         self._settings = settings
@@ -454,8 +451,7 @@ class PhaseSmoother:
             now=now,
             cooldown_seconds=self.cooldown_seconds,
         )
-        # The mode can change during a cycle, and a move written then would stand under simple.
-        if move is None or not self._levelling():
+        if move is None:
             return None
         write_offsets(
             self._ch,

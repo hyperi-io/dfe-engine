@@ -313,7 +313,7 @@ def test_the_leveller_follows_the_mode_file_and_moves_the_schedule_back(tmp_path
     monkeypatch.setattr(cli, "publish_hunt_schedule", _publish_recorder(published := []))
     hunts = _checkout(tmp_path, None)
     mode = checkout_mode(hunts)
-    publisher = cli._SchedulePublisher("ch", "dfe", _settings(hunts), mode)
+    publisher = cli._SchedulePublisher("ch", "dfe", _settings(hunts), mode())
     smoother = object()
     metrics = _Metrics()
     leveller = cli._Leveller(mode, smoother, publisher, metrics)  # ty: ignore[invalid-argument-type]  # stand-ins carrying only the calls this path makes
@@ -334,6 +334,51 @@ def test_the_leveller_follows_the_mode_file_and_moves_the_schedule_back(tmp_path
         ScheduleMode.AUTO_LEVEL,
         ScheduleMode.SIMPLE,
     ]
+
+
+def test_a_checkout_that_has_gone_keeps_the_mode_last_read(tmp_path):
+    mode = checkout_mode(_checkout(tmp_path / "checkout", "auto_level"))
+    assert mode() is ScheduleMode.AUTO_LEVEL
+
+    (tmp_path / "checkout").rename(tmp_path / "swapped")
+
+    assert mode() is ScheduleMode.AUTO_LEVEL
+
+
+def test_a_switch_publishes_the_mode_the_leveller_acts_on(monkeypatch):
+    """One read a tick: a second would see the next value and publish another mode."""
+    monkeypatch.setattr(cli, "publish_hunt_schedule", _publish_recorder(published := []))
+    modes = iter([ScheduleMode.SIMPLE, ScheduleMode.AUTO_LEVEL])
+    publisher = cli._SchedulePublisher("ch", "dfe", _settings(), ScheduleMode.AUTO_LEVEL)
+    publisher.publish({})
+    smoother = object()
+    leveller = cli._Leveller(lambda: next(modes), smoother, publisher, _Metrics())  # ty: ignore[invalid-argument-type]  # stand-ins carrying only the calls this path makes
+
+    assert leveller() is None
+    assert leveller() is smoother
+    assert published == [ScheduleMode.AUTO_LEVEL, ScheduleMode.SIMPLE, ScheduleMode.AUTO_LEVEL]
+
+
+def test_a_switch_publish_that_fails_for_any_reason_is_owed_not_fatal(monkeypatch):
+    spec = HuntSpec(hunt_id="h", interval_seconds=600, queries=["SELECT 1"])
+    modes: list[ScheduleMode] = []
+    answers: list[Exception | None] = [None, ValueError("table is read only"), None]
+
+    def _publish(_ch, _db, specs, _settings, *, mode) -> int:
+        modes.append(mode)
+        answer = answers.pop(0)
+        if answer is not None:
+            raise answer
+        return len(specs)
+
+    monkeypatch.setattr(cli, "publish_hunt_schedule", _publish)
+    publisher = cli._SchedulePublisher("ch", "dfe", _settings(), ScheduleMode.SIMPLE)
+    publisher.publish({"h": spec})
+
+    publisher.republish(ScheduleMode.AUTO_LEVEL)
+    publisher.retry()
+
+    assert modes == [ScheduleMode.SIMPLE, ScheduleMode.AUTO_LEVEL, ScheduleMode.AUTO_LEVEL]
 
 
 def _publish_recorder(published: list):
@@ -375,8 +420,8 @@ def run_events(monkeypatch) -> list[str]:
     events: list[str] = []
 
     class _Runner:
-        def __init__(self, *_args, **_kwargs) -> None:
-            pass
+        def __init__(self, *_args, leveller, **_kwargs) -> None:
+            assert isinstance(leveller, cli._Leveller)
 
         def tick(self, _now: int) -> int:
             events.append("tick")
@@ -459,7 +504,8 @@ def test_a_publish_clickhouse_cannot_answer_is_owed_and_lands_on_a_later_tick(mo
     attempts: list[Mapping[str, HuntSpec]] = []
     answers: list[Exception | None] = [ConnectionError("connection refused")] * 2 + [None]
 
-    def _publish(_ch, _db, specs, _settings, **_mode) -> int:
+    def _publish(_ch, _db, specs, _settings, *, mode) -> int:
+        assert mode is ScheduleMode.SIMPLE
         attempts.append(specs)
         answer = answers.pop(0)
         if answer is not None:
@@ -467,7 +513,7 @@ def test_a_publish_clickhouse_cannot_answer_is_owed_and_lands_on_a_later_tick(mo
         return len(specs)
 
     monkeypatch.setattr(cli, "publish_hunt_schedule", _publish)
-    publisher = cli._SchedulePublisher("ch", "dfe", _settings(), lambda: ScheduleMode.SIMPLE)
+    publisher = cli._SchedulePublisher("ch", "dfe", _settings(), ScheduleMode.SIMPLE)
 
     publisher.publish({"h": spec})
     publisher.retry()
@@ -482,14 +528,15 @@ def test_a_newer_publish_replaces_the_one_still_owed(monkeypatch):
     second = {"b": HuntSpec(hunt_id="b", interval_seconds=600, queries=["SELECT 1"])}
     published: list[Mapping[str, HuntSpec]] = []
 
-    def _publish(_ch, _db, specs, _settings, **_mode) -> int:
+    def _publish(_ch, _db, specs, _settings, *, mode) -> int:
+        assert mode is ScheduleMode.SIMPLE
         published.append(specs)
         if len(published) == 1:
             raise ConnectionError("connection refused")
         return len(specs)
 
     monkeypatch.setattr(cli, "publish_hunt_schedule", _publish)
-    publisher = cli._SchedulePublisher("ch", "dfe", _settings(), lambda: ScheduleMode.SIMPLE)
+    publisher = cli._SchedulePublisher("ch", "dfe", _settings(), ScheduleMode.SIMPLE)
 
     publisher.publish(first)
     publisher.publish(second)
@@ -502,7 +549,7 @@ def test_a_publish_failure_that_is_no_outage_stops_the_runner():
         def query(self, *_args, **_kwargs):
             raise ValueError("not a ClickHouse outage")
 
-    publisher = cli._SchedulePublisher(_Broken(), "dfe", _settings(), lambda: ScheduleMode.SIMPLE)
+    publisher = cli._SchedulePublisher(_Broken(), "dfe", _settings(), ScheduleMode.SIMPLE)
 
     with pytest.raises(ValueError, match="not a ClickHouse outage"):
         publisher.publish({})

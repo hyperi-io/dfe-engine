@@ -195,7 +195,8 @@ class HuntConfigRegistry:
 
     def republish(self) -> None:
         """Report the hunts to ``on_change`` again, as after a change that moves when they fire."""
-        self._changed(None)
+        if self.directory.is_dir():  # with no hunts folder there is no offset to move
+            self._changed(None)
 
     def _require_store(self) -> DirectoryConfigStore:
         """Narrow the Optional store once: the directory backend always builds one."""

@@ -74,7 +74,7 @@ def _settings(**overrides) -> HuntSmoothingSettings:
     return HuntSmoothingSettings(**base)
 
 
-def _smoother(ch, db, *, holder: str, levelling=lambda: True, **overrides) -> PhaseSmoother:
+def _smoother(ch, db, *, holder: str, **overrides) -> PhaseSmoother:
     return PhaseSmoother(
         ch,
         db,
@@ -82,7 +82,6 @@ def _smoother(ch, db, *, holder: str, levelling=lambda: True, **overrides) -> Ph
         settings=_settings(**overrides),
         fraction=0.8,
         holder=holder,
-        levelling=levelling,
     )
 
 
@@ -179,9 +178,8 @@ def test_real_fires_leave_archive_rows_the_cost_model_groups_per_fire(ch_client,
     assert wait >= 0.0
 
 
-@pytest.mark.parametrize("chosen", [True, False], ids=["chosen", "switched_off_mid_cycle"])
 def test_a_cycle_moves_one_colliding_hunt_and_leaves_a_hunt_with_no_cost_alone(
-    ch_client, smoothing_db, chosen
+    ch_client, smoothing_db
 ):
     db = smoothing_db
     tag = uuid.uuid4().hex[:6]
@@ -205,13 +203,8 @@ def test_a_cycle_moves_one_colliding_hunt_and_leaves_a_hunt_with_no_cost_alone(
     ch_client.command("SYSTEM FLUSH LOGS")
 
     before = read_schedule_rows(ch_client, db)
-    smoother = _smoother(ch_client, db, holder="one", levelling=lambda: chosen)
-    move = smoother.cycle(1_800_000_000, specs)
+    move = _smoother(ch_client, db, holder="one").cycle(1_800_000_000, specs)
 
-    if not chosen:
-        assert move is None
-        assert read_schedule_rows(ch_client, db) == before
-        return
     assert move is not None
     assert move.hunt_id in {a, b}
     assert move.old_offset == 60

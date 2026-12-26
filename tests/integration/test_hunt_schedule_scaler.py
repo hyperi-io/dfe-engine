@@ -134,9 +134,7 @@ def test_a_running_runner_keeps_the_schedule_current_for_keda(ch_client, dfe_db,
     hunt_dir = tmp_path / "hunts"
     hunt_dir.mkdir()
 
-    publisher = runner_cli._SchedulePublisher(
-        ch_client, dfe_db, settings, lambda: ScheduleMode.SIMPLE
-    )
+    publisher = runner_cli._SchedulePublisher(ch_client, dfe_db, settings, ScheduleMode.SIMPLE)
 
     def reload() -> None:
         publisher.publish(load_specs(hunt_dir))
@@ -176,9 +174,7 @@ def test_a_runner_with_the_leveller_keeps_the_offset_it_learned(ch_client, dfe_d
     settings = DFESettings(env="test")
     hunt_dir = tmp_path / "hunts"
     hunt_dir.mkdir()
-    publisher = runner_cli._SchedulePublisher(
-        ch_client, dfe_db, settings, lambda: ScheduleMode.AUTO_LEVEL
-    )
+    publisher = runner_cli._SchedulePublisher(ch_client, dfe_db, settings, ScheduleMode.AUTO_LEVEL)
     _hunt(hunt_dir, "a", interval="10m")
     publisher.publish(load_specs(hunt_dir))
     learned = phase_offset("a", 600) + 17

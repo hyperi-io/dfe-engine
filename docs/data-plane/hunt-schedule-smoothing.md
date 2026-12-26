@@ -14,7 +14,7 @@ On the simple schedule each rate hunt fires at an offset hashed from its id, wit
 
 Rate hunts (`schedule.mode: rate`, the default) fire on fixed intervals. Left alone, the heavy ones stack into ClickHouse CPU and memory peaks. Smoothing learns what each hunt costs and drifts WHEN it fires, never how often, so the sum flattens over time. Anchored hunts and one-off monsters are meant to spike, so the loop leaves them alone.
 
-Still design only, not in the 2.2.3 beta: the ClickHouse `WORKLOAD 'hunts'` backstop and promoting a settled schedule into git. Auto-disable ships in 2.2.3, outside this flag and is described in the [reference](hunt-schedule-smoothing-reference.md#auto-disable).
+Still design only, not in the 2.2.3 beta: the ClickHouse `WORKLOAD 'hunts'` backstop and promoting a settled schedule into git. Auto-disable ships in 2.2.3, works on either schedule and is described in the [reference](hunt-schedule-smoothing-reference.md#auto-disable).
 
 ## Choosing the schedule
 
@@ -24,7 +24,9 @@ A platform admin changes it while the engine runs, with no restart, and it moves
 | --- | --- |
 | Console | the **Schedule** button on the Hunts page |
 | API | `GET` and `PUT /api/v1/governance/hunt-schedule`, `{"mode": "simple"}` or `{"mode": "auto_level"}`. `PUT` takes the `ETag` of the `GET` in `If-Match` |
-| CLI | `dfe governance hunt-schedule get`, `dfe governance hunt-schedule apply --mode auto_level --if-match '*'` |
+| CLI | `dfe governance hunt-schedule get`, then `dfe governance hunt-schedule apply --mode auto_level --if-match '*'` |
+
+`--if-match '*'` writes over whatever is stored, so read it first. The CLI doesn't print the `ETag`: use the API where another admin's change has to refuse yours.
 
 The choice is one audited commit to `governance/settings/hunts.yaml` in the deploy repo. In production with `DFE_ENGINE_GITOPS_MODE=team` it goes to a review branch, and nothing changes until that merges. A deployment with no deploy repo stays on the simple schedule.
 

@@ -355,6 +355,8 @@ class WritePosture:
         except ReviewRequiredError:
             asked = branch or pr_branch_name(rbac_class, resource, "")
             res = write(asked)
+            if not res.changed:
+                return WriteOutcome(changed=False)
             branch = landed_on(res, asked)
             logger.warning(
                 "REVIEW REQUIRED: change committed to a branch; no forge to open a PR, "
@@ -364,7 +366,7 @@ class WritePosture:
                 branch=branch,
             )
             return WriteOutcome(
-                changed=res.changed,
+                changed=True,
                 commit_sha=res.commit_sha,
                 review_required=True,
                 branch=branch,
