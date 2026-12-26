@@ -25,9 +25,12 @@ every dulwich caller (the gitops deploy repo + the sigma git-repo provider) so
 the escaping, the scrub and the redaction are written once.
 """
 
+import contextlib
 import io
 import re
+import shutil
 from pathlib import Path
+from urllib.parse import quote, urlsplit, urlunsplit
 
 from scalo.grippo import mask_url_userinfo
 from scalo.logger import logger
@@ -113,27 +116,49 @@ def authed_https_url(
     (SSH auths via the agent, a public repo needs nothing). When a token is
     present the username defaults to ``default_username`` (the git-forge
     token-user convention, e.g. GitHub's ``x-access-token``). The result is passed
-    per-op and never persisted - pair every clone with :func:`scrub_remote_credentials`.
+    per-op and never persisted - pair every clone with :func:`scrub_remote_credentials` and
+    :func:`remove_reflogs`.
     """
+    token = (token or "").strip()
     if not token or not url.startswith(("http://", "https://")):
         return url
-    user = username or default_username
+    user = quote(username or default_username, safe="")
     scheme, rest = url.split("://", 1)
-    return f"{scheme}://{user}:{token}@{rest}"
+    return f"{scheme}://{user}:{quote(token, safe='')}@{rest}"
 
 
-def scrub_remote_credentials(repo_path: str | Path, bare_url: str) -> None:
-    """Rewrite ``remote.origin.url`` back to the credential-free ``bare_url``.
+def scrub_remote_credentials(repo_path: str | Path, remote_url: str) -> None:
+    """Rewrite ``remote.origin.url`` to ``remote_url`` without its credentials.
 
-    Undoes the token that ``porcelain.clone`` baked into ``.git/config`` from a
-    credentialed clone URL. push()/fetch() re-supply the authed URL explicitly
-    every call, so the stored remote never needs the credential (F-GITOPS-TOKEN).
-    Raises if the repo/config cannot be written - a caller that wants best-effort
-    hardening wraps the call.
+    ``porcelain.clone`` writes the URL it cloned from into ``.git/config``. push()/fetch()
+    re-supply the authed URL on every call, so the stored remote never needs the
+    credential (F-GITOPS-TOKEN). Raises if the config cannot be written - a caller that
+    wants best-effort hardening wraps the call.
     """
     from dulwich.repo import Repo
 
     with Repo(str(repo_path)) as repo:
         config = repo.get_config()
-        config.set((b"remote", b"origin"), b"url", bare_url.encode())
+        config.set((b"remote", b"origin"), b"url", _without_userinfo(remote_url).encode())
         config.write_to_path()
+
+
+def remove_reflogs(repo_path: str | Path) -> None:
+    """Delete a clone's reflogs, whose clone entries hold the URL with its credentials.
+
+    The engine reads no reflog. Call it where nothing else writes to the clone, since dulwich
+    logs every ref it moves.
+
+    Raises:
+        OSError: A reflog is still on disk.
+    """
+    with contextlib.suppress(FileNotFoundError):
+        shutil.rmtree(Path(repo_path) / ".git" / "logs")
+
+
+def _without_userinfo(url: str) -> str:
+    """Drop ``user:secret@`` from an HTTP(S) URL, which an operator may have set."""
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https"):
+        return url
+    return urlunsplit(parts._replace(netloc=parts.netloc.rpartition("@")[2]))
