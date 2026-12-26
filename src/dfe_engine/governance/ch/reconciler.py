@@ -372,8 +372,31 @@ class ChRbacReconciler:
     def _existing_row_policies(self) -> list[tuple[str, str, str]]:
         return [(name, db, table) for name, db, table, _, _ in self._tenant_policies()]
 
+    def _droppable_policies(self) -> list[tuple[str, str, str]]:
+        """(short_name, database, table) of each tenant policy a reconcile may find stale.
+
+        A deploy puts a table's policy in before the table, so one that names a table not made
+        yet is left. It holds a later table of that name as well.
+        """
+        policies = self._tenant_policies()
+        rows = self._client.query(
+            "SELECT database, name FROM system.tables WHERE database IN {held:Array(String)}",
+            parameters={"held": sorted({db for _, db, *_ in policies})},
+        ).result_rows
+        made = {(r[0], r[1]) for r in rows}
+        return [
+            (name, db, table)
+            for name, db, table, roles, _ in policies
+            if (db, table) in made
+            or name != tenant_policy_name(db, table)
+            or tenant_role() not in roles
+        ]
+
     def refuse_renamed_setting(
-        self, tables: Collection[tuple[str, str]], dbs: Collection[str] | None = None
+        self,
+        tables: Collection[tuple[str, str]],
+        result: ReconcileResult,
+        dbs: Collection[str] | None = None,
     ) -> str:
         """Why no policy may move to the tree's tenant setting yet, or empty when each may.
 
@@ -383,6 +406,7 @@ class ChRbacReconciler:
 
         Args:
             tables: The tables the run fences.
+            result: Takes the error of each deny policy ClickHouse refused.
             dbs: The databases the run fences. ``None`` is every one.
         """
         policies = [p for p in self._tenant_policies() if dbs is None or p[1] in dbs]
@@ -405,8 +429,7 @@ class ChRbacReconciler:
         unfenced = [t for t in tables if t not in held]
         if unfenced:
             self._apply(
-                render_tenant_axis([], unfenced, former=self._former_tenant_roles()),
-                ReconcileResult(),
+                render_tenant_axis([], unfenced, former=self._former_tenant_roles()), result
             )
         refusal = (
             f"tenant.setting in {CATALOGUE_REF}.yaml is now {tenant_setting()}, and "
@@ -797,7 +820,7 @@ class ChRbacReconciler:
         tiers = resolve_grant_databases(tiers, self._database)
         service_roles = resolve_grant_databases(service_roles, self._database)
         # Read before the tables, so the policy of a source deployed meanwhile is never one to drop.
-        existing_policies = self._existing_row_policies()
+        existing_policies = self._droppable_policies()
         org_tables = self.discover_org_id_tables()
         org_set = set(org_tables)
         deny_tables = [
@@ -811,7 +834,7 @@ class ChRbacReconciler:
                 count=len(deny_tables),
             )
 
-        refusal = self.refuse_renamed_setting([*org_tables, *deny_tables])
+        refusal = self.refuse_renamed_setting([*org_tables, *deny_tables], result)
         if refusal:
             self._drop_offboarded(orgs, bindings, unreadable_orgs, result)
             result.errors.append(refusal)
@@ -903,7 +926,7 @@ class ChRbacReconciler:
         result = ReconcileResult()
         service_roles = resolve_grant_databases(service_roles, self._database)
         org_tables = self.discover_org_id_tables([self._database])
-        refusal = self.refuse_renamed_setting(org_tables, [self._database])
+        refusal = self.refuse_renamed_setting(org_tables, result, [self._database])
         if refusal:
             result.errors.append(refusal)
             return result
@@ -965,7 +988,7 @@ def fence_tables(
     A tree that renames the tenant setting under pinned users runs none of this (:meth:`ChRbacReconciler.refuse_renamed_setting`).
 
     Raises:
-        TenantFenceError: ClickHouse refused a policy of ``tables``, or of any table where that is None. Every other statement has run by then.
+        TenantFenceError: ClickHouse refused a policy of ``tables``, or of any table where that is None or the tenant setting was renamed. Every other statement has run by then.
     """
     reconciler = ChRbacReconciler(admin_client, database=database or None)
     resolved = resolve_grant_databases(list(tiers or default_tiers()), reconciler._database)
@@ -978,7 +1001,10 @@ def fence_tables(
         table = (reconciler._database, name)
         if table not in reachable and table[0] in granted:
             (org_tables if has_org_id else deny_tables).append(table)
-    if reconciler.refuse_renamed_setting([*org_tables, *deny_tables], granted):
+    denied = ReconcileResult()
+    if refusal := reconciler.refuse_renamed_setting([*org_tables, *deny_tables], denied, granted):
+        if denied.errors:
+            raise TenantFenceError(refusal)
         return 0
     asked = {*org_tables, *deny_tables}
     if tables is not None:
