@@ -420,7 +420,12 @@ def _test_condition(
     op = match_operator or "equals"
 
     if op == "exists":
-        return f"isNotNull({sub}) AND notEmpty(toString({sub}))", {}
+        held = f"isNotNull({sub}) AND notEmpty(toString({sub}))"
+        if not in_json:
+            return held, {}
+        # A path that holds an object has no value of its own, only paths below it.
+        below = sub.replace(".", ".^", 1)
+        return f"({held}) OR ifNull(toString({below}), '{{}}') != '{{}}'", {}
 
     if not match_value:
         return "", {}
