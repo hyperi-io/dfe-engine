@@ -6260,6 +6260,413 @@
         ]
       }
     },
+    "/api/v1/auth/recovery/admin": {
+      "post": {
+        "tags": [
+          "Recovery"
+        ],
+        "summary": "Recover Admin",
+        "description": "Create or reset a local admin with a recovery session, and end the session.\n\nA new name is created in the admin group. An existing local account holding the\nadmin role takes the new password and is enabled and unblocked. Neither recovery\ncredential, the bootstrap admin, an identity provider's account nor any other\naccount can be named. Everything is checked before anything is written, so a\nrefused name leaves the session as it was.\n\nThe session is bound to the username before the admin is written, so a write that\nfails can be sent again, for that name alone. The session ends once the admin is\nmade. Each admin is audited (``auth.recovery.admin``), and so is whether the end\nreached the deploy repo (``auth.recovery.session_end``). A session that couldn't be ended stays usable for that\nname until it expires. A token session is bound in the deploy repo, a break-glass\none in this replica's account store, so it works while the deploy repo is\nunreachable.",
+        "operationId": "auth.recovery.admin",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecoverAdminRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoverAdminResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller is not a recovery session (recovery_session_required), or the break-glass account is turned off (breakglass_disabled)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The account is a recovery credential (protected_account), signs in through an identity provider (external_account), is not a local admin (not_a_local_admin), has the name in another case (conflict) or belongs to a disabled organisation (org_disabled). Or the session can only finish another name (session_bound)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The body is invalid, or the name ends in -deleted (validation_error)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No admin was made: the token session couldn't be bound in the deploy repo, or the admin group can't give the role",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "auth",
+          "resource": "recovery",
+          "hierarchy": [
+            "auth",
+            "recovery"
+          ],
+          "verb": "admin",
+          "read_only": false,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          }
+        }
+      }
+    },
+    "/api/v1/auth/recovery/login": {
+      "post": {
+        "tags": [
+          "Recovery"
+        ],
+        "summary": "Recovery Login",
+        "description": "Open a recovery session with a recovery token.\n\nThe session is the one break-glass opens: no roles, and only\n``POST /api/v1/auth/recovery/admin`` and sign-out answer it. The token is spent\nwhen that route binds an admin to it, so one token makes one admin. Until then it\nsigns in again, and the newer session stops the older. Every attempt it reads is\naudited (``auth.recovery_token.login``). A malformed, unknown, wrong, spent or\nrevoked token is refused alike and counted against the address.",
+        "operationId": "auth.recovery.login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecoveryLoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoveryLoginResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not an unused token of the current set (invalid_recovery_token)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many refused tokens from this address; Retry-After gives the seconds to wait",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The deploy repo kept changing or stopped answering, so send the token again: it isn't spent until it makes an admin. Or its auth settings can't be used until fixed, or it refused the engine's push",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-scalo": {
+          "group": "auth",
+          "resource": "recovery",
+          "hierarchy": [
+            "auth",
+            "recovery"
+          ],
+          "verb": "login",
+          "read_only": false,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          }
+        }
+      }
+    },
+    "/api/v1/auth/recovery/tokens": {
+      "get": {
+        "tags": [
+          "Recovery"
+        ],
+        "summary": "Get Recovery Tokens",
+        "description": "Report the current recovery token set: when it was issued, by whom, and how many are left.\n\n``pending`` names the review a new set is waiting on.",
+        "operationId": "auth.recovery.token-status",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecoveryTokenSet"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-scalo": {
+          "group": "auth",
+          "resource": "recovery",
+          "hierarchy": [
+            "auth",
+            "recovery"
+          ],
+          "verb": "token-status",
+          "read_only": true,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "account:read"
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "Recovery"
+        ],
+        "summary": "Issue Recovery Tokens",
+        "description": "Issue a new recovery token set, revoking the old set and every session it opened.\n\nThe setup wizard's last step calls this, and an admin calls it again to rotate.\nA token makes an admin, so the caller must hold the admin role and a re-auth grant\nfor the setting ``recovery-tokens``, which an API key can't have. The tokens are in this response only: the\ndeploy repo keeps their SHA-384 hashes at ``governance/settings/auth.yaml``,\nbeside the break-glass hash. The set is routed as a break-glass hash change is:\nlive at once on a direct-commit deployment, live once the review merges in\nproduction+team (``live`` false, ``git.pending`` naming the review). A recovery\nsession cannot call it, so a leaked token cannot replace the set.",
+        "operationId": "auth.recovery.issue-tokens",
+        "parameters": [
+          {
+            "name": "X-DFE-Reauth",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "The grant POST /auth/reauth returned for this change",
+              "default": "",
+              "title": "X-Dfe-Reauth"
+            },
+            "description": "The grant POST /auth/reauth returned for this change"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueRecoveryTokensRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedRecoveryTokens"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller could not grant the admin role itself, or sent no re-auth grant for recovery-tokens (reauth_required)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No deploy repo the engine pushes to, so nowhere to keep the hashes",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No tokens were issued: the deploy repo or a settings file can't be used, or the forge didn't open the review. Or the deploy repo stopped answering a push, so it isn't known whether the set was issued: look at issued_at and pending before issuing again",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-scalo": {
+          "group": "auth",
+          "resource": "recovery",
+          "hierarchy": [
+            "auth",
+            "recovery"
+          ],
+          "verb": "issue-tokens",
+          "read_only": false,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "account:write"
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/orgs": {
       "post": {
         "tags": [
@@ -46400,6 +46807,62 @@
         "title": "InvokeResponse",
         "description": "Outcome of invoking a defined action: the diff, and the commit or review PR it made."
       },
+      "IssueRecoveryTokensRequest": {
+        "properties": {
+          "count": {
+            "type": "integer",
+            "maximum": 20.0,
+            "minimum": 1.0,
+            "title": "Count",
+            "description": "Tokens in the new set",
+            "default": 10
+          }
+        },
+        "type": "object",
+        "title": "IssueRecoveryTokensRequest",
+        "description": "How many tokens the new set holds."
+      },
+      "IssuedRecoveryTokens": {
+        "properties": {
+          "tokens": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Tokens",
+            "description": "Each opens one recovery session. Only their hashes are kept, so this is the only time they can be read."
+          },
+          "issued_at": {
+            "type": "string",
+            "title": "Issued At",
+            "description": "When the set was issued, ISO-8601 UTC"
+          },
+          "remaining": {
+            "type": "integer",
+            "title": "Remaining",
+            "description": "Unused tokens in the set"
+          },
+          "live": {
+            "type": "boolean",
+            "title": "Live",
+            "description": "True when the set is on the deploy repo's main and its tokens work now. False while it waits on the review git.pending names, and the old set stays live."
+          },
+          "git": {
+            "$ref": "#/components/schemas/AccountGitState",
+            "description": "Where the set's commit stands in the deploy repo"
+          }
+        },
+        "type": "object",
+        "required": [
+          "tokens",
+          "issued_at",
+          "remaining",
+          "live",
+          "git"
+        ],
+        "title": "IssuedRecoveryTokens",
+        "description": "A new set, shown once."
+      },
       "JsonPathInfo": {
         "properties": {
           "path": {
@@ -51969,6 +52432,180 @@
         ],
         "title": "ReauthResponse",
         "description": "A grant for editing one account."
+      },
+      "RecoverAdminRequest": {
+        "properties": {
+          "username": {
+            "type": "string",
+            "maxLength": 128,
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$",
+            "title": "Username",
+            "description": "A new account name, or an existing local account holding the admin role"
+          },
+          "password": {
+            "type": "string",
+            "minLength": 12,
+            "title": "Password",
+            "description": "Its new password; at least 12 characters and at most 72 bytes"
+          }
+        },
+        "type": "object",
+        "required": [
+          "username",
+          "password"
+        ],
+        "title": "RecoverAdminRequest",
+        "description": "The local admin to create, or to put back on a password you choose."
+      },
+      "RecoverAdminResponse": {
+        "properties": {
+          "username": {
+            "type": "string",
+            "title": "Username",
+            "description": "The local admin"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "created",
+              "reset"
+            ],
+            "title": "Action",
+            "description": "created for a new account, reset for an existing admin's new password"
+          }
+        },
+        "type": "object",
+        "required": [
+          "username",
+          "action"
+        ],
+        "title": "RecoverAdminResponse",
+        "description": "The admin the recovery session made."
+      },
+      "RecoveryLoginRequest": {
+        "properties": {
+          "token": {
+            "type": "string",
+            "maxLength": 128,
+            "title": "Token",
+            "description": "The recovery token, dfe_rt_..."
+          }
+        },
+        "type": "object",
+        "required": [
+          "token"
+        ],
+        "title": "RecoveryLoginRequest",
+        "description": "A recovery token, as printed when the set was issued."
+      },
+      "RecoveryLoginResponse": {
+        "properties": {
+          "access_token": {
+            "type": "string",
+            "title": "Access Token",
+            "description": "JWT Bearer token"
+          },
+          "token_type": {
+            "type": "string",
+            "title": "Token Type",
+            "default": "bearer"
+          },
+          "expires_in": {
+            "type": "integer",
+            "title": "Expires In",
+            "description": "Token lifetime in seconds"
+          },
+          "user_id": {
+            "type": "string",
+            "title": "User Id",
+            "description": "Authenticated user ID"
+          },
+          "roles": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Roles",
+            "description": "User roles"
+          },
+          "default_credentials": {
+            "type": "boolean",
+            "title": "Default Credentials",
+            "description": "True while the local admin still logs in on the shipped default password, read at this request, so the admin's own change clears it at once. Only reachable in a dev posture; the UI banners and forces a change.",
+            "default": false
+          },
+          "password_change_required": {
+            "type": "boolean",
+            "title": "Password Change Required",
+            "description": "True when the account is on an issued password -- the bootstrap admin the deployment minted. The token works, but every route answers 403 password_change_required until POST /api/v1/auth/accounts/reset-password.",
+            "default": false
+          },
+          "recovery_session": {
+            "type": "boolean",
+            "title": "Recovery Session",
+            "description": "True for a break-glass or recovery-token session. It holds no roles, and every route but POST /api/v1/auth/recovery/admin and POST /api/v1/auth/logout answers 403 recovery_session.",
+            "default": false
+          },
+          "remaining": {
+            "type": "integer",
+            "title": "Remaining",
+            "description": "Unused tokens left in the set after this one"
+          }
+        },
+        "type": "object",
+        "required": [
+          "access_token",
+          "expires_in",
+          "user_id",
+          "roles",
+          "remaining"
+        ],
+        "title": "RecoveryLoginResponse",
+        "description": "A recovery session, and how many tokens of the set are left unused."
+      },
+      "RecoveryTokenSet": {
+        "properties": {
+          "issued_at": {
+            "type": "string",
+            "title": "Issued At",
+            "description": "When the set was issued. Empty when none has been."
+          },
+          "issued_by": {
+            "type": "string",
+            "title": "Issued By",
+            "description": "The admin who issued it"
+          },
+          "issued": {
+            "type": "integer",
+            "title": "Issued",
+            "description": "Tokens in the set"
+          },
+          "remaining": {
+            "type": "integer",
+            "title": "Remaining",
+            "description": "Unused tokens in the set"
+          },
+          "pending": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AccountGitPending"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A new set waiting on review: the set above stays live until it merges. Null when none waits, or when the review branches can't be read. A review closed without merging counts until its branch is deleted."
+          }
+        },
+        "type": "object",
+        "required": [
+          "issued_at",
+          "issued_by",
+          "issued",
+          "remaining"
+        ],
+        "title": "RecoveryTokenSet",
+        "description": "The current set, without the tokens."
       },
       "RelinkResult": {
         "properties": {
@@ -60080,6 +60717,12 @@
             "type": "boolean",
             "title": "Password Change Required",
             "description": "True when the account is on an issued password -- the bootstrap admin the deployment minted. The token works, but every route answers 403 password_change_required until POST /api/v1/auth/accounts/reset-password.",
+            "default": false
+          },
+          "recovery_session": {
+            "type": "boolean",
+            "title": "Recovery Session",
+            "description": "True for a break-glass or recovery-token session. It holds no roles, and every route but POST /api/v1/auth/recovery/admin and POST /api/v1/auth/logout answers 403 recovery_session.",
             "default": false
           }
         },

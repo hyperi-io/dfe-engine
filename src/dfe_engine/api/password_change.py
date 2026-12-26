@@ -48,7 +48,7 @@ ALLOWED_BEFORE_CHANGE: frozenset[tuple[str, str]] = frozenset(
 )
 
 
-def _request_path(request: Request) -> str:
+def request_path(request: Request) -> str:
     """The path the app routed on, without any root path a proxy mounted it under."""
     path = str(request.scope.get("path", ""))
     root = str(request.scope.get("root_path", ""))
@@ -75,7 +75,7 @@ def refuse_until_password_changed(request: Request, account: Any) -> None:
     """
     if account is None or not getattr(account, "password_change_required", False):
         return
-    if (request.method, _request_path(request)) in ALLOWED_BEFORE_CHANGE:
+    if (request.method, request_path(request)) in ALLOWED_BEFORE_CHANGE:
         return
     metrics = getattr(request.app.state, "api_metrics", None) or ApiMetrics()
     metrics.password_change_refused(request.method, _area(request))

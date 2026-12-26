@@ -15,6 +15,10 @@ Logins, denied authorisation decisions and admin changes are logged for complian
 | Login success | `auth.login.success` | info |
 | Login denied | `auth.login.denied` | warning |
 | Break-glass login | `auth.breakglass.login` | warning |
+| Admin made by a recovery session | `auth.recovery.admin` | warning |
+| Recovery session ended after its admin | `auth.recovery.session_end` | warning |
+| Recovery-token sign-in | `auth.recovery_token.login` | warning |
+| Recovery token set issued | `auth.recovery_token.issued` | warning |
 | Permission denied | `auth.permission.denied` | warning |
 | Account change | `auth.account.{change}` | info |
 | Group change | `auth.group.{change}` | info |

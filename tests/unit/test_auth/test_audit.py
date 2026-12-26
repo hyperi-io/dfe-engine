@@ -555,14 +555,20 @@ class TestAuditResourceChange:
         assert kwargs["details"] is None
 
 
-# The engine's own logger, in JSON, writing three audit events.
+# The engine's own logger, in JSON, writing its audit events.
 _AUDIT_CHILD = """
 from dfe_engine.api import init_scalo_logger
 init_scalo_logger("dfe-test", otel_tracing=False)
 from dfe_engine.auth.audit import audit_api_key_change, audit_breakglass_login, audit_login_success
+from dfe_engine.auth.audit import audit_recovery_admin, audit_recovery_token_login, audit_recovery_tokens_issued
+from dfe_engine.auth.audit import audit_recovery_session_end
 audit_login_success(user_id="alice", auth_path="oidc", client_ip=None, roles=[])
 audit_breakglass_login(client_ip=None, allowed=True)
 audit_api_key_change("admin", "ci-pipeline", "ab12cd34", "created")
+audit_recovery_token_login("3f9a1c2e", None, True, 4)
+audit_recovery_tokens_issued("alice", 5)
+audit_recovery_admin("breakglass", "ops", "created", None)
+audit_recovery_session_end("breakglass", "ops", False)
 """
 
 
@@ -591,3 +597,9 @@ def test_the_audit_trail_reaches_the_log_with_its_login_method_and_key_id(tmp_pa
     assert fields["auth.login.success"]["login_method"] == "oidc"
     assert fields["auth.breakglass.login"]["login_method"] == "jwt"
     assert fields["auth.api_key.created"]["short_id"] == "ab12cd34"
+    assert fields["auth.recovery_token.login"]["short_id"] == "3f9a1c2e"
+    assert fields["auth.recovery_token.login"]["remaining"] == 4
+    assert fields["auth.recovery_token.issued"]["count"] == 5
+    assert fields["auth.recovery.admin"]["username"] == "ops"
+    assert fields["auth.recovery.session_end"]["end_published"] is False
+    assert fields["auth.recovery.admin"]["username"] == "ops"

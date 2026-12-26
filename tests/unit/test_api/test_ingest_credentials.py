@@ -25,6 +25,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+from dulwich import porcelain
 from fastapi.testclient import TestClient
 from scalo.logger import logger
 from scalo.metrics import create_metrics
@@ -935,10 +936,14 @@ class TestAListenerStaysClosed:
         gc = _wire(app, tmp_path, remote=(bare, branch))
         _create(client, admin_headers, listeners=["http"])
         gc.delete("gov_settings", "ingest_listeners", "test")
-        with monkeypatch.context() as patched:
-            patched.setattr(gc.repo, "_push_refspec", _raising(GitopsRemoteError("protected")))
-            resync_bearer_tokens(app.state.org_registry, app.state.dfe_secrets, None)
-        # The clone holds the commit the remote refused, and now cannot reach the remote.
+        # A commit the remote never took, on a clone that now cannot reach the remote.
+        doc = Path(gc.repo_path) / "governance" / "settings" / "ingest_listeners.yaml"
+        doc.parent.mkdir(parents=True, exist_ok=True)
+        doc.write_text("token_required:\n- http\n", encoding="utf-8")
+        porcelain.add(str(gc.repo_path), paths=[str(doc)])
+        porcelain.commit(
+            str(gc.repo_path), message=b"unpushed", author=b"t <t@t>", committer=b"t <t@t>"
+        )
         away = bare.rename(tmp_path / "away.git")
 
         refused = _delete(client, admin_headers)

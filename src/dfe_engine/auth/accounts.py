@@ -38,7 +38,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, Literal, TextIO
 
 import bcrypt
 from pydantic import BaseModel, Field
@@ -92,6 +92,21 @@ _UNUSABLE_PASSWORD_HASH = "!"  # noqa: S105, RUF100 - a marker no bcrypt hash ca
 
 class AccountExistsError(ValueError):
     """An account is already stored under the name, including one created a moment ago."""
+
+
+class AccountFileError(ValueError):
+    """An account file that doesn't load.
+
+    It names the file and the kind of fault and never the file's text, which holds a
+    password hash.
+
+    Attributes:
+        kind: The class name of the fault.
+    """
+
+    def __init__(self, name: str, kind: str) -> None:
+        super().__init__(f"{name} does not load ({kind})")
+        self.kind = kind
 
 
 class LinkedIdentity(BaseModel):
@@ -179,6 +194,10 @@ class Account(BaseModel):
     The epoch is random, so this is what orders two copies of one account: the copy
     with the higher count holds the later epoch, and a restore keeps it
     (:func:`later_session_end`)."""
+    recovery_admin: str = ""
+    """On a recovery credential, the one admin its sessions on :attr:`recovery_session` may make."""
+    recovery_session: str = ""
+    """The session marker :attr:`recovery_admin` was bound on. Once it moves, the binding lapses."""
     previous_username: str = ""
     """Account id before soft-delete anonymization.
 
@@ -223,6 +242,10 @@ class Account(BaseModel):
         """
         material = "\n".join((self.session_epoch, self.created_at, self.password_hash))
         return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+
+    def recovery_bound(self) -> str:
+        """The admin a recovery session on this account is bound to, empty for none."""
+        return self.recovery_admin if self.recovery_session == self.session_marker() else ""
 
     def session_denied(self) -> tuple[str, str] | None:
         """Return ``(code, message)`` when this account may not hold a session."""
@@ -510,25 +533,20 @@ class AccountStore:
             ProtectedAccountError: The update would disable a recovery
                 credential or drop it from the admin-role group.
         """
-        path = self._stored(username)
-        if path is None:
-            raise KeyError(username)
-
-        account = self._read(path)
-        if not allow_protected:
-            self.protected.check_account_update(username, fields, account.groups)
-        updates = _access_updates(account, fields)
-        account = account.model_copy(update={**updates, "updated_at": _now()})
-        self._write(path, account)
+        with self._changing(username) as (path, account):
+            if not allow_protected:
+                self.protected.check_account_update(username, fields, account.groups)
+            updates = _access_updates(account, fields)
+            account = account.model_copy(update={**updates, "updated_at": _now()})
+            self._write(path, account)
         return account
 
     def record_sign_in(self, username: str) -> None:
         """Stamp ``last_login_at`` with now and leave ``updated_at``, since a sign-in changes nothing on the account. An unknown username records nothing."""
-        path = self._stored(username)
-        if path is None:
+        if self._stored(username) is None:
             return
-        account = self._read(path)
-        self._write(path, account.model_copy(update={"last_login_at": _now()}))
+        with self._changing(username) as (path, account):
+            self._write(path, account.model_copy(update={"last_login_at": _now()}))
 
     def reset_password(
         self,
@@ -548,15 +566,35 @@ class AccountStore:
         Raises:
             KeyError: If no account with *username* exists.
         """
-        path = self._stored(username)
-        if path is None:
-            raise KeyError(username)
+        with self._changing(username) as (path, account):
+            account = account.model_copy(
+                update=_password_update(account, new_password, change_required)
+            )
+            self._write(path, account)
 
-        account = self._read(path)
-        account = account.model_copy(
-            update=_password_update(account, new_password, change_required)
-        )
-        self._write(path, account)
+    def bind_recovery(self, username: str, marker: str, admin: str) -> str | None:
+        """Bind *username*'s sessions on *marker* to the one admin they may make.
+
+        Args:
+            username: The recovery account.
+            marker: The session marker the caller's token carries.
+            admin: The admin asked for.
+
+        Returns:
+            The admin the sessions are bound to: *admin*, or the one an earlier call
+            bound. None when the session has ended.
+
+        Raises:
+            KeyError: If no account with *username* exists.
+        """
+        with self._changing(username) as (path, account):
+            if account.session_marker() != marker:
+                return None
+            if bound := account.recovery_bound():
+                return bound
+            update = {"recovery_admin": admin, "recovery_session": marker}
+            self._write(path, account.model_copy(update=update))
+        return admin
 
     def end_sessions(self, username: str) -> Account:
         """End every session of an account: each token minted for it before now is refused.
@@ -570,13 +608,9 @@ class AccountStore:
         Raises:
             KeyError: If no account with *username* exists.
         """
-        path = self._stored(username)
-        if path is None:
-            raise KeyError(username)
-
-        account = self._read(path)
-        account = account.model_copy(update=_sessions_ended(account))
-        self._write(path, account)
+        with self._changing(username) as (path, account):
+            account = account.model_copy(update=_sessions_ended(account))
+            self._write(path, account)
         return account
 
     def set_attributes(self, username: str, attributes: dict) -> Account:
@@ -592,13 +626,9 @@ class AccountStore:
         Raises:
             KeyError: If no account with *username* exists.
         """
-        path = self._stored(username)
-        if path is None:
-            raise KeyError(username)
-
-        account = self._read(path)
-        account = account.model_copy(update={"attributes": attributes, "updated_at": _now()})
-        self._write(path, account)
+        with self._changing(username) as (path, account):
+            account = account.model_copy(update={"attributes": attributes, "updated_at": _now()})
+            self._write(path, account)
         return account
 
     def delete(self, username: str, *, allow_protected: bool = False) -> None:
@@ -690,6 +720,22 @@ class AccountStore:
             return path
         return None
 
+    @contextmanager
+    def _changing(self, username: str) -> Generator[tuple[Path, Account]]:
+        """*username*'s file and account, under its lock until the block has written it.
+
+        A read, change and write of an account goes through here, or one of two running
+        together would put back what the other changed.
+
+        Raises:
+            KeyError: If no account with *username* exists.
+        """
+        path = self._stored(username)
+        if path is None:
+            raise KeyError(username)
+        with _locked(path, "r"):
+            yield path, self._read(path)
+
     def _read(self, path: Path) -> Account:
         """Load an Account from a YAML file.
 
@@ -699,12 +745,19 @@ class AccountStore:
 
         Raises:
             FileNotFoundError: There is no file, or it holds nothing.
+            AccountFileError: The file doesn't parse as an account.
         """
-        data: dict | None = yaml_load_cached(path)
-        if not data:
-            raise FileNotFoundError(path)
-        data["username"] = path.stem
-        return Account.model_validate(data)
+        try:
+            data: dict | None = yaml_load_cached(path)
+            if not data:
+                raise FileNotFoundError(path)
+            data["username"] = path.stem
+            return Account.model_validate(data)
+        except OSError:
+            raise
+        except Exception as exc:
+            # The parser's own error quotes the file, so it isn't chained.
+            raise AccountFileError(path.name, type(exc).__name__) from None
 
     def _read_or_skip(self, path: Path) -> Account | None:
         """The account in *path*, or None and a log line for a file that doesn't load.
@@ -720,7 +773,7 @@ class AccountStore:
             logger.warning(
                 "Skipped an account file that does not load",
                 file=path.name,
-                error=type(exc).__name__,
+                error=getattr(exc, "kind", type(exc).__name__),
             )
             return None
 
@@ -835,10 +888,10 @@ def _email_left_in(path: Path) -> str:
 
 
 @contextmanager
-def _locked(path: Path) -> Generator[TextIO]:
-    """*path* open for append under an exclusive lock, made if it isn't there."""
+def _locked(path: Path, mode: Literal["a", "r"] = "a") -> Generator[TextIO]:
+    """*path* opened in *mode* under an exclusive lock. Opening to append makes a missing file."""
     while True:
-        with open(path, "a", encoding="utf-8", newline="\n") as f:
+        with open(path, mode, encoding="utf-8", newline="\n") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             # The file may have been deleted or replaced while this waited for the lock.
             if os.fstat(f.fileno()).st_nlink:

@@ -14,7 +14,7 @@ Leave it off for a password a tool minted into a shared file or Secret (dfe-dock
 
 ## The break-glass account
 
-`breakglass` is the recovery admin, verified against a bcrypt hash committed at `governance/settings/auth.yaml` in the deploy repo, so it survives losing the engine, the UI and the secret store:
+`breakglass` is the recovery account, verified against a bcrypt hash committed at `governance/settings/auth.yaml` in the deploy repo, so it survives losing the engine, the UI and the secret store:
 
 ```yaml
 breakglass:
@@ -22,13 +22,68 @@ breakglass:
   enabled: true               # false locks the account out
 ```
 
-`DFE_ENGINE_AUTH_BREAKGLASS_PASSWORD` mints that hash on the first boot with none committed and is ignored afterwards. Clearing the hash on main brings that password back at the next start, so only `enabled: false` turns the account off. Gitops off means no hash and no break-glass account. Every attempt is audit-logged (`auth.breakglass.login`). With `enabled: false` the login answers `403 breakglass_disabled`, giving the setting and the file that turn the account back on.
+`DFE_ENGINE_AUTH_BREAKGLASS_PASSWORD` mints that hash on the first boot with none committed and is ignored afterwards. Clearing the hash on main brings that password back at the next start, so only `enabled: false` turns the account off. Gitops off means no hash and no break-glass account. Every attempt is audit-logged (`auth.breakglass.login`). With `enabled: false` the login answers `403 breakglass_disabled`, giving the setting and the file that turn the account back on, and a session already open makes no admin.
 
 `enabled` and `admin_retired` take `true`, `yes`, `on` or `1`, and `false`, `no`, `off` or `0`. With any other value there, `breakglass` is off or `admin` is retired and the log names the setting. A blank `admin_retired` counts as left out. The engine ignores a key it doesn't know and names it in the log.
 
-When `governance/settings/auth.yaml` doesn't load, the engine takes these settings and the retirement of `admin` from the last version before it that does. A merge can leave several such versions, and the strictest setting wins: off or retired if one says so, and a hash only if they all have it. When no version loads, the engine stops at its start and names the file. A `breakglass` password change answers `503 service_unavailable` until the file is fixed.
+When `governance/settings/auth.yaml` doesn't load, the engine takes these settings and the retirement of `admin` from the last version before it that does. A merge can leave several such versions, and the strictest setting wins: off or retired if one says so, and a hash only if they all have it. When no version loads, the engine stops at its start and names the file. A `breakglass` password change answers `503 service_unavailable` until the file is fixed. So do recovery-token sign-in, token sessions and the token routes, because an earlier version could bring a spent token back. A `governance/settings/recovery_token_use.yaml` that doesn't load or can't be written back stops them the same way.
 
-On the deploy repo's forge, turn on merge commits or squash merges and turn off every other merge method. Require a reviewer for every change to `governance/settings/auth.yaml`.
+On the deploy repo's forge, turn on merge commits or squash merges and turn off every other merge method. Require a reviewer from people for every change to `governance/settings/auth.yaml`. Exempt the engine's git identity: it must be able to push `auth.yaml` and `recovery_token_use.yaml` to main, production with `DFE_ENGINE_GITOPS_MODE=team` included, and a refused push answers `503`.
+
+## The recovery session
+
+Signing in as `breakglass` opens a recovery session, never an admin one. The login answers `recovery_session: true` and no roles, and the token carries a `recovery_session` claim and no roles, groups or orgs. The session reaches two routes:
+
+- `POST /api/v1/auth/recovery/admin` with `username` and `password`. A new name is created in `dfe-admins`. An existing local account holding a system-scope admin group takes the password and is enabled and unblocked. `breakglass`, `admin`, an IdP's account and any other account answer `409` (`protected_account`, `external_account`, `not_a_local_admin`).
+- `POST /api/v1/auth/logout`.
+
+Every other authenticated route answers `403 recovery_session`, and an ordinary session on the recovery route answers `403 recovery_session_required`. The gate is in `get_current_user` (`api/recovery_session.py`), which every authenticated route depends on, and it keys on the account rather than the token, so a break-glass token minted before it holds no more. A recovery session therefore can't change its own password or the recovery tokens.
+
+The route checks everything, binds the session to the username, makes the admin and then ends every session of the credential, so each admin is one sign-in and one `auth.recovery.admin` audit event (warning). The `auth.recovery.session_end` event that follows has `end_published`, which says whether the deploy repo holds that end. A leaked password buys that event, not standing access.
+
+A refused request writes nothing, so the session still works. That covers a name that differs from an account or a recovery account only in letter case (`conflict`, `protected_account`), one ending in `-deleted` (422), an account file that doesn't load (`conflict`), an account of a disabled organisation (`org_disabled`) or of another organisation (`not_a_local_admin`) and a `dfe-admins` group that doesn't load with the `admin` role (503).
+
+A write that fails part way can be sent again for the bound name, and another name answers `409 session_bound`. If the session can't be ended after the admin is made, it can set that admin's password again until it expires, and each time is audited.
+
+A recovery-token session is bound in `recovery_token_use.yaml`, in a commit that must land, so a replica that can't push makes no admin.
+
+A break-glass session is bound in the replica's account store and works while the deploy repo is unreachable. Unless the replicas share that store it works on the replica that opened it alone, so send the sign-in, the recovery request and the new admin's first sign-in to one replica. Two replicas may each accept the same operator's break-glass sign-in: it can only create or reset a local admin, and holding the password is already full recovery rights.
+
+The admin is kept in the account store under `DFE_ENGINE_AUTH_DIR`, on the engine's config volume, and not in the deploy repo. Sign in with it, then set up SSO or an admin you back up.
+
+## Recovery tokens
+
+Recovery tokens are the alternative to handing an operator the break-glass password. `POST /api/v1/auth/recovery/tokens` with `count` (1 to 20, default 10) issues a set, and the setup wizard's last step calls it. The response is the only time the tokens can be read. The deploy repo keeps their SHA-384 hashes beside the break-glass hash, so a set survives losing the engine and its account store:
+
+```yaml
+recovery_tokens:
+  issued_at: "2026-12-19T02:00:00+00:00"
+  issued_by: alice
+  tokens:
+    3f9a1c2e:            # the token's id, the dfe_rt_<id>_ part of it
+      hash: sha384:...   # never the token
+```
+
+What each token has been used for is in `governance/settings/recovery_token_use.yaml`:
+
+```yaml
+3f9a1c2e:
+  used_at: "2026-12-20T08:15:00+00:00"
+  session: ""            # the session it has open, cleared when that ends
+  admin: ops             # the one admin that session may make
+  admin_at: "2026-12-20T08:16:00+00:00"
+  ended_at: "2026-12-20T08:16:01+00:00"
+```
+
+Signing in or out writes that file alone, so neither can put a waiting set's review into conflict. An entry that can't be read counts as spent, and no token id is used twice.
+
+`POST /api/v1/auth/recovery/login` with `token` opens the same recovery session break-glass opens, answering `remaining`, the other tokens left. The token is spent when that session binds an admin to it. Until then it signs in again and the newer session stops the older, so a `503` costs no token. The sign-in and the binding are commits conditional on the revision read, so one token makes one admin across every replica. When the answer to a push is lost, the engine asks the forge whether it holds the commit and goes ahead if it does. While the repo can't be used, sign-in answers `503` without its address. A malformed, unknown, wrong, spent or revoked token answers `401 invalid_recovery_token`, counted against the caller's address by the sign-in throttle. Every attempt logs `auth.recovery_token.login` (warning) with the token's id, throttled and failed ones too. A token over 128 characters answers 422 and isn't logged. With gitops off, or with a remote and `gitops.push` off, there are no tokens: issuing answers `409 recovery_tokens_unavailable`.
+
+Issuing a new set revokes the old one, unspent tokens and open sessions alike. Signing out doesn't spend a token, so replace one you no longer trust by issuing a new set. The admin who issues it is signed in and can issue again if the printout is lost. A token makes an admin, so issuing needs the `admin` role itself (`account:write` alone answers 403) and a re-auth grant for the setting `recovery-tokens` (`POST /api/v1/auth/reauth`, else `403 reauth_required`). An API key can't issue a set. `GET /api/v1/auth/recovery/tokens` (`account:read`) reports `issued_at`, `issued_by`, `issued` and `remaining`, the tokens that have made no admin. A recovery session can do neither, so a leaked token can't replace the set.
+
+The set is routed as a break-glass hash change is: on main at once in dev, solo and auto-merge, a review in production with `DFE_ENGINE_GITOPS_MODE=team`. The response says which: `live: true` when the tokens work now, `live: false` with `git.pending` naming the review, and the old set working until it merges. While it waits, `GET /api/v1/auth/recovery/tokens` names it in `pending`. A forge that won't open the pull request fails the issue with `503`, and the engine deletes the branch. If the delete fails too, the answer names the branch to delete. When a push goes unanswered and the forge can't confirm it, the `503` says it isn't known whether the set was issued and names a review branch that may be left. Look at `issued_at` and `pending` before issuing again. Every write of tokens, the break-glass hash and switch, or retirement is a commit conditional on the revision it read, retried up to three times on a moved head (`GitCrud.retry_on_conflict`), so no writer puts an older file back over another's. A write that loses every attempt answers `503 deploy_repo_busy`.
+
+`breakglass.enabled: false` turns off the break-glass password, not the tokens. To revoke every token, issue a new set and discard it.
 
 ## Startup checks and setup-status
 
@@ -71,6 +126,6 @@ The console never retires `admin`: its first login replaces the minted password,
 
 ## The last admin
 
-Setup's `first_user` step completes only once an enabled account other than `admin` and `breakglass` holds a system-scope group carrying the `admin` role.
+Setup's `first_user` step completes only once an enabled, unblocked account other than `admin` and `breakglass` holds a system-scope group carrying the `admin` role.
 
 A write that leaves no usable system admin is refused with `409 last_admin` (SCIM answers `409`). That covers disabling, blocking, deleting or demoting an account, unlinking its sign-in, and a group write that drops members, removes `admin` from its roles, moves its link or deletes it. Usable means enabled, unblocked and past any issued password. `breakglass` never counts, so a working recovery credential can't stand in for the last normal admin. `admin` counts while it can sign in.

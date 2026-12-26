@@ -15,13 +15,27 @@ whoever copies the fixture next.
 """
 
 import secrets
+import threading
+import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 from dulwich import porcelain
+from dulwich.client import SendPackResult
+from dulwich.objects import Blob, Commit, Tree
+from dulwich.refs import Ref
+from dulwich.repo import Repo
 
-from dfe_engine.auth import account_durability, admin_retirement, auth_settings, breakglass
-from dfe_engine.auth.accounts import AccountStore
+from dfe_engine.auth import (
+    account_durability,
+    admin_retirement,
+    auth_settings,
+    breakglass,
+    recovery_tokens,
+)
+from dfe_engine.auth.accounts import AccountStore, hash_password
 from dfe_engine.auth.bootstrap import (
     DefaultCredentialsError,
     admin_account_password,
@@ -39,10 +53,12 @@ from dfe_engine.auth.deployment_hints import (
     rotation_store_command,
 )
 from dfe_engine.gitcrud import GitCrud
+from dfe_engine.gitcrud.engine import DeployRepoBusyError, ResourceNotFoundError
 from dfe_engine.gitcrud.registry import default_registry
-from dfe_engine.gitops.repo import GitopsRepo
+from dfe_engine.gitops.dulwich_auth import RedactingErrStream
+from dfe_engine.gitops.repo import GitopsRepo, read_scope
 from dfe_engine.settings import LocalAuthSettings, SeedAccount, _get_env_overrides
-from dfe_engine.yaml_utils import yaml_load
+from dfe_engine.yaml_utils import yaml_load, yaml_load_string
 from tests.support.merge_commits import make_head_a_merge
 from tests.support.present import present
 
@@ -671,6 +687,7 @@ class TestBreakGlassHash:
             ("Breakglass:\n  enabled: sesame\n", "keys", "Breakglass", True),
             ("breakglass:\n  Enabled: sesame\n", "keys", "breakglass.Enabled", True),
             ("breakglass:\nenabled: sesame\n1: sesame\n", "keys", "1, enabled", True),
+            ("recovery_tokens: {}\nBreakglass: sesame\n", "keys", "Breakglass", True),
         ],
     )
     def test_an_unknown_value_or_key_is_logged_once_and_never_the_value(
@@ -697,6 +714,9 @@ class TestBreakGlassHash:
 
 
 # -- Two replicas, one deploy repo ----------------------------
+
+
+_USE_YAML = "governance/settings/recovery_token_use.yaml"
 
 
 def _shared_deploy_repo(tmp_path: Path) -> tuple[str, str]:
@@ -745,6 +765,408 @@ class TestTwoReplicas:
         porcelain.clone(remote, str(check))
         doc = yaml_load(check / "governance" / "settings" / "auth.yaml")
         assert doc["breakglass"]["password_hash"] == minted
+
+
+# -- Recovery tokens ------------------------------------------
+
+
+def _issue(crud: GitCrud, count: int, actor: str) -> recovery_tokens.IssuedSet:
+    """A set of *count* tokens, committed straight to main."""
+    issued = recovery_tokens.new_set(count, actor)
+    recovery_tokens.write_set(crud, issued, actor)
+    return issued
+
+
+def _on_review(tmp_path: Path, branch: str) -> dict:
+    """The auth settings the review *branch* on the shared remote carries."""
+    with Repo(str(tmp_path / "remote.git")) as repo:
+        head = repo[repo.refs[Ref(f"refs/heads/{branch}".encode())]]
+        assert isinstance(head, Commit)
+        tree = repo[head.tree]
+        assert isinstance(tree, Tree)
+        _, sha = tree.lookup_path(repo.__getitem__, b"governance/settings/auth.yaml")
+        blob = repo[sha]
+        assert isinstance(blob, Blob)
+        return yaml_load_string(blob.data.decode())
+
+
+class TestRecoveryTokens:
+    """Single-use tokens whose hashes sit beside the break-glass hash (#347)."""
+
+    def test_a_token_opens_again_until_it_has_an_admin(self, crud):
+        issued = _issue(crud, 2, "alice")
+
+        first = present(recovery_tokens.redeem(crud, issued.tokens[0]))
+        second = present(recovery_tokens.redeem(crud, issued.tokens[0]))
+
+        assert (first.remaining, second.remaining) == (1, 1)
+        assert recovery_tokens.status(crud).remaining == 2
+        assert not recovery_tokens.session_live(crud, first.token_id, first.marker)
+        assert recovery_tokens.session_live(crud, second.token_id, second.marker)
+
+        _bound(crud, second, "ops")
+
+        assert recovery_tokens.redeem(crud, issued.tokens[0]) is None
+        assert recovery_tokens.status(crud).remaining == 1
+
+    @pytest.mark.parametrize("admin", ["null", '""'])
+    def test_an_entry_with_an_empty_admin_binds_the_name_asked_for(self, crud, admin):
+        token_id = recovery_tokens.token_id_of(_issue(crud, 1, "alice").tokens[0])
+        entry = f"{{used_at: x, session: m, admin: {admin}}}"
+        crud.repo.publish({_USE_YAML: f"'{token_id}': {entry}\n"}, "edit")
+
+        assert recovery_tokens.bound_admin(crud, token_id) == ""
+        assert recovery_tokens.bind_session(crud, token_id, "m", "ops", "tester") == "ops"
+
+    def test_the_set_shares_the_file_with_the_break_glass_hash(self, crud):
+        breakglass.mint_hash(crud, MINTED_BREAKGLASS)
+        _issue(crud, 1, "alice")
+
+        doc = crud.get(breakglass.CLASS, breakglass.NAME)
+
+        assert doc["breakglass"]["password_hash"]
+        assert len(doc["recovery_tokens"]["tokens"]) == 1
+
+    def test_a_new_set_revokes_the_old_tokens_and_their_sessions(self, crud):
+        old = _issue(crud, 2, "alice")
+        opened = recovery_tokens.redeem(crud, old.tokens[0])
+        assert opened is not None
+
+        _issue(crud, 2, "alice")
+
+        assert recovery_tokens.redeem(crud, old.tokens[1]) is None
+        assert not recovery_tokens.session_live(crud, opened.token_id, opened.marker)
+
+    def test_ending_a_bound_session_leaves_the_token_spent(self, crud):
+        issued = _issue(crud, 1, "alice")
+        opened = present(recovery_tokens.redeem(crud, issued.tokens[0]))
+        _bound(crud, opened, "ops")
+
+        recovery_tokens.end_session(crud, opened.token_id, "tester")
+
+        assert not recovery_tokens.session_live(crud, opened.token_id, opened.marker)
+        assert recovery_tokens.redeem(crud, issued.tokens[0]) is None
+
+    @pytest.mark.parametrize("count", [0, -1, recovery_tokens.MAX_SET + 1])
+    def test_a_set_size_out_of_range_is_refused(self, crud, count):
+        with pytest.raises(ValueError, match="1 to"):
+            _issue(crud, count, "alice")
+
+    def test_no_set_means_no_token_works(self, crud):
+        assert recovery_tokens.redeem(crud, "dfe_rt_00000000_" + "0" * 64) is None
+        assert recovery_tokens.status(crud).issued == 0
+
+    def test_a_stale_replica_cannot_reopen_a_spent_token(self, tmp_path: Path):
+        remote, branch = _shared_deploy_repo(tmp_path)
+        first = _replica(tmp_path, "a", remote, branch)
+        token = _issue(first, 1, "alice").tokens[0]
+        second = _StaleOnce(_replica(tmp_path, "b", remote, branch))
+
+        won = present(recovery_tokens.redeem(first, token))
+        _bound(first, won, "ops")
+        # The second replica's first read predates the binding, so only its commit can tell.
+        lost = recovery_tokens.redeem(second, token)
+
+        assert lost is None
+        assert second.stale_reads == 1
+        assert recovery_tokens.status(first).remaining == 0
+
+
+class TestRecoveryTokenWritesOnAStaleView:
+    """A replica reading auth.yaml before a peer's commit must not write its old view back."""
+
+    def _replicas(self, tmp_path: Path) -> tuple[GitCrud, GitCrud]:
+        remote, branch = _shared_deploy_repo(tmp_path)
+        return _replica(tmp_path, "a", remote, branch), _replica(tmp_path, "b", remote, branch)
+
+    def test_ending_a_session_cannot_put_a_rotated_set_back(self, tmp_path: Path):
+        first, second = self._replicas(tmp_path)
+        old = _issue(first, 2, "alice")
+        opened = recovery_tokens.redeem(first, old.tokens[0])
+        assert opened is not None
+        with read_scope():
+            # The second replica's view of the deploy repo is taken here, before the rotation.
+            assert recovery_tokens.status(second).issued == 2
+            new = _issue(first, 2, "alice")
+            recovery_tokens.end_session(second, opened.token_id, "tester")
+
+        assert recovery_tokens.redeem(first, old.tokens[1]) is None
+        assert recovery_tokens.redeem(first, new.tokens[0]) is not None
+
+    def test_a_set_sent_to_review_does_not_undo_a_peers_change(self, tmp_path: Path):
+        first, second = self._replicas(tmp_path)
+        _issue(first, 1, "alice")
+        with read_scope():
+            assert recovery_tokens.status(second).issued == 1
+            minted = breakglass.mint_hash(first, MINTED_BREAKGLASS)
+            issued = recovery_tokens.new_set(1, "alice")
+            recovery_tokens.write_set(second, issued, "alice", branch="review/tokens")
+
+        assert _on_review(tmp_path, "review/tokens")["breakglass"]["password_hash"] == minted
+
+    def test_a_hash_sent_to_review_does_not_undo_a_peers_change(self, tmp_path: Path):
+        first, second = self._replicas(tmp_path)
+        _issue(first, 1, "alice")
+        with read_scope():
+            assert recovery_tokens.status(second).issued == 1
+            admin_retirement.set_retired(first, "kaz")
+            account_durability.publish_breakglass_hash(
+                second,
+                None,
+                environment="production",
+                mode="team",
+                digest=hash_password(MINTED_BREAKGLASS),
+                summary="reset password",
+                actor="kaz",
+            )
+
+        heads = porcelain.ls_remote(str(tmp_path / "remote.git")).refs
+        (branch,) = [
+            ref.decode().removeprefix("refs/heads/")
+            for ref in heads
+            if ref.startswith(b"refs/heads/dfe/")
+        ]
+        assert _on_review(tmp_path, branch)["admin_retired"] is True
+
+    def test_a_peers_mint_between_the_read_and_the_write_is_adopted(self, tmp_path: Path):
+        first, second = self._replicas(tmp_path)
+        peers: list[str] = []
+
+        class _PeerMintsAfterTheRead(GitCrud):
+            def get_remote(self, cls_name: str, name: str) -> dict:
+                found = super().get_remote(cls_name, name)
+                if not peers:
+                    peers.append(breakglass.mint_hash(first, MINTED_BREAKGLASS))
+                return found
+
+        raced = _PeerMintsAfterTheRead(second.repo, default_registry())
+
+        adopted = breakglass.mint_hash(raced, MINTED_BREAKGLASS)
+
+        assert adopted == peers[0]
+
+    @staticmethod
+    def _at_once[T](monkeypatch, *calls: Callable[[], T], committed_first: bool = False) -> list[T]:
+        """Run *calls* together, each having read the use file before any of them writes.
+
+        Their pushes go one at a time, as a forge applies them: dulwich's local transport
+        fails a push that meets another's ref lock. With *committed_first* no push goes
+        out until every call has made its commit.
+        """
+        read = recovery_tokens._read_use
+        send = GitopsRepo._send_pack
+        forge = threading.Lock()
+
+        def _one_push_at_a_time(
+            repo: GitopsRepo, refspec: bytes, errstream: RedactingErrStream, *, timeout: float
+        ) -> SendPackResult:
+            if committed_first and not getattr(waited, "pushing", False):
+                waited.pushing = True
+                all_committed.wait()
+            with forge:
+                return send(repo, refspec, errstream, timeout=timeout)
+
+        all_read = threading.Barrier(len(calls), timeout=30)
+        all_committed = threading.Barrier(len(calls), timeout=30)
+        waited = threading.local()
+
+        def _read_then_wait(crud: GitCrud) -> dict:
+            use = read(crud)
+            if not getattr(waited, "done", False):
+                waited.done = True
+                all_read.wait()
+            return use
+
+        with monkeypatch.context() as patched, ThreadPoolExecutor(len(calls)) as pool:
+            patched.setattr(recovery_tokens, "_read_use", _read_then_wait)
+            patched.setattr(GitopsRepo, "_send_pack", _one_push_at_a_time)
+            return [future.result(timeout=60) for future in [pool.submit(c) for c in calls]]
+
+    def test_two_replicas_racing_bind_one_session_to_one_name(self, tmp_path, monkeypatch):
+        first, second = self._replicas(tmp_path)
+        opened = recovery_tokens.redeem(first, _issue(first, 1, "alice").tokens[0])
+        assert opened is not None
+
+        def _bind(crud: GitCrud, name: str) -> Callable[[], object]:
+            return lambda: recovery_tokens.bind_session(
+                crud, opened.token_id, opened.marker, name, "tester"
+            )
+
+        bound = self._at_once(monkeypatch, _bind(first, "ops"), _bind(second, "eve"))
+
+        assert bound[0] == bound[1]
+        assert bound[0] in {"ops", "eve"}
+
+    def test_two_replicas_racing_end_a_session_once(self, tmp_path, monkeypatch):
+        first, second = self._replicas(tmp_path)
+        opened = recovery_tokens.redeem(first, _issue(first, 1, "alice").tokens[0])
+        assert opened is not None
+
+        def _end(crud: GitCrud) -> Callable[[], bool]:
+            return lambda: recovery_tokens.end_session(crud, opened.token_id, "tester")
+
+        # Both commits carry one second, and both are made before either is pushed.
+        now = time.time()
+        monkeypatch.setattr(time, "time", lambda: now)
+        ended = self._at_once(monkeypatch, _end(first), _end(second), committed_first=True)
+
+        assert sorted(ended) == [False, True]
+
+    def test_two_sign_ins_with_one_token_leave_one_to_bind(self, tmp_path, monkeypatch):
+        first, second = self._replicas(tmp_path)
+        token = _issue(first, 1, "alice").tokens[0]
+
+        def _redeem(crud: GitCrud) -> Callable[[], recovery_tokens.Redeemed | None]:
+            return lambda: recovery_tokens.redeem(crud, token)
+
+        opened = self._at_once(monkeypatch, _redeem(first), _redeem(second))
+        one, two = (present(session) for session in opened)
+
+        def _bind(crud: GitCrud, session: recovery_tokens.Redeemed, name: str):
+            return lambda: recovery_tokens.bind_session(
+                crud, session.token_id, session.marker, name, "tester"
+            )
+
+        bound = self._at_once(monkeypatch, _bind(first, one, "ops"), _bind(second, two, "eve"))
+
+        assert [name is None for name in bound].count(True) == 1
+        assert recovery_tokens.redeem(first, token) is None
+
+    @pytest.mark.parametrize("entry", ['"used"', "{session: x}", "[]", "null"])
+    def test_an_entry_that_cannot_be_read_counts_as_used(self, crud, entry):
+        issued = _issue(crud, 1, "alice")
+        token_id = recovery_tokens.token_id_of(issued.tokens[0])
+        crud.repo.publish({_USE_YAML: f"'{token_id}': {entry}\n"}, "edit")
+
+        assert recovery_tokens.redeem(crud, issued.tokens[0]) is None
+        assert recovery_tokens.status(crud).remaining == 0
+
+    def test_a_set_cannot_reuse_an_id(self, crud):
+        first = _issue(crud, 1, "alice")
+        assert recovery_tokens.redeem(crud, first.tokens[0]) is not None
+        _issue(crud, 1, "alice")
+
+        with pytest.raises(DeployRepoBusyError, match="id was taken"):
+            recovery_tokens.write_set(crud, first, "alice")
+
+    def test_a_new_set_skips_every_id_already_used(self, crud, monkeypatch):
+        token = _issue(crud, 1, "alice").tokens[0]
+        spent = recovery_tokens.token_id_of(token)
+        assert recovery_tokens.redeem(crud, token) is not None
+        # The next set drops the id, so only the use file still holds it.
+        _issue(crud, 1, "alice")
+        mint = recovery_tokens.mint_token
+        drawn: list[str] = []
+
+        def _spent_id_first(kind: str) -> tuple[str, str, str]:
+            token_id, token, digest = mint(kind)
+            drawn.append(token_id)
+            return (spent, token, digest) if len(drawn) == 1 else (token_id, token, digest)
+
+        monkeypatch.setattr(recovery_tokens, "mint_token", _spent_id_first)
+        issued = recovery_tokens.new_set(1, "alice", taken=recovery_tokens.taken_ids(crud))
+
+        assert list(issued.section["tokens"]) == drawn[1:]
+
+    def test_the_first_set_cannot_drop_a_hash_a_peer_commits_meanwhile(self, tmp_path):
+        first, second = self._replicas(tmp_path)
+        read = second.get_with_revision
+        minted: list[str] = []
+
+        def _peer_mints_after_the_read(cls_name: str, name: str) -> tuple[dict, str | None]:
+            try:
+                return read(cls_name, name)
+            except ResourceNotFoundError:
+                if not minted:
+                    minted.append(breakglass.mint_hash(first, MINTED_BREAKGLASS))
+                raise
+
+        second.get_with_revision = _peer_mints_after_the_read
+        _issue(second, 1, "alice")
+
+        assert breakglass.published_hash(first) == minted[0]
+
+    def test_issuing_cannot_drop_a_peers_change_to_the_file(self, tmp_path: Path):
+        first, second = self._replicas(tmp_path)
+        _issue(first, 1, "alice")
+        with read_scope():
+            assert recovery_tokens.status(second).issued == 1
+            minted = breakglass.mint_hash(first, MINTED_BREAKGLASS)
+            _issue(second, 1, "alice")
+
+        assert breakglass.published_hash(first) == minted
+
+    @pytest.mark.parametrize(
+        "writer",
+        [
+            pytest.param(lambda crud: breakglass.set_enabled(crud, False, "kaz"), id="switch"),
+            pytest.param(lambda crud: breakglass.mint_hash(crud, MINTED_BREAKGLASS), id="mint"),
+            pytest.param(lambda crud: admin_retirement.set_retired(crud, "kaz"), id="retire"),
+            pytest.param(
+                lambda crud: account_durability.publish_breakglass_hash(
+                    crud,
+                    None,
+                    environment="dev",
+                    mode="solo",
+                    digest=hash_password(MINTED_BREAKGLASS),
+                    summary="reset password",
+                    actor="kaz",
+                ),
+                id="durable-hash",
+            ),
+        ],
+    )
+    def test_another_auth_writer_cannot_put_a_rotated_set_back(self, tmp_path: Path, writer):
+        first, second = self._replicas(tmp_path)
+        old = _issue(first, 1, "alice")
+        with read_scope():
+            assert recovery_tokens.status(second).issued == 1
+            new = _issue(first, 1, "alice")
+            writer(second)
+
+        assert recovery_tokens.redeem(first, old.tokens[0]) is None
+        assert recovery_tokens.redeem(first, new.tokens[0]) is not None
+
+    def test_each_auth_writer_still_lands_its_own_change(self, tmp_path: Path):
+        first, second = self._replicas(tmp_path)
+        _issue(first, 1, "alice")
+        with read_scope():
+            assert recovery_tokens.status(second).issued == 1
+            _issue(first, 1, "alice")
+            breakglass.set_enabled(second, False, "kaz")
+            admin_retirement.set_retired(second, "kaz")
+
+        assert breakglass.is_enabled(first) is False
+        assert admin_retirement.is_retired(first) is True
+
+
+def _bound(crud: GitCrud, session: recovery_tokens.Redeemed, name: str) -> None:
+    """Bind *session* to the admin *name*, which spends its token."""
+    bound = recovery_tokens.bind_session(crud, session.token_id, session.marker, name, "tester")
+    assert bound == name
+
+
+class _StaleOnce(GitCrud):
+    """A replica whose first reads are the ones it took before a peer's write."""
+
+    def __init__(self, crud: GitCrud) -> None:
+        super().__init__(crud.repo, default_registry())
+        self._snapshot = crud.get_with_revision(breakglass.CLASS, breakglass.NAME)
+        self._use_read = False
+        self.stale_reads = 0
+
+    def get_with_revision(self, cls_name: str, name: str) -> tuple[dict, str | None]:
+        if self.stale_reads == 0:
+            self.stale_reads += 1
+            return self._snapshot
+        return super().get_with_revision(cls_name, name)
+
+    def get(self, cls_name: str, name: str) -> dict:
+        # No token had been used when the snapshot was taken.
+        if name == recovery_tokens.USE_NAME and not self._use_read:
+            self._use_read = True
+            return {}
+        return super().get(cls_name, name)
 
 
 # -- Retiring the bootstrap admin -----------------------------

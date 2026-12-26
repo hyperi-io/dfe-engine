@@ -592,10 +592,12 @@ def test_the_write_that_opens_the_breaker_says_when_to_come_back(
     assert caught.value.retry_after_seconds >= 40
 
 
-def test_a_forge_that_serves_fetches_but_drops_pushes_opens_the_breaker(
+def test_a_forge_that_serves_fetches_but_drops_push_answers_opens_the_breaker(
     tmp_path: Path, serve
 ) -> None:
-    """Each write's fetch is answered and its push is not: the write counts as failed.
+    """Each write's fetch is answered and its push is not: the breaker counts it as failed.
+
+    The forge took each push, so asking it settles the write as made.
 
     Counting calls, the answered fetch reset the count before every push failed, so
     this forge never opened the breaker and every write cost its full push timeout.
@@ -604,7 +606,7 @@ def test_a_forge_that_serves_fetches_but_drops_pushes_opens_the_breaker(
     manager = _manager()
 
     def hold(app: Callable) -> _HoldAnswers:
-        return _HoldAnswers(app, when=_is_push_upload, seconds=1.0, times=100)
+        return _HoldAnswers(app, when=_is_push_upload, seconds=3.0, times=100)
 
     repo = _clone(
         tmp_path,
@@ -613,13 +615,12 @@ def test_a_forge_that_serves_fetches_but_drops_pushes_opens_the_breaker(
         serve(bare, hold),
         metrics=GitopsMetrics(manager),
         write=GitopsWriteSettings(
-            timeout_seconds=0.3, budget_seconds=0.0, failure_threshold=2, reset_timeout=60.0
+            timeout_seconds=1.0, budget_seconds=0.0, failure_threshold=2, reset_timeout=60.0
         ),
     )
 
     for version in (1, 2):
-        with pytest.raises(GitopsUnavailableError):
-            repo.publish({"x.yaml": f"v: {version}\n"}, message="push dropped")
+        assert repo.publish({"x.yaml": f"v: {version}\n"}, message="answer dropped").pushed
     assert _breaker(manager, "opened") == 1
 
     with pytest.raises(GitopsUnavailableError):

@@ -105,6 +105,86 @@ def audit_breakglass_login(
     )
 
 
+def audit_recovery_admin(
+    actor: str,
+    username: str,
+    action: str,
+    client_ip: str | None,
+) -> None:
+    """Emit an audit event for the local admin a recovery session made or reset.
+
+    The one change break-glass or a recovery token may make, so it is logged at
+    warning to stand out, as the break-glass login is.
+
+    Args:
+        actor: The recovery session's subject.
+        username: The local admin it created or reset.
+        action: ``created`` or ``reset``.
+        client_ip: Client IP address, or None if unavailable.
+    """
+    logger.warning(
+        "auth.recovery.admin",
+        user_id=actor,
+        username=username,
+        action=action,
+        client_ip=client_ip,
+    )
+
+
+def audit_recovery_session_end(actor: str, username: str, end_published: bool) -> None:
+    """Emit an audit event for the end of the recovery session that made *username*.
+
+    Args:
+        actor: The recovery session's subject.
+        username: The local admin it made.
+        end_published: Whether the deploy repo holds the session's end. False leaves a
+            token session open for this one username. A break-glass session then ended
+            on this replica's store alone, or is open for that username if it couldn't.
+    """
+    logger.warning(
+        "auth.recovery.session_end",
+        user_id=actor,
+        username=username,
+        end_published=end_published,
+    )
+
+
+def audit_recovery_token_login(
+    token_id: str,
+    client_ip: str | None,
+    allowed: bool,
+    remaining: int | None = None,
+) -> None:
+    """Emit an audit event for every recovery-token sign-in, opened or refused.
+
+    Logged at warning like the break-glass login, because a token is the same
+    recovery credential.
+
+    Args:
+        token_id: The id the token names, empty when it was not a token at all.
+        client_ip: Client IP address, or None if unavailable.
+        allowed: Whether a recovery session was opened.
+        remaining: The other tokens not yet spent, when one was.
+    """
+    logger.warning(
+        "auth.recovery_token.login",
+        short_id=token_id,
+        client_ip=client_ip,
+        allowed=allowed,
+        remaining=remaining,
+    )
+
+
+def audit_recovery_tokens_issued(actor: str, count: int) -> None:
+    """Emit an audit event for a new recovery token set, which revokes the old one.
+
+    Args:
+        actor: The admin who issued it.
+        count: How many tokens the set holds.
+    """
+    logger.warning("auth.recovery_token.issued", admin_id=actor, count=count)
+
+
 def audit_permission_denied(
     user_id: str,
     action: str,
