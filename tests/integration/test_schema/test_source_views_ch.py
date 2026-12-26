@@ -544,6 +544,28 @@ def test_a_schema_file_moving_on_since_the_deploy_changes_no_view_and_a_new_view
     assert fenced == [["people"]]
 
 
+def test_a_view_whose_fence_failed_is_made_and_fenced_by_the_next_pass(
+    tmp_path, ch_client, manager_client, source_database, seeded_maps, monkeypatch
+):
+    db = source_database
+    source = _deployed_source(manager_client, db, tmp_path, seeded_maps, "people", [{}])
+    settings = _settings(tmp_path, db, "ecs")
+    seeded_maps.save_map(FieldMap(standard="ecs", mappings={"person": "user_name"}))
+    answers = [reconciler.TenantFenceError("refused"), 1]
+
+    def fence(_client, **_kwargs):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(reconciler, "fence_tables", fence)
+    passes = [_converge(manager_client, settings, [source], seeded_maps) for _ in range(3)]
+
+    assert [bool(done.errors) for done in passes] == [True, False, False]
+    assert [done.rebuilt for done in passes] == [[f"{db}.people_ecs"]] * 2 + [[]]
+
+
 @pytest.mark.own_clickhouse
 def test_an_org_reads_its_own_rows_alone_while_a_converge_makes_each_view(
     tmp_path, ch_client, manager_client, ch_params, source_database, seeded_maps, monkeypatch
