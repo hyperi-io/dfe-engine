@@ -239,7 +239,7 @@ def _forget_passwords(*, org: str, required: bool, stores: OrgStores) -> None:
             logger.warning(
                 "ClickHouse password not deleted, so the next reconcile deletes it",
                 org=org,
-                secret=path,
+                path=path,
                 error=str(exc),
             )
 

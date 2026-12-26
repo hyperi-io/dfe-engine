@@ -24,7 +24,7 @@ from scalo.logger import logger
 from scalo.secrets.exceptions import SecretAlreadyExistsError
 
 from dfe_engine.clickhouse.errors import is_connection_error
-from dfe_engine.clickhouse.quoting import quote_identifier, quote_literal
+from dfe_engine.clickhouse.quoting import quote_identifier
 from dfe_engine.clickhouse.role_catalogue import CATALOGUE_REF, tenant_setting
 from dfe_engine.orgs.tenant_scope import org_tenant_ids
 from dfe_engine.schema.require import missing_objects
@@ -51,6 +51,7 @@ from .models import (
 )
 from .render import (
     ReplacingGrant,
+    render_bare_user,
     render_materialise,
     render_pinned_user,
     render_policy_drop,
@@ -545,13 +546,7 @@ class ChRbacReconciler:
                     f"deleting the secret of dropped {kind} {name!r} failed; "
                     "the engine log has the reason"
                 )
-                self._apply(
-                    [
-                        f"CREATE USER IF NOT EXISTS {quote_identifier(user)} IDENTIFIED WITH "
-                        f"sha256_hash BY {quote_literal(_unstored_hash())}"
-                    ],
-                    result,
-                )
+                self._apply([render_bare_user(user, _unstored_hash())], result)
                 continue
             result.forgotten.append(f"{kind}/{name}")
 

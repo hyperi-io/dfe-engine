@@ -155,6 +155,14 @@ def render_service_role(role_def: ChServiceRole) -> list[str]:
     return stmts
 
 
+def render_bare_user(user: str, pw_hash: str) -> str:
+    """DDL for a user holding no role or grant, created only where it is absent."""
+    return (
+        f"CREATE USER IF NOT EXISTS {quote_identifier(user)} "
+        f"IDENTIFIED WITH sha256_hash BY {quote_literal(pw_hash)}"
+    )
+
+
 def render_service_user(role_def: ChServiceRole, pw_hash: str) -> list[str]:
     """DDL for a minted service USER (``mint_user``): create + grant its role.
 
