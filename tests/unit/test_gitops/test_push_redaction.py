@@ -19,7 +19,8 @@ file-descriptor-level captured output - so it sees whatever ANY layer writes to
 stderr, not just what this code chose to log.
 
 The same token must not survive on disk either: ``porcelain.clone`` persists the URL
-it cloned from into ``.git/config``, so the clone is scrubbed back to the bare URL.
+it cloned from into ``.git/config`` and the reflogs, so the clone is scrubbed back to
+the bare URL and its reflogs are deleted.
 """
 
 import base64
@@ -33,8 +34,14 @@ from dulwich.repo import Repo
 from dulwich.server import DictBackend
 from dulwich.web import make_wsgi_chain
 
-from dfe_engine.gitops.dulwich_auth import RedactingErrStream, redact_credentials
+from dfe_engine.gitops.dulwich_auth import (
+    RedactingErrStream,
+    authed_https_url,
+    redact_credentials,
+)
 from dfe_engine.gitops.repo import GitopsRemoteError, GitopsRepo
+from dfe_engine.sigma.providers.base import ProviderConfig, ProviderKind
+from dfe_engine.sigma.providers.git_repo import GitRepoProvider
 from tests.support.loopback import stop_server
 
 _TOKEN = "s3cr3t-deploy-token"
@@ -292,6 +299,45 @@ def test_reusing_an_existing_clone_rescrubs_the_stored_credentials(tmp_path: Pat
         token=_TOKEN,
     ).ensure()
     assert _files_holding(work, _TOKEN) == []
+
+
+@pytest.mark.parametrize("repo_url", ["", "git@forge.example:acme/deploy.git"], ids=["none", "ssh"])
+def test_a_clone_moved_off_https_keeps_no_old_reflog(tmp_path: Path, git_http_remote, repo_url):
+    """The reflogs go whatever the remote is now, because an older one may have had a token."""
+    url, _branch = git_http_remote
+    work = tmp_path / "work"
+    porcelain.clone(f"http://{_USER}:{_TOKEN}@{url.removeprefix('http://')}", str(work))
+
+    GitopsRepo(local_path=str(work), repo_url=repo_url).ensure()
+
+    assert not (work / ".git" / "logs").exists()
+
+
+def test_credentials_reach_the_remote_whatever_they_hold():
+    """An email address as the username, and a secret stored with a trailing newline."""
+    url = authed_https_url("https://forge.example/r.git", "bot@example.com", "a/b:c\n")
+    assert url == "https://bot%40example.com:a%2Fb%3Ac@forge.example/r.git"
+    assert "a%2Fb" not in redact_credentials(url)
+
+
+def test_the_sigma_cache_clone_keeps_no_token_from_its_url(tmp_path: Path, git_http_remote):
+    """A token written into the provider's URL is taken out with no secret configured."""
+    url, branch = git_http_remote
+    provider = GitRepoProvider(
+        ProviderConfig(
+            name="rules",
+            kind=ProviderKind.GIT_REPO,
+            options={
+                "url": f"http://{_USER}:{_TOKEN}@{url.removeprefix('http://')}",
+                "branch": branch,
+            },
+        ),
+        work_dir=tmp_path / "cache",
+    )
+    provider._clone_or_refresh()
+    provider._clone_or_refresh()
+
+    assert _files_holding(tmp_path / "cache", _TOKEN) == []
 
 
 def test_an_empty_token_still_scrubs_the_userinfo_off_disk(tmp_path: Path, git_http_remote):
