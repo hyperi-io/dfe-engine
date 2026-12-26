@@ -353,6 +353,25 @@ def _no_ch_rbac_reconcile_against_a_real_clickhouse(request):
 
 
 @pytest.fixture(autouse=True)
+def _no_saved_objects_cleared_in_a_real_clickhouse(request, monkeypatch):
+    """Test-session guard: no unit test clears saved objects in a real ClickHouse.
+
+    An org or group delete clears them in ``settings.clickhouse``, beside which a
+    developer's local stack publishes its ClickHouse. Each test gets a stand-in holding
+    the repository table, so the delete runs as it does with ClickHouse up.
+    """
+    if any(request.node.get_closest_marker(m) for m in REAL_INFRA_MARKERS):
+        return
+
+    from common.fake_repository_ch import FakeRepositoryCH
+
+    from dfe_engine.repository.clearer import SavedObjects
+
+    server = FakeRepositoryCH(applied={("dfe", "repository")})
+    monkeypatch.setattr(SavedObjects, "client", lambda _self: server)
+
+
+@pytest.fixture(autouse=True)
 def _no_tenant_fence_against_a_real_clickhouse(request):
     """Test-session guard: no unit test fences tables on a real ClickHouse client.
 

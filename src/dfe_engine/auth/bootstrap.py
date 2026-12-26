@@ -62,6 +62,7 @@ from dfe_engine.auth.groups import (
 )
 from dfe_engine.auth.role_store import RoleStore
 from dfe_engine.auth.roles import RoleConfig
+from dfe_engine.delete_marks import ClearSaved, SavedObjectsLeftError
 from dfe_engine.settings import is_dev_posture
 
 if TYPE_CHECKING:
@@ -255,6 +256,7 @@ def bootstrap_auth(
     breakglass_password: str = "",
     recovery_email: str = "",
     awaiting_repo: bool = False,
+    clear_saved: ClearSaved | None = None,
 ) -> tuple[
     AccountStore,
     GroupStore,
@@ -288,6 +290,7 @@ def bootstrap_auth(
             (``DFE_ENGINE_RECOVERY_EMAIL``). Empty falls back to ``{username}@dfe.local``.
         awaiting_repo: Gitops is on and the deploy repo isn't cloned yet, so whether the
             admin is retired isn't known and nothing is written to it.
+        clear_saved: Clears a deleted group's or account's saved objects.
 
     Returns:
         Tuple of (AccountStore, GroupStore, APIKeyStore, RoleStore, RoleConfig).
@@ -319,8 +322,10 @@ def bootstrap_auth(
     role_config = role_store.load_config()
 
     account_store = AccountStore(accounts_dir, admin_name=default_admin_name)
+    account_store.clear_saved = clear_saved
     _refuse_misspelt_seeds(account_store, seed_accounts or [])
     group_store = GroupStore(groups_dir, admin_name=default_admin_name, metrics=group_metrics)
+    group_store.clear_saved = clear_saved
     api_key_store = APIKeyStore(api_keys_dir)
 
     # Seed default groups if the store has none
@@ -477,9 +482,22 @@ def _seed_roles(dest: Path) -> None:
 
 
 def _seed_groups(group_store: GroupStore) -> None:
-    """Create default groups."""
+    """Create default groups.
+
+    One whose delete is unfinished, and can't be finished now, is created anyway: the engine
+    can't start without it, and what the earlier group saved stays with the new one.
+    """
     for name, (roles, description) in _DEFAULT_GROUPS.items():
-        group_store.create(name, roles=roles, description=description)
+        try:
+            group_store.create(name, roles=roles, description=description)
+        except SavedObjectsLeftError as exc:
+            logger.warning(
+                "default group created over saved objects an earlier one of its name left",
+                group=name,
+                error=str(exc.__cause__ or exc),
+            )
+            group_store.forget_delete(name)
+            group_store.create(name, roles=roles, description=description)
 
 
 def _config_password_wins(
@@ -551,14 +569,23 @@ def _reconcile_seed_accounts(
         change_required = spec.username in issued
         account = account_store.get(spec.username)
         if account is None:
-            account_store.create(
-                spec.username,
-                spec.password,
-                groups=wanted_groups,
-                email=spec.email,
-                change_required=change_required,
-                allow_protected=account_store.protected.is_protected(spec.username),
-            )
+            try:
+                account_store.create(
+                    spec.username,
+                    spec.password,
+                    groups=wanted_groups,
+                    email=spec.email,
+                    change_required=change_required,
+                    allow_protected=account_store.protected.is_protected(spec.username),
+                )
+            except SavedObjectsLeftError as exc:
+                logger.error(
+                    "account not seeded: saved objects of a deleted account of its name are still "
+                    "stored, so the next start seeds it",
+                    username=spec.username,
+                    error=str(exc.__cause__ or exc),
+                )
+                continue
             seeded.append(spec.username)
             logger.info(f"Seeded named account '{spec.username}'")
         else:

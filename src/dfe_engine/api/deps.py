@@ -58,8 +58,10 @@ from dfe_engine.auth.reauth import REAUTH_HEADER, ReauthKind, grant_allows, gran
 from dfe_engine.auth.recovery_tokens import SUBJECT_PREFIX as RECOVERY_SUBJECT_PREFIX
 from dfe_engine.auth.roles import RoleConfig
 from dfe_engine.auth.sessions import SESSION_CLAIM, session_ended
+from dfe_engine.delete_marks import SavedObjectsLeftError
 from dfe_engine.gitcrud.retention import effective_settings
 from dfe_engine.http_errors import describe_http_error, failure_reference
+from dfe_engine.orgs.registry import UnreadableOrgError
 from dfe_engine.orgs.role_groups import org_role_groups_held
 from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.orgs.tenant_scope import org_tenant_ids, resolve_orgs
@@ -656,11 +658,14 @@ def session_accounts(request: Request, user_id: str) -> tuple[Any, Any]:
 
 
 def org_session_denied(*, org: str, request: Request) -> tuple[str, str] | None:
-    """``(code, message)`` when *org* is a registered org that is disabled, else None."""
+    """``(code, message)`` when *org* is a registered org that is disabled or does not load, else None."""
     registry = getattr(request.app.state, "org_registry", None)
     if (not (org)) or (registry is None):
         return None
-    record = registry.get(org)
+    try:
+        record = registry.get(org)
+    except UnreadableOrgError:
+        return "org_unreadable", "Your organisation's file does not load, so you can't sign in"
     if (record is None) or (record.enabled):
         return None
     return "org_disabled", "Your organisation is disabled"
@@ -799,6 +804,7 @@ async def get_current_user(request: Request) -> AuthContext:
                 # The configured provider, not the protocol: a deployment running
                 # this path AND the RP callback must stamp one name for one IdP,
                 # or the guard reads its second path as another identity.
+                await jit.finish_earlier_deletes(oidc_subject)
                 jit.ensure_account(
                     oidc_subject,
                     asserted,
@@ -1157,6 +1163,20 @@ def registered_orgs(request: Request) -> list[Any]:
     return list(org_registry.list()) if org_registry is not None else []
 
 
+def unreadable_orgs(request: Request) -> frozenset[str]:
+    """The names of the orgs whose files do not load."""
+    org_registry = getattr(request.app.state, "org_registry", None)
+    return org_registry.unreadable() if org_registry is not None else frozenset()
+
+
+def claims_unreadable_org(request: Request, user: AuthContext) -> bool:
+    """Whether one of *user*'s orgs can't be told, while an org file does not load."""
+    if not unreadable_orgs(request):
+        return False
+    orgs = registered_orgs(request)
+    return not all(resolve_orgs([marker], orgs) for marker in user.org_ids)
+
+
 def request_tenancy(request: Request) -> Tenancy:
     """The orgs and ingest credentials as they are now, for a compile this request runs."""
     return Tenancy.read(request.app.state.org_registry)
@@ -1171,7 +1191,11 @@ def refuse_unknown_orgs(request: Request, names: Iterable[str]) -> None:
 
     Raises:
         ProblemError: 422 ``unknown_org`` naming every unregistered org.
+        UnreadableOrgError: Answered 503, a named org's file does not load.
     """
+    names = list(names)
+    if broken := sorted(unreadable_orgs(request).intersection(names)):
+        raise UnreadableOrgError(broken)
     known = {org.name for org in registered_orgs(request)}
     unknown = [name for name in dict.fromkeys(names) if name and name not in known]
     if unknown:
@@ -1489,6 +1513,23 @@ require_org_reauth = require_reauth(kind="org", param="name")
 require_retention_setting_reauth = require_setting_reauth(setting="retention")
 require_recovery_tokens_reauth = require_setting_reauth(setting="recovery-tokens")
 require_ingest_listeners_reauth = require_setting_reauth(setting="ingest_listeners")
+
+
+def clear_deleted_group(state: Any, name: str) -> None:
+    """Clear the saved objects of the group just deleted, leaving them to the reconcile where that fails."""
+    try:
+        state.group_store.finish_delete(name)
+    except SavedObjectsLeftError as exc:
+        logger.warning(
+            "saved objects of a deleted group are still stored, for a reconcile to clear",
+            group=name,
+            error=str(exc.__cause__ or exc),
+        )
+        trigger = getattr(state, "saved_objects_reconcile", None)
+        if trigger is not None:
+            trigger.request()
+
+
 require_group_reauth = require_reauth(kind="group", param="name")
 require_provider_reauth = require_reauth(kind="provider", param="name")
 require_role_reauth = require_reauth(kind="role", param="name")

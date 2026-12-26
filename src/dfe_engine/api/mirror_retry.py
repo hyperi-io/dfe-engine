@@ -1,11 +1,14 @@
 #  Project:      dfe-engine
 #  File:         api/mirror_retry.py
-#  Purpose:      Sync a mirror Secret again while the last Kubernetes API call for it failed
+#  Purpose:      Retry a refused mirror Secret write, and what a credential lock timeout stopped
 #  Language:     Python
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """Retry a mirror Secret the Kubernetes API refused, until it takes the write.
+
+What the credential lock stopped, a bearer secret sync or a create's put-back, is run
+again here too.
 
 The mirrors are otherwise written only at startup and on a change, so one refused
 write would leave a revoked ingest token accepted until the next change. Each retry
@@ -46,6 +49,10 @@ async def _sync(app: Any) -> _Synced:
     request = Request({"type": "http", "method": "POST", "app": app, "headers": []})
     outcome = _Synced()
     async with background_write_turn(request):
+        try:
+            await run_blocking(app.state.org_registry.finish_left)
+        except Exception as exc:  # kept for the next run
+            outcome.errors.append(f"ingest_credentials: {type(exc).__name__}")
         broken = {entry.use for entry in kube_health().broken()}
         if "bearer_token_mirror" in broken:
             try:
@@ -89,6 +96,9 @@ def start_mirror_retry(app: Any) -> ReconcileTrigger:
         if use in _MIRRORS:
             trigger.retry()
 
+    app.state.org_registry.on_left = trigger.retry
+    if app.state.org_registry.has_left:  # startup's own sync may have been stopped
+        trigger.retry()
     kube_health().on_failed(retry)
     for entry in kube_health().broken():
         retry(entry.use)

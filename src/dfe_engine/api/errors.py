@@ -333,9 +333,11 @@ def install_exception_handlers(app: FastAPI) -> None:
     from dfe_engine.api.v1.scim import SCIM_ROOT, scim_error
     from dfe_engine.appmgmt.appconfig import SharedInstanceConflictError
     from dfe_engine.appmgmt.contract import RefusedConfigError
+    from dfe_engine.auth.api_keys import UnreadableKeyFileError
     from dfe_engine.auth.auth_settings import AuthSettingsError
     from dfe_engine.auth.models import AuthenticationError, AuthorizationError
     from dfe_engine.auth.protected_accounts import ProtectedAccountError
+    from dfe_engine.delete_marks import SavedObjectsLeftError
     from dfe_engine.fieldmap.registry import FieldMapFileError
     from dfe_engine.gitcrud.engine import DeployRepoBusyError, ResourceNotFoundError
     from dfe_engine.gitops.repo import (
@@ -345,6 +347,7 @@ def install_exception_handlers(app: FastAPI) -> None:
     )
     from dfe_engine.names import InvalidNameError
     from dfe_engine.orgs.ingest_credentials import RecordNotChangedError
+    from dfe_engine.orgs.registry import UnreadableOrgError
     from dfe_engine.orgs.token_listeners import (
         ListenersNotStoredError,
         ListWriteRefusedError,
@@ -468,6 +471,43 @@ def install_exception_handlers(app: FastAPI) -> None:
             RECORD_NOT_CHANGED_MESSAGE,
             exc.__cause__ or exc,
             event="record not changed",
+            route=route_template(request.scope),
+        )
+        return problem_response(error.problem, error.headers)
+
+    @app.exception_handler(UnreadableKeyFileError)
+    async def unreadable_key_file(request: Request, exc: UnreadableKeyFileError):
+        error = backend_failure(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            f"{exc}. Fix the file, then send the request again.",
+            exc,
+            event="API key file not loadable",
+            route=route_template(request.scope),
+        )
+        return problem_response(error.problem, error.headers)
+
+    # A name a deleted org or group still holds, because ClickHouse would not clear it.
+    @app.exception_handler(SavedObjectsLeftError)
+    async def saved_objects_left(request: Request, exc: SavedObjectsLeftError):
+        error = backend_failure(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            f"{exc} so nothing may take its name or ids yet. {exc.advice}",
+            exc.__cause__ or exc,
+            event="saved objects of a delete not cleared",
+            route=route_template(request.scope),
+        )
+        return problem_response(error.problem, error.headers)
+
+    @app.exception_handler(UnreadableOrgError)
+    async def unreadable_org_file(request: Request, exc: UnreadableOrgError):
+        error = backend_failure(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            f"{exc}. Fix the file, then send the request again.",
+            exc,
+            event="org file not loadable",
             route=route_template(request.scope),
         )
         return problem_response(error.problem, error.headers)

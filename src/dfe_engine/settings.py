@@ -29,6 +29,7 @@ from scalo.crypto import CryptoProfile, TlsException, widen
 from .names import MAX_NAME_LENGTH
 from .orgs.available_ids import DEFAULT_LIMIT as AVAILABLE_IDS_LIMIT
 from .orgs.available_ids import DEFAULT_TIMEOUT_SECONDS as AVAILABLE_IDS_TIMEOUT_SECONDS
+from .orgs.credential_lock import DEFAULT_TIMEOUT_SECONDS as CREDENTIAL_LOCK_TIMEOUT_SECONDS
 from .orgs.models import MAX_ORG_NAME_LENGTH, ORG_NAME_PATTERN, TenantId
 from .outbound_tls import OutboundTls
 from .transport import SourceTransport
@@ -2517,6 +2518,14 @@ class OrgsSettings(BaseModel):
             "DFE_ENGINE_ORGS_AVAILABLE_IDS_TIMEOUT_SECONDS."
         ),
     )
+    credential_lock_timeout_seconds: int = Field(
+        default=CREDENTIAL_LOCK_TIMEOUT_SECONDS,
+        gt=0,
+        description=(
+            "Seconds an ingest credential write waits for another engine's to end before it "
+            "answers 503. DFE_ENGINE_ORGS_CREDENTIAL_LOCK_TIMEOUT_SECONDS."
+        ),
+    )
 
 
 class DFESettings(BaseModel):
@@ -2956,6 +2965,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_DEPLOYMENT_LIBRARY_MAX_ARTIFACT_BYTES": "deployment.library_max_artifact_bytes",
             "DFE_ENGINE_ORGS_AVAILABLE_IDS_LIMIT": "orgs.available_ids_limit",
             "DFE_ENGINE_ORGS_AVAILABLE_IDS_TIMEOUT_SECONDS": "orgs.available_ids_timeout_seconds",
+            "DFE_ENGINE_ORGS_CREDENTIAL_LOCK_TIMEOUT_SECONDS": "orgs.credential_lock_timeout_seconds",
             "DFE_ENGINE_DETECTION_GUARD_PREVIEW_WINDOW_MINUTES": "hunts.detection_guard.preview_window_minutes",
             "DFE_ENGINE_DETECTION_GUARD_PREVIEW_MAX_ROWS": "hunts.detection_guard.preview_max_rows",
             "DFE_ENGINE_DETECTION_GUARD_WARN_PER_DAY": "hunts.detection_guard.warn_per_day",

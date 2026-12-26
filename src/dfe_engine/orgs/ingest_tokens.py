@@ -35,6 +35,7 @@ No token is ever logged, and none is read back out of the API after the request
 that mints it.
 """
 
+import functools
 import secrets as random_tokens
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any, assert_never
@@ -43,6 +44,7 @@ from scalo.logger import logger
 from scalo.secrets import SecretsManager
 
 from dfe_engine.kube_health import kube_health
+from dfe_engine.orgs.credential_lock import CredentialLockError
 from dfe_engine.orgs.ingest_credentials import (
     BEARER_LISTENERS,
     SYNTHETIC_DATA_CREDENTIAL,
@@ -153,10 +155,29 @@ def listing_credentials(tenancy: Tenancy, listener: IngestListener) -> list[Inge
     ]
 
 
+def _accepted_listed(tenancy: Tenancy) -> frozenset[IngestListener]:
+    """The listeners an accepted credential lists."""
+    return frozenset(
+        listener for listener in BEARER_LISTENERS if listing_credentials(tenancy, listener)
+    )
+
+
+def unreadable_listed(tenancy: Tenancy) -> frozenset[IngestListener]:
+    """The listeners listed by a credential naming an org whose file does not load."""
+    return frozenset(
+        listener
+        for credential in tenancy.credentials
+        if credential.name != SYNTHETIC_DATA_CREDENTIAL and tenancy.touches_unreadable(credential)
+        for listener in credential.listeners
+    )
+
+
 def listeners_needing_token(tenancy: Tenancy) -> frozenset[IngestListener]:
-    """The listeners stored as closed, and those an accepted credential lists."""
-    listed = (listener for listener in BEARER_LISTENERS if listing_credentials(tenancy, listener))
-    return tenancy.token_listeners.union(listed)
+    """The listeners stored as closed, and those a credential lists.
+
+    A credential whose token is refused only because an org file does not load still counts.
+    """
+    return tenancy.token_listeners | _accepted_listed(tenancy) | unreadable_listed(tenancy)
 
 
 def listeners_left_closed(tenancy: Tenancy, credential: IngestCredential) -> list[IngestListener]:
@@ -231,9 +252,14 @@ def bearer_entries(credentials: Iterable[IngestCredential], secrets: DfeSecrets)
 
 
 def accepted_credentials(tenancy: Tenancy) -> list[IngestCredential]:
-    """The credentials the receiver accepts: those whose owning org is registered and enabled."""
+    """The credentials the receiver accepts: those whose owning org is registered and enabled.
+
+    One naming an org whose file does not load is refused.
+    """
     enabled = {org.name for org in tenancy.orgs if org.enabled}
-    return [c for c in tenancy.credentials if c.org in enabled]
+    return [
+        c for c in tenancy.credentials if c.org in enabled and not tenancy.touches_unreadable(c)
+    ]
 
 
 def mirror_bearer_tokens(entries: dict[str, str], mirror: SecretsManager) -> list[str]:
@@ -276,7 +302,8 @@ def _record_listed(registry: OrgRegistry) -> Tenancy:
     cannot be written is logged.
     """
     tenancy = Tenancy.read(registry)
-    missing = listeners_needing_token(tenancy) - tenancy.token_listeners
+    # Not those of an unreadable org, which must be as they were once its file is fixed.
+    missing = _accepted_listed(tenancy) - tenancy.token_listeners
     if not missing:
         return tenancy
     try:
@@ -299,7 +326,8 @@ def sync_bearer_tokens(
 ) -> list[str]:
     """Rewrite each listener's bearer secret that no longer matches the accepted credentials.
 
-    One sync runs at a time, on ``registry.bearer_lock``.
+    One sync runs at a time across every engine on the registry's directory, on
+    ``registry.bearer_lock``, and no credential write lands while it runs.
 
     Args:
         registry: The org registry holding the credentials.
@@ -312,23 +340,31 @@ def sync_bearer_tokens(
         The listeners whose secret, or mirror Secret key, was rewritten.
 
     Raises:
-        SecretsError: The backend or the mirror Secret refused. The backend is written
-            first, so a refused mirror leaves it current and the next sync retries the mirror.
+        SecretsError: The backend or the mirror Secret refused, or another engine kept the
+            lock. The backend is written first, so a refused mirror leaves it current and
+            the next sync retries the mirror.
     """
     rewritten: set[str] = set()
-    with registry.bearer_lock:
-        tenancy = _record_listed(registry)
-        if change is not None:
-            tenancy = change(tenancy)
-        entries = bearer_entries(accepted_credentials(tenancy), secrets)
-        for listener, content in entries.items():
-            path = bearer_secret_path(listener)
-            if secrets.get_or_none(path) == content:
-                continue
-            secrets.put(path, content)
-            rewritten.add(listener)
-        if mirror is not None:
-            rewritten.update(mirror_bearer_tokens(entries, mirror))
+    try:
+        with registry.bearer_lock:
+            tenancy = _record_listed(registry)
+            if change is not None:
+                tenancy = change(tenancy)
+            entries = bearer_entries(accepted_credentials(tenancy), secrets)
+            for listener, content in entries.items():
+                path = bearer_secret_path(listener)
+                if secrets.get_or_none(path) == content:
+                    continue
+                secrets.put(path, content)
+                rewritten.add(listener)
+            if mirror is not None:
+                rewritten.update(mirror_bearer_tokens(entries, mirror))
+    except CredentialLockError:
+        # Nothing was synced, so a token replaced since may still be accepted.
+        registry.leave(
+            "bearer-sync", functools.partial(sync_bearer_tokens, registry, secrets, mirror)
+        )
+        raise
     return [listener for listener in BEARER_LISTENERS if listener in rewritten]
 
 

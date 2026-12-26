@@ -30,28 +30,58 @@ Usage::
 
 import functools
 import threading
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from scalo.concurrency import run_blocking
+from scalo.logger import logger
 
 from dfe_engine.auth.audit import (
     audit_org_change,
     audit_org_hyperdx_failed,
     audit_org_hyperdx_provisioned,
 )
-from dfe_engine.orgs.ingest_credentials import IngestListener
+from dfe_engine.delete_marks import MarkNotStoredError, SavedObjectsLeftError
+from dfe_engine.orgs.bound_records import (
+    OrgStores,
+    clear_earlier_org,
+    clear_org_objects,
+    finish_claimed_deletes,
+    finish_org_delete,
+)
+from dfe_engine.orgs.ingest_credentials import IngestListener, RecordNotChangedError
 from dfe_engine.orgs.models import Org
 from dfe_engine.orgs.registry import OrgRegistry
 from dfe_engine.orgs.role_groups import (
-    clear_earlier_org,
     drop_org_role_groups,
     ensure_org_role_groups,
+    org_role_groups,
 )
+from dfe_engine.orgs.tenant_scope import org_tenant_ids
 
 if TYPE_CHECKING:
-    from dfe_engine.auth.api_keys import APIKeyStore
-    from dfe_engine.auth.groups import GroupStore
+    from collections.abc import Awaitable, Callable
+
     from dfe_engine.hyperdx.client import HyperDXClient
+
+
+ENGINE_ACTOR = "engine"
+
+
+@dataclass(frozen=True, slots=True)
+class FinishedDeletes:
+    """What one run over the marked deletes left."""
+
+    errors: list[str]
+    """One line for each delete still unfinished."""
+
+
+def _unfinished(*, exc: Exception, kind: str, name: str) -> str:
+    """Log why a mark stays, and say whose."""
+    logger.warning(
+        "a clean-up is not finished", kind=kind, name=name, error=str(exc.__cause__ or exc)
+    )
+    return f"the clean-up of {kind} {name!r} is not finished; the engine log has the reason"
 
 
 class OrgLifecycleManager:
@@ -67,13 +97,13 @@ class OrgLifecycleManager:
         self,
         registry: OrgRegistry,
         hyperdx_client: HyperDXClient | None = None,
-        group_store: GroupStore | None = None,
-        key_store: APIKeyStore | None = None,
+        stores: OrgStores | None = None,
+        on_providers_removed: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._registry = registry
         self._hdx = hyperdx_client
-        self._groups = group_store
-        self._keys = key_store
+        self._stores = stores
+        self._on_providers_removed = on_providers_removed
         # Creates and deletes take turns, so neither removes the other's groups.
         self._lock = threading.Lock()
 
@@ -106,15 +136,24 @@ class OrgLifecycleManager:
 
         Raises:
             ValueError: If an org with this name already exists.
-            RoleGroupsLeftError: If groups an earlier org of this name left, or keys
+            OrgRecordsLeftError: If groups an earlier org of this name left, or keys
                 naming them, are still there, so nothing is created.
         """
-        # Off the event loop, since the write waits for any bearer secret sync under way.
-        org = await run_blocking(
-            functools.partial(
-                self._create, name, actor=admin_id, org_ids=org_ids, display_name=display_name
+        removed: list[str] = []
+        try:
+            # Off the event loop, since the write waits for any bearer secret sync under way.
+            org = await run_blocking(
+                functools.partial(
+                    self._create,
+                    name,
+                    actor=admin_id,
+                    org_ids=org_ids,
+                    display_name=display_name,
+                    removed=removed,
+                )
             )
-        )
+        finally:
+            await self._stop_serving(removed)
         await self._provision_hyperdx(org)
         audit_org_change(admin_id=admin_id, org_name=name, change="created")
         return org
@@ -138,44 +177,204 @@ class OrgLifecycleManager:
             ListenersNotStoredError: If a listener added since could not be closed.
             SecretsError: If its tokens could not be taken off the receiver.
             RecordNotChangedError: If the disk kept the org or one of its credentials.
-            RoleGroupsLeftError: If the org is gone and its groups are not.
+            OrgRecordsLeftError: If the org is gone and what was bound to it is not.
         """
         org = self._registry.get(name)
         if org is None:
             raise KeyError(name)
 
         # Off the event loop, since a delete waits for any bearer secret sync under way.
-        await run_blocking(functools.partial(self._delete, name, admin_id=admin_id, held=held))
+        removed: list[str] = []
+        try:
+            await run_blocking(
+                functools.partial(self._delete, name, admin_id=admin_id, held=held, removed=removed)
+            )
+        finally:
+            await self._stop_serving(removed)
+
+    async def claim(self, *, actor: str, markers: set[str]) -> None:
+        """Finish each marked delete holding one of *markers*, for a write about to take them.
+
+        Raises:
+            OrgRecordsLeftError: Records bound to a deleted org may still be there.
+            SavedObjectsLeftError: Its saved objects are still stored.
+        """
+        removed: list[str] = []
+        try:
+            await run_blocking(functools.partial(self._claim, actor, markers, removed))
+        finally:
+            await self._stop_serving(removed)
+
+    def _claim(self, actor: str, markers: set[str], removed: list[str]) -> None:
+        with self._lock:
+            if self._stores is not None:
+                finish_claimed_deletes(
+                    actor=actor, markers=markers, removed_providers=removed, stores=self._stores
+                )
+
+    def finish_marked_deletes(self, *, removed: list[str]) -> FinishedDeletes:
+        """Finish every delete of an org, group or account, and every dropped tenant id, still marked.
+
+        Args:
+            removed: Collects the sign-in providers deleted, for the caller to stop serving.
+
+        """
+        if self._stores is None:
+            return FinishedDeletes(errors=[])
+        stores = self._stores
+        unfinished = []
+        for name in self._registry.deletes.names():
+            try:
+                finish_org_delete(
+                    actor=ENGINE_ACTOR, org=name, removed_providers=removed, stores=stores
+                )
+            except Exception as exc:  # one mark that can't be finished must not stop the rest
+                unfinished.append(_unfinished(kind="org", name=name, exc=exc))
+        for name in stores.groups.deletes.names():
+            try:
+                stores.groups.finish_delete(name)
+            except Exception as exc:  # as above
+                unfinished.append(_unfinished(kind="group", name=name, exc=exc))
+        if stores.accounts is not None:
+            for name in stores.accounts.deletes.names():
+                try:
+                    stores.accounts.finish_delete(name)
+                except Exception as exc:  # as above
+                    unfinished.append(_unfinished(kind="account", name=name, exc=exc))
+        return FinishedDeletes(errors=unfinished)
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
     def _create(
-        self, name: str, *, actor: str, org_ids: list[str] | None, display_name: str
+        self,
+        name: str,
+        *,
+        actor: str,
+        org_ids: list[str] | None,
+        display_name: str,
+        removed: list[str],
     ) -> Org:
         with self._lock:
-            if self._registry.get(name) is None and self._groups is not None:
-                # An earlier org of this name may have left members in them, or keys naming them.
-                clear_earlier_org(
-                    actor=actor, group_store=self._groups, key_store=self._keys, org=name
+            absent = self._registry.get(name) is None
+            if absent:
+                # Ahead of any write: the create checks every org's tenant ids.
+                self._registry.require_readable()
+            if absent and self._stores is not None:
+                finish_claimed_deletes(
+                    actor=actor,
+                    markers={name, *(org_ids or [])},
+                    removed_providers=removed,
+                    stores=self._stores,
                 )
-            # Ahead of the record, so a create that fails here can be sent again.
-            if self._groups is not None:
-                ensure_org_role_groups(group_store=self._groups, org=name)
-            return self._registry.create(name, org_ids=org_ids, display_name=display_name)
+            # Held from the look to the write, or another engine's new org of the name is cleared.
+            with self._registry.bearer_lock:
+                if self._stores is not None and self._registry.get(name) is None:
+                    # An earlier org of this name may have left records the new one would take.
+                    clear_earlier_org(
+                        actor=actor, org=name, removed_providers=removed, stores=self._stores
+                    )
+                try:
+                    # Ahead of the record, so a create that fails here can be sent again.
+                    if self._stores is not None:
+                        ensure_org_role_groups(group_store=self._stores.groups, org=name)
+                    return self._registry.create(name, org_ids=org_ids, display_name=display_name)
+                except Exception:
+                    self._drop_groups_with_no_record(name)
+                    raise
 
-    def _delete(self, name: str, *, admin_id: str, held: frozenset[IngestListener]) -> None:
+    def _delete(
+        self,
+        name: str,
+        *,
+        admin_id: str,
+        held: frozenset[IngestListener],
+        removed: list[str],
+    ) -> None:
         with self._lock:
-            self._registry.delete(name, held=held)
-            audit_org_change(admin_id=admin_id, org_name=name, change="deleted")
-            # The groups go once the org has, so a refused delete leaves them and their members.
-            self._drop_groups(name)
+            org = self._registry.get(name)
+            if org is None:
+                raise KeyError(name)
+            tenant_ids = org_tenant_ids(org)
+            try:
+                # Stored ahead of the record going, so a delete cut short is known after a restart.
+                with self._registry.deletes.marking(name, tenant_ids) as dropped:
+                    self._delete_marked(
+                        name,
+                        admin_id=admin_id,
+                        held=held,
+                        removed=removed,
+                        tenant_ids=list(dict.fromkeys([*dropped, *tenant_ids])),
+                        dropped=dropped,
+                    )
+            except MarkNotStoredError as exc:
+                raise RecordNotChangedError(f"Org '{name}' not removed") from exc
 
-    def _drop_groups(self, name: str) -> None:
-        """Raises: RoleGroupsLeftError: One of *name*'s two groups could not be removed."""
-        if self._groups is not None:
-            drop_org_role_groups(group_store=self._groups, org=name)
+    def _delete_marked(
+        self,
+        name: str,
+        *,
+        admin_id: str,
+        held: frozenset[IngestListener],
+        removed: list[str],
+        tenant_ids: list[str],
+        dropped: list[str],
+    ) -> None:
+        """Delete org *name* while its delete is marked, keeping the mark while anything is left.
+
+        *dropped* is what an unfinished update had noted, which a refused delete leaves marked.
+        """
+        try:
+            self._registry.delete(name, held=held)
+        except Exception:
+            if self._registry.holds(name) and not dropped:
+                self._registry.deletes.remove(name)
+            raise
+        audit_org_change(admin_id=admin_id, org_name=name, change="deleted")
+        passwords_gone = True
+        # Once the org has gone, so a refused delete leaves them, and nothing made during it stays.
+        if self._stores is not None:
+            passwords_gone = clear_earlier_org(
+                actor=admin_id,
+                org=name,
+                passwords_required=False,
+                removed_providers=removed,
+                stores=self._stores,
+            )
+            try:
+                clear_org_objects(org=name, stores=self._stores, tenant_ids=tenant_ids)
+            except SavedObjectsLeftError as exc:
+                logger.warning(
+                    "saved objects of a deleted org are still stored, for a reconcile to clear",
+                    org=name,
+                    error=str(exc.__cause__ or exc),
+                )
+                return
+        # A password left behind keeps the mark, so no later org of the name is made over it.
+        if passwords_gone:
+            self._registry.deletes.remove(name)
+
+    def _drop_groups_with_no_record(self, name: str) -> None:
+        """Take back the groups a create made for an org it could not write."""
+        if self._stores is None:
+            return
+        try:
+            if self._registry.get(name) is None:
+                groups = self._stores.groups
+                made = [group for group in org_role_groups(org=name) if groups.holds(group)]
+                drop_org_role_groups(group_store=groups, org=name)
+                for group in made:
+                    # Made by this create, so nothing was saved under it.
+                    if not groups.holds(group):
+                        groups.forget_delete(group)
+        except Exception as exc:  # the create's own failure is the one to report
+            logger.warning("org role groups left by a failed create", org=name, error=str(exc))
+
+    async def _stop_serving(self, providers: list[str]) -> None:
+        """Tell the sign-in routes that *providers* have gone."""
+        if providers and self._on_providers_removed is not None:
+            await self._on_providers_removed()
 
     async def _provision_hyperdx(self, org: Org) -> None:
         """Make sure the deployment's HyperDX team exists before the org is used.
