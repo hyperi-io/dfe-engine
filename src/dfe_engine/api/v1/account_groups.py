@@ -651,6 +651,9 @@ async def create_group(
     store: GroupStore = request.app.state.group_store
     account_store: AccountStore = request.app.state.account_store
     unavailable = ProblemError(409, f"Group name '{body.name}' is not available", code="conflict")
+    # Off the event loop, ahead of the create, which would clear them on it.
+    if store.deletes.claimed({body.name}):
+        await run_blocking(functools.partial(store.finish_delete, body.name))
     # create() decides, not get(): get() reports a stored group that does not load as absent.
     try:
         group = store.create(

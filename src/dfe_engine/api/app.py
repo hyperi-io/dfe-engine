@@ -176,11 +176,13 @@ def _seed_orgs(app: FastAPI, settings: DFESettings, *, auth_dir: Path) -> None:
         # The app's own stores are built after this step at start, so these read the same files.
         groups = GroupStore(auth_dir / "groups", admin_name=settings.auth.local.admin_name)
         groups.clear_saved = app.state.saved_objects
+        accounts = AccountStore(auth_dir / "accounts")
+        accounts.clear_saved = app.state.saved_objects
         stores = OrgStores(
             clear_saved=app.state.saved_objects,
             groups=groups,
             keys=APIKeyStore(auth_dir / "api-keys"),
-            accounts=AccountStore(auth_dir / "accounts"),
+            accounts=accounts,
             providers=OIDCProviderRegistry(auth_dir / "oidc-providers"),
             secrets=getattr(app.state, "dfe_secrets", None) or build_secrets(settings.secrets),
         )
@@ -195,7 +197,7 @@ def _seed_orgs(app: FastAPI, settings: DFESettings, *, auth_dir: Path) -> None:
 
 
 def _finish_deletes_in_the_background(app: FastAPI) -> None:
-    """Finish each org and group delete still marked, now and after every org write.
+    """Finish each delete or dropped tenant id still marked, now and after every org write or account delete.
 
     A run that leaves one unfinished is run again with back-off, so a delete made while
     ClickHouse is down is finished once it answers.
@@ -220,6 +222,7 @@ def _finish_deletes_in_the_background(app: FastAPI) -> None:
     )
     app.state.saved_objects_reconcile = trigger
     app.state.org_registry.on_change(trigger.request)
+    app.state.account_store.on_delete_marked = trigger.request
     trigger.request()
 
 
@@ -389,10 +392,11 @@ def _start_from_stored_content(
             reconciled, transforms = _compile_deploy_repo(app, settings, crud, source_registry)
 
     with _named_step("accounts"):
-        stores = accounts(gitcrud=crud, awaiting_repo=awaiting_repo)
+        stores = accounts(
+            gitcrud=crud, awaiting_repo=awaiting_repo, clear_saved=app.state.saved_objects
+        )
     # Seeded orgs skip the lifecycle, so every org's admin and viewer groups are made here.
     group_store = stores[1]
-    group_store.clear_saved = app.state.saved_objects
     with _named_step("org role groups"):
         for org in app.state.org_registry.list():
             try:

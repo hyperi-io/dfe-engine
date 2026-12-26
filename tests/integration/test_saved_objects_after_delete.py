@@ -1,12 +1,12 @@
 #  Project:      dfe-engine
 #  File:         tests/integration/test_saved_objects_after_delete.py
-#  Purpose:      An org delete takes its saved objects out of a real ClickHouse, at once or once it answers
+#  Purpose:      A delete takes its saved objects out of a real ClickHouse, at once or once it answers
 #  Language:     Python
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-"""An org delete against a real ClickHouse that goes away and comes back.
+"""Org and account deletes against a real ClickHouse that goes away and comes back.
 
 The engine reaches the server through a relay, which drops every connection while the
 server is meant to be down.
@@ -39,6 +39,11 @@ pytestmark = pytest.mark.integration
 ORGS = "/api/v1/orgs"
 ACME = [("org", "acme"), ("group", "acme-admins"), ("group", "acme-viewers")]
 KEPT = [("org", "beta")]
+EXTRA_ID = ("org", "t-beta")
+CAROL = ("user", "carol")
+ACCOUNTS = "/api/v1/auth/accounts"
+PASSWORD = "A-long-enough-passphrase-1"
+ACCOUNT = {"username": "carol", "password": PASSWORD, "name": "carol", "groups": ["dfe-viewers"]}
 
 
 class _Relay:
@@ -134,10 +139,12 @@ def stack(
             )
             client.headers["Authorization"] = f"Bearer {login.json()['access_token']}"
             store = RepositoryStore(manager.get_clickhouse_client(), database=database)
-            for name in ("acme", "beta"):
-                resp = client.post(ORGS, json={"name": name})
+            for body in ({"name": "acme"}, {"name": "beta", "org_ids": ["beta", "t-beta"]}):
+                resp = client.post(ORGS, json=body)
                 assert resp.status_code == 201, resp.text
-            for scope, scope_id in [*ACME, *KEPT]:
+            resp = client.post(ACCOUNTS, json=ACCOUNT)
+            assert resp.status_code == 201, resp.text
+            for scope, scope_id in [*ACME, *KEPT, EXTRA_ID, CAROL]:
                 store.put(
                     scope, scope_id, "preferences", "default", b"{}", f"x/{uuid.uuid4()}", "someone"
                 )
@@ -151,20 +158,27 @@ def stack(
 
 
 def _saved(store: RepositoryStore) -> set[tuple[str, str]]:
-    return {pair for pair in [*ACME, *KEPT] if store.list(*pair, "preferences")}
+    scopes = [*ACME, *KEPT, EXTRA_ID, CAROL]
+    return {pair for pair in scopes if store.list(*pair, "preferences")}
 
 
 def _marked(app: FastAPI) -> bool:
     return (app.state.org_registry._dir / ".deleting" / "acme").exists()
 
 
+def _reconcile(app: FastAPI) -> None:
+    trigger = app.state.saved_objects_reconcile
+    trigger.request()
+    assert trigger.wait_idle(60)
+
+
 def test_an_org_delete_takes_its_saved_objects(stack):
     client, app, _, store = stack
-    assert _saved(store) == {*ACME, *KEPT}
+    assert _saved(store) == {*ACME, *KEPT, EXTRA_ID, CAROL}
 
     assert client.delete(f"{ORGS}/acme").status_code == 204
 
-    assert _saved(store) == set(KEPT)
+    assert _saved(store) == {*KEPT, EXTRA_ID, CAROL}
     assert not _marked(app)
 
 
@@ -175,12 +189,9 @@ def test_the_reconcile_takes_them_once_clickhouse_answers(stack):
     assert _marked(app)
 
     relay.start()
-    assert _saved(store) >= set(KEPT)
-    trigger = app.state.saved_objects_reconcile
-    trigger.request()
-    assert trigger.wait_idle(60)
+    _reconcile(app)
 
-    assert _saved(store) == set(KEPT)
+    assert _saved(store) == {*KEPT, EXTRA_ID, CAROL}
     assert not _marked(app)
 
 
@@ -196,5 +207,43 @@ def test_a_create_of_the_name_waits_for_them(stack):
     created = client.post(ORGS, json={"name": "acme"})
 
     assert created.status_code == 201, created.text
-    assert _saved(store) == set(KEPT)
+    assert _saved(store) == {*KEPT, EXTRA_ID, CAROL}
     assert not _marked(app)
+
+
+def test_an_account_deleted_with_clickhouse_down_loses_its_objects_later(stack):
+    client, app, relay, store = stack
+    relay.stop()
+    assert client.delete(f"{ACCOUNTS}/carol").status_code == 204
+
+    relay.start()
+    _reconcile(app)
+
+    assert _saved(store) == {*ACME, *KEPT, EXTRA_ID}
+
+
+def test_a_create_of_the_account_name_waits_for_them(stack):
+    client, _, relay, store = stack
+    relay.stop()
+    assert client.delete(f"{ACCOUNTS}/carol").status_code == 204
+
+    refused = client.post(ACCOUNTS, json=ACCOUNT)
+    assert (refused.status_code, refused.json()["code"]) == (503, "service_unavailable")
+
+    relay.start()
+    created = client.post(ACCOUNTS, json=ACCOUNT)
+
+    assert created.status_code == 201, created.text
+    assert CAROL not in _saved(store)
+
+
+def test_a_dropped_tenant_id_loses_its_objects(stack):
+    client, app, relay, store = stack
+    relay.stop()
+    resp = client.put(f"{ORGS}/beta", json={"org_ids": ["beta"]})
+    assert resp.status_code == 200, resp.text
+
+    relay.start()
+    _reconcile(app)
+
+    assert _saved(store) == {*ACME, *KEPT, CAROL}

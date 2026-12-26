@@ -27,7 +27,7 @@ from dfe_engine.auth.audit import (
 from dfe_engine.auth.identity_links import unlink_provider
 from dfe_engine.auth.membership import forget_member
 from dfe_engine.auth.oidc.credential_env import delete_stored_secrets
-from dfe_engine.delete_marks import ClearSaved, clear_saved_scopes
+from dfe_engine.delete_marks import ClearSaved, SavedObjectsLeftError, clear_saved_scopes
 from dfe_engine.governance.ch.models import group_secret_path, org_secret_path
 from dfe_engine.orgs.role_groups import (
     OrgRecordsLeftError,
@@ -225,13 +225,14 @@ def remove_org_providers(
         audit_resource_change(actor, "oidc_provider", name, "deleted")
 
 
-def _forget_passwords(*, org: str, required: bool, stores: OrgStores) -> None:
+def _forget_passwords(*, org: str, required: bool, stores: OrgStores) -> bool:
     """Delete the stored ClickHouse passwords of *org* and its two groups, so a later org of the name gets its own.
 
-    With *required* False one that will not go is logged and left to the reconcile that drops its user.
+    With *required* False one that will not go is logged, and the answer is False.
     """
+    gone_all = True
     if stores.secrets is None:
-        return
+        return gone_all
     # A same-named group tied elsewhere is still there, and keeps its password.
     gone = [name for name in org_role_groups(org=org) if not stores.groups.holds(name)]
     for path in [org_secret_path(org), *map(group_secret_path, gone)]:
@@ -246,6 +247,8 @@ def _forget_passwords(*, org: str, required: bool, stores: OrgStores) -> None:
                 path=path,
                 error=str(exc),
             )
+            gone_all = False
+    return gone_all
 
 
 def clear_earlier_org(
@@ -255,7 +258,7 @@ def clear_earlier_org(
     passwords_required: bool = True,
     removed_providers: list[str] | None = None,
     stores: OrgStores,
-) -> None:
+) -> bool:
     """Remove what is bound to *org*: its ingest tokens, its two groups, then its keys, providers and accounts.
 
     Whatever makes an org calls this before it writes the record, and a delete again once the record has gone. The groups go first, so no key can be minted naming them while the keys are swept.
@@ -266,6 +269,9 @@ def clear_earlier_org(
         passwords_required: False for a delete, whose ClickHouse passwords the reconcile also deletes.
         removed_providers: Collects the sign-in providers deleted, for the caller to stop serving.
         stores: Where the records are.
+
+    Returns:
+        False where *passwords_required* is False and a ClickHouse password is still stored.
 
     Raises:
         OrgRecordsLeftError: Some of it may still be there.
@@ -280,11 +286,11 @@ def clear_earlier_org(
             for credential in stores.registry.remove_left_credentials(org):
                 audit_resource_change(actor, "ingest_credential", credential, "deleted")
         drop_org_role_groups(group_store=stores.groups, org=org)
-        _forget_passwords(org=org, required=passwords_required, stores=stores)
+        passwords_gone = _forget_passwords(org=org, required=passwords_required, stores=stores)
         if stores.keys is not None:
             revoke_org_keys(actor=actor, identifiers=identifiers, key_store=stores.keys, org=org)
         if stores.accounts is None:
-            return
+            return passwords_gone
         if stores.providers is not None:
             remove_org_providers(
                 account_store=stores.accounts,
@@ -301,19 +307,23 @@ def clear_earlier_org(
         raise
     except Exception as exc:  # whatever stops it, something may still be bound to the name
         raise OrgRecordsLeftError(f"Records bound to org '{org}' not removed") from exc
+    return passwords_gone
 
 
 def clear_org_objects(*, org: str, stores: OrgStores, tenant_ids: list[str]) -> None:
-    """Clear the saved objects of the deleted *org*, by name and tenant id, and of its two groups.
+    """Clear the saved objects of *org*'s name and *tenant_ids*, and of its two groups.
 
-    A scope another org or a group still there now holds is left.
+    A scope an org or a group still there holds is left, so a live org keeps all but the ids it dropped.
 
     Raises:
-        SavedObjectsLeftError: Some are still stored.
+        SavedObjectsLeftError: Some are still stored, or an org file does not load.
     """
     held: set[str] = set()
     if stores.registry is not None:
-        for other in stores.registry.list():
+        others, unreadable = stores.registry.snapshot()
+        if unreadable:  # whose ids are whose can't be told
+            raise SavedObjectsLeftError(f"org '{org}'")
+        for other in others:
             held |= {other.name, *org_tenant_ids(other)}
     gone = [name for name in org_role_groups(org=org) if not stores.groups.holds(name)]
     scopes = [("org", marker) for marker in dict.fromkeys([org, *tenant_ids]) if marker not in held]
@@ -326,9 +336,9 @@ def clear_org_objects(*, org: str, stores: OrgStores, tenant_ids: list[str]) -> 
 def finish_org_delete(
     *, actor: str, org: str, removed_providers: list[str] | None = None, stores: OrgStores
 ) -> None:
-    """Finish the marked delete of *org*: what is bound to it, then its saved objects, then the mark.
+    """Finish the mark of *org*: what is bound to it, then its saved objects, then the mark.
 
-    A mark beside the org's record is of a delete that never removed it, and goes alone.
+    A mark beside the org's record is of an id an update dropped, or of a delete that never removed the org, so nothing bound to the org goes.
 
     Raises:
         OrgRecordsLeftError: Records bound to the org may still be there.
@@ -340,15 +350,18 @@ def finish_org_delete(
     with registry.deletes.held(org) as tenant_ids:
         if tenant_ids is None:
             return
+        passwords_gone = True
         if not registry.holds(org):
-            clear_earlier_org(
+            passwords_gone = clear_earlier_org(
                 actor=actor,
                 org=org,
                 passwords_required=False,
                 removed_providers=removed_providers,
                 stores=stores,
             )
-            clear_org_objects(org=org, stores=stores, tenant_ids=tenant_ids)
+        clear_org_objects(org=org, stores=stores, tenant_ids=tenant_ids)
+        if not passwords_gone:
+            raise OrgRecordsLeftError(f"A ClickHouse password of org '{org}' is not deleted")
         registry.deletes.remove(org)
 
 
@@ -359,7 +372,7 @@ def finish_claimed_deletes(
     removed_providers: list[str] | None = None,
     stores: OrgStores,
 ) -> None:
-    """Finish each marked delete of an org that held one of *markers*, as its name or a tenant id.
+    """Finish each marked delete or dropped id of an org that held one of *markers*, as its name or a tenant id.
 
     Whatever gives an org a name or a tenant id calls this first, so it never takes what an
     earlier holder left.
@@ -371,10 +384,5 @@ def finish_claimed_deletes(
     registry = stores.registry
     if registry is None:
         return
-    for org in registry.deletes.names():
-        with registry.deletes.held(org) as tenant_ids:
-            claimed = tenant_ids is not None and not markers.isdisjoint([org, *tenant_ids])
-        if claimed:
-            finish_org_delete(
-                actor=actor, org=org, removed_providers=removed_providers, stores=stores
-            )
+    for org in registry.deletes.claimed(markers):
+        finish_org_delete(actor=actor, org=org, removed_providers=removed_providers, stores=stores)

@@ -804,6 +804,7 @@ async def get_current_user(request: Request) -> AuthContext:
                 # The configured provider, not the protocol: a deployment running
                 # this path AND the RP callback must stamp one name for one IdP,
                 # or the guard reads its second path as another identity.
+                await jit.finish_earlier_deletes(oidc_subject)
                 jit.ensure_account(
                     oidc_subject,
                     asserted,

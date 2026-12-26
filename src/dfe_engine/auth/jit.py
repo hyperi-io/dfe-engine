@@ -14,12 +14,14 @@ route refuses.
 """
 
 import asyncio
+import functools
 import re
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, NoReturn
 
+from scalo.concurrency import run_blocking
 from scalo.logger import logger
 
 from dfe_engine.auth.accounts import (
@@ -430,6 +432,8 @@ class JitProvisioner:
 
         # First login -- create shadow account
         self._drop_stale_record(stale_record, user_id=user_id)
+        # What an earlier account of this subject saved goes first, whatever it was named.
+        self._accounts.claim({user_id})
         try:
             created = self._accounts.create(
                 email=wanted_email,
@@ -526,6 +530,16 @@ class JitProvisioner:
 
         return stamped
 
+    async def finish_earlier_deletes(self, user_id: str) -> None:
+        """Finish the marked delete of an account that went by *user_id*, ahead of its sign-in and off the event loop.
+
+        Raises:
+            SavedObjectsLeftError: Its saved objects are still stored.
+        """
+        markers = {user_id, self.sanitise_username(user_id)}
+        if self._accounts.deletes.claimed(markers):
+            await run_blocking(functools.partial(self._accounts.claim, markers))
+
     def complete_link(
         self, *, groups: Sequence[Group] | None = None, ticket: LinkTicket
     ) -> Account:
@@ -605,6 +619,7 @@ class JitProvisioner:
         """
         self._require_linkable(entry=entry, listed=listed, person=person)
         self._drop_stale_record(stale_record, user_id=entry.subject)
+        self._accounts.claim({entry.subject})
         try:
             created = self._accounts.create(password="", username=entry.key)
         except AccountExistsError:

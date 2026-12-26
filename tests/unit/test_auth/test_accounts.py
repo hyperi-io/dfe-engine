@@ -33,7 +33,10 @@ from tests.support.present import present
 @pytest.fixture
 def store(tmp_path):
     """AccountStore backed by a temporary directory."""
-    return AccountStore(tmp_path / "accounts")
+    store = AccountStore(tmp_path / "accounts")
+    # As the app gives it one, so a deleted name can be used again.
+    store.clear_saved = lambda _scope, _scope_id: None
+    return store
 
 
 # ---------------------------------------------------------------------------

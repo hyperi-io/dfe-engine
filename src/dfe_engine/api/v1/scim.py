@@ -762,6 +762,9 @@ async def create_user(user: CurrentUser, request: Request) -> Response:
                 request=request,
                 user=user,
             )
+            # Off the event loop, ahead of the create, which would clear them on it.
+            if store.deletes.claimed({name}):
+                await run_blocking(functools.partial(store.claim, {name}))
             try:
                 # One write, so a crash leaves no half-made account.
                 created = store.create(
@@ -1034,6 +1037,9 @@ async def create_group(user: CurrentUser, request: Request) -> Response:
     refusal = org_role_refusal(group=Group(name=name), members=members, request=request)
     if refusal is not None:
         return scim_error(400, refusal, "invalidValue")
+    # Off the event loop, ahead of the create, which would clear them on it.
+    if store.deletes.claimed({name}):
+        await run_blocking(functools.partial(store.finish_delete, name))
     # create() decides, not get(): get() reports a stored group that does not load as absent.
     try:
         group = store.create(name, roles=[], description="", members=members)

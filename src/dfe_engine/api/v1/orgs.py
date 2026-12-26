@@ -33,6 +33,7 @@ reconcile a source write runs.
 """
 
 import functools
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Request, Response
@@ -486,7 +487,20 @@ async def update_org(
     if body.org_ids is not None:
         # An id a deleted org held is taken only once what it saved under it has gone.
         claiming: OrgLifecycleManager = request.app.state.org_lifecycle
-        await claiming.claim(actor=user.user_id, markers=set(body.org_ids))
+        try:
+            await claiming.claim(actor=user.user_id, markers=set(body.org_ids))
+        except OrgRecordsLeftError as exc:
+            damaged = isinstance(exc, DamagedRecordFileError)
+            left = f"{exc}." if damaged else "what a deleted org left could not be removed."
+            raise backend_failure(
+                503,
+                ErrorCode.SERVICE_UNAVAILABLE,
+                f"The org was not changed, because {left} Fix what the server log names, then "
+                "send the request again.",
+                exc if damaged else exc.__cause__ or exc,
+                event="org not changed over a deleted org's records",
+                route="/api/v1/orgs/{name}",
+            ) from exc
     org, outcome = await run_blocking(
         functools.partial(_update_org, registry, hunts, name, body, user.user_id)
     )
@@ -551,8 +565,12 @@ def _update_org(
     if body.enabled is False:
         registry.revoke_org(name)
     outcome = store_hunt_tenant_ids(hunts, name, tenant_ids, actor)
+    # What was saved under a dropped id goes, marked ahead of the write so a stop between keeps it.
+    dropped = sorted(set(org_tenant_ids(existing)) - set(tenant_ids))
+    marking = registry.deletes.marking(name, dropped) if dropped else nullcontext()
     try:
-        org = registry.update(name, held=held, **update_fields) if update_fields else existing
+        with marking:
+            org = registry.update(name, held=held, **update_fields) if update_fields else existing
     except OrgChangedError as exc:
         raise _org_moved(name, told=f"{_NOT_DISABLED} {_DISABLE_AGAIN}") from exc
     except (SecretsError, RecordNotChangedError) as exc:

@@ -17,7 +17,7 @@ unique and its users may choose them.
 
 Usage::
 
-from dfe_engine.auth.oidc.sync import sync_provider
+    from dfe_engine.auth.oidc.sync import sync_provider
 
     result = await sync_provider("my-provider", provider_registry, group_store)
     # {"created": 3, "updated": 1, "total": 4, "groups_skipped": 0, "error": None,

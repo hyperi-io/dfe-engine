@@ -475,8 +475,22 @@ class TestBadFiles:
             assert registry.unreadable() == {"beta"}
         assert parsed.count("beta.yaml") == 3
 
-        bad.write_text("display_name: B\n", encoding="utf-8")
+        acme = (registry._dir / "acme.yaml").read_text(encoding="utf-8")
+        bad.write_text(acme.replace("- acme", "- beta"), encoding="utf-8")
         assert registry.unreadable() == frozenset()
+
+    @pytest.mark.parametrize("cut_before", ["org_ids:", "enabled:", "created_at:", "updated_at:"])
+    def test_a_file_cut_short_of_a_field_is_broken(self, registry, cut_before):
+        """What is left still parses, and would sign a disabled org back in."""
+        registry.create("acme")
+        registry.update("acme", enabled=False)
+        path = registry._dir / "acme.yaml"
+        raw = path.read_bytes()
+        path.write_bytes(raw[: raw.index(cut_before.encode())])
+
+        assert registry.unreadable() == {"acme"}
+        with pytest.raises(UnreadableOrgError):
+            registry.get("acme")
 
     def test_two_orgs_claiming_one_id_are_both_closed(self, registry, monkeypatch):
         registry.create("home")

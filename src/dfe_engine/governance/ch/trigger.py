@@ -84,7 +84,7 @@ _DESCRIBED: dict[str, str] = {
     "search_removals": "Search source removal",
     "secret_mirrors": "mirror Secret",
     "source_views": "source view",
-    "saved_objects": "deleted org and group",
+    "saved_objects": "deleted record",
 }
 
 

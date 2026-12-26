@@ -85,6 +85,9 @@ class UnreadableOrgError(RuntimeError):
 # What reading and validating an org file raises. An empty file raises TypeError.
 _LOAD_ERRORS = (OSError, RecursionError, TypeError, ValueError, YAMLError)
 
+# Every write puts these in an org's file, so one lacking any has been cut short or half edited.
+_WRITTEN_FIELDS = frozenset(Org.model_fields) - {"name"}
+
 
 class OrgRegistry:
     """YAML-backed store for customer organisations.
@@ -572,6 +575,8 @@ class OrgRegistry:
         try:
             data: dict = yaml_load_cached(path)
             data["name"] = path.stem
+            if missing := _WRITTEN_FIELDS - data.keys():
+                raise ValueError(f"Org file lacks {', '.join(sorted(missing))}")
             org = Org.model_validate(data)
         except _LOAD_ERRORS as exc:
             # A link to nothing is a broken file, not an org that was never there.

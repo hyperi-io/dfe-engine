@@ -46,6 +46,7 @@ from scalo.logger import logger
 
 from dfe_engine.auth.protected_accounts import resolve_floor
 from dfe_engine.auth.store_names import case_twin, store_key
+from dfe_engine.delete_marks import ClearSaved, DeleteMarks, clear_saved_scopes
 from dfe_engine.names import VALID_NAME, InvalidNameError
 from dfe_engine.yaml_utils import yaml_dump, yaml_dump_string, yaml_load_cached
 
@@ -282,6 +283,11 @@ class AccountStore:
         # Each account file's stamp when it was last read, and the account it held if it loads.
         self._kept: dict[str, tuple[_Stamp | None, Account | None]] = {}
         self._kept_lock = threading.Lock()
+        # The deletes whose saved objects are still stored.
+        self.deletes = DeleteMarks(self._dir)
+        # Clears a deleted account's saved objects, and asks for a run that does. The app sets both.
+        self.clear_saved: ClearSaved | None = None
+        self.on_delete_marked: Callable[[], None] | None = None
         _dummy_hash()
 
     # ------------------------------------------------------------------
@@ -333,6 +339,7 @@ class AccountStore:
                 including one another replica created at the same moment, or under
                 it in another case, or it is a recovery credential's.
             InvalidNameError: *username* is not a name an account can have.
+            SavedObjectsLeftError: A deleted account of the name still has saved objects.
             ValueError: bcrypt refuses *password*.
         """
         if not VALID_NAME.match(username):
@@ -356,6 +363,8 @@ class AccountStore:
             scim_user_name=scim_user_name,
             source_provider=source_provider,
         )
+        # Ahead of the write, so no account reads what an earlier one of its name saved.
+        self.claim({username})
         try:
             self._write_new(path, account)
         except FileExistsError as exc:
@@ -656,8 +665,53 @@ class AccountStore:
             self._write(path, account)
         return account
 
+    def claim(self, markers: set[str]) -> None:
+        """Finish each marked delete of an account that went by one of *markers*.
+
+        Whatever gives an account a name or a subject calls this first.
+
+        Raises:
+            SavedObjectsLeftError: The saved objects of one are still stored.
+        """
+        for name in self.deletes.claimed(markers):
+            self.finish_delete(name)
+
+    def finish_delete(self, username: str) -> None:
+        """Clear the saved objects of the deleted account *username*, if its delete is still marked.
+
+        An id another account goes by is left.
+
+        Raises:
+            SavedObjectsLeftError: They are still stored.
+        """
+        with self.deletes.held(username) as subjects:
+            if subjects is None:
+                return
+            if self._stored(username) is None:  # an account still there was never deleted
+                held = {
+                    marker
+                    for account in self.snapshot()
+                    if not account.is_link_record and not account.is_soft_deleted
+                    for marker in (account.username, account.session_subject)
+                }
+                scopes = [
+                    ("user", i) for i in dict.fromkeys([username, *subjects]) if i not in held
+                ]
+                clear_saved_scopes(
+                    clear=self.clear_saved, scopes=scopes, what=f"account '{username}'"
+                )
+            self.deletes.remove(username)
+
+    def forget_delete(self, username: str) -> None:
+        """Forget the delete of *username*, under which nothing was saved."""
+        with self.deletes.held(username) as marked:
+            if marked is not None:
+                self.deletes.remove(username)
+
     def delete(self, username: str, *, allow_protected: bool = False) -> None:
         """Remove an account.
+
+        The delete stays marked until :meth:`finish_delete` has cleared its saved objects.
 
         Args:
             username: Account to delete.
@@ -667,12 +721,27 @@ class AccountStore:
         Raises:
             KeyError: If no account with *username* exists.
             ProtectedAccountError: *username* is a recovery credential.
+            MarkNotStoredError: The disk refused the mark, so the account is kept.
         """
         path = self._stored(username)
         if path is None:
             raise KeyError(username)
         if not allow_protected:
             self.protected.check_account_delete(username)
+        try:
+            account = self._read_or_skip(path)
+        except FileNotFoundError:
+            raise KeyError(username) from None
+        if account is not None and account.is_link_record:
+            self._unlink(username, path)  # nothing is saved under a link record
+            return
+        with self.deletes.marking(username, [account.session_subject] if account else []):
+            self._unlink(username, path)
+        if self.on_delete_marked is not None:
+            self.on_delete_marked()
+
+    def _unlink(self, username: str, path: Path) -> None:
+        """Remove *username*'s file at *path*."""
         try:
             # Under the lock, or a write under way would put the file back.
             with _locked(path, "r"):
@@ -952,6 +1021,7 @@ def discard_created(store: AccountStore, created: Account) -> None:
         if stored is None or stored.created_at != created.created_at:
             return
         store.delete(created.username)
+        store.forget_delete(created.username)
     except KeyError:
         return
     except Exception as exc:

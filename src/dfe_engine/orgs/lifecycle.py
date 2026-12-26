@@ -53,7 +53,6 @@ from dfe_engine.orgs.ingest_credentials import IngestListener, RecordNotChangedE
 from dfe_engine.orgs.models import Org
 from dfe_engine.orgs.registry import OrgRegistry
 from dfe_engine.orgs.role_groups import (
-    OrgRecordsLeftError,
     drop_org_role_groups,
     ensure_org_role_groups,
     org_role_groups,
@@ -78,11 +77,11 @@ class FinishedDeletes:
 
 
 def _unfinished(*, exc: Exception, kind: str, name: str) -> str:
-    """Log why a marked delete stays, and say which."""
+    """Log why a mark stays, and say whose."""
     logger.warning(
-        "a delete is not finished", kind=kind, name=name, error=str(exc.__cause__ or exc)
+        "a clean-up is not finished", kind=kind, name=name, error=str(exc.__cause__ or exc)
     )
-    return f"the delete of {kind} {name!r} is not finished; the engine log has the reason"
+    return f"the clean-up of {kind} {name!r} is not finished; the engine log has the reason"
 
 
 class OrgLifecycleManager:
@@ -214,7 +213,7 @@ class OrgLifecycleManager:
                 )
 
     def finish_marked_deletes(self, *, removed: list[str]) -> FinishedDeletes:
-        """Finish every delete of an org or group still marked.
+        """Finish every delete of an org, group or account, and every dropped tenant id, still marked.
 
         Args:
             removed: Collects the sign-in providers deleted, for the caller to stop serving.
@@ -229,13 +228,19 @@ class OrgLifecycleManager:
                 finish_org_delete(
                     actor=ENGINE_ACTOR, org=name, removed_providers=removed, stores=stores
                 )
-            except (OrgRecordsLeftError, SavedObjectsLeftError) as exc:
+            except Exception as exc:  # one mark that can't be finished must not stop the rest
                 unfinished.append(_unfinished(kind="org", name=name, exc=exc))
         for name in stores.groups.deletes.names():
             try:
                 stores.groups.finish_delete(name)
-            except SavedObjectsLeftError as exc:
+            except Exception as exc:  # as above
                 unfinished.append(_unfinished(kind="group", name=name, exc=exc))
+        if stores.accounts is not None:
+            for name in stores.accounts.deletes.names():
+                try:
+                    stores.accounts.finish_delete(name)
+                except Exception as exc:  # as above
+                    unfinished.append(_unfinished(kind="account", name=name, exc=exc))
         return FinishedDeletes(errors=unfinished)
 
     # ------------------------------------------------------------------
@@ -291,13 +296,14 @@ class OrgLifecycleManager:
             tenant_ids = org_tenant_ids(org)
             try:
                 # Stored ahead of the record going, so a delete cut short is known after a restart.
-                with self._registry.deletes.marking(name, tenant_ids):
+                with self._registry.deletes.marking(name, tenant_ids) as dropped:
                     self._delete_marked(
                         name,
                         admin_id=admin_id,
                         held=held,
                         removed=removed,
-                        tenant_ids=tenant_ids,
+                        tenant_ids=list(dict.fromkeys([*dropped, *tenant_ids])),
+                        dropped=dropped,
                     )
             except MarkNotStoredError as exc:
                 raise RecordNotChangedError(f"Org '{name}' not removed") from exc
@@ -310,18 +316,23 @@ class OrgLifecycleManager:
         held: frozenset[IngestListener],
         removed: list[str],
         tenant_ids: list[str],
+        dropped: list[str],
     ) -> None:
-        """Delete org *name* while its delete is marked, keeping the mark while anything is left."""
+        """Delete org *name* while its delete is marked, keeping the mark while anything is left.
+
+        *dropped* is what an unfinished update had noted, which a refused delete leaves marked.
+        """
         try:
             self._registry.delete(name, held=held)
         except Exception:
-            if self._registry.holds(name):
+            if self._registry.holds(name) and not dropped:
                 self._registry.deletes.remove(name)
             raise
         audit_org_change(admin_id=admin_id, org_name=name, change="deleted")
+        passwords_gone = True
         # Once the org has gone, so a refused delete leaves them, and nothing made during it stays.
         if self._stores is not None:
-            clear_earlier_org(
+            passwords_gone = clear_earlier_org(
                 actor=admin_id,
                 org=name,
                 passwords_required=False,
@@ -337,7 +348,9 @@ class OrgLifecycleManager:
                     error=str(exc.__cause__ or exc),
                 )
                 return
-        self._registry.deletes.remove(name)
+        # A password left behind keeps the mark, so no later org of the name is made over it.
+        if passwords_gone:
+            self._registry.deletes.remove(name)
 
     def _drop_groups_with_no_record(self, name: str) -> None:
         """Take back the groups a create made for an org it could not write."""
