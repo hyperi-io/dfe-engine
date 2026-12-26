@@ -3,7 +3,7 @@
 import pytest
 from pydantic import ValidationError
 
-from dfe_engine.fieldmap.models import FieldMap
+from dfe_engine.fieldmap.models import FieldMap, Renames, Values
 from dfe_engine.source.models import LogSource
 
 # ---------------------------------------------------------------
@@ -167,6 +167,8 @@ def test_a_sigma_step_and_its_product_are_read_in_lower_case():
     found = FieldMap.model_validate({"standard": "ours", "sigma": {"Windows": steps}}).sigma
 
     [values, renames] = found["windows"]
+    assert isinstance(values, Values)
+    assert isinstance(renames, Renames)
     assert (values.category, renames.service) == ("network_connection", "auditd")
 
 

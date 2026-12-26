@@ -265,7 +265,7 @@ class _Alternatives(SigmaDetection):
 def _reads(test: SigmaDetection | SigmaDetectionItem, fields: Container[str]) -> bool:
     if isinstance(test, SigmaDetection):
         return any(_reads(each, fields) for each in test.detection_items)
-    return test.field in fields
+    return test.field is not None and test.field in fields
 
 
 @dataclasses.dataclass
@@ -395,7 +395,7 @@ def renamed_to(
     def tested(test: SigmaDetection | SigmaDetectionItem) -> list[str]:
         if isinstance(test, SigmaDetection):
             return [name for each in test.detection_items for name in tested(each)]
-        return [test.field]
+        return [test.field] if test.field is not None else []
 
     return {name: tested(probe.detection.detections[name]) for name in names}
 
