@@ -7,7 +7,7 @@ GET    /api/v1/field-maps/{standard}/{source} -> Source-specific map
 DELETE /api/v1/field-maps/{standard}/{source} -> Delete source-specific map
 """
 
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel
@@ -30,6 +30,15 @@ from dfe_engine.fieldmap.models import FieldMap
 from dfe_engine.source.view_converge import request_view_converge
 
 router = APIRouter(prefix="/field-maps", tags=["Field Maps"], dependencies=[WRITE_TURN])
+
+
+def _require_writable(registry: Any) -> None:
+    if not registry.writable:
+        raise ProblemError(
+            503,
+            "field maps are read-only here: set DFE_ENGINE_FIELDMAPS_DIR",
+            code="not_configured",
+        )
 
 
 # -- Response models ------------------------------------------
@@ -108,6 +117,7 @@ def create_field_map(
     """Create or update a field map."""
     from dfe_engine.fieldmap.registry import FieldMapValidationError
 
+    _require_writable(registry)
     try:
         fm = registry.save_map(body)
     except FieldMapValidationError as e:
@@ -162,6 +172,7 @@ def delete_source_field_map(
     """Delete a source-specific field map override."""
     if not registry.operator_map_exists(standard, source=source):
         raise ProblemError(404, f"Field map for '{standard}/{source}' not found", code="not_found")
+    _require_writable(registry)
     registry.delete_map(standard, source=source)
     audit_resource_change(user.user_id, "field_map", f"{standard}/{source}", "deleted")
     request_view_converge(request.app.state)

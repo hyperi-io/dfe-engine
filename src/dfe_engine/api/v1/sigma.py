@@ -38,7 +38,7 @@ from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.clickhouse.quoting import plain_table_name
-from dfe_engine.fieldmap.registry import FieldMapError
+from dfe_engine.fieldmap.registry import FieldMapError, FieldMapFileError
 from dfe_engine.gitcrud import GitCrud, ResourceNotFoundError
 from dfe_engine.gitcrud.routing import WritePosture
 from dfe_engine.outbound_tls import OutboundTls
@@ -138,6 +138,8 @@ def get_field_mappings(
         mappings = mapper.get_field_mappings(source_name)
     except KeyError, FileNotFoundError, SourceNotFoundError:
         raise _source_not_found(source_name)
+    except FieldMapFileError:
+        raise
     except FieldMapError as exc:
         raise ProblemError(400, str(exc), code="build_error") from exc
     items = [

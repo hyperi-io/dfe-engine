@@ -31,15 +31,27 @@ class SigmaSourceMapper:
         self,
         source_registry: SourceReader,
         field_map_registry: FieldMapRegistry | None = None,
+        default_standard: str = "",
     ) -> None:
         """Bind the mapper to the registries its mappings come from.
 
         Args:
             source_registry: Where sources are looked up.
             field_map_registry: Registry field maps, the base of every mapping.
+            default_standard: What a view naming no standard follows. Empty takes
+                the deployment's setting.
         """
         self._source_registry = source_registry
         self._field_map_registry = field_map_registry
+        self._default_standard = default_standard
+
+    def _sigma_view(self, source: Source) -> SourceView | None:
+        default = self._default_standard
+        if not default:
+            from dfe_engine.settings import get_settings
+
+            default = get_settings().fieldmap.default_standard
+        return source.view_for("sigma", default_standard=default)
 
     def get_source(self, source_name: str) -> Source:
         """Get a Source by name from the registry."""
@@ -53,7 +65,7 @@ class SigmaSourceMapper:
             FieldMapError: The view's ``field_map`` pin names another standard.
         """
         source = self._source_registry.get_source(source_name)
-        view = source.view_for("sigma") or SourceView(standard="sigma")
+        view = self._sigma_view(source) or SourceView(standard="sigma")
         return view_mappings(view, "sigma", source.source, self._field_map_registry)
 
     def get_sources_for_logsource(
@@ -86,7 +98,7 @@ class SigmaSourceMapper:
         """
         matches: list[Source] = []
         for source in self._source_registry.get_all_sources(enabled_only=True):
-            sig = source.view_for("sigma")
+            sig = self._sigma_view(source)
             if sig is None or not (product and sig.taxonomy):
                 continue
             if sig.taxonomy.lower() != product.lower():

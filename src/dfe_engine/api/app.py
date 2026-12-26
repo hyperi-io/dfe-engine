@@ -382,12 +382,21 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     """Application lifespan: bootstrap registries on startup, cleanup on shutdown."""
     import asyncio
 
+    from dfe_engine.schema.phase import STATE_UNKNOWN
+
     settings: DFESettings = app.state.settings
     health: HealthManager = app.state.health_manager
 
     from dfe_engine.bootstrap import ensure_storage
 
     ensure_storage(settings=settings)
+
+    # Refused here: a misspelt default would otherwise build no view and say nothing.
+    from dfe_engine.fieldmap.registry import require_known_default_standard
+
+    require_known_default_standard(
+        settings.fieldmap.default_standard, settings.fieldmap.fieldmaps_dir
+    )
 
     # Fire-and-forget startup version check. On by default, any
     # version_check.* cascade key overrides (enabled: false kills it).
@@ -494,18 +503,23 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         request_converge(app.state)
 
     from dfe_engine.api.deps import get_field_map_registry_optional
+    from dfe_engine.api.write_turn import write_turn_from_thread
     from dfe_engine.source.view_converge import (
         CONVERGE_ATTRIBUTE as VIEW_CONVERGE,
     )
     from dfe_engine.source.view_converge import converge_source_views, request_view_converge
 
+    in_source_turn = write_turn_from_thread(app, asyncio.get_running_loop())
+
     def converge_views_now():
-        registry = get_source_registry_optional()
+        # The start-up settings: the console's table defaults change no view, and reading them
+        # here would read the deploy repo outside the write turn.
         return converge_source_views(
             get_clickhouse_client(settings),
-            settings=current_settings(),
-            load_sources=registry.get_all_sources if registry is not None else tuple,
+            settings=settings,
+            registry=get_source_registry_optional(),
             field_maps=get_field_map_registry_optional(),
+            in_turn=in_source_turn,
         )
 
     setattr(
@@ -513,6 +527,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         VIEW_CONVERGE,
         ReconcileTrigger(converge_views_now, reconcile="source_views"),
     )
+    if (field_maps := get_field_map_registry_optional()) is not None:
+        # A map edited as a file or synced in changes views as an API write does.
+        field_maps.on_change(functools.partial(request_view_converge, app.state))
 
     # After the bootstrap, which is what makes the landing table exist: the seed records the source as deployed, and that must not be claimed before it is true.
     from dfe_engine.source.core_sources import seed_core_sources
@@ -641,8 +658,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         source_registry=source_registry,
     )
     stored = start_from_stored_content(cloned, tables_converged=tables_bootstrapped)
-    # In the background, after the sources and their deploy records can be read.
-    if tables_bootstrapped:
+    # In the background, after the sources and their deploy records can be read. With
+    # the bootstrap switched off the state is unknown, and the pass skips absent tables.
+    if tables_bootstrapped or schema_state.state == STATE_UNKNOWN:
         request_view_converge(app.state)
     await ensure_topics()
     if stored.reconciled:

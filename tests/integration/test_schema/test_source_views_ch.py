@@ -15,12 +15,16 @@ installed dfe-schemas seeds, and then ask the server what it created.
 """
 
 import json
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import dfe_schemas
 import pytest
 from dfe_schemas.clickhouse import PlatformProbe
 
+from dfe_engine.api.v1 import sources as sources_api
+from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
 from dfe_engine.fieldmap.models import FieldMap
 from dfe_engine.fieldmap.registry import FieldMapRegistry
 from dfe_engine.fieldmap.remap_view import (
@@ -28,6 +32,7 @@ from dfe_engine.fieldmap.remap_view import (
     RemapViewDefinition,
     build_remap_view_ddl,
 )
+from dfe_engine.governance.ch import reconciler
 from dfe_engine.schema.schema_builder_v2 import SchemaBuilderV2
 from dfe_engine.schema.schema_loader import resolve_registry_path
 from dfe_engine.settings import (
@@ -45,8 +50,10 @@ from dfe_engine.source.deployment import (
     run_source_build,
 )
 from dfe_engine.source.models import Source
+from dfe_engine.source.registry import SourceNotFoundError
 from dfe_engine.source.view_converge import converge_source_views
 from dfe_engine.yaml_utils import yaml_dump, yaml_load
+from tests.support.present import present
 
 pytestmark = pytest.mark.integration
 
@@ -256,7 +263,14 @@ def _deployed_source(
     settings = _settings(tmp_path, db, "ecs")
     view_ddls = _deploy(manager_client, db, source, tmp_path, maps, settings)
     version = source.runtime_version_id()
-    SourceDeploymentStore.from_settings(settings).save_deploy(
+    store = SourceDeploymentStore.from_settings(settings)
+    columns = SchemaBuilderV2(schemas_base_dir=tmp_path).load_columns_for_source_version(
+        source, source_version=version
+    )
+    store.save_live_views(
+        source, version, applied=view_ddls, columns=[column.name for column in columns]
+    )
+    store.save_deploy(
         SchemaDeployResult(
             source_name=name,
             version=version,
@@ -270,10 +284,39 @@ def _deployed_source(
     return source.model_copy(update={"deployed_version": version})
 
 
-def _converge(manager_client, settings: DFESettings, sources: list[Source], maps):
+def _registry(sources: list[Source]):
+    """The source registry's two reads the converge and a deploy make."""
+    by_name = {source.source: source for source in sources}
+
+    def get_source(name: str) -> Source:
+        if name not in by_name:
+            raise SourceNotFoundError(name)
+        return by_name[name]
+
+    return SimpleNamespace(get_source=get_source, is_core=lambda _name: False)
+
+
+def _converge(manager_client, settings: DFESettings, sources: list[Source], maps, **kwargs):
     return converge_source_views(
-        manager_client, settings=settings, load_sources=lambda: sources, field_maps=maps
+        manager_client, settings=settings, registry=_registry(sources), field_maps=maps, **kwargs
     )
+
+
+def _next_version(source: Source, view: dict) -> Source:
+    """The source with a version 1.1.0 whose one view also carries *view*'s fields."""
+    snap = source.versions[source.current]
+    changed = snap.views[0].model_copy(update=view)
+    later = snap.model_copy(update={"views": [changed]})
+    return source.model_copy(
+        update={"versions": {**source.versions, "1.1.0": later}, "current": "1.1.0"}
+    )
+
+
+def _as_a_deploy(monkeypatch, manager_client, maps) -> None:
+    """Point the deploy endpoint's ClickHouse and field maps at the test's."""
+    manager = SimpleNamespace(get_clickhouse_client=lambda: manager_client)
+    monkeypatch.setattr(ClickHouseManager, "get_instance", lambda *_a, **_k: manager)
+    monkeypatch.setattr(sources_api, "get_field_map_registry_optional", lambda: maps)
 
 
 def test_a_new_standard_and_a_new_default_rebuild_the_views(
@@ -294,6 +337,7 @@ def test_a_new_standard_and_a_new_default_rebuild_the_views(
     unchanged = _converge(manager_client, _settings(tmp_path, db, "ecs"), [source], seeded_maps)
     assert (unchanged.rebuilt, unchanged.errors) == ([], [])
 
+    ch_client.command(f"CREATE VIEW `{db}`.`people_ocsf` AS SELECT 1 AS kept")
     # A standard no code names, then the deployment's default moves to it.
     seeded_maps.save_map(
         FieldMap(standard="acme", mappings={"who": "user_name", "act": {"json_path": "act.name"}})
@@ -302,6 +346,10 @@ def test_a_new_standard_and_a_new_default_rebuild_the_views(
     outcome = _converge(manager_client, swapped, [source], seeded_maps)
 
     assert (outcome.rebuilt, outcome.errors) == ([f"{db}.people_acme"], [])
+    # The old default's view goes. The one the source names, and one made by hand, stay.
+    assert outcome.dropped == [f"{db}.people_ecs"]
+    assert {"people_acme", "people_cim", "people_ocsf"} <= set(_tables(ch_client, db))
+    assert "people_ecs" not in _tables(ch_client, db)
     assert ch_client.query(f"SELECT who, act FROM `{db}`.`people_acme`").result_rows == [
         ("ann", "login")
     ]
@@ -341,6 +389,152 @@ def test_a_view_that_fails_or_would_replace_a_table_leaves_the_rest(
     )
 
     assert outcome.rebuilt == [f"{db}.fine_acme"]
+    assert sorted(outcome.dropped) == [f"{db}.fine_ecs", f"{db}.taken_ecs"]
     assert [error.split(":")[0] for error in outcome.errors] == ["broken cim"]
+    assert outcome.skipped == [f"{db}.taken_acme: a table has that name"]
+    # A view that no longer renders for a fault keeps the last one that did.
+    assert _tables(ch_client, db)["broken_cim"] == "View"
     assert _tables(ch_client, db)["taken_acme"] == "ReplicatedMergeTree"
     assert ch_client.query(f"SELECT kept FROM `{db}`.`taken_acme`").result_rows == [(7,)]
+
+
+def test_a_view_with_nothing_left_to_render_is_dropped_but_never_a_table(
+    tmp_path, ch_client, manager_client, source_database, seeded_maps
+):
+    db = source_database
+    seeded_maps.save_map(FieldMap(standard="acme", mappings={"who": "user_name"}))
+    source = _deployed_source(
+        manager_client, db, tmp_path, seeded_maps, "people", [{"standard": "acme"}, {}]
+    )
+    settings = _settings(tmp_path, db, "ecs")
+
+    # A default with no map is a misconfigured setting, so nothing goes.
+    outcome = _converge(manager_client, _settings(tmp_path, db, "ecss"), [source], seeded_maps)
+    assert (outcome.dropped, len(outcome.errors)) == ([], 1)
+    assert {"people_acme", "people_ecs"} <= set(_tables(ch_client, db))
+
+    # A table has taken the default view's name since.
+    ch_client.command(f"DROP VIEW `{db}`.`people_ecs`")
+    ch_client.command(
+        f"CREATE TABLE `{db}`.`people_ecs` (kept UInt8) ENGINE = ReplicatedMergeTree ORDER BY kept"
+    )
+    seeded_maps.save_map(FieldMap(standard="acme", mappings={"who": "no_such_column"}))
+    version = source.runtime_version_id()
+    bare = source.versions[version].model_copy(
+        update={"views": [source.versions[version].views[0]]}
+    )
+    outcome = _converge(
+        manager_client,
+        settings,
+        [source.model_copy(update={"versions": {version: bare}})],
+        seeded_maps,
+    )
+
+    assert (outcome.dropped, outcome.errors) == ([f"{db}.people_acme"], [])
+    assert _tables(ch_client, db)["people_ecs"] == "ReplicatedMergeTree"
+    assert "people_acme" not in _tables(ch_client, db)
+    document = present(SourceDeploymentStore.from_settings(settings).load_deploy_document("people"))
+    assert document.live_views == {}
+    assert document.versions[version].views == {}
+    assert document.deployed_version == version
+
+
+def test_a_converge_after_a_deploys_ddl_reads_the_version_it_applied(
+    tmp_path, ch_client, manager_client, source_database, seeded_maps, monkeypatch
+):
+    """The deploy record lands after the topics and apps, so the DDL records its views."""
+    db = source_database
+    first = _deployed_source(
+        manager_client, db, tmp_path, seeded_maps, "people", [{"standard": "ecs"}]
+    )
+    second = _next_version(first, {"custom_mappings": {"who": "user_name"}})
+    settings = _settings(tmp_path, db, "ecs")
+    _as_a_deploy(monkeypatch, manager_client, seeded_maps)
+
+    # The DDL half of a deploy. Its record is not saved yet, and the source still says 1.0.0.
+    sources_api._apply_source_schema("people", _registry([second]), settings, None, False)
+    seeded_maps.save_map(FieldMap(standard="ecs", mappings={"person": "user_name"}))
+    outcome = _converge(manager_client, settings, [second], seeded_maps)
+
+    assert (outcome.rebuilt, outcome.errors) == ([f"{db}.people_ecs"], [])
+    assert {"who", "person"} <= _columns(ch_client, db, "people_ecs")
+
+
+def test_a_deploy_cannot_land_between_a_converges_read_and_its_ddl(
+    tmp_path, ch_client, manager_client, source_database, seeded_maps, monkeypatch
+):
+    db = source_database
+    first = _deployed_source(
+        manager_client, db, tmp_path, seeded_maps, "people", [{"standard": "ecs"}]
+    )
+    second = _next_version(first, {"custom_mappings": {"who": "user_name"}})
+    settings = _settings(tmp_path, db, "ecs")
+    _as_a_deploy(monkeypatch, manager_client, seeded_maps)
+    seeded_maps.save_map(FieldMap(standard="ecs", mappings={"person": "user_name"}))
+    turn = threading.Lock()
+
+    def in_turn(work):
+        with turn:
+            work()
+
+    def deploy():
+        with turn:
+            sources_api._apply_source_schema("people", _registry([second]), settings, None, False)
+
+    deploying = threading.Thread(target=deploy)
+    render = SchemaBuilderV2.build_view_ddls
+
+    def deploy_arrives_then_render(self, *args, **kwargs):
+        if deploying.ident is None:
+            deploying.start()
+            deploying.join(3)
+        return render(self, *args, **kwargs)
+
+    monkeypatch.setattr(SchemaBuilderV2, "build_view_ddls", deploy_arrives_then_render)
+    outcome = _converge(manager_client, settings, [first], seeded_maps, in_turn=in_turn)
+    deploying.join(60)
+
+    assert outcome.errors == []
+    assert {"who", "person"} <= _columns(ch_client, db, "people_ecs")
+
+
+def test_two_views_the_new_default_puts_on_one_standard_are_both_left(
+    tmp_path, ch_client, manager_client, source_database, seeded_maps
+):
+    db = source_database
+    source = _deployed_source(
+        manager_client, db, tmp_path, seeded_maps, "people", [{}, {"standard": "cim"}]
+    )
+    before = _columns(ch_client, db, "people_cim")
+
+    outcome = _converge(manager_client, _settings(tmp_path, db, "cim"), [source], seeded_maps)
+
+    assert (outcome.rebuilt, outcome.dropped, outcome.errors) == ([], [], [])
+    assert len(outcome.skipped) == 1
+    assert "views[0] (the default) and views[1] (cim)" in outcome.skipped[0]
+    assert _columns(ch_client, db, "people_cim") == before
+    assert "people_ecs" in _tables(ch_client, db)
+
+
+def test_a_schema_file_moving_on_since_the_deploy_changes_no_view_and_a_new_view_is_fenced(
+    tmp_path, ch_client, manager_client, source_database, seeded_maps, monkeypatch
+):
+    db = source_database
+    source = _deployed_source(manager_client, db, tmp_path, seeded_maps, "people", [{}])
+    settings = _settings(tmp_path, db, "ecs")
+    fenced: list[list[str]] = []
+    monkeypatch.setattr(
+        reconciler, "fence_tables", lambda _client, **kwargs: fenced.append(kwargs["tables"])
+    )
+
+    yaml_dump({"columns": [{"name": "renamed", "type": "string"}]}, tmp_path / "people.yaml")
+    outcome = _converge(manager_client, settings, [source], seeded_maps)
+
+    assert (outcome.rebuilt, outcome.dropped) == ([], [])
+    assert "user.name" in _columns(ch_client, db, "people_ecs")
+    assert fenced == []
+
+    ch_client.command(f"DROP VIEW `{db}`.`people_ecs`")
+    _converge(manager_client, settings, [source], seeded_maps)
+
+    assert fenced == [["people"]]

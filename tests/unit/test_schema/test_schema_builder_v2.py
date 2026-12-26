@@ -9,7 +9,9 @@ from dfe_engine.schema.schema_builder_v2 import (
     SchemaBuildError,
     SchemaBuilderV2,
     SchemaBuildResult,
+    source_column_types,
 )
+from dfe_engine.settings import DFESettings, SchemasSettings
 from dfe_engine.source.models import Source, inherited_header_version
 from dfe_engine.source.type_registry import TypeRegistry
 from dfe_engine.yaml_utils import yaml_dump
@@ -1013,3 +1015,18 @@ class TestLoadColumnsForSourceVersion:
         assert "severity" in [c.name for c in r2.columns]
         assert r1.create_table_ddl
         assert r2.create_table_ddl
+
+
+def test_source_column_types_names_each_columns_clickhouse_type(schemas_dir):
+    """A rule compiler reads an IPv6 column by its type, since as text it shows ``::ffff:``."""
+    yaml_dump(
+        {"columns": [{"name": "src_ip", "type": "ip"}, {"name": "event_id", "type": "integer"}]},
+        schemas_dir / "typed.yaml",
+    )
+    settings = DFESettings(env="dev", schemas=SchemasSettings(schemas_dir=str(schemas_dir)))
+
+    types = source_column_types(_make_source(meta_schema="typed.yaml"), settings=settings)
+
+    assert types["src_ip"] == "Nullable(IPv6)"
+    assert types["event_id"] == "Nullable(Int64)"
+    assert "_timestamp_load" in types

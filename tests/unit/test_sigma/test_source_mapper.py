@@ -380,3 +380,21 @@ class TestFieldMapRegistryIntegration:
             "Image": "process_name",
             "ParentImage": "parent_process_name",
         }
+
+
+@pytest.mark.parametrize(("default", "matched"), [("sigma", ["winlog"]), ("ecs", [])])
+def test_a_view_naming_no_standard_is_a_sigma_view_when_sigma_is_the_default(default, matched):
+    source = Source.model_validate(
+        {
+            "source": "winlog",
+            "match": {"field": "tags.collector.type", "value": "winlog"},
+            "views": [{"taxonomy": "windows"}],
+        }
+    )
+    from dfe_engine.sigma.source_mapper import SigmaSourceMapper
+
+    mapper = SigmaSourceMapper(FakeSourceRegistry([source]), default_standard=default)
+
+    found = mapper.get_sources_for_logsource(product="windows")
+
+    assert [s.source for s in found] == matched

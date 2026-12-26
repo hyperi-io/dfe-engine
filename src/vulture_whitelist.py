@@ -114,3 +114,6 @@ _.load_plan, _.protocol_paths, _.query_names, _.read_payload, _.save_plan
 
 # Registry entries the schema vocabulary route reads through pydantic from_attributes.
 _.retired_names, _.retired_attributes, _.ch_overrides
+
+# The Sigma compiler reads a source's column types through this.
+_.source_column_types

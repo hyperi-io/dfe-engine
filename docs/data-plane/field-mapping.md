@@ -23,7 +23,11 @@ Maps are YAML files at `{standard}/_default.yaml` or `{standard}/{source}.yaml`,
 - the maps the installed dfe-schemas ships, read in place
 - the operator's `fieldmaps/` directory, whose file for a standard and source replaces the shipped one
 
-The API writes to the operator's directory. It answers 409 for the default map of a shipped standard, so replace one of those with a file.
+The API writes to the operator's directory, so a map posted for a shipped standard replaces the shipped one. With no directory configured the shipped maps are read-only.
+
+A file with a key or a value a map can't hold is answered 422, naming the file and the key.
+
+`fieldmap.default_standard` must have a map, or the engine refuses to start and lists the standards that do.
 
 ## How a field is chosen
 
@@ -46,7 +50,7 @@ mappings:
   EventID: {json_path: EventID, type: UInt32}
 ```
 
-The view reads the column when the table has it, else the `_json` path, else it leaves the field out. A `_json` path is also left out when its field name is a column on the table, because the alias would hide that column. A view with no readable field is not created.
+The view reads the column when the table has it, else the `_json` path, else it leaves the field out. A `_json` path is also left out when its field name is a column on the table, because the alias would hide that column, unless the view sets `include_source_columns: false`. A view with no readable field is not created.
 
 A `_json` value without a `type` reads as `Nullable(String)`. With one, a row whose value doesn't convert reads NULL.
 
@@ -59,13 +63,15 @@ SELECT
 FROM {db}.`windows-audit`;
 ```
 
-A view is never created over a table that holds its name.
+A view is never created over a table that holds its name. The deploy lists it in `views_skipped`.
 
 ## When views are rebuilt
 
-A source deploy builds its views. The engine also rebuilds the views of deployed sources at start and after a field-map write through the API. It applies the views whose SQL changed, so a new dfe-schemas release, an edited map or a new default needs no redeploy.
+A source deploy builds its views. The engine also rebuilds the views of deployed sources at start and when the loaded field maps change, whether through the API or a file. It applies the views whose SQL changed, so a new dfe-schemas release, an edited map or a new default needs no redeploy. A changed schema file takes effect at the next deploy.
 
-The pass runs in the background under the schema lease. A view that fails is logged, retried with back-off and doesn't stop the others. After a change of default, the views of the old standard stay.
+The same pass drops a view the engine created once it has no readable field or its source stops declaring it, such as the old default's view. It never drops a table or a view it didn't create. Where a changed default puts two views of one source on one standard, or one fails to render, it drops none of that source's views.
+
+The pass runs in the background. It works one source at a time, in the turn a deploy takes and under the schema lease. A view that fails is logged, retried with back-off and doesn't stop the others.
 
 The builder is `src/dfe_engine/fieldmap/remap_view.py` and the pass `src/dfe_engine/source/view_converge.py`.
 

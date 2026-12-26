@@ -27,10 +27,15 @@ Usage:
     registry.save_map(FieldMap(...))
 """
 
+import hashlib
+import json
+import threading
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
 from scalo.config import DirectoryConfigStore
 from scalo.logger import logger
 
@@ -49,6 +54,14 @@ class FieldMapNotFoundError(FieldMapError):
 
 class FieldMapValidationError(FieldMapError):
     """Field map definition failed validation."""
+
+
+class FieldMapFileError(FieldMapValidationError):
+    """A stored map file doesn't read as a field map."""
+
+
+class FieldMapReadOnlyError(FieldMapError):
+    """A write with no operator directory to take it."""
 
 
 def shipped_maps_directory() -> Path | None:
@@ -71,6 +84,21 @@ def _map_files(directory: Path | None) -> dict[str, Path]:
         for path in sorted(directory.glob("*/*.yaml"))
         if STANDARD_NAME_PATTERN.match(path.parent.name)
     }
+
+
+def require_known_default_standard(standard: str, field_maps_directory: str | Path) -> None:
+    """Refuse a default standard no map file exists for.
+
+    Raises:
+        ValueError: The standard is unknown. The message lists the known ones.
+    """
+    known = known_standards(field_maps_directory)
+    # No map anywhere means the maps couldn't be located, which says nothing about the setting.
+    if known and standard not in known:
+        raise ValueError(
+            f"fieldmap.default_standard {standard!r} has no field map. "
+            f"Known: {', '.join(sorted(known))}"
+        )
 
 
 def known_standards(field_maps_directory: str | Path = "") -> set[str]:
@@ -98,7 +126,8 @@ class FieldMapRegistry:
         """Open the operator's directory over the shipped maps.
 
         Args:
-            field_maps_directory: The operator's maps, created when absent.
+            field_maps_directory: The operator's maps, created when absent. Empty
+                reads the shipped maps alone, and takes no write.
             writable: Passed to the config store.
             refresh_interval: Seconds between reads of the operator's directory.
             shipped_directory: The base maps. None takes the installed dfe-schemas ones.
@@ -106,15 +135,67 @@ class FieldMapRegistry:
         self._shipped = (
             Path(shipped_directory) if shipped_directory is not None else shipped_maps_directory()
         )
-        self._directory = Path(field_maps_directory)
-        self._directory.mkdir(parents=True, exist_ok=True)
+        self._directory = Path(field_maps_directory) if field_maps_directory else None
+        self._store: DirectoryConfigStore | None = None
+        if self._directory is not None:
+            self._directory.mkdir(parents=True, exist_ok=True)
+            self._store = DirectoryConfigStore(
+                directory=self._directory,
+                refresh_interval=refresh_interval,
+                writable=writable,
+            )
+            self._store.start()
+        self._refresh_interval = refresh_interval
+        self._listeners: list[Callable[[], None]] = []
+        self._loaded = ""
+        self._closed = threading.Event()
+        self._watcher: threading.Thread | None = None
 
-        self._store = DirectoryConfigStore(
-            directory=self._directory,
-            refresh_interval=refresh_interval,
-            writable=writable,
-        )
-        self._store.start()
+    @property
+    def writable(self) -> bool:
+        """Whether there is an operator directory to write to."""
+        return self._directory is not None
+
+    # -----------------------------------------------------------------
+    # Change notification
+    # -----------------------------------------------------------------
+
+    def on_change(self, listener: Callable[[], None]) -> None:
+        """Call *listener* when the loaded operator maps change, whoever changed them.
+
+        Looked at every ``refresh_interval``, so an edit to a file, a sync and a
+        write on a replica sharing the directory all reach it.
+        """
+        self._loaded = self._digest()
+        self._listeners.append(listener)
+        if self._watcher is None and self._store is not None and self._refresh_interval > 0:
+            self._watcher = threading.Thread(
+                target=self._watch, name="field-map-watch", daemon=True
+            )
+            self._watcher.start()
+
+    def check_for_change(self) -> bool:
+        """Tell the listeners if the loaded maps differ from the last look."""
+        loaded = self._digest()
+        if loaded == self._loaded:
+            return False
+        self._loaded = loaded
+        for listener in self._listeners:
+            listener()
+        return True
+
+    def _digest(self) -> str:
+        if self._store is None:
+            return ""
+        maps = {table: self._store.get(table) for table in sorted(self._store.list_tables())}
+        return hashlib.sha256(json.dumps(maps, sort_keys=True, default=str).encode()).hexdigest()
+
+    def _watch(self) -> None:
+        while not self._closed.wait(self._refresh_interval):
+            try:
+                self.check_for_change()
+            except Exception as exc:  # one bad look must not end the watch
+                logger.warning("field map change not checked", error=str(exc))
 
     # -----------------------------------------------------------------
     # Key Convention
@@ -145,12 +226,17 @@ class FieldMapRegistry:
 
     def document(self, standard: str, source: str | None = None) -> dict[str, Any] | None:
         """The map document in force: the operator's, else the shipped one, else None."""
-        table = self._table_name(standard, source)
-        config_data = self._store.get(table)
+        config_data = self.operator_document(standard, source)
         if config_data is not None:
             return config_data
-        shipped = _map_files(self._shipped).get(table)
+        shipped = _map_files(self._shipped).get(self._table_name(standard, source))
         return yaml_load(shipped) if shipped is not None else None
+
+    def operator_document(self, standard: str, source: str | None = None) -> dict[str, Any] | None:
+        """The operator's own map document, or None when the key has none."""
+        if self._store is None:
+            return None
+        return self._store.get(self._table_name(standard, source))
 
     def get_map(self, standard: str, source: str | None = None) -> FieldMap:
         """Get a field map.
@@ -164,13 +250,25 @@ class FieldMapRegistry:
 
         Raises:
             FieldMapNotFoundError: Map not found.
+            FieldMapFileError: The stored file has a key or a value a map can't hold.
         """
         config_data = self.document(standard, source)
         if config_data is None:
             desc = f"{standard}/{source}" if source else f"{standard}/_default"
             raise FieldMapNotFoundError(f"Field map not found: '{desc}'")
 
-        return FieldMap.model_validate(config_data)
+        try:
+            return FieldMap.model_validate(config_data)
+        except ValidationError as exc:
+            # The deepest error names the key at fault, where a union reports each shape.
+            worst = max(exc.errors(), key=lambda error: len(error["loc"]))
+            loc = [str(part) for part in worst["loc"]]
+            if loc[:1] == ["mappings"]:
+                del loc[2:3]  # the union shape pydantic was trying, not a key in the file
+            raise FieldMapFileError(
+                f"field map {self._table_name(standard, source)}.yaml, "
+                f"key {'.'.join(loc) or '(the whole file)'}: {worst['msg']}"
+            ) from exc
 
     def save_map(self, field_map: FieldMap | dict[str, Any]) -> FieldMap:
         """Save a field map definition.
@@ -190,6 +288,8 @@ class FieldMapRegistry:
             except Exception as e:
                 raise FieldMapValidationError(f"Invalid field map definition: {e}") from e
 
+        if self._directory is None:
+            raise FieldMapReadOnlyError("no operator field-map directory is configured")
         config_data = field_map.to_yaml_dict()
         table = self._table_name(field_map.standard, field_map.source)
 
@@ -202,8 +302,8 @@ class FieldMapRegistry:
         yaml_path = subdir / f"{name}.yaml"
         yaml_dump(config_data, yaml_path)
 
-        # Refresh cache
-        self._store._refresh_all()
+        if self._store is not None:
+            self._store.refresh()
 
         logger.info(f"Saved field map '{table}' -> {yaml_path}")
         return field_map
@@ -215,6 +315,8 @@ class FieldMapRegistry:
             standard: Standard name.
             source: Source name, or None for the default map.
         """
+        if self._directory is None:
+            raise FieldMapReadOnlyError("no operator field-map directory is configured")
         table = self._table_name(standard, source)
         name = source if source else DEFAULT_MAP_NAME
         yaml_path = self._directory / standard / f"{name}.yaml"
@@ -225,8 +327,8 @@ class FieldMapRegistry:
 
         yaml_path.unlink()
 
-        with self._store._lock:
-            self._store._cache.pop(table, None)
+        if self._store is not None:
+            self._store.refresh()
 
         logger.info(f"Deleted field map '{table}'")
 
@@ -240,7 +342,8 @@ class FieldMapRegistry:
             List of field map metadata dicts.
         """
         results = []
-        tables = set(self._store.list_tables()) | set(_map_files(self._shipped))
+        own = set(self._store.list_tables()) if self._store is not None else set()
+        tables = own | set(_map_files(self._shipped))
         for table in sorted(tables):
             parsed_std, parsed_src = self._parse_table_name(table)
             if standard and parsed_std != standard:
@@ -258,12 +361,14 @@ class FieldMapRegistry:
 
             # Resolve YAML path for modified-time
             name = parsed_src if parsed_src else DEFAULT_MAP_NAME
-            yaml_path = self._directory / parsed_std / f"{name}.yaml"
-            try:
-                stat = yaml_path.stat()
-                updated_at = datetime.fromtimestamp(stat.st_mtime, tz=UTC).isoformat()
-            except OSError:
-                updated_at = None
+            updated_at = None
+            if self._directory is not None:
+                yaml_path = self._directory / parsed_std / f"{name}.yaml"
+                try:
+                    stat = yaml_path.stat()
+                    updated_at = datetime.fromtimestamp(stat.st_mtime, tz=UTC).isoformat()
+                except OSError:
+                    updated_at = None
 
             results.append(
                 {
@@ -280,7 +385,7 @@ class FieldMapRegistry:
 
     def operator_map_exists(self, standard: str, source: str | None = None) -> bool:
         """Whether the operator's directory holds a map for the key."""
-        return self._store.get(self._table_name(standard, source)) is not None
+        return self.operator_document(standard, source) is not None
 
     # -----------------------------------------------------------------
     # Lifecycle
@@ -288,4 +393,8 @@ class FieldMapRegistry:
 
     def close(self) -> None:
         """Stop background refresh and cleanup."""
-        self._store.stop()
+        self._closed.set()
+        if self._watcher is not None:
+            self._watcher.join(timeout=5.0)
+        if self._store is not None:
+            self._store.stop()

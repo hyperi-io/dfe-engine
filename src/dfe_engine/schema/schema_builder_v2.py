@@ -42,6 +42,7 @@ from dfe_engine.source.type_registry import TypeRegistry
 
 if TYPE_CHECKING:
     from dfe_engine.fieldmap.registry import FieldMapRegistry
+    from dfe_engine.settings import DFESettings
 
 
 class SchemaBuildError(Exception):
@@ -258,6 +259,10 @@ class SchemaBuilderV2:
             validation_errors=errors,
         )
 
+    def column_type(self, column: SchemaColumn) -> str:
+        """The ClickHouse type this builder declares *column* as."""
+        return self._ddl_gen.resolve_type(column)[0]
+
     def load_columns_for_source_version(
         self,
         source: Source,
@@ -333,7 +338,7 @@ class SchemaBuilderV2:
             SchemaBuildError: A pin, a field or a view name is invalid.
         """
         # Imported here: the field-map layer reads this package's DDL rules.
-        from dfe_engine.fieldmap.registry import FieldMapError
+        from dfe_engine.fieldmap.registry import FieldMapError, FieldMapFileError
         from dfe_engine.fieldmap.remap_view import RemapViewError, build_source_view_ddl
         from dfe_engine.fieldmap.resolver import view_mappings
 
@@ -356,6 +361,9 @@ class SchemaBuilderV2:
                     db=db,
                     include_source_columns=view.include_source_columns,
                 )
+            # The operator's file is at fault, not the source, so it keeps its own answer.
+            except FieldMapFileError:
+                raise
             except (FieldMapError, RemapViewError) as exc:
                 raise SchemaBuildError(
                     f"Source {source.source!r} view {standard!r}: {exc}"
@@ -514,3 +522,27 @@ class SchemaBuilderV2:
             profile_name=authored[0] if authored else None,
             profile_version=authored[1] if authored else None,
         )
+
+
+def source_column_types(
+    source: Source, *, settings: DFESettings, source_version: str | None = None
+) -> dict[str, str]:
+    """Column name -> ClickHouse type for a source's table, as its schema declares them.
+
+    Reads the deployed version, or *source_version*. A table deployed before a schema
+    change keeps the type it was created with.
+
+    Raises:
+        SchemaBuildError: The version is not on the source, or a schema file is unreadable.
+        TypeRegistryError: A column's type is not in the registry.
+    """
+    # Imported here: the derived registry reads this module.
+    from dfe_engine.schema.derived_registry import derived_reference_root
+
+    builder = SchemaBuilderV2(
+        schemas_base_dir=settings.schemas.schemas_dir or None,
+        derived_base_dir=derived_reference_root(settings),
+        **inherited_builder_kwargs(settings),
+    )
+    columns = builder.load_columns_for_source_version(source, source_version=source_version)
+    return {column.name: builder.column_type(column) for column in columns}
