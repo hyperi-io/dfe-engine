@@ -39,6 +39,28 @@ class TestCreateAPIKey:
         # No key_hash leaked
         assert "key_hash" not in data
 
+    def test_a_key_naming_no_stored_group_is_refused(self, client, app, admin_headers):
+        resp = client.post(
+            "/api/v1/auth/api-keys",
+            json={"name": "early", "groups": ["dfe-viewers", "future-admins"]},
+            headers=admin_headers,
+        )
+
+        assert (resp.status_code, resp.json()["code"]) == (422, "unknown_group")
+        assert "'future-admins'" in resp.json()["detail"]
+        assert app.state.api_key_store.get("early") is None
+
+    def test_a_key_may_name_a_linked_group_by_its_provider_id(self, client, app, admin_headers):
+        app.state.group_store.update("dfe-viewers", source_provider="okta", source_id="g-123")
+
+        resp = client.post(
+            "/api/v1/auth/api-keys",
+            json={"name": "linked", "groups": ["g-123"]},
+            headers=admin_headers,
+        )
+
+        assert resp.status_code == 201, resp.text
+
     def test_create_duplicate_returns_409(self, client, admin_headers):
         client.post(
             "/api/v1/auth/api-keys",
