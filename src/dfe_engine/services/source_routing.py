@@ -642,9 +642,10 @@ def compile_receiver_destinations(registry: SourceReader, settings: Any) -> Dest
 
     An archived source names TWO: there is no landing topic for the archiver to
     read on direct, so the sender fans the record out to it beside the loader.
-    The archiver's leg is declared as one that does not confirm delivery, because its
-    listener answers a push once the record is queued rather than written, and the
-    receiver reports its delivery guarantee from that.
+    The archiver's leg confirms delivery only with its disk spool on
+    (``transport.archiver_spool``). Without it the listener answers a push once the
+    record is queued in memory, and the receiver reports its delivery guarantee
+    from that.
     """
     default: DestinationRef = (
         LOADER_DESTINATION if settings.transport.default == "direct" else BUS_DESTINATION
@@ -671,7 +672,7 @@ def compile_receiver_destinations(registry: SourceReader, settings: Any) -> Dest
         if flow.outputs.archive:
             named[ARCHIVER_SERVICE] = {
                 "endpoint": archiver_endpoint(settings),
-                "confirms_delivery": False,
+                "confirms_delivery": settings.transport.archiver_spool,
             }
             if ca := settings.transport.direct_tls_ca:
                 named[ARCHIVER_SERVICE]["tls"] = {"ca_paths": [ca]}

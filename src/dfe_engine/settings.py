@@ -881,6 +881,13 @@ class TransportSettings(BaseModel):
             "push endpoint is https:// and its client tls section trusts this file"
         ),
     )
+    archiver_spool: bool = Field(
+        default=False,
+        description=(
+            "Whether the archiver runs with its disk spool on (its grpc.spool.enabled), so it "
+            "answers a direct push once the record is on disk"
+        ),
+    )
 
     def available(self) -> set[str]:
         """The transports a source may name here: the one the deployment carries.
@@ -3055,6 +3062,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_KAFKA_TIERED_STORAGE": "kafka.tiered_storage",
             "DFE_ENGINE_TRANSPORT_BUS_PRESENT": "transport.bus_present",
             "DFE_ENGINE_MESH_ENABLED": "transport.mesh_enabled",
+            "DFE_ENGINE_ARCHIVER_SPOOL": "transport.archiver_spool",
             "DFE_ENGINE_SOURCE_ALLOW_MIXED_FETCHER_TYPES": "source.allow_mixed_fetcher_types",
             "DFE_ENGINE_SIGMA_ENABLED": "sigma.enabled",
             "DFE_ENGINE_TRANSFORM_VALIDATION_ENABLED": "transform_validation.enabled",
