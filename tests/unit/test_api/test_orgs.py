@@ -13,7 +13,14 @@ Uses the shared conftest fixtures (client, admin_headers, viewer_headers).
 
 from __future__ import annotations
 
+import errno
+
 import pytest
+
+from dfe_engine.auth.groups import GroupStore
+from dfe_engine.auth.membership import sync_account_groups_for_membership_change
+from tests.support.accounts import session_token
+from tests.support.present import present
 
 # ---------------------------------------------------------------------------
 # POST /api/v1/orgs
@@ -437,6 +444,48 @@ class TestDeleteOrg:
         )
         resp = client.delete("/api/v1/orgs/acme", headers=viewer_headers)
         assert resp.status_code == 403
+
+    def test_a_recreated_org_takes_no_admin_its_delete_could_not_remove(
+        self, client, app, admin_headers, api_settings, monkeypatch
+    ):
+        client.post("/api/v1/orgs", json={"name": "acme"}, headers=admin_headers)
+        app.state.account_store.create("kim", "pw-kim-2026-long")
+        app.state.group_store.add_member("acme-admins", "kim")
+        sync_account_groups_for_membership_change(
+            app.state.account_store, "acme-admins", added=["kim"]
+        )
+        token = session_token(app, api_settings, {"sub": "kim"})
+        kim = {"Authorization": f"Bearer {token}"}
+        assert client.get("/api/v1/auth/accounts", headers=kim).status_code == 200
+
+        with monkeypatch.context() as patched:
+            _group_writes_fail(patched, "acme-admins")
+            gone = client.delete("/api/v1/orgs/acme", headers=admin_headers)
+            stuck = client.post("/api/v1/orgs", json={"name": "acme"}, headers=admin_headers)
+            absent = client.get("/api/v1/orgs/acme", headers=admin_headers)
+        made = client.post("/api/v1/orgs", json={"name": "acme"}, headers=admin_headers)
+
+        assert client.get("/api/v1/auth/accounts", headers=kim).status_code == 403
+        assert present(app.state.group_store.get("acme-admins")).members == []
+        assert made.status_code == 201, made.text
+        assert gone.status_code == 500, gone.text
+        assert "The org is deleted" in gone.json()["detail"]
+        assert "acme-admins" in gone.json()["detail"]
+        assert stuck.status_code == 503, stuck.text
+        assert "not created" in stuck.json()["detail"]
+        assert absent.status_code == 404
+
+
+def _group_writes_fail(monkeypatch, name: str) -> None:
+    """Fail every update of group *name*, as a full disk would."""
+    real = GroupStore.update
+
+    def update(self, group, **fields):
+        if group == name:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(self, group, **fields)
+
+    monkeypatch.setattr(GroupStore, "update", update)
 
 
 # ---------------------------------------------------------------------------

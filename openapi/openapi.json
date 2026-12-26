@@ -6256,7 +6256,7 @@
           "Organisations"
         ],
         "summary": "Create Org",
-        "description": "Create a new customer organisation (admin only).\n\nIf the Search integration is enabled, the lifecycle manager handles\nteam creation as part of org provisioning.  Failure is non-fatal.\n\nA hunt already naming the org, such as one whose org was deleted, has the new\norg's tenant ids stored first. A production+team posture routes that hunt\nchange to review, and the ``X-DFE-Review-Required`` header says so.",
+        "description": "Create a new customer organisation (admin only).\n\nIf the Search integration is enabled, the lifecycle manager handles\nteam creation as part of org provisioning.  Failure is non-fatal.\n\nA hunt already naming the org, such as one whose org was deleted, has the new\norg's tenant ids stored first. A production+team posture routes that hunt\nchange to review, and the ``X-DFE-Review-Required`` header says so.\n\nThe admin and viewer groups a deleted org of this name left are removed first, and\nthe create answers 503, creating nothing, when they cannot be.",
         "operationId": "orgs.create",
         "requestBody": {
           "required": true,
@@ -6847,7 +6847,7 @@
           "Organisations"
         ],
         "summary": "Delete Org",
-        "description": "Delete an organisation (admin only), and the ingest credentials it owns.\n\nEvery hunt naming the org loses its stored tenant ids first and keeps the name,\nso it fails as ``unknown_customers`` and holds its watermark until it is edited,\nrather than reading the rows the org left behind. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says so.\n\nYour org cannot be deleted, nor can an org another org's ingest credential binds\nor a fetched source names: each answers 409. The listeners its ingest credentials\nlist are closed first, and the delete answers 503, changing nothing, when the closed\nlist cannot record them. A listener another write adds after that check is confirmed\nlast, so a 503 there says what was already changed.\n\nThe org's tokens come off the receiver before anything is deleted, and a delete that\ncannot do that answers 503 with the org kept. Send it again to finish.",
+        "description": "Delete an organisation (admin only), and the ingest credentials it owns.\n\nEvery hunt naming the org loses its stored tenant ids first and keeps the name,\nso it fails as ``unknown_customers`` and holds its watermark until it is edited,\nrather than reading the rows the org left behind. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says so.\n\nYour org cannot be deleted, nor can an org another org's ingest credential binds\nor a fetched source names: each answers 409. The listeners its ingest credentials\nlist are closed first, and the delete answers 503, changing nothing, when the closed\nlist cannot record them. A listener another write adds after that check is confirmed\nlast, so a 503 there says what was already changed.\n\nThe org's tokens come off the receiver before anything is deleted, and a delete that\ncannot do that answers 503 with the org kept. Send it again to finish.\n\nThe org's admin and viewer groups go last. When they cannot be removed the delete\nanswers 500, saying the org is gone and the groups are left.",
         "operationId": "orgs.delete",
         "parameters": [
           {

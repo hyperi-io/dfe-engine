@@ -14,7 +14,9 @@ Per-org ClickHouse isolation moved to governance.ch.ChRbacReconciler (row
 policies on _org_id), so the lifecycle manager no longer touches ClickHouse.
 """
 
+import asyncio
 import json
+import threading
 
 import httpx
 import pytest
@@ -209,3 +211,32 @@ async def test_a_refused_delete_keeps_the_orgs_groups_and_members(registry, tmp_
 
     members = present(groups.get("acme-viewers")).members
     assert (_group_shapes(store=groups), members) == (before, ["kim"])
+
+
+@pytest.mark.asyncio
+async def test_create_org_waits_for_a_secret_sync_off_the_event_loop(registry, manager):
+    def sync() -> None:
+        with registry.bearer_lock:
+            pass
+
+    registry.on_change(sync)
+    holding, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with registry.bearer_lock:
+            holding.set()
+            # Bounded, so a create that blocks the loop fails here instead of hanging.
+            release.wait(5)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    holding.wait(5)
+
+    created = asyncio.create_task(manager.create_org("acme", admin_id="admin"))
+    await asyncio.sleep(0)
+    waiting = not created.done()
+    release.set()
+    org = await created
+    holder.join(5)
+
+    assert (waiting, org.name) == (True, "acme")

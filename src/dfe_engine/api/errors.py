@@ -102,7 +102,8 @@ DEPLOY_REPO_FAILED_MESSAGE = (
 
 
 RECORD_NOT_CHANGED_MESSAGE = (
-    "The token is off the receiver but the record was not changed, so send the request again"
+    "The record was not changed, and a token it still holds goes back on the receiver at the "
+    "next sync, so send the request again"
 )
 
 

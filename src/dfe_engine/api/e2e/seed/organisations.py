@@ -66,8 +66,12 @@ class Organisations(Seed):
         ingest listener is opened again.
         """
         home_name = self._org_registry.home_name()
-        for credential in self._org_registry.ingest_credentials.list():
-            self._org_registry.ingest_credentials.delete(credential.name)
+        credentials = self._org_registry.ingest_credentials
+        for credential in credentials.list():
+            # The token comes off the receiver before its record goes, as on an org delete.
+            with self._org_registry.bearer_lock:
+                self._org_registry.revoke_org(credential.org)
+                credentials.delete(credential.name)
         self._org_registry.token_listeners.release(BEARER_LISTENERS, actor=SEED_ACTOR)
         for org in self._org_registry.list():
             if org.name == home_name:

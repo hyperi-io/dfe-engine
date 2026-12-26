@@ -79,6 +79,7 @@ from dfe_engine.orgs.ingest_credentials import (
     CredentialIdTakenError,
     IngestCredential,
     IngestListener,
+    RecordNotChangedError,
     RevokedCredentialChangedError,
 )
 from dfe_engine.orgs.ingest_tokens import (
@@ -669,6 +670,15 @@ def _delete(
         ) from exc
     except (KeyError, CredentialChangedError) as exc:
         raise _changed_since_read(request, credential, preconditions) from exc
+    except RecordNotChangedError as exc:
+        # The token's own secret is dropped by now, so no later sync writes it back.
+        raise backend_failure(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            "The token is revoked but the credential is still there, so send the delete again",
+            exc.__cause__ or exc,
+            event="ingest credential record not removed",
+        ) from exc
 
 
 # -- Endpoints ---------------------------------------------------------------

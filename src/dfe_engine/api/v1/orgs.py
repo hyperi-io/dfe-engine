@@ -76,7 +76,7 @@ from dfe_engine.gitcrud.routing import WriteOutcome
 from dfe_engine.orgs.available_ids import OrgIdDiscoveryError
 from dfe_engine.orgs.available_ids import available_org_ids as discover_available_org_ids
 from dfe_engine.orgs.ingest_credentials import IngestListener, RecordNotChangedError
-from dfe_engine.orgs.lifecycle import OrgLifecycleManager
+from dfe_engine.orgs.lifecycle import OrgLifecycleManager, RoleGroupsLeftError
 from dfe_engine.orgs.models import (
     MAX_ORG_DISPLAY_NAME_LENGTH,
     MAX_ORG_NAME_LENGTH,
@@ -216,6 +216,9 @@ async def create_org(
     A hunt already naming the org, such as one whose org was deleted, has the new
     org's tenant ids stored first. A production+team posture routes that hunt
     change to review, and the ``X-DFE-Review-Required`` header says so.
+
+    The admin and viewer groups a deleted org of this name left are removed first, and
+    the create answers 503, creating nothing, when they cannot be.
     """
     registry: OrgRegistry = request.app.state.org_registry
     outcome = await run_blocking(
@@ -223,12 +226,24 @@ async def create_org(
     )
 
     lifecycle: OrgLifecycleManager = request.app.state.org_lifecycle
-    org = await lifecycle.create_org(
-        body.name,
-        org_ids=body.org_ids,
-        display_name=body.display_name,
-        admin_id=user.user_id,
-    )
+    try:
+        org = await lifecycle.create_org(
+            body.name,
+            org_ids=body.org_ids,
+            display_name=body.display_name,
+            admin_id=user.user_id,
+        )
+    except RoleGroupsLeftError as exc:
+        raise backend_failure(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            "The org was not created, because the groups an earlier org of this name left "
+            "could not be removed. Any hunt naming it was already updated. Send the request "
+            "again.",
+            exc.__cause__ or exc,
+            event="org role groups not removed",
+            route="/api/v1/orgs",
+        ) from exc
     apply_review_headers(response, outcome)
     return _org_response(org)
 
@@ -532,6 +547,9 @@ async def delete_org(
 
     The org's tokens come off the receiver before anything is deleted, and a delete that
     cannot do that answers 503 with the org kept. Send it again to finish.
+
+    The org's admin and viewer groups go last. When they cannot be removed the delete
+    answers 500, saying the org is gone and the groups are left.
     """
     registry: OrgRegistry = request.app.state.org_registry
     outcome, held = await run_blocking(
@@ -547,8 +565,11 @@ async def delete_org(
     )
 
     lifecycle: OrgLifecycleManager = request.app.state.org_lifecycle
+    left: RoleGroupsLeftError | None = None
     try:
         await lifecycle.delete_org(name, admin_id=user.user_id, held=held)
+    except RoleGroupsLeftError as exc:
+        left = exc  # The org is gone, so the apps still have to follow.
     except (SecretsError, RecordNotChangedError) as exc:
         raise _stopped(exc, f"{_NOT_DELETED} {_DELETE_AGAIN}") from exc
     except ListenersNotStoredError as exc:
@@ -556,6 +577,17 @@ async def delete_org(
             exc, route="/api/v1/orgs/{name}", told=_NOT_DELETED, again=_DELETE_AGAIN
         ) from exc
     await run_blocking(functools.partial(reconcile_tenancy, request, user))
+    if left is not None:
+        raise backend_failure(
+            500,
+            ErrorCode.INTERNAL_ERROR,
+            f"The org is deleted, but removing its groups '{name}-admins' and "
+            f"'{name}-viewers' failed, so they may keep their members. An org created under "
+            "this name removes them first.",
+            left.__cause__ or left,
+            event="org role groups not removed",
+            route="/api/v1/orgs/{name}",
+        ) from left
     apply_review_headers(response, outcome)
 
 
@@ -590,6 +622,11 @@ def _delete_hunts_first(
 
 def _stopped(exc: Exception, told: str) -> ProblemError:
     """503 for an org write its tokens or its record stopped after its first check."""
+    if isinstance(exc, RecordNotChangedError):
+        told = (
+            f"{told} Until it succeeds, the next sync puts a token the org still holds back "
+            "on the receiver."
+        )
     return backend_failure(
         503,
         ErrorCode.SERVICE_UNAVAILABLE,

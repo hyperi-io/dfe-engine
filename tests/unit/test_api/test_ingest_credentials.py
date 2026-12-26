@@ -59,6 +59,7 @@ from dfe_engine.orgs.ingest_tokens import (
     credential_secret_path,
     resync_bearer_tokens,
     store_token,
+    sync_bearer_tokens,
 )
 from dfe_engine.orgs.registry import OrgRegistry
 from dfe_engine.orgs.token_listeners import PLAIN_FILE as LISTENERS_FILE
@@ -2532,6 +2533,11 @@ class TestAWriteUnderAFailingBackend:
         assert "again" in resp.json()["detail"]
         assert _unchanged(client, app, admin_headers, revoke)
         assert token not in _bearer(app, "http")
+        sync_bearer_tokens(app.state.org_registry, app.state.dfe_secrets)
+        # A delete drops the token's own secret, so no later sync has it to write back.
+        comes_back = revoke is not _delete
+        assert (token in _bearer(app, "http")) == comes_back
+        assert ("next sync" in resp.json()["detail"]) == comes_back
         assert revoke(client, admin_headers).is_success
         assert not _unchanged(client, app, admin_headers, revoke)
         assert token not in _bearer(app, "http")

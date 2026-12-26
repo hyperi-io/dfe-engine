@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TypedDict
 
 import pytest
+from scalo.secrets import SecretsError
 
 from dfe_engine.appmgmt import instances
 from dfe_engine.auth.accounts import AccountStore
@@ -18,6 +19,7 @@ from dfe_engine.auth.groups import GroupStore
 from dfe_engine.gitcrud import GitCrud
 from dfe_engine.gitcrud.registry import default_registry
 from dfe_engine.gitops.repo import GitopsRepo
+from dfe_engine.orgs.ingest_credentials import IngestCredential
 from dfe_engine.orgs.registry import OrgRegistry
 from dfe_engine.settings import DFESettings
 from tests.support.present import present
@@ -253,6 +255,31 @@ class TestTheOrganisationSeedMovesTheHuntsNamingIt:
 
         assert orgs.list() == []
         assert hunts.get("windows_hunt")["customer_tenant_ids"] == {}
+
+    def test_a_token_that_cannot_be_taken_back_keeps_its_credential(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("DFE_ENGINE_ENV", "test")
+        seeder, orgs = _organisations(tmp_path, _hunts(tmp_path, ["organisation"]))
+        seeder.seed_organisation()
+        orgs.ingest_credentials.put(
+            IngestCredential(
+                name="agents",
+                org="organisation",
+                orgs=["organisation"],
+                default_org="organisation",
+                listeners=["http"],
+            ),
+            new=True,
+        )
+
+        def refuse(_change):
+            raise SecretsError("the secrets backend refused")
+
+        orgs.on_revoke(refuse)
+
+        with pytest.raises(SecretsError):
+            seeder.delete_all()
+
+        assert orgs.ingest_credentials.get("agents") is not None
 
     def test_a_seed_taking_an_id_a_hunt_reads_for_another_org_is_refused(
         self, tmp_path, monkeypatch
