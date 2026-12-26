@@ -150,11 +150,19 @@ def test_no_value_makes_a_test_throw(value):
     assert set(_ask(asked, row=quote_literal(value))) <= {0, 1}
 
 
-def test_an_ipv4_address_is_in_no_ipv6_range():
+@pytest.mark.parametrize(
+    ("network", "inside"),
+    [
+        ("::/0", "2001:db8::1"),
+        ("::ffff:0:0/96", "::ffff:10.1.2.3"),
+        ("::ffff:a00:0/104", "::ffff:10.1.2.3"),
+    ],
+)
+def test_an_ipv4_address_is_in_no_ipv6_range(network, inside):
     columns: dict[str | None, Column] = {"Address": Column("s")}
-    asked = [write_condition(rule_condition(_rule({"Address|cidr": "::/0"})), columns)]
-    assert _ask(asked, row="'192.0.2.3'") == [0]
-    assert _ask(asked, row="'2001:db8::1'") == [1]
+    asked = [write_condition(rule_condition(_rule({"Address|cidr": network})), columns)]
+    assert _ask(asked, row="'10.1.2.3'") == [0]
+    assert _ask(asked, row=quote_literal(inside)) == [1]
 
 
 def test_a_list_is_compared_with_a_column_of_any_name():
@@ -191,6 +199,27 @@ def test_a_field_the_source_lacks_is_settled(condition, fields, left, missing, w
 def test_a_null_test_on_a_field_the_source_lacks_widens_a_rule(condition, widened):
     bound = bind(rule_condition(_rule({"A": None}, condition)), {"B"})
     assert (bound.missing, bound.widened) == ({"A"}, widened)
+
+
+@pytest.mark.parametrize(
+    ("condition", "widened"),
+    [
+        ("(gone and other) or kept", set()),
+        ("not (kept or not gone) or kept", {"A"}),
+        ("not (gone and other) and kept", {"B"}),
+        ("(gone and kept) or kept", {"A"}),
+    ],
+)
+def test_only_a_branch_that_is_left_widens_a_rule(condition, widened):
+    detection = {"gone": {"A": None}, "other": {"B": "x"}, "kept": {"C": "y"}}
+    rule = SigmaRule.from_dict(
+        {
+            "title": "t",
+            "logsource": {"product": "windows"},
+            "detection": detection | {"condition": condition},
+        }
+    )
+    assert bind(rule_condition(rule), {"C"}).widened == widened
 
 
 def test_a_source_with_no_event_text_is_blind_to_keywords():

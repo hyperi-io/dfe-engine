@@ -52,7 +52,7 @@ mappings:
 
 The view reads the column when the table has it, else the `_json` path, else it leaves the field out. A `_json` path is also left out when its field name is a column on the table, because the alias would hide that column, unless the view sets `include_source_columns: false`. A view with no readable field is not created.
 
-`process.args[1]` reads one item of a list, counted from 0. The number has up to four digits.
+`process.args[1]` reads one item of a list, counted from 0. The number has up to four digits. A list inside `_json` has to hold text alone.
 
 A standard's `_default` map may also have a `sigma` key, which says how a Sigma rule's fields are renamed to that standard ([sigma.md](sigma.md#which-field-a-rule-reads)). An operator's `_default` file without one keeps the shipped renaming.
 

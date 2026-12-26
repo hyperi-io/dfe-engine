@@ -327,40 +327,43 @@ def bind(condition: Node, fields: Container[str | None]) -> Bound:
     Returns:
         The condition that is left, and the fields that were missing.
     """
-    bound = Bound(condition)
-    bound.condition = _bind(condition, fields, bound)
-    return bound
+    missing: set[str] = set()
+    left, widened = _bind(condition, fields, missing)
+    return Bound(left, missing, widened)
 
 
 def _bind(
-    node: Node, fields: Container[str | None], bound: Bound, *, negated: bool = False
-) -> Node:
+    node: Node, fields: Container[str | None], missing: set[str], *, negated: bool = False
+) -> tuple[Node, set[str]]:
     match node:
         case Constant():
-            return node
+            return node, set()
         case Not(child):
-            inner = _bind(child, fields, bound, negated=not negated)
-            return Constant(not inner.value) if isinstance(inner, Constant) else Not(inner)
+            inner, widened = _bind(child, fields, missing, negated=not negated)
+            left = Constant(not inner.value) if isinstance(inner, Constant) else Not(inner)
+            return left, widened
         case AllOf(children) | AnyOf(children):
-            settled = [_bind(child, fields, bound, negated=negated) for child in children]
+            settled = [_bind(child, fields, missing, negated=negated) for child in children]
             return _bind_group(node, settled)
     tested = {node.field, node.other} if isinstance(node, SameAs) else {node.field}
     absent = [name for name in tested if name not in fields]
     if not absent:
-        return node
+        return node, set()
     named = {name or "the event's text" for name in absent}
-    bound.missing |= named
+    missing |= named
     passes = isinstance(node, Missing)
-    if passes != negated:
-        bound.widened |= named
-    return Constant(passes)
+    return Constant(passes), named if passes != negated else set()
 
 
-def _bind_group(group: AllOf | AnyOf, children: list[Node]) -> Node:
+def _bind_group(
+    group: AllOf | AnyOf, children: list[tuple[Node, set[str]]]
+) -> tuple[Node, set[str]]:
     settles = Constant(isinstance(group, AnyOf))
-    if settles in children:
-        return settles
-    kept = tuple(child for child in children if not isinstance(child, Constant))
+    if settling := [widened for child, widened in children if child == settles]:
+        # One child settles the group, so only its fields count.
+        return settles, min(settling, key=len)
+    widened = set().union(*(widened for _, widened in children))
+    kept = tuple(child for child, _ in children if not isinstance(child, Constant))
     if not kept:
-        return Constant(not settles.value)
-    return kept[0] if len(kept) == 1 else type(group)(kept)
+        return Constant(not settles.value), widened
+    return (kept[0] if len(kept) == 1 else type(group)(kept)), widened

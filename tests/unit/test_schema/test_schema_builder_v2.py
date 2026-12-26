@@ -1032,6 +1032,12 @@ def test_source_column_types_names_each_columns_clickhouse_type(schemas_dir):
     assert {"_timestamp_load", "_json"} <= types.keys()
 
 
+def test_a_source_with_no_schema_has_no_column_types(schemas_dir):
+    settings = DFESettings(env="dev", schemas=SchemasSettings(schemas_dir=str(schemas_dir)))
+    with pytest.raises(SchemaBuildError, match="no table of its own"):
+        source_column_types(_make_source(), settings=settings)
+
+
 def test_a_column_the_loader_leaves_empty_is_not_one_of_a_sources_types(schemas_dir):
     yaml_dump({"columns": [{"name": "message", "type": "text"}]}, schemas_dir / "base.yaml")
     yaml_dump(

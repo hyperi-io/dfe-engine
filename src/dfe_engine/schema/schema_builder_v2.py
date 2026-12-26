@@ -534,7 +534,8 @@ def source_column_types(
     dfe-loader is told not to fill them.
 
     Raises:
-        SchemaBuildError: The version is not on the source, or a schema file is unreadable.
+        SchemaBuildError: The version is not on the source or names no schema, or a schema
+            file is unreadable.
         TypeRegistryError: A column's type is not in the registry.
     """
     # Imported here: the derived registry reads this module.
@@ -548,6 +549,8 @@ def source_column_types(
     columns = builder.load_columns_for_source_version(source, source_version=source_version)
     types = {column.name: builder.column_type(column) for column in columns}
     snap = source.versions[source_version or source.runtime_version_id()]
+    if not builder.version_snapshot_has_schema_files(snap):
+        raise SchemaBuildError(f"{source.source} names no schema, so it has no table of its own")
     schema = snap.effective_schema()
     if schema.derived_schema:
         filled = SchemaLoader.load_derived_capture(

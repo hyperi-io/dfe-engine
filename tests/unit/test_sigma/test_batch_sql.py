@@ -29,7 +29,7 @@ COLUMNS: dict[str | None, Column] = {name: Column(name, many=name == "d") for na
 WORDS = [
     *("a", "s", "k", "ask", "x.exe", "\\ask.exe", "\\S", "$", "\\", "é", "É-", "7", "443"),
     *("\n", "a\n", "%_", "' ", "sk\\", "ß", "\u01c5", "kapal\u0131", "\u00f6i", "\u03c2", "?" * 3),
-    "x{60}y",
+    *("x{60}y", "x{ 60 }y"),
 ]
 FILL = [
     "",
