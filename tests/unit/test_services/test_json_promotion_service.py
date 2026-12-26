@@ -662,10 +662,7 @@ class TestDiscoverPaths:
         )
         sql, params = client.calls[0]
         assert "FROM `dfe`.`main`" in sql
-        assert (
-            "WHERE toString(_json.`tags.collector.type`) = {match_value:String}"
-            in sql
-        )
+        assert "WHERE toString(_json.`tags.collector.type`) = {match_value:String}" in sql
         assert params == {"match_value": "syslog"}
 
     def test_bare_header_field_targets_real_column(self):
@@ -680,7 +677,7 @@ class TestDiscoverPaths:
         )
         sql, params = client.calls[0]
         assert "WHERE toString(`_org_id`) = {match_value:String}" in sql
-        assert "assumeNotNull(_json)" not in sql.split("WHERE", 1)[1]
+        assert "_json" not in sql.split("WHERE", 1)[1]
         assert params == {"match_value": "acme"}
 
     def test_a_bare_dotted_path_is_the_payload_path_the_router_reads(self):
@@ -696,10 +693,7 @@ class TestDiscoverPaths:
             match_value="syslog",
         )
         sql, params = client.calls[0]
-        assert (
-            "WHERE toString(_json.`tags.collector.type`) = {match_value:String}"
-            in sql
-        )
+        assert "WHERE toString(_json.`tags.collector.type`) = {match_value:String}" in sql
         assert params == {"match_value": "syslog"}
 
     def test_the_routers_spelling_and_the_json_prefix_resolve_the_same(self):
@@ -780,7 +774,7 @@ class TestDiscoverPaths:
         )
         sample_sql, sample_params = client.calls[1]
         assert "ORDER BY rand()" in sample_sql
-        assert "AND toString(_json.`f`) = {match_value:String}" in sample_sql
+        assert "AND (toString(_json.`f`) = {match_value:String} AND" in sample_sql
         assert sample_params == {"n": 2, "match_value": "v"}
         assert result[0].samples == ["x", "y"]
 
@@ -857,10 +851,7 @@ class TestSampleRows:
         )
         sql, params = client.calls[0]
         assert "FROM `dfe`.`main`" in sql
-        assert (
-            "WHERE toString(_json.`tags.collector.type`) = {match_value:String}"
-            in sql
-        )
+        assert "WHERE toString(_json.`tags.collector.type`) = {match_value:String}" in sql
         assert params == {"limit": 10, "match_value": "syslog"}
 
     def test_exists_match_operator(self):
@@ -876,6 +867,7 @@ class TestSampleRows:
         sql, params = client.calls[0]
         assert "isNotNull(_json.`tags.type`)" in sql
         assert "notEmpty(toString(_json.`tags.type`))" in sql
+        assert "OR ifNull(toString(_json.^`tags.type`), '{}') != '{}'" in sql
         assert params == {"limit": 3}
 
     def test_includes_match_operator(self):

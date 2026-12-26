@@ -57,6 +57,7 @@ from dfe_engine.hunts.hunt_config_registry import (
     HuntConfigRegistry,
     default_display_name,
 )
+from dfe_engine.hunts.rule_condition import MAX_WHERE_BYTES
 from dfe_engine.hunts.rule_model import Rule
 from dfe_engine.hunts.rule_names import rule_entries
 from dfe_engine.hunts.rule_registry import RuleNotFoundError, RuleRegistry
@@ -107,7 +108,7 @@ def _where_hash(where_clause: str) -> str:
 
 
 class NoReadableFieldError(ValueError):
-    """A rule without its missing fields matches no event, or every one."""
+    """A rule can't do without the fields its source lacks."""
 
 
 def convert_detection_to_where(
@@ -115,7 +116,8 @@ def convert_detection_to_where(
 ) -> tuple[str, list[str]]:
     """Write a Sigma rule as a ClickHouse condition over a source's table.
 
-    A test on a field the source lacks is false, as on an event without that field.
+    A test on a field the source lacks is false, as on an event without that field, so an
+    ``or`` goes on without it. A rule that would then match more is refused.
 
     Args:
         rule_dict: The rule, as the catalogue holds it.
@@ -127,15 +129,24 @@ def convert_detection_to_where(
     Raises:
         SigmaError: The rule doesn't parse, or holds something no condition can say.
         UnknownMappingError: The source's naming standard doesn't cover the rule's product.
-        NoReadableFieldError: Without its missing fields the rule matches nothing,
-            or everything.
+        NoReadableFieldError: Without its missing fields the rule matches nothing, or
+            more than it says.
+        ValueError: The condition is longer than a hunt can run.
     """
     rule = SigmaRule.from_dict(rule_dict)
     bound = bind(rule_condition(rule, fields.renaming(rule.logsource.product)), fields)
     missing = sorted(unmarked(name) or name for name in bound.missing)
     if isinstance(bound.condition, Constant):
         raise NoReadableFieldError(f"the source has no field for {', '.join(missing)}")
-    return write_condition(bound.condition, fields), missing
+    if bound.widened:
+        gone = ", ".join(sorted(unmarked(name) or name for name in bound.widened))
+        raise NoReadableFieldError(
+            f"the source has no field for {gone}, which the rule leaves events out by"
+        )
+    where = write_condition(bound.condition, fields)
+    if (size := len(where.encode())) > MAX_WHERE_BYTES:
+        raise ValueError(f"the condition is {size} bytes, and a hunt can run {MAX_WHERE_BYTES}")
+    return where, missing
 
 
 def sigma_level(rule_dict: dict[str, Any]) -> str:
@@ -314,6 +325,8 @@ class SigmaPropagator:
     def _sources_for(self, doc: dict[str, Any]) -> list[str]:
         """Source labels a sigma rule's logsource maps to (via SigmaSourceMapper)."""
         logsource = (doc.get("rule", {}) or {}).get("logsource", {}) or {}
+        if not isinstance(logsource, dict):
+            return []
         matches = self._mapper.get_sources_for_logsource(
             product=logsource.get("product") or None,
             category=logsource.get("category") or None,

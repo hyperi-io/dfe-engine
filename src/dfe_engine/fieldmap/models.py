@@ -109,6 +109,12 @@ class FieldMap(BaseModel):
             return None
         return validate_source_name(v.lower())
 
+    @model_validator(mode="after")
+    def _only_a_default_renames_rules(self) -> Self:
+        if self.sigma and self.source is not None:
+            raise ValueError("only a standard's default map takes sigma")
+        return self
+
     @property
     def is_default(self) -> bool:
         """Whether this is the default map for its standard."""

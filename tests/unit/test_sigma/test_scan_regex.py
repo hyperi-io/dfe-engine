@@ -17,6 +17,7 @@ import re2
 from dfe_engine.clickhouse.quoting import quote_literal
 from dfe_engine.sigma.scan_regex import scan_pattern
 from tests.support.clickhouse_local import clickhouse_local
+from tests.support.present import present
 
 PIECES = [
     *("a", "b", "k", "s", ".", r"\.", r"\\", " ", "-", "é", "]"),
@@ -44,6 +45,10 @@ WRITTEN = [
     "a^b|k",
     "k(^a|b)",
     r"(a|^b)k",
+    r"[^]ab]k",
+    r"[]ab]k",
+    "x{060}y",
+    r"x\{60\}y",
 ]
 
 
@@ -71,6 +76,7 @@ def test_the_scan_finds_all_that_match_does_and_an_exact_one_nothing_more():
     scans = {p: scan for p in made if _valid(p) and (scan := scan_pattern(p))}
     texts = ["".join(random.choices(TEXT, k=random.randint(1, 80))) for _ in range(400)]
     texts += [f"a{odd}b" for odd in TEXT] + ["aaaa", "b" * 8, "x{", "x" * 70, "keys", "km "]
+    texts += ["x{060}y", "x{60}y", "]k"]
     raw = "".join(f"\\x{byte:02x}" for byte in b"a\xffb \xc3 keys")
     wrong = [
         f"[arrayExists(x -> {found} > {scanned}, arrayPushBack(t, '{raw}')),"
@@ -114,6 +120,9 @@ def test_the_scan_finds_all_that_match_does_and_an_exact_one_nothing_more():
         "a\0b",
         "(^a)+",
         "(?i)\u00f6l",
+        "[^]foo[ab]x",
+        "ab{00,3}c",
+        "a{0" + "1" * 4301 + "}",
     ],
 )
 def test_a_pattern_the_scan_cant_be_trusted_with_has_none(pattern):
@@ -125,7 +134,7 @@ def test_a_pattern_the_scan_cant_be_trusted_with_has_none(pattern):
     [
         (r"(?i)Net\s+Config", "config"),
         ("abc?d", "ab"),
-        ("ab{00,3}cdef", "cdef"),
+        ("ab{0,3}cdef", "cdef"),
         ("ab{2}cd", "ab"),
         (r"(abc|x)yz\.exe$", "yz.exe"),
         ("x(ab)*longer", "longer"),
@@ -136,7 +145,7 @@ def test_a_pattern_the_scan_cant_be_trusted_with_has_none(pattern):
     ],
 )
 def test_the_text_every_match_holds(pattern, holds):
-    assert scan_pattern(pattern).holds == holds
+    assert present(scan_pattern(pattern)).holds == holds
 
 
 def test_a_match_always_holds_the_text():

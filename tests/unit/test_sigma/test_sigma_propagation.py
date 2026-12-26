@@ -12,6 +12,7 @@ SourceRegistry / RuleRegistry / HuntConfigRegistry over tmp dirs, and the real
 SqlBackend conversion. The generated WHERE clause is asserted as a string only.
 """
 
+from collections.abc import Sequence
 from types import SimpleNamespace
 
 import pytest
@@ -75,22 +76,27 @@ def env(tmp_path):
     gc = GitCrud(repo, default_registry())
     catalog = SigmaCatalogStore(gc)
     selection = SigmaSelectionStore(gc)
-    sources = SourceRegistry(sources_directory=str(tmp_path / "sources"))
-    rules = RuleRegistry(rules_directory=str(tmp_path / "rules"))
-    hunts = HuntConfigRegistry(hunts_directory=str(tmp_path / "hunts"))
+    sources = SourceRegistry(sources_directory=str(tmp_path / "sources"), refresh_interval=0)
+    rules = RuleRegistry(rules_directory=str(tmp_path / "rules"), refresh_interval=0)
+    hunts = HuntConfigRegistry(hunts_directory=str(tmp_path / "hunts"), refresh_interval=0)
     return SimpleNamespace(
         gc=gc, catalog=catalog, selection=selection, sources=sources, rules=rules, hunts=hunts
     )
 
 
-def _add_windows_source(env, name: str = "windows-audit") -> None:
+SIGMA_VIEW = {"standard": "sigma", "taxonomy": "windows"}
+
+
+def _add_windows_source(
+    env, name: str = "windows-audit", views: Sequence[dict[str, str]] = (SIGMA_VIEW,)
+) -> None:
     env.sources.save_source(
         {
             "source": name,
             "enabled": True,
             "match": {"field": "tags.collector.type", "value": name},
             "schema": {"engine": "MergeTree"},
-            "views": [{"standard": "sigma", "taxonomy": "windows"}],
+            "views": list(views),
         }
     )
 
@@ -124,7 +130,7 @@ def _propagator(
 def test_a_field_the_source_lacks_is_named_on_the_binding(env):
     _add_windows_source(env)
     partial = _rule_yaml().replace(
-        "condition: selection", "filter:\n        User: x\n    condition: selection and not filter"
+        "condition: selection", "other:\n        User: x\n    condition: selection or other"
     )
     _import_and_select(env, partial, _ID)
 
@@ -133,6 +139,25 @@ def test_a_field_the_source_lacks_is_named_on_the_binding(env):
 
     [binding] = propagator.list_bindings()
     assert binding["missing_fields"] == ["user.name"]
+
+
+def test_a_rule_follows_the_standard_its_source_names(env):
+    _add_windows_source(env, views=[SIGMA_VIEW | {"rule_standard": "sigma"}])
+    _import_and_select(env, _rule_yaml(), _ID)
+
+    report = _propagator(env, columns={"Image": "String"}).propagate()
+
+    [created] = report.created
+    assert "lower(`Image`) LIKE" in env.rules.get(created).where_clause
+
+
+def test_a_rule_whose_logsource_is_no_mapping_reaches_no_source(env):
+    _add_windows_source(env)
+    _import_and_select(env, _rule_yaml(), _ID)
+    rule = env.catalog.get_rule(_ID)["rule"] | {"logsource": "windows"}
+    env.catalog.edit_rule(_ID, rule, actor="tester")
+
+    assert _propagator(env).propagate().skipped_no_source == [_ID]
 
 
 def test_a_rule_no_field_of_the_source_answers_fails_for_that_source(env):

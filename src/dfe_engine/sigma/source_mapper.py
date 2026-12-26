@@ -84,22 +84,27 @@ class SigmaSourceMapper:
             FieldMapError: A view's ``field_map`` pin names another standard.
             FieldMapNotFoundError: The source's naming standard has no field map.
             SchemaBuildError: The source's table cannot be built from its schema.
+            ValueError: The source's records land in a table it shares.
         """
         maps = self._field_map_registry
         if self._column_types is None or maps is None:
             raise ValueError("a rule's fields need the field maps and the table's column types")
         source = self._source_registry.get_source(source_name)
+        if not source.owns_landing_topic:
+            raise ValueError(
+                f"{source_name}'s records land in the shared {source.landing_label()} table"
+            )
         sigma = self._sigma_view(source) or SourceView(standard="sigma")
         standard = sigma.rule_standard or self._standard()
         view = source.view_for(standard, default_standard=self._standard())
         return RuleFields(
             self._column_types(source),
             standard=standard,
-            steps=maps.get_map(standard).sigma,
+            steps=maps.rule_steps(standard),
             mapped=view_mappings(
                 view or SourceView(standard=standard), standard, source.source, maps
             ),
-            own=view_mappings(sigma, "sigma", source.source, maps, with_default=False),
+            own=view_mappings(sigma, "sigma", source.source, maps, shipped=False),
         )
 
     def get_sources_for_logsource(

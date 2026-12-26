@@ -167,3 +167,29 @@ class TestResolveRegistryMappings:
             "A": "default_a",
             "B": "b",
         }
+
+    @pytest.mark.parametrize("field_map", [None, "_default", "sigma/_default"])
+    def test_the_shipped_default_can_be_left_out(self, tmp_path, field_map):
+        shipped = tmp_path / "shipped" / "sigma"
+        shipped.mkdir(parents=True)
+        (shipped / "_default.yaml").write_text(
+            "standard: sigma\nmappings:\n  A: shipped_a\n", encoding="utf-8"
+        )
+        reg = FieldMapRegistry(
+            tmp_path / "operator",
+            writable=True,
+            refresh_interval=0,
+            shipped_directory=tmp_path / "shipped",
+        )
+
+        def left() -> dict:
+            return resolve_registry_mappings(
+                reg, "sigma", "windows-audit", field_map=field_map, shipped=False
+            )
+
+        try:
+            assert left() == {}
+            reg.save_map(FieldMap(standard="sigma", mappings={"A": "operators_a"}))
+            assert left() == {"A": "operators_a"}
+        finally:
+            reg.close()

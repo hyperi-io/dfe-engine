@@ -34,7 +34,9 @@ def _fields(table: dict[str, str], standard: str = "ecs", mapped=None, own=None)
     )
 
 
-def _where(fields: RuleFields, detection: dict, **logsource: str) -> tuple[str, list[str]]:
+def _where(
+    fields: RuleFields, detection: dict | list[dict], **logsource: str
+) -> tuple[str, list[str]]:
     rule = {
         "title": "t",
         "logsource": logsource,
@@ -78,6 +80,13 @@ def _where(fields: RuleFields, detection: dict, **logsource: str) -> tuple[str, 
             "`ours`",
             id="the_source_maps_it",
         ),
+        pytest.param(
+            {"process_command_line": "String"} | JSON,
+            None,
+            {"CommandLine": "gone"},
+            "`process_command_line`",
+            id="the_source_maps_it_to_no_column",
+        ),
     ],
 )
 @pytest.mark.parametrize("product", ["windows", "linux", "macos"])
@@ -91,19 +100,25 @@ def test_a_field_is_read_from_the_first_place_that_has_it(product, table, mapped
 
 
 @pytest.mark.parametrize(
-    ("table", "read"),
+    ("table", "mapped", "read"),
     [
-        (JSON, "dynamicElement(_json.`process.args`, 'Array(Nullable(String))')[2]"),
-        ({"process_args": "Array(String)"} | JSON, "arrayElementOrNull(`process_args`, 2)"),
+        (JSON, {}, "dynamicElement(_json.`process.args`, 'Array(Nullable(String))')[2]"),
+        ({"process_args": "Array(String)"} | JSON, {}, "arrayElementOrNull(`process_args`, 2)"),
         (
             {"process_args": "Array(LowCardinality(String))"},
+            {},
             "arrayElementOrNull(`process_args`, 2)",
         ),
-        ({"process_args": "String"}, None),
+        (
+            {"argv": "Array(String)"} | JSON,
+            {"process.args": "argv"},
+            "arrayElementOrNull(`argv`, 2)",
+        ),
+        ({"process_args": "String"}, {}, None),
     ],
 )
-def test_one_item_of_a_list_is_read_by_its_position(table, read):
-    fields = _fields(table | {"known": "String"}, "sigma")
+def test_one_item_of_a_list_is_read_by_its_position(table, mapped, read):
+    fields = _fields(table | {"known": "String"}, "sigma", mapped=mapped)
     where, missing = _where(fields, [{"process.args[1]": "x"}, {"known": "y"}], product="linux")
     assert (read in where) if read else missing[0] == "process.args[1]"
 
@@ -113,7 +128,7 @@ def test_a_field_on_neither_the_table_nor_json_is_named():
     detection = [{"CommandLine": "x"}, {"CurrentDirectory": "y"}, {"User": "z"}]
     fields = _fields(table, own={"User": "gone"})
     _, missing = _where(fields, detection, product="linux", category="process_creation")
-    assert missing == ["User", "process.working_directory"]
+    assert missing == ["process.working_directory", "user.name"]
     with pytest.raises(NoReadableFieldError, match="working_directory"):
         _where(fields, {"CurrentDirectory": "y"}, product="linux", category="process_creation")
 

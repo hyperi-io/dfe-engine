@@ -112,5 +112,5 @@ def test_a_propagated_hunt_compiles_over_its_sources_table(
     [statement] = specs[_HUNT].queries
     assert statement.rule_id == _BINDING
     assert f"\n    FROM `{database}`.`windows-audit` AS `dfe row " in statement.sql
-    assert "(_json).`Image` AS Nullable(String))) LIKE" in statement.sql
+    assert "CAST(_json.`Image` AS Nullable(String))) LIKE" in statement.sql
     assert statement.sql.startswith(f"INSERT INTO `{database}`.`detection`\n")

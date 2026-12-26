@@ -338,7 +338,9 @@ def score(
     script = [
         *_load(judged, names),
         *(
-            f"SELECT {n}, groupArray((_rule, _case)) FROM ({sql}) WHERE {list(rules)}[rule] = _rule"
+            # A number past the end of a ClickHouse array reads 0, which is a rule here.
+            f"SELECT {n}, groupArrayIf((_rule, _case), rule BETWEEN 1 AND {len(rules)}"
+            f" AND {list(rules)}[rule] = _rule) FROM ({sql})"
             for n, (rules, sql) in enumerate(queries)
         ),
     ]

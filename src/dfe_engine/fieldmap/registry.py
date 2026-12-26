@@ -39,7 +39,7 @@ from pydantic import ValidationError
 from scalo.config import DirectoryConfigStore
 from scalo.logger import logger
 
-from dfe_engine.fieldmap.models import DEFAULT_MAP_NAME, FieldMap
+from dfe_engine.fieldmap.models import DEFAULT_MAP_NAME, FieldMap, Renames
 from dfe_engine.source.models import STANDARD_NAME_PATTERN
 from dfe_engine.yaml_utils import yaml_dump, yaml_load
 
@@ -101,12 +101,18 @@ def require_known_default_standard(standard: str, field_maps_directory: str | Pa
         )
 
 
-def known_standards(field_maps_directory: str | Path = "") -> set[str]:
-    """Every standard a map file exists for, shipped or in *field_maps_directory*."""
+def known_standards(
+    field_maps_directory: str | Path = "", *, with_default: bool = False
+) -> set[str]:
+    """Every standard a map file exists for, shipped or in *field_maps_directory*.
+
+    ``with_default`` leaves out a standard with maps for single sources alone.
+    """
     tables = set(_map_files(shipped_maps_directory()))
     if field_maps_directory:
         tables |= set(_map_files(Path(field_maps_directory)))
-    return {table.split("/", 1)[0] for table in tables}
+    named = (table.split("/", 1) for table in tables)
+    return {standard for standard, name in named if not with_default or name == DEFAULT_MAP_NAME}
 
 
 class FieldMapRegistry:
@@ -269,6 +275,20 @@ class FieldMapRegistry:
                 f"field map {self._table_name(standard, source)}.yaml, "
                 f"key {'.'.join(loc) or '(the whole file)'}: {worst['msg']}"
             ) from exc
+
+    def rule_steps(self, standard: str) -> dict[str, list[str | Renames]]:
+        """How a Sigma rule's fields are renamed to *standard*, by the rule's product.
+
+        An operator's default map that leaves ``sigma`` out takes the shipped map's.
+
+        Raises:
+            FieldMapNotFoundError: The standard has no default map.
+            FieldMapFileError: The stored file has a key or a value a map can't hold.
+        """
+        if steps := self.get_map(standard).sigma:
+            return steps
+        shipped = _map_files(self._shipped).get(self._table_name(standard))
+        return FieldMap.model_validate(yaml_load(shipped)).sigma if shipped else {}
 
     def save_map(self, field_map: FieldMap | dict[str, Any]) -> FieldMap:
         """Save a field map definition.

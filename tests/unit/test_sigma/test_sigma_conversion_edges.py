@@ -93,12 +93,27 @@ def test_a_condition_calls_nothing_a_hunt_may_not():
 
 
 def test_a_field_the_source_lacks_is_reported_and_reads_as_absent():
-    rule = _rule({"Image": ["a.exe", "b.exe"]}, "selection and not filter", filter={"User": "x"})
+    rule = _rule({"Image": ["a.exe", "b.exe"]}, "selection or other", other={"User": "x"})
 
     where, missing = convert_detection_to_where(rule, _source("Image"))
 
     assert missing == ["User"]
     assert "User" not in where
+
+
+@pytest.mark.parametrize("unless", [{"User": "x"}, ["wevtutil"]], ids=["field", "keyword"])
+def test_a_rule_that_would_match_more_without_a_field_is_refused(unless):
+    rule = _rule({"Image": "a.exe"}, "selection and not filter", filter=unless)
+
+    with pytest.raises(NoReadableFieldError, match="leaves events out by"):
+        convert_detection_to_where(rule, _source("Image"))
+
+
+def test_a_condition_longer_than_a_hunt_can_run_is_refused():
+    rule = _rule({"Image": [f"{n:0>60}" for n in range(4000)]})
+
+    with pytest.raises(ValueError, match="a hunt can run"):
+        convert_detection_to_where(rule, _source("Image"))
 
 
 @pytest.mark.parametrize(

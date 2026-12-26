@@ -25,6 +25,7 @@ from pathlib import Path
 import pytest
 from common.hunt_files import write_hunt
 from sigma.collection import SigmaCollection
+from sigma.rule import SigmaRule
 
 from dfe_engine.fieldmap.registry import FieldMapRegistry
 from dfe_engine.fieldmap.remap_view import build_source_view_ddl
@@ -34,6 +35,8 @@ from dfe_engine.hunts.runner import HuntRunner
 from dfe_engine.hunts.schedule import current_fire
 from dfe_engine.hunts.spec_loader import load_specs
 from dfe_engine.hunts.worker import HuntWorker
+from dfe_engine.sigma.batch_sql import write_batches
+from dfe_engine.sigma.condition import rule_condition
 from dfe_engine.sigma.propagation import build_binding_rule, convert_detection_to_where
 from dfe_engine.sigma.rule_fields import RuleFields
 from dfe_engine.source.models import FieldTarget
@@ -233,6 +236,43 @@ def test_an_auditd_argument_is_read_from_the_record_or_its_list(ch_client, dfe_d
     assert ({row[0] for row in result.result_rows}, missing) == ({"execve", "syscall"}, [])
 
 
+@pytest.mark.parametrize("batched", [False, True], ids=["alone", "in_a_batch"])
+@pytest.mark.parametrize(
+    ("test", "found"),
+    [
+        ({"parent|exists": True}, {"object", "text", "list"}),
+        ({"parent|exists": False}, {"absent"}),
+        ({"parent": None}, {"absent"}),
+    ],
+)
+def test_an_object_in_the_event_counts_as_there(ch_client, dfe_db, test, found, batched):
+    events = {
+        "object": {"parent": {"pid": 1}},
+        "text": {"parent": "init"},
+        "list": {"parent": ["a"]},
+        "absent": {"child": 1},
+    }
+    for case, event in events.items():
+        ch_client.insert(
+            f"{dfe_db}.main", [[case, json.dumps(event)]], column_names=["_org_id", "_json"]
+        )
+    fields = RuleFields({"_json": "JSON"}, standard="sigma", steps={"*": []}, mapped={}, own={})
+    detection = {"selection": test, "condition": "selection"}
+    rule = {"title": "t", "logsource": {"product": "x"}, "detection": detection}
+    table = f"`{dfe_db}`.main"
+    if batched:
+        condition = rule_condition(SigmaRule.from_dict(rule))
+        done = write_batches(
+            {"r": condition}, fields, events=table, keep=["_org_id"], most_bytes=2**18
+        )
+        [query] = done.queries
+        sql = f"SELECT _org_id FROM ({query.sql})"
+    else:
+        sql = f"SELECT _org_id FROM {table} WHERE ({convert_detection_to_where(rule, fields)[0]})"
+
+    assert {row[0] for row in ch_client.query(sql).result_rows} == found
+
+
 def test_a_rule_reads_only_its_own_paths_of_the_event(ch_client, dfe_db):
     plan = ch_client.query(
         f"EXPLAIN header = 1 SELECT count() FROM `{dfe_db}`.main "
@@ -272,6 +312,21 @@ def test_a_typed_column_reads_null_where_a_value_does_not_convert(
     result = ch_client.query(f"SELECT _org_id FROM `{dfe_db}`.`{VIEW}` WHERE {where}")
 
     assert {row[0] for row in result.result_rows} == expected
+
+
+def test_a_view_reads_an_absent_list_item_as_an_empty_string(ch_client, dfe_db):
+    mappings = {"Second": FieldTarget(json_path="args[1]", type="String")}
+    ch_client.command(build_source_view_ddl("sigma", "main", mappings, ["_json"], db=dfe_db))
+    for case, args in (("two", ["a", "b"]), ("one", ["a"])):
+        ch_client.insert(
+            f"{dfe_db}.main",
+            [[case, json.dumps({"args": args})]],
+            column_names=["_org_id", "_json"],
+        )
+
+    result = ch_client.query(f"SELECT _org_id, Second FROM `{dfe_db}`.`{VIEW}` ORDER BY _org_id")
+
+    assert result.result_rows == [("one", ""), ("two", "b")]
 
 
 def test_a_sigmahq_rule_runs_as_a_hunt_over_the_sources_table(

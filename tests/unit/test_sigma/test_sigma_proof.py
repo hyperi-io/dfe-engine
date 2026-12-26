@@ -88,6 +88,20 @@ def test_a_rule_with_no_result_is_named(scored, condition, error):
 
 
 @pytest.mark.parametrize(
+    ("number", "found"),
+    [("_rule + 1", None), ("arrayJoin([_rule + 1, _rule + 1])", "false"), ("_rule + 2", "missed")],
+    ids=["right", "twice", "wrong_number"],
+)
+def test_a_batch_that_miscounts_is_caught(tmp_path, number, found):
+    made = _made(RULE["detection"])
+    batch = f"SELECT {number} AS rule, _rule, _case FROM events WHERE {RIGHT}"
+
+    scores = score([made] * 2, [([0, 1], batch)], clickhouse_local(), tmp_path / "store")
+
+    assert {bool(getattr(each, found or "missed")) for each in scores} == {found is not None}
+
+
+@pytest.mark.parametrize(
     "selection",
     [
         pytest.param({"Port": 443}, id="number"),

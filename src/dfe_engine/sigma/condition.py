@@ -206,6 +206,8 @@ def _field_test(name: str, value: SigmaType) -> Node:
             return Regex(name, _pattern(value))
         case SigmaCIDRExpression():
             return Network(name, value.network[0], value.network[-1])
+        case SigmaCompareExpression(number=SigmaTimestampPart()):
+            raise _unsupported(f"A time part of '{name}'")
         case SigmaCompareExpression():
             return Number(name, _OPERATORS[value.op], value.number.number)
         case SigmaFieldReference():
@@ -306,10 +308,12 @@ class Bound:
     Attributes:
         condition: The condition, holding no field the source lacks.
         missing: The fields the rule tests and the source lacks.
+        widened: Those of them without which the rule matches more than it says.
     """
 
     condition: Node
     missing: set[str] = field(default_factory=set)
+    widened: set[str] = field(default_factory=set)
 
 
 def bind(condition: Node, fields: Container[str | None]) -> Bound:
@@ -324,25 +328,32 @@ def bind(condition: Node, fields: Container[str | None]) -> Bound:
         The condition that is left, and the fields that were missing.
     """
     bound = Bound(condition)
-    bound.condition = _bind(condition, fields, bound.missing)
+    bound.condition = _bind(condition, fields, bound)
     return bound
 
 
-def _bind(node: Node, fields: Container[str | None], missing: set[str]) -> Node:
+def _bind(
+    node: Node, fields: Container[str | None], bound: Bound, *, negated: bool = False
+) -> Node:
     match node:
         case Constant():
             return node
         case Not(child):
-            inner = _bind(child, fields, missing)
+            inner = _bind(child, fields, bound, negated=not negated)
             return Constant(not inner.value) if isinstance(inner, Constant) else Not(inner)
         case AllOf(children) | AnyOf(children):
-            return _bind_group(node, [_bind(child, fields, missing) for child in children])
+            settled = [_bind(child, fields, bound, negated=negated) for child in children]
+            return _bind_group(node, settled)
     tested = {node.field, node.other} if isinstance(node, SameAs) else {node.field}
     absent = [name for name in tested if name not in fields]
     if not absent:
         return node
-    missing.update(name or "the event's text" for name in absent)
-    return Constant(isinstance(node, Missing))
+    named = {name or "the event's text" for name in absent}
+    bound.missing |= named
+    passes = isinstance(node, Missing)
+    if passes != negated:
+        bound.widened |= named
+    return Constant(passes)
 
 
 def _bind_group(group: AllOf | AnyOf, children: list[Node]) -> Node:
