@@ -74,6 +74,7 @@ from dfe_engine.gitcrud.commit_policy import (
     build_message,
     validate_name,
 )
+from dfe_engine.gitcrud.forge import ForgeError
 from dfe_engine.gitcrud.registry import UnknownResourceClassError
 from dfe_engine.gitcrud.routing import (
     ReviewRequiredError,
@@ -807,6 +808,21 @@ def _schedule_state(request: Request, stored: StoredMode) -> HuntScheduleState:
     return state
 
 
+def _open_review_url(request: Request, branch: str) -> str | None:
+    """The open pull request on *branch*, None with no forge, none open or no answer."""
+    forge = getattr(request.app.state, "forge", None)
+    if forge is None:
+        return None
+    try:
+        found = forge.find_open_pull_request(
+            head=branch, base=request.app.state.gitcrud.repo.branch
+        )
+    except ForgeError as exc:
+        logger.warning("hunt schedule review PR unreadable", branch=branch, error=str(exc))
+        return None
+    return (found.url or None) if found else None
+
+
 def _schedule_etag(mode: ScheduleMode) -> str:
     """The entity-tag the schedule answers with, which follows the committed mode."""
     return etag_of({"schedule_mode": mode.value})
@@ -827,6 +843,9 @@ def get_hunt_schedule(
     """
     stored = stored_mode(getattr(request.app.state, "gitcrud", None))
     state = _schedule_state(request, stored)
+    if state.review_branch:
+        # Git holds the branch and not its PR, so the forge is asked, only while one waits.
+        state.pr_url = _open_review_url(request, state.review_branch)
     state.flatness, state.costed_hunts = schedule_flatness(settings, state.mode)
     response.headers["ETag"] = _schedule_etag(state.mode)
     return state

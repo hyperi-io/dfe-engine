@@ -55,7 +55,7 @@ class _Server:
         stop_server(self.httpd, self.thread)
 
 
-def _start_server(status: int = 201, response: dict | None = None) -> _Server:
+def _start_server(status: int = 201, response: dict | list | None = None) -> _Server:
     captured = _Captured()
     payload = response if response is not None else {"number": 7, "html_url": "http://forge/pr/7"}
 
@@ -66,10 +66,16 @@ def _start_server(status: int = 201, response: dict | None = None) -> _Server:
         def do_POST(self):
             length = int(self.headers.get("Content-Length", 0))
             raw = self.rfile.read(length) if length else b"{}"
-            captured.method = "POST"
+            captured.body = json.loads(raw or b"{}")
+            self._answer()
+
+        def do_GET(self):
+            self._answer()
+
+        def _answer(self):
+            captured.method = self.command
             captured.path = self.path
             captured.headers = {k.lower(): v for k, v in self.headers.items()}
-            captured.body = json.loads(raw or b"{}")
             body = json.dumps(payload).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -171,6 +177,81 @@ class TestGitLab:
                 "title": "t",
                 "description": "desc",
             }
+        finally:
+            srv.stop()
+
+
+_BRANCH = "dfe/governance/gov_settings-hunts/abc"
+_OPEN_PR = {
+    "number": 7,
+    "html_url": "http://forge/pr/7",
+    "head": {"ref": _BRANCH, "repo_id": 1},
+    "base": {"ref": "main", "repo_id": 1},
+}
+_OTHER_PR = _OPEN_PR | {"html_url": "http://forge/pr/6", "head": {"ref": "other", "repo_id": 1}}
+_FORK_PR = _OPEN_PR | {"html_url": "http://forge/pr/8", "head": {"ref": _BRANCH, "repo_id": 2}}
+_OPEN_MR = {"iid": 3, "web_url": "http://gl/mr/3", "source_project_id": 1, "target_project_id": 1}
+_FORK_MR = _OPEN_MR | {"source_project_id": 2}
+_FORGEJO_PATH = "/api/v1/repos/acme/deploy/pulls?state=open&sort=recentupdate&limit=50"
+
+
+class TestFindOpenPullRequest:
+    """The lookup a read makes for a change that waits for review."""
+
+    @pytest.mark.parametrize(
+        ("forge_cls", "status", "response", "path", "url"),
+        [
+            (
+                ForgejoForge,
+                200,
+                [_OTHER_PR, _FORK_PR, _OPEN_PR],
+                _FORGEJO_PATH,
+                "http://forge/pr/7",
+            ),
+            (ForgejoForge, 200, [_OTHER_PR, _FORK_PR], _FORGEJO_PATH, None),
+            (ForgejoForge, 200, [], _FORGEJO_PATH, None),
+            (
+                GitHubForge,
+                200,
+                [_OPEN_PR],
+                "/repos/acme/deploy/pulls?state=open&head=acme%3Adfe%2Fgovernance%2F"
+                "gov_settings-hunts%2Fabc&base=main",
+                "http://forge/pr/7",
+            ),
+            (GitHubForge, 200, [], None, None),
+            (
+                GitLabForge,
+                200,
+                [_OPEN_MR],
+                "/api/v4/projects/acme%2Fdeploy/merge_requests?state=opened&source_branch="
+                "dfe%2Fgovernance%2Fgov_settings-hunts%2Fabc&target_branch=main",
+                "http://gl/mr/3",
+            ),
+            (GitLabForge, 200, [_FORK_MR], None, None),
+            (GitLabForge, 200, [], None, None),
+        ],
+    )
+    def test_finds_only_an_open_one(self, forge_cls, status, response, path, url):
+        srv = _start_server(status=status, response=response)
+        try:
+            forge = forge_cls(api_base=srv.base_url, owner="acme", repo="deploy", token="TKN")
+            found = forge.find_open_pull_request(head=_BRANCH, base="main")
+            assert (found.url if found else None) == url
+            assert srv.captured.method == "GET"
+            if path:
+                assert srv.captured.path == path
+        finally:
+            srv.stop()
+
+    @pytest.mark.parametrize("forge_cls", [ForgejoForge, GitHubForge, GitLabForge])
+    def test_a_refused_lookup_raises_without_the_secret(self, forge_cls):
+        srv = _start_server(status=401, response={"message": "bad token s3cret-value"})
+        try:
+            forge = forge_cls(api_base=srv.base_url, owner="a", repo="b", token="s3cret-value")
+            with pytest.raises(ForgeError) as info:
+                forge.find_open_pull_request(head=_BRANCH, base="main")
+            assert info.value.status == 401
+            assert "s3cret-value" not in str(info.value)
         finally:
             srv.stop()
 

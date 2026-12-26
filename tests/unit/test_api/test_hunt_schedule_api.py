@@ -138,6 +138,28 @@ def test_a_review_the_forge_failed_to_open_is_opened_by_asking_again(
     assert again.json()["pr_url"] == "http://forge/pr/12", again.text
 
 
+class _UnreadableForge(_RecordingForge):
+    """A forge that opens a PR and then refuses to look it up."""
+
+    def find_open_pull_request(self, *, head, base):
+        raise ForgeError("forge is down")
+
+
+@pytest.mark.parametrize(
+    ("forge_cls", "url"), [(_RecordingForge, "http://forge/pr/13"), (_UnreadableForge, None)]
+)
+def test_a_later_read_links_the_review_where_the_forge_answers(
+    client, app, admin_headers, tmp_path, forge_cls, url
+):
+    _wire_gitcrud_remote(app, tmp_path, forge_cls(url="http://forge/pr/13"))
+    held = _choose(client, admin_headers, "auto_level").json()
+
+    seen = client.get(URL, headers=admin_headers)
+
+    assert seen.status_code == 200, seen.text
+    assert (seen.json()["review_branch"], seen.json()["pr_url"]) == (held["review_branch"], url)
+
+
 def test_a_review_with_no_forge_is_held_on_a_branch(client, app, admin_headers, tmp_path):
     gc, _bare = _wire_gitcrud_remote(app, tmp_path, None)
 

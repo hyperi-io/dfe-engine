@@ -1,11 +1,11 @@
 #  Project:      dfe-engine
 #  File:         gitcrud/forge.py
-#  Purpose:      Provider-agnostic interface to open a review PR on the deploy repo
+#  Purpose:      Provider-agnostic interface to open and find review PRs on the deploy repo
 #  Language:     Python
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
-"""Open a pull/merge request on the deploy repo's git forge.
+"""Open a pull/merge request on the deploy repo's git forge, and find the open one.
 
 When a production+team governed write may NOT commit straight to main (see
 gitcrud/routing.py + docs/control-plane/gitops-commit-standard.md section 4), the engine pushes
@@ -18,8 +18,9 @@ bridge.
 
 import base64
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol, override
+from typing import TYPE_CHECKING, Any, Protocol, override
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -44,6 +45,8 @@ class PullRequest:
 
 # GitHub and Forgejo say "pull request already exists", GitLab "open merge request already exists".
 _PR_EXISTS = re.compile(r"(pull|merge) request already exists", re.IGNORECASE)
+# A read waits on the forge, so a lookup is one short attempt and never retried.
+_LOOKUP_TIMEOUT_SECONDS = 5.0
 
 
 class ForgeError(RuntimeError):
@@ -67,10 +70,13 @@ class ForgeError(RuntimeError):
 
 
 class ForgeProvider(Protocol):
-    """Anything that can open a review PR for a pushed branch."""
+    """Anything that can open a review PR for a pushed branch and find it again."""
 
     def open_pull_request(self, *, head: str, base: str, title: str, body: str) -> PullRequest:
         """Open a review PR from *head* into *base*."""
+
+    def find_open_pull_request(self, *, head: str, base: str) -> PullRequest | None:
+        """The open review PR from *head* into *base*, None where there is none."""
 
 
 @dataclass(frozen=True)
@@ -163,10 +169,23 @@ class _RestForge:
         """Each provider maps this to its own PR/merge-request REST endpoint."""
         raise NotImplementedError
 
-    def _post(self, url: str, *, json: dict, headers: dict[str, str]) -> dict:
+    def find_open_pull_request(self, *, head: str, base: str) -> PullRequest | None:
+        """Each provider maps this to its own lookup by source and target branch."""
+        raise NotImplementedError
+
+    def _post(self, url: str, *, json: dict, headers: dict[str, str]) -> Any:
         client = self._client or HttpClient(timeout=15.0, **self._tls.http_kwargs(self._base))
+        return self._send(client, lambda: client.post(url, json=json, headers=headers))
+
+    def _get(self, url: str, *, headers: dict[str, str], params: dict | None = None) -> Any:
+        client = self._client or HttpClient(
+            timeout=_LOOKUP_TIMEOUT_SECONDS, retries=0, **self._tls.http_kwargs(self._base)
+        )
+        return self._send(client, lambda: client.get(url, params=params, headers=headers))
+
+    def _send(self, client: HttpClient, call: Callable[[], httpx.Response]) -> Any:
         try:
-            resp = client.post(url, json=json, headers=headers)
+            resp = call()
         except httpx.HTTPStatusError as exc:
             # Forgejo's 401 body quotes the credential it was sent.
             text = (
@@ -194,16 +213,36 @@ class ForgejoForge(_RestForge):
 
     provider = "forgejo"
 
-    @override
-    def open_pull_request(self, *, head: str, base: str, title: str, body: str) -> PullRequest:
-        url = f"{self._base}/api/v1/repos/{self._owner}/{self._repo}/pulls"
-        headers = {"Content-Type": "application/json"}
+    def _auth(self) -> dict[str, str]:
         if self._token and self._username:
             # Basic takes the push password or an access token. The token scheme takes only a token.
             basic = base64.b64encode(f"{self._username}:{self._token}".encode()).decode()
-            headers["Authorization"] = f"Basic {basic}"
-        elif self._token:
-            headers["Authorization"] = f"token {self._token}"
+            return {"Authorization": f"Basic {basic}"}
+        return {"Authorization": f"token {self._token}"} if self._token else {}
+
+    @override
+    def find_open_pull_request(self, *, head: str, base: str) -> PullRequest | None:
+        # The lookup by branch pair answers the oldest request for it, closed ones included.
+        found = self._get(
+            f"{self._base}/api/v1/repos/{self._owner}/{self._repo}/pulls",
+            headers=self._auth(),
+            params={"state": "open", "sort": "recentupdate", "limit": 50},
+        )
+        for pr in found:
+            source, target = pr["head"], pr["base"]
+            # A fork may name its branch the same.
+            if (source["ref"], target["ref"], source["repo_id"]) == (head, base, target["repo_id"]):
+                return PullRequest(
+                    number=int(pr.get("number", 0)),
+                    url=str(pr.get("html_url") or ""),
+                    branch=head,
+                )
+        return None
+
+    @override
+    def open_pull_request(self, *, head: str, base: str, title: str, body: str) -> PullRequest:
+        url = f"{self._base}/api/v1/repos/{self._owner}/{self._repo}/pulls"
+        headers = {"Content-Type": "application/json"} | self._auth()
         data = self._post(
             url, json={"head": head, "base": base, "title": title, "body": body}, headers=headers
         )
@@ -219,14 +258,34 @@ class GitHubForge(_RestForge):
 
     provider = "github"
 
-    @override
-    def open_pull_request(self, *, head: str, base: str, title: str, body: str) -> PullRequest:
-        url = f"{self._base}/repos/{self._owner}/{self._repo}/pulls"
+    def _headers(self) -> dict[str, str]:
         headers = {"Accept": "application/vnd.github+json"}
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
+        return headers
+
+    @override
+    def find_open_pull_request(self, *, head: str, base: str) -> PullRequest | None:
+        found = self._get(
+            f"{self._base}/repos/{self._owner}/{self._repo}/pulls",
+            headers=self._headers(),
+            params={"state": "open", "head": f"{self._owner}:{head}", "base": base},
+        )
+        if not found:
+            return None
+        return PullRequest(
+            number=int(found[0].get("number", 0)),
+            url=str(found[0].get("html_url") or ""),
+            branch=head,
+        )
+
+    @override
+    def open_pull_request(self, *, head: str, base: str, title: str, body: str) -> PullRequest:
+        url = f"{self._base}/repos/{self._owner}/{self._repo}/pulls"
         data = self._post(
-            url, json={"head": head, "base": base, "title": title, "body": body}, headers=headers
+            url,
+            json={"head": head, "base": base, "title": title, "body": body},
+            headers=self._headers(),
         )
         return PullRequest(
             number=int(data.get("number", 0)),
@@ -240,22 +299,41 @@ class GitLabForge(_RestForge):
 
     provider = "gitlab"
 
+    def _merge_requests(self) -> str:
+        project = quote(f"{self._owner}/{self._repo}", safe="")
+        return f"{self._base}/api/v4/projects/{project}/merge_requests"
+
+    def _auth(self) -> dict[str, str]:
+        return {"PRIVATE-TOKEN": self._token} if self._token else {}
+
+    @override
+    def find_open_pull_request(self, *, head: str, base: str) -> PullRequest | None:
+        found = self._get(
+            self._merge_requests(),
+            headers=self._auth(),
+            params={"state": "opened", "source_branch": head, "target_branch": base},
+        )
+        # A fork may name its branch the same.
+        found = [mr for mr in found if mr["source_project_id"] == mr["target_project_id"]]
+        if not found:
+            return None
+        return PullRequest(
+            number=int(found[0].get("iid", 0)),
+            url=str(found[0].get("web_url") or ""),
+            branch=head,
+        )
+
     @override
     def open_pull_request(self, *, head: str, base: str, title: str, body: str) -> PullRequest:
-        project = quote(f"{self._owner}/{self._repo}", safe="")
-        url = f"{self._base}/api/v4/projects/{project}/merge_requests"
-        headers = {}
-        if self._token:
-            headers["PRIVATE-TOKEN"] = self._token
         data = self._post(
-            url,
+            self._merge_requests(),
             json={
                 "source_branch": head,
                 "target_branch": base,
                 "title": title,
                 "description": body,
             },
-            headers=headers,
+            headers=self._auth(),
         )
         return PullRequest(
             number=int(data.get("iid", 0)),
