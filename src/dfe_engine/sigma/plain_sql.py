@@ -142,9 +142,9 @@ def _test(node: Text | Regex | Number | Truth | Network, text: str) -> str:
         case Network(_, first, last):
             low, high = (f"toIPv6({quote_literal(_as_v6(end))})" for end in (first, last))
             inside = f"toIPv6OrNull({text}) BETWEEN {low} AND {high}"
-            # ClickHouse maps an IPv4 address into IPv6, so ::/0 would take it.
-            holds_mapped = first.version == 6 and first <= _MAPPED[0] and last >= _MAPPED[-1]
-            return f"({inside} AND NOT isIPv4String({text}))" if holds_mapped else inside
+            # ClickHouse maps an IPv4 address into IPv6, so an IPv6 range could take it.
+            reaches_ipv4 = first.version == 6 and first <= _MAPPED[-1] and last >= _MAPPED[0]
+            return f"({inside} AND NOT isIPv4String({text}))" if reaches_ipv4 else inside
 
 
 def _as_v6(address: IPv4Address | IPv6Address) -> str:

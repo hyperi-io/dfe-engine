@@ -339,8 +339,8 @@ def score(
         *_load(judged, names),
         *(
             # A number past the end of a ClickHouse array reads 0, which is a rule here.
-            f"SELECT {n}, groupArrayIf((_rule, _case), rule BETWEEN 1 AND {len(rules)}"
-            f" AND {list(rules)}[rule] = _rule) FROM ({sql})"
+            f"SELECT {n}, groupArrayIf((_rule, _case), {list(rules)}[rule] = _rule),"
+            f" countIf(rule NOT BETWEEN 1 AND {len(rules)}) FROM ({sql})"
             for n, (rules, sql) in enumerate(queries)
         ),
     ]
@@ -352,7 +352,8 @@ def score(
         errors="replace",
         check=False,
     )
-    answers = {row[0]: row[1] for row in map(json.loads, done.stdout.splitlines())}
+    lines = map(json.loads, done.stdout.splitlines())
+    answers = {n: found for n, found, *unknown in lines if not any(unknown)}
     if answers.pop(_LOADED, None) != [sum(map(len, judged))]:
         raise RuntimeError(f"clickhouse-local didn't load the events: {done.stderr[:2000]}")
     compiled = {r for rules, _ in queries for r in rules}

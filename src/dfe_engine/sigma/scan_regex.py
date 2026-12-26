@@ -192,7 +192,7 @@ def _states(atom: str) -> int:
     """Return how many states Vectorscan takes at most for *atom*."""
     if atom == "." or _NEGATED.match(atom) or (atom.startswith("[") and not atom.isascii()):
         return _WIDE
-    return 1 if atom[0] in "[\\" else len(atom.encode())
+    return 1 if atom.startswith("[") else len(atom.removeprefix("\\").encode())
 
 
 def _repeat(token: re.Match[str], group: int | None) -> tuple[str, int]:

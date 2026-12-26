@@ -244,7 +244,7 @@ pySigma parses the rule, and `condition.py` takes each test while its value is s
 - Text matches whatever its case, as Sigma says, unless the rule uses `|cased`. `|re` keeps the pattern's own case rules.
 - A column of any type is compared as text, so `EventID: 4688` finds a number or a string. `|gt` and `|lt` read the text as a number, and one that isn't a number matches nothing.
 - A list column passes a test when any one of its values does.
-- A list inside `_json` is compared as one text, `['a','b']`. `|contains` finds a value in it, and a whole-value test doesn't.
+- A list inside `_json` is compared as one text, `['a','b']`. `|contains` finds a value in it, unless the value holds a backslash or a quote, which that text escapes. A whole-value test doesn't find one.
 - `|cidr` finds an IPv4 address in an IPv4, IPv6 or text column.
 
 A field the source doesn't have reads as absent, and the binding lists it in `missing_fields`. A `_json` path is never listed, because only an event can say whether it's there. These go in the report as `failed`, with the source:
@@ -252,7 +252,7 @@ A field the source doesn't have reads as absent, and the binding lists it in `mi
 - A rule that matches nothing, or everything, once its missing fields are gone.
 - A rule that would match more without a field, such as one it leaves events out by (`selection and not filter`).
 - A rule with a longer condition than a hunt can run.
-- A source with no table of its own, because the shared table holds other sources' events too.
+- A source with no table of its own, because it names no schema or its events land in a shared table.
 - A rule whose product the source's naming standard has no renaming for.
 - A correlation rule, which is a whole query and not a condition.
 - A keyword rule (`- needle`), because no column holds the whole event as text.

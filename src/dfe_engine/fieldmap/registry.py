@@ -262,7 +262,10 @@ class FieldMapRegistry:
         if config_data is None:
             desc = f"{standard}/{source}" if source else f"{standard}/_default"
             raise FieldMapNotFoundError(f"Field map not found: '{desc}'")
+        return self._parsed(config_data, self._table_name(standard, source))
 
+    @staticmethod
+    def _parsed(config_data: Any, table: str) -> FieldMap:
         try:
             return FieldMap.model_validate(config_data)
         except ValidationError as exc:
@@ -272,8 +275,7 @@ class FieldMapRegistry:
             if loc[:1] == ["mappings"]:
                 del loc[2:3]  # the union shape pydantic was trying, not a key in the file
             raise FieldMapFileError(
-                f"field map {self._table_name(standard, source)}.yaml, "
-                f"key {'.'.join(loc) or '(the whole file)'}: {worst['msg']}"
+                f"field map {table}.yaml, key {'.'.join(loc) or '(the whole file)'}: {worst['msg']}"
             ) from exc
 
     def rule_steps(self, standard: str) -> dict[str, list[str | Renames]]:
@@ -283,12 +285,13 @@ class FieldMapRegistry:
 
         Raises:
             FieldMapNotFoundError: The standard has no default map.
-            FieldMapFileError: The stored file has a key or a value a map can't hold.
+            FieldMapFileError: A file has a key or a value a map can't hold.
         """
         if steps := self.get_map(standard).sigma:
             return steps
-        shipped = _map_files(self._shipped).get(self._table_name(standard))
-        return FieldMap.model_validate(yaml_load(shipped)).sigma if shipped else {}
+        table = self._table_name(standard)
+        shipped = _map_files(self._shipped).get(table)
+        return self._parsed(yaml_load(shipped), table).sigma if shipped else {}
 
     def save_map(self, field_map: FieldMap | dict[str, Any]) -> FieldMap:
         """Save a field map definition.

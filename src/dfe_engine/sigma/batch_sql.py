@@ -83,7 +83,7 @@ _EVERYDAY = (
 )
 """Ordinary events are full of these, so a text found inside one tells little."""
 
-_COUNT = re.compile(r"\{\d")
+_COUNT = re.compile(r"\{\s*\d")
 """ClickHouse takes ``{60}`` for a repeat too long to scan for, even once it is quoted."""
 
 _LEAST_TEXT = 3
