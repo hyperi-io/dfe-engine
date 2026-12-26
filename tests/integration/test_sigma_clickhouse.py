@@ -36,8 +36,12 @@ from dfe_engine.hunts.schedule import current_fire
 from dfe_engine.hunts.spec_loader import load_specs
 from dfe_engine.hunts.worker import HuntWorker
 from dfe_engine.sigma.batch_sql import write_batches
-from dfe_engine.sigma.condition import rule_condition
-from dfe_engine.sigma.propagation import build_binding_rule, convert_detection_to_where
+from dfe_engine.sigma.condition import AllOf, rule_condition
+from dfe_engine.sigma.propagation import (
+    bind_rule,
+    build_binding_rule,
+    convert_detection_to_where,
+)
 from dfe_engine.sigma.rule_fields import RuleFields
 from dfe_engine.source.models import FieldTarget
 
@@ -49,7 +53,19 @@ ELASTIC_NAMES = {
     "CommandLine": "process.command_line",
     "Initiated": "network.direction",
     "DestinationIp": "destination.ip",
+    "Channel": "winlog.channel",
     "EventID": "event.code",
+}
+
+SYSMON = "Microsoft-Windows-Sysmon/Operational"
+PROCESS_EVENT: dict[str, str | int] = {"Channel": "Security", "EventID": 4688}
+# The events each fixture's log source means, which every row takes.
+LOG_SOURCE_EVENT: dict[str, dict[str, str | int]] = {
+    "certutil_decode.yml": PROCESS_EVENT,
+    "regini_ads.yml": PROCESS_EVENT,
+    "schtasks_change.yml": PROCESS_EVENT,
+    "wscript_outbound.yml": {"Channel": SYSMON, "EventID": 3},
+    "replay_attack.yml": {"Channel": "Security"},
 }
 
 DECODE = "certutil.exe -decode in.b64 out.exe"
@@ -151,6 +167,16 @@ EXPECTED: dict[str, set[str]] = {
 }
 
 
+# A row each fixture finds, sent again as another channel or event code than its log source's.
+OUTSIDE: dict[str, tuple[str, dict[str, str | int]]] = {
+    "certutil_decode.yml": ("decode_by_image", {"Channel": "Security", "EventID": 4689}),
+    "regini_ads.yml": ("regini_stream", {"Channel": "Application", "EventID": 4688}),
+    "schtasks_change.yml": ("schtasks_change_temp", {"Channel": SYSMON, "EventID": 5}),
+    "wscript_outbound.yml": ("script_to_public_ipv4", {"Channel": SYSMON, "EventID": 22}),
+    "replay_attack.yml": ("replay_attack_event", {"Channel": "System"}),
+}
+
+
 def _where_for(fixture: str, standard: str = "sigma") -> str:
     """The WHERE condition propagation generates for a vendored rule."""
     rule = SigmaCollection.from_yaml((FIXTURES / fixture).read_text(encoding="utf-8")).rules[0]
@@ -158,14 +184,14 @@ def _where_for(fixture: str, standard: str = "sigma") -> str:
     fields = RuleFields(
         {"_json": "JSON"}, standard=standard, steps=names.sigma, mapped=names.mappings, own={}
     )
-    return convert_detection_to_where(rule.to_dict(), fields)[0]
+    return convert_detection_to_where(rule.to_dict(), fields).where
 
 
 def _elastic(payload: dict[str, str | int]) -> dict:
-    """The event as Elastic nests it, from the security channel."""
-    event: dict = {"winlog": {"channel": "Security"}}
-    if payload.get("Initiated") == "true":
-        payload = payload | {"Initiated": "egress"}
+    """The event as Elastic nests it, a connection by its direction."""
+    event: dict = {}
+    if initiated := payload.get("Initiated"):
+        payload = payload | {"Initiated": {"true": "egress", "false": "ingress"}[str(initiated)]}
     for name, value in payload.items():
         *outer, last = ELASTIC_NAMES[name].split(".")
         at = event
@@ -178,7 +204,11 @@ def _elastic(payload: dict[str, str | int]) -> dict:
 @pytest.mark.parametrize("standard", ["sigma", "ecs"])
 @pytest.mark.parametrize("fixture", sorted(EXPECTED))
 def test_a_sigmahq_rule_matches_exactly_the_rows_it_describes(ch_client, dfe_db, fixture, standard):
-    for case, payload in ROWS.items():
+    rows = {case: LOG_SOURCE_EVENT[fixture] | row for case, row in ROWS.items()}
+    found, elsewhere = OUTSIDE[fixture]
+    assert found in EXPECTED[fixture]
+    rows["outside_its_log_source"] = elsewhere | ROWS[found]
+    for case, payload in rows.items():
         event = _elastic(payload) if standard == "ecs" else payload
         ch_client.insert(
             f"{dfe_db}.main", [[case, json.dumps(event)]], column_names=["_org_id", "_json"]
@@ -190,9 +220,100 @@ def test_a_sigmahq_rule_matches_exactly_the_rows_it_describes(ch_client, dfe_db,
     assert {row[0] for row in result.result_rows} == EXPECTED[fixture], where
 
 
+# Sysmon event code, Initiated, destination address, destination port.
+CONNECTIONS = {
+    "to_callback_port": (3, "true", "93.184.216.34", 4444),
+    "accepted_on_callback_port": (3, "false", "93.184.216.34", 4444),
+    "to_https": (3, "true", "93.184.216.34", 443),
+    "to_private_address": (3, "true", "10.1.2.3", 4444),
+    # A DNS lookup and a process start, matching the rule in every field it tests.
+    "a_dns_event": (22, "true", "93.184.216.34", 4444),
+    "a_process_event": (1, "true", "93.184.216.34", 4444),
+}
+# What the ECS parser writes for each event code.
+LINUX_EVENTS = {
+    1: {"category": ["process"], "type": ["start"]},
+    3: {"category": ["network"], "type": ["start", "connection", "protocol"]},
+    22: {"category": ["network"], "type": ["connection", "protocol", "info"]},
+}
+
+
+def _connection(standard: str, code: int, initiated: str, address: str, port: int) -> dict:
+    """A connection as Sysmon for Linux writes it, or as the ECS parser does."""
+    if standard == "sigma":
+        sysmon = {"Channel": "Linux-Sysmon/Operational", "EventID": code, "Initiated": initiated}
+        return sysmon | {"DestinationIp": address, "DestinationPort": port}
+    event = _elastic({"Initiated": initiated, "DestinationIp": address})
+    event["destination"]["port"] = port
+    return event | {"event": LINUX_EVENTS[code]}
+
+
+@pytest.mark.parametrize("standard", ["sigma", "ecs"])
+def test_a_linux_rule_reads_the_direction_an_event_holds(ch_client, dfe_db, standard):
+    for case, connection in CONNECTIONS.items():
+        event = _connection(standard, *connection)
+        ch_client.insert(
+            f"{dfe_db}.main", [[case, json.dumps(event)]], column_names=["_org_id", "_json"]
+        )
+    where = _where_for("callback_port_linux.yml", standard)
+
+    result = ch_client.query(f"SELECT _org_id FROM `{dfe_db}`.main WHERE ({where})")
+
+    assert {row[0] for row in result.result_rows} == {"to_callback_port"}, where
+
+
+def _signed(code: str, trusted: bool) -> dict:
+    """A driver or image load as the Windows parser writes it."""
+    event: dict = {"winlog": {"channel": SYSMON}, "event": {"code": code}}
+    event["file"] = {"code_signature": {"trusted": trusted}}
+    if code == "7":
+        event["dll"] = {"code_signature": {"trusted": trusted}}
+    return event
+
+
+SIGNED_ROWS = {
+    f"{kind}_{'signed' if trusted else 'unsigned'}": _signed(code, trusted)
+    for kind, code in (("driver", "6"), ("image", "7"))
+    for trusted in (True, False)
+}
+
+
+@pytest.mark.parametrize(
+    ("category", "signed", "found"),
+    [
+        ("image_load", "false", "image_unsigned"),
+        ("image_load", True, "image_signed"),
+        ("driver_load", "false", "driver_unsigned"),
+        ("driver_load", "true", "driver_signed"),
+    ],
+)
+def test_a_signed_rule_reads_the_flag_the_windows_parser_writes(
+    ch_client, dfe_db, category, signed, found
+):
+    for case, event in SIGNED_ROWS.items():
+        ch_client.insert(
+            f"{dfe_db}.main", [[case, json.dumps(event)]], column_names=["_org_id", "_json"]
+        )
+    names = FieldMapRegistry("").get_map("ecs")
+    fields = RuleFields(
+        {"_json": "JSON"}, standard="ecs", steps=names.sigma, mapped=names.mappings, own={}
+    )
+    rule = {
+        "title": "t",
+        "logsource": {"product": "windows", "category": category},
+        "detection": {"selection": {"Signed": signed}, "condition": "selection"},
+    }
+    where = convert_detection_to_where(rule, fields).where
+
+    result = ch_client.query(f"SELECT _org_id FROM `{dfe_db}`.main WHERE ({where})")
+
+    assert {row[0] for row in result.result_rows} == {found}, where
+
+
 def test_a_plain_value_matches_whatever_its_case(ch_client, dfe_db):
     """OriginalFileName is a plain value in certutil_decode.yml, so 'certutil.exe' must match."""
-    payload = {"Image": r"C:\temp\r.exe", "OriginalFileName": "certutil.exe", "CommandLine": DECODE}
+    row = {"Image": r"C:\temp\r.exe", "OriginalFileName": "certutil.exe", "CommandLine": DECODE}
+    payload = PROCESS_EVENT | row
     ch_client.insert(
         f"{dfe_db}.main",
         [["lowercase_name", json.dumps(payload)]],
@@ -218,7 +339,11 @@ AUDITD_ROWS = {
 
 
 def test_an_auditd_argument_is_read_from_the_record_or_its_list(ch_client, dfe_db):
-    for case, event in AUDITD_ROWS.items():
+    events: dict[str, dict] = {
+        case: {"event": {"dataset": "auditd.log"}} | row for case, row in AUDITD_ROWS.items()
+    }
+    events["another_dataset"] = AUDITD_ROWS["syscall"] | {"event": {"dataset": "system.syslog"}}
+    for case, event in events.items():
         ch_client.insert(
             f"{dfe_db}.main", [[case, json.dumps(event)]], column_names=["_org_id", "_json"]
         )
@@ -231,11 +356,69 @@ def test_an_auditd_argument_is_read_from_the_record_or_its_list(ch_client, dfe_d
         "logsource": {"product": "linux", "service": "auditd"},
         "detection": {"selection": {"a0": "chmod", "a1": "+x"}, "condition": "selection"},
     }
-    where, missing = convert_detection_to_where(rule, fields)
+    converted = convert_detection_to_where(rule, fields)
 
-    result = ch_client.query(f"SELECT _org_id FROM `{dfe_db}`.main WHERE ({where})")
+    result = ch_client.query(f"SELECT _org_id FROM `{dfe_db}`.main WHERE ({converted.where})")
 
-    assert ({row[0] for row in result.result_rows}, missing) == ({"execve", "syscall"}, [])
+    found = {row[0] for row in result.result_rows}
+    assert (found, converted.missing) == ({"execve", "syscall"}, [])
+
+
+ARGUMENT_ROWS = {
+    "in_the_list": {"process": {"args": ["chmod"]}},
+    "in_the_record": {"auditd": {"log": {"a0": "chmod"}}},
+    "in_neither": {"auditd": {"log": {"record_type": "SYSCALL"}}},
+}
+HELD = {"in_the_list", "in_the_record"}
+
+
+@pytest.mark.parametrize("batched", [False, True], ids=["alone", "in_a_batch"])
+@pytest.mark.parametrize(
+    ("selection", "condition", "found"),
+    [
+        ({"a0": None}, "selection", {"in_neither"}),
+        ({"a0|exists": False}, "selection", {"in_neither"}),
+        ({"a0|exists": True}, "selection", HELD),
+        ({"a0": None}, "not selection", HELD),
+        ({"a0|exists": True}, "not selection", {"in_neither"}),
+        ({"a0": [None, "chmod"]}, "selection", HELD | {"in_neither"}),
+        ({"a0|neq": "chmod"}, "selection", {"in_neither"}),
+    ],
+)
+def test_an_argument_is_absent_only_where_neither_place_has_it(
+    ch_client, dfe_db, selection, condition, found, batched
+):
+    for case, row in ARGUMENT_ROWS.items():
+        event = {"event": {"dataset": "auditd.log"}} | row
+        ch_client.insert(
+            f"{dfe_db}.main", [[case, json.dumps(event)]], column_names=["_org_id", "_json"]
+        )
+    names = FieldMapRegistry("").get_map("ecs")
+    fields = RuleFields(
+        {"_json": "JSON"}, standard="ecs", steps=names.sigma, mapped=names.mappings, own={}
+    )
+    rule = {
+        "title": "t",
+        "logsource": {"product": "linux", "service": "auditd"},
+        "detection": {"selection": selection, "condition": condition},
+    }
+    table = f"`{dfe_db}`.main"
+    if batched:
+        bound = bind_rule(rule, fields)
+        done = write_batches(
+            {"r": AllOf((bound.log_source, bound.condition))},
+            fields,
+            events=table,
+            keep=["_org_id"],
+            most_bytes=2**18,
+        )
+        [query] = done.queries
+        sql = f"SELECT _org_id FROM ({query.sql})"
+    else:
+        where = convert_detection_to_where(rule, fields).where
+        sql = f"SELECT _org_id FROM {table} WHERE ({where})"
+
+    assert {row[0] for row in ch_client.query(sql).result_rows} == found
 
 
 @pytest.mark.parametrize("batched", [False, True], ids=["alone", "in_a_batch"])
@@ -271,7 +454,9 @@ def test_an_object_in_the_event_counts_as_there(ch_client, dfe_db, test, found, 
         [query] = done.queries
         sql = f"SELECT _org_id FROM ({query.sql})"
     else:
-        sql = f"SELECT _org_id FROM {table} WHERE ({convert_detection_to_where(rule, fields)[0]})"
+        sql = (
+            f"SELECT _org_id FROM {table} WHERE ({convert_detection_to_where(rule, fields).where})"
+        )
 
     assert {row[0] for row in ch_client.query(sql).result_rows} == found
 
@@ -317,7 +502,7 @@ def test_a_typed_column_reads_null_where_a_value_does_not_convert(
     assert {row[0] for row in result.result_rows} == expected
 
 
-def test_a_view_reads_an_absent_list_item_as_an_empty_string(ch_client, dfe_db):
+def test_a_view_reads_an_absent_list_item_as_absent(ch_client, dfe_db):
     mappings = {"Second": FieldTarget(json_path="args[1]", type="String")}
     ch_client.command(build_source_view_ddl("sigma", "main", mappings, ["_json"], db=dfe_db))
     for case, args in (("two", ["a", "b"]), ("one", ["a"])):
@@ -329,7 +514,7 @@ def test_a_view_reads_an_absent_list_item_as_an_empty_string(ch_client, dfe_db):
 
     result = ch_client.query(f"SELECT _org_id, Second FROM `{dfe_db}`.`{VIEW}` ORDER BY _org_id")
 
-    assert result.result_rows == [("one", ""), ("two", "b")]
+    assert result.result_rows == [("one", None), ("two", "b")]
 
 
 def test_a_sigmahq_rule_runs_as_a_hunt_over_the_sources_table(
@@ -354,10 +539,10 @@ def test_a_sigmahq_rule_runs_as_a_hunt_over_the_sources_table(
 
     fire = current_fire(hunt, 60, int(time.time()))
     landed = datetime.fromtimestamp(fire - 1, UTC)
-    for payload in (ROWS["decode_by_image"], ROWS["decode_other_binary"]):
+    for row in (ROWS["decode_by_image"], ROWS["decode_other_binary"]):
         ch_client.insert(
             f"{dfe_db}.main",
-            [[landed, landed, marker, json.dumps(payload)]],
+            [[landed, landed, marker, json.dumps(row | PROCESS_EVENT)]],
             column_names=["_timestamp_load", "_timestamp", "_org_id", "_json"],
         )
     specs = load_specs(tmp_path / "hunts", rules_dir=tmp_path / "rules")

@@ -230,6 +230,18 @@ def test_only_plain_text_is_scanned_for_in_every_event(rules, early, late):
     assert (scans.count("lower"), scans.count("ifNull")) == (early, late)
 
 
+@pytest.mark.parametrize(
+    "test",
+    [Text(None, (ANY, "x", ANY)), Text("gone", ("x",)), SameAs("a", "gone", "start")],
+    ids=["a_keyword", "no_column", "no_other_column"],
+)
+def test_a_rule_on_a_field_no_column_holds_leaves_the_batch(test):
+    rules = {"bad": AllOf((Text("b", ("y",)), test)), "good": Text("a", ("x",))}
+    done = write_batches(rules, COLUMNS, events="events", keep=("id",), most_bytes=48 * 1024)
+    assert list(done.refused) == ["bad"]
+    assert [batch.rules for batch in done.queries] == [("good",)]
+
+
 @pytest.mark.parametrize("pattern", ["(", "a{2000}"])
 def test_a_regex_clickhouse_would_reject_leaves_the_batch(pattern):
     rules = {"bad": Regex("a", pattern), "good": Text("a", ("x",))}

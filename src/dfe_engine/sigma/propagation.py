@@ -57,14 +57,16 @@ from dfe_engine.hunts.hunt_config_registry import (
     HuntConfigRegistry,
     default_display_name,
 )
-from dfe_engine.hunts.rule_condition import MAX_WHERE_BYTES
+from dfe_engine.hunts.rule_condition import MAX_WHERE_BYTES, RESERVED_TOKENS
+from dfe_engine.hunts.rule_guard import refuse_rule_condition
 from dfe_engine.hunts.rule_model import Rule
 from dfe_engine.hunts.rule_names import rule_entries
 from dfe_engine.hunts.rule_registry import RuleNotFoundError, RuleRegistry
+from dfe_engine.hunts.rule_rewriter import strip_time_placeholder
 from dfe_engine.orgs.tenant_scope import tenant_ids_by_org
 from dfe_engine.sigma.catalog import SigmaCatalogStore, SigmaSelectionStore, as_text
-from dfe_engine.sigma.condition import Constant, bind, rule_condition
-from dfe_engine.sigma.naming import unmarked
+from dfe_engine.sigma.condition import Constant, Node, bind, rule_condition
+from dfe_engine.sigma.naming import lower_logsource, unmarked
 from dfe_engine.sigma.plain_sql import write_condition
 from dfe_engine.sigma.rule_fields import RuleFields
 from dfe_engine.sigma.source_mapper import SigmaSourceMapper
@@ -111,10 +113,45 @@ class NoReadableFieldError(ValueError):
     """A rule can't do without the fields its source lacks."""
 
 
-def convert_detection_to_where(
-    rule_dict: dict[str, Any], fields: RuleFields
-) -> tuple[str, list[str]]:
-    """Write a Sigma rule as a ClickHouse condition over a source's table.
+@dataclass(frozen=True, slots=True)
+class BoundRule:
+    """A Sigma rule bound to a source's table, its log source test apart.
+
+    Attributes:
+        log_source: The events the rule's log source means, true for every one.
+        condition: What the rule itself tests.
+        missing: The fields the rule tests that the source lacks.
+    """
+
+    log_source: Node
+    condition: Node
+    missing: list[str]
+
+
+@dataclass(frozen=True, slots=True)
+class Converted:
+    """A bound rule as SQL.
+
+    Attributes:
+        log_source: The log source test, empty where the log source means every event.
+        condition: The rule's own condition.
+        missing: The fields the rule tests that the source lacks.
+    """
+
+    log_source: str
+    condition: str
+    missing: list[str]
+
+    @property
+    def where(self) -> str:
+        """The WHERE clause of the rule run by itself."""
+        if not self.log_source:
+            return self.condition
+        return f"({self.log_source} AND {self.condition})"
+
+
+def bind_rule(rule_dict: dict[str, Any], fields: RuleFields) -> BoundRule:
+    """Bind a Sigma rule to a source's table.
 
     A test on a field the source lacks is false, as on an event without that field, so an
     ``or`` goes on without it. A rule that would then match more is refused.
@@ -124,17 +161,22 @@ def convert_detection_to_where(
         fields: How to read each of the source's fields.
 
     Returns:
-        The condition, and the fields the rule tests that the source lacks.
+        The log source test, the rule's condition and the fields the source lacks.
 
     Raises:
         SigmaError: The rule doesn't parse, or holds something no condition can say.
         UnknownMappingError: The source's naming standard doesn't cover the rule's product.
+        UnboundLogSourceError: The source can't say which events the log source means.
         NoReadableFieldError: Without its missing fields the rule matches nothing, or
             more than it says.
-        ValueError: The condition is longer than a hunt can run.
     """
     rule = SigmaRule.from_dict(rule_dict)
-    bound = bind(rule_condition(rule, fields.renaming(rule.logsource.product)), fields)
+    rule.logsource = lower_logsource(rule.logsource)
+    # A renaming may rewrite the rule's log source, so it is read first.
+    logsource = rule.logsource
+    renaming = fields.renaming(logsource)
+    scope, dropped = fields.log_source(logsource)
+    bound = bind(rule_condition(rule, renaming), fields)
     missing = sorted(unmarked(name) or name for name in bound.missing)
     if isinstance(bound.condition, Constant):
         raise NoReadableFieldError(f"the source has no field for {', '.join(missing)}")
@@ -143,10 +185,54 @@ def convert_detection_to_where(
         raise NoReadableFieldError(
             f"the source has no field for {gone}, which the rule leaves events out by"
         )
-    where = write_condition(bound.condition, fields)
-    if (size := len(where.encode())) > MAX_WHERE_BYTES:
+    return BoundRule(scope, bound.condition, sorted({*missing, *dropped}))
+
+
+def convert_detection_to_where(
+    rule_dict: dict[str, Any], fields: RuleFields, *, title: str | None = None
+) -> Converted:
+    """Write a Sigma rule as ClickHouse conditions over a source's table.
+
+    Args:
+        rule_dict: The rule, as the catalogue holds it.
+        fields: How to read each of the source's fields.
+        title: The title the rule is stored under, where it isn't the rule's own.
+
+    Raises:
+        SigmaError: The rule doesn't parse, or holds something no condition can say.
+        ValueError: The source can't run the rule, for any reason :func:`bind_rule` gives,
+            or the hunt runner would refuse its condition or its title.
+    """
+    bound = bind_rule(rule_dict, fields)
+    scope = bound.log_source
+    converted = Converted(
+        "" if isinstance(scope, Constant) else write_condition(scope, fields),
+        write_condition(bound.condition, fields),
+        bound.missing,
+    )
+    if (size := len(converted.where.encode())) > MAX_WHERE_BYTES:
         raise ValueError(f"the condition is {size} bytes, and a hunt can run {MAX_WHERE_BYTES}")
-    return where, missing
+    if refusal := refuse_rule_condition(converted.where):
+        raise ValueError(refusal)
+    # The runner replaces this one and fills the others, in the title as in the condition.
+    title = str(rule_dict.get("title", "")) if title is None else title
+    if strip_time_placeholder(converted.where) != converted.where or any(
+        token in title for token in RESERVED_TOKENS
+    ):
+        raise ValueError(f"the rule holds one of {', '.join(RESERVED_TOKENS)}, which a hunt fills")
+    return converted
+
+
+def _binding_title(sigma_id: str, doc: dict[str, Any]) -> str:
+    """The title a sigma rule's bindings are named with."""
+    return str(doc.get("title") or (doc.get("rule", {}) or {}).get("title") or sigma_id)
+
+
+def _with_requirement(error: str, rule_dict: dict[str, Any]) -> str:
+    """Add what a rule says its log source needs, such as an audit setting."""
+    logsource = rule_dict.get("logsource")
+    needs = logsource.get("definition") if isinstance(logsource, dict) else None
+    return f"{error}; the rule says it needs: {' '.join(str(needs).split())}" if needs else error
 
 
 def sigma_level(rule_dict: dict[str, Any]) -> str:
@@ -194,10 +280,9 @@ def build_binding_rule(
     """
     rule_dict = doc.get("rule", {}) or {}
     prov = doc.get("provenance", {}) or {}
-    title = doc.get("title") or rule_dict.get("title") or sigma_id
     return Rule(
         rule_id=binding_rule_id(sigma_id, source),
-        name=f"[sigma] {title}",
+        name=f"[sigma] {_binding_title(sigma_id, doc)}",
         severity=sigma_level(rule_dict),
         source=source,
         source_db=database,
@@ -229,11 +314,11 @@ class PropagationReport:
     created: list[str] = field(default_factory=list)  # binding rule ids created
     updated: list[str] = field(default_factory=list)  # binding rule ids regenerated
     skipped_drifted: list[dict[str, Any]] = field(default_factory=list)
-    skipped_no_source: list[str] = field(default_factory=list)  # sigma ids, no source
+    # {sigma_rule_id, logsource, reason}
+    skipped_no_source: list[dict[str, Any]] = field(default_factory=list)
     failed: list[dict[str, Any]] = field(default_factory=list)  # {sigma_rule_id, source, error}
     hunts_touched: list[str] = field(default_factory=list)
-    # Bindings whose sigma rule is no longer selected - a deselect left them behind
-    # and they keep firing until pruned. Surfaced so the operator sees them.
+    # Bindings this run didn't bind, each with why. They keep firing until deleted.
     stale_bindings: list[dict[str, Any]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     # In production+team every generated rule and hunt is committed to its own
@@ -327,11 +412,10 @@ class SigmaPropagator:
         logsource = (doc.get("rule", {}) or {}).get("logsource", {}) or {}
         if not isinstance(logsource, dict):
             return []
-        matches = self._mapper.get_sources_for_logsource(
-            product=logsource.get("product") or None,
-            category=logsource.get("category") or None,
-            service=logsource.get("service") or None,
-        )
+        facets = {name: logsource.get(name) or None for name in ("product", "category", "service")}
+        if bad := [name for name, value in facets.items() if not isinstance(value, str | None)]:
+            raise ValueError(f"the rule's logsource {', '.join(bad)} isn't text")
+        matches = self._mapper.get_sources_for_logsource(**facets)
         # Deduplicate + stable order (a source could match on several axes).
         return sorted({s.source for s in matches})
 
@@ -436,7 +520,7 @@ class SigmaPropagator:
         for sigma_id in self._selection.list_selected():
             try:
                 sources.update(self._sources_for(self._catalog.get_rule(sigma_id)))
-            except ResourceNotFoundError:
+            except ResourceNotFoundError, ValueError:
                 continue
         stored: dict[str, dict[str, Any]] = {}
         for name in map(sigma_hunt_name, sorted(sources)):
@@ -511,17 +595,29 @@ class SigmaPropagator:
                 report.warnings.append(f"selected rule {sigma_id} is not in the catalogue")
                 continue
 
-            sources = self._sources_for(doc)
+            try:
+                sources = self._sources_for(doc)
+            except ValueError as exc:
+                report.failed.append({"sigma_rule_id": sigma_id, "source": "", "error": str(exc)})
+                continue
             if not sources:
-                report.skipped_no_source.append(sigma_id)
+                report.skipped_no_source.append(
+                    {
+                        "sigma_rule_id": sigma_id,
+                        "logsource": (doc.get("rule", {}) or {}).get("logsource"),
+                        "reason": "no source declares it",
+                    }
+                )
                 continue
 
             for source in sources:
                 try:
                     if source not in fields_by_source:
                         fields_by_source[source] = self._mapper.get_rule_fields(source)
-                    where, missing = convert_detection_to_where(
-                        doc.get("rule", {}) or {}, fields_by_source[source]
+                    converted = convert_detection_to_where(
+                        doc.get("rule", {}) or {},
+                        fields_by_source[source],
+                        title=_binding_title(sigma_id, doc),
                     )
                 except Exception as exc:  # one unconvertible rule must not sink the run
                     logger.warning(
@@ -530,13 +626,14 @@ class SigmaPropagator:
                         source=source,
                         error=str(exc),
                     )
+                    error = _with_requirement(str(exc), doc.get("rule", {}) or {})
                     report.failed.append(
-                        {"sigma_rule_id": sigma_id, "source": source, "error": str(exc)}
+                        {"sigma_rule_id": sigma_id, "source": source, "error": error}
                     )
                     continue
                 rid = binding_rule_id(sigma_id, source)
                 status, outcome = self._apply_binding(
-                    sigma_id, doc, source, where, missing, force=force
+                    sigma_id, doc, source, converted.where, converted.missing, force=force
                 )
                 routing.record(outcome)
                 if status == "created":
@@ -563,22 +660,36 @@ class SigmaPropagator:
                 routing.record(outcome)
                 report.hunts_touched.append(hunt)
 
-        # Surface bindings left behind by a deselect: an existing sigma binding
-        # whose sigma id is not in the current selection keeps firing but is no
-        # longer wanted. Report it so the operator can DELETE it.
-        selected_set = set(selected)
+        bound = {rid for rids in bindings_by_source.values() for rid in rids}
+        report.stale_bindings.extend(self._stale(report, set(selected), bound))
+        report.apply_routing(routing)
+
+    def _stale(
+        self, report: PropagationReport, selected: set[str], bound: set[str]
+    ) -> list[dict[str, Any]]:
+        """Every binding the run didn't bind, which keeps firing as it was, with why."""
+        failures = {(f["sigma_rule_id"], f["source"]): f["error"] for f in report.failed}
+        stale: list[dict[str, Any]] = []
         for row in self._rules.list_rules():
             sigma_id = row.get("sigma_rule_id")
-            if sigma_id and sigma_id not in selected_set:
-                report.stale_bindings.append(
-                    {
-                        "rule_id": row["name"],
-                        "sigma_rule_id": sigma_id,
-                        "source": row.get("source", ""),
-                    }
-                )
-
-        report.apply_routing(routing)
+            if not sigma_id or row["name"] in bound:
+                continue
+            source = row.get("source", "")
+            if sigma_id not in selected:
+                reason = "the rule is no longer selected"
+            elif error := failures.get((sigma_id, source)) or failures.get((sigma_id, "")):
+                reason = f"the rule now fails: {error}"
+            else:
+                reason = "this run didn't bind the rule to this source"
+            stale.append(
+                {
+                    "rule_id": row["name"],
+                    "sigma_rule_id": sigma_id,
+                    "source": source,
+                    "reason": reason,
+                }
+            )
+        return stale
 
     # -- binding queries (for the API list/get/delete) --
 

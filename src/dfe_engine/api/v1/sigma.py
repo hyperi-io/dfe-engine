@@ -733,12 +733,14 @@ class PropagationReportModel(BaseModel):
     created: list[str] = Field(default_factory=list)
     updated: list[str] = Field(default_factory=list)
     skipped_drifted: list[dict[str, Any]] = Field(default_factory=list)
-    skipped_no_source: list[str] = Field(default_factory=list)
+    skipped_no_source: list[dict[str, Any]] = Field(
+        default_factory=list, description="Selected rules no source takes, with their log source"
+    )
     failed: list[dict[str, Any]] = Field(default_factory=list)
     hunts_touched: list[str] = Field(default_factory=list)
     stale_bindings: list[dict[str, Any]] = Field(
         default_factory=list,
-        description="Bindings left behind by a deselect (still firing until deleted)",
+        description="Bindings the run didn't bind, each with why (still firing until deleted)",
     )
     warnings: list[str] = Field(default_factory=list)
     error: str = Field(

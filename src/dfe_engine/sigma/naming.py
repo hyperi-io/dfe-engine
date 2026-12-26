@@ -16,15 +16,22 @@ the name of a mapping an installed pySigma package holds, or the renames themsel
       - category: process_creation
         fields: {Image: process.executable}
       - prefixes: {Processes.: ""}
+      - values: {Initiated: {"true": egress, "false": ingress}}
+      - log_sources:
+          - category: process_creation
+            where: [{event.category: process, event.type: start}]
 
-Steps apply in order. ``"*"`` serves the products not listed. No steps means the rule's
-names are the standard's.
+Renaming steps apply in order. ``"*"`` serves the products not listed. None of them means
+the rule's names are the standard's. A ``values`` step applies before any renaming, and a
+``log_sources`` step renames nothing.
 """
 
 import copy
+import dataclasses
 import functools
 from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 
+from sigma.conditions import ConditionAND
 from sigma.plugins import InstalledSigmaPlugins
 from sigma.processing.conditions import LogsourceCondition, RuleProcessingCondition
 from sigma.processing.pipeline import ProcessingItem, ProcessingPipeline
@@ -33,19 +40,41 @@ from sigma.processing.transformations import (
     FieldMappingTransformation,
     FieldPrefixMappingTransformation,
 )
+from sigma.processing.transformations.base import (
+    DetectionItemTransformation,
+    FieldMappingTransformationBase,
+    PreprocessingTransformation,
+)
+from sigma.rule import SigmaDetection, SigmaDetectionItem, SigmaLogSource, SigmaRule
+from sigma.types import (
+    SigmaBool,
+    SigmaExists,
+    SigmaExpansion,
+    SigmaFieldReference,
+    SigmaNull,
+    SigmaNumber,
+    SigmaRegularExpression,
+    SigmaString,
+    SigmaType,
+)
 
-from dfe_engine.fieldmap.models import Renames
+from dfe_engine.fieldmap.models import LogSources, Renames, Values
+from dfe_engine.source.models import LogSource
 
 ANY_PRODUCT = "*"
-_OWN = "sigma:"
-"""Marks a field the source maps itself, so that no later step renames it."""
+_OWN = "\x00"
+"""Marks a field the source maps itself. No field name can hold it."""
 
 
 class UnknownMappingError(ValueError):
     """A standard has no mapping for a product, or names one that isn't installed."""
 
 
-type Steps = Sequence[str | Renames]
+class UnknownValueError(ValueError):
+    """A rule tests a value the standard's events don't hold."""
+
+
+type Steps = Sequence[str | Renames | Values | LogSources]
 
 
 @functools.cache
@@ -63,20 +92,92 @@ def _named(name: str, standard: str) -> ProcessingPipeline:
     return copy.deepcopy(found) if isinstance(found, ProcessingPipeline) else found()
 
 
+def _scoped(
+    step: Renames | Values, product: str | None, applied: Iterable[PreprocessingTransformation]
+) -> ProcessingPipeline:
+    """Apply transformations to the rules of one step's log source."""
+    source: list[RuleProcessingCondition] = []
+    if product or step.category or step.service:
+        source.append(LogsourceCondition(step.category, product, step.service))
+    return ProcessingPipeline(
+        items=[ProcessingItem(each, rule_conditions=source) for each in applied]
+    )
+
+
 def _renaming(step: Renames, product: str | None) -> ProcessingPipeline:
     names: dict[str | None, str | list[str]] = {
         k: v if isinstance(v, str) else list(v) for k, v in step.fields.items()
     }
     prefixes: dict[str | None, str | list[str]] = dict(step.prefixes)
-    source: list[RuleProcessingCondition] = []
-    if product or step.category or step.service:
-        source.append(LogsourceCondition(step.category, product, step.service))
     renames = [FieldMappingTransformation(names), FieldPrefixMappingTransformation(prefixes)]
-    return ProcessingPipeline(
-        items=[
-            ProcessingItem(rename, rule_conditions=source) for rename in renames if rename.mapping
-        ]
-    )
+    return _scoped(step, product, [rename for rename in renames if rename.mapping])
+
+
+@dataclasses.dataclass
+class _StandardValues(DetectionItemTransformation):
+    """Write a rule's values as the standard's events hold them, or refuse them."""
+
+    values: Mapping[str, Mapping[str, str]]
+    refused: Mapping[str, Sequence[str]]
+    standard: str
+    as_written: Container[str]
+
+    def apply_detection_item(self, detection_item: SigmaDetectionItem) -> None:
+        field = detection_item.field
+        if field is None:
+            return
+        if lost := self.refused.get(field):
+            self._refuse(field, lost, detection_item.value)
+        if field not in self.values or field in self.as_written:
+            return
+        held = {written.lower(): value for written, value in self.values[field].items()}
+        detection_item.value = [self._said(field, held, value) for value in detection_item.value]
+        detection_item.disable_conversion_to_plain()
+
+    def _refuse(self, field: str, lost: Sequence[str], values: Iterable[SigmaType]) -> None:
+        for value in values:
+            for part in value.values if isinstance(value, SigmaExpansion) else [value]:
+                if isinstance(part, SigmaRegularExpression):
+                    raise UnknownValueError(
+                        f"{self.standard}'s events don't hold every {field} value, "
+                        "so no regex can test it"
+                    )
+                written = _literal(part).casefold()
+                if any(text.casefold() in written for text in lost):
+                    raise UnknownValueError(
+                        f"{self.standard}'s events don't hold {field} {str(part)!r}"
+                    )
+
+    def _said(self, field: str, held: Mapping[str, str], value: SigmaType) -> SigmaType:
+        match value:
+            case SigmaNull() | SigmaExists():
+                return value
+            case SigmaBool():
+                written = str(value.boolean)
+            case SigmaNumber():
+                written = str(value.number)
+            case SigmaString() if not value.contains_special():
+                written = str(value)
+            case _:
+                written = None
+        if written is None or written.lower() not in held:
+            raise UnknownValueError(
+                f"{self.standard} has no value for {field} {str(value)!r}, "
+                f"only for {', '.join(sorted(held))}"
+            )
+        return SigmaString.from_str(held[written.lower()])
+
+
+def _literal(value: SigmaType) -> str:
+    """Return the text a value holds as it stands, a wildcard splitting it."""
+    if isinstance(value, SigmaString):
+        return "\x00".join(part for part in value.s if isinstance(part, str))
+    return "null" if isinstance(value, SigmaNull) else str(value)
+
+
+def marked(name: str) -> str:
+    """Mark a Sigma field the source maps itself."""
+    return f"{_OWN}{name}"
 
 
 def unmarked(name: str) -> str | None:
@@ -84,8 +185,118 @@ def unmarked(name: str) -> str | None:
 
     A package may put a prefix on every name it doesn't know, the marked ones too.
     """
-    _, marked, field = name.rpartition(_OWN)
-    return field if marked else None
+    _, mark, field = name.rpartition(_OWN)
+    return field if mark else None
+
+
+def _is_marked(name: str | None) -> bool:
+    return name is not None and _OWN in name
+
+
+def _spare_own(item: ProcessingItem) -> None:
+    """Keep a step off the fields the source maps itself, its field checks too."""
+    by_name = item.match_field_name
+    by_detection = item.match_detection_item
+    by_value = item.match_field_in_value
+    item.match_field_name = lambda field: not _is_marked(field) and by_name(field)
+    item.match_detection_item = lambda detection_item: (
+        not _is_marked(detection_item.field) and by_detection(detection_item)
+    )
+    item.match_field_in_value = lambda value: (
+        not (isinstance(value, SigmaFieldReference) and _is_marked(value.field)) and by_value(value)
+    )
+
+
+def _tests_absence(value: SigmaType) -> bool:
+    return isinstance(value, SigmaNull) or (isinstance(value, SigmaExists) and not value.exists)
+
+
+def _rename_under_names(item: ProcessingItem) -> None:
+    """Join a test for absence, or a negated test, with AND where a field has several names.
+
+    pySigma joins the names with OR. A field is absent only where every name is, and
+    ``|neq`` holds only where no name has the value.
+    """
+    rename = item.transformation
+    if not isinstance(rename, FieldMappingTransformationBase):
+        return
+    rename_item = rename.apply_detection_item
+
+    def renamed(
+        detection_item: SigmaDetectionItem, linking: type[ConditionAND] | None = None
+    ) -> SigmaDetection | SigmaDetectionItem | None:
+        done = rename_item(detection_item)
+        if isinstance(done, SigmaDetection):
+            return _Alternatives(done.detection_items, item_linking=linking or done.item_linking)
+        return done
+
+    def apply_detection_item(
+        detection_item: SigmaDetectionItem,
+    ) -> SigmaDetection | SigmaDetectionItem | None:
+        negated = detection_item.negated
+        absent = [value for value in detection_item.value if _tests_absence(value)]
+        if not absent:
+            return renamed(detection_item, ConditionAND if negated else None)
+        others = [value for value in detection_item.value if not _tests_absence(value)]
+        parts = [
+            (
+                dataclasses.replace(detection_item, value=values, auto_modifiers=False),
+                ConditionAND if absence != negated else None,
+            )
+            for values, absence in ((absent, True), (others, False))
+            if values
+        ]
+        done = [renamed(part, linking) for part, linking in parts]
+        if all(each is None for each in done):
+            return None
+        joined = [each or part for each, (part, _) in zip(done, parts, strict=True)]
+        if len(joined) == 1:
+            return joined[0]
+        linking = ConditionAND if negated else detection_item.value_linking
+        return SigmaDetection(joined, item_linking=linking)
+
+    rename.apply_detection_item = apply_detection_item
+
+
+class _Alternatives(SigmaDetection):
+    """The tests a rename made of one, under each of a field's names."""
+
+
+def _reads(test: SigmaDetection | SigmaDetectionItem, fields: Container[str]) -> bool:
+    if isinstance(test, SigmaDetection):
+        return any(_reads(each, fields) for each in test.detection_items)
+    return test.field is not None and test.field in fields
+
+
+@dataclasses.dataclass
+class _DropUnheld(DetectionItemTransformation):
+    """Drop the names the source lacks from a field with several, unless it has none."""
+
+    fields: Container[str]
+
+    def apply_detection(self, detection: SigmaDetection) -> None:
+        for each in detection.detection_items:
+            if isinstance(each, SigmaDetection):
+                self.apply_detection(each)
+        if isinstance(detection, _Alternatives):
+            held = [each for each in detection.detection_items if _reads(each, self.fields)]
+            detection.detection_items = held or detection.detection_items
+
+    def apply_detection_item(self, detection_item: SigmaDetectionItem) -> None:
+        return None
+
+
+def lower_logsource(logsource: SigmaLogSource) -> SigmaLogSource:
+    """Return the log source in lower case.
+
+    Sources are matched to a rule whatever its case, and a mapping's conditions are not.
+    """
+    facets = {
+        name: value.lower()
+        for name in ("category", "product", "service")
+        if (value := getattr(logsource, name))
+    }
+    return dataclasses.replace(logsource, **facets)
 
 
 def renaming_for(
@@ -94,6 +305,8 @@ def renaming_for(
     *,
     standard: str,
     own: Iterable[str] = (),
+    fields: Container[str] | None = None,
+    as_written: Container[str] = (),
 ) -> ProcessingPipeline:
     """Return the renaming of one product's rules to a standard.
 
@@ -102,6 +315,10 @@ def renaming_for(
         product: The rule's product, or None when it names none.
         standard: The standard's name, for the error.
         own: The Sigma fields the source maps itself, which are left out of the renaming.
+        fields: The fields the source has. A field with several names is tested under
+            those of them it has, or under them all where it has none. None tests them all.
+        as_written: The Sigma fields the source holds as a rule writes them, whose values
+            aren't rewritten.
 
     Returns:
         A new pipeline, because applying one leaves its state behind.
@@ -110,52 +327,94 @@ def renaming_for(
         UnknownMappingError: The standard doesn't cover the product, or names a mapping
             no installed package holds.
     """
-    listed = product if product in products else None
-    steps = products.get(listed or ANY_PRODUCT)
+    listed, steps = _steps_for(products, product)
     if steps is None:
         raise UnknownMappingError(f"{standard} has no mapping for Sigma product {product!r}")
     whole = ProcessingPipeline()
-    if marked := {name: f"{_OWN}{name}" for name in own}:
-        whole += _renaming(Renames(fields=marked), None)
+    held = {name: marked(name) for name in own}
+    if held:
+        whole += _renaming(Renames(fields=held), None)
+    first = len(whole.items)
     for step in steps:
-        whole += _renaming(step, listed) if isinstance(step, Renames) else _named(step, standard)
+        if isinstance(step, Values):
+            said = _StandardValues(step.values, step.refused, standard, as_written)
+            whole += _scoped(step, listed, [said])
+    for step in steps:
+        if isinstance(step, Renames):
+            whole += _renaming(step, listed)
+        elif isinstance(step, str):
+            whole += _named(step, standard)
+    # A log source entry says what a mapping's added condition would.
+    whole.items = [
+        item
+        for item in whole.items
+        if not isinstance(item.transformation, AddConditionTransformation)
+    ]
+    for number, item in enumerate(whole.items):
+        if not isinstance(item, ProcessingItem):
+            continue
+        _rename_under_names(item)
+        if held and number >= first:
+            _spare_own(item)
+    # Only once every rename has run does a name say whether the source has it.
+    if fields is not None:
+        whole.items.append(ProcessingItem(_DropUnheld(fields)))
     return whole
 
 
-def _later_names(name: str, later: Iterable[ProcessingItem]) -> set[str]:
-    """Return *name* and every name the *later* steps may give it."""
-    names = {name}
-    for item in later:
-        if isinstance(rename := item.transformation, FieldMappingTransformation):
-            for new in map(rename.apply_field_name, tuple(names)):
-                names.update([new] if isinstance(new, str) else new or ())
-    return names
+def renamed_to(
+    products: Mapping[str, Steps],
+    logsource: SigmaLogSource,
+    names: Sequence[str],
+    *,
+    standard: str,
+) -> dict[str, list[str]]:
+    """Return the name or names the renaming of a log source's rules gives each Sigma field.
 
-
-def leave_out_unreadable(pipeline: ProcessingPipeline, fields: Container[str]) -> set[str]:
-    """Take out the log source tests a pipeline adds on fields a source lacks.
-
-    The rule reached the source through the log source it declares. Kept, such a test
-    would be false on every event, so the rule would never match.
-
-    Returns:
-        The fields the pipeline no longer tests.
+    Raises:
+        UnknownMappingError: As :func:`renaming_for` raises it.
     """
-    kept: list[ProcessingItem] = []
-    dropped: set[str] = set()
-    for number, item in enumerate(pipeline.items, 1):
-        added = item.transformation
-        if isinstance(added, AddConditionTransformation):
-            later = pipeline.items[number:]
-            absent = {
-                name
-                for name in added.conditions
-                if not any(new in fields for new in _later_names(name, later))
-            }
-            dropped |= absent
-            added.conditions = {k: v for k, v in added.conditions.items() if k not in absent}
-            if not added.conditions:
-                continue
-        kept.append(item)
-    pipeline.items = kept
-    return dropped
+    renames = {
+        product: [step for step in steps if not isinstance(step, Values)]
+        for product, steps in products.items()
+    }
+    # A rule testing every name, for the renaming to rewrite.
+    probe = SigmaRule.from_dict(
+        {
+            "title": "n",
+            "logsource": {"category": "n"},
+            "detection": {"n": {"n": 1}, "condition": "n"},
+        }
+    )
+    probe.logsource = logsource
+    probe.detection.detections = {
+        name: SigmaDetection([SigmaDetectionItem(name, [], [SigmaString("n")])]) for name in names
+    }
+    renaming_for(renames, logsource.product, standard=standard).apply(probe)
+
+    def tested(test: SigmaDetection | SigmaDetectionItem) -> list[str]:
+        if isinstance(test, SigmaDetection):
+            return [name for each in test.detection_items for name in tested(each)]
+        return [test.field] if test.field is not None else []
+
+    return {name: tested(probe.detection.detections[name]) for name in names}
+
+
+def values_fields(products: Mapping[str, Steps], product: str | None) -> set[str]:
+    """Return the Sigma fields a standard writes other values for, for one product's rules."""
+    steps = _steps_for(products, product)[1] or ()
+    return {field for step in steps if isinstance(step, Values) for field in step.values}
+
+
+def _steps_for(
+    products: Mapping[str, Steps], product: str | None
+) -> tuple[str | None, Steps | None]:
+    """Return the product the standard lists for a rule's, if any, and the steps it takes."""
+    listed = product.lower() if product and product.lower() in products else None
+    return listed, products.get(listed or ANY_PRODUCT)
+
+
+def log_sources_for(products: Mapping[str, Steps], product: str | None) -> list[LogSource]:
+    """Return the log source entries a standard holds for one product's rules."""
+    steps = _steps_for(products, product)[1] or ()
+    return [entry for step in steps if isinstance(step, LogSources) for entry in step.log_sources]

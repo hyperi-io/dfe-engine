@@ -1343,6 +1343,47 @@ class FieldTarget(BaseModel):
         return self
 
 
+# Plain aliases, so the API spec shows the types and not their names.
+_LogSourceField = Annotated[str, Field(min_length=1, pattern=r"\S")]
+_LogSourceValue = str | int | bool
+_LogSourceValues = _LogSourceValue | Annotated[list[_LogSourceValue], Field(min_length=1)]
+
+
+def _log_source_rules(schema: dict[str, Any]) -> None:
+    """Say in the schema what the validators check: a facet, and no blank field name."""
+    schema["anyOf"] = [
+        {"required": [facet], "properties": {facet: {"type": "string", "minLength": 1}}}
+        for facet in ("category", "service")
+    ]
+    schema["properties"]["where"]["items"]["propertyNames"] = {"minLength": 1, "pattern": r"\S"}
+
+
+class LogSource(BaseModel):
+    """Which of a source's events one Sigma log source means.
+
+    ``where`` lists alternatives, each a map of field to one value or a list of them. An
+    event matches when every field of any one alternative does. No alternative at all
+    means every event.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, json_schema_extra=_log_source_rules)
+
+    category: str | None = Field(default=None, description="Sigma logsource category")
+    service: str | None = Field(default=None, description="Sigma logsource service")
+    where: list[Annotated[dict[_LogSourceField, _LogSourceValues], Field(min_length=1)]] = Field(
+        description=(
+            "Alternatives, each field -> a value or a list of values, in the naming standard's "
+            "field names. Empty means every event"
+        )
+    )
+
+    @model_validator(mode="after")
+    def _names_a_log_source(self) -> LogSource:
+        if not (self.category or self.service):
+            raise ValueError("a log source entry needs 'category', 'service' or both")
+        return self
+
+
 class SourceView(BaseModel):
     """A naming-standard view this source exposes (sigma, ecs, cim, ocsf).
 
@@ -1380,10 +1421,25 @@ class SourceView(BaseModel):
         default=None, description="Sigma logsource product this source serves (sigma views only)"
     )
     category: str | None = Field(
-        default=None, description="Sigma logsource category this source serves (None = any)"
+        default=None,
+        description=(
+            "Sigma logsource category this source serves (None = any). A source declaring one "
+            "holds that category's events alone"
+        ),
     )
     service: str | None = Field(
-        default=None, description="Sigma logsource service this source serves (None = any)"
+        default=None,
+        description=(
+            "Sigma logsource service this source serves (None = any). A source declaring one "
+            "holds that service's events alone"
+        ),
+    )
+    log_sources: list[LogSource] = Field(
+        default_factory=list,
+        description=(
+            "Which events each Sigma log source means here, added to the naming standard's "
+            "entries or replacing them (sigma views only)"
+        ),
     )
     rule_standard: str | None = Field(
         default=None,

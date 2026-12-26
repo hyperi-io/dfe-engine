@@ -22,7 +22,7 @@ from dfe_engine.sigma.rule_fields import RuleFields, text_column
 def _rule(selection: dict, condition: str = "selection", **detection) -> dict:
     return {
         "title": "Edge Case",
-        "logsource": {"product": "windows", "service": "security"},
+        "logsource": {"product": "windows"},
         "detection": {"selection": selection, **detection, "condition": condition},
         "level": "medium",
     }
@@ -61,7 +61,7 @@ def test_each_column_type_reads_as_text(ch_type, text, many):
 def test_any_field_name_is_quoted():
     name = "a`b\\c d"
 
-    where, _ = convert_detection_to_where(_rule({name: "v"}), _source(name))
+    where = convert_detection_to_where(_rule({name: "v"}), _source(name)).where
 
     assert where == "ifNull(lower(`a``b\\\\c d`) = 'v', 0)"
 
@@ -69,7 +69,7 @@ def test_any_field_name_is_quoted():
 def test_a_thousand_conditions_join_into_one_conjunction():
     names = [f"field{i}" for i in range(1000)]
 
-    where, _ = convert_detection_to_where(_rule(dict.fromkeys(names, "v")), _source(*names))
+    where = convert_detection_to_where(_rule(dict.fromkeys(names, "v")), _source(*names)).where
 
     assert where.count(" AND ") == 999
 
@@ -86,19 +86,19 @@ def test_a_condition_calls_nothing_a_hunt_may_not():
     }
     source = _source(*"abcdef", many="Array(IPv6)")
 
-    where, missing = convert_detection_to_where(_rule(selection), source)
+    converted = convert_detection_to_where(_rule(selection), source)
 
-    assert missing == []
-    refuse_calls_outside_the_row(where, subject="A rule's detection condition")
+    assert converted.missing == []
+    refuse_calls_outside_the_row(converted.where, subject="A rule's detection condition")
 
 
 def test_a_field_the_source_lacks_is_reported_and_reads_as_absent():
     rule = _rule({"Image": ["a.exe", "b.exe"]}, "selection or other", other={"User": "x"})
 
-    where, missing = convert_detection_to_where(rule, _source("Image"))
+    converted = convert_detection_to_where(rule, _source("Image"))
 
-    assert missing == ["User"]
-    assert "User" not in where
+    assert converted.missing == ["User"]
+    assert "User" not in converted.where
 
 
 @pytest.mark.parametrize("unless", [{"User": "x"}, ["wevtutil"]], ids=["field", "keyword"])

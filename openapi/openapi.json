@@ -44585,6 +44585,12 @@
                   },
                   {
                     "$ref": "#/components/schemas/Renames"
+                  },
+                  {
+                    "$ref": "#/components/schemas/Values"
+                  },
+                  {
+                    "$ref": "#/components/schemas/LogSources"
                   }
                 ]
               },
@@ -44592,7 +44598,7 @@
             },
             "type": "object",
             "title": "Sigma",
-            "description": "Sigma product ('*' for the rest) -> the steps that rename a rule's fields to this standard's, each a mapping an installed pySigma package holds or the renames"
+            "description": "Sigma product ('*' for the rest) -> the steps that rename a rule's fields to this standard's, each a mapping an installed pySigma package holds or the renames, the values its events hold and the events each of its log sources means"
           }
         },
         "type": "object",
@@ -44600,7 +44606,7 @@
           "standard"
         ],
         "title": "FieldMap",
-        "description": "A mapping from a detection/analytics standard's fields to DFE columns.\n\nTwo-tier resolution: a default map applies to all sources for a\nstandard, and source-specific maps override individual entries.\n\nAttributes:\n    standard: Standard identifier (e.g. \"sigma\", \"ecs\", \"cim\").\n    source: Source name this map applies to, or None for default map.\n    version: Standard version (e.g. \"8.11\" for ECS). Informational.\n    description: Human-readable description.\n    inherits: Reference to base map (e.g. \"_default\"). Declarative\n        -- the resolver does not auto-fetch, caller is responsible.\n    mappings: Dict of standard_field -> column name, or a FieldTarget.\n    sigma: How a Sigma rule's fields are renamed to this standard's, by the rule's\n        product. Only the default map of a standard is read for it."
+        "description": "A mapping from a detection/analytics standard's fields to DFE columns.\n\nTwo-tier resolution: a default map applies to all sources for a\nstandard, and source-specific maps override individual entries.\n\nAttributes:\n    standard: Standard identifier (e.g. \"sigma\", \"ecs\", \"cim\").\n    source: Source name this map applies to, or None for default map.\n    version: Standard version (e.g. \"8.11\" for ECS). Informational.\n    description: Human-readable description.\n    inherits: Reference to base map (e.g. \"_default\"). Declarative\n        -- the resolver does not auto-fetch, caller is responsible.\n    mappings: Dict of standard_field -> column name, or a FieldTarget.\n    sigma: How a Sigma rule's fields are renamed to this standard's, and which events\n        each log source means, by the rule's product. Only the default map of a\n        standard is read for it."
       },
       "FieldMapSummary": {
         "properties": {
@@ -48103,6 +48109,129 @@
         ],
         "title": "LogResponse",
         "description": "A page of the audit log, with the cursor for the next page."
+      },
+      "LogSource": {
+        "anyOf": [
+          {
+            "properties": {
+              "category": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "category"
+            ]
+          },
+          {
+            "properties": {
+              "service": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "service"
+            ]
+          }
+        ],
+        "properties": {
+          "category": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Category",
+            "description": "Sigma logsource category"
+          },
+          "service": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Service",
+            "description": "Sigma logsource service"
+          },
+          "where": {
+            "items": {
+              "patternProperties": {
+                "\\S": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "items": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "integer"
+                          },
+                          {
+                            "type": "boolean"
+                          }
+                        ]
+                      },
+                      "type": "array",
+                      "minItems": 1
+                    }
+                  ]
+                }
+              },
+              "propertyNames": {
+                "minLength": 1,
+                "pattern": "\\S"
+              },
+              "type": "object",
+              "minProperties": 1
+            },
+            "type": "array",
+            "title": "Where",
+            "description": "Alternatives, each field -> a value or a list of values, in the naming standard's field names. Empty means every event"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "where"
+        ],
+        "title": "LogSource",
+        "description": "Which of a source's events one Sigma log source means.\n\n``where`` lists alternatives, each a map of field to one value or a list of them. An\nevent matches when every field of any one alternative does. No alternative at all\nmeans every event."
+      },
+      "LogSources": {
+        "properties": {
+          "log_sources": {
+            "items": {
+              "$ref": "#/components/schemas/LogSource"
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Log Sources"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "log_sources"
+        ],
+        "title": "LogSources",
+        "description": "Which of a source's events each Sigma log source means, in the standard's names."
       },
       "LoginConfigCheck": {
         "properties": {
@@ -52145,10 +52274,12 @@
           },
           "skipped_no_source": {
             "items": {
-              "type": "string"
+              "additionalProperties": true,
+              "type": "object"
             },
             "type": "array",
-            "title": "Skipped No Source"
+            "title": "Skipped No Source",
+            "description": "Selected rules no source takes, with their log source"
           },
           "failed": {
             "items": {
@@ -52172,7 +52303,7 @@
             },
             "type": "array",
             "title": "Stale Bindings",
-            "description": "Bindings left behind by a deselect (still firing until deleted)"
+            "description": "Bindings the run didn't bind, each with why (still firing until deleted)"
           },
           "warnings": {
             "items": {
@@ -60217,7 +60348,7 @@
               }
             ],
             "title": "Category",
-            "description": "Sigma logsource category this source serves (None = any)"
+            "description": "Sigma logsource category this source serves (None = any). A source declaring one holds that category's events alone"
           },
           "service": {
             "anyOf": [
@@ -60229,7 +60360,15 @@
               }
             ],
             "title": "Service",
-            "description": "Sigma logsource service this source serves (None = any)"
+            "description": "Sigma logsource service this source serves (None = any). A source declaring one holds that service's events alone"
+          },
+          "log_sources": {
+            "items": {
+              "$ref": "#/components/schemas/LogSource"
+            },
+            "type": "array",
+            "title": "Log Sources",
+            "description": "Which events each Sigma log source means here, added to the naming standard's entries or replacing them (sigma views only)"
           },
           "rule_standard": {
             "anyOf": [
@@ -62628,6 +62767,71 @@
         ],
         "title": "ValidationResult",
         "description": "Whether a service config is valid, and its errors."
+      },
+      "Values": {
+        "properties": {
+          "category": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Category",
+            "description": "Only rules of this Sigma category"
+          },
+          "service": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Service",
+            "description": "Only rules of this Sigma service"
+          },
+          "values": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "$ref": "#/components/schemas/_Name"
+              },
+              "propertyNames": {
+                "$ref": "#/components/schemas/_Name"
+              },
+              "type": "object",
+              "minProperties": 1
+            },
+            "propertyNames": {
+              "$ref": "#/components/schemas/_Name"
+            },
+            "type": "object",
+            "title": "Values",
+            "description": "Sigma field -> the value a rule writes -> the events' value"
+          },
+          "refused": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "minItems": 1
+            },
+            "propertyNames": {
+              "$ref": "#/components/schemas/_Name"
+            },
+            "type": "object",
+            "title": "Refused",
+            "description": "Sigma field -> texts its values never hold. An empty text is every value"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "Values",
+        "description": "Where the standard's events hold other values than a Sigma rule writes.\n\nA rule is rejected when it tests a field of ``values`` for a value not listed, or a\nfield of ``refused`` for a value holding one of its texts. Both ignore case, and\napply before any field is renamed."
       },
       "ValuesResponse": {
         "properties": {
