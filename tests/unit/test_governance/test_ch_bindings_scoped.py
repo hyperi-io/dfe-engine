@@ -114,7 +114,9 @@ def test_the_reconcile_pins_a_scoped_groups_user_to_its_orgs_tenant_ids(tmp_path
             secrets=SecretsSettings(provider="file", path=str(tmp_path)),
             query_views=QueryViewSettings(),
         ),
-        org_registry=SimpleNamespace(list=lambda: [_org("acme", ["t-acme-1", "t-acme-2"])]),
+        org_registry=SimpleNamespace(
+            snapshot=lambda: ([_org("acme", ["t-acme-1", "t-acme-2"])], frozenset())
+        ),
         group_store=SimpleNamespace(list=lambda: [group]),
         role_config=_definitions(tenant_viewer=TENANT),
     )

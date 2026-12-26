@@ -48,7 +48,7 @@ def _request(orgs, settings=None):
     # password from the app's shared store, built here from *settings*.
     from dfe_engine.auth.roles import RoleConfig
 
-    reg = SimpleNamespace(list=lambda: orgs)
+    reg = SimpleNamespace(list=lambda: orgs, unreadable=frozenset)
     state = SimpleNamespace(
         org_registry=reg,
         settings=SimpleNamespace(auth=SimpleNamespace(enabled=True)),

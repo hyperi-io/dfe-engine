@@ -145,6 +145,8 @@ def _read_orgs(crud: GitCrud) -> None:
             registry = OrgRegistry(config_root / "orgs")
             registry.home = HomeOrgStore(config_dir=config_root, crud=crud)
             registry.token_listeners = TokenListenerStore(config_dir=config_root, crud=crud)
+            # Fewer orgs than are stored would compile the missing ones away.
+            registry.require_readable()
             return Tenancy.read(registry)
         except Exception as exc:  # damaged org files must not block a break-glass write
             logger.warning("orgs not read, overlays are compared as stored", error=str(exc))
