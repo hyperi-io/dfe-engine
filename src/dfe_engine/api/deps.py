@@ -1256,6 +1256,13 @@ def held_orgs(request: Request, user: AuthContext, action: str) -> list[Any]:
     return [org for org in registered if org.name in reached]
 
 
+def held_org_names(request: Request, user: AuthContext, action: str) -> set[str] | None:
+    """The org names *user*'s ``action`` reaches, or None when it may read every org."""
+    if not request.app.state.settings.auth.enabled or reads_every_org(request, user, action):
+        return None
+    return {org.name for org in held_orgs(request, user, action)}
+
+
 def refuse_unheld_orgs(
     request: Request, user: AuthContext, action: str, names: Iterable[str]
 ) -> None:

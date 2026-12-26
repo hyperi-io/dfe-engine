@@ -47016,7 +47016,7 @@
             },
             "type": "array",
             "title": "Credentials",
-            "description": "Those credentials, one for each counted"
+            "description": "Those in orgs the caller reads, so it can be shorter than credential_count"
           },
           "closed_reason": {
             "anyOf": [
@@ -47031,10 +47031,16 @@
             "description": "Why every listener reads as closed, when the closed list cannot be read"
           },
           "receiver_in_step": {
-            "type": "boolean",
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Receiver In Step",
-            "description": "False where the receiver's config in the deploy repo holds another auth mode than token_required calls for, or cannot be read. Sending the same change again writes it",
-            "default": true
+            "description": "True only where the receiver's config holds the auth block, mode and secret source, that token_required calls for: in the deploy repo as this engine last had it, and on Compose in the rendered file too. False otherwise, and where that cannot be compared. Sending the same change again writes it. Null on a dry run"
           },
           "restart_command": {
             "anyOf": [
@@ -47096,7 +47102,7 @@
             },
             "type": "array",
             "title": "Credentials",
-            "description": "Those credentials, one for each counted"
+            "description": "Those in orgs the caller reads, so it can be shorter than credential_count"
           },
           "closed_reason": {
             "anyOf": [
@@ -47111,10 +47117,16 @@
             "description": "Why every listener reads as closed, when the closed list cannot be read"
           },
           "receiver_in_step": {
-            "type": "boolean",
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Receiver In Step",
-            "description": "False where the receiver's config in the deploy repo holds another auth mode than token_required calls for, or cannot be read. Sending the same change again writes it",
-            "default": true
+            "description": "True only where the receiver's config holds the auth block, mode and secret source, that token_required calls for: in the deploy repo as this engine last had it, and on Compose in the rendered file too. False otherwise, and where that cannot be compared. Sending the same change again writes it. Null on a dry run"
           },
           "restart_command": {
             "anyOf": [
