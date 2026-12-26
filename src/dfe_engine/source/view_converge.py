@@ -297,6 +297,10 @@ def _converge_source(
             )
             outcome.dropped.append(f"{database}.{name}")
 
+    # A view goes unrecorded until its fence lands, so the next pass makes and fences it again.
+    if applied and not _fence(client, database, source):
+        outcome.errors.append(f"{source.table_name}: access rules not applied to its views")
+        applied = {}
     gone = [*stale, *forgotten]
     if not (applied or gone):
         return
@@ -307,12 +311,10 @@ def _converge_source(
     if record is not None:
         shown = {k: v for k, v in {**record.views, **applied}.items() if k not in gone}
         store.save_deploy(record.model_copy(update={"views": shown}), source, deployed=False)
-    if applied:
-        _fence(client, database, source)
 
 
-def _fence(client: Any, database: str, source: Source) -> None:
-    """Give a view the tenant policy and hunt-rule grant a deploy gives it."""
+def _fence(client: Any, database: str, source: Source) -> bool:
+    """Give a view the tenant policy and hunt-rule grant a deploy gives it, and say whether it has them."""
     from dfe_engine.governance.ch.reconciler import fence_tables
 
     try:
@@ -326,6 +328,8 @@ def _fence(client: Any, database: str, source: Source) -> None:
         logger.warning(
             "Tenant fence not applied after rebuilding views", source=source.source, error=str(exc)
         )
+        return False
+    return True
 
 
 def request_view_converge(state: Any) -> None:

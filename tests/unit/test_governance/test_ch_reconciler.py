@@ -12,6 +12,7 @@ integration tests. Here we prove the ordered DDL composition and the stale-objec
 diff, both of which are pure functions.
 """
 
+import contextlib
 import hashlib
 import re
 from collections.abc import Generator
@@ -27,11 +28,13 @@ from dfe_engine.governance.ch.models import (
     ChServiceRole,
     ChTier,
     GroupChBinding,
+    default_tiers,
     tenant_policy_name,
     tenant_role,
 )
 from dfe_engine.governance.ch.reconciler import (
     ChRbacReconciler,
+    TenantFenceError,
     _default_tier_name,
     _tenant_granted_dbs,
     compute_drops,
@@ -117,7 +120,7 @@ class _UsersClient(_FakeAdminClient):
 
 
 class _DiscoveringAdminClient(_FakeAdminClient):
-    """Records executed DDL. The fence's discovery finds ``ORG_TABLES`` carrying ``_org_id`` and ``REACHABLE_TABLES`` in the granted database, plus ``extra`` tables in both. ``held`` are the (name, database, table) policies already in ClickHouse. They read ``setting``, which each user in ``pinned`` is pinned to."""
+    """Records executed DDL. The fence's discovery finds ``ORG_TABLES`` carrying ``_org_id`` and ``REACHABLE_TABLES`` in the granted database, plus ``extra`` tables in both. ``unreachable`` tables exist where no tenant reads them. ``held`` are the (name, database, table) policies already in ClickHouse. They read ``setting``, which each user in ``pinned`` is pinned to."""
 
     def __init__(
         self,
@@ -125,8 +128,10 @@ class _DiscoveringAdminClient(_FakeAdminClient):
         held: list[tuple[str, str, str]] | None = None,
         setting: str = "SQL_current_tenant_id",
         pinned: tuple[str, ...] = (),
+        unreachable: list[tuple[str, str]] | None = None,
     ) -> None:
         super().__init__()
+        self._unreachable = unreachable or []
         self._setting = setting
         self._pinned = pinned
         self._extra = extra or []
@@ -141,7 +146,12 @@ class _DiscoveringAdminClient(_FakeAdminClient):
         if "FROM system.columns" in sql:
             return SimpleNamespace(result_rows=ORG_TABLES + self._extra)
         if "FROM system.tables" in sql:
-            return SimpleNamespace(result_rows=REACHABLE_TABLES + self._extra)
+            tables = REACHABLE_TABLES + self._extra
+            dbs = (parameters or {}).get("dbs")
+            if dbs is None:
+                return SimpleNamespace(result_rows=tables)
+            fenced = [(*t, int(t[0] in dbs)) for t in tables]
+            return SimpleNamespace(result_rows=fenced + [(*t, 0) for t in self._unreachable])
         if "FROM system.row_policies" in sql:
             using = f"has(splitByChar(',', getSetting('{self._setting}')), _org_id)"
             return SimpleNamespace(
@@ -577,6 +587,53 @@ class TestReconcileKeepsRulesFenced:
         opened = "GRANT SELECT ON `dfe`.`fresh` TO `dfe_hunt_rule_role`"
         assert opened in executed[replaced:]
 
+    @pytest.mark.parametrize(
+        ("name", "role", "dropped"),
+        [
+            pytest.param(tenant_policy_name("dfe", "coming"), tenant_role(), False, id="current"),
+            pytest.param(tenant_policy_name("dfe", "coming"), "was_tenant", True, id="former-role"),
+            pytest.param("dfe_rowpol_acme_dfe_coming", tenant_role(), True, id="per-org"),
+        ],
+    )
+    def test_the_policy_of_a_table_not_made_yet_stays(self, name, role, dropped):
+        class _Ahead(_DiscoveringAdminClient):
+            def query(self, sql: str, parameters: dict | None = None) -> SimpleNamespace:
+                if "FROM system.row_policies" in sql:
+                    return SimpleNamespace(result_rows=[(name, "dfe", "coming", [role], "")])
+                return super().query(sql, parameters)
+
+        executed = self._reconcile(_Ahead())
+
+        assert (f"DROP ROW POLICY IF EXISTS `{name}` ON `dfe`.`coming`" in executed) is dropped
+
+    def test_a_replica_that_lags_after_the_first_read_drops_no_policy(self):
+        """The first list of tables has the table, and each later read answers from a replica without it."""
+
+        class _Behind(_DiscoveringAdminClient):
+            listed = False
+
+            def query(self, sql: str, parameters: dict | None = None) -> SimpleNamespace:
+                answer = super().query(sql, parameters)
+                if "FROM system.columns" in sql or ("FROM system.tables" in sql and self.listed):
+                    rows = [row for row in answer.result_rows if tuple(row[:2]) != lagging]
+                    return SimpleNamespace(result_rows=rows)
+                self.listed = self.listed or "FROM system.tables" in sql
+                return answer
+
+        lagging = ORG_TABLES[0]
+        name = tenant_policy_name(*lagging)
+        client = _Behind(held=[(name, *lagging)])
+        ChRbacReconciler(client, database="dfe").reconcile(
+            tiers=default_tiers(), service_roles=[], orgs=[], bindings=[]
+        )
+
+        about = [
+            s for s in client.executed if f"ROW POLICY `{name}`" in s or f"EXISTS `{name}`" in s
+        ]
+        assert about
+        assert not [s for s in about if s.startswith("DROP")]
+        assert all("USING 0" in s for s in about)
+
     @pytest.mark.parametrize("refused", ["", "REVOKE SELECT"], ids=["revoked", "revoke-refused"])
     def test_a_dropped_policy_takes_the_rule_roles_read_with_it(self, refused):
         """No password for the runner this time, so the rule role's grants aren't replaced."""
@@ -593,7 +650,7 @@ class TestReconcileKeepsRulesFenced:
                 super().command(stmt)
 
         held = [(tenant_policy_name("dfe", "gone"), "dfe", "gone")]
-        executed = self._reconcile(_HasRuleRole(held=held))
+        executed = self._reconcile(_HasRuleRole(held=held, unreachable=[("dfe", "gone")]))
 
         about = [stmt.split(" ON ")[0] for stmt in executed if "`dfe`.`gone`" in stmt]
         policy = tenant_policy_name("dfe", "gone")
@@ -741,6 +798,30 @@ def test_a_renamed_tenant_setting_waits_for_the_users_pinned_to_the_old_one(run,
         (error,) = errors
         assert "SQL_former" in error
         assert "SQL_current_tenant_id" in error
+
+
+@pytest.mark.parametrize("run", [_full_run, _service_run, _fence_run])
+def test_a_deny_policy_refused_under_a_renamed_setting_is_said(run):
+    class _Refuses(_DiscoveringAdminClient):
+        def command(self, stmt: str) -> None:
+            if "ROW POLICY" in stmt and "`zeek`" in stmt:
+                raise RuntimeError("Code: 497. DB::Exception: refused")
+            super().command(stmt)
+
+    client = _Refuses(
+        setting="SQL_former",
+        pinned=("dfe_org_acme",),
+        held=[(tenant_policy_name("dfe", "main"), "dfe", "main")],
+    )
+
+    if run is _fence_run:
+        with pytest.raises(TenantFenceError, match="SQL_former"):
+            run(client)
+        return
+    *denied, refusal = run(client)
+    assert denied
+    assert all("zeek" in error for error in denied)
+    assert "SQL_former" in refusal
 
 
 class TestReconcileServiceRoles:
@@ -1382,10 +1463,31 @@ class TestFenceTables:
                 super().command(stmt)
 
         client = _Refuses()
-        fence_tables(client, database="dfe")
+        raises = pytest.raises(TenantFenceError) if "zeek" in refused else contextlib.nullcontext()
+        with raises:
+            fence_tables(client, database="dfe")
 
         grants = [stmt for stmt in client.executed if stmt.startswith("GRANT SELECT ON `dfe`")]
         assert grants == [f"GRANT SELECT ON `dfe`.`{t}` TO `dfe_hunt_rule_role`" for t in opened]
+
+    @pytest.mark.parametrize(
+        ("refused", "whole"),
+        [("`dfe`.`zeek` AS", False), ("`dfe`.`main` AS", True), ("GRANT", True)],
+        ids=["its-own-policy", "another-tables-policy", "a-grant"],
+    )
+    def test_only_a_refused_policy_of_a_table_asked_for_raises(self, refused, whole):
+        class _Refuses(_DiscoveringAdminClient):
+            def command(self, stmt: str) -> None:
+                if refused in stmt:
+                    raise RuntimeError("Code: 497. DB::Exception: refused")
+                super().command(stmt)
+
+        client = _Refuses()
+        with contextlib.nullcontext() if whole else pytest.raises(TenantFenceError):
+            fence_tables(client, database="dfe", tables=["zeek"], with_unfenced=True)
+
+        # What ClickHouse does take is applied either way.
+        assert any("ON `dfe`.`hunt_state`" in stmt for stmt in client.executed)
 
     def test_the_conftest_guard_refuses_a_real_driver_client_and_runs_a_stand_in(self):
         """The source deploy route reaches the fence by name with the manager's own client."""
@@ -1400,3 +1502,21 @@ class TestFenceTables:
         stand_in = _DiscoveringAdminClient()
         assert reconciler.fence_tables(stand_in, database="dfe") > 0
         assert stand_in.executed
+
+    @pytest.mark.parametrize(
+        ("table", "ahead", "using"),
+        [
+            ("fresh", True, "_org_id"),
+            ("fresh", False, "USING 0"),
+            # One that is there already is fenced as the table it is.
+            ("zeek", False, "_org_id"),
+        ],
+    )
+    def test_a_table_about_to_be_made_is_fenced_as_it_will_be(self, table, ahead, using):
+        client = _DiscoveringAdminClient()
+
+        fence_tables(client, database="dfe", tables=[table], ahead={table: ahead})
+
+        policies = [stmt for stmt in client.executed if "ROW POLICY" in stmt]
+        assert len(policies) == 2
+        assert all(f"ON `dfe`.`{table}`" in stmt and using in stmt for stmt in policies)

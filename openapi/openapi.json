@@ -9792,7 +9792,7 @@
             }
           },
           "502": {
-            "description": "A backing service refused the deploy: ClickHouse rejected the DDL, or the source rides the bus and the broker did not create its topics (code topics_not_created, naming each topic and the broker's error code)",
+            "description": "A backing service refused the deploy: ClickHouse rejected the DDL, or the source rides the bus and the broker did not create its topics (code topics_not_created, naming each topic and the broker's error code), or ClickHouse did not take the source's access rules (code access_rules_not_applied)",
             "content": {
               "application/problem+json": {
                 "schema": {
