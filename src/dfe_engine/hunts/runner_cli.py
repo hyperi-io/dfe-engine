@@ -27,8 +27,9 @@ Two commands, matching the two ways the runner is driven:
       k8s sends SIGTERM (or a local ctrl-c sends SIGINT). A ClickHouse that is down,
       or does not know the runner's user yet, is waited out at the connect and at
       every tick rather than ending the process (see ``connect``). It publishes
-      ``hunt_schedule`` when it starts and after every spec reload, so the table KEDA
-      scales on follows the hunt config. Add a pod and it competes
+      ``hunt_schedule`` when it starts, after every spec reload and when the schedule
+      mode changes, so the table KEDA scales on follows both. The mode (simple or auto
+      leveller) is read off the deploy repo checkout each tick. Add a pod and it competes
       for claims. Kill one and its lease expires and is reclaimed - the coordination
       is entirely in ClickHouse, so the loop here owns nothing but cadence + signals.
 
@@ -60,7 +61,7 @@ from dfe_engine.hunts.hunt_spec import HuntSpec
 from dfe_engine.hunts.lookups import refuse_tenant_lookups
 from dfe_engine.hunts.org_fence import require_rule_role
 from dfe_engine.hunts.runner import HuntFailures, HuntRunner
-from dfe_engine.hunts.schedule import restore_hash_offsets
+from dfe_engine.hunts.schedule_mode import ScheduleMode, checkout_mode
 from dfe_engine.hunts.schedule_publish import publish_hunt_schedule, spec_sources
 from dfe_engine.hunts.smoothing import PhaseSmoother
 from dfe_engine.hunts.spec_loader import load_specs
@@ -184,40 +185,52 @@ class _SchedulePublisher:
     A runner that cannot publish still runs its hunts, so a refused connection, a
     refused user or a server out of capacity leaves the publish owed and ``retry``
     tries it again on each tick until it gets through. Any other failure ends the
-    process, as it does at the connect.
+    process, as it does at the connect, unless a change of mode asked for the publish.
 
     Args:
         ch: the raw ClickHouse client.
         db: the data database holding the schedule.
-        settings: the engine settings, for the offset fraction and the smoothing flag.
+        settings: the engine settings, for the offset fraction.
+        mode: the schedule mode at start, which says whether learned offsets are kept.
     """
 
-    def __init__(self, ch: Any, db: str, settings: DFESettings) -> None:
+    def __init__(self, ch: Any, db: str, settings: DFESettings, mode: ScheduleMode) -> None:
         self._ch = ch
         self._db = db
         self._settings = settings
+        self._mode = mode
+        self._specs: Mapping[str, HuntSpec] | None = None
         self._owed: Mapping[str, HuntSpec] | None = None
         self._down = False
+        self._fatal = True
 
     def publish(self, specs: Mapping[str, HuntSpec]) -> None:
         """Publish *specs*, replacing any publish still owed."""
-        self._owed = specs
+        self._specs = specs
+        self._owed, self._fatal = specs, True
         self.retry()
+
+    def republish(self, mode: ScheduleMode) -> None:
+        """Publish the last specs under *mode*. Any failure is owed, as the fires come first."""
+        self._mode = mode
+        if self._specs is not None:
+            self._owed, self._fatal = self._specs, False
+            self.retry()
 
     def retry(self) -> None:
         """Publish what is owed, if anything is, leaving it owed while ClickHouse cannot answer."""
         if self._owed is None:
             return
         try:
-            publish_hunt_schedule(self._ch, self._db, self._owed, self._settings)
+            publish_hunt_schedule(self._ch, self._db, self._owed, self._settings, mode=self._mode)
         except Exception as exc:
             reason = unavailable_reason(exc)
-            if reason is None:
+            if reason is None and self._fatal:
                 raise
             if not self._down:
                 logger.warning(
                     "hunt_schedule not published, retrying on each tick",
-                    reason=reason,
+                    reason=reason or "error",
                     error=str(exc),
                 )
             self._down = True
@@ -238,44 +251,55 @@ def materialise() -> None:
     settings = load_settings()
     ch, db = _build_ch(settings)
     specs = load_specs(settings.hunts.hunt_dir, **spec_sources(settings, db, client=ch))
-    live = publish_hunt_schedule(ch, db, specs, settings)
+    mode = checkout_mode(settings.hunts.hunt_dir)()
+    live = publish_hunt_schedule(ch, db, specs, settings, mode=mode)
     typer.echo(f"materialised {live} hunt(s) into {db}.hunt_schedule")
 
 
-def _smoother(
-    ch: Any, db: str, settings: DFESettings, obs: runner_metrics.HuntRunnerMetrics
-) -> PhaseSmoother | None:
-    """The phase smoother when ``hunts.smoothing.enabled``, else None after restoring the hash offsets.
+class _Leveller:
+    """What the runner does about the schedule mode, asked once a tick.
 
-    On, the runner says so at WARN and reports it as a gauge, since it is a beta that
-    moves fire times. Off, any offset a past run learned is rewritten to the hash, so
-    the runner and KEDA agree again, and a failed rewrite is logged rather than fatal.
+    A change is logged, reported as a gauge and published at once: back on the simple
+    schedule, the publish puts every offset the leveller learned back on the hash. The
+    smoother is built once and kept, so a switch off and on does not lose its lease.
+
+    Args:
+        mode: the schedule mode now.
+        smoother: the auto leveller, used only while the mode names it.
+        publisher: publishes ``hunt_schedule``.
+        metrics: the runner's instrument set.
     """
-    smoothing = settings.hunts.smoothing
-    fraction = settings.hunts.phase_spread_fraction
-    obs.smoothing_enabled(smoothing.enabled)
-    if not smoothing.enabled:
-        try:
-            restored = restore_hash_offsets(ch, db, fraction=fraction)
-        except Exception as exc:
-            logger.error("hunt_schedule offsets not restored to the hash", error=str(exc))
-            return None
-        if restored:
-            logger.info("hunt_schedule offsets restored to the hash", hunts=restored)
-        return None
-    logger.warning(
-        "hunt smoothing is on: a beta that drifts rate-hunt offsets to flatten ClickHouse load",
-        cycle_seconds=smoothing.cycle_seconds,
-        window_days=smoothing.window_days,
-    )
-    return PhaseSmoother(
-        ch,
-        db,
-        lock_table=object_names(LOCK_ID, data_database=db)[LOCK_ID],
-        settings=smoothing,
-        fraction=fraction,
-        metrics=obs,
-    )
+
+    def __init__(
+        self,
+        mode: Callable[[], ScheduleMode],
+        smoother: PhaseSmoother,
+        publisher: _SchedulePublisher,
+        metrics: runner_metrics.HuntRunnerMetrics,
+    ) -> None:
+        self._mode = mode
+        self._smoother = smoother
+        self._publisher = publisher
+        self._metrics = metrics
+        self._seen: ScheduleMode | None = None
+
+    def __call__(self) -> PhaseSmoother | None:
+        """The smoother while the auto leveller is chosen, else None."""
+        mode = self._mode()
+        levelling = mode is ScheduleMode.AUTO_LEVEL
+        if mode is not self._seen:
+            self._seen = mode
+            self._metrics.smoothing_enabled(levelling)
+            if levelling:
+                logger.warning(
+                    "hunt auto leveller is on: a beta that moves rate-hunt offsets to flatten "
+                    "ClickHouse load",
+                    mode=mode.value,
+                )
+            else:
+                logger.info("hunts run on the simple schedule", mode=mode.value)
+            self._publisher.republish(mode)
+        return self._smoother if levelling else None
 
 
 @app.command("run")
@@ -327,10 +351,22 @@ def run(
     sources = spec_sources(settings, db, client=ch)
     # Outlives each rebuild below, so a reload does not restart a failing hunt's back-off.
     failures = HuntFailures.from_settings(settings.hunts)
+    mode = checkout_mode(hunt_dir)
+    publisher = _SchedulePublisher(ch, db, settings, mode())
     # Outlives each rebuild too, so a reload does not reset the cycle clock or the lease.
-    smoother = _smoother(ch, db, settings, obs)
-
-    publisher = _SchedulePublisher(ch, db, settings)
+    leveller = _Leveller(
+        mode,
+        PhaseSmoother(
+            ch,
+            db,
+            lock_table=object_names(LOCK_ID, data_database=db)[LOCK_ID],
+            settings=settings.hunts.smoothing,
+            fraction=settings.hunts.phase_spread_fraction,
+            metrics=obs,
+        ),
+        publisher,
+        obs,
+    )
 
     def _build_runner() -> HuntRunner:
         specs = load_specs(hunt_dir, **sources)
@@ -344,7 +380,7 @@ def run(
             metrics=obs,
             failures=failures,
             phase_fraction=settings.hunts.phase_spread_fraction,
-            smoother=smoother,
+            leveller=leveller,
         )
 
     runners = _ReloadingRunner(

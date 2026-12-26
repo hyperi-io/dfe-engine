@@ -402,19 +402,13 @@ class HuntAutodisableSettings(BaseModel):
 
 
 class HuntSmoothingSettings(BaseModel):
-    """The adaptive phase-drift loop that flattens ClickHouse load from rate hunts.
+    """Tuning for the auto leveller, which flattens ClickHouse load from rate hunts.
 
-    Off by default. On, the leading hunt runner learns each hunt's cost from
-    query_log_archive and moves offsets in hunt_schedule, one hunt per cycle.
+    Whether it runs is not a setting: it is chosen while the engine runs
+    (``hunts/schedule_mode.py``). Chosen, the leading hunt runner learns each hunt's cost
+    from query_log_archive and moves offsets in hunt_schedule, one hunt per cycle.
     """
 
-    enabled: bool = Field(
-        default=False,
-        description=(
-            "Drift rate-hunt offsets to flatten ClickHouse load. A beta, off by default, "
-            "and the runner warns at start when it is on. DFE_ENGINE_HUNTS_SMOOTHING_ENABLED."
-        ),
-    )
     cycle_seconds: float = Field(
         default=300.0,
         gt=0,
@@ -736,7 +730,7 @@ class HuntsSettings(BaseModel):
     )
     smoothing: HuntSmoothingSettings = Field(
         default_factory=HuntSmoothingSettings,
-        description="Adaptive phase drift for rate hunts",
+        description="Tuning for the auto leveller, which is chosen at run time",
     )
     autodisable: HuntAutodisableSettings = Field(
         default_factory=HuntAutodisableSettings,
@@ -3058,7 +3052,6 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_CLICKHOUSE_CLOUD_AUTOWAKE": "clickhouse.cloud.autowake",
             "DFE_ENGINE_HUNTS_SAFE_HORIZON": "hunts.safe_horizon",
             "DFE_ENGINE_DETECTION_GUARD_ENABLED": "hunts.detection_guard.enabled",
-            "DFE_ENGINE_HUNTS_SMOOTHING_ENABLED": "hunts.smoothing.enabled",
             "DFE_ENGINE_HUNTS_AUTODISABLE_ENABLED": "hunts.autodisable.enabled",
             "DFE_ENGINE_KAFKA_ENSURE_TOPICS": "kafka.ensure_topics",
             "DFE_ENGINE_KAFKA_BOOTSTRAP_TOPICS": "kafka.bootstrap_topics",

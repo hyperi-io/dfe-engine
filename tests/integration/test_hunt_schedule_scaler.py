@@ -21,14 +21,18 @@ from __future__ import annotations
 
 import threading
 import time
+import uuid
 from pathlib import Path
 
 import clickhouse_connect
+import pytest
+from common.hunt_files import write_hunt, write_rule
 
 from dfe_engine.hunts import runner_cli
 from dfe_engine.hunts.ch_coordinator import ChCoordinator
 from dfe_engine.hunts.hunt_config_registry import HuntConfigRegistry
 from dfe_engine.hunts.hunt_spec import HuntSpec
+from dfe_engine.hunts.runner import HuntRunner
 from dfe_engine.hunts.schedule import (
     due_count,
     phase_offset,
@@ -36,12 +40,13 @@ from dfe_engine.hunts.schedule import (
     read_schedule,
     write_offsets,
 )
+from dfe_engine.hunts.schedule_mode import ScheduleMode
 from dfe_engine.hunts.schedule_publish import StoredHuntSchedule
 from dfe_engine.hunts.spec_loader import load_specs
+from dfe_engine.hunts.worker import HuntWorker
 from dfe_engine.settings import (
     ClickHouseSettings,
     DFESettings,
-    HuntSmoothingSettings,
     HuntsSettings,
 )
 
@@ -129,7 +134,7 @@ def test_a_running_runner_keeps_the_schedule_current_for_keda(ch_client, dfe_db,
     hunt_dir = tmp_path / "hunts"
     hunt_dir.mkdir()
 
-    publisher = runner_cli._SchedulePublisher(ch_client, dfe_db, settings)
+    publisher = runner_cli._SchedulePublisher(ch_client, dfe_db, settings, ScheduleMode.SIMPLE)
 
     def reload() -> None:
         publisher.publish(load_specs(hunt_dir))
@@ -163,16 +168,13 @@ def test_a_running_runner_keeps_the_schedule_current_for_keda(ch_client, dfe_db,
     assert _schedule_rows(ch_client, dfe_db) == rows
 
 
-def test_a_runner_with_smoothing_on_keeps_the_offset_the_smoother_learned(
-    ch_client, dfe_db, tmp_path: Path
-):
+def test_a_runner_with_the_leveller_keeps_the_offset_it_learned(ch_client, dfe_db, tmp_path: Path):
     coord = ChCoordinator(ch_client, database=dfe_db, sleep=lambda _s: None, monotonic=lambda: 0.0)
     coord.ensure_schema()
-    smoothing = HuntsSettings(smoothing=HuntSmoothingSettings(enabled=True))
-    settings = DFESettings(env="test", hunts=smoothing)
+    settings = DFESettings(env="test")
     hunt_dir = tmp_path / "hunts"
     hunt_dir.mkdir()
-    publisher = runner_cli._SchedulePublisher(ch_client, dfe_db, settings)
+    publisher = runner_cli._SchedulePublisher(ch_client, dfe_db, settings, ScheduleMode.AUTO_LEVEL)
     _hunt(hunt_dir, "a", interval="10m")
     publisher.publish(load_specs(hunt_dir))
     learned = phase_offset("a", 600) + 17
@@ -191,19 +193,17 @@ def _clickhouse(dfe_db: str) -> ClickHouseSettings:
     return ClickHouseSettings(data_database=dfe_db, interactive_budget_seconds=30.0)
 
 
-def _engine_registry(ch_client, dfe_db, tmp_path: Path, *, smoothing: bool = False):
+def _engine_registry(
+    ch_client, dfe_db, tmp_path: Path, *, mode: ScheduleMode = ScheduleMode.SIMPLE
+):
     """The engine's hunt registry as the API builds it, publishing into ``dfe_db``."""
-    settings = DFESettings(
-        env="test",
-        clickhouse=_clickhouse(dfe_db),
-        hunts=HuntsSettings(smoothing=HuntSmoothingSettings(enabled=smoothing)),
-    )
+    settings = DFESettings(env="test", clickhouse=_clickhouse(dfe_db))
 
     def publish(hunt_dir: Path) -> None:
         # A publish runs on its own thread and ch_client takes one query at a time.
         # close() waits for it, so the test never queries beside it.
         schedule = StoredHuntSchedule(
-            settings, client=lambda: ch_client, rules_dir=tmp_path / "rules"
+            settings, client=lambda: ch_client, rules_dir=tmp_path / "rules", mode=lambda: mode
         )
         schedule.publish(hunt_dir)
         schedule.close()
@@ -252,7 +252,7 @@ def test_an_engine_hunt_change_keeps_the_offset_the_smoother_learned(
     ch_client, dfe_db, tmp_path: Path
 ):
     ChCoordinator(ch_client, database=dfe_db).ensure_schema()
-    registry = _engine_registry(ch_client, dfe_db, tmp_path, smoothing=True)
+    registry = _engine_registry(ch_client, dfe_db, tmp_path, mode=ScheduleMode.AUTO_LEVEL)
     try:
         registry.save("a", _stored("10m"))
         learned = phase_offset("a", 600) + 17
@@ -322,3 +322,79 @@ def test_a_missing_hunt_directory_does_not_tombstone_the_schedule(
     schedule.close()
 
     assert set(read_schedule(ch_client, dfe_db)) == {"a"}
+
+
+@pytest.mark.parametrize("first", ["a", "b"])
+def test_a_switch_of_schedule_mode_detects_every_row_once(
+    ch_client, hunt_client, dfe_db, tmp_path: Path, first
+):
+    """Rows land before, during and after a switch each way, two runners seeing each
+    switch a minute apart and in opposite orders."""
+    hunt = f"switch_{uuid.uuid4().hex[:8]}"
+    org = f"org-{uuid.uuid4().hex[:8]}"
+    write_rule(tmp_path / "rules", f"{hunt}_rule", "isNotNull(_timestamp)")
+    write_hunt(tmp_path / "hunts", hunt, f"{hunt}_rule", dfe_db, customers=[org])
+    specs = load_specs(tmp_path / "hunts", rules_dir=tmp_path / "rules")
+    hashed = phase_offset(hunt, 60)
+    learned = (hashed + 25) % 48
+    levelling = dict.fromkeys("ab", False)
+    offsets_ran: set[int] = set()
+
+    class _Worker(HuntWorker):
+        def run(self, spec: HuntSpec, scheduled_start: int) -> int:
+            offsets_ran.add(scheduled_start % 60)
+            return super().run(spec, scheduled_start)
+
+    class _Levelling:
+        def maybe_cycle(self, _now: int, _specs: object) -> None:
+            """The offsets are written by the switches below."""
+
+    def _runner(name: str) -> HuntRunner:
+        coord = ChCoordinator(
+            ch_client,
+            database=dfe_db,
+            worker_id=name,
+            sleep=lambda _s: None,
+            monotonic=lambda: 0.0,
+        )
+        coord.ensure_schema()
+        return HuntRunner(
+            coord,
+            _Worker(hunt_client, coord, overlap_seconds=300),
+            specs,
+            leveller=lambda: _Levelling() if levelling[name] else None,  # ty: ignore[invalid-argument-type]  # the runner calls only maybe_cycle
+        )
+
+    runners = [_runner("a"), _runner("b")]
+    publish_schedule(ch_client, dfe_db, specs)
+    second = "b" if first == "a" else "a"
+    start = (int(time.time()) // 60 - 20) * 60
+    switches = {
+        start + 120: (first, True),
+        start + 180: (second, True),
+        start + 360: (second, False),
+        start + 420: (first, False),
+    }
+    rows = 0
+    for now in range(start, start + 600, 10):
+        if now in switches:
+            name, on = switches[now]
+            levelling[name] = on
+            write_offsets(ch_client, dfe_db, {hunt: (60, learned if on else hashed)})
+        ch_client.command(
+            f"INSERT INTO `{dfe_db}`.`main` (_timestamp_load, _timestamp, _org_id) "
+            f"SELECT toDateTime64({now - 1}, 3), toDateTime64({now - 1}, 3), '{org}'"
+        )
+        rows += 1
+        for runner in runners:
+            runner.tick(now)
+    for runner in runners:
+        runner.tick(start + 720)
+
+    detections, matched = ch_client.query(
+        f"SELECT count(), uniqExact(matched_uuid) FROM `{dfe_db}`.detection "
+        "WHERE hunt_name = {h:String}",
+        parameters={"h": hunt},
+    ).result_rows[0]
+    assert (int(detections), int(matched)) == (rows, rows)
+    assert offsets_ran == {hashed, learned}

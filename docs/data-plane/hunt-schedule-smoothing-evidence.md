@@ -26,7 +26,7 @@ The optimiser is handed fleets built to hurt: ten identical hunts stacked on one
 
 Time is driven by a clock the test owns so nothing races a real second.
 
-- With the flag off the table holds exactly the hash offsets and turning the flag off puts them back.
+- On the simple schedule the table holds exactly the hash offsets, and choosing it again puts them back.
 - Materialise keeps a learned offset for an unchanged hunt and drops it when the interval changes.
 - Real hunt fires leave the archive rows the cost model reads, grouped per fire.
 - A cycle moves one of two colliding hunts and leaves a hunt with no cost where it is.
@@ -34,12 +34,12 @@ Time is driven by a clock the test owns so nothing races a real second.
 
 ## Real load
 
-The run was on a shared 3-replica ClickHouse, on 2026-11-16. It had 30 hunts on 300, 900, 1800 and 3600 s intervals, 16 of them heavy GROUP BYs over 20 million rows. Their ids were picked so every hash offset landed in the same 30 s of its interval. The flag stayed off for an hour, then on.
+The run was on a shared 3-replica ClickHouse, on 2026-11-16. It had 30 hunts on 300, 900, 1800 and 3600 s intervals, 16 of them heavy GROUP BYs over 20 million rows. Their ids were picked so every hash offset landed in the same 30 s of its interval. The leveller stayed off for an hour, then on.
 
 The gate is two numbers the leader itself emits, read from the archive and not from the model:
 
-- With the flag off, the busiest 30 s bucket held 12 hunt queries and their summed peak memory reached 8.1 GB.
-- Over the next three hours with the flag on, the summed peak memory per hour fell to 6.5, then 5.0, then 3.3 GB.
+- With the leveller off, the busiest 30 s bucket held 12 hunt queries and their summed peak memory reached 8.1 GB.
+- Over the next three hours with it on, the summed peak memory per hour fell to 6.5, then 5.0, then 3.3 GB.
 - The busiest bucket fell to 9, 7 and 8 queries.
 - The model's own flatness fell from 23.7 to 2.3 over 34 moves, each by its 10% step.
 
@@ -47,7 +47,7 @@ Memory is the one that tracks the model. The overlap count weighs a light hunt t
 
 ## What this does not prove
 
-The size of the benefit at PB/day and the code 241 cliff under a real server memory limit. Those wait for a cycle at scale, and the beta flag is what lets this ship without them.
+The size of the benefit at PB/day and the code 241 cliff under a real server memory limit. Those wait for a cycle at scale, and the beta label is what lets this ship without them.
 
 One move per cycle across the fleet also means settling time grows with fleet size. 30 colliding hunts took about two hours at the 5 minute cycle, so a fleet of hundreds settles over days at the defaults.
 

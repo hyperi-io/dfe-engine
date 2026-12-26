@@ -8,13 +8,31 @@
 
 # Hunt schedule smoothing
 
-Smoothing is a beta in 2.2.3, off by default. Turn it on with `hunts.smoothing.enabled: true` (`DFE_ENGINE_HUNTS_SMOOTHING_ENABLED=true` on the hunt runner), watch `dfe_hunt_smoothing_flatness`, and turn it off again if you don't like what you see: the schedule returns to the hash offsets. It has been tested against a 3-replica ClickHouse with 30 colliding hunts (the numbers are in [how we know it works](hunt-schedule-smoothing-evidence.md)). It has not been proven at PB/day. Tracked in <https://github.com/hyperi-io/dfe-engine/issues/864>.
+Hunts run on the simple schedule unless somebody chooses otherwise: each rate hunt fires at a fixed point inside its interval. The auto leveller, called smoothing below, is a beta that moves those points to spread the load. It has been tested against a 3-replica ClickHouse with 30 colliding hunts (the numbers are in [how we know it works](hunt-schedule-smoothing-evidence.md)). It has not been proven at PB/day. Tracked in <https://github.com/hyperi-io/dfe-engine/issues/864>.
 
-Without the flag the schedule is the fixed offset: each rate hunt fires at an offset hashed from its id, within the first `hunts.phase_spread_fraction` of its interval (default 0.8, see [hunt-runner-scaling.md](hunt-runner-scaling.md#why-keda-and-a-worker-agree)). Every hunt query is tagged with a JSON `log_comment` naming the hunt and its fire, so ClickHouse attributes its cost to the hunt.
+On the simple schedule each rate hunt fires at an offset hashed from its id, within the first `hunts.phase_spread_fraction` of its interval (default 0.8, see [hunt-runner-scaling.md](hunt-runner-scaling.md#why-keda-and-a-worker-agree)). Every hunt query is tagged with a JSON `log_comment` naming the hunt and its fire, so ClickHouse attributes its cost to the hunt.
 
 Rate hunts (`schedule.mode: rate`, the default) fire on fixed intervals. Left alone, the heavy ones stack into ClickHouse CPU and memory peaks. Smoothing learns what each hunt costs and drifts WHEN it fires, never how often, so the sum flattens over time. Anchored hunts and one-off monsters are meant to spike, so the loop leaves them alone.
 
-Still design only, not in the 2.2.3 beta: the ClickHouse `WORKLOAD 'hunts'` backstop and promoting a settled schedule into git. Auto-disable ships in 2.2.3, outside this flag and is described in the [reference](hunt-schedule-smoothing-reference.md#auto-disable).
+Still design only, not in the 2.2.3 beta: the ClickHouse `WORKLOAD 'hunts'` backstop and promoting a settled schedule into git. Auto-disable ships in 2.2.3, works on either schedule and is described in the [reference](hunt-schedule-smoothing-reference.md#auto-disable).
+
+## Choosing the schedule
+
+A platform admin changes it while the engine runs, with no restart, and it moves every org's hunts. Anyone who reads hunts sees the mode, how flat the load is and each hunt's next run.
+
+| Where | How |
+| --- | --- |
+| Console | the **Schedule** button on the Hunts page |
+| API | `GET` and `PUT /api/v1/governance/hunt-schedule`, `{"mode": "simple"}` or `{"mode": "auto_level"}`. `PUT` takes the `ETag` of the `GET` in `If-Match` |
+| CLI | `dfe governance hunt-schedule get`, then `dfe governance hunt-schedule apply --mode auto_level --if-match '*'` |
+
+`--if-match '*'` writes over whatever is stored, so read it first. The CLI doesn't print the `ETag`: use the API where another admin's change has to refuse yours.
+
+The choice is one audited commit to `governance/settings/hunts.yaml` in the deploy repo. In production with `DFE_ENGINE_GITOPS_MODE=team` it goes to a review branch, and nothing changes until that merges. A deployment with no deploy repo stays on the simple schedule.
+
+The hunt runner reads the file from the checkout its hunts come from, so that checkout has to include `governance/settings/`. A runner that can't see the file keeps the simple schedule. So does every reader of a file that can't be read or names no known mode: it logs an error, the `GET` says why in `mode_error` and a `PUT` rewrites the file.
+
+A switch loses no rows and stores no detection twice, though in the interval of the switch a hunt may run once more or once less. A change merged through review while no runner is up takes effect when KEDA next starts one on the old offsets, which publishes the new schedule.
 
 ## The picture
 
@@ -50,7 +68,7 @@ So the loop weights both, and memory is also a hard constraint: no move may push
 
 A move writes one row in `hunt_schedule` and touches nothing a running hunt holds: not its lease, not its watermark, not an operator's run-now. Every window starts at the last watermark, so coverage stays contiguous whatever the move. The cost is one odd window: moved later, the hunt runs one extra short window, moved earlier before its fire it runs one shorter window, moved earlier after its fire one longer window. A hunt mid-run finishes under its lease, and the lease check runs before any claim, so a move never double-runs a fire.
 
-With the flag off, nothing reads the archive, nothing leads, and every offset is the hash. Turning the flag off after a run rewrites `hunt_schedule` back to the hash offsets on the runner's next start.
+On the simple schedule nothing leads and every offset is the hash. Choosing the simple schedule again rewrites `hunt_schedule` back to the hash offsets.
 
 ## Derek's maths geek section
 

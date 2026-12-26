@@ -32,6 +32,7 @@ import pytest
 import scalo._env_compat
 from scalo.cli.error import LoggerError
 from scalo.crypto import CryptoProfile, server_ssl_context
+from scalo.logger import logger
 from typer.testing import CliRunner
 
 from dfe_engine.api import _DfeEngineApp
@@ -42,11 +43,10 @@ from dfe_engine.hunts import schedule
 from dfe_engine.hunts.hunt_spec import HuntSpec
 from dfe_engine.hunts.lookups import LookupDatabaseError
 from dfe_engine.hunts.schedule import phase_offset
+from dfe_engine.hunts.schedule_mode import ScheduleMode, checkout_mode
 from dfe_engine.hunts.schedule_publish import spec_sources
-from dfe_engine.hunts.smoothing import PhaseSmoother
 from dfe_engine.settings import (
     DFESettings,
-    HuntSmoothingSettings,
     HuntsSettings,
     SecretsSettings,
 )
@@ -248,51 +248,162 @@ class _ScheduleClient:
         self.inserted.extend(rows)
 
 
-def _settings(smoothing: bool) -> DFESettings:
-    return DFESettings(
-        env="test", hunts=HuntsSettings(smoothing=HuntSmoothingSettings(enabled=smoothing))
-    )
+def _settings(hunt_dir: str = "") -> DFESettings:
+    return DFESettings(env="test", hunts=HuntsSettings(hunt_dir=hunt_dir))
 
 
-def test_smoothing_off_restores_learned_offsets_to_the_hash_and_wires_no_smoother():
-    learned = ("h", 600, phase_offset("h", 600) + 7)
-    client = _ScheduleClient([learned])
-    metrics = _Metrics()
-
-    assert cli._smoother(client, "dfe", _settings(False), metrics) is None  # ty: ignore[invalid-argument-type]  # stand-ins carrying only the calls this path makes
-    assert client.inserted == [["h", 600, phase_offset("h", 600), 1]]
-    assert metrics.smoothing == [False]
-
-
-def test_smoothing_off_with_a_failing_restore_still_starts_the_runner():
-    class _Broken:
-        def query(self, *_args, **_kwargs):
-            raise ConnectionError("refused")
-
-    assert cli._smoother(_Broken(), "dfe", _settings(False), _Metrics()) is None  # ty: ignore[invalid-argument-type]  # stand-ins carrying only the calls this path makes
-
-
-def test_smoothing_on_wires_a_smoother_and_reports_the_gauge():
-    metrics = _Metrics()
-    smoother = cli._smoother(_ScheduleClient([]), "dfe", _settings(True), metrics)  # ty: ignore[invalid-argument-type]  # stand-ins carrying only the calls this path makes
-    assert isinstance(smoother, PhaseSmoother)
-    assert metrics.smoothing == [True]
+def _checkout(root, mode: str | None) -> str:
+    """A deploy repo checkout storing *mode*, or none, and the hunt directory in it."""
+    hunts = root / "config" / "hunts"
+    hunts.mkdir(parents=True, exist_ok=True)
+    stored = root / "governance" / "settings" / "hunts.yaml"
+    stored.parent.mkdir(parents=True, exist_ok=True)
+    if mode is None:
+        stored.unlink(missing_ok=True)
+    else:
+        stored.write_text(f"schedule_mode: {mode}\n", encoding="utf-8")
+    return str(hunts)
 
 
 @pytest.mark.parametrize(
-    ("smoothing", "written"),
+    ("content", "want"),
     [
-        pytest.param(False, [["h", 600, phase_offset("h", 600), 1]], id="off_resets_to_hash"),
-        pytest.param(True, [], id="on_keeps_learned_and_writes_nothing"),
+        pytest.param(None, ScheduleMode.SIMPLE, id="no_file"),
+        pytest.param("schedule_mode: auto_level\n", ScheduleMode.AUTO_LEVEL, id="chosen"),
+        pytest.param("schedule_mode: simple\n", ScheduleMode.SIMPLE, id="simple"),
+        pytest.param("schedule_mode: sideways\n", ScheduleMode.SIMPLE, id="unknown_value"),
+        pytest.param("- auto_level\n", ScheduleMode.SIMPLE, id="not_a_mapping"),
+        pytest.param("", ScheduleMode.SIMPLE, id="empty_file"),
     ],
 )
-def test_materialise_keeps_a_learned_offset_only_with_smoothing_on(
-    setup_calls, monkeypatch, smoothing, written
+def test_the_runner_reads_the_mode_from_the_checkout_its_hunts_come_from(tmp_path, content, want):
+    hunts = _checkout(tmp_path, None)
+    if content is not None:
+        (tmp_path / "governance" / "settings" / "hunts.yaml").write_text(content, encoding="utf-8")
+
+    assert checkout_mode(hunts)() is want
+
+
+def test_a_bad_mode_file_is_the_simple_schedule_and_is_logged_once_by_name(tmp_path):
+    mode = checkout_mode(_checkout(tmp_path, "auto_level"))
+    stored = tmp_path / "governance" / "settings" / "hunts.yaml"
+    captured: list[str] = []
+    handler = logger.add(captured.append, level="ERROR", format="{message} {extra}")
+    try:
+        assert mode() is ScheduleMode.AUTO_LEVEL
+        stored.write_text("schedule_mode: sideways\n", encoding="utf-8")
+        assert [mode(), mode()] == [ScheduleMode.SIMPLE] * 2
+        stored.write_text("schedule_mode: [", encoding="utf-8")
+        assert mode() is ScheduleMode.SIMPLE
+    finally:
+        logger.remove(handler)
+
+    assert len(captured) == 2
+    assert "governance/settings/hunts.yaml names schedule_mode 'sideways'" in captured[0]
+    assert "governance/settings/hunts.yaml can't be read" in captured[1]
+
+
+@pytest.mark.parametrize("hunt_dir", ["", "/srv/hunts", "/srv/config/rules"])
+def test_a_hunt_directory_outside_a_deploy_repo_is_the_simple_schedule(hunt_dir):
+    assert checkout_mode(hunt_dir)() is ScheduleMode.SIMPLE
+
+
+def test_the_leveller_follows_the_mode_file_and_moves_the_schedule_back(tmp_path, monkeypatch):
+    monkeypatch.setattr(schedule, "ensure_schedule_schema", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(cli, "publish_hunt_schedule", _publish_recorder(published := []))
+    hunts = _checkout(tmp_path, None)
+    mode = checkout_mode(hunts)
+    publisher = cli._SchedulePublisher("ch", "dfe", _settings(hunts), mode())
+    smoother = object()
+    metrics = _Metrics()
+    leveller = cli._Leveller(mode, smoother, publisher, metrics)  # ty: ignore[invalid-argument-type]  # stand-ins carrying only the calls this path makes
+    publisher.publish({})
+
+    assert leveller() is None
+    _checkout(tmp_path, "auto_level")
+    assert leveller() is smoother
+    assert leveller() is smoother
+    _checkout(tmp_path, "simple")
+    assert leveller() is None
+
+    assert metrics.smoothing == [False, True, False]
+    # The build's publish, then one per change the leveller saw.
+    assert published == [
+        ScheduleMode.SIMPLE,
+        ScheduleMode.SIMPLE,
+        ScheduleMode.AUTO_LEVEL,
+        ScheduleMode.SIMPLE,
+    ]
+
+
+def test_a_checkout_that_has_gone_keeps_the_mode_last_read(tmp_path):
+    mode = checkout_mode(_checkout(tmp_path / "checkout", "auto_level"))
+    assert mode() is ScheduleMode.AUTO_LEVEL
+
+    (tmp_path / "checkout").rename(tmp_path / "swapped")
+
+    assert mode() is ScheduleMode.AUTO_LEVEL
+
+
+def test_a_switch_publishes_the_mode_the_leveller_acts_on(monkeypatch):
+    """One read a tick: a second would see the next value and publish another mode."""
+    monkeypatch.setattr(cli, "publish_hunt_schedule", _publish_recorder(published := []))
+    modes = iter([ScheduleMode.SIMPLE, ScheduleMode.AUTO_LEVEL])
+    publisher = cli._SchedulePublisher("ch", "dfe", _settings(), ScheduleMode.AUTO_LEVEL)
+    publisher.publish({})
+    smoother = object()
+    leveller = cli._Leveller(lambda: next(modes), smoother, publisher, _Metrics())  # ty: ignore[invalid-argument-type]  # stand-ins carrying only the calls this path makes
+
+    assert leveller() is None
+    assert leveller() is smoother
+    assert published == [ScheduleMode.AUTO_LEVEL, ScheduleMode.SIMPLE, ScheduleMode.AUTO_LEVEL]
+
+
+def test_a_switch_publish_that_fails_for_any_reason_is_owed_not_fatal(monkeypatch):
+    spec = HuntSpec(hunt_id="h", interval_seconds=600, queries=["SELECT 1"])
+    modes: list[ScheduleMode] = []
+    answers: list[Exception | None] = [None, ValueError("table is read only"), None]
+
+    def _publish(_ch, _db, specs, _settings, *, mode) -> int:
+        modes.append(mode)
+        answer = answers.pop(0)
+        if answer is not None:
+            raise answer
+        return len(specs)
+
+    monkeypatch.setattr(cli, "publish_hunt_schedule", _publish)
+    publisher = cli._SchedulePublisher("ch", "dfe", _settings(), ScheduleMode.SIMPLE)
+    publisher.publish({"h": spec})
+
+    publisher.republish(ScheduleMode.AUTO_LEVEL)
+    publisher.retry()
+
+    assert modes == [ScheduleMode.SIMPLE, ScheduleMode.AUTO_LEVEL, ScheduleMode.AUTO_LEVEL]
+
+
+def _publish_recorder(published: list):
+    def _publish(*_args, mode: ScheduleMode) -> int:
+        published.append(mode)
+        return 0
+
+    return _publish
+
+
+@pytest.mark.parametrize(
+    ("mode", "written"),
+    [
+        pytest.param(None, [["h", 600, phase_offset("h", 600), 1]], id="simple_resets_to_hash"),
+        pytest.param("auto_level", [], id="levelled_keeps_learned_and_writes_nothing"),
+    ],
+)
+def test_materialise_keeps_a_learned_offset_only_with_the_leveller(
+    setup_calls, monkeypatch, tmp_path, mode, written
 ):
     learned = phase_offset("h", 600) + 7
     client = _ScheduleClient([("h", 600, learned)])
     spec = HuntSpec(hunt_id="h", interval_seconds=600, queries=["SELECT 1"])
-    monkeypatch.setattr(cli, "load_settings", lambda: _settings(smoothing))
+    hunts = _checkout(tmp_path, mode)
+    monkeypatch.setattr(cli, "load_settings", lambda: _settings(hunts))
     monkeypatch.setattr(cli, "_build_ch", lambda _settings: (client, "dfe"))
     monkeypatch.setattr(cli, "load_specs", lambda *_args, **_kwargs: {"h": spec})
     monkeypatch.setattr(schedule, "ensure_schedule_schema", lambda *_args, **_kwargs: None)
@@ -309,8 +420,8 @@ def run_events(monkeypatch) -> list[str]:
     events: list[str] = []
 
     class _Runner:
-        def __init__(self, *_args, **_kwargs) -> None:
-            pass
+        def __init__(self, *_args, leveller, **_kwargs) -> None:
+            assert isinstance(leveller, cli._Leveller)
 
         def tick(self, _now: int) -> int:
             events.append("tick")
@@ -322,7 +433,6 @@ def run_events(monkeypatch) -> list[str]:
     monkeypatch.setattr(cli, "init_scalo_logger", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(cli, "load_settings", lambda: settings)
     monkeypatch.setattr(cli.runner_metrics, "create", _Metrics)
-    monkeypatch.setattr(cli, "restore_hash_offsets", lambda *_args, **_kwargs: 0)
     monkeypatch.setattr(cli, "publish_hunt_schedule", lambda *_args, **_kwargs: 0)
     monkeypatch.setattr(cli, "connect_when_available", lambda *_args, **_kwargs: ("ch", "coord"))
     monkeypatch.setattr(cli, "HuntWorker", lambda *_args, **_kwargs: "worker")
@@ -364,23 +474,29 @@ def test_a_reload_check_clickhouse_cannot_answer_fires_nothing_until_it_passes(
     assert run_events == ["tick", "check down", "check", "tick", "check", "tick", "check", "tick"]
 
 
-def test_the_runner_publishes_the_schedule_at_start_and_after_every_reload(run_events, monkeypatch):
-    """Each publish carries the specs the runner is built from, so KEDA follows the hunt config."""
+@pytest.mark.parametrize("stored", ["simple", "auto_level"])
+def test_the_runner_publishes_the_schedule_at_start_and_after_every_reload(
+    run_events, monkeypatch, tmp_path, stored
+):
+    """Each publish carries the runner's specs and the stored mode, so a runner KEDA woke
+    after a merged change publishes the new schedule as it starts."""
     published: list[object] = []
+    hunts = _checkout(tmp_path, stored)
+    monkeypatch.setattr(cli, "load_settings", lambda: _settings(hunts))
     loaded = {"h": HuntSpec(hunt_id="h", interval_seconds=600, queries=["SELECT 1"])}
     monkeypatch.setattr(cli, "load_specs", lambda *_args, **_kwargs: loaded)
     monkeypatch.setattr(cli, "refuse_tenant_lookups", lambda *_args: None)
     monkeypatch.setattr(
         cli,
         "publish_hunt_schedule",
-        lambda _ch, _db, specs, _settings: published.append(specs) or 1,
+        lambda _ch, _db, specs, _settings, *, mode: published.append((specs, mode)) or 1,
     )
 
     result = runner.invoke(cli.app, ["run", "--poll", "0", "--reload-every", "1"])
 
     assert isinstance(result.exception, _Ran)
     # One build at start, then a reload before each of ticks 2, 3 and 4.
-    assert published == [loaded] * 4
+    assert published == [(loaded, ScheduleMode(stored))] * 4
 
 
 def test_a_publish_clickhouse_cannot_answer_is_owed_and_lands_on_a_later_tick(monkeypatch):
@@ -388,7 +504,8 @@ def test_a_publish_clickhouse_cannot_answer_is_owed_and_lands_on_a_later_tick(mo
     attempts: list[Mapping[str, HuntSpec]] = []
     answers: list[Exception | None] = [ConnectionError("connection refused")] * 2 + [None]
 
-    def _publish(_ch, _db, specs, _settings) -> int:
+    def _publish(_ch, _db, specs, _settings, *, mode) -> int:
+        assert mode is ScheduleMode.SIMPLE
         attempts.append(specs)
         answer = answers.pop(0)
         if answer is not None:
@@ -396,7 +513,7 @@ def test_a_publish_clickhouse_cannot_answer_is_owed_and_lands_on_a_later_tick(mo
         return len(specs)
 
     monkeypatch.setattr(cli, "publish_hunt_schedule", _publish)
-    publisher = cli._SchedulePublisher("ch", "dfe", _settings(False))
+    publisher = cli._SchedulePublisher("ch", "dfe", _settings(), ScheduleMode.SIMPLE)
 
     publisher.publish({"h": spec})
     publisher.retry()
@@ -411,14 +528,15 @@ def test_a_newer_publish_replaces_the_one_still_owed(monkeypatch):
     second = {"b": HuntSpec(hunt_id="b", interval_seconds=600, queries=["SELECT 1"])}
     published: list[Mapping[str, HuntSpec]] = []
 
-    def _publish(_ch, _db, specs, _settings) -> int:
+    def _publish(_ch, _db, specs, _settings, *, mode) -> int:
+        assert mode is ScheduleMode.SIMPLE
         published.append(specs)
         if len(published) == 1:
             raise ConnectionError("connection refused")
         return len(specs)
 
     monkeypatch.setattr(cli, "publish_hunt_schedule", _publish)
-    publisher = cli._SchedulePublisher("ch", "dfe", _settings(False))
+    publisher = cli._SchedulePublisher("ch", "dfe", _settings(), ScheduleMode.SIMPLE)
 
     publisher.publish(first)
     publisher.publish(second)
@@ -431,7 +549,7 @@ def test_a_publish_failure_that_is_no_outage_stops_the_runner():
         def query(self, *_args, **_kwargs):
             raise ValueError("not a ClickHouse outage")
 
-    publisher = cli._SchedulePublisher(_Broken(), "dfe", _settings(False))
+    publisher = cli._SchedulePublisher(_Broken(), "dfe", _settings(), ScheduleMode.SIMPLE)
 
     with pytest.raises(ValueError, match="not a ClickHouse outage"):
         publisher.publish({})

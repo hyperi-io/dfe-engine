@@ -677,6 +677,7 @@ class TestProvenance:
             "config.kafka.sasl_username",
             "config.kafka.sasl_password",
             "config.kafka.tls.ca_paths",
+            "config.kafka.tls.trust",
             "config.kafka.sasl_mechanism",
             "config.buffer.spool_dir",
             "config.dlq.enabled",

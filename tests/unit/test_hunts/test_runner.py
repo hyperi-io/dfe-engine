@@ -295,7 +295,8 @@ def test_an_offset_move_keeps_coverage_contiguous_and_never_repeats_a_fire(ticks
     coord.watermarks["h"] = _B - 300  # the previous interval's fire is done
     worker = _FireWorker()
     spec = HuntSpec(hunt_id="h", interval_seconds=600, queries=["SELECT 1"])
-    runner = HuntRunner(coord, worker, {"h": spec}, cap=8, smoother=_Smoother())  # ty: ignore[invalid-argument-type]  # stand-ins carrying only the calls this path makes
+    smoother = _Smoother()
+    runner = HuntRunner(coord, worker, {"h": spec}, cap=8, leveller=lambda: smoother)  # ty: ignore[invalid-argument-type]  # stand-ins carrying only the calls this path makes
     watermark_before: list[int] = []
     for now, offset in ticks:
         if offset is not None:
@@ -340,7 +341,7 @@ def test_the_runner_fires_on_the_learned_offset_only_with_a_smoother_wired(
     from dfe_engine.hunts.hunt_spec import HuntSpec
 
     spec = HuntSpec(hunt_id="h", interval_seconds=600, queries=["SELECT 1"])
-    runner = HuntRunner(coord, _CountingWorker(), {"h": spec}, cap=8, smoother=smoother)  # ty: ignore[invalid-argument-type]  # stand-ins carrying only the calls this path makes
+    runner = HuntRunner(coord, _CountingWorker(), {"h": spec}, cap=8, leveller=lambda: smoother)  # ty: ignore[invalid-argument-type]  # stand-ins carrying only the calls this path makes
     boundary = 600_000
     runner.tick(boundary + 599)
     assert coord.watermarks["h"] == boundary + want_offset
@@ -356,7 +357,7 @@ def test_the_smoother_cycles_once_per_tick_after_the_fires(raises):
     smoother = _Smoother(raises=raises)
     coord = _LearnedCoordinator()
     spec = HuntSpec(hunt_id="h", interval_seconds=600, queries=["SELECT 1"])
-    runner = HuntRunner(coord, _CountingWorker(), {"h": spec}, cap=8, smoother=smoother)  # ty: ignore[invalid-argument-type]  # stand-ins carrying only the calls this path makes
+    runner = HuntRunner(coord, _CountingWorker(), {"h": spec}, cap=8, leveller=lambda: smoother)  # ty: ignore[invalid-argument-type]  # stand-ins carrying only the calls this path makes
     assert runner.tick(600_500) == 1
     assert smoother.cycles == [600_500]
     assert coord.calls.index("release") < len(coord.calls)
