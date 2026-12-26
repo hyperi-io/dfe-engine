@@ -52,11 +52,6 @@ class _RecordingForge:
         self.calls.append({"head": head, "base": base, "title": title, "body": body})
         return PullRequest(number=1, url=self._url, branch=head)
 
-    def find_open_pull_request(self, *, head, base) -> PullRequest | None:
-        if any(call["head"] == head and call["base"] == base for call in self.calls):
-            return PullRequest(number=1, url=self._url, branch=head)
-        return None
-
 
 def _seed_bare(tmp_path):
     """A bare remote seeded with a ``main`` branch (mirrors a real deploy repo)."""

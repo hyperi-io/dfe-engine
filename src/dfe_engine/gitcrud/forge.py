@@ -11,20 +11,22 @@ When a production+team governed write may NOT commit straight to main (see
 gitcrud/routing.py + docs/control-plane/gitops-commit-standard.md section 4), the engine pushes
 a short-lived branch and opens a PR for review. The forge REST call is injectable:
 Forgejo/Gitea, GitHub and GitLab plug in behind one ``ForgeProvider`` protocol,
-selected from settings. REST goes over scalo's ``HttpClient`` (retries +
+selected from settings. REST goes over scalo's HTTP clients (retries +
 raise_for_status baked in) -- never a git CLI, matching the rest of the gitops
 bridge.
 """
 
+import asyncio
 import base64
+import itertools
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, override
+from typing import TYPE_CHECKING, Any, Protocol, override, runtime_checkable
 from urllib.parse import quote, urlsplit
 
 import httpx
-from scalo.http import HttpClient
+from scalo.http import AsyncHttpClient, HttpClient
 from scalo.logger import logger
 
 from dfe_engine.gitops.dulwich_auth import redact_credentials
@@ -45,7 +47,7 @@ class PullRequest:
 
 # GitHub and Forgejo say "pull request already exists", GitLab "open merge request already exists".
 _PR_EXISTS = re.compile(r"(pull|merge) request already exists", re.IGNORECASE)
-# A read waits on the forge, so a lookup is one short attempt and never retried.
+# A read waits on the forge, so this bounds a whole lookup, however many requests it makes.
 _LOOKUP_TIMEOUT_SECONDS = 5.0
 
 
@@ -70,10 +72,15 @@ class ForgeError(RuntimeError):
 
 
 class ForgeProvider(Protocol):
-    """Anything that can open a review PR for a pushed branch and find it again."""
+    """Anything that can open a review PR for a pushed branch."""
 
     def open_pull_request(self, *, head: str, base: str, title: str, body: str) -> PullRequest:
         """Open a review PR from *head* into *base*."""
+
+
+@runtime_checkable
+class ReviewFinder(Protocol):
+    """A forge that can also find the review PR a branch has open."""
 
     def find_open_pull_request(self, *, head: str, base: str) -> PullRequest | None:
         """The open review PR from *head* into *base*, None where there is none."""
@@ -142,7 +149,7 @@ def _infer_provider(host: str) -> str:
 
 
 class _RestForge:
-    """Shared REST plumbing: one POST, wrap failures as ForgeError."""
+    """Shared REST plumbing: the calls, their failures and the links they answer."""
 
     provider = "rest"
 
@@ -170,6 +177,32 @@ class _RestForge:
         raise NotImplementedError
 
     def find_open_pull_request(self, *, head: str, base: str) -> PullRequest | None:
+        """The open review PR from *head* into *base*, None where there is none.
+
+        Raises:
+            ForgeError: The forge refused, or did not answer inside the lookup's time.
+        """
+        # A loop of its own: closing it doesn't wait for a name lookup still running.
+        loop = asyncio.new_event_loop()
+        try:
+            return loop.run_until_complete(
+                asyncio.wait_for(self._lookup(head, base), _LOOKUP_TIMEOUT_SECONDS)
+            )
+        except TimeoutError as exc:
+            raise ForgeError(f"{self.provider} PR lookup timed out") from exc
+        finally:
+            loop.close()
+
+    async def _lookup(self, head: str, base: str) -> PullRequest | None:
+        async with AsyncHttpClient(
+            timeout=_LOOKUP_TIMEOUT_SECONDS,
+            connect_timeout=_LOOKUP_TIMEOUT_SECONDS,
+            retries=0,
+            **self._tls.http_kwargs(self._base),
+        ) as client:
+            return await self._find(client, head, base)
+
+    async def _find(self, client: AsyncHttpClient, head: str, base: str) -> PullRequest | None:
         """Each provider maps this to its own lookup by source and target branch."""
         raise NotImplementedError
 
@@ -177,35 +210,61 @@ class _RestForge:
         client = self._client or HttpClient(timeout=15.0, **self._tls.http_kwargs(self._base))
         return self._send(client, lambda: client.post(url, json=json, headers=headers))
 
-    def _get(self, url: str, *, headers: dict[str, str], params: dict | None = None) -> Any:
-        client = self._client or HttpClient(
-            timeout=_LOOKUP_TIMEOUT_SECONDS, retries=0, **self._tls.http_kwargs(self._base)
-        )
-        return self._send(client, lambda: client.get(url, params=params, headers=headers))
+    async def _get(
+        self,
+        client: AsyncHttpClient,
+        url: str,
+        *,
+        headers: dict[str, str],
+        params: dict | None = None,
+    ) -> Any:
+        try:
+            resp = await client.get(url, params=params, headers=headers)
+        except httpx.HTTPError as exc:
+            raise self._failed(exc) from exc
+        return self._parsed(resp)
 
     def _send(self, client: HttpClient, call: Callable[[], httpx.Response]) -> Any:
         try:
             resp = call()
-        except httpx.HTTPStatusError as exc:
-            # Forgejo's 401 body quotes the credential it was sent.
-            text = (
-                exc.response.text.replace(self._token, "[redacted]")
-                if self._token
-                else exc.response.text
-            )
-            raise ForgeError(
-                f"{self.provider} PR failed: {exc.response.status_code} {text}",
-                status=exc.response.status_code,
-            ) from exc
         except httpx.HTTPError as exc:
-            raise ForgeError(f"{self.provider} PR request error: {exc}") from exc
+            raise self._failed(exc) from exc
         finally:
             if self._client is None:
                 client.close()
+        return self._parsed(resp)
+
+    def _parsed(self, resp: httpx.Response) -> Any:
         try:
             return resp.json()
         except ValueError as exc:  # non-JSON body
             raise ForgeError(f"{self.provider} PR returned non-JSON body") from exc
+
+    def _failed(self, exc: httpx.HTTPError) -> ForgeError:
+        """*exc* as a ForgeError whose text holds no credential."""
+        if not isinstance(exc, httpx.HTTPStatusError):
+            # A transport error's text can quote the URL whole.
+            return ForgeError(f"{self.provider} PR request error: {type(exc).__name__}")
+        status = exc.response.status_code
+        # The body says why, and Forgejo's 401 quotes the credential it was sent.
+        text = exc.response.text
+        sent = exc.request.headers.get("authorization", "").partition(" ")[2]
+        for secret in filter(None, (self._token, sent)):
+            text = text.replace(secret, "[redacted]")
+        return ForgeError(
+            f"{self.provider} PR failed: {status} {redact_credentials(text)}", status=status
+        )
+
+    def _link(self, url: object) -> str:
+        """*url* where it is a plain web link holding no credential, else empty."""
+        if not isinstance(url, str) or (self._token and self._token in url):
+            return ""
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            return ""
+        plain = parts.scheme in ("http", "https") and "@" not in parts.netloc
+        return url if plain and not (parts.query or parts.fragment) else ""
 
 
 class ForgejoForge(_RestForge):
@@ -221,22 +280,25 @@ class ForgejoForge(_RestForge):
         return {"Authorization": f"token {self._token}"} if self._token else {}
 
     @override
-    def find_open_pull_request(self, *, head: str, base: str) -> PullRequest | None:
-        # The lookup by branch pair answers the oldest request for it, closed ones included.
-        found = self._get(
-            f"{self._base}/api/v1/repos/{self._owner}/{self._repo}/pulls",
-            headers=self._auth(),
-            params={"state": "open", "sort": "recentupdate", "limit": 50},
-        )
-        for pr in found:
-            source, target = pr["head"], pr["base"]
-            # A fork may name its branch the same.
-            if (source["ref"], target["ref"], source["repo_id"]) == (head, base, target["repo_id"]):
-                return PullRequest(
-                    number=int(pr.get("number", 0)),
-                    url=str(pr.get("html_url") or ""),
-                    branch=head,
-                )
+    async def _find(self, client: AsyncHttpClient, head: str, base: str) -> PullRequest | None:
+        # The list takes no branch filter, and the lookup by branch pair answers the oldest
+        # request for it, closed ones included, so the open list is read a page at a time.
+        url = f"{self._base}/api/v1/repos/{self._owner}/{self._repo}/pulls"
+        for page in itertools.count(1):
+            params = {"state": "open", "sort": "recentupdate", "limit": 50, "page": page}
+            found = await self._get(client, url, headers=self._auth(), params=params)
+            if not found:
+                break
+            for pr in found:
+                source, target = pr["head"], pr["base"]
+                # A fork may name its branch the same.
+                named = (source["ref"], target["ref"], source["repo_id"])
+                if named == (head, base, target["repo_id"]):
+                    return PullRequest(
+                        number=int(pr.get("number", 0)),
+                        url=self._link(pr.get("html_url")),
+                        branch=head,
+                    )
         return None
 
     @override
@@ -248,7 +310,7 @@ class ForgejoForge(_RestForge):
         )
         return PullRequest(
             number=int(data.get("number", 0)),
-            url=str(data.get("html_url") or data.get("url") or ""),
+            url=self._link(data.get("html_url") or data.get("url")),
             branch=head,
         )
 
@@ -265,8 +327,9 @@ class GitHubForge(_RestForge):
         return headers
 
     @override
-    def find_open_pull_request(self, *, head: str, base: str) -> PullRequest | None:
-        found = self._get(
+    async def _find(self, client: AsyncHttpClient, head: str, base: str) -> PullRequest | None:
+        found = await self._get(
+            client,
             f"{self._base}/repos/{self._owner}/{self._repo}/pulls",
             headers=self._headers(),
             params={"state": "open", "head": f"{self._owner}:{head}", "base": base},
@@ -275,7 +338,7 @@ class GitHubForge(_RestForge):
             return None
         return PullRequest(
             number=int(found[0].get("number", 0)),
-            url=str(found[0].get("html_url") or ""),
+            url=self._link(found[0].get("html_url")),
             branch=head,
         )
 
@@ -289,9 +352,14 @@ class GitHubForge(_RestForge):
         )
         return PullRequest(
             number=int(data.get("number", 0)),
-            url=str(data.get("html_url") or ""),
+            url=self._link(data.get("html_url")),
             branch=head,
         )
+
+
+def _not_forked(merge_requests: list[dict]) -> list[dict]:
+    """Those opened from this project's own branch, which a fork may name the same."""
+    return [mr for mr in merge_requests if mr["source_project_id"] == mr["target_project_id"]]
 
 
 class GitLabForge(_RestForge):
@@ -307,19 +375,20 @@ class GitLabForge(_RestForge):
         return {"PRIVATE-TOKEN": self._token} if self._token else {}
 
     @override
-    def find_open_pull_request(self, *, head: str, base: str) -> PullRequest | None:
-        found = self._get(
-            self._merge_requests(),
-            headers=self._auth(),
-            params={"state": "opened", "source_branch": head, "target_branch": base},
-        )
-        # A fork may name its branch the same.
-        found = [mr for mr in found if mr["source_project_id"] == mr["target_project_id"]]
-        if not found:
+    async def _find(self, client: AsyncHttpClient, head: str, base: str) -> PullRequest | None:
+        url, headers = self._merge_requests(), self._auth()
+        asked = {"state": "opened", "source_branch": head, "target_branch": base}
+        found = await self._get(client, url, headers=headers, params=asked)
+        own = _not_forked(found)
+        if found and not own:
+            # Forks filled the page, so ask for this project's alone by the id they name.
+            asked["source_project_id"] = found[0]["target_project_id"]
+            own = _not_forked(await self._get(client, url, headers=headers, params=asked))
+        if not own:
             return None
         return PullRequest(
-            number=int(found[0].get("iid", 0)),
-            url=str(found[0].get("web_url") or ""),
+            number=int(own[0].get("iid", 0)),
+            url=self._link(own[0].get("web_url")),
             branch=head,
         )
 
@@ -337,7 +406,7 @@ class GitLabForge(_RestForge):
         )
         return PullRequest(
             number=int(data.get("iid", 0)),
-            url=str(data.get("web_url") or ""),
+            url=self._link(data.get("web_url")),
             branch=head,
         )
 
