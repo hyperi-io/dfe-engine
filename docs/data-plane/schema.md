@@ -691,8 +691,8 @@ The engine registers it on every team as the Observe source `all_sources`, timed
 
 Sigma rules use standard field names (`SourceIP`, `CommandLine`, `EventID`). A
 source declares a `sigma` entry in its `views`, and the engine generates a view
-that aliases its columns to those names, resolved by
-`src/dfe_engine/sigma/source_mapper.py` from the source's field map. The view and
+that aliases its columns to those names, built by
+`src/dfe_engine/fieldmap/remap_view.py` from the source's field map. The view and
 its YAML are in [source-detections.md](source-detections.md), and the mapping
 layer in [field-mapping.md](field-mapping.md).
 

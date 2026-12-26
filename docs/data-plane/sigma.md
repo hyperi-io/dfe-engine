@@ -248,22 +248,20 @@ The conversion is the [pysigma-backend-clickhouse](https://pypi.org/project/pysi
 
 Plain string equality is case-sensitive, where Sigma matches case-insensitively (`OriginalFileName: CertUtil.exe` misses `certutil.exe`). A JSON-derived view column with no `type` reads as `Nullable(String)`, so `|contains`, `|startswith`, equality and lists work whatever type each row sent, and a missing field is still NULL. Numbers in an equality or a list are compared as quoted text, which suits that column. A `|gt` or `|lt` needs a numeric `type` such as `UInt32`: the view reads it with `toUInt32OrNull`, so a row whose value is not a number reads NULL and matches nothing. Any other declared type reads through `accurateCastOrNull`, with the same NULL for a value that does not convert.
 
-## Source-views - Sigma-aligned columns
+## Source views - Sigma-aligned columns
 
 A Sigma rule references fields (`Image`, `EventID`) that may not be real columns.
-A `SigmaViewDefinition` (`views.py`, one per source) declares each Sigma field as
-either a real column OR a path inside the source's `_json` payload, and generates
-a `CREATE OR REPLACE VIEW {source}_sigma` that extracts JSON-derived columns with
-the `assumeNotNull(_json).path` idiom (as text or a declared type). Identifiers + types
-are validated (`_safe_ident` / `_safe_type` / parens-balance) so a definition
-cannot inject into the DDL.
+A source's `sigma` entry in `views` is the view definition: its `custom_mappings`
+sit over the Sigma field maps, and each field reads a column or a path inside
+`_json`. The deploy creates `{source}_sigma`, as for any naming standard, and
+[field-mapping.md](field-mapping.md) has the rules.
 
-A source that lists `sigma` in its `views` has its columns resolved by the [field mapping layer](field-mapping.md) instead. dfe-schemas ships that layer's default Sigma map, `registries/field-maps/sigma/_default.yaml`. It maps the Sigma names of Windows, macOS, Zeek and Kubernetes events to ECS columns, taken from pySigma's ECS pipelines. A field with an ECS target that depends on the rule's logsource (`CommandLine`, `User`, `OriginalFileName`) isn't in it and needs a source map.
+dfe-schemas ships a default Sigma map, `registries/field-maps/sigma/_default.yaml`. It maps the Sigma names of Windows, macOS, Zeek and Kubernetes events to ECS columns, from the pySigma ECS pipelines. A field with an ECS column that depends on the rule's logsource (`CommandLine`, `User`, `OriginalFileName`) has no default there, so a source maps it.
 
 ## API + RBAC
 
 The `/api/v1/sigma` router exposes provider CRUD + sync, catalogue browse/edit/
-adopt, selection, view-definition CRUD + generate, and propagate + bindings.
+adopt, selection, field mappings, and propagate + bindings.
 Reads need `sigma:read`, mutations `sigma:write`, and the URL/path-accepting
 provider register/update/delete need `sigma:admin` (admin-only via the `*`
 wildcard - the SSRF/path-reach surface). See [the permission taxonomy](../control-plane/rbac-roles.md#23-permission-taxonomy).

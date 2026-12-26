@@ -1,5 +1,6 @@
 """Tests for auth router -- login, me, permissions, 401/403."""
 
+import gc
 import secrets
 from pathlib import Path
 
@@ -932,12 +933,18 @@ class TestRolesFollowTheBoundAccount:
             "roles: " + "[" * depth + "]" * depth + "\n", encoding="utf-8"
         )
 
-        first = client.get("/api/v1/auth/me", headers=viewer_headers)
-        second = client.get("/api/v1/auth/me", headers=viewer_headers)
-        login = client.post(
-            "/api/v1/auth/login",
-            json={"username": "operator", "password": "test-operator-pw"},
-        )
+        # A finalizer run at the bottom of that parse has no stack left, and pytest fails the test for it.
+        gc.collect()
+        gc.disable()
+        try:
+            first = client.get("/api/v1/auth/me", headers=viewer_headers)
+            second = client.get("/api/v1/auth/me", headers=viewer_headers)
+            login = client.post(
+                "/api/v1/auth/login",
+                json={"username": "operator", "password": "test-operator-pw"},
+            )
+        finally:
+            gc.enable()
 
         assert first.status_code == 200, first.text
         assert "data_viewer" in first.json()["roles"]

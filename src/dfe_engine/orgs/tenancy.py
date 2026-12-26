@@ -18,7 +18,7 @@ All of it is compiled from a :class:`Tenancy` read once per compile, so the apps
 never disagree about which org a tenant id is.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from scalo.logger import logger
@@ -82,6 +82,24 @@ class Tenancy:
             credentials=tuple(registry.ingest_credentials.list()),
             home=home,
             token_listeners=closed,
+        )
+
+    def without_org(self, name: str) -> Tenancy:
+        """This, as it will be once org *name* is disabled or deleted."""
+        return replace(self, orgs=tuple(org for org in self.orgs if org.name != name))
+
+    def narrowed(self, credential: IngestCredential) -> Tenancy:
+        """This, with the credential of *credential*'s id on none of the listeners it drops."""
+        return replace(
+            self,
+            credentials=tuple(
+                held.model_copy(
+                    update={"listeners": [x for x in held.listeners if x in credential.listeners]}
+                )
+                if held.name == credential.name
+                else held
+                for held in self.credentials
+            ),
         )
 
     def default_tenant_id(self) -> str:

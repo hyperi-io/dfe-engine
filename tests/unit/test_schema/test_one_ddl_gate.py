@@ -22,12 +22,14 @@ import pytest
 from dfe_schemas.clickhouse import Platform
 from dfe_schemas.render import ddl_violations
 
+from dfe_engine.fieldmap.remap_view import build_source_view_ddl
 from dfe_engine.schema.plan import build_plan
 from dfe_engine.schema.schema_ddl import DDLConfig, DDLGenerator
 from dfe_engine.schema.schema_loader import SchemaLoader
 from dfe_engine.settings import APISettings, DFESettings
 from dfe_engine.source.engine_registry import EngineRegistry
 from dfe_engine.source.type_registry import TypeRegistry
+from tests.support.present import present
 
 PLATFORMS = list(Platform)
 
@@ -76,7 +78,9 @@ def test_every_alter_and_view_form_a_deploy_runs_carries_no_on_cluster():
     cfg = DDLConfig(db="dfe")
     statements = [
         gen.generate_alter_add_column("probe", columns[0], cfg),
-        gen.generate_view("probe", {"event.code": "_org_id"}, "ecs", cfg),
+        present(
+            build_source_view_ddl("ecs", "probe", {"event.code": "_org_id"}, ["_org_id"], db="dfe")
+        ),
     ]
     for column in columns:
         statements.extend(gen.generate_alter_add_indexes("probe", column, cfg))

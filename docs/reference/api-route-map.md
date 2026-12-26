@@ -6,17 +6,17 @@ One row per operation in the app's spec, which holds every operation a deploymen
 
 ## Summary
 
-The 344 operations, by what happens to each:
+The 337 operations, by what happens to each:
 
 | Status | Operations | Meaning |
 | --- | ---: | --- |
 | moved | 88 | A new path, method or both |
 | merged into | 10 | Folded into the operation **New** names |
 | unchanged | 47 | Same method and path |
-| frozen | 57 | Kept as it is |
-| decide | 142 | Not placed yet: see its question |
+| frozen | 51 | Kept as it is |
+| decide | 141 | Not placed yet: see its question |
 | removed | 0 | Gone, with nothing in its place |
-| total | 344 | - |
+| total | 337 | - |
 
 ## Questions
 
@@ -35,11 +35,11 @@ The 26 open questions, with the operations each holds:
 | [services-overlap](#services-overlap) | 6 |
 | [alert-destinations](#alert-destinations) | 5 |
 | [derived-schemas](#derived-schemas) | 5 |
-| [fieldmap-defaults](#fieldmap-defaults) | 4 |
 | [helm-vars](#helm-vars) | 4 |
 | [overlays](#overlays) | 4 |
 | [accounts-me](#accounts-me) | 3 |
 | [clickhouse-cloud](#clickhouse-cloud) | 3 |
+| [fieldmap-defaults](#fieldmap-defaults) | 3 |
 | [gitops-classes](#gitops-classes) | 3 |
 | [samples](#samples) | 3 |
 | [client-config](#client-config) | 2 |
@@ -560,7 +560,7 @@ Inert for 2.2.1. The routes mount only when `sigma.enabled` is on, and the CLI b
 <details>
 <summary>Frozen operations under sigma</summary>
 
-The 30 frozen operations keep their paths:
+The 24 frozen operations keep their paths:
 
 | Operation | Operation id | CLI | Consumers |
 | --- | --- | --- | ---: |
@@ -588,12 +588,6 @@ The 30 frozen operations keep their paths:
 | `POST /sigma/providers/{name}/sync` | `sigma.providers.sync` | `dfe sigma providers sync` | 0 |
 | `GET /sigma/selected` | `sigma.selected.list` | `dfe sigma selected list` | 0 |
 | `GET /sigma/syncs/{task_id}` | `sigma.syncs.get` | `dfe sigma syncs get` | 0 |
-| `GET /sigma/views` | `sigma.views.list` | `dfe sigma views list` | 0 |
-| `POST /sigma/views` | `sigma.views.create` | `dfe sigma views create` | 0 |
-| `GET /sigma/views/{source_name}` | `sigma.views.get` | `dfe sigma views get` | 0 |
-| `POST /sigma/views/{source_name}` | `sigma.views.post` | `dfe sigma views post` | 0 |
-| `PUT /sigma/views/{source_name}` | `sigma.views.apply` | `dfe sigma views apply` | 0 |
-| `DELETE /sigma/views/{source_name}` | `sigma.views.delete` | `dfe sigma views delete` | 0 |
 
 </details>
 
@@ -812,19 +806,6 @@ The 5 operations this question holds:
 | `PUT /schemas/definitions/derived/{schema_path}` | ui 1 |
 | `DELETE /schemas/definitions/derived/{schema_path}` | ui 1 |
 
-### fieldmap-defaults
-
-Default field maps belong to no source: an `ingest/field-maps/{field_map}` collection, or another root.
-
-The 4 operations this question holds:
-
-| Operation | Consumers |
-| --- | --- |
-| `GET /field-maps` | ui 2, infra 1 |
-| `POST /field-maps` | ui 2, infra 1 |
-| `POST /field-maps/seed` | ui 2 |
-| `GET /field-maps/{standard}` | ui 2 |
-
 ### helm-vars
 
 Generic overlay-var CRUD: under `governance/settings`, under `deployment`, or retired once apps and backing services cover it.
@@ -874,6 +855,18 @@ The 3 operations this question holds:
 | `GET /system/clickhouse-cloud` | ui 3 |
 | `POST /system/clickhouse-cloud/start` | ui 2 |
 | `POST /system/clickhouse-cloud/stop` | ui 2 |
+
+### fieldmap-defaults
+
+Default field maps belong to no source: an `ingest/field-maps/{field_map}` collection, or another root.
+
+The 3 operations this question holds:
+
+| Operation | Consumers |
+| --- | --- |
+| `GET /field-maps` | ui 2, infra 1 |
+| `POST /field-maps` | ui 2, infra 1 |
+| `GET /field-maps/{standard}` | ui 2 |
 
 ### gitops-classes
 

@@ -45,7 +45,6 @@ from .providers import ProviderConfig, ProviderKind, SigmaProvider, SigmaRuleDoc
 RULES_CLASS = "sigma_rules"
 SELECTIONS_CLASS = "sigma_selections"
 PROVIDERS_CLASS = "sigma_providers"
-VIEWS_CLASS = "sigma_views"  # one CRUD source-view definition per source (see sigma/views.py)
 _SELECTION_DOC = "selected"  # single list doc holding the curated selection
 
 
@@ -56,7 +55,6 @@ def sigma_registry() -> ResourceClassRegistry:
             ResourceClass(RULES_CLASS, "sigma/rules", rbac_prefix="sigma"),
             ResourceClass(SELECTIONS_CLASS, "sigma/selections", rbac_prefix="sigma"),
             ResourceClass(PROVIDERS_CLASS, "sigma/providers", rbac_prefix="sigma"),
-            ResourceClass(VIEWS_CLASS, "sigma/views", rbac_prefix="sigma"),
         ]
     )
 

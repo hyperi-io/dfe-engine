@@ -39,7 +39,7 @@ def unsafe_ident_reason(name: str) -> str | None:
     r"""Why *name* is unsafe in a DDL identifier position, or None when safe.
 
     THE one charset rule for operator-suppliable identifiers, shared by every
-    DDL sink (the view mappings here, ``fieldmap.remap_view``): empty, any of
+    DDL sink (the names here, ``fieldmap.remap_view``): empty, any of
     the control chars ``\` ; ( ) ' " \\``, or whitespace is rejected - each
     would splice raw SQL past backtick quoting or an unquoted position. Each
     sink raises its own exception type from this reason.
@@ -92,24 +92,6 @@ def _ident(name: str, *, what: str = "index name") -> str:
 def _qualified(db: str, name: str, *, what: str) -> str:
     """A ``db.object`` reference with both halves quoted."""
     return f"{quote_ident(db, what='database')}.{quote_ident(name, what=what)}"
-
-
-def _safe_view_ident(name: str, *, what: str) -> str:
-    """Validate a mapping identifier for the backtick-quoted view positions.
-
-    A source's inline ``custom_mappings`` are settable by a source_write user,
-    so a backtick (quote breakout), whitespace, or a DDL control char here
-    would splice raw SQL into the CREATE VIEW executed against ClickHouse.
-    Applies :func:`unsafe_ident_reason` (the rule shared with
-    ``fieldmap.remap_view._safe_ident``) - defence in depth at the sink,
-    whatever the caller validated.
-    """
-    if not name:
-        raise DDLGenerationError(f"empty {what} in view mapping")
-    reason = unsafe_ident_reason(name)
-    if reason is not None:
-        raise DDLGenerationError(f"unsafe {what} in view mapping: {name!r} ({reason})")
-    return name
 
 
 @dataclass
@@ -342,59 +324,6 @@ class DDLGenerator:
         """
         qualified = _qualified((config or DDLConfig()).db, table_name, what="table name")
         return [f"ALTER TABLE {qualified} ADD {idx};\n" for idx in self._index_defs(column)]
-
-    # -- Standard Views ---------------------------------------------
-
-    def generate_view(
-        self,
-        table_name: str,
-        mappings: dict[str, str],
-        suffix: str,
-        config: DDLConfig | None = None,
-    ) -> str:
-        """Generate CREATE OR REPLACE VIEW with field aliases.
-
-        View name: ``{table_name}_{suffix}``
-        (e.g. ``windows_audit_sigma``, ``windows_audit_ecs``).
-
-        Args:
-            table_name: Base table name.
-            mappings: standard_field -> column_name mapping.
-            suffix: View name suffix (e.g. "sigma", "ecs", "cim").
-            config: DDL configuration.
-
-        Returns:
-            CREATE VIEW DDL string.
-        """
-        cfg = config or DDLConfig()
-        view_name = f"{table_name}_{suffix}"
-
-        aliases = []
-        for standard_field, column_name in sorted(mappings.items()):
-            safe_col = _safe_view_ident(column_name, what="column name")
-            safe_field = _safe_view_ident(standard_field, what="standard field")
-            aliases.append(f"    `{safe_col}` AS `{safe_field}`")
-
-        if aliases:
-            select_parts = ",\n".join(aliases) + ",\n    *"
-        else:
-            select_parts = "    *"
-
-        return (
-            f"CREATE OR REPLACE VIEW {_qualified(cfg.db, view_name, what='view name')} AS\n"
-            f"SELECT\n"
-            f"{select_parts}\n"
-            f"FROM {_qualified(cfg.db, table_name, what='table name')};\n"
-        )
-
-    def generate_sigma_view(
-        self,
-        table_name: str,
-        mappings: dict[str, str],
-        config: DDLConfig | None = None,
-    ) -> str:
-        """Generate Sigma view (convenience wrapper for generate_view)."""
-        return self.generate_view(table_name, mappings, "sigma", config)
 
     # -- Internal: header comment ------------------------------------
 

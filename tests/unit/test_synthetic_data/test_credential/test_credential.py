@@ -11,10 +11,16 @@
 from pathlib import Path
 
 import pytest
+from scalo.secrets import SecretsError
 
 from dfe_engine.orgs.home import PLAIN_FILE
 from dfe_engine.orgs.ingest_credentials import SYNTHETIC_DATA_CREDENTIAL, IngestCredential
-from dfe_engine.orgs.ingest_tokens import credential_secret_path, store_token
+from dfe_engine.orgs.ingest_tokens import (
+    BEARER_SECRET_PREFIX,
+    credential_secret_path,
+    store_token,
+    sync_bearer_tokens,
+)
 from dfe_engine.orgs.registry import OrgRegistry
 from dfe_engine.secrets import DfeSecrets
 from dfe_engine.synthetic_data.credential import stream_credential
@@ -130,6 +136,27 @@ class TestStreamCredential:
         path.parent.mkdir(parents=True)
         path.write_text(case["doc"], encoding="utf-8")
         assert stream_credential(registry=registry, secrets=secrets) is None
+
+    def test_another_orgs_credential_stays_while_its_token_cannot_be_taken_off(
+        self, registry: OrgRegistry, secrets: DfeSecrets, monkeypatch: pytest.MonkeyPatch
+    ):
+        _name_primary(registry=registry)
+        stored = make_ingest_credential(name=SYNTHETIC_DATA_CREDENTIAL, org="beta", token_id="old")
+        _hold(credential=stored, registry=registry, secrets=secrets, token="old-token")
+        registry.on_revoke(lambda change: sync_bearer_tokens(registry, secrets, change=change))
+        write = secrets.put
+
+        def refuse_bearer(path: str, value: str) -> None:
+            if path.startswith(BEARER_SECRET_PREFIX):
+                raise SecretsError("the secrets backend refused the write")
+            write(path, value)
+
+        monkeypatch.setattr(secrets, "put", refuse_bearer)
+
+        result = stream_credential(registry=registry, secrets=secrets)
+
+        held = present(registry.ingest_credentials.get(SYNTHETIC_DATA_CREDENTIAL))
+        assert (result, held.org) == (None, "beta")
 
     def test_secrets_backend_refuses(self, registry: OrgRegistry, tmp_path: Path):
         _name_primary(registry=registry)

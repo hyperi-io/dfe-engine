@@ -1,7 +1,7 @@
 """DFE Field Mapping Layer -- standard-to-DFE column mappings.
 
-Supports Sigma, ECS, CIM, and custom standards. Each standard has
-a default field map plus optional source-specific overrides.
+A standard is data: any name with a map under the shipped or the operator's
+field-map directory. Each has a default map plus optional source overrides.
 
 Storage model:
     - YAML directory is the Single Source of Truth (SSoT)
@@ -20,7 +20,6 @@ Usage:
 
 from dfe_engine.fieldmap.models import (
     DEFAULT_MAP_NAME,
-    KNOWN_STANDARDS,
     FieldMap,
 )
 from dfe_engine.fieldmap.registry import (
@@ -32,13 +31,11 @@ from dfe_engine.fieldmap.registry import (
 from dfe_engine.fieldmap.resolver import (
     resolve_field_map,
 )
-from dfe_engine.fieldmap.view_generator import ViewGenerator
 
 __all__ = [
     # Models
     "DEFAULT_MAP_NAME",
     "FieldMap",
-    "KNOWN_STANDARDS",
     # Registry
     "FieldMapError",
     "FieldMapNotFoundError",
@@ -46,6 +43,4 @@ __all__ = [
     "FieldMapValidationError",
     # Resolver
     "resolve_field_map",
-    # View generation
-    "ViewGenerator",
 ]
