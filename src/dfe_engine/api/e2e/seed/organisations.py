@@ -12,12 +12,11 @@ Each org write moves the hunts naming the org first, through the same calls the 
 routes make, so a seeded org is never one its hunts read under stale tenant ids.
 """
 
-from __future__ import annotations
-
 from dfe_engine.api.e2e.seed.base import Seed
 from dfe_engine.api.e2e.seed.sources import SEED_ACTOR
 from dfe_engine.api.v1.orgs import refuse_held_tenant_ids, store_hunt_tenant_ids
 from dfe_engine.orgs.ingest_credentials import BEARER_LISTENERS
+from dfe_engine.orgs.role_groups import clear_earlier_org
 
 _DEFAULT_ORGANISATION_NAME = "organisation"
 _SEARCHABLE_COUNT = 50
@@ -66,8 +65,12 @@ class Organisations(Seed):
         ingest listener is opened again.
         """
         home_name = self._org_registry.home_name()
-        for credential in self._org_registry.ingest_credentials.list():
-            self._org_registry.ingest_credentials.delete(credential.name)
+        credentials = self._org_registry.ingest_credentials
+        for credential in credentials.list():
+            # The token comes off the receiver before its record goes, as on an org delete.
+            with self._org_registry.bearer_lock:
+                self._org_registry.revoke_org(credential.org)
+                credentials.delete(credential.name)
         self._org_registry.token_listeners.release(BEARER_LISTENERS, actor=SEED_ACTOR)
         for org in self._org_registry.list():
             if org.name == home_name:
@@ -83,6 +86,12 @@ class Organisations(Seed):
         refuse_held_tenant_ids(self._hunt_registry, name, org_ids)
         store_hunt_tenant_ids(self._hunt_registry, name, org_ids, SEED_ACTOR)
         if existing is None:
+            clear_earlier_org(
+                actor=SEED_ACTOR,
+                group_store=self._group_store,
+                key_store=self._api_key_store,
+                org=name,
+            )
             self._org_registry.create(name, org_ids=org_ids, display_name=display_name)
             return True
         self._org_registry.update(

@@ -4211,7 +4211,7 @@
           "API Keys"
         ],
         "summary": "Create Api Key",
-        "description": "Create a new API key. Returns the full key exactly once.\n\n422 ``unknown_org`` when ``org`` names no registered org, ``org_role_only`` when a key bound to an org other than yours names a group outside that org's admin and viewer roles.",
+        "description": "Create a new API key. Returns the full key exactly once.\n\n422 ``unknown_group`` when a group is neither a stored group's name nor its provider id, ``unknown_org`` when ``org`` names no registered org, ``org_role_only`` when a key bound to an org other than yours names a group outside that org's admin and viewer roles.",
         "operationId": "auth.api-keys.create",
         "parameters": [
           {
@@ -6266,7 +6266,7 @@
           "Organisations"
         ],
         "summary": "Create Org",
-        "description": "Create a new customer organisation (admin only).\n\nIf the Search integration is enabled, the lifecycle manager handles\nteam creation as part of org provisioning.  Failure is non-fatal.\n\nA hunt already naming the org, such as one whose org was deleted, has the new\norg's tenant ids stored first. A production+team posture routes that hunt\nchange to review, and the ``X-DFE-Review-Required`` header says so.",
+        "description": "Create a new customer organisation (admin only).\n\nIf the Search integration is enabled, the lifecycle manager handles\nteam creation as part of org provisioning.  Failure is non-fatal.\n\nA hunt already naming the org, such as one whose org was deleted, has the new\norg's tenant ids stored first. A production+team posture routes that hunt\nchange to review, and the ``X-DFE-Review-Required`` header says so.\n\nThe admin and viewer groups a deleted org of this name left are removed first, with\nthe API keys bound to the name or naming only those groups, and the groups come off\nevery other key. The create answers 503, creating nothing, when that cannot be done,\nand 409 for a name differing only in case from a stored group's.",
         "operationId": "orgs.create",
         "requestBody": {
           "required": true,
@@ -6744,7 +6744,7 @@
           "Organisations"
         ],
         "summary": "Update Org",
-        "description": "Update an organisation (admin only).\n\nThe org's tenant ids are stored afresh in every hunt naming it before the org is\nwritten, which also repairs a hunt holding stale ones. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says\nso. An org's name is its identity, so it cannot be changed here.\n\nA disable first closes the listeners its ingest credentials list, and answers 503,\nchanging nothing, when the closed list cannot record them. A listener another write\nadds after that check is confirmed last, so a 503 or 409 there says the org's hunts\nwere already changed.",
+        "description": "Update an organisation (admin only).\n\nThe org's tenant ids are stored afresh in every hunt naming it before the org is\nwritten, which also repairs a hunt holding stale ones. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says\nso. An org's name is its identity, so it cannot be changed here.\n\nA disable first closes the listeners its ingest credentials list, and answers 503,\nchanging nothing, when the closed list cannot record them. A listener another write\nadds after that check is confirmed last, so a 503 or 409 there says the org's hunts\nwere already changed.\n\nA disable takes the org's tokens off the receiver before it writes the org, and\nanswers 503 with the org still enabled when that fails.",
         "operationId": "orgs.apply",
         "parameters": [
           {
@@ -6857,7 +6857,7 @@
           "Organisations"
         ],
         "summary": "Delete Org",
-        "description": "Delete an organisation (admin only), and the ingest credentials it owns.\n\nEvery hunt naming the org loses its stored tenant ids first and keeps the name,\nso it fails as ``unknown_customers`` and holds its watermark until it is edited,\nrather than reading the rows the org left behind. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says so.\n\nYour org cannot be deleted, nor can an org another org's ingest credential binds\nor a fetched source names: each answers 409. The listeners its ingest credentials\nlist are closed first, and the delete answers 503, changing nothing, when the closed\nlist cannot record them. A listener another write adds after that check is confirmed\nlast, so a 503 there says what was already changed.",
+        "description": "Delete an organisation (admin only), and the ingest credentials it owns.\n\nEvery hunt naming the org loses its stored tenant ids first and keeps the name,\nso it fails as ``unknown_customers`` and holds its watermark until it is edited,\nrather than reading the rows the org left behind. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says so.\n\nA file of the org's admin or viewer group that does not load answers 503, changing\nnothing.\n\nYour org cannot be deleted, nor can an org another org's ingest credential binds\nor a fetched source names: each answers 409. The listeners its ingest credentials\nlist are closed first, and the delete answers 503, changing nothing, when the closed\nlist cannot record them. A listener another write adds after that check is confirmed\nlast, so a 503 there says what was already changed.\n\nThe org's tokens come off the receiver before anything is deleted, and a delete that\ncannot do that answers 503 with the org kept. Send it again to finish.\n\nIts API keys are revoked, and its admin and viewer groups come off every other key.\nA key that named no other group is revoked too.\n\nThe org's admin and viewer groups go last. When they cannot be removed the delete\nanswers 500, saying the org is gone and the groups are left.",
         "operationId": "orgs.delete",
         "parameters": [
           {
@@ -7211,7 +7211,7 @@
           "Ingest credentials"
         ],
         "summary": "Apply Ingest Credential",
-        "description": "Create an ingest credential and mint its token, or change what it binds.\n\n``If-None-Match: *`` creates it and answers 201 with the token, once.\n``If-Match: <etag>`` updates its orgs, default org and listeners and keeps its\ntoken, and answers 503, changing nothing, when it drops a listener the closed\nlist cannot record. Once the edit is stored it answers 200, and ``apps_sync_error``\nsays so where the bearer secrets were not rewritten. A credential id is unique across every org, so creating one another org\nholds answers 409 ``credential_id_taken``, as does the engine's own\n``dfe-engine-synthetic-data``. A binding the receiver could not\nhold answers 422 ``invalid_binding`` with a field error for each problem. A write\nanother one got to first answers 412 where its precondition no longer holds, else\n409 ``conflict``, and changes nothing.",
+        "description": "Create an ingest credential and mint its token, or change what it binds.\n\n``If-None-Match: *`` creates it and answers 201 with the token, once.\n``If-Match: <etag>`` updates its orgs, default org and listeners and keeps its\ntoken, and answers 503, changing nothing, when it drops a listener the closed\nlist cannot record or the token cannot be taken off. Once the edit is stored it\nanswers 200, and ``apps_sync_error`` says so where the bearer secrets were not\nrewritten. A credential id is unique across every org, so creating one another org\nholds answers 409 ``credential_id_taken``, as does the engine's own\n``dfe-engine-synthetic-data``. A binding the receiver could not\nhold answers 422 ``invalid_binding`` with a field error for each problem. A write\nanother one got to first answers 412 where its precondition no longer holds, else\n409 ``conflict``, and changes nothing.",
         "operationId": "orgs.ingest-credentials.apply",
         "parameters": [
           {
