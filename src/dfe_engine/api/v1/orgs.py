@@ -99,6 +99,7 @@ from dfe_engine.orgs.registry import (
     OrgBoundError,
     OrgChangedError,
     OrgExistsError,
+    OrgIdsMovedError,
     OrgRegistry,
     refuse_bound_delete,
 )
@@ -323,6 +324,7 @@ def _create_hunts_first(
     other = colliding_org(body.name, body.org_ids, registry.list())
     if other is not None:
         raise _collision(name=body.name, org_ids=body.org_ids, other=other)
+    registry.require_explained_ids(body.name, body.org_ids or [])
     if (twin := org_group_twin(group_store=stores.groups, org=body.name)) is not None:
         raise ProblemError(
             409,
@@ -524,6 +526,39 @@ async def update_org(
     )
 
 
+def _write_org(
+    registry: OrgRegistry,
+    existing: Org,
+    tenant_ids: list[str],
+    held: frozenset[IngestListener],
+    fields: dict[str, Any],
+) -> tuple[Org, Org]:
+    """Write *fields* over the org, returning it as read for the write and as written.
+
+    What was saved under a dropped id goes, marked ahead of the write so a stop between keeps
+    it. The write goes through only while the ids it read stand, so one another engine added
+    meanwhile is read and marked too.
+
+    Raises:
+        OrgChangedError: The org went, or moved under a disable.
+    """
+    if not fields:
+        return existing, existing
+    if "org_ids" not in fields:
+        return existing, registry.update(existing.name, held=held, **fields)
+    while True:
+        read = registry.get(existing.name)
+        if read is None:
+            raise OrgChangedError(f"Org '{existing.name}' changed")
+        dropped = sorted(set(org_tenant_ids(read)) - set(tenant_ids))
+        marking = registry.deletes.marking(read.name, dropped) if dropped else nullcontext()
+        try:
+            with marking:
+                return read, registry.update(read.name, held=held, read_ids=read.org_ids, **fields)
+        except OrgIdsMovedError:
+            continue
+
+
 def _update_org(
     registry: OrgRegistry, hunts: Any, name: str, body: UpdateOrgRequest, actor: str
 ) -> tuple[Org, WriteOutcome | None]:
@@ -552,6 +587,7 @@ def _update_org(
         other = colliding_org(name, body.org_ids, registry.list())
         if other is not None:
             raise _collision(name=name, org_ids=body.org_ids, other=other)
+        registry.require_explained_ids(name, body.org_ids)
 
     # Apply field updates
     update_fields: dict[str, object] = {}
@@ -574,12 +610,8 @@ def _update_org(
     if body.enabled is False:
         registry.revoke_org(name)
     outcome = store_hunt_tenant_ids(hunts, name, tenant_ids, actor)
-    # What was saved under a dropped id goes, marked ahead of the write so a stop between keeps it.
-    dropped = sorted(set(org_tenant_ids(existing)) - set(tenant_ids))
-    marking = registry.deletes.marking(name, dropped) if dropped else nullcontext()
     try:
-        with marking:
-            org = registry.update(name, held=held, **update_fields) if update_fields else existing
+        before, org = _write_org(registry, existing, tenant_ids, held, update_fields)
     except OrgChangedError as exc:
         raise _org_moved(name, told=f"{_NOT_DISABLED} {_DISABLE_AGAIN}") from exc
     except (SecretsError, RecordNotChangedError) as exc:
@@ -595,9 +627,9 @@ def _update_org(
         raise _collision(name=name, org_ids=body.org_ids or [], other=other) from exc
     # An org ID change moves which rows the org's users read, so every change is on record.
     changes = {
-        field: {"after": value, "before": getattr(existing, field)}
+        field: {"after": value, "before": getattr(before, field)}
         for field, value in update_fields.items()
-        if getattr(existing, field) != value
+        if getattr(before, field) != value
     }
     if changes:
         audit_org_change(admin_id=actor, change="updated", details=changes, org_name=name)

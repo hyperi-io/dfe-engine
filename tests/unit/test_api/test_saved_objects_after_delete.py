@@ -22,6 +22,8 @@ from dfe_engine.orgs.ingest_credentials import RecordNotChangedError
 from dfe_engine.repository.clearer import SavedObjects
 from dfe_engine.repository.store import RepositoryStore
 from dfe_engine.settings import DFESettings, SeedOrg
+from tests.support.accounts import session_token
+from tests.support.org_groups import seed_org_group
 from tests.support.reauth import create_app_without_reauth
 
 ORGS = "/api/v1/orgs"
@@ -420,7 +422,7 @@ def test_a_password_that_stays_keeps_the_delete_marked(
 
 
 @pytest.mark.usefixtures("orgs")
-def test_junk_beside_the_marks_stops_nothing(app, client, admin_headers, server):
+def test_junk_beside_the_marks_does_not_stop_a_delete_finishing(app, client, admin_headers, server):
     server.down = True
     assert client.delete(f"{ORGS}/acme", headers=admin_headers).status_code == 204
     marks = app.state.org_registry._dir / ".deleting"
@@ -433,6 +435,10 @@ def test_junk_beside_the_marks_stops_nothing(app, client, admin_headers, server)
 
     assert _saved(server) == set(KEPT)
     assert not _marked(app)
+    # One named like a record is a mark that can't be read, so no org takes a new id past it.
+    assert _create(client, admin_headers, "gamma").status_code == 503
+    (marks / "Bad").unlink()
+    (marks / "Folder").rmdir()
     assert _create(client, admin_headers, "gamma").status_code == 201
 
 
@@ -493,9 +499,9 @@ def test_no_create_clears_on_the_event_loop(app, client, admin_headers, server, 
     assert on_loop == []
 
 
-@pytest.mark.parametrize("what", ["acme", "carol"])
+@pytest.mark.parametrize(("what", "another"), [("acme", 503), ("carol", 201)])
 def test_a_mark_that_cannot_be_read_holds_the_name_its_file_has(
-    what, app, client, admin_headers, server
+    what, another, app, client, admin_headers, server
 ):
     if what == "acme":
         assert _create(client, admin_headers, "acme").status_code == 201
@@ -514,4 +520,74 @@ def test_a_mark_that_cannot_be_read_holds_the_name_its_file_has(
     refused = make(what)
 
     assert (refused.status_code, refused.json()["code"]) == (503, "service_unavailable")
-    assert make("gamma").status_code == 201
+    # A new org takes an id the unread mark may have noted, and a new account takes none.
+    assert make("gamma").status_code == another
+
+
+def test_no_org_takes_a_new_tenant_id_while_a_mark_cannot_be_read(
+    app, client, admin_headers, server
+):
+    assert _create(client, admin_headers, "acme", "t-acme").status_code == 201
+    assert _create(client, admin_headers, "beta").status_code == 201
+    server.down = True
+    assert client.delete(f"{ORGS}/acme", headers=admin_headers).status_code == 204
+    mark = app.state.org_registry._dir / ".deleting" / "acme"
+    noted = mark.read_bytes()
+    mark.write_bytes(b"\xff\xfe")
+    server.down = False
+
+    def widen():
+        body = {"org_ids": ["beta", "t-acme"]}
+        return client.put(f"{ORGS}/beta", json=body, headers=admin_headers)
+
+    refused = [_create(client, admin_headers, "gamma", "t-acme"), widen()]
+    renamed = client.put(f"{ORGS}/beta", json={"display_name": "B"}, headers=admin_headers)
+
+    assert [r.status_code for r in refused] == [503, 503], [r.text for r in refused]
+    assert "repository table" in refused[0].json()["detail"]
+    assert renamed.status_code == 200, renamed.text
+    assert app.state.org_registry.get("gamma") is None
+
+    mark.write_bytes(noted)
+    assert widen().status_code == 200
+
+
+@pytest.mark.parametrize("damage", ["\nenabled: [", "\nenabled: sometimes"])
+def test_an_account_whose_file_does_not_load_can_be_deleted(
+    damage, app, client, admin_headers, server
+):
+    assert _account(client, admin_headers, "carol").status_code == 201
+    store = app.state.account_store
+    store.create("corp-sub-9", "")
+    store.update("corp-sub-9", linked_to="carol", external=True)
+    path = store._dir / "carol.yaml"
+    text = path.read_text(encoding="utf-8").replace("enabled: true", "enabled_was: true")
+    path.write_text(text + damage, encoding="utf-8")
+    _save(server, [("user", "carol")])
+
+    resp = client.delete(f"{ACCOUNTS}/carol", headers=admin_headers)
+
+    assert resp.status_code == 204, resp.text
+    assert not path.exists()
+    assert store.get("corp-sub-9") is None
+    assert "carol" not in app.state.group_store.get("dfe-viewers").members
+    _reconcile(app)
+    assert ("user", "carol") not in _saved(server)
+
+
+def test_only_a_caller_reaching_every_org_deletes_a_damaged_account(
+    app, client, admin_headers, api_settings, server
+):
+    assert _create(client, admin_headers, "acme").status_code == 201
+    store = app.state.account_store
+    store.create("acme-admin", PASSWORD)
+    seed_org_group(
+        app=app, members=["acme-admin"], name="acme-ops", roles=["admin"], scope="org:acme"
+    )
+    token = session_token(app, api_settings, {"sub": "acme-admin", "org_id": "default"})
+    (store._dir / "carol.yaml").write_text("enabled: [", encoding="utf-8")
+
+    resp = client.delete(f"{ACCOUNTS}/carol", headers={"Authorization": f"Bearer {token}"})
+
+    assert resp.status_code == 404, resp.text
+    assert (store._dir / "carol.yaml").exists()

@@ -14,6 +14,7 @@ import pytest
 
 from dfe_engine.auth.api_keys import APIKeyStore
 from dfe_engine.auth.groups import GroupStore
+from dfe_engine.delete_marks import SavedObjectsLeftError
 from dfe_engine.orgs import seed as seed_module
 from dfe_engine.orgs.bound_records import OrgStores
 from dfe_engine.orgs.credential_lock import CredentialLockError
@@ -41,8 +42,12 @@ def groups(tmp_path):
 
 @pytest.mark.parametrize(
     "refusal",
-    [OrgExistsError("made by another engine"), CredentialLockError("held elsewhere")],
-    ids=["made since the look", "the lock is held"],
+    [
+        OrgExistsError("made by another engine"),
+        CredentialLockError("held elsewhere"),
+        SavedObjectsLeftError("a deleted org"),
+    ],
+    ids=["made since the look", "the lock is held", "a mark can't be read"],
 )
 def test_one_seed_refused_at_the_write_leaves_the_rest(
     groups, keys, registry, monkeypatch, refusal

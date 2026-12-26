@@ -48,9 +48,14 @@ from scalo.logger import logger
 from dfe_engine.auth.protected_accounts import resolve_floor
 from dfe_engine.auth.store_names import case_twin, store_key
 from dfe_engine.delete_marks import ClearSaved, DeleteMarks, clear_saved_scopes
-from dfe_engine.file_lock import still_linked
+from dfe_engine.file_lock import still_named
 from dfe_engine.names import VALID_NAME, InvalidNameError
-from dfe_engine.yaml_utils import yaml_dump, yaml_dump_string, yaml_load_cached
+from dfe_engine.yaml_utils import (
+    yaml_dump,
+    yaml_dump_string,
+    yaml_load_cached,
+    yaml_load_string,
+)
 
 BCRYPT_ROUNDS = 12
 """The bcrypt cost every stored password hash is made at."""
@@ -399,7 +404,7 @@ class AccountStore:
             try:
                 with open(path, encoding="utf-8") as f:
                     fcntl.flock(f, fcntl.LOCK_SH)
-                    if still_linked(f.fileno()) and not _holds_account(path):
+                    if still_named(f.fileno(), path) and not _holds_account(path):
                         return True
             except FileNotFoundError, NotADirectoryError:
                 continue
@@ -946,7 +951,8 @@ _UPDATABLE_FIELDS = (
 
 type _Stamp = tuple[int, int, int, int]
 
-_SUBJECT_LINE = re.compile(r"""^subject:[ \t]*['"]?([^'"\r\n]+?)['"]?[ \t]*$""", re.MULTILINE)
+# The ``subject:`` entry with any lines it runs onto.
+_SUBJECT_ENTRY = re.compile(r"^subject:[ \t]*(.*(?:\r?\n[ \t]+.*)*)", re.MULTILINE)
 
 _SETTLED_NS = 2_000_000_000
 """How old a file's last change must be before its stamp is trusted, since two changes in one clock tick share a stamp."""
@@ -983,12 +989,29 @@ def _holds_account(path: Path) -> bool:
 
 
 def _subjects_left_in(path: Path) -> builtins.list[str]:
-    """The sign-in subject in an account file that doesn't load, where a line still has it."""
+    """The sign-in subject in an account file that is no valid account, where it still has one."""
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        data = yaml_load_cached(path)
     except OSError:
         return []
-    return _SUBJECT_LINE.findall(text)
+    except Exception:  # read the entry from the text
+        data = None
+    subject = data.get("subject") if isinstance(data, dict) else _subject_in_text(path)
+    return [subject] if isinstance(subject, str) and subject else []
+
+
+def _subject_in_text(path: Path) -> str:
+    """The ``subject:`` entry of a file that doesn't parse, else empty."""
+    try:
+        found = _SUBJECT_ENTRY.search(path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return ""
+    if found is None:
+        return ""
+    try:
+        return yaml_load_string(found[0])["subject"]
+    except Exception:  # the entry itself is broken, so its first line as written
+        return found[1].partition("\n")[0].strip().strip("\"'")
 
 
 def _email_left_in(path: Path) -> str:
@@ -1007,7 +1030,7 @@ def _locked(path: Path, mode: Literal["a", "r"] = "a") -> Generator[TextIO]:
         with open(path, mode, encoding="utf-8", newline="\n") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             # The file may have been deleted or replaced while this waited for the lock.
-            if still_linked(f.fileno()):
+            if still_named(f.fileno(), path):
                 yield f
                 return
 

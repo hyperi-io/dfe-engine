@@ -89,6 +89,10 @@ _LOAD_ERRORS = (OSError, RecursionError, TypeError, ValueError, YAMLError)
 _WRITTEN_FIELDS = frozenset(Org.model_fields) - {"name"}
 
 
+class OrgIdsMovedError(OrgChangedError):
+    """The org's tenant ids changed between the caller's read and the write."""
+
+
 class OrgRegistry:
     """YAML-backed store for customer organisations.
 
@@ -293,6 +297,17 @@ class OrgRegistry:
         if other is not None:
             raise ValueError(collision_refusal(name=name, org_ids=org_ids, other=other)[0])
 
+    def require_explained_ids(self, name: str, org_ids: builtins.list[str]) -> None:
+        """Raise ``SavedObjectsLeftError`` where a mark can't be read and *name* takes a new id.
+
+        A tenant id its record doesn't hold may be one the unread mark noted, with a deleted
+        org's saved objects still under it.
+        """
+        org = self.get(name)
+        held = set(org_tenant_ids(org)) if org is not None else set()
+        if set(org_ids or [name]) - held:
+            self.deletes.require_readable()
+
     def create(
         self,
         name: str,
@@ -325,6 +340,7 @@ class OrgRegistry:
             if UNASSIGNED_ORG_ID in (name, *(org_ids or [])):
                 raise ValueError(UNASSIGNED_REFUSAL)
             self._require_free_ids(name, org_ids or [])
+            self.require_explained_ids(name, org_ids or [])
 
             now = _now()
             org = Org(
@@ -420,7 +436,12 @@ class OrgRegistry:
             raise UnreadableOrgError(sorted(names))
 
     def update(
-        self, name: str, *, held: frozenset[IngestListener] = frozenset(), **fields: object
+        self,
+        name: str,
+        *,
+        held: frozenset[IngestListener] = frozenset(),
+        read_ids: builtins.list[str] | None = None,
+        **fields: object,
     ) -> Org:
         """Update mutable fields on an existing org.
 
@@ -429,6 +450,7 @@ class OrgRegistry:
         Args:
             name: Org to update.
             held: For a disable, the listeners the caller has confirmed closed.
+            read_ids: The ``org_ids`` the caller read, to write only while they are unchanged.
             **fields: Fields to update.
 
         Returns:
@@ -473,9 +495,14 @@ class OrgRegistry:
             self._require_unmoved(name, before)
         disabling = fields.get("enabled") is False
         with self.bearer_lock:
+            if read_ids is not None:
+                stored = self.get(name)
+                if stored is None or stored.org_ids != read_ids:
+                    raise OrgIdsMovedError(f"Org '{name}' changed")
             if isinstance(new_org_ids, list):
                 # Again under the lock, or another engine's write gives one id to two orgs.
                 self._require_free_ids(name, new_org_ids)
+                self.require_explained_ids(name, new_org_ids)
             if disabling:
                 self.revoke_org(name)
                 try:

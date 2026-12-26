@@ -39,6 +39,7 @@ source away again. Like the reconcile, neither ever fails the source write.
 import asyncio
 import contextlib
 import functools
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal, NamedTuple, NoReturn
@@ -1386,22 +1387,20 @@ def held_source_orgs(request: Request, user: AuthContext) -> set[str] | None:
     return {org.name for org in held_orgs(request, user, action)}
 
 
-def source_is_readable(fetcher_org: str | None, has_fetcher: bool, held: set[str] | None) -> bool:
+def source_is_readable(fetcher_orgs: Collection[str], held: set[str] | None) -> bool:
     """Whether a source is readable by a caller held to ``held`` (None reads every org).
 
-    A source definition is shared by every org, so only a fetcher source, which is
-    bound to one org, belongs to an org. One naming none belongs to no org, so only a
-    caller reading every org reads it.
+    A source definition is shared by every org, so only a fetcher source, which is bound to
+    an org, belongs to one. Its reads return every version, so the caller holds the org of
+    each version's fetcher. A fetcher naming none belongs to no org (an empty name), so only
+    a caller reading every org reads it.
     """
-    if held is None or not has_fetcher:
-        return True
-    return (fetcher_org is not None) and (fetcher_org in held)
+    return held is None or held.issuperset(fetcher_orgs)
 
 
 def source_model_is_readable(source: Source, held: set[str] | None) -> bool:
     """:func:`source_is_readable` for a stored source."""
-    fetcher = source.fetcher
-    return source_is_readable(fetcher.org if fetcher else None, fetcher is not None, held)
+    return source_is_readable(source.fetcher_orgs(), held)
 
 
 def readable_by_caller(
@@ -1418,11 +1417,7 @@ def readable_by_caller(
         The rows the caller may list, in their order.
     """
     held = held_source_orgs(request, user)
-    return [
-        row
-        for row in rows
-        if source_is_readable(row.get("fetcher_org"), bool(row.get("has_fetcher")), held)
-    ]
+    return [row for row in rows if source_is_readable(row.get("fetcher_orgs") or (), held)]
 
 
 def require_source_readable(

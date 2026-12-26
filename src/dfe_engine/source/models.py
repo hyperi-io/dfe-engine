@@ -2207,6 +2207,11 @@ class Source(BaseModel):
         """Deployed version fetcher config (legacy accessor)."""
         return self.version().fetcher
 
+    def fetcher_orgs(self) -> set[str]:
+        """Return each version's fetcher org. A fetcher naming none is an empty name."""
+        fetchers = [version.fetcher for version in self.versions.values()]
+        return {fetcher.org or "" for fetcher in fetchers if fetcher is not None}
+
     @property
     def external(self) -> SourceExternal | None:
         """Deployed version's external origin, where the customer's pipeline writes the landing topic."""

@@ -9,12 +9,16 @@
 """What every ``flock`` taken on a file that can be removed has to check."""
 
 import os
+from pathlib import Path
 
 
-def still_linked(fd: int) -> bool:
-    """Whether the file open as *fd* still has a name, so a lock taken on it guards something.
+def still_named(fd: int, path: Path) -> bool:
+    """Whether *path* still names the file open as *fd*, so a lock taken on it guards something.
 
-    A file removed or replaced while its opener waited for the lock has none, and the lock is
-    taken again on the file the path names now.
+    A file removed, moved or replaced while its opener waited for the lock is no longer the one
+    the path names, and the lock is taken again on that one.
     """
-    return os.fstat(fd).st_nlink > 0
+    try:
+        return os.path.samestat(os.fstat(fd), os.stat(path))
+    except FileNotFoundError, NotADirectoryError:
+        return False

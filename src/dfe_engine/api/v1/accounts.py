@@ -72,7 +72,9 @@ from dfe_engine.auth.accounts import (
     BCRYPT_MAX_PASSWORD_BYTES,
     Account,
     AccountExistsError,
+    AccountFileError,
     AccountStore,
+    LinkedIdentity,
     delete_link_records,
     matches_digest,
     refuse_unhashable_password,
@@ -633,6 +635,27 @@ def _require_reachable(*, action: str, request: Request, user: Any, username: st
     if not (reaches_org(action=action, org=account.org, request=request, user=user)):
         raise ProblemError(404, f"Account '{username}' not found", code="not_found")
     return account
+
+
+def _deletable(*, request: Request, user: Any, username: str) -> Account:
+    """:func:`_require_reachable` for a delete, which an account whose file doesn't load passes too.
+
+    Nothing in such a file can be trusted, so it stands in as a bare account of no org, which
+    only a caller acting across every org reaches.
+    """
+    action = scopes_dict["account_write"]
+    try:
+        return _require_reachable(action=action, request=request, user=user, username=username)
+    except AccountFileError:
+        if not reaches_org(action=action, org="", request=request, user=user):
+            raise ProblemError(404, f"Account '{username}' not found", code="not_found") from None
+    # Found from their side, so no later account of the name takes its sign-ins.
+    identities = [
+        LinkedIdentity(key=row.username, provider=row.source_provider, subject=row.subject)
+        for row in request.app.state.account_store.scan(skip_unreadable=True)
+        if row.linked_to == username
+    ]
+    return Account(username=username, password_hash="", identities=identities)
 
 
 def _usable_org_admin(
@@ -1553,9 +1576,7 @@ async def delete_account(
 
     store: AccountStore = request.app.state.account_store
     group_store = request.app.state.group_store
-    existing = _require_reachable(
-        action=scopes_dict["account_write"], request=request, user=user, username=username
-    )
+    existing = _deletable(request=request, user=user, username=username)
     if is_own_account(request=request, user=user, username=username):
         raise ProblemError(403, "Cannot delete your own account", code="self_delete")
     _refuse_last_org_admin(after=None, before=existing, held_after=None, request=request, user=user)

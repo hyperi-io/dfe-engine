@@ -870,17 +870,33 @@ class TestDeleteAndUnlinkTakeTheAccountLock:
 @pytest.mark.parametrize(
     "damage", ["\nenabled: [", "\nenabled: sometimes"], ids=["does not parse", "no account"]
 )
-def test_an_account_file_that_does_not_load_keeps_its_subject(tmp_path, damage):
+@pytest.mark.parametrize(
+    ("entry", "subject"),
+    [
+        ("sub-7@corp", "sub-7@corp"),
+        ("o'brien@corp.com", "o'brien@corp.com"),
+        ("'o''brien@corp.com'", "o'brien@corp.com"),
+        ("zo\u00eb@corp.com", "zo\u00eb@corp.com"),
+        ("Jane Citizen\n  of Corp", "Jane Citizen of Corp"),
+        (
+            '"https://idp.example/a-very-\\\n  long-subject"',
+            "https://idp.example/a-very-long-subject",
+        ),
+    ],
+    ids=["plain", "apostrophe", "quoted", "non-ascii", "folded", "continued"],
+)
+def test_an_account_file_that_does_not_load_keeps_its_subject(tmp_path, damage, entry, subject):
     cleared: list[tuple[str, str]] = []
     store = AccountStore(tmp_path / "accounts")
     store.clear_saved = lambda scope, scope_id: cleared.append((scope, scope_id))
     store.create("kim", "a-long-passphrase")
-    store.update("kim", subject="sub-7@corp")
+    store.update("kim", subject="replaced")
     path = tmp_path / "accounts" / "kim.yaml"
     text = path.read_text(encoding="utf-8").replace("enabled: true", "enabled_was: true")
+    text = text.replace("subject: replaced", f"subject: {entry}")
     path.write_text(text + damage, encoding="utf-8")
 
     store.delete("kim")
     store.finish_delete("kim")
 
-    assert cleared == [("user", "kim"), ("user", "sub-7@corp")]
+    assert cleared == [("user", "kim"), ("user", subject)]

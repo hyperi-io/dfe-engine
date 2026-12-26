@@ -554,7 +554,8 @@ def test_a_create_whose_put_back_times_out_leaves_no_live_token(
     assert _create_second(client, admin_headers).status_code == 201
 
 
-def test_a_lock_taken_on_a_replaced_file_is_taken_again(tmp_path):
+@pytest.mark.parametrize("gone", ["removed", "moved aside"])
+def test_a_lock_taken_on_a_replaced_file_is_taken_again(tmp_path, gone):
     path = tmp_path / ".lock"
     first = _Held(path)
     first.take()
@@ -569,7 +570,10 @@ def test_a_lock_taken_on_a_replaced_file_is_taken_again(tmp_path):
     waiter = threading.Thread(target=hold)
     waiter.start()
     time.sleep(0.3)
-    path.unlink()
+    if gone == "removed":
+        path.unlink()
+    else:
+        path.rename(tmp_path / ".lock.old")
     path.touch()
     first.release()
     assert inside.wait(timeout=_JOIN_SECONDS)
@@ -621,3 +625,20 @@ def test_left_work_that_raises_does_not_stop_the_rest(client):
 
     assert ran == ["second"]
     assert registry.has_left
+
+
+def test_an_id_another_engine_added_is_marked_when_an_update_drops_it(
+    client, admin_headers, other, monkeypatch
+):
+    ra, rb = client.app.state.org_registry, other.app.state.org_registry
+    body = {"name": "acme", "org_ids": ["t-one"]}
+    assert client.post("/api/v1/orgs", json=body, headers=admin_headers).status_code == 201
+    # Added between the read the request starts from and its write.
+    _before_the_lock(monkeypatch, ra, lambda: rb.update("acme", org_ids=["t-one", "t-added"]))
+
+    resp = client.put(ORG, json={"org_ids": ["t-two"]}, headers=admin_headers)
+
+    assert resp.status_code == 200, resp.text
+    noted = (ra._dir / ".deleting" / "acme").read_text(encoding="utf-8").split()
+    assert {"t-one", "t-added"} <= set(noted)
+    assert ra.get("acme").org_ids == ["t-two"]

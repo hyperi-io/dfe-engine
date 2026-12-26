@@ -165,8 +165,9 @@ def seed_orgs(
             )
         try:
             registry.create(display_name=seed.display_name, name=seed.name, org_ids=seed.org_ids)
-        # Another engine wrote it or one of its ids first, or holds the write lock.
-        except (CredentialLockError, ValueError) as exc:
+        # Another engine wrote it or one of its ids first or holds the write lock, or a
+        # delete mark can't be read.
+        except (CredentialLockError, SavedObjectsLeftError, ValueError) as exc:
             logger.warning("organisation not seeded", org=seed.name, error=str(exc))
             continue
         audit_org_change(admin_id=SEED_ACTOR, change="created", org_name=seed.name)

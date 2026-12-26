@@ -19,7 +19,7 @@ from pathlib import Path
 
 from scalo.secrets import SecretsError
 
-from dfe_engine.file_lock import still_linked
+from dfe_engine.file_lock import still_named
 
 DEFAULT_TIMEOUT_SECONDS = 30
 """How long a write waits for another engine's. ``orgs.credential_lock_timeout_seconds`` defaults to it."""
@@ -79,9 +79,14 @@ class CredentialLock:
         """The descriptor of the lock file the path names, locked by *deadline*."""
         while True:
             fd = self._take_open(deadline)
-            if still_linked(fd):
+            named = False
+            try:
+                named = still_named(fd, self._path)
+            finally:
+                if not named:  # removed or replaced while this waited
+                    os.close(fd)
+            if named:
                 return fd
-            os.close(fd)  # removed or replaced while this waited
 
     def _take_open(self, deadline: float) -> int:
         """The descriptor of the lock file as opened, locked."""

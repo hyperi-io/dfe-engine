@@ -25,7 +25,7 @@ from typing import TextIO
 
 from scalo.logger import logger
 
-from dfe_engine.file_lock import still_linked
+from dfe_engine.file_lock import still_named
 from dfe_engine.names import VALID_NAME
 
 type ClearSaved = Callable[[str, str], None]
@@ -49,7 +49,11 @@ class SavedObjectsLeftError(RuntimeError):
 def _unreadable(name: str) -> SavedObjectsLeftError:
     return SavedObjectsLeftError(
         f"'{name}', whose delete mark can't be read,",
-        advice="Fix or remove the file the server log names, then send the request again.",
+        advice=(
+            "Fix the file the server log names, then send the request again. Remove it instead "
+            "only once the data database's repository table holds nothing saved under the name "
+            "or its ids."
+        ),
     )
 
 
@@ -93,6 +97,13 @@ class DeleteMarks:
         except FileNotFoundError, NotADirectoryError:
             return []
 
+    def require_readable(self) -> None:
+        """Raise ``SavedObjectsLeftError`` while any mark can't be read, its lines being unknown."""
+        for name in self._entries():
+            marked, lines = self._read(name)
+            if marked and lines is None:
+                raise _unreadable(name)
+
     def _read(self, name: str) -> tuple[bool, list[str] | None]:
         """Whether *name* is marked, and its lines, None where they can't be read. No lock."""
         path = self._dir / name
@@ -114,8 +125,8 @@ class DeleteMarks:
     def _report(self, name: str) -> None:
         if self._first(name):
             logger.error(
-                "a delete mark can't be read, so its name is held until the file is fixed or "
-                "removed",
+                "a delete mark can't be read, so its name is held until the file is fixed. "
+                "Removing it leaves what the repository table holds under the name and its ids",
                 path=str(self._dir / name),
             )
 
@@ -171,7 +182,7 @@ class DeleteMarks:
             try:
                 fcntl.flock(f, fcntl.LOCK_EX)
                 # Removed while this waited for the lock, so make another.
-                if still_linked(f.fileno()):
+                if still_named(f.fileno(), self._dir / name):
                     f.seek(0)
                     kept = f.read().splitlines()
                     f.writelines(f"{line}\n" for line in lines if line not in kept)
@@ -210,7 +221,7 @@ class DeleteMarks:
                 raise _unreadable(name) from None
             with f:
                 fcntl.flock(f, fcntl.LOCK_EX)
-                if not still_linked(f.fileno()):
+                if not still_named(f.fileno(), path):
                     continue
                 lines = None
                 if stat.S_ISREG(os.fstat(f.fileno()).st_mode):
