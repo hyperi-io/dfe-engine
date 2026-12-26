@@ -51,7 +51,7 @@ def stores(auth_dirs: tuple[Path, Path]) -> tuple[AccountStore, GroupStore]:
     group_store.create("dfe-viewers", roles=["data_viewer"], description="Viewers")
     group_store.create("dfe-infra", roles=["infra_admin"], description="Infra")
 
-    account_store.create("admin", "admin-secret", groups=["dfe-admins"])
+    account_store.create("admin", "admin-secret", groups=["dfe-admins"], allow_protected=True)
     account_store.create("operator", "operator-secret", groups=["dfe-analysts", "dfe-infra"])
     account_store.create("viewer", "viewer-secret", groups=["dfe-viewers"])
 

@@ -438,7 +438,12 @@ class Accounts(Seed):
         )
         if existing is None:
             self._account_store.create(
-                name, password, groups=list(groups), email=email, change_required=change_required
+                name,
+                password,
+                groups=list(groups),
+                email=email,
+                change_required=change_required,
+                allow_protected=self._account_store.protected.is_protected(name),
             )
             return True
         self._account_store.reset_password(name, password, change_required=change_required)
