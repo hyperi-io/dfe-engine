@@ -55,9 +55,6 @@ if TYPE_CHECKING:
     # The store reads gitcrud, which loads settings, which loads this package.
     from dfe_engine.orgs.home import HomeOrgStore
 
-# Left in the folder once it has held an org, so an emptied or replaced one is told apart.
-_HELD_MARKER = ".held-orgs"
-
 
 class OrgBoundError(ValueError):
     """Another org's ingest credential still binds the org a delete names."""
@@ -85,12 +82,6 @@ class OrgRegistry:
     def __init__(self, orgs_dir: Path) -> None:
         self._dir = Path(orgs_dir)
         self._dir.mkdir(parents=True, exist_ok=True)
-        marker = self._dir / _HELD_MARKER
-        used = marker.exists() or any(self._dir.glob("*.yaml"))
-        # Read before anything writes here: a folder that never held an org is new, or was lost.
-        self.held_nothing = not used
-        if used:
-            marker.touch()
         self._listeners: list[Callable[[], None]] = []
         self._removal_listeners: list[Callable[[IngestCredential], None]] = []
         self._revoker: Callable[[Callable[[Any], Any]], object] | None = None
@@ -397,8 +388,6 @@ class OrgRegistry:
         path = self._path(name)
         if not path.exists():
             raise KeyError(name)
-        # A record missing from here on may be this delete's doing, so the folder is not a lost one.
-        self.held_nothing = False
         refuse_bound_delete(name, self.ingest_credentials)
         self.hold_listeners(name, held=held)
         with self.bearer_lock:
@@ -411,6 +400,25 @@ class OrgRegistry:
             except OSError as exc:
                 raise RecordNotChangedError(f"Org '{name}' not removed") from exc
         self._changed(name)
+
+    def remove_left_credentials(self, name: str) -> builtins.list[str]:
+        """Remove the ingest credentials left under *name*, which has no record, with their tokens.
+
+        Returns:
+            The ids removed.
+
+        Raises:
+            SecretsError: The secrets backend or mirror Secret refused, so nothing is removed.
+        """
+        left = [c.name for c in self.ingest_credentials.readable() if c.org == name]
+        if not left:
+            return []
+        with self.bearer_lock:
+            # With no record for the org, the secrets as compiled now leave its tokens out.
+            self.revoke_dropped()
+            for credential in left:
+                self.ingest_credentials.delete(credential, hold=False, notify=False)
+        return left
 
     def home_name(self) -> str | None:
         """Your org's name as its doc names it, None with no store or none named. Raises ``ValueError`` when the doc cannot be read."""
@@ -474,7 +482,6 @@ class OrgRegistry:
         """Persist an Org to YAML, omitting the name field."""
         data = org.model_dump(exclude={"name"})
         yaml_dump(data, path)
-        (self._dir / _HELD_MARKER).touch()
 
 
 # ------------------------------------------------------------------

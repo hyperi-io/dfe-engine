@@ -68,8 +68,8 @@ A hunt stores the tenant ids each of its customer orgs resolved to, because the 
 
 - Delete: the hunt keeps the org's name and loses its ids, so it fails as `unknown_customers` and holds its watermark until someone edits it.
 - Bound records: the delete removes the org's providers and accounts and revokes its API keys, takes `<org>-admins` and `<org>-viewers` off every other key, then drops both groups. A key that named no other group is revoked, and provider ids come off keys as names do.
-- A create removes whatever an earlier org of the name left, the boot seed included. The seed keeps it only when the whole organisations folder was lost and the groups are still the org's own.
-- A group file that does not load stops the delete or create with `503`. So does an API key file, for any delete and for a create it may name.
+- A create removes whatever an earlier org of the name left, its ingest tokens included. The boot seed removes nothing: it writes a missing org back with what is stored under its name and logs one warning with the counts. A delete clears everything before it answers, so only a delete that died leaves records for a seed to revive.
+- A group file that does not load stops the delete or create with `503`. So does an API key, account or sign-in provider file, for any delete and for a create it may name. The key list and revoke answer `503` for any damaged key file.
 - Rename: an org's name is its identity, so `PUT` cannot change it.
 - Review: production with `DFE_ENGINE_GITOPS_MODE=team` puts the hunt change on one review branch, the org answer has the `X-DFE-Review-Required` header, and the runner keeps the old ids until it is merged.
 

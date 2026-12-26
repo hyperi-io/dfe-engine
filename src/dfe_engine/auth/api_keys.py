@@ -49,6 +49,14 @@ _SHORT_BYTES = 4  # 4 bytes -> 8 hex chars
 _LONG_BYTES = 32  # 32 bytes -> 64 hex chars, 256-bit secret
 
 
+class UnreadableKeyFileError(RuntimeError):
+    """API key files that do not load, so what they hold can't be told."""
+
+    def __init__(self, files: list[str]) -> None:
+        listed = ", ".join(f"'{name}'" for name in files)
+        super().__init__(f"API key file {listed} does not load")
+
+
 def parse_expiry(value: str) -> datetime:
     """Parse an ISO-8601 expiry into an aware UTC datetime.
 
@@ -218,9 +226,15 @@ class APIKeyStore:
         return self._load_key(key_file)
 
     def list(self) -> builtins.list[APIKey]:
-        """Return all stored keys sorted by name."""
-        keys = [self._load_key(f) for f in sorted(self._keys_dir.glob("*.yaml"))]
-        return keys
+        """Return all stored keys sorted by name.
+
+        Raises:
+            UnreadableKeyFileError: A file does not load, so the list would be short.
+        """
+        found = [*self._scan()]
+        if damaged := [path.name for path, key in found if key is None]:
+            raise UnreadableKeyFileError(damaged)
+        return [key for _path, key in found if key is not None]
 
     def readable(self) -> builtins.list[APIKey]:
         """Every key whose file loads, sorted by name."""

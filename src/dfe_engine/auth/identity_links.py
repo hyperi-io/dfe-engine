@@ -117,13 +117,15 @@ def trusted_email(*, email: str, email_verified: bool, trusted_domains: Collecti
     return email_verified and bool(local and at) and ascii_fold(domain) in trusted
 
 
-def unlink_provider(*, org: str = "", provider: str, store: AccountStore) -> list[str]:
+def unlink_provider(
+    *, org: str = "", provider: str, store: AccountStore, skip_unreadable: bool = False
+) -> list[str]:
     """Unlink every sign-in through *provider*: each entry leaves its account, whose sessions end, and each link record is deleted. Returns the accounts changed.
 
-    With *org*, only that org's accounts and records are touched, as an org's provider reaches no other.
+    With *org*, only that org's accounts and records are touched, as an org's provider reaches no other. With *skip_unreadable* an account file that does not load is passed over instead of raising.
     """
     changed = []
-    for account in store.list():
+    for account in list(store.scan(skip_unreadable=skip_unreadable)):
         if (org) and (account.org != org):
             continue
         if account.is_link_record:

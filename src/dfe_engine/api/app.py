@@ -815,6 +815,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             accounts=app.state.account_store,
             providers=app.state.oidc_provider_registry,
             secrets=app.state.dfe_secrets,
+            registry=app.state.org_registry,
         ),
         on_providers_removed=functools.partial(refresh_relying_party, app),
     )

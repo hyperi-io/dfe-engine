@@ -6857,7 +6857,7 @@
           "Organisations"
         ],
         "summary": "Delete Org",
-        "description": "Delete an organisation (admin only), and the ingest credentials it owns.\n\nEvery hunt naming the org loses its stored tenant ids first and keeps the name,\nso it fails as ``unknown_customers`` and holds its watermark until it is edited,\nrather than reading the rows the org left behind. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says so.\n\nAn API key file, or a file of the org's admin or viewer group, that does not load\nanswers 503, changing nothing.\n\nYour org cannot be deleted, nor can an org another org's ingest credential binds\nor a fetched source names: each answers 409. The listeners its ingest credentials\nlist are closed first, and the delete answers 503, changing nothing, when the closed\nlist cannot record them. A listener another write adds after that check is confirmed\nlast, so a 503 there says what was already changed.\n\nThe org's tokens come off the receiver before anything is deleted, and a delete that\ncannot do that answers 503 with the org kept. Send it again to finish.\n\nIts accounts, sign-in providers and API keys go with it, and its admin and viewer\ngroups, by name and by provider id, come off every other key. A key that named no\nother group is revoked too.\n\nThe org's admin and viewer groups go last. When they cannot be removed the delete\nanswers 500, saying the org is gone and the groups are left.",
+        "description": "Delete an organisation (admin only), and the ingest credentials it owns.\n\nEvery hunt naming the org loses its stored tenant ids first and keeps the name,\nso it fails as ``unknown_customers`` and holds its watermark until it is edited,\nrather than reading the rows the org left behind. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says so.\n\nAn API key, account or sign-in provider file, or a file of the org's admin or viewer\ngroup, that does not load answers 503, changing nothing.\n\nYour org cannot be deleted, nor can an org another org's ingest credential binds\nor a fetched source names: each answers 409. The listeners its ingest credentials\nlist are closed first, and the delete answers 503, changing nothing, when the closed\nlist cannot record them. A listener another write adds after that check is confirmed\nlast, so a 503 there says what was already changed.\n\nThe org's tokens come off the receiver before anything is deleted, and a delete that\ncannot do that answers 503 with the org kept. Send it again to finish.\n\nIts accounts, sign-in providers and API keys go with it, and its admin and viewer\ngroups, by name and by provider id, come off every other key. A key that named no\nother group is revoked too.\n\nThe org's admin and viewer groups go last. When they cannot be removed the delete\nanswers 500, saying the org is gone and the groups are left.",
         "operationId": "orgs.delete",
         "parameters": [
           {
@@ -46869,6 +46869,14 @@
             ],
             "title": "Closed Reason",
             "description": "Why every listener reads as closed, when the closed list cannot be read"
+          },
+          "restart_required": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Restart Required",
+            "description": "One command per app still to restart before this listener behaves as token_required says. Set until the app reports a start since the change. Empty where a chart restarts it"
           }
         },
         "type": "object",
@@ -46916,6 +46924,14 @@
             "title": "Closed Reason",
             "description": "Why every listener reads as closed, when the closed list cannot be read"
           },
+          "restart_required": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Restart Required",
+            "description": "One command per app that cannot take the change in place"
+          },
           "dry_run": {
             "type": "boolean",
             "title": "Dry Run",
@@ -46940,14 +46956,6 @@
             ],
             "title": "Apps Sync Error",
             "description": "Why the app overlays were not brought into step, if not"
-          },
-          "restart_required": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "Restart Required",
-            "description": "One command per app that cannot take the change in place"
           }
         },
         "type": "object",

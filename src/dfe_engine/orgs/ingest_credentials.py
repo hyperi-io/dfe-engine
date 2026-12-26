@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field
+from scalo.logger import logger
 
 from dfe_engine.yaml_utils import yaml_load, yaml_staged
 
@@ -159,6 +160,20 @@ class IngestCredentialRegistry:
     def list(self) -> builtins.list[IngestCredential]:
         """Every credential, sorted by id."""
         return [self._read(p) for p in sorted(self._dir.glob("*.yaml"))]
+
+    def readable(self) -> builtins.list[IngestCredential]:
+        """Every credential whose file loads, sorted by id."""
+        found = []
+        for path in sorted(self._dir.glob("*.yaml")):
+            try:
+                found.append(self._read(path))
+            except Exception as exc:  # a parse, a shape or a read failure all leave it unloadable
+                logger.warning(
+                    "Skipped an ingest credential file that does not load",
+                    path=str(path),
+                    error=str(exc),
+                )
+        return found
 
     def owned_by(self, org: str) -> builtins.list[IngestCredential]:
         """The credentials *org* owns, sorted by id."""

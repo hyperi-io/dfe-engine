@@ -336,3 +336,78 @@ class TestKeysAndTheirFiles:
         assert named.status_code == 503, named.text
         assert "'broken.yaml'" in named.json()["detail"]
         assert app.state.org_registry.get("acme") is None
+
+    @pytest.mark.parametrize(
+        ("store", "attribute"),
+        [
+            ("oidc_provider_registry", "_dir"),
+            ("account_store", "_dir"),
+        ],
+        ids=["provider", "account"],
+    )
+    def test_a_damaged_provider_or_account_file_is_judged_as_a_key_file_is(
+        self,
+        admin_headers: dict[str, str],
+        app: FastAPI,
+        client: TestClient,
+        two_orgs: None,
+        store: str,
+        attribute: str,
+    ):
+        before = _bound(app=app, org="globex")
+        # Left for an org with no record, so its create has a provider to unlink and remove.
+        app.state.oidc_provider_registry.create(
+            "beta-idp", OIDCProvider(issuer="https://beta.example", org="beta", type="generic")
+        )
+        damaged = getattr(getattr(app.state, store), attribute) / "broken.yaml"
+        damaged.write_text("org: [acme", encoding="utf-8")
+
+        deleted = client.delete(f"{ORGS}/globex", headers=admin_headers)
+        other = client.post(ORGS, headers=admin_headers, json={"name": "beta"})
+        named = client.post(ORGS, headers=admin_headers, json={"name": "acme"})
+
+        damaged.unlink()
+        for resp in (deleted, named):
+            assert resp.status_code == 503, resp.text
+            assert "'broken.yaml'" in resp.json()["detail"]
+        assert _bound(app=app, org="globex") == before
+        assert app.state.org_registry.get("globex") is not None
+        assert other.status_code == 201, other.text
+        assert app.state.oidc_provider_registry.get("beta-idp") is None
+
+    @pytest.mark.parametrize(
+        "content", [b"", "groups: [acme-admins".encode("utf-16")], ids=["empty", "utf-16"]
+    )
+    def test_a_key_file_nothing_can_be_told_from_stops_a_create(
+        self, admin_headers: dict[str, str], app: FastAPI, client: TestClient, content: bytes
+    ):
+        damaged = app.state.api_key_store._keys_dir / "broken.yaml"
+        damaged.write_bytes(content)
+
+        resp = client.post(ORGS, headers=admin_headers, json={"name": "acme"})
+
+        damaged.unlink()
+        assert resp.status_code == 503, resp.text
+        assert "'broken.yaml'" in resp.json()["detail"]
+        assert app.state.org_registry.get("acme") is None
+
+    def test_a_create_revokes_the_ingest_tokens_left_under_the_name(
+        self, admin_headers: dict[str, str], app: FastAPI, client: TestClient
+    ):
+        credential = f"{ORGS}/acme/ingest-credentials/agents"
+        client.post(ORGS, headers=admin_headers, json={"name": "acme"})
+        minted = client.put(
+            credential,
+            headers={**admin_headers, "If-None-Match": "*"},
+            json={"listeners": ["http"]},
+        )
+        token = minted.json()["token"]
+        assert token in app.state.dfe_secrets.get("ingest/bearer-tokens/http")
+        # The record goes and the credential stays, as when the record is lost.
+        (app.state.org_registry._dir / "acme.yaml").unlink()
+
+        resp = client.post(ORGS, headers=admin_headers, json={"name": "acme"})
+
+        assert resp.status_code == 201, resp.text
+        assert client.get(credential, headers=admin_headers).status_code == 404
+        assert token not in (app.state.dfe_secrets.get_or_none("ingest/bearer-tokens/http") or "")

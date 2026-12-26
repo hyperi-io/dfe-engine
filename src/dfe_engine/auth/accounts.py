@@ -384,6 +384,10 @@ class AccountStore:
                 found[path.stem] = _email_left_in(path)
         return found
 
+    def damaged_files(self) -> builtins.list[Path]:
+        """The files of the accounts :meth:`damaged` names."""
+        return sorted(self._dir / f"{name}.yaml" for name in self.damaged())
+
     def put(self, account: Account, *, allow_protected: bool = False) -> Account:
         """Upsert a complete account (used to restore from the durable deploy repo).
 

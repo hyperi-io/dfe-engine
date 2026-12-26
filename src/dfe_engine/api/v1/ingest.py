@@ -54,10 +54,12 @@ from scalo.api import (
     paginate,
 )
 from scalo.concurrency import run_blocking
+from scalo.logger import logger
 
 from dfe_engine.api.deps import (
     CurrentUser,
     SourceReg,
+    get_interactive_clickhouse_client,
     require_action,
     require_ingest_listeners_reauth,
     require_own_org_action,
@@ -73,6 +75,8 @@ from dfe_engine.api.v1.sources import (
     source_model_is_readable,
 )
 from dfe_engine.api.write_turn import WRITE_TURN
+from dfe_engine.appmgmt import appconfig
+from dfe_engine.appmgmt.operations import OperationalReader
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud import ConcurrencyConflictError
@@ -613,6 +617,12 @@ class IngestListenerResponse(BaseModel):
         default=None,
         description="Why every listener reads as closed, when the closed list cannot be read",
     )
+    restart_required: list[str] = Field(
+        default_factory=list,
+        description="One command per app still to restart before this listener behaves as "
+        "token_required says. Set until the app reports a start since the change. Empty "
+        "where a chart restarts it",
+    )
 
 
 class IngestListenerWriteResponse(IngestListenerResponse):
@@ -639,11 +649,48 @@ def _unread(registry: OrgRegistry) -> str | None:
     return None
 
 
+def _started(settings: Any, telemetry_name: str) -> float | None:
+    """When the app reporting as *telemetry_name* last started, None where that can't be read."""
+    try:
+        client = get_interactive_clickhouse_client(settings)
+        database = settings.clickhouse.effective_data_database
+        return OperationalReader(client, database).status(telemetry_name).started_epoch
+    except Exception as exc:  # whatever stops the read, the restart can't be confirmed
+        logger.warning("app start not read", app=telemetry_name, error=str(exc))
+        return None
+
+
+def _awaiting_restart(settings: Any) -> dict[IngestListener, list[str]]:
+    """The command each listener still waits on, forgetting those a later start has taken."""
+    recorded = appconfig.listener_restarts(settings)
+    started = {
+        name: _started(settings, name)
+        for name in {restart.telemetry_name for restart in recorded.values()}
+    }
+    waiting: dict[IngestListener, list[str]] = {}
+    taken: list[IngestListener] = []
+    for listener, restart in recorded.items():
+        start = started[restart.telemetry_name]
+        # Whole seconds, which is all an app's start time may carry.
+        if start is not None and start >= int(restart.since):
+            taken.append(listener)
+        else:
+            waiting[listener] = [restart.command]
+    if taken:
+        appconfig.drop_listener_restarts(settings, taken)
+    return waiting
+
+
 def _listener(
-    tenancy: Tenancy, listener: IngestListener, *, closed_reason: str | None = None
+    tenancy: Tenancy,
+    listener: IngestListener,
+    *,
+    closed_reason: str | None = None,
+    restart_required: list[str] | None = None,
 ) -> IngestListenerResponse:
     return IngestListenerResponse(
         closed_reason=closed_reason,
+        restart_required=restart_required or [],
         name=listener,
         token_required=listener in listeners_needing_token(tenancy),
         credential_count=len(listing_credentials(tenancy, listener)),
@@ -660,7 +707,11 @@ def list_ingest_listeners(request: Request, query: ListParams) -> Page[IngestLis
     registry = request.app.state.org_registry
     tenancy = Tenancy.read(registry)
     reason = _unread(registry)
-    listeners = [_listener(tenancy, name, closed_reason=reason) for name in BEARER_LISTENERS]
+    waiting = _awaiting_restart(request.app.state.settings)
+    listeners = [
+        _listener(tenancy, name, closed_reason=reason, restart_required=waiting.get(name))
+        for name in BEARER_LISTENERS
+    ]
     return paginate(listeners, query)
 
 
@@ -730,13 +781,14 @@ async def _listener_write(
             dry_run=dry_run,
         )
     )
+    stored = written.model_dump(exclude={"restart_required"})
     if dry_run:
-        return IngestListenerWriteResponse(**written.model_dump(), dry_run=True)
+        return IngestListenerWriteResponse(**stored, dry_run=True)
     change = "closed" if close else "opened"
     audit_resource_change(user.user_id, "ingest_listener", listener, change)
     synced = await run_blocking(functools.partial(reconcile_tenancy, request, user))
     return IngestListenerWriteResponse(
-        **written.model_dump(),
+        **stored,
         dry_run=False,
         apps_synced=list(synced.changes) if synced is not None else [],
         apps_sync_error=synced.error if synced is not None else None,

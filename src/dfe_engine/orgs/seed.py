@@ -9,10 +9,12 @@
 """Organisation seeding from settings.
 
 A seeded org is created only when the registry does not hold it, so an org edited
-in the console keeps its edits across restarts, and no org is ever deleted. What an
-earlier org of a seeded name left is removed first, unless the whole organisations
-folder was lost and the name's groups are still its own. The seed rewrites no hunt, so a hunt naming a seeded org keeps what it stored: one whose org
-was deleted holds no ids for it and stays refused until it is edited.
+in the console keeps its edits across restarts, and no org is ever deleted. The seed
+removes nothing: a missing org is written back with the members, accounts, keys and
+providers stored under its name, and one warning counts them. A delete clears them all
+before it answers, so only a delete that died leaves any for a seed to revive. The seed
+rewrites no hunt, so a hunt naming a seeded org keeps what it stored: one whose org was
+deleted holds no ids for it and stays refused until it is edited.
 """
 
 from typing import TYPE_CHECKING, Any
@@ -21,8 +23,8 @@ from scalo.logger import logger
 
 from dfe_engine.auth.audit import audit_org_change
 from dfe_engine.gitops.repo import GitopsRemoteError
-from dfe_engine.orgs.bound_records import clear_earlier_org
-from dfe_engine.orgs.role_groups import OrgRecordsLeftError, org_group_twin, org_role_groups
+from dfe_engine.orgs.bound_records import key_identifiers
+from dfe_engine.orgs.role_groups import org_group_twin, org_role_groups
 from dfe_engine.orgs.tenant_scope import org_tenant_ids
 
 if TYPE_CHECKING:
@@ -41,10 +43,28 @@ def _case_clash(*, name: str, registry: OrgRegistry, stores: OrgStores) -> str |
     return org_group_twin(group_store=stores.groups, org=name)
 
 
-def _has_own_groups(*, name: str, stores: OrgStores) -> bool:
-    """Whether a stored group of *name*'s two is tied to it."""
+def _stored_under(*, name: str, registry: OrgRegistry, stores: OrgStores) -> dict[str, int]:
+    """How many records bound to *name* are stored already, by kind."""
     found = (stores.groups.get(group) for group in org_role_groups(org=name))
-    return any(group is not None and group.scope_org == name for group in found)
+    members = {
+        member
+        for group in found
+        if group is not None and group.scope_org == name
+        for member in group.members
+    }
+    identifiers = key_identifiers(group_store=stores.groups, org=name)
+    accounts = [] if stores.accounts is None else stores.accounts.scan(skip_unreadable=True)
+    keys = [] if stores.keys is None else stores.keys.readable()
+    providers = [] if stores.providers is None else stores.providers.list()
+    return {
+        "members": len(members),
+        "accounts": sum(
+            a.org == name and not a.is_link_record and not a.is_soft_deleted for a in accounts
+        ),
+        "api_keys": sum(k.org == name or not identifiers.isdisjoint(k.groups) for k in keys),
+        "providers": sum(provider.org == name for _, provider in providers),
+        "ingest_credentials": sum(c.org == name for c in registry.ingest_credentials.readable()),
+    }
 
 
 def seed_orgs(
@@ -56,8 +76,7 @@ def seed_orgs(
 ) -> list[str]:
     """Create each seed the registry lacks, unless a hunt reads one of its ids for another org.
 
-    A seed differing only in case from a stored org or group is skipped with an error, and
-    one whose earlier records cannot be removed with a warning.
+    A seed differing only in case from a stored org or group is skipped with an error.
 
     A hunt counts on main or on a review branch not yet merged, as on the org routes. A
     seed the forge cannot check within ``gitops.read`` is skipped with a warning, so a
@@ -104,23 +123,13 @@ def seed_orgs(
                 hunts=sorted({h.hunt for h in held}),
             )
             continue
-        if registry.held_nothing and _has_own_groups(name=seed.name, stores=stores):
+        kept = _stored_under(name=seed.name, registry=registry, stores=stores)
+        if any(kept.values()):
             logger.warning(
-                "the organisations folder was lost: seeding with the members, keys, accounts "
-                "and providers stored under the name",
+                "organisation seeded over records stored under its name, which it keeps",
                 org=seed.name,
+                **kept,
             )
-        else:
-            try:
-                clear_earlier_org(actor=SEED_ACTOR, org=seed.name, stores=stores)
-            except OrgRecordsLeftError as exc:
-                logger.warning(
-                    "organisation not seeded: what an earlier org of this name left could "
-                    "not be removed, so the next boot seeds it",
-                    org=seed.name,
-                    error=str(exc.__cause__ or exc),
-                )
-                continue
         registry.create(display_name=seed.display_name, name=seed.name, org_ids=seed.org_ids)
         audit_org_change(admin_id=SEED_ACTOR, change="created", org_name=seed.name)
         logger.info(f"Seeded organisation {seed.name!r}")

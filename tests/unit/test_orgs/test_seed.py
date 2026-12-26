@@ -14,6 +14,7 @@ import pytest
 
 from dfe_engine.auth.api_keys import APIKeyStore
 from dfe_engine.auth.groups import GroupStore
+from dfe_engine.orgs import seed as seed_module
 from dfe_engine.orgs.bound_records import OrgStores
 from dfe_engine.orgs.registry import OrgRegistry
 from dfe_engine.orgs.role_groups import ensure_org_role_groups
@@ -38,12 +39,14 @@ def groups(tmp_path):
 
 
 class TestSeedOrgs:
-    def test_a_seeded_org_takes_no_member_an_earlier_org_left(self, groups, keys, registry):
-        # A delete that stopped after the record went.
-        registry.create("acme")
-        registry.delete("acme")
+    def test_a_seed_keeps_what_is_stored_under_its_name(self, groups, keys, registry, monkeypatch):
         ensure_org_role_groups(group_store=groups, org="acme")
         groups.add_member("acme-admins", "kim")
+        keys.create("live", groups=["acme-admins"])
+        warned: list[dict] = []
+        monkeypatch.setattr(
+            seed_module.logger, "warning", lambda _message, **fields: warned.append(fields)
+        )
 
         created = seed_orgs(
             stores=OrgStores(groups=groups, keys=keys),
@@ -52,19 +55,33 @@ class TestSeedOrgs:
         )
 
         assert created == ["acme"]
-        assert groups.get("acme-admins") is None
+        assert groups.get("acme-admins").members == ["kim"]
+        assert keys.get("live") is not None
+        assert warned == [
+            {
+                "org": "acme",
+                "members": 1,
+                "accounts": 0,
+                "api_keys": 1,
+                "providers": 0,
+                "ingest_credentials": 0,
+            }
+        ]
 
-    def test_a_seed_whose_old_group_does_not_load_is_not_created(
+    def test_a_seed_writes_the_org_beside_a_group_file_that_does_not_load(
         self, groups, keys, registry, tmp_path
     ):
-        (tmp_path / "groups" / "acme-admins.yaml").write_text("members: [", encoding="utf-8")
-        seeds = [SeedOrg(name="acme"), SeedOrg(name="globex")]
+        damaged = tmp_path / "groups" / "acme-admins.yaml"
+        damaged.write_text("members: [", encoding="utf-8")
 
         created = seed_orgs(
-            stores=OrgStores(groups=groups, keys=keys), registry=registry, seeds=seeds
+            stores=OrgStores(groups=groups, keys=keys),
+            registry=registry,
+            seeds=[SeedOrg(name="acme")],
         )
 
-        assert (created, registry.get("acme")) == (["globex"], None)
+        assert created == ["acme"]
+        assert damaged.read_text(encoding="utf-8") == "members: ["
 
     def test_a_seed_differing_only_in_case_from_a_stored_org_is_skipped(
         self, groups, keys, registry

@@ -75,8 +75,10 @@ from dfe_engine.gitcrud.routing import WriteOutcome
 from dfe_engine.orgs.available_ids import OrgIdDiscoveryError
 from dfe_engine.orgs.available_ids import available_org_ids as discover_available_org_ids
 from dfe_engine.orgs.bound_records import (
-    DamagedKeyFileError,
-    damaged_keys_naming,
+    DamagedRecordFileError,
+    OrgStores,
+    damaged_files,
+    damaged_files_naming,
     key_identifiers,
     revoke_org_keys,
 )
@@ -233,10 +235,10 @@ async def create_org(
     that cannot be done, and 409 for a name differing only in case from a stored group's.
     """
     registry: OrgRegistry = request.app.state.org_registry
-    groups = request.app.state.group_store
-    keys = request.app.state.api_key_store
     outcome = await run_blocking(
-        functools.partial(_create_hunts_first, registry, groups, keys, hunts, body, user.user_id)
+        functools.partial(
+            _create_hunts_first, registry, _org_stores(request), hunts, body, user.user_id
+        )
     )
 
     lifecycle: OrgLifecycleManager = request.app.state.org_lifecycle
@@ -247,7 +249,7 @@ async def create_org(
             display_name=body.display_name,
             admin_id=user.user_id,
         )
-    except DamagedKeyFileError as exc:
+    except DamagedRecordFileError as exc:
         raise _not_created(exc, f"{exc}. Any hunt naming the org was already updated.") from exc
     except OrgRecordsLeftError as exc:
         told = (
@@ -283,8 +285,19 @@ def _not_created(exc: BaseException, because: str) -> ProblemError:
     )
 
 
+def _org_stores(request: Request) -> OrgStores:
+    """The stores holding what is bound to an org by its name."""
+    state = request.app.state
+    return OrgStores(
+        groups=state.group_store,
+        keys=state.api_key_store,
+        accounts=state.account_store,
+        providers=state.oidc_provider_registry,
+    )
+
+
 def _create_hunts_first(
-    registry: OrgRegistry, groups: Any, keys: Any, hunts: Any, body: CreateOrgRequest, actor: str
+    registry: OrgRegistry, stores: OrgStores, hunts: Any, body: CreateOrgRequest, actor: str
 ) -> WriteOutcome | None:
     """Refuse a taken name or a collision, then store the new org's tenant ids in its hunts.
 
@@ -298,15 +311,15 @@ def _create_hunts_first(
     other = colliding_org(body.name, body.org_ids, registry.list())
     if other is not None:
         raise _collision(name=body.name, org_ids=body.org_ids, other=other)
-    if (twin := org_group_twin(group_store=groups, org=body.name)) is not None:
+    if (twin := org_group_twin(group_store=stores.groups, org=body.name)) is not None:
         raise ProblemError(
             409,
             f"Org name '{body.name}' differs only in case from that of the stored group '{twin}'",
             code="conflict",
         )
-    identifiers = key_identifiers(group_store=groups, org=body.name)
-    if named := damaged_keys_naming(identifiers=identifiers, key_store=keys, org=body.name):
-        told = DamagedKeyFileError(named)
+    identifiers = key_identifiers(group_store=stores.groups, org=body.name)
+    if named := damaged_files_naming(identifiers=identifiers, stores=stores, org=body.name):
+        told = DamagedRecordFileError(named)
         raise _not_created(told, f"{told}.")
     tenant_ids = org_tenant_ids(body)
     refuse_held_tenant_ids(hunts, body.name, tenant_ids)
@@ -574,8 +587,8 @@ async def delete_org(
     rather than reading the rows the org left behind. A production+team posture
     routes that hunt change to review, and the ``X-DFE-Review-Required`` header says so.
 
-    An API key file, or a file of the org's admin or viewer group, that does not load
-    answers 503, changing nothing.
+    An API key, account or sign-in provider file, or a file of the org's admin or viewer
+    group, that does not load answers 503, changing nothing.
 
     Your org cannot be deleted, nor can an org another org's ingest credential binds
     or a fetched source names: each answers 409. The listeners its ingest credentials
@@ -597,7 +610,9 @@ async def delete_org(
     groups = request.app.state.group_store
     keys = request.app.state.api_key_store
     outcome, held = await run_blocking(
-        functools.partial(_delete_hunts_first, registry, groups, keys, hunts, name, user.user_id)
+        functools.partial(
+            _delete_hunts_first, registry, _org_stores(request), hunts, name, user.user_id
+        )
     )
     # Everything bound to the org goes with it, and only after every refusal above.
     await delete_org_providers(actor=user.user_id, org=name, request=request)
@@ -642,7 +657,7 @@ async def delete_org(
 
 
 def _delete_hunts_first(
-    registry: OrgRegistry, groups: Any, keys: Any, hunts: Any, name: str, actor: str
+    registry: OrgRegistry, stores: OrgStores, hunts: Any, name: str, actor: str
 ) -> tuple[WriteOutcome | None, frozenset[IngestListener]]:
     """Refuse a delete the org's dependants forbid, then take its tenant ids out of its hunts.
 
@@ -650,7 +665,7 @@ def _delete_hunts_first(
         ProblemError: 404 ``not_found``, 409 ``home_org`` for your org,
             409 ``org_bound`` for one another org's ingest credential binds, 409
             ``org_in_use`` for one a fetched source names, or 503 ``service_unavailable``
-            where an API key file or a file of its admin or viewer group does not load.
+            where a record file or a file of its admin or viewer group does not load.
         ListenersNotStoredError: Answered 503, its listeners could not be closed first.
 
     Returns:
@@ -667,7 +682,7 @@ def _delete_hunts_first(
         raise ProblemError(409, str(exc), code="org_bound") from exc
     refuse_org_named_by_sources(name)
     try:
-        check_org_role_groups(group_store=groups, org=name)
+        check_org_role_groups(group_store=stores.groups, org=name)
     except OrgRecordsLeftError as exc:
         raise backend_failure(
             503,
@@ -679,15 +694,15 @@ def _delete_hunts_first(
             event="org role groups not readable",
             route="/api/v1/orgs",
         ) from exc
-    if damaged := keys.damaged():
-        told = DamagedKeyFileError([path.name for path in damaged])
+    if damaged := damaged_files(stores):
+        told = DamagedRecordFileError(damaged)
         raise backend_failure(
             503,
             ErrorCode.SERVICE_UNAVAILABLE,
             f"The org was not deleted, and nothing changed, because {told}. Fix the file, then "
             "send the request again.",
             told,
-            event="org delete over an unloadable API key file",
+            event="org delete over a record file that does not load",
             route="/api/v1/orgs",
         )
     held = registry.hold_listeners(name)

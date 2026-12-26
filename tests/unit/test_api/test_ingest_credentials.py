@@ -31,6 +31,7 @@ from scalo.metrics import create_metrics
 from scalo.secrets import SecretsError
 
 from dfe_engine.api.deps import _registries
+from dfe_engine.api.v1 import ingest as ingest_api
 from dfe_engine.api.v1 import ingest_credentials as credentials_api
 from dfe_engine.api.v1 import orgs as orgs_api
 from dfe_engine.api.v1 import sources as sources_api
@@ -1427,6 +1428,104 @@ class TestClosingAListener:
 
         assert resp.status_code == 403, resp.text
         assert _listeners(client, admin_headers)["http"] == (False, 0)
+
+
+class _Otel:
+    """The otel tables as the receiver that started at ``started`` fills them, None for a failed read."""
+
+    def __init__(self) -> None:
+        self.started: float | None = None
+
+    def execute(self, sql, parameters, settings):
+        if self.started is None:
+            raise OSError("ClickHouse is down")
+        assert parameters["service"].startswith("dfe-receiver")
+        if "names" in parameters:
+            return [("start_time_seconds", self.started)]
+        return [(self.started, 1)]
+
+
+@pytest.fixture
+def otel(monkeypatch) -> _Otel:
+    held = _Otel()
+    monkeypatch.setattr(ingest_api, "get_interactive_clickhouse_client", lambda settings: held)
+    return held
+
+
+def _compose(app, tmp_path) -> GitCrud:
+    """``_wire`` on a deployment that renders the receiver's config itself, rendered once."""
+    gc = _wire(app, tmp_path)
+    app.state.settings.deployment.target = "docker"
+    app.state.settings.deployment.app_config_dir = str(tmp_path / "app-config")
+    appconfig.render(gc, app.state.settings)
+    return gc
+
+
+def _restarts(client, headers) -> dict[str, list[str]]:
+    """Each listener still waiting on a restart, with the commands it waits on."""
+    resp = client.get(LISTENERS, headers=headers)
+    assert resp.status_code == 200, resp.text
+    return {i["name"]: i["restart_required"] for i in resp.json()["items"] if i["restart_required"]}
+
+
+class TestAChangeWaitingOnARestart:
+    """With no chart to restart the receiver, the list says which changes it has yet to take."""
+
+    def test_a_close_is_reported_until_the_receiver_starts_again(
+        self, client, app, admin_headers, orgs, tmp_path, otel
+    ):
+        _compose(app, tmp_path)
+        before = _restarts(client, admin_headers)
+        closed = client.post(f"{LISTENERS}/http/close", headers=admin_headers).json()
+
+        otel.started = time.time() - 3600
+        waiting = _restarts(client, admin_headers)
+        otel.started = None
+        unread = _restarts(client, admin_headers)
+        otel.started = time.time() + 1
+        taken = _restarts(client, admin_headers)
+        otel.started = None
+        forgotten = _restarts(client, admin_headers)
+
+        assert before == {}
+        assert closed["restart_required"]
+        assert list(waiting) == ["http"]
+        assert waiting["http"][0] in closed["restart_required"]
+        assert unread == waiting
+        assert taken == {}
+        assert forgotten == {}
+
+    def test_an_open_is_reported_the_same_way(
+        self, client, app, admin_headers, orgs, tmp_path, otel
+    ):
+        _compose(app, tmp_path)
+        _close(client, admin_headers, "grpc")
+        otel.started = time.time() + 1
+        assert _restarts(client, admin_headers) == {}
+
+        otel.started = time.time() - 3600
+        client.post(f"{LISTENERS}/grpc/open", headers=admin_headers)
+
+        assert list(_restarts(client, admin_headers)) == ["grpc"]
+        assert _listeners(client, admin_headers)["grpc"] == (False, 0)
+
+    def test_a_credential_that_closes_one_is_reported(
+        self, client, app, admin_headers, orgs, tmp_path, otel
+    ):
+        _compose(app, tmp_path)
+
+        _create(client, admin_headers, listeners=["otlp"])
+
+        assert list(_restarts(client, admin_headers)) == ["otlp"]
+
+    def test_a_chart_deployment_reports_none(
+        self, client, app, admin_headers, orgs, tmp_path, otel
+    ):
+        _wire(app, tmp_path)
+
+        _close(client, admin_headers, "http")
+
+        assert _restarts(client, admin_headers) == {}
 
 
 class TestYourOrg:

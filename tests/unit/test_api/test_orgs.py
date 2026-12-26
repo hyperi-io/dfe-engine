@@ -481,29 +481,8 @@ class TestDeleteOrg:
         assert absent.status_code == 404
 
 
-def test_a_seeded_org_takes_no_admin_left_from_before(api_settings):
-    api_settings.orgs.seed_orgs = [SeedOrg(name="acme")]
-    app = create_app_without_reauth(settings=api_settings)
-    with TestClient(app):
-        app.state.account_store.create("kim", "pw-kim-2026-long")
-        app.state.group_store.add_member("acme-admins", "kim")
-        app.state.api_key_store.create("left", groups=["acme-admins"])
-        # A delete that stopped after the record went.
-        app.state.org_registry.delete("acme")
-    _registries.clear()
-
-    app = create_app_without_reauth(settings=api_settings)
-    with TestClient(app):
-        seeded = app.state.org_registry.get("acme")
-        members = present(app.state.group_store.get("acme-admins")).members
-        key = app.state.api_key_store.get("left")
-    _registries.clear()
-
-    assert (seeded is not None, members, key) == (True, [], None)
-
-
-@pytest.mark.parametrize("how", ["removed", "emptied"])
-def test_a_lost_organisations_folder_keeps_a_seeded_orgs_people(api_settings, how):
+@pytest.mark.parametrize("lost", ["the record", "the folder", "the folder's contents"])
+def test_a_seed_keeps_the_people_of_an_org_whose_record_has_gone(api_settings, lost):
     api_settings.orgs.seed_orgs = [SeedOrg(name="acme")]
     orgs_dir = Path(api_settings.config_dir) / "orgs"
     app = create_app_without_reauth(settings=api_settings)
@@ -513,9 +492,12 @@ def test_a_lost_organisations_folder_keeps_a_seeded_orgs_people(api_settings, ho
         app.state.group_store.add_member("acme-admins", "kim")
         app.state.api_key_store.create("live", groups=["acme-admins"])
     _registries.clear()
-    shutil.rmtree(orgs_dir)
-    if how == "emptied":
-        orgs_dir.mkdir()
+    if lost == "the record":
+        (orgs_dir / "acme.yaml").unlink()
+    else:
+        shutil.rmtree(orgs_dir)
+        if lost == "the folder's contents":
+            orgs_dir.mkdir()
 
     app = create_app_without_reauth(settings=api_settings)
     with TestClient(app):

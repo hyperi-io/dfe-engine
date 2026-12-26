@@ -6,13 +6,14 @@
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-"""What is bound to an org by its name: role groups, API keys, accounts and sign-in providers.
+"""What is bound to an org by its name: role groups, API keys, accounts, sign-in providers and ingest credentials.
 
 An org's name is all these records hold of it, so a later org of the name would take them. Whatever makes or deletes an org removes them here.
 """
 
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from scalo.logger import logger
@@ -38,14 +39,21 @@ if TYPE_CHECKING:
     from dfe_engine.auth.api_keys import APIKeyStore
     from dfe_engine.auth.groups import GroupStore
     from dfe_engine.auth.oidc.registry import OIDCProviderRegistry
+    from dfe_engine.orgs.registry import OrgRegistry
 
 
-class DamagedKeyFileError(OrgRecordsLeftError):
-    """API key files that do not load may name the org, so what they hold can't be told."""
+class DamagedRecordFileError(OrgRecordsLeftError):
+    """Record files that do not load may name the org, so what they hold can't be told."""
 
-    def __init__(self, files: list[str]) -> None:
-        listed = ", ".join(f"'{name}'" for name in files)
-        super().__init__(f"API key file {listed} does not load")
+    def __init__(self, files: list[tuple[str, Path]]) -> None:
+        kinds: dict[str, list[str]] = {}
+        for kind, path in files:
+            kinds.setdefault(kind, []).append(f"'{path.name}'")
+        super().__init__(
+            " and ".join(
+                f"{kind} file {', '.join(names)} does not load" for kind, names in kinds.items()
+            )
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +66,7 @@ class OrgStores:
         accounts: Accounts.
         providers: Sign-in providers.
         secrets: Where the providers' secrets are stored.
+        registry: The org registry, which holds the ingest credentials.
     """
 
     groups: GroupStore
@@ -65,6 +74,7 @@ class OrgStores:
     accounts: AccountStore | None = None
     providers: OIDCProviderRegistry | None = None
     secrets: Any | None = None
+    registry: OrgRegistry | None = None
 
 
 def key_identifiers(*, group_store: GroupStore, org: str) -> set[str]:
@@ -90,21 +100,36 @@ def key_identifiers(*, group_store: GroupStore, org: str) -> set[str]:
     return found
 
 
-def damaged_keys_naming(*, identifiers: set[str], key_store: APIKeyStore, org: str) -> list[str]:
-    """The key files that do not load and may name *org* or one of its groups."""
+def damaged_files(stores: OrgStores) -> list[tuple[str, Path]]:
+    """Each stored record file that does not load, with the kind of record it holds."""
+    found: list[tuple[str, Path]] = []
+    if stores.keys is not None:
+        found += [("API key", path) for path in stores.keys.damaged()]
+    if stores.providers is not None:
+        found += [("sign-in provider", path) for path in stores.providers.damaged()]
+    if stores.accounts is not None:
+        found += [("account", path) for path in stores.accounts.damaged_files()]
+    return found
+
+
+def _may_name(path: Path, pattern: re.Pattern[str]) -> bool:
+    """Whether the damaged file *path* may name what *pattern* matches."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError, UnicodeDecodeError:
+        return True  # what it names can't be told
+    # Nor can it from a file emptied or zeroed.
+    return not text.strip() or "\0" in text or bool(pattern.search(text))
+
+
+def damaged_files_naming(
+    *, identifiers: set[str], stores: OrgStores, org: str
+) -> list[tuple[str, Path]]:
+    """The record files that do not load and may name *org* or one of its groups."""
     words = {org, *org_role_groups(org=org), *identifiers}
     either = "|".join(re.escape(word) for word in sorted(words))
     pattern = re.compile(rf"(?<![\w.-])(?:{either})(?![\w.-])")
-    named = []
-    for path in key_store.damaged():
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            named.append(path.name)  # what it names can't be told
-            continue
-        if pattern.search(text):
-            named.append(path.name)
-    return named
+    return [(kind, path) for kind, path in damaged_files(stores) if _may_name(path, pattern)]
 
 
 def revoke_org_keys(
@@ -151,7 +176,7 @@ def remove_org_accounts(
     Returns:
         The names of the accounts deleted.
     """
-    # A file that does not load signs nobody in, so it stops no create or delete.
+    # A file that does not load is passed over here: the routes judge it before any change.
     doomed = [
         account
         for account in account_store.scan(skip_unreadable=True)
@@ -188,7 +213,7 @@ def remove_org_providers(
     """
     bound = [(name, provider) for name, provider in providers.list() if provider.org == org]
     for name, provider in bound:
-        unlink_provider(org=org, provider=name, store=account_store)
+        unlink_provider(org=org, provider=name, store=account_store, skip_unreadable=True)
         providers.delete(name)
         removed.append(name)
         delete_stored_secrets(provider=provider, store=secrets)
@@ -198,7 +223,7 @@ def remove_org_providers(
 def clear_earlier_org(
     *, actor: str, org: str, removed_providers: list[str] | None = None, stores: OrgStores
 ) -> None:
-    """Remove what is bound to *org*: its two groups, then its keys, providers and accounts.
+    """Remove what is bound to *org*: its ingest tokens, its two groups, then its keys, providers and accounts.
 
     Whatever makes an org calls this before it writes the record, and a delete again once the record has gone. The groups go first, so no key can be minted naming them while the keys are swept.
 
@@ -215,10 +240,11 @@ def clear_earlier_org(
     try:
         # Read before the groups go, since only they hold their provider ids.
         identifiers = key_identifiers(group_store=stores.groups, org=org)
-        if stores.keys is not None:
-            named = damaged_keys_naming(identifiers=identifiers, key_store=stores.keys, org=org)
-            if named:
-                raise DamagedKeyFileError(named)
+        if named := damaged_files_naming(identifiers=identifiers, stores=stores, org=org):
+            raise DamagedRecordFileError(named)
+        if stores.registry is not None:
+            for credential in stores.registry.remove_left_credentials(org):
+                audit_resource_change(actor, "ingest_credential", credential, "deleted")
         drop_org_role_groups(group_store=stores.groups, org=org)
         if stores.keys is not None:
             revoke_org_keys(actor=actor, identifiers=identifiers, key_store=stores.keys, org=org)

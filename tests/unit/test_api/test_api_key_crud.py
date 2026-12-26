@@ -242,6 +242,24 @@ class TestRevokeAPIKey:
         names = [k["name"] for k in list_resp.json()["items"]]
         assert "revoke-key" not in names
 
+    @pytest.mark.parametrize("content", ["groups: [", "name: [1]\ngroups: 3\n", ""])
+    def test_a_damaged_key_file_answers_503_to_the_list_and_the_revoke(
+        self, client, app, admin_headers, content
+    ):
+        created = client.post("/api/v1/auth/api-keys", json={"name": "kept"}, headers=admin_headers)
+        short_token = created.json()["short_token"]
+        damaged = app.state.api_key_store._keys_dir / "broken.yaml"
+        damaged.write_text(content, encoding="utf-8")
+
+        listed = client.get("/api/v1/auth/api-keys", headers=admin_headers)
+        revoked = client.delete(f"/api/v1/auth/api-keys/{short_token}", headers=admin_headers)
+
+        for resp in (listed, revoked):
+            assert resp.status_code == 503, resp.text
+            assert resp.json()["code"] == "service_unavailable"
+            assert "API key file 'broken.yaml' does not load" in resp.json()["detail"]
+        assert app.state.api_key_store.get("kept") is not None
+
     def test_revoke_nonexistent_returns_404(self, client, admin_headers):
         resp = client.delete("/api/v1/auth/api-keys/deadbeef", headers=admin_headers)
         assert resp.status_code == 404

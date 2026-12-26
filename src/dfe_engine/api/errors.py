@@ -331,6 +331,7 @@ def install_exception_handlers(app: FastAPI) -> None:
     from dfe_engine.api.v1.scim import SCIM_ROOT, scim_error
     from dfe_engine.appmgmt.appconfig import SharedInstanceConflictError
     from dfe_engine.appmgmt.contract import RefusedConfigError
+    from dfe_engine.auth.api_keys import UnreadableKeyFileError
     from dfe_engine.auth.auth_settings import AuthSettingsError
     from dfe_engine.auth.models import AuthenticationError, AuthorizationError
     from dfe_engine.auth.protected_accounts import ProtectedAccountError
@@ -429,6 +430,18 @@ def install_exception_handlers(app: FastAPI) -> None:
             RECORD_NOT_CHANGED_MESSAGE,
             exc.__cause__ or exc,
             event="record not changed",
+            route=route_template(request.scope),
+        )
+        return problem_response(error.problem, error.headers)
+
+    @app.exception_handler(UnreadableKeyFileError)
+    async def unreadable_key_file(request: Request, exc: UnreadableKeyFileError):
+        error = backend_failure(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            f"{exc}. Fix the file, then send the request again.",
+            exc,
+            event="API key file not loadable",
             route=route_template(request.scope),
         )
         return problem_response(error.problem, error.headers)

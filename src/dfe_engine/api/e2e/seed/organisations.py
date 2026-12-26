@@ -103,6 +103,7 @@ class Organisations(Seed):
                 keys=self._api_key_store,
                 accounts=self._account_store,
                 providers=self._oidc_registry,
+                registry=self._org_registry,
             )
             clear_earlier_org(actor=SEED_ACTOR, org=name, stores=stores)
             self._org_registry.create(name, org_ids=org_ids, display_name=display_name)
