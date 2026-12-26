@@ -46,6 +46,7 @@ from dfe_engine.api.deps import (
     CurrentUser,
     Settings,
     allowed_at_system_or_own_org,
+    claims_unreadable_org,
     held_orgs,
     reads_every_org,
     require_action,
@@ -53,7 +54,12 @@ from dfe_engine.api.deps import (
 )
 from dfe_engine.api.v1.sources import held_source_orgs
 from dfe_engine.auth.rbac_scopes import scopes_dict
-from dfe_engine.governance.ch.models import ChServiceRole, default_service_roles, org_user_name
+from dfe_engine.governance.ch.models import (
+    ChServiceRole,
+    default_service_roles,
+    org_secret_path,
+    org_user_name,
+)
 from dfe_engine.schema.plan import object_names
 
 router = APIRouter(prefix="/hyperdx", tags=["Search"])
@@ -143,11 +149,11 @@ def _resolve_identity(request: Request, user) -> ConnectionIdentity | _Refusal:
 
     # A held caller reads as exactly one registered org, held as every org-held read holds it.
     matched = held_orgs(request, user, scopes_dict["query_execute"])
-    if len(matched) != 1:
+    if len(matched) != 1 or claims_unreadable_org(request, user):
         return _Refusal("no_single_org", "caller does not resolve to exactly one org")
 
     org = matched[0]
-    return ConnectionIdentity(org.name, org_user_name(org.name), f"ch/orgs/{org.name}")
+    return ConnectionIdentity(org.name, org_user_name(org.name), org_secret_path(org.name))
 
 
 def hyperdx_identity(request: Request, user) -> str:

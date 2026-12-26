@@ -419,21 +419,30 @@ def _has_enabled_oidc_provider(ctx: SetupContext) -> bool:
 
 
 def _has_home_org(ctx: SetupContext) -> bool:
-    """Whether the deployment names a registered org as its own."""
-    return _home_org(ctx) is not None
+    """Whether the deployment names a registered org as its own, its file loading or not."""
+    registry, name = ctx.org_registry, _home_org_name(ctx)
+    if registry is None or name is None:
+        return False
+    return name in registry.unreadable() or registry.get(name) is not None
 
 
-def _home_org(ctx: SetupContext) -> Org | None:
-    """Your org, None while none is named or the doc naming it cannot be read."""
-    registry = ctx.org_registry
-    if registry is None:
+def _home_org_name(ctx: SetupContext) -> str | None:
+    """Your org's name, None while none is named or the doc naming it cannot be read."""
+    if ctx.org_registry is None:
         return None
     try:
-        name = registry.home_name()
+        return ctx.org_registry.home_name()
     except Exception as exc:  # setup-status answers before login, so a bad doc reads as unset
         logger.warning("your-organisation doc is unreadable", error=str(exc))
         return None
-    return registry.get(name) if name is not None else None
+
+
+def _home_org(ctx: SetupContext) -> Org | None:
+    """Your org, None while none is named or its doc or file cannot be read."""
+    registry, name = ctx.org_registry, _home_org_name(ctx)
+    if registry is None or name is None or name in registry.unreadable():
+        return None
+    return registry.get(name)
 
 
 def _has_real_user(ctx: SetupContext) -> bool:

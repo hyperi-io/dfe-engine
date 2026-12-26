@@ -27,11 +27,13 @@ from scalo.logger import logger
 
 from dfe_engine import __version__
 from dfe_engine.api.conventions import HIERARCHY
+from dfe_engine.delete_marks import SavedObjectsLeftError
 from dfe_engine.fastapi_telemetry import FASTAPI_TELEMETRY
 from dfe_engine.settings import DFESettings, e2e_routes_enabled, is_dev_posture, load_settings
 
 if TYPE_CHECKING:
     from dfe_engine.kafka.topics import TopicEnsureResult
+    from dfe_engine.orgs.lifecycle import FinishedDeletes
     from dfe_engine.orgs.tenancy import Tenancy
     from dfe_engine.schema.phase import SchemaBootstrapState
 
@@ -139,7 +141,13 @@ def _build_org_registry(app: FastAPI, settings: DFESettings) -> None:
 
     config_dir = settings.config_dir
     config_root = Path(config_dir) if config_dir else Path("config")
-    app.state.org_registry = OrgRegistry(config_root / "orgs")
+    app.state.org_registry = OrgRegistry(
+        config_root / "orgs", lock_timeout_seconds=settings.orgs.credential_lock_timeout_seconds
+    )
+    # Imported here: at module level the repository package imports this one.
+    from dfe_engine.repository.clearer import SavedObjects
+
+    app.state.saved_objects = SavedObjects(settings)
     app.state.org_registry.home = HomeOrgStore(
         config_dir=config_root, crud=getattr(app.state, "gitcrud", None)
     )
@@ -151,10 +159,14 @@ def _build_org_registry(app: FastAPI, settings: DFESettings) -> None:
 def _seed_orgs(app: FastAPI, settings: DFESettings, *, auth_dir: Path) -> None:
     """Read where your org is named, then seed the orgs the settings name."""
     from dfe_engine.api.deps import get_hunt_config_registry_optional
+    from dfe_engine.auth.accounts import AccountStore
     from dfe_engine.auth.api_keys import APIKeyStore
     from dfe_engine.auth.groups import GroupStore
+    from dfe_engine.auth.oidc.registry import OIDCProviderRegistry
     from dfe_engine.gitops.repo import GitopsRemoteError
+    from dfe_engine.orgs.bound_records import OrgStores
     from dfe_engine.orgs.seed import seed_orgs
+    from dfe_engine.secrets import build_secrets
 
     # Read once so sessions of root accounts are bound to your org from the first request.
     try:
@@ -163,15 +175,57 @@ def _seed_orgs(app: FastAPI, settings: DFESettings, *, auth_dir: Path) -> None:
         logger.warning("your organisation not read at startup", error=str(exc))
 
     try:
+        # The app's own stores are built after this step at start, so these read the same files.
+        groups = GroupStore(auth_dir / "groups", admin_name=settings.auth.local.admin_name)
+        groups.clear_saved = app.state.saved_objects
+        accounts = AccountStore(auth_dir / "accounts")
+        accounts.clear_saved = app.state.saved_objects
+        stores = OrgStores(
+            clear_saved=app.state.saved_objects,
+            groups=groups,
+            keys=APIKeyStore(auth_dir / "api-keys"),
+            accounts=accounts,
+            providers=OIDCProviderRegistry(auth_dir / "oidc-providers"),
+            secrets=getattr(app.state, "dfe_secrets", None) or build_secrets(settings.secrets),
+        )
         seed_orgs(
-            group_store=GroupStore(auth_dir / "groups", admin_name=settings.auth.local.admin_name),
-            key_store=APIKeyStore(auth_dir / "api-keys"),
+            stores=stores,
             registry=app.state.org_registry,
             seeds=settings.orgs.seed_orgs,
             hunts=get_hunt_config_registry_optional(),
         )
     except Exception as exc:  # a failed seed must never break startup
         logger.warning("organisations not seeded at startup", error=str(exc))
+
+
+def _finish_deletes_in_the_background(app: FastAPI) -> None:
+    """Finish each delete or dropped tenant id still marked, now and after every org write or account delete.
+
+    A run that leaves one unfinished is run again with back-off, so a delete made while
+    ClickHouse is down is finished once it answers.
+    """
+    import asyncio
+
+    from dfe_engine.api.v1.oidc_providers import refresh_relying_party
+    from dfe_engine.governance.ch import ReconcileMetrics, ReconcileTrigger
+
+    loop = asyncio.get_running_loop()
+
+    def finish() -> FinishedDeletes:
+        removed: list[str] = []
+        finished = app.state.org_lifecycle.finish_marked_deletes(removed=removed)
+        if removed:
+            # A deleted provider must stop serving sign-ins now, not at restart.
+            asyncio.run_coroutine_threadsafe(refresh_relying_party(app), loop)
+        return finished
+
+    trigger = ReconcileTrigger(
+        finish, metrics=ReconcileMetrics(app.state.metrics_manager), reconcile="saved_objects"
+    )
+    app.state.saved_objects_reconcile = trigger
+    app.state.org_registry.on_change(trigger.request)
+    app.state.account_store.on_delete_marked = trigger.request
+    trigger.request()
 
 
 def _seed_deploy_repo(gitcrud: Any, settings: DFESettings) -> None:
@@ -340,14 +394,20 @@ def _start_from_stored_content(
             reconciled, transforms = _compile_deploy_repo(app, settings, crud, source_registry)
 
     with _named_step("accounts"):
-        stores = accounts(gitcrud=crud, awaiting_repo=awaiting_repo)
+        stores = accounts(
+            gitcrud=crud, awaiting_repo=awaiting_repo, clear_saved=app.state.saved_objects
+        )
     # Seeded orgs skip the lifecycle, so every org's admin and viewer groups are made here.
     group_store = stores[1]
     with _named_step("org role groups"):
         for org in app.state.org_registry.list():
             try:
                 ensure_org_role_groups(group_store=group_store, org=org.name)
-            except (OSError, ValueError) as exc:  # a missing group must never break startup
+            except (
+                OSError,
+                SavedObjectsLeftError,
+                ValueError,
+            ) as exc:  # a missing group must never break startup
                 logger.warning("org role groups not created", org=org.name, error=str(exc))
 
     if crud is not None:
@@ -568,7 +628,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             request_view_converge(app.state)
             # The pass re-applied the dfe-schemas roles over the engine's budgets, and a
             # reconcile that got through before it found no projection tables to fill.
-            for name in TRIGGER_ATTRIBUTES:
+            # The table holding saved objects may only now be there.
+            for name in (*TRIGGER_ATTRIBUTES, "saved_objects_reconcile"):
                 trigger = getattr(app.state, name, None)
                 if trigger is not None:
                     trigger.request()
@@ -833,15 +894,26 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             logger.info("CH service-role reconcile complete")
 
     # Bootstrap org lifecycle manager
+    from dfe_engine.api.v1.oidc_providers import refresh_relying_party
+    from dfe_engine.orgs.bound_records import OrgStores
     from dfe_engine.orgs.lifecycle import OrgLifecycleManager
 
     hdx_client = getattr(app.state, "hyperdx_client", None)
     app.state.org_lifecycle = OrgLifecycleManager(
         registry=app.state.org_registry,
         hyperdx_client=hdx_client,
-        group_store=app.state.group_store,
-        key_store=app.state.api_key_store,
+        stores=OrgStores(
+            groups=app.state.group_store,
+            keys=app.state.api_key_store,
+            accounts=app.state.account_store,
+            providers=app.state.oidc_provider_registry,
+            secrets=app.state.dfe_secrets,
+            registry=app.state.org_registry,
+            clear_saved=app.state.saved_objects,
+        ),
+        on_providers_removed=functools.partial(refresh_relying_party, app),
     )
+    _finish_deletes_in_the_background(app)
     # Bootstrap JIT provisioner
     from dfe_engine.auth.jit import JitProvisioner
 
@@ -1113,7 +1185,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             await asyncio.to_thread(source_trigger.close, 10.0)
     from dfe_engine.governance.ch import TRIGGER_ATTRIBUTES
 
-    for attribute in TRIGGER_ATTRIBUTES:
+    for attribute in (*TRIGGER_ATTRIBUTES, "saved_objects_reconcile"):
         reconcile_trigger = getattr(app.state, attribute, None)
         if reconcile_trigger is not None:
             # A run reads the org and group stores, so it ends before the stores close.

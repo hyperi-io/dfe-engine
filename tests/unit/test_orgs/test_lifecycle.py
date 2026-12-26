@@ -24,6 +24,7 @@ import pytest
 from scalo.secrets import SecretsError
 
 from dfe_engine.auth.groups import GroupStore
+from dfe_engine.orgs.bound_records import OrgStores
 from dfe_engine.orgs.lifecycle import OrgLifecycleManager
 from dfe_engine.orgs.registry import OrgRegistry
 from tests.support.present import present
@@ -176,7 +177,7 @@ def _group_shapes(*, store) -> dict[str, tuple[list[str], str]]:
 @pytest.mark.asyncio
 async def test_create_org_makes_its_admin_and_viewer_groups(registry, tmp_path):
     groups = make_group_store(directory=tmp_path / "groups")
-    manager = OrgLifecycleManager(registry, group_store=groups, hyperdx_client=None)
+    manager = OrgLifecycleManager(registry, stores=OrgStores(groups=groups), hyperdx_client=None)
     await manager.create_org("acme", admin_id="admin")
     assert _group_shapes(store=groups) == {
         "acme-admins": (["org_admin"], "org:acme"),
@@ -187,7 +188,7 @@ async def test_create_org_makes_its_admin_and_viewer_groups(registry, tmp_path):
 @pytest.mark.asyncio
 async def test_a_create_whose_groups_fail_can_be_sent_again(registry, tmp_path, monkeypatch):
     groups = make_group_store(directory=tmp_path / "groups")
-    manager = OrgLifecycleManager(registry, group_store=groups, hyperdx_client=None)
+    manager = OrgLifecycleManager(registry, stores=OrgStores(groups=groups), hyperdx_client=None)
     real = GroupStore.create
 
     def full(self, name, *args, **kwargs):
@@ -206,9 +207,24 @@ async def test_a_create_whose_groups_fail_can_be_sent_again(registry, tmp_path, 
 
 
 @pytest.mark.asyncio
+async def test_a_create_that_dies_at_the_record_leaves_no_group(registry, tmp_path, monkeypatch):
+    groups = make_group_store(directory=tmp_path / "groups")
+    manager = OrgLifecycleManager(registry, stores=OrgStores(groups=groups), hyperdx_client=None)
+
+    def full(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(registry, "create", full)
+    with pytest.raises(OSError, match="No space left"):
+        await manager.create_org("acme", admin_id="admin")
+
+    assert groups.list() == []
+
+
+@pytest.mark.asyncio
 async def test_delete_org_drops_its_groups_and_keeps_anothers(registry, tmp_path):
     groups = make_group_store(directory=tmp_path / "groups")
-    manager = OrgLifecycleManager(registry, group_store=groups, hyperdx_client=None)
+    manager = OrgLifecycleManager(registry, stores=OrgStores(groups=groups), hyperdx_client=None)
     await manager.create_org("acme", admin_id="admin")
     await manager.create_org("globex", admin_id="admin")
     groups.add_member("acme-viewers", "kim")
@@ -220,7 +236,7 @@ async def test_delete_org_drops_its_groups_and_keeps_anothers(registry, tmp_path
 @pytest.mark.asyncio
 async def test_a_refused_delete_keeps_the_orgs_groups_and_members(registry, tmp_path, monkeypatch):
     groups = make_group_store(directory=tmp_path / "groups")
-    manager = OrgLifecycleManager(registry, group_store=groups, hyperdx_client=None)
+    manager = OrgLifecycleManager(registry, stores=OrgStores(groups=groups), hyperdx_client=None)
     await manager.create_org("acme", admin_id="admin")
     groups.add_member("acme-viewers", "kim")
     before = _group_shapes(store=groups)

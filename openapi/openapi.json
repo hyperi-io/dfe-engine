@@ -6673,7 +6673,7 @@
           "Organisations"
         ],
         "summary": "Create Org",
-        "description": "Create a new customer organisation (admin only).\n\nIf the Search integration is enabled, the lifecycle manager handles\nteam creation as part of org provisioning.  Failure is non-fatal.\n\nA hunt already naming the org, such as one whose org was deleted, has the new\norg's tenant ids stored first. A production+team posture routes that hunt\nchange to review, and the ``X-DFE-Review-Required`` header says so.\n\nThe admin and viewer groups a deleted org of this name left are removed first, with\nthe API keys bound to the name or naming only those groups, and the groups come off\nevery other key. The create answers 503, creating nothing, when that cannot be done,\nand 409 for a name differing only in case from a stored group's.",
+        "description": "Create a new customer organisation (admin only).\n\nIf the Search integration is enabled, the lifecycle manager handles\nteam creation as part of org provisioning.  Failure is non-fatal.\n\nA hunt already naming the org, such as one whose org was deleted, has the new\norg's tenant ids stored first. A production+team posture routes that hunt\nchange to review, and the ``X-DFE-Review-Required`` header says so.\n\nWhatever is still bound to the name is removed first: the admin and viewer groups, the\naccounts and sign-in providers, the API keys bound to it or naming only those groups,\nand the groups come off every other key. The create answers 503, creating nothing, when\nthat cannot be done, and 409 for a name differing only in case from a stored group's.",
         "operationId": "orgs.create",
         "requestBody": {
           "required": true,
@@ -7264,7 +7264,7 @@
           "Organisations"
         ],
         "summary": "Delete Org",
-        "description": "Delete an organisation (admin only), and the ingest credentials it owns.\n\nEvery hunt naming the org loses its stored tenant ids first and keeps the name,\nso it fails as ``unknown_customers`` and holds its watermark until it is edited,\nrather than reading the rows the org left behind. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says so.\n\nA file of the org's admin or viewer group that does not load answers 503, changing\nnothing.\n\nYour org cannot be deleted, nor can an org another org's ingest credential binds\nor a fetched source names: each answers 409. The listeners its ingest credentials\nlist are closed first, and the delete answers 503, changing nothing, when the closed\nlist cannot record them. A listener another write adds after that check is confirmed\nlast, so a 503 there says what was already changed.\n\nThe org's tokens come off the receiver before anything is deleted, and a delete that\ncannot do that answers 503 with the org kept. Send it again to finish.\n\nIts API keys are revoked, and its admin and viewer groups come off every other key.\nA key that named no other group is revoked too.\n\nThe org's admin and viewer groups go last. When they cannot be removed the delete\nanswers 500, saying the org is gone and the groups are left.",
+        "description": "Delete an organisation (admin only), and the ingest credentials it owns.\n\nEvery hunt naming the org loses its stored tenant ids first and keeps the name,\nso it fails as ``unknown_customers`` and holds its watermark until it is edited,\nrather than reading the rows the org left behind. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says so.\n\nAn API key, account or sign-in provider file, or a file of the org's admin or viewer\ngroup, that does not load answers 503, changing nothing.\n\nYour org cannot be deleted, nor can an org another org's ingest credential binds\nor a fetched source names: each answers 409. The listeners its ingest credentials\nlist are closed first, and the delete answers 503, changing nothing, when the closed\nlist cannot record them. A listener another write adds after that check is confirmed\nlast, so a 503 there says what was already changed.\n\nThe org's tokens come off the receiver before anything is deleted, and a delete that\ncannot do that answers 503 with the org kept. Send it again to finish.\n\nIts accounts, sign-in providers and API keys go with it, and its admin and viewer\ngroups, by name and by provider id, come off every other key. A key that named no\nother group is revoked too.\n\nThe org's admin and viewer groups go last. When they cannot be removed the delete\nanswers 500, saying the org is gone and the groups are left.",
         "operationId": "orgs.delete",
         "parameters": [
           {
@@ -7618,7 +7618,7 @@
           "Ingest credentials"
         ],
         "summary": "Apply Ingest Credential",
-        "description": "Create an ingest credential and mint its token, or change what it binds.\n\n``If-None-Match: *`` creates it and answers 201 with the token, once.\n``If-Match: <etag>`` updates its orgs, default org and listeners and keeps its\ntoken, and answers 503, changing nothing, when it drops a listener the closed\nlist cannot record or the token cannot be taken off. Once the edit is stored it\nanswers 200, and ``apps_sync_error`` says so where the bearer secrets were not\nrewritten. A credential id is unique across every org, so creating one another org\nholds answers 409 ``credential_id_taken``, as does the engine's own\n``dfe-engine-synthetic-data``. A binding the receiver could not\nhold answers 422 ``invalid_binding`` with a field error for each problem. A write\nanother one got to first answers 412 where its precondition no longer holds, else\n409 ``conflict``, and changes nothing.",
+        "description": "Create an ingest credential and mint its token, or change what it binds.\n\n``If-None-Match: *`` creates it and answers 201 with the token, once.\n``If-Match: <etag>`` updates its orgs, default org and listeners and keeps its\ntoken, and answers 503, changing nothing, when it drops a listener the closed\nlist cannot record or the token cannot be taken off. Once the edit is stored it\nanswers 200, and ``apps_sync_error`` says so where the bearer secrets were not\nrewritten. A credential id is unique across every org, so creating one another org\nholds answers 409 ``credential_id_taken``, as does the engine's own\n``dfe-engine-synthetic-data``. Below system scope, listing a listener that needs no\ntoken yet answers 409 ``listener_open``. A binding the receiver could not\nhold answers 422 ``invalid_binding`` with a field error for each problem. A write\nanother one got to first answers 412 where its precondition no longer holds, else\n409 ``conflict``, and changes nothing.",
         "operationId": "orgs.ingest-credentials.apply",
         "parameters": [
           {
@@ -11888,6 +11888,131 @@
             "skip": true,
             "filter": false
           }
+        }
+      }
+    },
+    "/api/v1/ingest/listeners/{listener}/close": {
+      "post": {
+        "tags": [
+          "Ingest rules"
+        ],
+        "summary": "Close Ingest Listener",
+        "description": "Make a listener take only requests with a token, from every org's senders.\n\nAn org's admin can add an ingest credential to it from then. A sender without a\ntoken gets 401 once the receiver has the change. Closing a closed listener changes\nnothing.",
+        "operationId": "ingest.listeners.close",
+        "parameters": [
+          {
+            "name": "listener",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "enum": [
+                "http",
+                "grpc",
+                "otlp",
+                "splunk_hec",
+                "prometheus_rw"
+              ],
+              "type": "string",
+              "title": "Listener"
+            }
+          },
+          {
+            "name": "dry_run",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Validate and report the change without committing it",
+              "default": false,
+              "title": "Dry Run"
+            },
+            "description": "Validate and report the change without committing it"
+          },
+          {
+            "name": "X-DFE-Reauth",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "The grant POST /auth/reauth returned for this change",
+              "default": "",
+              "title": "X-Dfe-Reauth"
+            },
+            "description": "The grant POST /auth/reauth returned for this change"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestListenerWriteResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "ingest",
+          "resource": "listeners",
+          "hierarchy": [
+            "ingest",
+            "listeners"
+          ],
+          "verb": "close",
+          "read_only": false,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "org:ingest_credentials:write"
         }
       }
     },
@@ -46502,6 +46627,14 @@
             ],
             "title": "Closed Reason",
             "description": "Why every listener reads as closed, when the closed list cannot be read"
+          },
+          "restart_required": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Restart Required",
+            "description": "One command per app still to restart before this listener behaves as token_required says. Set until the app reports a start since the change. Empty where a chart restarts it"
           }
         },
         "type": "object",
@@ -46549,6 +46682,14 @@
             "title": "Closed Reason",
             "description": "Why every listener reads as closed, when the closed list cannot be read"
           },
+          "restart_required": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Restart Required",
+            "description": "One command per app that cannot take the change in place"
+          },
           "dry_run": {
             "type": "boolean",
             "title": "Dry Run",
@@ -46573,14 +46714,6 @@
             ],
             "title": "Apps Sync Error",
             "description": "Why the app overlays were not brought into step, if not"
-          },
-          "restart_required": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "Restart Required",
-            "description": "One command per app that cannot take the change in place"
           }
         },
         "type": "object",

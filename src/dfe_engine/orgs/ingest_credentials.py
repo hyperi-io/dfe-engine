@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field
+from scalo.logger import logger
 
 from dfe_engine.yaml_utils import yaml_load, yaml_staged
 
@@ -124,8 +125,8 @@ class IngestCredentialRegistry:
     write adds to it, and returns those it newly closed. ``unlisting`` is called with a stored credential and the
     listeners a write is about to take it off, and raises to refuse the write. ``revoking``
     is called with a credential about to be stored with fewer listeners, before it is, and
-    raises to refuse the write. ``lock`` is held from ``revoking`` until the record is
-    stored.
+    raises to refuse the write. ``lock`` is held from the last look at the stored record
+    until it is replaced or removed, and every engine on this directory takes the same one.
     """
 
     def __init__(
@@ -160,6 +161,20 @@ class IngestCredentialRegistry:
         """Every credential, sorted by id."""
         return [self._read(p) for p in sorted(self._dir.glob("*.yaml"))]
 
+    def readable(self) -> builtins.list[IngestCredential]:
+        """Every credential whose file loads, sorted by id."""
+        found = []
+        for path in sorted(self._dir.glob("*.yaml")):
+            try:
+                found.append(self._read(path))
+            except Exception as exc:  # a parse, a shape or a read failure all leave it unloadable
+                logger.warning(
+                    "Skipped an ingest credential file that does not load",
+                    path=str(path),
+                    error=str(exc),
+                )
+        return found
+
     def owned_by(self, org: str) -> builtins.list[IngestCredential]:
         """The credentials *org* owns, sorted by id."""
         return [c for c in self.list() if c.org == org]
@@ -174,6 +189,7 @@ class IngestCredentialRegistry:
         *,
         new: bool = False,
         current: IngestCredential | None = None,
+        admit: Callable[[], None] | None = None,
     ) -> frozenset[IngestListener]:
         """Create or replace *credential*, closing the listeners it adds first.
 
@@ -181,6 +197,8 @@ class IngestCredentialRegistry:
             credential: The credential to store.
             new: Store it only where no credential has its id.
             current: Store it only where the stored credential is still this one.
+            admit: Called once no other credential write or org delete can land before
+                this one. What it raises refuses the write.
 
         Returns:
             The listeners that needed no token until this write.
@@ -191,8 +209,8 @@ class IngestCredentialRegistry:
                 ``current``, or it moved while the list was being written.
             ListenersNotStoredError: It takes the credential off a listener the list
                 could not be shown to hold. Nothing is written.
-            SecretsError: Its token could not be taken off a listener it drops. Nothing
-                is written.
+            SecretsError: Its token could not be taken off a listener it drops, or another
+                engine's write did not end in time. Nothing is written.
             RecordNotChangedError: The disk refused the record once the token was off.
         """
         _checked_condition(new=new, current=current)
@@ -210,10 +228,13 @@ class IngestCredentialRegistry:
         # place after the list is stored, so a crash between the two leaves listeners closed.
         with yaml_staged(record, self._path(credential)) as place:
             closed = self._listing(credential, added)
-            self._require_unmoved(credential.name, held)
             with self._lock:
+                self._require_unmoved(credential.name, held)
+                if admit is not None:
+                    admit()
                 if dropped:
                     self._revoking(credential)
+                    # A writer that takes no lock, such as an editor, may have changed it.
                     try:
                         self._require_unmoved(credential.name, held)
                     except CredentialChangedError:
@@ -260,6 +281,7 @@ class IngestCredentialRegistry:
             RevokedCredentialChangedError: It moved while ``revoke`` ran, and is kept.
             CredentialGoneError: Another write removed it while this one was deleting it.
             RecordNotChangedError: The disk kept the record.
+            SecretsError: Another engine's write did not end in time. Nothing is removed.
         """
         held = self.get(name)
         if held is None:
@@ -268,27 +290,28 @@ class IngestCredentialRegistry:
             raise CredentialChangedError(f"Ingest credential '{name}' changed")
         if hold:
             self._unlisting(held, frozenset(held.listeners))
+        with self._lock:
             self._require_unmoved(name, held)
-        if revoke is not None:
-            revoke()
-            # Another replica may have written it while the secrets calls ran.
-            now = self.get(name)
-            if now is None:
-                raise CredentialGoneError(name)
-            if now != held:
-                raise RevokedCredentialChangedError(f"Ingest credential '{name}' changed")
-        try:
-            self._path(held).unlink()
-        except FileNotFoundError as exc:
-            raise CredentialGoneError(name) from exc
-        except OSError as exc:
-            raise RecordNotChangedError(f"Ingest credential '{name}' not removed") from exc
+            if revoke is not None:
+                revoke()
+                # A writer that takes no lock, such as an editor, may have changed it.
+                now = self.get(name)
+                if now is None:
+                    raise CredentialGoneError(name)
+                if now != held:
+                    raise RevokedCredentialChangedError(f"Ingest credential '{name}' changed")
+            try:
+                self._path(held).unlink()
+            except FileNotFoundError as exc:
+                raise CredentialGoneError(name) from exc
+            except OSError as exc:
+                raise RecordNotChangedError(f"Ingest credential '{name}' not removed") from exc
         if notify:
             self._changed(held.org)
         self._removed(held)
 
     def _require_unmoved(self, name: str, held: IngestCredential | None) -> None:
-        """Refuse a write another replica's beat while this one waited on the closed list.
+        """Refuse a write another one beat while this waited on the closed list or the lock.
 
         Raises:
             CredentialChangedError: The stored credential is no longer *held*.

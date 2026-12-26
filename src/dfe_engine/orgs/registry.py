@@ -24,15 +24,18 @@ Usage::
 """
 
 import builtins
+import hashlib
 import re
-import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ruamel.yaml.error import YAMLError
 from scalo.logger import logger
 
+from dfe_engine.delete_marks import DeleteMarks
+from dfe_engine.orgs.credential_lock import DEFAULT_TIMEOUT_SECONDS, CredentialLock
 from dfe_engine.orgs.ingest_credentials import (
     SYNTHETIC_DATA_CREDENTIAL,
     IngestCredential,
@@ -47,7 +50,7 @@ from dfe_engine.orgs.models import (
     HomeOrgError,
     Org,
 )
-from dfe_engine.orgs.tenant_scope import colliding_org, collision_refusal
+from dfe_engine.orgs.tenant_scope import colliding_org, collision_refusal, org_tenant_ids
 from dfe_engine.orgs.token_listeners import TokenListenerStore
 from dfe_engine.yaml_utils import contained_yaml_file, yaml_dump, yaml_load_cached
 
@@ -68,6 +71,28 @@ class OrgChangedError(ValueError):
     """The stored org moved while a write was waiting on the closed-listener list."""
 
 
+class UnreadableOrgError(RuntimeError):
+    """A request needs an org file that does not load.
+
+    Not a ``ValueError`` or ``KeyError``, which callers read as a bad request or an absent org.
+    """
+
+    def __init__(self, names: builtins.list[str]) -> None:
+        files = ", ".join(f"'{name}.yaml'" for name in names)
+        super().__init__(f"Org file {files} does not load")
+
+
+# What reading and validating an org file raises. An empty file raises TypeError.
+_LOAD_ERRORS = (OSError, RecursionError, TypeError, ValueError, YAMLError)
+
+# Every write puts these in an org's file, so one lacking any has been cut short or half edited.
+_WRITTEN_FIELDS = frozenset(Org.model_fields) - {"name"}
+
+
+class OrgIdsMovedError(OrgChangedError):
+    """The org's tenant ids changed between the caller's read and the write."""
+
+
 class OrgRegistry:
     """YAML-backed store for customer organisations.
 
@@ -79,15 +104,24 @@ class OrgRegistry:
     ``{orgs_dir}/ingest-credentials``, and their writes call the same listeners.
     """
 
-    def __init__(self, orgs_dir: Path) -> None:
+    def __init__(
+        self, orgs_dir: Path, *, lock_timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+    ) -> None:
         self._dir = Path(orgs_dir)
         self._dir.mkdir(parents=True, exist_ok=True)
+        # The deletes whose leftovers are not all gone.
+        self.deletes = DeleteMarks(self._dir)
         self._listeners: list[Callable[[], None]] = []
+        # What a lock timeout left undone, and who to ask to run it. The app sets the second.
+        self._left: dict[str, Callable[[], object]] = {}
+        self.on_left: Callable[[], None] | None = None
         self._removal_listeners: list[Callable[[IngestCredential], None]] = []
         self._revoker: Callable[[Callable[[Any], Any]], object] | None = None
-        # Held by every bearer secret sync, and from a revocation until its record is
-        # stored, so no sync puts a token back between the two.
-        self.bearer_lock = threading.RLock()
+        # Held by every bearer secret sync and credential write, one at a time across every
+        # engine on this directory.
+        self.bearer_lock = CredentialLock(
+            self._dir / ".ingest-credentials.lock", timeout_seconds=lock_timeout_seconds
+        )
         self.ingest_credentials = IngestCredentialRegistry(
             self._dir / "ingest-credentials",
             self._changed,
@@ -101,6 +135,12 @@ class OrgRegistry:
         self.token_listeners = TokenListenerStore(config_dir=self._dir.parent, crud=None)
         # Where your org is named. None leaves the registry with no org of its own.
         self.home: HomeOrgStore | None = None
+        # The files reported as not loading, so each is logged once until it loads again.
+        self._reported: set[str] = set()
+        # The digest of each file that failed twice, which is not parsed again while it matches.
+        self._failed: dict[str, bytes] = {}
+        # The orgs last reported as claiming one tenant id, so each clash is logged once.
+        self._clash: frozenset[str] = frozenset()
 
     # ------------------------------------------------------------------
     # Public API
@@ -220,6 +260,54 @@ class OrgRegistry:
         self.token_listeners.hold(listed - held)
         return held | listed
 
+    def leave(self, key: str, work: Callable[[], object]) -> None:
+        """Keep *work*, which the lock stopped, to be run again. One *key* is kept once."""
+        self._left[key] = work
+        if self.on_left is not None:
+            self.on_left()
+
+    @property
+    def has_left(self) -> bool:
+        """Whether anything a lock timeout stopped is still to be run."""
+        return bool(self._left)
+
+    def finish_left(self) -> None:
+        """Run what a lock timeout stopped.
+
+        What raises is kept for the next run, and the first error is raised once the rest
+        have run.
+        """
+        errors: builtins.list[Exception] = []
+        for key in list(self._left):
+            # Taken out first, so a timeout during the run is kept for the next.
+            work = self._left.pop(key)
+            try:
+                work()
+            except Exception as exc:  # raised below
+                self._left.setdefault(key, work)
+                errors.append(exc)
+        if errors:
+            raise errors[0]
+
+    def _require_free_ids(self, name: str, org_ids: builtins.list[str]) -> None:
+        """Raise ``ValueError`` where another org holds *name* or one of *org_ids*."""
+        # The ids are checked against every org's.
+        self.require_readable()
+        other = colliding_org(name, org_ids, self.list())
+        if other is not None:
+            raise ValueError(collision_refusal(name=name, org_ids=org_ids, other=other)[0])
+
+    def require_explained_ids(self, name: str, org_ids: builtins.list[str]) -> None:
+        """Raise ``SavedObjectsLeftError`` where a mark can't be read and *name* takes a new id.
+
+        A tenant id its record doesn't hold may be one the unread mark noted, with a deleted
+        org's saved objects still under it.
+        """
+        org = self.get(name)
+        held = set(org_tenant_ids(org)) if org is not None else set()
+        if set(org_ids or [name]) - held:
+            self.deletes.require_readable()
+
     def create(
         self,
         name: str,
@@ -245,25 +333,26 @@ class OrgRegistry:
         if re.fullmatch(ORG_NAME_PATTERN, name) is None:
             raise ValueError(f"Invalid org name: {name!r}")
         path = self._path(name)
-        if path.exists():
-            raise OrgExistsError(f"Org already exists: {name}")
-        if UNASSIGNED_ORG_ID in (name, *(org_ids or [])):
-            raise ValueError(UNASSIGNED_REFUSAL)
-        other = colliding_org(name, org_ids or [], self.list())
-        if other is not None:
-            raise ValueError(collision_refusal(name=name, org_ids=org_ids or [], other=other)[0])
+        # Checked and written under the lock every engine takes to write an org.
+        with self.bearer_lock:
+            if self.get(name) is not None:
+                raise OrgExistsError(f"Org already exists: {name}")
+            if UNASSIGNED_ORG_ID in (name, *(org_ids or [])):
+                raise ValueError(UNASSIGNED_REFUSAL)
+            self._require_free_ids(name, org_ids or [])
+            self.require_explained_ids(name, org_ids or [])
 
-        now = _now()
-        org = Org(
-            name=name,
-            display_name=display_name,
-            # An org always carries an ID: with none given, its name.
-            org_ids=org_ids or [name],
-            enabled=True,
-            created_at=now,
-            updated_at=now,
-        )
-        self._write(path, org)
+            now = _now()
+            org = Org(
+                name=name,
+                display_name=display_name,
+                # An org always carries an ID: with none given, its name.
+                org_ids=org_ids or [name],
+                enabled=True,
+                created_at=now,
+                updated_at=now,
+            )
+            self._write(path, org)
         self._changed(name)
         return org
 
@@ -275,25 +364,84 @@ class OrgRegistry:
 
         Returns:
             Org if found, None otherwise.
+
+        Raises:
+            UnreadableOrgError: Its file does not load, or another org claims one of its
+                tenant ids.
         """
         try:
             path = self._path(name)
         except KeyError:
             return None
-        if not path.exists():
-            return None
-        return self._read(path)
+        org = self._load(path)
+        if org is not None and name in self._claiming_one_id(self._read_all()[0]):
+            raise UnreadableOrgError([name])
+        return org
 
     def list(self) -> builtins.list[Org]:
-        """Return all orgs in the store.
+        """Return the orgs whose files load.
 
         Returns:
             List of Org objects (sorted by filename).
         """
-        return [self._read(p) for p in sorted(self._dir.glob("*.yaml"))]
+        return self.snapshot()[0]
+
+    def snapshot(self) -> tuple[builtins.list[Org], frozenset[str]]:
+        """The orgs whose files load, and the names of those whose files do not, in one read.
+
+        Orgs claiming one tenant id count as not loading, since neither's rows can be told apart.
+        """
+        orgs, unreadable = self._read_all()
+        clashing = self._claiming_one_id(orgs)
+        return [org for org in orgs if org.name not in clashing], unreadable | clashing
+
+    def _read_all(self) -> tuple[builtins.list[Org], frozenset[str]]:
+        """Every org whose file parses, and the names of the files that do not."""
+        orgs: builtins.list[Org] = []
+        unreadable: set[str] = set()
+        for path in sorted(self._dir.glob("*.yaml")):
+            try:
+                org = self._load(path)
+            except UnreadableOrgError:
+                unreadable.add(path.stem)
+                continue
+            if org is not None:
+                orgs.append(org)
+        return orgs, frozenset(unreadable)
+
+    def _claiming_one_id(self, orgs: builtins.list[Org]) -> frozenset[str]:
+        """The names of the orgs that declare a tenant id another of *orgs* declares."""
+        holders: dict[str, set[str]] = {}
+        for org in orgs:
+            for tenant in org_tenant_ids(org):
+                holders.setdefault(tenant, set()).add(org.name)
+        shared = {tenant: names for tenant, names in holders.items() if len(names) > 1}
+        clashing = frozenset().union(*shared.values())
+        if clashing and clashing != self._clash:
+            logger.error(
+                "orgs claim one tenant id, so each is skipped until their files are fixed",
+                orgs=sorted(clashing),
+                tenant_ids=sorted(shared),
+            )
+        self._clash = clashing
+        return clashing
+
+    def unreadable(self) -> frozenset[str]:
+        """The names of the orgs whose files do not load."""
+        return self.snapshot()[1]
+
+    def require_readable(self) -> None:
+        """Raise ``UnreadableOrgError`` while any org file does not load."""
+        if names := self.unreadable():
+            raise UnreadableOrgError(sorted(names))
 
     def update(
-        self, name: str, *, held: frozenset[IngestListener] = frozenset(), **fields: object
+        self,
+        name: str,
+        *,
+        held: frozenset[IngestListener] = frozenset(),
+        read_ids: builtins.list[str] | None = None,
+        **fields: object,
     ) -> Org:
         """Update mutable fields on an existing org.
 
@@ -302,6 +450,7 @@ class OrgRegistry:
         Args:
             name: Org to update.
             held: For a disable, the listeners the caller has confirmed closed.
+            read_ids: The ``org_ids`` the caller read, to write only while they are unchanged.
             **fields: Fields to update.
 
         Returns:
@@ -311,26 +460,25 @@ class OrgRegistry:
             KeyError: If no org with *name* exists.
             HomeOrgError: If the update would disable your org.
             ListenersNotStoredError: If a disable's listeners could not be closed first.
-            OrgChangedError: If the org moved while a disable was closing them.
-            SecretsError: If a disable's tokens could not be taken off the receiver.
+            OrgChangedError: If the org moved while a disable was closing them, or has gone.
+            SecretsError: If a disable's tokens could not be taken off the receiver, or
+                another engine's credential write did not end in time.
             RecordNotChangedError: If the disk refused a disable once they were.
             ValueError: If the update's tenant ids collide with another org's
                 name or tenant ids, or one does not match ``TENANT_ID_PATTERN``.
         """
         path = self._path(name)
-        if not path.exists():
+        before = self._load(path)
+        if before is None:
             raise KeyError(name)
-
-        org = before = self._read(path)
+        org = before
         self.refuse_home_update(after=org.model_copy(update=fields))
 
         new_org_ids = fields.get("org_ids")
         if isinstance(new_org_ids, list) and UNASSIGNED_ORG_ID in new_org_ids:
             raise ValueError(UNASSIGNED_REFUSAL)
         if isinstance(new_org_ids, list):
-            other = colliding_org(name, new_org_ids, self.list())
-            if other is not None:
-                raise ValueError(collision_refusal(name=name, org_ids=new_org_ids, other=other)[0])
+            self._require_free_ids(name, new_org_ids)
 
         update_dict: dict[str, object] = {}
         if "display_name" in fields:
@@ -347,6 +495,14 @@ class OrgRegistry:
             self._require_unmoved(name, before)
         disabling = fields.get("enabled") is False
         with self.bearer_lock:
+            if read_ids is not None:
+                stored = self.get(name)
+                if stored is None or stored.org_ids != read_ids:
+                    raise OrgIdsMovedError(f"Org '{name}' changed")
+            if isinstance(new_org_ids, list):
+                # Again under the lock, or another engine's write gives one id to two orgs.
+                self._require_free_ids(name, new_org_ids)
+                self.require_explained_ids(name, new_org_ids)
             if disabling:
                 self.revoke_org(name)
                 try:
@@ -355,6 +511,12 @@ class OrgRegistry:
                     # The revoke took a still-enabled org's tokens off.
                     self._changed(name)
                     raise
+            else:
+                # Read again under the lock, which every engine takes to write it.
+                stored = self.get(name)
+                if stored is None:
+                    raise OrgChangedError(f"Org '{name}' changed")
+                org = Org.model_validate({**stored.model_dump(), **update_dict})
             try:
                 self._write(path, org)
             except OSError as exc:
@@ -386,11 +548,13 @@ class OrgRegistry:
         """
         self.refuse_home_delete(name=name)
         path = self._path(name)
-        if not path.exists():
+        if self.get(name) is None:
             raise KeyError(name)
         refuse_bound_delete(name, self.ingest_credentials)
         self.hold_listeners(name, held=held)
         with self.bearer_lock:
+            # Checked again under the lock, which a credential write takes too.
+            refuse_bound_delete(name, self.ingest_credentials)
             self.revoke_org(name)
             # Told once at the end: a listener told part way would write the rest back.
             for credential in self.ingest_credentials.owned_by(name):
@@ -400,6 +564,32 @@ class OrgRegistry:
             except OSError as exc:
                 raise RecordNotChangedError(f"Org '{name}' not removed") from exc
         self._changed(name)
+
+    def holds(self, name: str) -> bool:
+        """Whether a file is there for org *name*, loadable or not."""
+        path = self._path(name)
+        return path.exists() or path.is_symlink()
+
+    def remove_left_credentials(self, name: str) -> builtins.list[str]:
+        """Remove the ingest credentials left under *name*, which has no record, with their tokens.
+
+        Returns:
+            The ids removed.
+
+        Raises:
+            SecretsError: The secrets backend or mirror Secret refused, so nothing is removed.
+        """
+        with self.bearer_lock:
+            # Looked at under the lock, or an org another engine has just made loses its own.
+            if self.holds(name):
+                return []
+            left = [c.name for c in self.ingest_credentials.readable() if c.org == name]
+            if left:
+                # With no record for the org, the secrets as compiled now leave its tokens out.
+                self.revoke_dropped()
+                for credential in left:
+                    self.ingest_credentials.delete(credential, hold=False, notify=False)
+        return left
 
     def home_name(self) -> str | None:
         """Your org's name as its doc names it, None with no store or none named. Raises ``ValueError`` when the doc cannot be read."""
@@ -449,15 +639,43 @@ class OrgRegistry:
             raise KeyError(name)
         return path
 
-    def _read(self, path: Path) -> Org:
-        """Load an Org from a YAML file.
+    def _load(self, path: Path) -> Org | None:
+        """Load an Org from a YAML file, None when there is no file.
 
         The name is derived from the filename stem -- it is not stored
         inside the YAML body.
+
+        Raises:
+            UnreadableOrgError: The file is there and does not load.
         """
-        data: dict = yaml_load_cached(path)
-        data["name"] = path.stem
-        return Org.model_validate(data)
+        # Taken ahead of the parse, and only for a file that has failed before.
+        seen = _digest(path) if path.name in self._reported else None
+        if seen is not None and self._failed.get(path.name) == seen:
+            raise UnreadableOrgError([path.stem])
+        try:
+            data: dict = yaml_load_cached(path)
+            data["name"] = path.stem
+            if missing := _WRITTEN_FIELDS - data.keys():
+                raise ValueError(f"Org file lacks {', '.join(sorted(missing))}")
+            org = Org.model_validate(data)
+        except _LOAD_ERRORS as exc:
+            # A link to nothing is a broken file, not an org that was never there.
+            if isinstance(exc, FileNotFoundError) and not path.is_symlink():
+                return None
+            if path.name not in self._reported:
+                self._reported.add(path.name)
+                # The class alone: a parse error's text can quote the file.
+                logger.error(
+                    "org file does not load, so its org is skipped until it is fixed",
+                    file=str(path),
+                    error_type=type(exc).__name__,
+                )
+            if seen is not None and not isinstance(exc, OSError):
+                self._failed[path.name] = seen
+            raise UnreadableOrgError([path.stem]) from exc
+        self._reported.discard(path.name)
+        self._failed.pop(path.name, None)
+        return org
 
     def _write(self, path: Path, org: Org) -> None:
         """Persist an Org to YAML, omitting the name field."""
@@ -484,6 +702,14 @@ def refuse_bound_delete(name: str, credentials: IngestCredentialRegistry) -> Non
         raise OrgBoundError(
             f"Org '{name}' is bound by ingest credential {held}: take it out of their orgs first"
         )
+
+
+def _digest(path: Path) -> bytes | None:
+    """The digest of *path*'s bytes, None where they can't be read."""
+    try:
+        return hashlib.sha256(path.read_bytes()).digest()
+    except OSError:
+        return None
 
 
 def _now() -> str:

@@ -58,8 +58,9 @@ ReconcileKind = Literal[
     "search_removals",
     "secret_mirrors",
     "source_views",
+    "saved_objects",
 ]
-"""Which reconcile a trigger runs: the full RBAC set, the service roles alone, the default TTL, the source deploys main has merged, the Search sources a delete left behind, the deployed sources' views, or the mirror Secrets a refused write left stale."""
+"""Which reconcile a trigger runs: the full RBAC set, the service roles alone, the default TTL, the source deploys main has merged, the Search sources a delete left behind, the deployed sources' views, the mirror Secrets a refused write left stale, or the saved objects of deleted orgs and groups."""
 
 # Long enough to fold the writes of one request and a UI saving several records
 # into one run, short beside the run itself.
@@ -83,6 +84,7 @@ _DESCRIBED: dict[str, str] = {
     "search_removals": "Search source removal",
     "secret_mirrors": "mirror Secret",
     "source_views": "source view",
+    "saved_objects": "deleted record",
 }
 
 

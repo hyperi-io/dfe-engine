@@ -424,6 +424,7 @@ async def _complete_login(
     jit = getattr(request.app.state, "jit_provisioner", None)
     if jit:
         try:
+            await jit.finish_earlier_deletes(identity.subject)
             jit.ensure_account(
                 identity.subject,
                 identity.groups,
@@ -721,6 +722,7 @@ async def oidc_link(
     if jit is None:
         raise _not_found(ticket.provider)
     try:
+        await jit.finish_earlier_deletes(ticket.subject)
         jit.complete_link(ticket=ticket)
     except (JitIdentityCollisionError, JitSubjectUnusableError) as exc:
         audit_login_denied(ticket.subject, "oidc", client_ip, exc.reason)

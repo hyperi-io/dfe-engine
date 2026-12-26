@@ -14,7 +14,11 @@ import pytest
 
 from dfe_engine.auth.api_keys import APIKeyStore
 from dfe_engine.auth.groups import GroupStore
-from dfe_engine.orgs.registry import OrgRegistry
+from dfe_engine.delete_marks import SavedObjectsLeftError
+from dfe_engine.orgs import seed as seed_module
+from dfe_engine.orgs.bound_records import OrgStores
+from dfe_engine.orgs.credential_lock import CredentialLockError
+from dfe_engine.orgs.registry import OrgExistsError, OrgRegistry
 from dfe_engine.orgs.role_groups import ensure_org_role_groups
 from dfe_engine.orgs.seed import seed_orgs
 from dfe_engine.settings import SeedOrg
@@ -36,32 +40,98 @@ def groups(tmp_path):
     return GroupStore(tmp_path / "groups")
 
 
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        OrgExistsError("made by another engine"),
+        CredentialLockError("held elsewhere"),
+        SavedObjectsLeftError("a deleted org"),
+    ],
+    ids=["made since the look", "the lock is held", "a mark can't be read"],
+)
+def test_one_seed_refused_at_the_write_leaves_the_rest(
+    groups, keys, registry, monkeypatch, refusal
+):
+    real = registry.create
+
+    def create(name: str, **kwargs):
+        if name == "acme":
+            raise refusal
+        return real(name, **kwargs)
+
+    monkeypatch.setattr(registry, "create", create)
+
+    created = seed_orgs(
+        stores=OrgStores(groups=groups, keys=keys),
+        registry=registry,
+        seeds=[SeedOrg(name="acme"), SeedOrg(name="globex")],
+    )
+
+    assert created == ["globex"]
+
+
 class TestSeedOrgs:
-    def test_a_seeded_org_takes_no_member_an_earlier_org_left(self, groups, keys, registry):
+    def test_a_seed_keeps_what_is_stored_under_its_name(self, groups, keys, registry, monkeypatch):
         ensure_org_role_groups(group_store=groups, org="acme")
         groups.add_member("acme-admins", "kim")
+        keys.create("live", groups=["acme-admins"])
+        warned: list[dict] = []
+        monkeypatch.setattr(
+            seed_module.logger, "warning", lambda _message, **fields: warned.append(fields)
+        )
 
         created = seed_orgs(
-            group_store=groups, key_store=keys, registry=registry, seeds=[SeedOrg(name="acme")]
+            stores=OrgStores(groups=groups, keys=keys),
+            registry=registry,
+            seeds=[SeedOrg(name="acme")],
         )
 
         assert created == ["acme"]
-        assert groups.get("acme-admins") is None
+        assert groups.get("acme-admins").members == ["kim"]
+        assert keys.get("live") is not None
+        assert warned == [
+            {
+                "org": "acme",
+                "members": 1,
+                "accounts": 0,
+                "api_keys": 1,
+                "providers": 0,
+                "ingest_credentials": 0,
+            }
+        ]
 
-    def test_a_seed_whose_old_group_does_not_load_is_not_created(
+    def test_a_seed_writes_the_org_beside_a_group_file_that_does_not_load(
         self, groups, keys, registry, tmp_path
     ):
-        (tmp_path / "groups" / "acme-admins.yaml").write_text("members: [", encoding="utf-8")
-        seeds = [SeedOrg(name="acme"), SeedOrg(name="globex")]
+        damaged = tmp_path / "groups" / "acme-admins.yaml"
+        damaged.write_text("members: [", encoding="utf-8")
 
-        created = seed_orgs(group_store=groups, key_store=keys, registry=registry, seeds=seeds)
+        created = seed_orgs(
+            stores=OrgStores(groups=groups, keys=keys),
+            registry=registry,
+            seeds=[SeedOrg(name="acme")],
+        )
 
-        assert (created, registry.get("acme")) == (["globex"], None)
+        assert created == ["acme"]
+        assert damaged.read_text(encoding="utf-8") == "members: ["
+
+    def test_a_seed_differing_only_in_case_from_a_stored_org_is_skipped(
+        self, groups, keys, registry
+    ):
+        seeds = [SeedOrg(name="Acme"), SeedOrg(name="acme", org_ids=["other"])]
+
+        created = seed_orgs(
+            stores=OrgStores(groups=groups, keys=keys), registry=registry, seeds=seeds
+        )
+
+        assert (created, registry.get("acme")) == (["Acme"], None)
 
     def test_creates_absent_org_with_its_fields(self, groups, keys, registry):
         seeds = [SeedOrg(display_name="Acme Corp", name="acme", org_ids=["acme", "acme-sub"])]
 
-        created = seed_orgs(group_store=groups, key_store=keys, registry=registry, seeds=seeds)
+        created = seed_orgs(
+            stores=OrgStores(groups=groups, keys=keys), registry=registry, seeds=seeds
+        )
 
         assert created == ["acme"]
         org = registry.get("acme")
@@ -73,7 +143,9 @@ class TestSeedOrgs:
         registry.create(display_name="Edited in console", name="acme", org_ids=["edited"])
         seeds = [SeedOrg(display_name="From config", name="acme", org_ids=["acme"])]
 
-        created = seed_orgs(group_store=groups, key_store=keys, registry=registry, seeds=seeds)
+        created = seed_orgs(
+            stores=OrgStores(groups=groups, keys=keys), registry=registry, seeds=seeds
+        )
 
         assert created == []
         org = registry.get("acme")
@@ -84,30 +156,41 @@ class TestSeedOrgs:
     def test_second_run_creates_nothing(self, groups, keys, registry):
         seeds = [SeedOrg(name="acme"), SeedOrg(name="globex")]
 
-        assert seed_orgs(group_store=groups, key_store=keys, registry=registry, seeds=seeds) == [
+        assert seed_orgs(
+            stores=OrgStores(groups=groups, keys=keys), registry=registry, seeds=seeds
+        ) == [
             "acme",
             "globex",
         ]
-        assert seed_orgs(group_store=groups, key_store=keys, registry=registry, seeds=seeds) == []
+        assert (
+            seed_orgs(stores=OrgStores(groups=groups, keys=keys), registry=registry, seeds=seeds)
+            == []
+        )
         assert [org.name for org in registry.list()] == ["acme", "globex"]
 
     def test_never_deletes_an_org_the_seed_does_not_name(self, groups, keys, registry):
         registry.create(name="made-in-console")
 
         seed_orgs(
-            group_store=groups, key_store=keys, registry=registry, seeds=[SeedOrg(name="acme")]
+            stores=OrgStores(groups=groups, keys=keys),
+            registry=registry,
+            seeds=[SeedOrg(name="acme")],
         )
 
         assert [org.name for org in registry.list()] == ["acme", "made-in-console"]
 
     def test_empty_seed_list_creates_nothing(self, groups, keys, registry):
-        assert seed_orgs(group_store=groups, key_store=keys, registry=registry, seeds=[]) == []
+        assert (
+            seed_orgs(stores=OrgStores(groups=groups, keys=keys), registry=registry, seeds=[]) == []
+        )
         assert registry.list() == []
 
     def test_a_seeded_org_alone_leaves_the_organisations_step_pending(self, groups, keys, registry):
         # The step asks which org is yours, which seeding an org does not answer.
         seed_orgs(
-            group_store=groups, key_store=keys, registry=registry, seeds=[SeedOrg(name="acme")]
+            stores=OrgStores(groups=groups, keys=keys),
+            registry=registry,
+            seeds=[SeedOrg(name="acme")],
         )
 
         state = SETUP_MACHINE.evaluate(SetupContext(org_registry=registry))
@@ -157,7 +240,9 @@ class TestASeedBesideTheHunts:
         _hunts(tmp_path, {"acme": []})
 
         assert seed_orgs(
-            group_store=groups, key_store=keys, registry=registry, seeds=[SeedOrg(name="acme")]
+            stores=OrgStores(groups=groups, keys=keys),
+            registry=registry,
+            seeds=[SeedOrg(name="acme")],
         ) == ["acme"]
 
         spec = load_specs(tmp_path / "hunts")["windows_hunt"]
@@ -170,7 +255,7 @@ class TestASeedBesideTheHunts:
         seeds = [SeedOrg(name="newcorp", org_ids=["t1"]), SeedOrg(name="globex")]
 
         assert seed_orgs(
-            group_store=groups, key_store=keys, registry=registry, seeds=seeds, hunts=hunts
+            stores=OrgStores(groups=groups, keys=keys), registry=registry, seeds=seeds, hunts=hunts
         ) == ["globex"]
 
         assert registry.get("newcorp") is None
@@ -184,7 +269,7 @@ class TestASeedBesideTheHunts:
         seeds = [SeedOrg(name="newcorp", org_ids=["t1"]), SeedOrg(name="globex")]
 
         assert seed_orgs(
-            group_store=groups, key_store=keys, registry=registry, seeds=seeds, hunts=hunts
+            stores=OrgStores(groups=groups, keys=keys), registry=registry, seeds=seeds, hunts=hunts
         ) == ["globex"]
 
         assert registry.get("newcorp") is None
@@ -213,7 +298,10 @@ class TestASeedBesideTheHunts:
         seeds = [SeedOrg(name="newcorp", org_ids=["t1"]), SeedOrg(name="globex")]
 
         assert seed_orgs(
-            group_store=groups, key_store=keys, registry=registry, seeds=seeds, hunts=_Hunts()
+            stores=OrgStores(groups=groups, keys=keys),
+            registry=registry,
+            seeds=seeds,
+            hunts=_Hunts(),
         ) == ["globex"]
 
         assert registry.get("newcorp") is None
@@ -272,8 +360,7 @@ def test_a_forge_that_never_answers_holds_the_seed_for_the_read_bound_only(
 
     started = time.monotonic()
     created = seed_orgs(
-        group_store=groups,
-        key_store=keys,
+        stores=OrgStores(groups=groups, keys=keys),
         registry=registry,
         seeds=[SeedOrg(name="newcorp", org_ids=["t1"])],
         hunts=hunts,

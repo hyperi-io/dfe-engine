@@ -12,7 +12,9 @@ Uses the shared conftest fixtures (client, admin_headers, viewer_headers).
 """
 
 import errno
+import shutil
 from contextlib import contextmanager
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -479,25 +481,34 @@ class TestDeleteOrg:
         assert absent.status_code == 404
 
 
-def test_a_seeded_org_takes_no_admin_left_from_before(api_settings):
+@pytest.mark.parametrize("lost", ["the record", "the folder", "the folder's contents"])
+def test_a_seed_keeps_the_people_of_an_org_whose_record_has_gone(api_settings, lost):
     api_settings.orgs.seed_orgs = [SeedOrg(name="acme")]
+    orgs_dir = Path(api_settings.config_dir) / "orgs"
     app = create_app_without_reauth(settings=api_settings)
     with TestClient(app):
         app.state.account_store.create("kim", "pw-kim-2026-long")
+        app.state.account_store.create("local", "pw-local-2026-long", org="acme")
         app.state.group_store.add_member("acme-admins", "kim")
-        app.state.api_key_store.create("left", groups=["acme-admins"])
-        # A delete that stopped after the record went.
-        app.state.org_registry.delete("acme")
+        app.state.api_key_store.create("live", groups=["acme-admins"])
     _registries.clear()
+    if lost == "the record":
+        (orgs_dir / "acme.yaml").unlink()
+    else:
+        shutil.rmtree(orgs_dir)
+        if lost == "the folder's contents":
+            orgs_dir.mkdir()
 
     app = create_app_without_reauth(settings=api_settings)
     with TestClient(app):
         seeded = app.state.org_registry.get("acme")
         members = present(app.state.group_store.get("acme-admins")).members
-        key = app.state.api_key_store.get("left")
+        key = app.state.api_key_store.get("live")
+        account = app.state.account_store.get("local")
     _registries.clear()
 
-    assert (seeded is not None, members, key) == (True, [], None)
+    assert (seeded is not None, members) == (True, ["kim"])
+    assert (key is not None, account is not None) == (True, True)
 
 
 @contextmanager

@@ -38,8 +38,14 @@ def _stores(
     empty stores) is what keeps the seeders' group names pinned to the ones
     startup actually creates -- ``_ensure_group`` raises on any drift.
     """
-    account_store, group_store, *_ = bootstrap_auth(tmp_path / "config" / "auth")
+    account_store, group_store, *_ = bootstrap_auth(
+        tmp_path / "config" / "auth", clear_saved=_nothing_saved
+    )
     return account_store, group_store, OrgRegistry(tmp_path / "orgs")
+
+
+def _nothing_saved(_scope: str, _scope_id: str) -> None:
+    """Clears saved objects where no test saves any."""
 
 
 def _crud(tmp_path: Path) -> GitCrud:
@@ -257,6 +263,27 @@ class TestTheOrganisationSeedMovesTheHuntsNamingIt:
 
         assert orgs.list() == []
         assert hunts.get("windows_hunt")["customer_tenant_ids"] == {}
+
+    def test_deleting_every_org_revokes_the_keys_naming_their_groups(self, tmp_path, monkeypatch):
+        from dfe_engine.api.e2e.seed.organisations import Organisations
+
+        monkeypatch.setenv("DFE_ENGINE_ENV", "test")
+        accounts, groups, orgs = _stores(tmp_path)
+        keys = APIKeyStore(tmp_path / "config" / "auth" / "api-keys")
+        seeder = Organisations(
+            account_store=accounts,
+            api_key_store=keys,
+            group_store=groups,
+            org_registry=orgs,
+            hunt_registry=_hunts(tmp_path, ["organisation"]),
+        )
+        seeder.seed_organisation()
+        ensure_org_role_groups(group_store=groups, org="organisation")
+        keys.create("live", groups=["organisation-admins"])
+
+        seeder.delete_all()
+
+        assert keys.get("live") is None
 
     def test_a_seeded_org_takes_no_member_an_earlier_org_left(self, tmp_path, monkeypatch):
         monkeypatch.setenv("DFE_ENGINE_ENV", "test")
@@ -674,7 +701,9 @@ def test_searchable_api_keys_stay_in_the_key_store(tmp_path, monkeypatch):
     from dfe_engine.auth.bootstrap import bootstrap_auth
 
     monkeypatch.setenv("DFE_ENGINE_ENV", "test")
-    account_store, group_store, api_key_store, *_ = bootstrap_auth(tmp_path / "config" / "auth")
+    account_store, group_store, api_key_store, *_ = bootstrap_auth(
+        tmp_path / "config" / "auth", clear_saved=_nothing_saved
+    )
     seeder = Seed(
         account_store=account_store,
         group_store=group_store,
@@ -712,7 +741,7 @@ def test_searchable_groups_and_roles_stay_beside_the_builtins(tmp_path, monkeypa
 
     monkeypatch.setenv("DFE_ENGINE_ENV", "test")
     account_store, group_store, _api_keys, role_store, *_ = bootstrap_auth(
-        tmp_path / "config" / "auth"
+        tmp_path / "config" / "auth", clear_saved=_nothing_saved
     )
     core_before = [role.name for role in role_store.list() if role.resource_type == "core"]
     seeder = Seed(

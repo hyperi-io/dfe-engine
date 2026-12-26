@@ -21,6 +21,7 @@ whether a credential resolved and from where.
 
 import os
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -34,6 +35,7 @@ from scalo.secrets.exceptions import (
 from dfe_engine.http_errors import describe_http_error
 
 if TYPE_CHECKING:
+    from dfe_engine.auth.oidc.models import OIDCProvider
     from dfe_engine.secrets import DfeSecrets
 
 # ``\Z``, not ``$``: ``$`` also matches before a trailing newline.
@@ -98,6 +100,37 @@ def is_env_var_name(value: str) -> bool:
 def provider_secret_path(provider_name: str, field: str) -> str:
     """The ``DfeSecrets`` path a provider's secret is written to."""
     return f"oidc/{provider_name}/{field}"
+
+
+def delete_secrets(*, paths: Iterable[str], store: DfeSecrets | None) -> None:
+    """Remove the secret at each non-empty store path. With no secrets backend nothing was stored.
+
+    It runs once nothing reads the paths, so a delete the store fails is logged by its path and left for an operator.
+    """
+    if store is None:
+        return
+    for path in paths:
+        if not (path):
+            continue
+        try:
+            store.delete(path)
+        except Exception as exc:
+            logger.warning(
+                "OIDC provider secret left in the secret store: the provider no longer reads it",
+                store_path=path,
+                **describe_http_error(exc),
+            )
+
+
+def delete_stored_secrets(*, provider: OIDCProvider, store: DfeSecrets | None) -> None:
+    """Remove every secret *provider* recorded a path for."""
+    paths = (
+        provider.client_secret_path,
+        provider.groups.api_token_path,
+        provider.groups.client_secret_path,
+        provider.groups.service_account_json_path,
+    )
+    delete_secrets(paths=paths, store=store)
 
 
 def _from_env(env_name: str) -> str:

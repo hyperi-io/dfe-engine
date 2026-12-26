@@ -140,6 +140,12 @@ def stream_credential(*, registry: OrgRegistry, secrets: DfeSecrets) -> StreamCr
         return None
     if org is None:
         return None
+    if org in registry.unreadable():
+        logger.warning(
+            "synthetic data streams without a credential: the primary org's file does not load",
+            org=org,
+        )
+        return None
     try:
         return _held_or_minted(org=org, registry=registry, secrets=secrets)
     except SecretsError as exc:

@@ -70,7 +70,11 @@ def _forget_resolved(groups: list[Any], problems: set[str]) -> None:
 
 
 def derive_group_bindings(
-    groups: list[Any], orgs: list[Any], *, role_config: RoleConfig | None = None
+    groups: list[Any],
+    orgs: list[Any],
+    *,
+    role_config: RoleConfig | None = None,
+    unreadable: frozenset[str] = frozenset(),
 ) -> list[GroupChBinding]:
     """Map RBAC groups onto CH bindings, dropping any that cannot be expressed.
 
@@ -117,6 +121,19 @@ def derive_group_bindings(
                     roles=sorted(roles),
                 )
             claimed = set()
+
+        # A claim naming nothing may be an unreadable org's, so the group is not
+        # narrowed to the others it claims.
+        if unreadable and not all(resolve_orgs([marker], orgs) for marker in claimed):
+            problems.add(group.name)
+            if _report_problem(group.name, ("unreadable", *sorted(claimed))):
+                logger.error(
+                    "group claims an org that can't be told while an org file does not load; "
+                    "skipping its CH user",
+                    group=group.name,
+                    claimed=sorted(claimed),
+                )
+            continue
 
         resolved = {org.name for org in resolve_orgs(claimed, orgs)}
         if claimed and not resolved:

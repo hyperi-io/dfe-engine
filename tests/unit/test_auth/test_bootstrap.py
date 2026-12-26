@@ -221,3 +221,26 @@ def test_a_stored_name_that_is_another_groups_source_id_is_reported_at_boot(
         if event["event"].startswith("a group's name is another group's source_id")
     ]
     assert reported == [("DFE-Admins", "dfe-admins")]
+
+
+@pytest.mark.parametrize("clickhouse", ["answers", "is down", "is not wired"])
+def test_a_marked_default_group_does_not_stop_the_start(tmp_path: Path, clickhouse: str):
+    """Every group file gone, with a default group's delete still marked."""
+    cleared: list[tuple[str, str]] = []
+
+    def clear(scope: str, scope_id: str) -> None:
+        if clickhouse == "is down":
+            raise ConnectionError("ClickHouse is down")
+        cleared.append((scope, scope_id))
+
+    groups_dir = tmp_path / "auth" / "groups"
+    (groups_dir / ".deleting").mkdir(parents=True)
+    (groups_dir / ".deleting" / "dfe-viewers").touch()
+
+    _, group_store, *_ = bootstrap_auth(
+        tmp_path / "auth", clear_saved=None if clickhouse == "is not wired" else clear
+    )
+
+    assert group_store.get("dfe-viewers") is not None
+    assert group_store.deletes.names() == []
+    assert cleared == ([("group", "dfe-viewers")] if clickhouse == "answers" else [])

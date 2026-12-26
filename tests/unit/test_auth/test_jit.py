@@ -7,10 +7,12 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
 import asyncio
+import contextlib
 import gc
 import json
 import re
 import warnings
+from contextlib import contextmanager
 
 import pytest
 
@@ -1719,3 +1721,74 @@ class TestAStoreFaultIsNotARefusal:
             jit.ensure_account("kim@example.com", ["dfe-admins"], "entra")
 
         assert not isinstance(raised.value, AuthenticationError)
+
+
+def _change_before_the_next_write(monkeypatch, accounts: AccountStore, username: str, change):
+    """Run *change* once, just ahead of the next locked write of *username*, as another request does."""
+    real, pending = AccountStore._changing, [change]
+
+    @contextmanager
+    def changing(self, name):
+        if name == username and pending:
+            pending.pop()()
+        with real(self, name) as held:
+            yield held
+
+    monkeypatch.setattr(AccountStore, "_changing", changing)
+
+
+class TestALinkedSignInKeepsWhatAnotherRequestWrote:
+    @pytest.mark.parametrize(
+        "asserted", [["dfe-analysts"], ["unlinked-team"]], ids=["admitted", "no role"]
+    )
+    def test_a_login_keeps_a_sign_in_added_while_it_wrote(self, stores, monkeypatch, asserted):
+        accounts, groups = stores
+        jit = _linked_jane(accounts=accounts, groups=groups)
+        added = make_linked_identity(key="g-1", provider="google", subject="g-1")
+
+        def add() -> None:
+            held = present(accounts.get("jane-okta")).identities
+            accounts.update("jane-okta", identities=[*held, added])
+
+        _change_before_the_next_write(monkeypatch, accounts, "jane-okta", add)
+        with contextlib.suppress(JitNoRoleError):
+            jit.ensure_account(ENTRA_SUBJECT, asserted, "entra", email=JANE)
+
+        kept = [i.key for i in present(accounts.get("jane-okta")).identities]
+        assert kept == [ENTRA_SUBJECT, "g-1"]
+
+    def test_a_login_without_a_role_does_not_bring_back_an_unlinked_sign_in(
+        self, stores, monkeypatch
+    ):
+        accounts, groups = stores
+        jit = _linked_jane(accounts=accounts, groups=groups)
+        _change_before_the_next_write(
+            monkeypatch, accounts, "jane-okta", lambda: accounts.update("jane-okta", identities=[])
+        )
+
+        with pytest.raises(JitNoRoleError):
+            jit.ensure_account(ENTRA_SUBJECT, ["unlinked-team"], "entra", email=JANE)
+
+        assert present(accounts.get("jane-okta")).identities == []
+
+    def test_a_link_keeps_a_sign_in_added_while_it_wrote(self, stores, monkeypatch):
+        accounts, groups = stores
+        accounts.create("jane-okta", "", email=JANE)
+        accounts.update(
+            "jane-okta", email_verified=True, external=True, source_provider="okta", subject="00u1"
+        )
+        jit = make_jit_provisioner(account_store=accounts, group_store=groups)
+        added = make_linked_identity(key="g-1", provider="google", subject="g-1")
+        _change_before_the_next_write(
+            monkeypatch,
+            accounts,
+            "jane-okta",
+            lambda: accounts.update("jane-okta", identities=[added]),
+        )
+
+        jit.ensure_account(
+            ENTRA_SUBJECT, ["dfe-analysts"], "entra", email=JANE, email_verified=True
+        )
+
+        kept = [i.key for i in present(accounts.get("jane-okta")).identities]
+        assert kept == ["g-1", ENTRA_SUBJECT]

@@ -26,11 +26,11 @@ secret paths and the env var names, never a secret value.
 
 import functools
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NamedTuple
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field, field_validator
 from scalo.api import (
@@ -63,6 +63,8 @@ from dfe_engine.api.deps import (
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.identity_links import unlink_provider
 from dfe_engine.auth.oidc.credential_env import (
+    delete_secrets,
+    delete_stored_secrets,
     env_var_resolves,
     is_env_var_name,
     provider_secret_path,
@@ -81,6 +83,7 @@ from dfe_engine.http_errors import (
     referenced,
 )
 from dfe_engine.names import StoreName
+from dfe_engine.orgs.bound_records import remove_org_providers
 from dfe_engine.orgs.role_groups import usable_org_admins
 from dfe_engine.outbound_url import confine_outbound_url
 
@@ -763,34 +766,9 @@ def _store_group_secrets(*, groups: GroupResolutionRequest, name: str, request: 
             )
 
 
-def _delete_secrets(*, paths: Iterable[str], request: Request) -> None:
-    """Remove the secret at each non-empty store path. With no secrets backend nothing was stored.
-
-    It runs once the provider is saved, which no longer reads these paths, so a delete the store fails is logged by its path and left for an operator. The saved change still answers.
-    """
-    store = getattr(request.app.state, "dfe_secrets", None)
-    if store is None:
-        return
-    for path in paths:
-        if not (path):
-            continue
-        try:
-            store.delete(path)
-        except Exception as exc:
-            logger.warning(
-                "OIDC provider secret left in the secret store: the provider no longer reads it",
-                store_path=path,
-                **describe_http_error(exc),
-            )
-
-
 def _delete_stored_secrets(request: Request, provider: OIDCProvider) -> None:
     """Remove every secret the provider recorded a path for."""
-    group_paths = [
-        getattr(provider.groups, path_field)
-        for _value_field, _store_field, path_field in _GROUP_SECRETS
-    ]
-    _delete_secrets(paths=(provider.client_secret_path, *group_paths), request=request)
+    delete_stored_secrets(provider=provider, store=getattr(request.app.state, "dfe_secrets", None))
 
 
 def _env_var_not_set(*, env: str, field: str) -> FieldProblem:
@@ -843,7 +821,12 @@ def _moves_to_env(*, env: str, stored_env: str, stored_path: str, value: str) ->
 
 
 async def _refresh_rp(request: Request) -> None:
-    """Rebuild the relying party so this write takes effect on the login routes.
+    """Rebuild the relying party so this write takes effect on the login routes (:func:`refresh_relying_party`)."""
+    await refresh_relying_party(request.app)
+
+
+async def refresh_relying_party(app: FastAPI) -> None:
+    """Rebuild the relying party from the providers stored now.
 
     The registry is read fresh from YAML on every call, but the RP snapshots the
     enabled providers and their resolved credentials when it is built. Without
@@ -853,16 +836,16 @@ async def _refresh_rp(request: Request) -> None:
     """
     from dfe_engine.auth.oidc.rp import build_relying_party
 
-    request.app.state.oidc_rp = await run_blocking(
+    app.state.oidc_rp = await run_blocking(
         functools.partial(
             build_relying_party,
-            _get_registry(request),
-            secrets=getattr(request.app.state, "dfe_secrets", None),
-            metrics=getattr(request.app.state, "oidc_login_metrics", None),
+            app.state.oidc_provider_registry,
+            secrets=getattr(app.state, "dfe_secrets", None),
+            metrics=getattr(app.state, "oidc_login_metrics", None),
             directory_deadline_seconds=(
-                request.app.state.settings.auth.oidc_login_directory_deadline_seconds
+                app.state.settings.auth.oidc_login_directory_deadline_seconds
             ),
-            tls=request.app.state.settings.outbound_tls("oidc"),
+            tls=app.state.settings.outbound_tls("oidc"),
         )
     )
 
@@ -994,6 +977,12 @@ async def create_provider(
             )
         )
 
+    try:
+        # Again beside the write, so an org deleted while the secrets were stored gets no provider.
+        refuse_unknown_orgs(request, [body.org])
+    except ProblemError:
+        await run_blocking(functools.partial(_delete_stored_secrets, request, provider))
+        raise
     try:
         registry.create(body.name, provider)
     except ValueError:
@@ -1238,7 +1227,8 @@ async def update_provider(
     await _refresh_rp(request)
     audit_resource_change(user.user_id, "oidc_provider", name, "updated")
     # Deleted only once the saved config no longer points at them, so a failed update never leaves the provider on a missing secret.
-    await run_blocking(lambda: _delete_secrets(paths=stale_paths, request=request))
+    secrets = getattr(request.app.state, "dfe_secrets", None)
+    await run_blocking(functools.partial(delete_secrets, paths=stale_paths, store=secrets))
     return _provider_to_response(name, provider)
 
 
@@ -1344,20 +1334,25 @@ async def delete_provider(
     )
 
 
-async def delete_org_providers(*, actor: str, org: str, request: Request) -> list[str]:
+async def delete_org_providers(*, actor: str, org: str, request: Request) -> None:
     """Delete every sign-in provider bound to *org*, with its stored secrets, once the org itself goes."""
-    registry = _get_registry(request)
-    bound = [(name, provider) for name, provider in registry.list() if provider.org == org]
-    store = request.app.state.account_store
-    for name, provider in bound:
-        unlink_provider(org=org, provider=name, store=store)
-        registry.delete(name)
-        await run_blocking(functools.partial(_delete_stored_secrets, request, provider))
-        audit_resource_change(actor, "oidc_provider", name, "deleted")
-    if bound:
-        # A deleted provider must stop serving sign-ins now, not at restart.
-        await _refresh_rp(request)
-    return [name for name, _ in bound]
+    removed: list[str] = []
+    try:
+        await run_blocking(
+            functools.partial(
+                remove_org_providers,
+                account_store=request.app.state.account_store,
+                actor=actor,
+                org=org,
+                providers=_get_registry(request),
+                removed=removed,
+                secrets=getattr(request.app.state, "dfe_secrets", None),
+            )
+        )
+    finally:
+        if removed:
+            # A deleted provider must stop serving sign-ins now, not at restart.
+            await _refresh_rp(request)
 
 
 @router.post(

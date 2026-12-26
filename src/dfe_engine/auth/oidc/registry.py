@@ -212,6 +212,11 @@ class OIDCProviderRegistry:
                 result.append((path.stem, provider))
         return result
 
+    def damaged(self) -> builtins.list[Path]:
+        """The provider files that do not load."""
+        paths = sorted(self._dir.glob("*.yaml"))
+        return [path for path in paths if self._listed(path) is None and path.exists()]
+
     def update(self, name: str, **fields: object) -> OIDCProvider:
         """Update one or more fields on an existing provider and persist.
 

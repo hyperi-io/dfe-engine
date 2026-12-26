@@ -14,11 +14,14 @@ route refuses.
 """
 
 import asyncio
+import functools
 import re
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, NoReturn
 
+from scalo.concurrency import run_blocking
 from scalo.logger import logger
 
 from dfe_engine.auth.accounts import (
@@ -209,6 +212,13 @@ class JitLinkRequiredError(AuthenticationError):
 
 class DamagedAccountError(RuntimeError):
     """An account file that doesn't load may be the account a first sign-in's email belongs to."""
+
+
+def _refreshed(account: Account, *, entry: LinkedIdentity) -> list[LinkedIdentity]:
+    """*account*'s sign-ins with *entry* over the one under its key, unless that one was unlinked."""
+    if linked_identity(account=account, key=entry.key) is None:
+        return account.identities
+    return with_identity(entry=entry, identities=account.identities)
 
 
 class JitProvisioner:
@@ -422,6 +432,8 @@ class JitProvisioner:
 
         # First login -- create shadow account
         self._drop_stale_record(stale_record, user_id=user_id)
+        # What an earlier account of this subject saved goes first, whatever it was named.
+        self._accounts.claim({user_id})
         try:
             created = self._accounts.create(
                 email=wanted_email,
@@ -518,6 +530,16 @@ class JitProvisioner:
 
         return stamped
 
+    async def finish_earlier_deletes(self, user_id: str) -> None:
+        """Finish the marked delete of an account that went by *user_id*, ahead of its sign-in and off the event loop.
+
+        Raises:
+            SavedObjectsLeftError: Its saved objects are still stored.
+        """
+        markers = {user_id, self.sanitise_username(user_id)}
+        if self._accounts.deletes.claimed(markers):
+            await run_blocking(functools.partial(self._accounts.claim, markers))
+
     def complete_link(
         self, *, groups: Sequence[Group] | None = None, ticket: LinkTicket
     ) -> Account:
@@ -597,6 +619,7 @@ class JitProvisioner:
         """
         self._require_linkable(entry=entry, listed=listed, person=person)
         self._drop_stale_record(stale_record, user_id=entry.subject)
+        self._accounts.claim({entry.subject})
         try:
             created = self._accounts.create(password="", username=entry.key)
         except AccountExistsError:
@@ -618,14 +641,15 @@ class JitProvisioner:
                 source_provider=entry.provider,
                 subject=entry.subject,
             )
-            current = self._accounts.get(person.username) or person
-            # Another subject may have linked since the check above read the account.
-            self._refuse_second_subject(entry=entry, person=current)
+
+            def add(current: Account) -> list[LinkedIdentity]:
+                # Another subject may have linked since the check above read the account.
+                self._refuse_second_subject(entry=entry, person=current)
+                return with_identity(entry=entry, identities=current.identities)
+
             # oidc_id stays the person's own: deleting a provider soft-deletes the accounts it names.
-            linked = self._accounts.update(
-                person.username,
-                identities=with_identity(entry=entry, identities=current.identities),
-                last_login_at=entry.last_login_at,
+            linked = self._accounts.change_identities(
+                person.username, add, last_login_at=entry.last_login_at
             )
         except Exception:
             discard_created(self._accounts, created)
@@ -796,7 +820,9 @@ class JitProvisioner:
         )
         if not (holds_a_role):
             if not (keep_stored_groups):
-                self._accounts.update(person.username, identities=identities)
+                self._accounts.change_identities(
+                    person.username, partial(_refreshed, entry=current)
+                )
                 # A token issued before the refusal must neither read nor refresh a session.
                 self._accounts.end_sessions(person.username)
                 audit_account_change(
@@ -807,12 +833,16 @@ class JitProvisioner:
             added = [g for g in asserted if g not in entry.groups]
             removed = [g for g in entry.groups if g not in asserted]
             audit_jit_groups_updated(user_id, added, removed)
-        # Re-read so an unlink or another sign-in's write made during this login is kept, not overwritten.
-        fresh = self._accounts.get(person.username)
-        if (fresh is None) or (linked_identity(account=fresh, key=record.username) is None):
+
+        def stamp(fresh: Account) -> list[LinkedIdentity]:
+            if linked_identity(account=fresh, key=record.username) is None:
+                self._refuse_stale_link(source_provider=source_provider, user_id=user_id)
+            return with_identity(entry=current, identities=fresh.identities)
+
+        try:
+            return self._accounts.change_identities(person.username, stamp, last_login_at=now)
+        except KeyError:  # the account went during this login
             self._refuse_stale_link(source_provider=source_provider, user_id=user_id)
-        identities = with_identity(entry=current, identities=fresh.identities)
-        return self._accounts.update(person.username, identities=identities, last_login_at=now)
 
     @staticmethod
     def _refuse_stale_link(*, source_provider: str, user_id: str) -> NoReturn:
