@@ -151,10 +151,14 @@ def _build_org_registry(app: FastAPI, settings: DFESettings) -> None:
 def _seed_orgs(app: FastAPI, settings: DFESettings, *, auth_dir: Path) -> None:
     """Read where your org is named, then seed the orgs the settings name."""
     from dfe_engine.api.deps import get_hunt_config_registry_optional
+    from dfe_engine.auth.accounts import AccountStore
     from dfe_engine.auth.api_keys import APIKeyStore
     from dfe_engine.auth.groups import GroupStore
+    from dfe_engine.auth.oidc.registry import OIDCProviderRegistry
     from dfe_engine.gitops.repo import GitopsRemoteError
+    from dfe_engine.orgs.bound_records import OrgStores
     from dfe_engine.orgs.seed import seed_orgs
+    from dfe_engine.secrets import build_secrets
 
     # Read once so sessions of root accounts are bound to your org from the first request.
     try:
@@ -163,9 +167,16 @@ def _seed_orgs(app: FastAPI, settings: DFESettings, *, auth_dir: Path) -> None:
         logger.warning("your organisation not read at startup", error=str(exc))
 
     try:
+        # The app's own stores are built after this step at start, so these read the same files.
+        stores = OrgStores(
+            groups=GroupStore(auth_dir / "groups", admin_name=settings.auth.local.admin_name),
+            keys=APIKeyStore(auth_dir / "api-keys"),
+            accounts=AccountStore(auth_dir / "accounts"),
+            providers=OIDCProviderRegistry(auth_dir / "oidc-providers"),
+            secrets=getattr(app.state, "dfe_secrets", None) or build_secrets(settings.secrets),
+        )
         seed_orgs(
-            group_store=GroupStore(auth_dir / "groups", admin_name=settings.auth.local.admin_name),
-            key_store=APIKeyStore(auth_dir / "api-keys"),
+            stores=stores,
             registry=app.state.org_registry,
             seeds=settings.orgs.seed_orgs,
             hunts=get_hunt_config_registry_optional(),
@@ -790,14 +801,22 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             logger.info("CH service-role reconcile complete")
 
     # Bootstrap org lifecycle manager
+    from dfe_engine.api.v1.oidc_providers import refresh_relying_party
+    from dfe_engine.orgs.bound_records import OrgStores
     from dfe_engine.orgs.lifecycle import OrgLifecycleManager
 
     hdx_client = getattr(app.state, "hyperdx_client", None)
     app.state.org_lifecycle = OrgLifecycleManager(
         registry=app.state.org_registry,
         hyperdx_client=hdx_client,
-        group_store=app.state.group_store,
-        key_store=app.state.api_key_store,
+        stores=OrgStores(
+            groups=app.state.group_store,
+            keys=app.state.api_key_store,
+            accounts=app.state.account_store,
+            providers=app.state.oidc_provider_registry,
+            secrets=app.state.dfe_secrets,
+        ),
+        on_providers_removed=functools.partial(refresh_relying_party, app),
     )
     # Bootstrap JIT provisioner
     from dfe_engine.auth.jit import JitProvisioner

@@ -34,7 +34,7 @@ import hashlib
 import hmac
 import secrets
 import threading
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -222,6 +222,14 @@ class APIKeyStore:
         keys = [self._load_key(f) for f in sorted(self._keys_dir.glob("*.yaml"))]
         return keys
 
+    def readable(self) -> builtins.list[APIKey]:
+        """Every key whose file loads, sorted by name."""
+        return [key for _path, key in self._scan() if key is not None]
+
+    def damaged(self) -> builtins.list[Path]:
+        """The key files that do not load."""
+        return [path for path, key in self._scan() if key is None]
+
     def verify(self, submitted_key: str) -> APIKey | None:
         """Verify a submitted API key.
 
@@ -331,8 +339,19 @@ class APIKeyStore:
 
     def _find_by_short_token(self, short_token: str) -> APIKey | None:
         """Scan all key files to find one matching the given short_token."""
-        for key_file in self._keys_dir.glob("*.yaml"):
-            key_meta = self._load_key(key_file)
-            if key_meta.short_token == short_token:
+        # One damaged file must not stop every other key from working.
+        for _path, key_meta in self._scan():
+            if (key_meta is not None) and (key_meta.short_token == short_token):
                 return key_meta
         return None
+
+    def _scan(self) -> Iterator[tuple[Path, APIKey | None]]:
+        """Each key file with its key, or None where the file does not load."""
+        for path in sorted(self._keys_dir.glob("*.yaml")):
+            try:
+                key_meta = self._load_key(path)
+            except FileNotFoundError:
+                continue  # revoked since the listing
+            except Exception:  # a parse, a shape or a read failure all leave it unloadable
+                key_meta = None
+            yield path, key_meta

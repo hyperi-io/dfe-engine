@@ -15,8 +15,13 @@ routes make, so a seeded org is never one its hunts read under stale tenant ids.
 from dfe_engine.api.e2e.seed.base import Seed
 from dfe_engine.api.e2e.seed.sources import SEED_ACTOR
 from dfe_engine.api.v1.orgs import refuse_held_tenant_ids, store_hunt_tenant_ids
+from dfe_engine.orgs.bound_records import (
+    OrgStores,
+    clear_earlier_org,
+    key_identifiers,
+    revoke_org_keys,
+)
 from dfe_engine.orgs.ingest_credentials import BEARER_LISTENERS
-from dfe_engine.orgs.role_groups import clear_earlier_org
 
 _DEFAULT_ORGANISATION_NAME = "organisation"
 _SEARCHABLE_COUNT = 50
@@ -76,6 +81,13 @@ class Organisations(Seed):
             if org.name == home_name:
                 continue
             store_hunt_tenant_ids(self._hunt_registry, org.name, None, SEED_ACTOR)
+            if self._api_key_store is not None:
+                revoke_org_keys(
+                    actor=SEED_ACTOR,
+                    identifiers=key_identifiers(group_store=self._group_store, org=org.name),
+                    key_store=self._api_key_store,
+                    org=org.name,
+                )
             self._org_registry.delete(org.name)
 
     def _ensure_organisation(self, name: str, *, display_name: str) -> bool:
@@ -86,12 +98,13 @@ class Organisations(Seed):
         refuse_held_tenant_ids(self._hunt_registry, name, org_ids)
         store_hunt_tenant_ids(self._hunt_registry, name, org_ids, SEED_ACTOR)
         if existing is None:
-            clear_earlier_org(
-                actor=SEED_ACTOR,
-                group_store=self._group_store,
-                key_store=self._api_key_store,
-                org=name,
+            stores = OrgStores(
+                groups=self._group_store,
+                keys=self._api_key_store,
+                accounts=self._account_store,
+                providers=self._oidc_registry,
             )
+            clear_earlier_org(actor=SEED_ACTOR, org=name, stores=stores)
             self._org_registry.create(name, org_ids=org_ids, display_name=display_name)
             return True
         self._org_registry.update(

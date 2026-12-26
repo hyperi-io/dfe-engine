@@ -258,6 +258,27 @@ class TestTheOrganisationSeedMovesTheHuntsNamingIt:
         assert orgs.list() == []
         assert hunts.get("windows_hunt")["customer_tenant_ids"] == {}
 
+    def test_deleting_every_org_revokes_the_keys_naming_their_groups(self, tmp_path, monkeypatch):
+        from dfe_engine.api.e2e.seed.organisations import Organisations
+
+        monkeypatch.setenv("DFE_ENGINE_ENV", "test")
+        accounts, groups, orgs = _stores(tmp_path)
+        keys = APIKeyStore(tmp_path / "config" / "auth" / "api-keys")
+        seeder = Organisations(
+            account_store=accounts,
+            api_key_store=keys,
+            group_store=groups,
+            org_registry=orgs,
+            hunt_registry=_hunts(tmp_path, ["organisation"]),
+        )
+        seeder.seed_organisation()
+        ensure_org_role_groups(group_store=groups, org="organisation")
+        keys.create("live", groups=["organisation-admins"])
+
+        seeder.delete_all()
+
+        assert keys.get("live") is None
+
     def test_a_seeded_org_takes_no_member_an_earlier_org_left(self, tmp_path, monkeypatch):
         monkeypatch.setenv("DFE_ENGINE_ENV", "test")
         seeder, _orgs = _organisations(tmp_path, _hunts(tmp_path, ["organisation"]))

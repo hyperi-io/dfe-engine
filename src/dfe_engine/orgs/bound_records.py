@@ -1,0 +1,242 @@
+#  Project:      dfe-engine
+#  File:         orgs/bound_records.py
+#  Purpose:      Remove what is bound to an org by its name
+#  Language:     Python
+#
+#  License:      BUSL-1.1
+#  Copyright:    (c) 2026 HYPERI PTY LIMITED
+
+"""What is bound to an org by its name: role groups, API keys, accounts and sign-in providers.
+
+An org's name is all these records hold of it, so a later org of the name would take them. Whatever makes or deletes an org removes them here.
+"""
+
+import re
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from scalo.logger import logger
+
+from dfe_engine.auth.accounts import delete_link_records
+from dfe_engine.auth.audit import (
+    audit_account_change,
+    audit_api_key_change,
+    audit_resource_change,
+)
+from dfe_engine.auth.identity_links import unlink_provider
+from dfe_engine.auth.membership import forget_member
+from dfe_engine.auth.oidc.credential_env import delete_stored_secrets
+from dfe_engine.orgs.role_groups import (
+    OrgRecordsLeftError,
+    drop_org_role_groups,
+    org_role_groups,
+    stored_group,
+)
+
+if TYPE_CHECKING:
+    from dfe_engine.auth.accounts import AccountStore
+    from dfe_engine.auth.api_keys import APIKeyStore
+    from dfe_engine.auth.groups import GroupStore
+    from dfe_engine.auth.oidc.registry import OIDCProviderRegistry
+
+
+class DamagedKeyFileError(OrgRecordsLeftError):
+    """API key files that do not load may name the org, so what they hold can't be told."""
+
+    def __init__(self, files: list[str]) -> None:
+        listed = ", ".join(f"'{name}'" for name in files)
+        super().__init__(f"API key file {listed} does not load")
+
+
+@dataclass(frozen=True, slots=True)
+class OrgStores:
+    """The stores holding records bound to an org by name. One that is None holds none.
+
+    Attributes:
+        groups: Role groups.
+        keys: API keys.
+        accounts: Accounts.
+        providers: Sign-in providers.
+        secrets: Where the providers' secrets are stored.
+    """
+
+    groups: GroupStore
+    keys: APIKeyStore | None = None
+    accounts: AccountStore | None = None
+    providers: OIDCProviderRegistry | None = None
+    secrets: Any | None = None
+
+
+def key_identifiers(*, group_store: GroupStore, org: str) -> set[str]:
+    """What a key can name *org*'s two groups by: each name, and the provider id of one that is the org's own.
+
+    A same-named group tied to another org or none is left to its keys. So is one whose file does not load, since whose it is can't be told, and the create of an org under this name takes them off first.
+    """
+    found: set[str] = set()
+    for name in org_role_groups(org=org):
+        try:
+            group = stored_group(group_store=group_store, name=name)
+        except ValueError as exc:
+            logger.warning(
+                "API keys keep a group whose file does not load", group=name, error=str(exc)
+            )
+            continue
+        if group is None:
+            found.add(name)
+        elif group.scope_org == org:
+            found.add(name)
+            if group.source_id:
+                found.add(group.source_id)
+    return found
+
+
+def damaged_keys_naming(*, identifiers: set[str], key_store: APIKeyStore, org: str) -> list[str]:
+    """The key files that do not load and may name *org* or one of its groups."""
+    words = {org, *org_role_groups(org=org), *identifiers}
+    either = "|".join(re.escape(word) for word in sorted(words))
+    pattern = re.compile(rf"(?<![\w.-])(?:{either})(?![\w.-])")
+    named = []
+    for path in key_store.damaged():
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            named.append(path.name)  # what it names can't be told
+            continue
+        if pattern.search(text):
+            named.append(path.name)
+    return named
+
+
+def revoke_org_keys(
+    *, actor: str, identifiers: set[str], key_store: APIKeyStore, org: str
+) -> list[str]:
+    """Revoke every API key bound to *org* and take *identifiers* off every other key.
+
+    A key that named no other group is revoked. A file that does not load is passed over.
+
+    Args:
+        actor: Who the audit events name.
+        identifiers: The group names and provider ids to take off (:func:`key_identifiers`).
+        key_store: Where the keys are.
+        org: The org's name.
+
+    Returns:
+        The names of the keys revoked.
+    """
+    revoked = []
+    for key in key_store.readable():
+        if key.org == org:
+            try:
+                key_store.revoke(key.short_token)
+            except KeyError:
+                continue  # revoked since it was listed
+        else:
+            removed, kept = key_store.remove_groups(key.name, identifiers)
+            if not removed:
+                continue
+            if kept:
+                details = {"groups": kept, "removed": removed}
+                audit_api_key_change(actor, key.name, key.short_token, "updated", details)
+                continue
+        audit_api_key_change(actor, key.name, key.short_token, "revoked")
+        revoked.append(key.name)
+    return revoked
+
+
+def remove_org_accounts(
+    *, account_store: AccountStore, actor: str, group_store: GroupStore, org: str
+) -> list[str]:
+    """Delete every account bound to *org*, as a single account delete does.
+
+    Returns:
+        The names of the accounts deleted.
+    """
+    # A file that does not load signs nobody in, so it stops no create or delete.
+    doomed = [
+        account
+        for account in account_store.scan(skip_unreadable=True)
+        if (account.org == org)
+        and (not (account.is_link_record))
+        and (not (account.is_soft_deleted))
+    ]
+    for account in doomed:
+        account_store.delete(account.username)
+        delete_link_records(account_store, account)
+        forget_member(group_store, account.username)
+        audit_account_change(actor, account.username, "deleted")
+    return [account.username for account in doomed]
+
+
+def remove_org_providers(
+    *,
+    account_store: AccountStore,
+    actor: str,
+    org: str,
+    providers: OIDCProviderRegistry,
+    removed: list[str],
+    secrets: Any | None,
+) -> None:
+    """Delete every sign-in provider bound to *org*, with its stored secrets.
+
+    Args:
+        account_store: Where the sign-ins linked through a provider are.
+        actor: Who the audit events name.
+        org: The org's name.
+        providers: Where the providers are.
+        removed: Each name is added as its provider goes, so a failure part way leaves the caller knowing which.
+        secrets: Where the providers' secrets are stored.
+    """
+    bound = [(name, provider) for name, provider in providers.list() if provider.org == org]
+    for name, provider in bound:
+        unlink_provider(org=org, provider=name, store=account_store)
+        providers.delete(name)
+        removed.append(name)
+        delete_stored_secrets(provider=provider, store=secrets)
+        audit_resource_change(actor, "oidc_provider", name, "deleted")
+
+
+def clear_earlier_org(
+    *, actor: str, org: str, removed_providers: list[str] | None = None, stores: OrgStores
+) -> None:
+    """Remove what is bound to *org*: its two groups, then its keys, providers and accounts.
+
+    Whatever makes an org calls this before it writes the record, and a delete again once the record has gone. The groups go first, so no key can be minted naming them while the keys are swept.
+
+    Args:
+        actor: Who the audit events name.
+        org: The org's name.
+        removed_providers: Collects the sign-in providers deleted, for the caller to stop serving.
+        stores: Where the records are.
+
+    Raises:
+        OrgRecordsLeftError: Some of it may still be there.
+    """
+    removed = removed_providers if removed_providers is not None else []
+    try:
+        # Read before the groups go, since only they hold their provider ids.
+        identifiers = key_identifiers(group_store=stores.groups, org=org)
+        if stores.keys is not None:
+            named = damaged_keys_naming(identifiers=identifiers, key_store=stores.keys, org=org)
+            if named:
+                raise DamagedKeyFileError(named)
+        drop_org_role_groups(group_store=stores.groups, org=org)
+        if stores.keys is not None:
+            revoke_org_keys(actor=actor, identifiers=identifiers, key_store=stores.keys, org=org)
+        if stores.accounts is None:
+            return
+        if stores.providers is not None:
+            remove_org_providers(
+                account_store=stores.accounts,
+                actor=actor,
+                org=org,
+                providers=stores.providers,
+                removed=removed,
+                secrets=stores.secrets,
+            )
+        remove_org_accounts(
+            account_store=stores.accounts, actor=actor, group_store=stores.groups, org=org
+        )
+    except OrgRecordsLeftError:
+        raise
+    except Exception as exc:  # whatever stops it, something may still be bound to the name
+        raise OrgRecordsLeftError(f"Records bound to org '{org}' not removed") from exc

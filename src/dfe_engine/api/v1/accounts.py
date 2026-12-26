@@ -100,6 +100,7 @@ from dfe_engine.auth.membership import (
 )
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.names import VALID_NAME, InvalidNameError, StoreName
+from dfe_engine.orgs.bound_records import remove_org_accounts
 from dfe_engine.orgs.role_groups import usable_org_admins
 from dfe_engine.yaml_utils import check_yaml_keeps
 
@@ -855,22 +856,25 @@ async def create_account(
     store: AccountStore = request.app.state.account_store
     group_store = request.app.state.group_store
     conflict = ProblemError(409, f"Account '{body.username}' already exists", code="conflict")
+
     # The create decides: another replica can take the name after the lookup above.
     # It hashes the password, so it runs off the event loop.
-    try:
-        account = await run_blocking(
-            functools.partial(
-                store.create,
-                body.username,
-                body.password,
-                groups=body.groups,
-                email=body.email,
-                email_verified=True if body.email.strip() else None,
-                phone=body.phone,
-                name=body.name,
-                org=body.org,
-            )
+    def write() -> Account:
+        # Again beside the write, so an org deleted since the request's refusals gets no account.
+        refuse_unknown_orgs(request, [body.org])
+        return store.create(
+            body.username,
+            body.password,
+            groups=body.groups,
+            email=body.email,
+            email_verified=True if body.email.strip() else None,
+            phone=body.phone,
+            name=body.name,
+            org=body.org,
         )
+
+    try:
+        account = await run_blocking(write)
     except AccountExistsError as exc:
         raise conflict from exc
     except InvalidNameError as exc:
@@ -1577,23 +1581,14 @@ async def delete_account(
     audit_account_change(user.user_id, username, "deleted")
 
 
-def delete_org_accounts(*, actor: str, org: str, request: Request) -> list[str]:
+def delete_org_accounts(*, actor: str, org: str, request: Request) -> None:
     """Delete every account bound to *org*, as a single account delete does, once the org itself goes."""
-    store = request.app.state.account_store
-    group_store = request.app.state.group_store
-    doomed = [
-        account
-        for account in store.list()
-        if (account.org == org)
-        and (not (account.is_link_record))
-        and (not (account.is_soft_deleted))
-    ]
-    for account in doomed:
-        store.delete(account.username)
-        delete_link_records(store, account)
-        forget_member(group_store, account.username)
-        audit_account_change(actor, account.username, "deleted")
-    return [account.username for account in doomed]
+    remove_org_accounts(
+        account_store=request.app.state.account_store,
+        actor=actor,
+        group_store=request.app.state.group_store,
+        org=org,
+    )
 
 
 @router.delete(

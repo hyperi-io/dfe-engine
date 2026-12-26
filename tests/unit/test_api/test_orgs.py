@@ -12,7 +12,9 @@ Uses the shared conftest fixtures (client, admin_headers, viewer_headers).
 """
 
 import errno
+import shutil
 from contextlib import contextmanager
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -498,6 +500,33 @@ def test_a_seeded_org_takes_no_admin_left_from_before(api_settings):
     _registries.clear()
 
     assert (seeded is not None, members, key) == (True, [], None)
+
+
+@pytest.mark.parametrize("how", ["removed", "emptied"])
+def test_a_lost_organisations_folder_keeps_a_seeded_orgs_people(api_settings, how):
+    api_settings.orgs.seed_orgs = [SeedOrg(name="acme")]
+    orgs_dir = Path(api_settings.config_dir) / "orgs"
+    app = create_app_without_reauth(settings=api_settings)
+    with TestClient(app):
+        app.state.account_store.create("kim", "pw-kim-2026-long")
+        app.state.account_store.create("local", "pw-local-2026-long", org="acme")
+        app.state.group_store.add_member("acme-admins", "kim")
+        app.state.api_key_store.create("live", groups=["acme-admins"])
+    _registries.clear()
+    shutil.rmtree(orgs_dir)
+    if how == "emptied":
+        orgs_dir.mkdir()
+
+    app = create_app_without_reauth(settings=api_settings)
+    with TestClient(app):
+        seeded = app.state.org_registry.get("acme")
+        members = present(app.state.group_store.get("acme-admins")).members
+        key = app.state.api_key_store.get("live")
+        account = app.state.account_store.get("local")
+    _registries.clear()
+
+    assert (seeded is not None, members) == (True, ["kim"])
+    assert (key is not None, account is not None) == (True, True)
 
 
 @contextmanager

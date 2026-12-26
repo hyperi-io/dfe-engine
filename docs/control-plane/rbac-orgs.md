@@ -67,7 +67,9 @@ A reconcile that raises, ClickHouse unreachable being the usual cause, is logged
 A hunt stores the tenant ids each of its customer orgs resolved to, because the hunt runner reads the deploy repo and the org registry is not in it. `POST /api/v1/orgs`, and `PUT` and `DELETE` on `/api/v1/orgs/{name}`, store the org's tenant ids afresh in every hunt naming it, as one deploy-repo commit, before the org itself is written. A hunt write that fails leaves the org as it was, so the same request can be sent again, and a `PUT` with nothing changed repairs a hunt holding stale ids.
 
 - Delete: the hunt keeps the org's name and loses its ids, so it fails as `unknown_customers` and holds its watermark until someone edits it.
-- Groups: the delete removes the org's providers and accounts and revokes its API keys, takes `<org>-admins` and `<org>-viewers` off every other key, then drops both groups. A key that named no other group is revoked. A create does the same for whatever an earlier org of the name left, and a group file that does not load stops the delete or create with `503`.
+- Bound records: the delete removes the org's providers and accounts and revokes its API keys, takes `<org>-admins` and `<org>-viewers` off every other key, then drops both groups. A key that named no other group is revoked, and provider ids come off keys as names do.
+- A create removes whatever an earlier org of the name left, the boot seed included. The seed keeps it only when the whole organisations folder was lost and the groups are still the org's own.
+- A group file that does not load stops the delete or create with `503`. So does an API key file, for any delete and for a create it may name.
 - Rename: an org's name is its identity, so `PUT` cannot change it.
 - Review: production with `DFE_ENGINE_GITOPS_MODE=team` puts the hunt change on one review branch, the org answer has the `X-DFE-Review-Required` header, and the runner keeps the old ids until it is merged.
 
