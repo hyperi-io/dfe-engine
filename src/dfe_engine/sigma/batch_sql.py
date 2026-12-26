@@ -350,11 +350,18 @@ class _Fields:
                 case Regex(_, pattern):
                     if scan := scan_pattern(pattern):
                         return _Scan(present, scan.pattern, confirm=not scan.exact)
+            if isinstance(test, Text) and _needs_non_ascii(test):
+                return _Check(f"if(isValidASCII({present}), 0, {self.sql(test)})")
         return _Check(self.sql(test))
 
 
 def _literal(test: Text) -> str:
     return "".join(part for part in test.parts if isinstance(part, str))
+
+
+def _needs_non_ascii(test: Text) -> bool:
+    """Return whether only a value outside ASCII can match, however its letters fold."""
+    return not _literal(test).lower().replace("\u017f", "s").isascii()
 
 
 def _folded(present: str, test: Text) -> str:
@@ -554,7 +561,15 @@ class _Query:
     def write(self, events: str, keep: Sequence[str]) -> str:
         """Return the query over *events*."""
         needs = _array(sorted(map(self._group, rule.needs)) for rule in self._rules)
-        unless = _array(sorted(map(self._term, rule.unless)) for rule in self._rules)
+        # One group is enough to rule most rules out, so only the rest need a step of their own.
+        barred = _array(
+            sorted(self._group(group) for term in rule.unless if len(term) == 1 for group in term)
+            for rule in self._rules
+        )
+        unless = _array(
+            sorted(self._term(term) for term in rule.unless if len(term) != 1)
+            for rule in self._rules
+        )
         terms = _array(self._terms)
         groups_of: dict[int, list[int]] = defaultdict(list)
         for tests, number in self._groups.items():
@@ -585,11 +600,16 @@ class _Query:
             sql = _select((*keep, f"arrayConcat(hits, {derived}) AS hits"), f"({sql})")
         sql = _select((*keep, "hits", f"{maybe} AS maybe"), f"({sql})")
         sql = _select((*keep, "maybe", f"{groups} AS groups"), f"({sql})")
-        held = f"arrayFilter(r -> hasAll(groups, {needs}[r]), maybe)"
+        held = f"hasAll(groups, {needs}[r])"
+        if any(len(term) == 1 for rule in self._rules for term in rule.unless):
+            held = f"{held} AND NOT hasAny(groups, {barred}[r])"
+        held = f"arrayFilter(r -> {held}, maybe)"
         sql = _select((*keep, "groups", f"{held} AS held"), f"({sql})")
-        cut = f"arrayFilter(x -> hasAll(groups, {terms}[x]), {ruled_out})"
-        sql = _select((*keep, "held", f"{cut} AS cut"), f"({sql})")
-        fired = f"arrayFilter(r -> NOT hasAny(cut, {unless}[r]), held)"
+        fired = "held"
+        if self._terms:
+            cut = f"arrayFilter(x -> hasAll(groups, {terms}[x]), {ruled_out})"
+            sql = _select((*keep, "held", f"{cut} AS cut"), f"({sql})")
+            fired = f"arrayFilter(r -> NOT hasAny(cut, {unless}[r]), held)"
         if len(set(self._owner)) < len(self._owner):
             fired = f"arrayDistinct(arrayMap(r -> {self._owner}::Array(UInt16)[r], {fired}))"
         return _select((f"arrayJoin({fired}) AS rule", *keep), f"({sql})")
