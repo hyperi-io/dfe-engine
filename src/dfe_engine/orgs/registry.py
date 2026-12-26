@@ -26,7 +26,6 @@ Usage::
 import builtins
 import hashlib
 import re
-import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -36,6 +35,7 @@ from ruamel.yaml.error import YAMLError
 from scalo.logger import logger
 
 from dfe_engine.delete_marks import DeleteMarks
+from dfe_engine.orgs.credential_lock import DEFAULT_TIMEOUT_SECONDS, CredentialLock
 from dfe_engine.orgs.ingest_credentials import (
     SYNTHETIC_DATA_CREDENTIAL,
     IngestCredential,
@@ -100,7 +100,9 @@ class OrgRegistry:
     ``{orgs_dir}/ingest-credentials``, and their writes call the same listeners.
     """
 
-    def __init__(self, orgs_dir: Path) -> None:
+    def __init__(
+        self, orgs_dir: Path, *, lock_timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+    ) -> None:
         self._dir = Path(orgs_dir)
         self._dir.mkdir(parents=True, exist_ok=True)
         # The deletes whose leftovers are not all gone.
@@ -108,9 +110,11 @@ class OrgRegistry:
         self._listeners: list[Callable[[], None]] = []
         self._removal_listeners: list[Callable[[IngestCredential], None]] = []
         self._revoker: Callable[[Callable[[Any], Any]], object] | None = None
-        # Held by every bearer secret sync, and from a revocation until its record is
-        # stored, so no sync puts a token back between the two.
-        self.bearer_lock = threading.RLock()
+        # Held by every bearer secret sync and credential write, one at a time across every
+        # engine on this directory.
+        self.bearer_lock = CredentialLock(
+            self._dir / ".ingest-credentials.lock", timeout_seconds=lock_timeout_seconds
+        )
         self.ingest_credentials = IngestCredentialRegistry(
             self._dir / "ingest-credentials",
             self._changed,
@@ -396,8 +400,9 @@ class OrgRegistry:
             KeyError: If no org with *name* exists.
             HomeOrgError: If the update would disable your org.
             ListenersNotStoredError: If a disable's listeners could not be closed first.
-            OrgChangedError: If the org moved while a disable was closing them.
-            SecretsError: If a disable's tokens could not be taken off the receiver.
+            OrgChangedError: If the org moved while a disable was closing them, or has gone.
+            SecretsError: If a disable's tokens could not be taken off the receiver, or
+                another engine's credential write did not end in time.
             RecordNotChangedError: If the disk refused a disable once they were.
             ValueError: If the update's tenant ids collide with another org's
                 name or tenant ids, or one does not match ``TENANT_ID_PATTERN``.
@@ -441,6 +446,12 @@ class OrgRegistry:
                     # The revoke took a still-enabled org's tokens off.
                     self._changed(name)
                     raise
+            else:
+                # Read again under the lock, which every engine takes to write it.
+                stored = self.get(name)
+                if stored is None:
+                    raise OrgChangedError(f"Org '{name}' changed")
+                org = Org.model_validate({**stored.model_dump(), **update_dict})
             try:
                 self._write(path, org)
             except OSError as exc:
@@ -477,6 +488,8 @@ class OrgRegistry:
         refuse_bound_delete(name, self.ingest_credentials)
         self.hold_listeners(name, held=held)
         with self.bearer_lock:
+            # Checked again under the lock, which a credential write takes too.
+            refuse_bound_delete(name, self.ingest_credentials)
             self.revoke_org(name)
             # Told once at the end: a listener told part way would write the rest back.
             for credential in self.ingest_credentials.owned_by(name):

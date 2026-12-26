@@ -922,6 +922,13 @@ class TestEnvOverrides:
                 "3",
                 3,
             ),
+            (
+                "orgs.credential_lock_timeout_seconds",
+                "ORGS_CREDENTIAL_LOCK_TIMEOUT_SECONDS",
+                30,
+                "5",
+                5,
+            ),
         ],
     )
     def test_tunables_ship_their_defaults_and_read_the_environment(

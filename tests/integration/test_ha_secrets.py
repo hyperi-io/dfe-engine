@@ -1,6 +1,6 @@
 #  Project:      dfe-engine
 #  File:         tests/integration/test_ha_secrets.py
-#  Purpose:      Engines sharing an OpenBao mint one signing key and read each other's tokens
+#  Purpose:      Engines sharing an OpenBao and a config directory, as replicas do
 #  Language:     Python
 #
 #  License:      BUSL-1.1
@@ -9,8 +9,8 @@
 
 Runs against a dev-mode OpenBao on docker (the ``openbao`` fixture), each module on a
 KV v2 mount of its own. The engines are real processes, because one process keeps one
-JWT authority per secrets configuration and two apps inside it would share it. They log
-in with AppRole on a policy that reaches only their mount, as a deployment's engines do.
+JWT authority per secrets configuration and two apps inside it would share it. They share
+one config directory, which holds the orgs and the ingest credentials, and log in with AppRole on a policy that reaches only their mount, as a deployment's engines do.
 """
 
 import functools
@@ -20,7 +20,8 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Generator, Iterator
+from collections.abc import Callable, Generator, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,9 +30,10 @@ import httpx
 import pytest
 
 from dfe_engine.auth.jwt_authority import JwtAuthority
-from dfe_engine.orgs.ingest_tokens import bearer_secret_source
+from dfe_engine.orgs.ingest_tokens import bearer_secret_path, bearer_secret_source
 from dfe_engine.secrets import build_secrets
 from dfe_engine.settings import SecretsSettings
+from tests.support.holding_proxy import HoldingProxy, holding_proxy
 from tests.support.races import race, raised
 
 pytestmark = pytest.mark.integration
@@ -113,16 +115,16 @@ def _wait_live(url: str, process: subprocess.Popen, log: Path) -> None:
 
 
 @contextmanager
-def _engines(root: Path, env: dict[str, str], count: int) -> Generator[list[str]]:
-    """*count* engine processes, each up before the next starts, with its own config directory and port."""
+def _engines(root: Path, envs: Sequence[dict[str, str]]) -> Generator[list[str]]:
+    """An engine process on each of *envs*, each up before the next starts, on its own port."""
     launched: list[tuple[str, subprocess.Popen, Path]] = []
     try:
-        for n in range(count):
+        for n, env in enumerate(envs):
             home = root / f"engine-{n}"
-            (home / "config").mkdir(parents=True)
+            home.mkdir()
             port = _free_port()
             log = home / "engine.log"
-            own = {**env, "HOME": str(home), "DFE_CONFIG_DIR": str(home / "config")}
+            own = {**env, "HOME": str(home)}
             with log.open("wb") as out:
                 process = subprocess.Popen(
                     [
@@ -163,6 +165,7 @@ class _Pair:
     b: str
     password: str = field(repr=False)
     settings: SecretsSettings
+    b_reads: HoldingProxy
 
 
 @pytest.fixture(scope="module")
@@ -177,7 +180,8 @@ def engines(openbao, tmp_path_factory) -> Iterator[_Pair]:
         "LANG": "C.UTF-8",
         "DFE_ENGINE_ENV": "test",
         "DFE_ENGINE_AUTH_ENABLED": "true",
-        # One account store, as replicas share theirs. The secrets are what this module is about.
+        # One config directory and account store, as replicas share theirs.
+        "DFE_CONFIG_DIR": str(root / "config"),
         "DFE_ENGINE_AUTH_DIR": str(root / "auth"),
         "DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD": password,
         "DFE_ENGINE_CLICKHOUSE_BOOTSTRAP_TABLES": "false",
@@ -189,7 +193,13 @@ def engines(openbao, tmp_path_factory) -> Iterator[_Pair]:
     }
     settings = SecretsSettings(provider="openbao", addr=openbao.address, mount=mount, role=role_id)
 
-    with _engines(root, env, count=2) as (a, b):
+    (root / "config").mkdir()
+
+    # The second engine reads OpenBao through the proxy, so a test can set the order.
+    with (
+        holding_proxy(openbao.address) as b_reads,
+        _engines(root, [env, {**env, "DFE_ENGINE_SECRETS_ADDR": b_reads.address}]) as (a, b),
+    ):
         # The issued password allows no other write until it is replaced.
         replaced = random_tokens.token_urlsafe(16)
         changed = httpx.post(
@@ -199,7 +209,7 @@ def engines(openbao, tmp_path_factory) -> Iterator[_Pair]:
             timeout=30,
         )
         assert changed.status_code == 200, changed.text
-        yield _Pair(a=a, b=b, password=replaced, settings=settings)
+        yield _Pair(a=a, b=b, password=replaced, settings=settings, b_reads=b_reads)
 
 
 def _reauth_grant(*, kind: str, password: str, target: str, token: str, url: str) -> str:
@@ -269,3 +279,93 @@ def test_the_receiver_s_secret_source_names_the_bearer_secret_an_engine_wrote(op
     mount, path = named.split("/", 1)
     stored = openbao.call("GET", f"{mount}/data/{path}")["data"]["data"][key]
     assert stored == f"agents:{created.json()['token']}\n"
+
+
+@dataclass(frozen=True)
+class _Caller:
+    """The local admin at one engine, writing credential ``name`` of org ``name``."""
+
+    url: str
+    name: str
+    password: str = field(repr=False)
+
+    def _send(self, method: str, path: str, **kwargs) -> httpx.Response:
+        token = _signed_in(self.url, self.password)
+        headers = {"Authorization": f"Bearer {token}", **kwargs.pop("headers", {})}
+        if "ingest-credentials" in path and method != "GET":
+            headers["X-DFE-Reauth"] = _reauth_grant(
+                kind="credential",
+                password=self.password,
+                target=self.name,
+                token=token,
+                url=self.url,
+            )
+        return httpx.request(
+            method, f"{self.url}/api/v1/orgs{path}", headers=headers, timeout=90, **kwargs
+        )
+
+    @property
+    def _path(self) -> str:
+        return f"/{self.name}/ingest-credentials/{self.name}"
+
+    def create_org(self, name: str) -> httpx.Response:
+        return self._send("POST", "", json={"name": name})
+
+    def create(self) -> httpx.Response:
+        return self._send(
+            "PUT", self._path, json={"listeners": ["grpc"]}, headers={"If-None-Match": "*"}
+        )
+
+    def get(self) -> httpx.Response:
+        return self._send("GET", self._path)
+
+    def rotate(self) -> httpx.Response:
+        return self._send("POST", f"{self._path}/rotate")
+
+    def delete(self) -> httpx.Response:
+        etag = self.get().headers.get("ETag", '"gone"')
+        return self._send("DELETE", self._path, headers={"If-Match": etag})
+
+
+def _grpc_bearer(openbao, engines: _Pair) -> str:
+    path = f"{engines.settings.mount}/data/{bearer_secret_path('grpc')}"
+    return openbao.call("GET", path)["data"]["data"]["value"]
+
+
+def _callers(engines: _Pair, name: str) -> tuple[_Caller, _Caller, str]:
+    """The admin at each engine, and the token of a new credential in a new org."""
+    a, b = (
+        _Caller(url=url, name=name, password=engines.password) for url in (engines.a, engines.b)
+    )
+    org = a.create_org(name)
+    assert org.status_code == 201, org.text
+    created = a.create()
+    assert created.status_code == 201, created.text
+    return a, b, created.json()["token"]
+
+
+@pytest.mark.parametrize(
+    ("name", "write"),
+    [("deleted", _Caller.delete), ("rotated", _Caller.rotate)],
+    ids=["delete", "rotate"],
+)
+def test_a_credential_write_beside_the_other_engine_s_sync(
+    openbao, engines, name: str, write: Callable[[_Caller], httpx.Response]
+):
+    a, b, old = _callers(engines, name)
+    engines.b_reads.hold(bearer_secret_path("grpc"))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        # An org create syncs the bearer secrets, and stops with every token already read.
+        syncing = pool.submit(b.create_org, f"{name}-other")
+        assert engines.b_reads.arrived.wait(timeout=60)
+        writing = pool.submit(write, a)
+        wait([writing], timeout=5)
+        engines.b_reads.release()
+        synced, written = syncing.result(timeout=90), writing.result(timeout=90)
+
+    assert (synced.status_code, written.status_code) == (201, 200), (synced.text, written.text)
+    bearer = _grpc_bearer(openbao, engines)
+    assert old not in bearer
+    if write is _Caller.rotate:
+        assert f"{name}:{written.json()['token']}\n" in bearer
