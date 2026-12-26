@@ -139,7 +139,9 @@ def _build_org_registry(app: FastAPI, settings: DFESettings) -> None:
 
     config_dir = settings.config_dir
     config_root = Path(config_dir) if config_dir else Path("config")
-    app.state.org_registry = OrgRegistry(config_root / "orgs")
+    app.state.org_registry = OrgRegistry(
+        config_root / "orgs", lock_timeout_seconds=settings.orgs.credential_lock_timeout_seconds
+    )
     app.state.org_registry.home = HomeOrgStore(
         config_dir=config_root, crud=getattr(app.state, "gitcrud", None)
     )

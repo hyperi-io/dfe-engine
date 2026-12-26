@@ -1,0 +1,339 @@
+#  Project:      dfe-engine
+#  File:         tests/unit/test_api/test_two_engines.py
+#  Purpose:      Two engines on one config directory writing ingest credentials at once
+#  Language:     Python
+#
+#  License:      BUSL-1.1
+#  Copyright:    (c) 2026 HYPERI PTY LIMITED
+"""Ingest credential writes are safe with more than one engine on the config directory.
+
+Each test runs one engine's write beside the other's, and checks that the records and the
+bearer secrets match the answers.
+"""
+
+import os
+import subprocess
+import sys
+import threading
+from collections.abc import Callable, Generator
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from dfe_engine.orgs.ingest_tokens import bearer_secret_path, resync_bearer_tokens
+from dfe_engine.orgs.registry import OrgBoundError, OrgChangedError
+from tests.support.reauth import create_app_without_reauth
+
+ORG = "/api/v1/orgs/acme"
+AGENTS = f"{ORG}/ingest-credentials/agents"
+# How long the first engine waits at the step the test names.
+_BESIDE_SECONDS = 1.5
+_JOIN_SECONDS = 60
+
+
+class _Beside:
+    """One engine's request, run on a thread beside the write under test."""
+
+    def __init__(self, call: Callable[[], object]) -> None:
+        self.result: object = None
+        self._thread = threading.Thread(target=self._run, args=(call,))
+
+    def _run(self, call: Callable[[], object]) -> None:
+        self.result = call()
+
+    def start(self) -> None:
+        """Start it, and wait for it for at most ``_BESIDE_SECONDS``."""
+        self._thread.start()
+        self._thread.join(timeout=_BESIDE_SECONDS)
+
+    def finish(self):
+        self._thread.join(timeout=_JOIN_SECONDS)
+        assert not self._thread.is_alive()
+        return self.result
+
+
+@pytest.fixture
+def other(client, api_settings) -> Generator[TestClient]:
+    """A second engine on the same config and secrets directories."""
+    with TestClient(
+        create_app_without_reauth(settings=api_settings), raise_server_exceptions=False
+    ) as engine:
+        yield engine
+
+
+@pytest.fixture
+def agents(client, admin_headers) -> str:
+    """The token of credential ``agents``, owned by acme, beside a second org beta."""
+    for name in ("acme", "beta"):
+        resp = client.post("/api/v1/orgs", json={"name": name}, headers=admin_headers)
+        assert resp.status_code == 201, resp.text
+    resp = _create(client, admin_headers, "agents")
+    assert resp.status_code == 201, resp.text
+    return resp.json()["token"]
+
+
+def _create(client, headers, name, **body):
+    return client.put(
+        f"{ORG}/ingest-credentials/{name}",
+        json={"listeners": ["http"], **body},
+        headers={**headers, "If-None-Match": "*"},
+    )
+
+
+def _create_second(client, headers):
+    return _create(client, headers, "second")
+
+
+def _rotate(client, headers):
+    return client.post(f"{AGENTS}/rotate", headers=headers)
+
+
+def _delete(client, headers):
+    etag = client.get(AGENTS, headers=headers).headers["ETag"]
+    return client.delete(AGENTS, headers={**headers, "If-Match": etag})
+
+
+def _edit(client, headers, **body):
+    etag = client.get(AGENTS, headers=headers).headers["ETag"]
+    return client.put(AGENTS, json=body, headers={**headers, "If-Match": etag})
+
+
+def _edit_off(client, headers):
+    return _edit(client, headers, listeners=["otlp"])
+
+
+def _bind_beta(client, headers):
+    return _edit(client, headers, listeners=["http"], orgs=["acme", "beta"])
+
+
+def _disable(client, headers):
+    return client.put(ORG, json={"enabled": False}, headers=headers)
+
+
+def _delete_org(client, headers):
+    return client.delete(ORG, headers=headers)
+
+
+def _bearer(client) -> str:
+    return client.app.state.dfe_secrets.get_or_none(bearer_secret_path("http")) or ""
+
+
+def _record(client):
+    return client.app.state.org_registry.ingest_credentials.get("agents")
+
+
+def _record_path(client) -> Path:
+    return Path(client.app.state.settings.config_dir) / "orgs/ingest-credentials/agents.yaml"
+
+
+@pytest.mark.parametrize(
+    "write",
+    [_delete, _rotate, _edit_off, _disable, _delete_org, _create_second],
+    ids=["delete", "rotate", "edit-off", "org-disabled", "org-deleted", "create"],
+)
+def test_a_write_beside_a_sync(client, other, admin_headers, agents, monkeypatch, write):
+    secrets = other.app.state.dfe_secrets
+    real = secrets.get_or_none
+    read, go_on = threading.Event(), threading.Event()
+
+    def slow(path):
+        # The sync has compiled every line by the time it reads what a listener holds.
+        if path == bearer_secret_path("http") and not read.is_set():
+            read.set()
+            assert go_on.wait(timeout=_JOIN_SECONDS)
+        return real(path)
+
+    monkeypatch.setattr(secrets, "get_or_none", slow)
+    sync = threading.Thread(
+        target=resync_bearer_tokens, args=(other.app.state.org_registry, secrets, None)
+    )
+    sync.start()
+    assert read.wait(timeout=_JOIN_SECONDS)
+
+    writing = _Beside(lambda: write(client, admin_headers))
+    writing.start()
+    go_on.set()
+    answer = writing.finish()
+    sync.join(timeout=_JOIN_SECONDS)
+
+    assert answer.is_success, answer.text
+    minted = answer.json().get("token") if answer.content else None
+    if write is _create_second:
+        assert _bearer(client) == f"agents:{agents}\nsecond:{minted}\n"
+    else:
+        assert agents not in _bearer(client)
+        assert minted is None or minted in _bearer(client)
+
+
+@pytest.mark.parametrize("beside", [_rotate, _bind_beta], ids=["rotate", "edit"])
+def test_a_write_beside_a_delete(client, other, admin_headers, agents, monkeypatch, beside):
+    path, real = _record_path(client), Path.unlink
+    writing = _Beside(lambda: beside(other, admin_headers))
+    started = []
+
+    def unlink(self, *args, **kwargs):
+        if self == path and not started:
+            started.append(True)
+            writing.start()
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+
+    deleted = _delete(client, admin_headers)
+    answer = writing.finish()
+
+    assert started
+    assert deleted.status_code == 200, deleted.text
+    assert answer.status_code in (404, 409, 412), answer.text
+    assert _record(client) is None
+    assert _bearer(client) == "\n"
+
+
+@pytest.mark.parametrize("write", [_rotate, _bind_beta], ids=["rotate", "edit"])
+def test_a_delete_beside_a_write(client, other, admin_headers, agents, monkeypatch, write):
+    path, real = _record_path(client), os.replace
+    deleting = _Beside(lambda: _delete(client, admin_headers))
+    started = []
+
+    def replace(source, target, **kwargs):
+        if Path(target) == path and not started:
+            started.append(True)
+            deleting.start()
+        return real(source, target, **kwargs)
+
+    monkeypatch.setattr(os, "replace", replace)
+
+    written = write(other, admin_headers)
+    deleted = deleting.finish()
+
+    assert started
+    assert written.status_code == 200, written.text
+    assert (deleted.status_code == 200) == (_record(client) is None), deleted.text
+    if deleted.status_code == 200:
+        assert _bearer(client) == "\n"
+    else:
+        assert deleted.status_code in (409, 412), deleted.text
+        assert (written.json()["token"] or agents) in _bearer(client)
+
+
+def test_a_rename_beside_a_disable(client, other, admin_headers, agents, monkeypatch):
+    registry = other.app.state.org_registry
+    real = registry.refuse_home_update
+
+    def then_disabled(**kwargs):
+        monkeypatch.setattr(registry, "refuse_home_update", real)
+        real(**kwargs)
+        assert _disable(client, admin_headers).status_code == 200
+
+    monkeypatch.setattr(registry, "refuse_home_update", then_disabled)
+
+    registry.update("acme", display_name="Renamed")
+
+    org = client.app.state.org_registry.get("acme")
+    assert (org.display_name, org.enabled) == ("Renamed", False)
+    assert agents not in _bearer(client)
+
+
+def test_a_rename_beside_an_org_delete(client, other, admin_headers, agents, monkeypatch):
+    registry = other.app.state.org_registry
+    real = registry.refuse_home_update
+
+    def then_deleted(**kwargs):
+        monkeypatch.setattr(registry, "refuse_home_update", real)
+        real(**kwargs)
+        assert _delete_org(client, admin_headers).status_code == 204
+
+    monkeypatch.setattr(registry, "refuse_home_update", then_deleted)
+
+    with pytest.raises(OrgChangedError):
+        registry.update("acme", display_name="Renamed")
+
+    assert client.app.state.org_registry.get("acme") is None
+
+
+def test_an_edit_beside_a_bound_org_s_delete(client, other, admin_headers, agents, monkeypatch):
+    credentials = client.app.state.org_registry.ingest_credentials
+    real = credentials.put
+
+    def once_beta_is_gone(*args, **kwargs):
+        gone = other.delete("/api/v1/orgs/beta", headers=admin_headers)
+        assert gone.status_code == 204, gone.text
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(credentials, "put", once_beta_is_gone)
+
+    refused = _bind_beta(client, admin_headers)
+
+    assert (refused.status_code, refused.json()["code"]) == (409, "conflict"), refused.text
+    assert _record(client).orgs == ["acme"]
+
+
+def test_an_org_delete_beside_an_edit_binding_it(client, other, admin_headers, agents, monkeypatch):
+    registry = client.app.state.org_registry
+    real = registry.hold_listeners
+
+    def then_bound(*args, **kwargs):
+        held = real(*args, **kwargs)
+        assert _bind_beta(other, admin_headers).status_code == 200
+        return held
+
+    monkeypatch.setattr(registry, "hold_listeners", then_bound)
+
+    with pytest.raises(OrgBoundError):
+        registry.delete("beta")
+
+    assert registry.get("beta") is not None
+
+
+# Holds the lock the way another engine does, until its stdin closes or it is killed.
+_HOLDER = """
+import sys
+from pathlib import Path
+from dfe_engine.orgs.credential_lock import CredentialLock
+with CredentialLock(Path(sys.argv[1])):
+    print("held", flush=True)
+    sys.stdin.read()
+"""
+
+
+@pytest.mark.parametrize("write", [_delete, _rotate, _create_second, _disable, _delete_org])
+def test_a_write_is_503_while_another_engine_holds_the_lock_and_lands_once_it_dies(
+    client, admin_headers, agents, monkeypatch, write
+):
+    registry = client.app.state.org_registry
+    monkeypatch.setattr(registry.bearer_lock, "_timeout", 0.3)
+    before, bearer = _record(client), _bearer(client)
+    lock = Path(client.app.state.settings.config_dir) / "orgs/.ingest-credentials.lock"
+    with subprocess.Popen(
+        [sys.executable, "-c", _HOLDER, str(lock)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        encoding="utf-8",
+        errors="replace",
+    ) as holder:
+        try:
+            assert holder.stdout is not None
+            assert holder.stdout.readline() == "held\n"
+
+            refused = write(client, admin_headers)
+
+            assert refused.status_code == 503, refused.text
+            assert (_record(client), _bearer(client)) == (before, bearer)
+            assert registry.get("acme").enabled
+            assert registry.ingest_credentials.get("second") is None
+        finally:
+            holder.kill()
+
+    assert write(client, admin_headers).is_success
+
+
+def test_a_lock_file_that_cannot_be_opened_refuses_the_write(client, admin_headers, agents):
+    lock = Path(client.app.state.settings.config_dir) / "orgs/.ingest-credentials.lock"
+    lock.unlink()
+    lock.mkdir()
+
+    refused = _delete(client, admin_headers)
+
+    assert refused.status_code == 503, refused.text
+    assert agents in _bearer(client)

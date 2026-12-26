@@ -388,6 +388,23 @@ def _changed_since_read(
     )
 
 
+def _require_added_orgs(
+    registry: OrgRegistry, credential: IngestCredential, current: IngestCredential | None
+) -> None:
+    """Raise 409 ``conflict`` where an org *credential* adds has gone since the request was checked.
+
+    One *current* binds already cannot go, since an org delete refuses while it is bound.
+    """
+    bound = current.orgs if current is not None else []
+    gone = [org for org in credential.orgs if org not in bound and registry.get(org) is None]
+    if gone:
+        raise ProblemError(
+            409,
+            f"Org '{gone[0]}' was deleted while this request was writing the credential",
+            code=ErrorCode.CONFLICT,
+        )
+
+
 def _store(
     request: Request,
     credential: IngestCredential,
@@ -405,12 +422,19 @@ def _store(
         ProblemError: 409 ``credential_id_taken`` when another org took the id first.
         ProblemError: 412 or 409 ``conflict`` when another write created, changed or
             removed it since, as :func:`_changed_since_read` judges, and 409
-            ``conflict`` when the deploy repo kept moving under the listener list.
+            ``conflict`` when the deploy repo kept moving under the listener list, or an
+            org it names was deleted.
         ListenersNotStoredError: Answered 503, an edit that drops a listener the list
             could not be shown to hold.
     """
+    registry = _registry(request)
     try:
-        return _registry(request).ingest_credentials.put(credential, new=new, current=current)
+        return registry.ingest_credentials.put(
+            credential,
+            new=new,
+            current=current,
+            admit=functools.partial(_require_added_orgs, registry, credential, current),
+        )
     except CredentialIdTakenError as exc:
         raise ProblemError(409, str(exc), code="credential_id_taken") from exc
     except CredentialChangedError as exc:

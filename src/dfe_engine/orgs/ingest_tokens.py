@@ -299,7 +299,8 @@ def sync_bearer_tokens(
 ) -> list[str]:
     """Rewrite each listener's bearer secret that no longer matches the accepted credentials.
 
-    One sync runs at a time, on ``registry.bearer_lock``.
+    One sync runs at a time across every engine on the registry's directory, on
+    ``registry.bearer_lock``, and no credential write lands while it runs.
 
     Args:
         registry: The org registry holding the credentials.
@@ -312,8 +313,9 @@ def sync_bearer_tokens(
         The listeners whose secret, or mirror Secret key, was rewritten.
 
     Raises:
-        SecretsError: The backend or the mirror Secret refused. The backend is written
-            first, so a refused mirror leaves it current and the next sync retries the mirror.
+        SecretsError: The backend or the mirror Secret refused, or another engine kept the
+            lock. The backend is written first, so a refused mirror leaves it current and
+            the next sync retries the mirror.
     """
     rewritten: set[str] = set()
     with registry.bearer_lock:

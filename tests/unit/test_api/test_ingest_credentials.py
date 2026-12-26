@@ -21,7 +21,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import pytest
@@ -1702,6 +1702,15 @@ def replica_b(client, api_settings) -> Generator[TestClient]:
         yield other
 
 
+@pytest.fixture
+def lockless_b(replica_b, monkeypatch) -> TestClient:
+    """A second engine whose lock holds nothing back, as on a mount that keeps locks to one host."""
+    registry = replica_b.app.state.org_registry
+    monkeypatch.setattr(registry, "bearer_lock", nullcontext())
+    monkeypatch.setattr(registry.ingest_credentials, "_lock", nullcontext())
+    return replica_b
+
+
 class TestTwoReplicasWritingOneCredential:
     """The write that loses touches nothing the winner wrote, its token above all."""
 
@@ -1709,13 +1718,13 @@ class TestTwoReplicasWritingOneCredential:
         "theirs", [_rotate, _edit_off, _delete_and_create], ids=["rotate", "edit", "re-created"]
     )
     def test_a_write_made_during_a_deletes_revoke_is_kept(
-        self, client, app, admin_headers, orgs, replica_b, monkeypatch, theirs, audit_events
+        self, client, app, admin_headers, orgs, lockless_b, monkeypatch, theirs, audit_events
     ):
         token = _create(client, admin_headers, listeners=["http"]).json()["token"]
         won = {}
 
         def b_writes() -> None:
-            won["resp"] = theirs(replica_b, admin_headers)
+            won["resp"] = theirs(lockless_b, admin_headers)
             won["record"] = _record(app)
 
         _lands_during_the_revoke(monkeypatch, b_writes)
@@ -1735,11 +1744,11 @@ class TestTwoReplicasWritingOneCredential:
 
     @pytest.mark.parametrize("when", ["during-the-revoke", "at-the-unlink"])
     def test_a_delete_that_finds_its_credential_gone_answers_as_a_repeat_does(
-        self, client, app, admin_headers, orgs, replica_b, monkeypatch, when
+        self, client, app, admin_headers, orgs, lockless_b, monkeypatch, when
     ):
         etag = _create(client, admin_headers, listeners=["http"]).headers["ETag"]
         if when == "during-the-revoke":
-            _lands_during_the_revoke(monkeypatch, lambda: _delete(replica_b, admin_headers))
+            _lands_during_the_revoke(monkeypatch, lambda: _delete(lockless_b, admin_headers))
         else:
             _removed_at_the_unlink(monkeypatch)
 
@@ -1788,7 +1797,7 @@ class TestTwoReplicasWritingOneCredential:
         assert _stored_tokens(app, "agents") == won["tokens"]
 
     def test_an_edit_beaten_once_its_token_is_off_puts_the_winners_back(
-        self, client, app, admin_headers, orgs, replica_b, monkeypatch
+        self, client, app, admin_headers, orgs, lockless_b, monkeypatch
     ):
         _create(client, admin_headers, listeners=["http"])
         credentials = app.state.org_registry.ingest_credentials
@@ -1796,7 +1805,7 @@ class TestTwoReplicasWritingOneCredential:
         won = {}
 
         def beaten(credential) -> None:
-            won["token"] = _rotate(replica_b, admin_headers).json()["token"]
+            won["token"] = _rotate(lockless_b, admin_headers).json()["token"]
             revoking(credential)
 
         monkeypatch.setattr(credentials, "_revoking", beaten)
@@ -1807,7 +1816,7 @@ class TestTwoReplicasWritingOneCredential:
         assert _bearer(app, "http") == f"agents:{won['token']}\n"
 
     def test_an_org_disable_beaten_once_its_token_is_off_puts_it_back(
-        self, client, app, admin_headers, orgs, replica_b, monkeypatch
+        self, client, app, admin_headers, orgs, lockless_b, monkeypatch
     ):
         token = _create(client, admin_headers, listeners=["http"]).json()["token"]
         registry = app.state.org_registry
@@ -1818,7 +1827,7 @@ class TestTwoReplicasWritingOneCredential:
             calls.append(name)
             # The second revoke is the one the org write makes under its lock.
             if len(calls) == 2:
-                renamed = replica_b.put(
+                renamed = lockless_b.put(
                     f"/api/v1/orgs/{name}",
                     json={"display_name": "Beaten"},
                     headers=admin_headers,
@@ -1840,14 +1849,14 @@ class TestTwoReplicasWritingOneCredential:
         ids=["org-disabled", "edit-off", "delete", "rotate"],
     )
     def test_a_sync_storing_the_list_writes_what_a_peer_left(
-        self, client, app, admin_headers, orgs, replica_b, monkeypatch, theirs
+        self, client, app, admin_headers, orgs, lockless_b, monkeypatch, theirs
     ):
         _create(client, admin_headers, listeners=["http"])
         app.state.org_registry.token_listeners.release(["http"], actor="test")
         won = {}
 
         def peer_writes() -> None:
-            won["resp"] = theirs(replica_b, admin_headers)
+            won["resp"] = theirs(lockless_b, admin_headers)
             won["bearer"] = _bearer(app, "http")
 
         _lands_during_the_list_write(monkeypatch, app, peer_writes)
