@@ -28,6 +28,7 @@ the escaping, the scrub and the redaction are written once.
 import io
 import re
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 from scalo.grippo import mask_url_userinfo
 from scalo.logger import logger
@@ -122,18 +123,42 @@ def authed_https_url(
     return f"{scheme}://{user}:{token}@{rest}"
 
 
-def scrub_remote_credentials(repo_path: str | Path, bare_url: str) -> None:
-    """Rewrite ``remote.origin.url`` back to the credential-free ``bare_url``.
+def scrub_remote_credentials(repo_path: str | Path, remote_url: str) -> None:
+    """Take the clone URL's credentials off disk: ``remote.origin.url`` and the reflog.
 
-    Undoes the token that ``porcelain.clone`` baked into ``.git/config`` from a
-    credentialed clone URL. push()/fetch() re-supply the authed URL explicitly
-    every call, so the stored remote never needs the credential (F-GITOPS-TOKEN).
-    Raises if the repo/config cannot be written - a caller that wants best-effort
+    ``porcelain.clone`` writes the URL it cloned from into ``.git/config`` and into
+    the reflog entry of each ref it creates. push()/fetch() re-supply the authed URL
+    on every call, so neither needs the credential (F-GITOPS-TOKEN).
+    Raises if the repo cannot be written - a caller that wants best-effort
     hardening wraps the call.
     """
     from dulwich.repo import Repo
 
     with Repo(str(repo_path)) as repo:
         config = repo.get_config()
-        config.set((b"remote", b"origin"), b"url", bare_url.encode())
+        config.set((b"remote", b"origin"), b"url", _without_userinfo(remote_url).encode())
         config.write_to_path()
+        for log in Path(repo.controldir(), "logs").rglob("*"):
+            if log.is_file():
+                _redact_reflog(log)
+
+
+def _without_userinfo(url: str) -> str:
+    """Drop ``user:secret@`` from an HTTP(S) URL, which an operator may have set."""
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https"):
+        return url
+    return urlunsplit(parts._replace(netloc=parts.netloc.rpartition("@")[2]))
+
+
+def _redact_reflog(path: Path) -> None:
+    """Mask URL userinfo in the message of every entry of one reflog."""
+    before = path.read_bytes()
+    lines = []
+    for line in before.splitlines(keepends=True):
+        entry, tab, message = line.partition(b"\t")
+        masked = redact_credentials(message.decode("utf-8", "surrogateescape"))
+        lines.append(entry + tab + masked.encode("utf-8", "surrogateescape"))
+    after = b"".join(lines)
+    if after != before:
+        path.write_bytes(after)
