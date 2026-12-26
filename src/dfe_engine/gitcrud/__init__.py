@@ -14,6 +14,7 @@ docs/control-plane/governed-ops-design.md and docs/control-plane/gitops-commit-s
 
 from .engine import (
     ConcurrencyConflictError,
+    DeployRepoBusyError,
     GitCrud,
     ResourceNotFoundError,
     UnsafePathError,
@@ -32,6 +33,7 @@ from .versioned import VersionConflictError, list_versions
 
 __all__ = [
     "ConcurrencyConflictError",
+    "DeployRepoBusyError",
     "GitCrud",
     "Layout",
     "ResourceClass",

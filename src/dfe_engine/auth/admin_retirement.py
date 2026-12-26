@@ -74,7 +74,9 @@ def set_retired(crud: GitCrud, actor: str) -> PublishResult:
     """Commit the retirement fact. Direct, never routed through a review PR.
 
     A fact sitting on an unmerged branch would let the next boot seed the admin
-    again, so the write that the caller reports as done has to be on main.
+    again, so the write that the caller reports as done has to be on main. It is
+    conditional on the head it read, so it never writes an older auth.yaml over a
+    peer's commit to it.
 
     Raises:
         AuthSettingsError: The settings file doesn't load.
@@ -83,7 +85,11 @@ def set_retired(crud: GitCrud, actor: str) -> PublishResult:
     message = build_message(
         CommitContext(ctype="rbac", scope=NAME, summary="retire the bootstrap admin", actor=actor)
     )
-    return crud.set_key(CLASS, NAME, KEY, True, actor, message=message)
+    return crud.retry_on_conflict(
+        lambda: crud.set_key(
+            CLASS, NAME, KEY, True, actor, message=message, base_revision=crud.head_revision()
+        )
+    )
 
 
 def _system_admin_group_names(groups: list[Group]) -> set[str]:
@@ -91,6 +97,11 @@ def _system_admin_group_names(groups: list[Group]) -> set[str]:
     from dfe_engine.auth.groups import GROUP_SCOPE_SYSTEM
 
     return {g.name for g in groups if ADMIN_ROLE in g.roles and g.scope == GROUP_SCOPE_SYSTEM}
+
+
+def is_system_admin_group(name: str, groups: list[Group]) -> bool:
+    """True when *name* is a system-scope group in *groups* that carries the admin role."""
+    return name in _system_admin_group_names(groups)
 
 
 def account_holds_system_admin(

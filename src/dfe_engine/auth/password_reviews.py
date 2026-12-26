@@ -66,6 +66,14 @@ class PasswordFile:
         account = Account.model_validate({"username": self.name, "password_hash": "", **held})
         return account.model_dump(include=set(PASSWORD_STATE))
 
+    def value(self, content: str) -> str:
+        """What a review of the file changes: the password hash, empty when it has none.
+
+        Raises:
+            Exception: As :meth:`password`.
+        """
+        return self.password(content)["password_hash"]
+
 
 @lru_cache(maxsize=1024)
 def note_unreadable(repo: Path, ref: str, path: str) -> None:
@@ -76,9 +84,9 @@ def note_unreadable(repo: Path, ref: str, path: str) -> None:
 
 
 def hash_at(gc: GitCrud, file: PasswordFile, ref: str, content: str) -> str | None:
-    """The password hash in *content*, or None and a log line when it doesn't load."""
+    """The *file*'s value in *content* (:meth:`PasswordFile.value`), or None and a log line when it doesn't load."""
     try:
-        return file.password(content)["password_hash"]
+        return file.value(content)
     except Exception:
         note_unreadable(gc.repo_path, ref, file.path(gc))
         return None
@@ -104,16 +112,35 @@ def review_branches(
     Raises:
         GitopsRemoteError: The deploy repo could not be read.
     """
+    held = _branches_with(gc, file, password_hash.__eq__, fetch=fetch, heads=heads)
+    return {branch: base for branch, (_, base) in held.items()}
+
+
+def _branches_with(
+    gc: GitCrud,
+    file: PasswordFile,
+    wanted: Callable[[str], bool],
+    *,
+    fetch: bool = True,
+    heads: BranchHeads | None = None,
+) -> dict[str, tuple[str, str | None]]:
+    """The unmerged review branches with a value of *file* that *wanted* picks, each with it and its merge base."""
     cls = gc.resource_class(file.rbac_class)
+    values: dict[str, str] = {}
 
     def carries(branch: str, name: str, read: Callable[[], str]) -> bool:
-        wanted = name == f"{file.name}{cls.suffix}"
-        return wanted and hash_at(gc, file, branch, read()) == password_hash
+        if name != f"{file.name}{cls.suffix}":
+            return False
+        value = hash_at(gc, file, branch, read())
+        if value is None or not wanted(value):
+            return False
+        values[branch] = value
+        return True
 
     changes = gc.repo.review_branch_files(
         cls.directory, bound="read", fetch=fetch, heads=heads, holds=carries
     )
-    return {change.branch: change.base for change in changes}
+    return {change.branch: (values[change.branch], change.base) for change in changes}
 
 
 def waiting_branch(
@@ -121,23 +148,38 @@ def waiting_branch(
 ) -> str:
     """The open review that would put *password_hash* on main, empty when there is none.
 
-    A squash merge leaves its branch behind, so a branch whose hash main has had since it
-    was cut isn't open. Neither is one since which main went back to an earlier hash.
+    Raises:
+        GitopsRemoteError: The deploy repo could not be read.
+    """
+    return next(iter(open_reviews(gc, file, password_hash.__eq__, heads)), "")
+
+
+def open_reviews(
+    gc: GitCrud,
+    file: PasswordFile,
+    wanted: Callable[[str], bool],
+    heads: BranchHeads | None = None,
+) -> dict[str, str]:
+    """The open reviews that would put a value of *file* that *wanted* picks on main, by branch.
+
+    A squash merge leaves its branch behind, so a branch whose value main has had since it
+    was cut isn't open. Neither is one since which main went back to an earlier value.
 
     Raises:
         GitopsRemoteError: The deploy repo could not be read.
     """
     if heads is None:
         heads = gc.repo.branch_heads(bound="read")
-    branches = review_branches(gc, file, password_hash, heads=heads)
-    if not branches:
-        return ""
+    held = _branches_with(gc, file, wanted, heads=heads)
+    if not held:
+        return {}
     with gc.repo.history(heads) as history:
         on_main = _HashesOnMain(gc, file, history)
-        for branch, base in branches.items():
-            if not on_main.settled(password_hash, None if base is None else base.encode()):
-                return branch
-    return ""
+        return {
+            branch: value
+            for branch, (value, base) in held.items()
+            if not on_main.settled(value, None if base is None else base.encode())
+        }
 
 
 class _HashesOnMain:

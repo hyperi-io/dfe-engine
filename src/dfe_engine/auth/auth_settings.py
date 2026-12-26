@@ -31,7 +31,7 @@ _SWITCH_WORDS = {
     **dict.fromkeys(("true", "yes", "on", "1"), True),
     **dict.fromkeys(("false", "no", "off", "0"), False),
 }
-_KEYS = {"breakglass", "admin_retired"}
+_KEYS = {"breakglass", "admin_retired", "recovery_tokens"}
 _BREAKGLASS_KEYS = {"enabled", *PASSWORD_STATE}
 _MOST_KEYS_LOGGED = 10
 

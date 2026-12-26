@@ -327,6 +327,39 @@ def test_one_of_many_creates_takes_over_an_empty_file(store, monkeypatch, conten
     assert made == [present(store.get("alice")).name]
 
 
+def _stamp_a_sign_in(store: AccountStore) -> None:
+    store.record_sign_in("alice")
+
+
+def _bind_a_recovery(store: AccountStore) -> None:
+    store.bind_recovery("alice", present(store.get("alice")).session_marker(), "ops")
+
+
+def _change_attributes(store: AccountStore) -> None:
+    store.set_attributes("alice", {"theme": "dark"})
+
+
+@pytest.mark.parametrize("change", [_stamp_a_sign_in, _bind_a_recovery, _change_attributes])
+def test_a_password_reset_is_not_undone_by_a_change_in_flight(store, monkeypatch, change):
+    store.create("alice", "password123")
+    write = store._write
+    resets: list[threading.Thread] = []
+
+    def _write_after_a_reset(path, account):
+        if not resets:
+            reset = threading.Thread(target=store.reset_password, args=("alice", "password456"))
+            resets.append(reset)
+            reset.start()
+            reset.join(1.0)  # held off until this change is written
+        write(path, account)
+
+    monkeypatch.setattr(store, "_write", _write_after_a_reset)
+    change(store)
+    resets[0].join(30)
+
+    assert store.verify_password("alice", "password456")
+
+
 @pytest.mark.parametrize("content", ["{not: [yaml", "- a list\n", "enabled: maybe\n"])
 def test_scan_skips_an_unreadable_file_only_when_asked(store, content):
     store.create("alice", "password123")
