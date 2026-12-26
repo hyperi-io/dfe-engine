@@ -69,6 +69,7 @@ from dfe_engine.api.deps import (
     SchemaReg,
     Settings,
     SourceReg,
+    check_action,
     get_field_map_registry_optional,
     get_interactive_clickhouse_client,
     get_source_registry_optional,
@@ -3841,6 +3842,7 @@ async def bulk_action(
     ``enable`` / ``disable`` / ``dormant`` / ``delete`` apply immediately.
     ``deploy`` submits one ``source:deploy`` background task per accepted source
     (poll ``GET /operations/{operation}``). Refused names land in ``failed``.
+    Each action needs the permission its single call needs.
 
     An action that applies immediately reports the one reconcile it ends with, as
     a single-source write does.
@@ -3852,6 +3854,8 @@ async def bulk_action(
             f"Unknown action {body.action!r}. Must be: enable, disable, dormant, delete, deploy",
             code="validation_error",
         )
+    if body.action == "delete":
+        check_action(request, user, scopes_dict["source_delete"])
 
     if body.action == "deploy":
         response.status_code = 202
