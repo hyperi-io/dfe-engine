@@ -10,6 +10,7 @@ from dfe_engine.api.deps import _registries
 from dfe_engine.appmgmt.contract import REDACTED
 from dfe_engine.settings import HuntsSettings
 from tests.support.accounts import admin_on_its_own_password, session_token
+from tests.support.held_callers import caller_in_group, define_role
 
 
 def _session_headers(app, sub: str) -> dict[str, str]:
@@ -271,6 +272,89 @@ class TestAlertDestinationsCRUD:
         stored = hunt_registry.get("owned_hunt")
         assert stored["cron"] == "*/5 * * * *"
         assert stored["alerts"]["destinations"] == ["slack-alerts"]
+
+    @pytest.mark.parametrize(
+        ("write", "customers", "status"),
+        [
+            pytest.param("delete", ["acme"], 204, id="delete-own"),
+            pytest.param("delete", ["globex"], 403, id="delete-another"),
+            pytest.param("delete", ["acme", "globex"], 403, id="delete-shared"),
+            pytest.param("put", ["acme"], 200, id="change-own"),
+            pytest.param("put", ["globex"], 403, id="change-another"),
+            pytest.param("link", ["acme"], 201, id="link-own"),
+            pytest.param("link", ["globex"], 403, id="link-another"),
+        ],
+    )
+    def test_a_caller_held_to_an_org_never_touches_another_orgs_hunt(
+        self,
+        app_with_alerts,
+        alert_client,
+        alert_admin_headers,
+        sample_destination,
+        audit_events,
+        write,
+        customers,
+        status,
+    ):
+        from dfe_engine.api.deps import _registries
+
+        for org in ("acme", "globex"):
+            app_with_alerts.state.org_registry.create(org, org_ids=[f"{org}-1"])
+        define_role(app_with_alerts, "alert_editor", ["alert:*"], scoped=True)
+        held = caller_in_group(
+            app_with_alerts,
+            app_with_alerts.state.settings,
+            "editor",
+            roles=["alert_editor"],
+            org_ids=["acme"],
+        )
+        hunts = _registries["hunt_configs"]
+        named = [] if write == "link" else ["slack-alerts"]
+        hunts.save(
+            "their_hunt",
+            {
+                "cron": "* * * * *",
+                "customers": customers,
+                "rules": [{"rule_name": "r1"}],
+                "alerts": {"destinations": named},
+            },
+        )
+        url = "/api/v1/alerts/destinations/slack-alerts"
+        if write != "link":
+            made = alert_client.post(
+                "/api/v1/alerts/destinations",
+                json=sample_destination,
+                headers=alert_admin_headers,
+            )
+            assert made.status_code == 201, made.text
+
+        if write == "delete":
+            resp = held.delete(url)
+        elif write == "put":
+            resp = held.put(url, json={**sample_destination, "enabled": False})
+        else:
+            resp = held.post(
+                "/api/v1/alerts/destinations",
+                json={**sample_destination, "hunt_name": "their_hunt"},
+            )
+
+        assert resp.status_code == status, resp.text
+        stored = alert_client.get(url, headers=alert_admin_headers)
+        linked = hunts.get("their_hunt")["alerts"]["destinations"]
+        if status == 403:
+            assert resp.json()["code"] == "org_not_granted"
+            assert "globex" not in resp.json()["detail"]
+            assert "their_hunt" not in resp.json()["detail"]
+            assert linked == named
+            if write != "link":
+                assert stored.json()["enabled"] is True
+            else:
+                assert stored.status_code == 404
+        elif write == "delete":
+            assert stored.status_code == 404
+            assert linked == []
+        else:
+            assert linked == ["slack-alerts"]
 
     def test_create_with_unknown_hunt_returns_404(
         self, alert_client, alert_admin_headers, sample_destination

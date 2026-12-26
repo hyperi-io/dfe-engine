@@ -29,7 +29,7 @@ from pathlib import Path
 
 import pytest
 from scalo.config import settings as scalo_settings
-from scalo.logger import logger
+from scalo.logger import logger, setup
 
 # Shared RBAC test fixtures (client_as + the canonical fixture identities).
 # Registered at the root so `client_as` is available wherever the app/api_settings
@@ -62,6 +62,14 @@ for _otel_key, _otel_val in (
 for _prefix in ("DFE_ENGINE_API_", "DFE_ENGINE_"):
     os.environ.setdefault(f"{_prefix}VERSION_CHECK__ENABLED", "false")
 scalo_settings.set("version_check.enabled", False)
+
+# --------------------------------------------------------------------------
+# Set the engine's logger up once a session. Loguru's default sink prints the message alone,
+# so a failure loses `error=` and every other field, and it scrubs nothing. The writer thread
+# is off so a line lands in the capture of the test that logged it. The scrubber is off: it
+# rewrites the record a test's own sink then reads, so a test couldn't check what was logged.
+os.environ.setdefault("LOG_ENQUEUE", "0")
+setup(log_format="text", mask_sensitive=False, otel_tracing=False)
 
 # --------------------------------------------------------------------------
 # Declare the dev posture explicitly. `DFE_ENGINE_ENV` defaults to "production", and

@@ -217,7 +217,7 @@ class TestScimUsers:
         assert warned["account"] == "scim-short"
         (created,) = [e for e in audit_events if e["event"] == "auth.account.created"]
         assert created["target_user"] == "scim-short"
-        assert "not stored" in created["details"]["password"]
+        assert "not stored" in created["details"]["ignored"]
         assert short not in f"{resp.text}{audit_events}"
 
     def test_a_password_at_the_floor_is_stored(self, app, client, admin_headers):

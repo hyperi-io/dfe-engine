@@ -8,11 +8,24 @@
 
 """``dfe`` console-script entry point (``[project.scripts] dfe``)."""
 
+import os
+
+from scalo.logger import setup
+
 from .app import build_cli
 
 
 def main() -> None:
-    """Build the command tree and dispatch."""
+    """Set up logging, build the command tree and dispatch.
+
+    Without ``setup()`` loguru prints a message with no keyword field and scrubs nothing.
+    ``./.env`` is not loaded: a command takes its target from its profile and the shell.
+    """
+    setup(
+        level=os.environ.get("LOG_LEVEL"),
+        log_format=os.environ.get("LOG_FORMAT"),
+        otel_tracing=False,
+    )
     build_cli().main()
 
 

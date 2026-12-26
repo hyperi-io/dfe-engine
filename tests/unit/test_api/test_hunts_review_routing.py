@@ -290,6 +290,43 @@ class TestProductionTeamWritesReportReview:
         assert resp.headers["X-DFE-Review-Required"] == "true"
         assert resp.headers["X-DFE-PR-Url"] == "http://forge/pr/46"
 
+    @pytest.mark.parametrize("held", [False, True], ids=["direct", "held-for-review"])
+    def test_a_destination_delete_takes_it_out_of_every_hunt_in_one_commit(
+        self, client, admin_headers, deploy_repo, audit_events, held
+    ):
+        destinations = AlertDestinationRegistry()
+        _registries["alert_destinations"] = destinations
+        destinations.add(AlertDestination(name="oncall", url="slack://token"))
+        for name, named in (("first", ["oncall", "kept"]), ("second", ["oncall"])):
+            deploy_repo.put("hunts", name, {**_HUNT, "alerts": {"destinations": named}}, "seed")
+        broken = deploy_repo.repo_path / "config" / "hunts" / "broken.yaml"
+        broken.write_bytes(b"alerts: [\n")
+        _rebind(
+            deploy_repo,
+            environment="production" if held else "dev",
+            mode="team",
+            forge=_RecordingForge(),
+        )
+        before = deploy_repo.head_revision()
+
+        resp = client.delete("/api/v1/alerts/destinations/oncall", headers=admin_headers)
+
+        assert resp.status_code == 204, resp.text
+        assert "oncall" not in destinations
+        assert resp.headers.get("X-DFE-Review-Required") == ("true" if held else None)
+        (event,) = [e for e in audit_events if e["event"] == "resource.alert_destination.deleted"]
+        assert event["details"]["hunts_unlinked"] == ["first", "second"]
+        main = [
+            deploy_repo.get("hunts", name)["alerts"]["destinations"] for name in ("first", "second")
+        ]
+        if held:
+            assert main == [["oncall", "kept"], ["oncall"]]
+            assert deploy_repo.head_revision() == before
+            return
+        assert main == [["kept"], []]
+        with porcelain.open_repo_closing(str(deploy_repo.repo_path)) as repo:
+            assert repo.get_parents(repo.head()) == [before.encode()]
+
     @pytest.mark.parametrize("held", [True, False], ids=["held-for-review", "refused"])
     def test_a_hunt_delete_that_has_not_landed_keeps_its_alert_destinations(
         self, client, admin_headers, deploy_repo, monkeypatch, audit_events, held

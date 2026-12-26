@@ -38,10 +38,13 @@ def _bare_remote(tmp_path: Path) -> str:
     return str(remote)
 
 
-def test_publish_writes_commits_and_reports_change(tmp_path: Path) -> None:
+@pytest.mark.parametrize("branch", ["main", "deploy"])
+def test_publish_writes_commits_and_reports_change(tmp_path: Path, branch: str) -> None:
     work = tmp_path / "work"
-    repo = GitopsRepo(local_path=str(work), repo_url="", branch="main", push=False)
+    repo = GitopsRepo(local_path=str(work), repo_url="", branch=branch, push=False)
     repo.ensure()
+    assert porcelain.active_branch(str(work)) == branch.encode()
+    assert repo.merge_target() == branch
     result = repo.publish(
         {
             "argocd/appproject-local.yaml": "kind: AppProject\n",

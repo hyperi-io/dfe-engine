@@ -16430,7 +16430,7 @@
           "Alerts"
         ],
         "summary": "Create Destination",
-        "description": "Create an alert destination.\n\nLinking it to a hunt writes the hunt YAML, so in production+team that link is\nrouted to a review branch and ``X-DFE-Review-Required`` says so. A URL whose scheme\nApprise has no service for is 422 ``unsupported_url_scheme``, and one naming a\nloopback, link-local or cloud metadata host is 422 ``host_blocked``.",
+        "description": "Create an alert destination.\n\nLinking it to a hunt writes the hunt YAML, so in production+team that link is\nrouted to a review branch and ``X-DFE-Review-Required`` says so. A URL whose scheme\nApprise has no service for is 422 ``unsupported_url_scheme``, and one naming a\nloopback, link-local or cloud metadata host is 422 ``host_blocked``. A caller held\nto some orgs is 403 ``org_not_granted`` where a hunt using it reads another.",
         "operationId": "alerts.create-destination",
         "requestBody": {
           "required": true,
@@ -16614,7 +16614,7 @@
           "Alerts"
         ],
         "summary": "Update Destination",
-        "description": "Update an alert destination.\n\nLinking it to a hunt writes the hunt YAML, so in production+team that link is\nrouted to a review branch and ``X-DFE-Review-Required`` says so. A changed URL is\nchecked as a create checks it.",
+        "description": "Update an alert destination.\n\nLinking it to a hunt writes the hunt YAML, so in production+team that link is\nrouted to a review branch and ``X-DFE-Review-Required`` says so. A changed URL is\nchecked as a create checks it. A caller held to some orgs is 403 ``org_not_granted``\nwhere a hunt using it reads another.",
         "operationId": "alerts.destinations.apply",
         "parameters": [
           {
@@ -16716,7 +16716,7 @@
           "Alerts"
         ],
         "summary": "Delete Destination",
-        "description": "Delete an alert destination.",
+        "description": "Delete an alert destination, and take it out of every hunt that names it.\n\nThe hunts change in one commit, then the destination goes. In production+team\nthat commit waits on a review branch (``X-DFE-Review-Required``) while the\ndestination goes at once. A caller held to some orgs is 403 ``org_not_granted``\nwhere a hunt using it reads another.",
         "operationId": "alerts.destinations.delete",
         "parameters": [
           {

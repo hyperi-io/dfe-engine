@@ -688,6 +688,20 @@ class GitopsRepo:
         """The tracked branch (commit/push target, and the PR base)."""
         return self._branch
 
+    def merge_target(self) -> str:
+        """The branch a review is merged into by hand.
+
+        A clone that does not push commits to whichever branch it has checked out,
+        which need not be the tracked one. A detached HEAD reads as the tracked one.
+        """
+        if self.pushes():
+            return self._branch
+        with self._lock:
+            try:
+                return porcelain.active_branch(str(self._path)).decode()
+            except IndexError, KeyError, ValueError:
+                return self._branch
+
     def head_revision(self) -> str | None:
         """Current HEAD commit SHA, or None for an empty repo (no commits yet).
 
@@ -1081,6 +1095,8 @@ class GitopsRepo:
             GitopsRemoteError: The clone failed.
             OSError: The clone already there cannot be opened.
         """
+        from dulwich.repo import Repo
+
         with self._write_lock, self._lock:
             cloned = (self._path / ".git").exists()
             if cloned:
@@ -1092,7 +1108,7 @@ class GitopsRepo:
                 self._scrub_remote()
             else:
                 self._path.mkdir(parents=True, exist_ok=True)
-                porcelain.init(str(self._path))
+                Repo.init(str(self._path), default_branch=self._branch.encode()).close()
             self._remove_reflogs()
             self._switch_off_auto_gc()
         return self._path

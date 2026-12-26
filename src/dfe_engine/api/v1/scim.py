@@ -790,7 +790,8 @@ async def create_user(user: CurrentUser, request: Request) -> Response:
     username = created.username
     details = _audit_details(enabled=bool(fields["enabled"]))
     if unstored:
-        details["password"] = "sent password not stored: under the minimum length"
+        # A field named for a credential is redacted, and this one says why.
+        details["ignored"] = "sent password not stored: under the minimum length"
         logger.warning(
             "SCIM sent a password under the minimum length, not stored", account=username
         )
