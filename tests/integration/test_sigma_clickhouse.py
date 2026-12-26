@@ -360,6 +360,7 @@ HELD = {"in_the_list", "in_the_record"}
         ({"a0": None}, "not selection", HELD),
         ({"a0|exists": True}, "not selection", {"in_neither"}),
         ({"a0": [None, "chmod"]}, "selection", HELD | {"in_neither"}),
+        ({"a0|neq": "chmod"}, "selection", {"in_neither"}),
     ],
 )
 def test_an_argument_is_absent_only_where_neither_place_has_it(
@@ -479,7 +480,7 @@ def test_a_typed_column_reads_null_where_a_value_does_not_convert(
     assert {row[0] for row in result.result_rows} == expected
 
 
-def test_a_view_reads_an_absent_list_item_as_an_empty_string(ch_client, dfe_db):
+def test_a_view_reads_an_absent_list_item_as_absent(ch_client, dfe_db):
     mappings = {"Second": FieldTarget(json_path="args[1]", type="String")}
     ch_client.command(build_source_view_ddl("sigma", "main", mappings, ["_json"], db=dfe_db))
     for case, args in (("two", ["a", "b"]), ("one", ["a"])):
@@ -491,7 +492,7 @@ def test_a_view_reads_an_absent_list_item_as_an_empty_string(ch_client, dfe_db):
 
     result = ch_client.query(f"SELECT _org_id, Second FROM `{dfe_db}`.`{VIEW}` ORDER BY _org_id")
 
-    assert result.result_rows == [("one", ""), ("two", "b")]
+    assert result.result_rows == [("one", None), ("two", "b")]
 
 
 def test_a_sigmahq_rule_runs_as_a_hunt_over_the_sources_table(

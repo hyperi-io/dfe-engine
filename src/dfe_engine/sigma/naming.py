@@ -196,9 +196,10 @@ def _tests_absence(value: SigmaType) -> bool:
 
 
 def _rename_under_names(item: ProcessingItem) -> None:
-    """Join a test for absence with AND where a rename gives a field several names.
+    """Join a test for absence, or a negated test, with AND where a field has several names.
 
-    pySigma joins the names with OR, and a field is absent only where every name is.
+    pySigma joins the names with OR. A field is absent only where every name is, and
+    ``|neq`` holds only where no name has the value.
     """
     rename = item.transformation
     if not isinstance(rename, FieldMappingTransformationBase):
@@ -216,13 +217,17 @@ def _rename_under_names(item: ProcessingItem) -> None:
     def apply_detection_item(
         detection_item: SigmaDetectionItem,
     ) -> SigmaDetection | SigmaDetectionItem | None:
+        negated = detection_item.negated
         absent = [value for value in detection_item.value if _tests_absence(value)]
         if not absent:
-            return renamed(detection_item)
+            return renamed(detection_item, ConditionAND if negated else None)
         others = [value for value in detection_item.value if not _tests_absence(value)]
         parts = [
-            (dataclasses.replace(detection_item, value=values, auto_modifiers=False), linking)
-            for values, linking in ((absent, ConditionAND), (others, None))
+            (
+                dataclasses.replace(detection_item, value=values, auto_modifiers=False),
+                ConditionAND if absence != negated else None,
+            )
+            for values, absence in ((absent, True), (others, False))
             if values
         ]
         done = [renamed(part, linking) for part, linking in parts]
@@ -231,7 +236,8 @@ def _rename_under_names(item: ProcessingItem) -> None:
         joined = [each or part for each, (part, _) in zip(done, parts, strict=True)]
         if len(joined) == 1:
             return joined[0]
-        return SigmaDetection(joined, item_linking=detection_item.value_linking)
+        linking = ConditionAND if negated else detection_item.value_linking
+        return SigmaDetection(joined, item_linking=linking)
 
     rename.apply_detection_item = apply_detection_item
 

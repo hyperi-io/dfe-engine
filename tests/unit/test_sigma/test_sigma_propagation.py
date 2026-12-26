@@ -352,6 +352,50 @@ def test_propagate_records_failed_for_unconvertible_rule(env):
     assert report.failed[0]["sigma_rule_id"] == _ID
 
 
+def _detection(selection: dict) -> dict:
+    return {"detection": {"sel": selection, "condition": "sel"}}
+
+
+@pytest.mark.parametrize(
+    ("change", "says"),
+    [
+        (_detection({"Image|re": "a(?!b)"}), "invalid perl operator"),
+        (_detection({"Image|re|expand": "%admins%"}), "placeholder"),
+        (_detection({"Image|contains": "{window}"}), "{window}"),
+        (_detection({"Image": "{unseen}"}), "{unseen}"),
+        (_detection({"Image": "{timestamp_condition}"}), "{timestamp_condition}"),
+        ({"title": "In {window}"}, "{window}"),
+        ({"logsource": {"product": 1}}, "logsource product isn't text"),
+    ],
+    ids=["regex", "placeholder", "window", "unseen", "time", "title", "logsource"],
+)
+def test_a_rule_a_hunt_couldnt_run_fails_by_name_and_the_run_goes_on(env, change, says):
+    _add_windows_source(env)
+    _import_and_select(env, _rule_yaml(), _ID)
+    bad = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
+    rule = {
+        "title": "Bad",
+        "id": bad,
+        "logsource": {"category": "process_creation", "product": "windows"},
+        **_detection({"Image": "x"}),
+    } | change
+    GitCrud(env.gc.repo, sigma_registry()).put(
+        RULES_CLASS,
+        bad,
+        {"id": bad, "title": rule["title"], "rule": rule},
+        "tester",
+        message="seed",
+    )
+    env.selection.select(bad, actor="tester")
+
+    report = _propagator(env).propagate()
+
+    assert report.created == [binding_rule_id(_ID, "windows-audit")]
+    [failed] = report.failed
+    assert (failed["sigma_rule_id"], says in failed["error"]) == (bad, True), failed
+    assert not env.rules.exists(binding_rule_id(bad, "windows-audit"))
+
+
 # -- Task A: drift is honoured -------------------------------
 
 

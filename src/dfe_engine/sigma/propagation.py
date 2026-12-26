@@ -57,10 +57,12 @@ from dfe_engine.hunts.hunt_config_registry import (
     HuntConfigRegistry,
     default_display_name,
 )
-from dfe_engine.hunts.rule_condition import MAX_WHERE_BYTES
+from dfe_engine.hunts.rule_condition import MAX_WHERE_BYTES, RESERVED_TOKENS
+from dfe_engine.hunts.rule_guard import refuse_rule_condition
 from dfe_engine.hunts.rule_model import Rule
 from dfe_engine.hunts.rule_names import rule_entries
 from dfe_engine.hunts.rule_registry import RuleNotFoundError, RuleRegistry
+from dfe_engine.hunts.rule_rewriter import strip_time_placeholder
 from dfe_engine.orgs.tenant_scope import tenant_ids_by_org
 from dfe_engine.sigma.catalog import SigmaCatalogStore, SigmaSelectionStore, as_text
 from dfe_engine.sigma.condition import Constant, Node, bind, rule_condition
@@ -192,7 +194,7 @@ def convert_detection_to_where(rule_dict: dict[str, Any], fields: RuleFields) ->
     Raises:
         SigmaError: The rule doesn't parse, or holds something no condition can say.
         ValueError: The source can't run the rule, for any reason :func:`bind_rule` gives,
-            or the condition is longer than a hunt can run.
+            or the hunt runner would refuse its condition or its title.
     """
     bound = bind_rule(rule_dict, fields)
     scope = bound.log_source
@@ -203,6 +205,14 @@ def convert_detection_to_where(rule_dict: dict[str, Any], fields: RuleFields) ->
     )
     if (size := len(converted.where.encode())) > MAX_WHERE_BYTES:
         raise ValueError(f"the condition is {size} bytes, and a hunt can run {MAX_WHERE_BYTES}")
+    if refusal := refuse_rule_condition(converted.where):
+        raise ValueError(refusal)
+    # The runner replaces this one and fills the others, in the title as in the condition.
+    title = str(rule_dict.get("title", ""))
+    if strip_time_placeholder(converted.where) != converted.where or any(
+        token in title for token in RESERVED_TOKENS
+    ):
+        raise ValueError(f"the rule holds one of {', '.join(RESERVED_TOKENS)}, which a hunt fills")
     return converted
 
 
@@ -391,11 +401,10 @@ class SigmaPropagator:
         logsource = (doc.get("rule", {}) or {}).get("logsource", {}) or {}
         if not isinstance(logsource, dict):
             return []
-        matches = self._mapper.get_sources_for_logsource(
-            product=logsource.get("product") or None,
-            category=logsource.get("category") or None,
-            service=logsource.get("service") or None,
-        )
+        facets = {name: logsource.get(name) or None for name in ("product", "category", "service")}
+        if bad := [name for name, value in facets.items() if not isinstance(value, str | None)]:
+            raise ValueError(f"the rule's logsource {', '.join(bad)} isn't text")
+        matches = self._mapper.get_sources_for_logsource(**facets)
         # Deduplicate + stable order (a source could match on several axes).
         return sorted({s.source for s in matches})
 
@@ -500,7 +509,7 @@ class SigmaPropagator:
         for sigma_id in self._selection.list_selected():
             try:
                 sources.update(self._sources_for(self._catalog.get_rule(sigma_id)))
-            except ResourceNotFoundError:
+            except ResourceNotFoundError, ValueError:
                 continue
         stored: dict[str, dict[str, Any]] = {}
         for name in map(sigma_hunt_name, sorted(sources)):
@@ -575,7 +584,11 @@ class SigmaPropagator:
                 report.warnings.append(f"selected rule {sigma_id} is not in the catalogue")
                 continue
 
-            sources = self._sources_for(doc)
+            try:
+                sources = self._sources_for(doc)
+            except ValueError as exc:
+                report.failed.append({"sigma_rule_id": sigma_id, "source": "", "error": str(exc)})
+                continue
             if not sources:
                 report.skipped_no_source.append(sigma_id)
                 continue

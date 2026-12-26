@@ -111,6 +111,7 @@ EITHER_IS_V = AnyOf((_value("x", "v"), _value("y", "v")))
         ({"a0|exists": True}, EITHER_HOLDS),
         ({"a0": [None, "v"]}, AnyOf((NEITHER, EITHER_IS_V))),
         ([{"a0": None}, {"c": None}], AnyOf((NEITHER, Missing("c")))),
+        ({"a0|neq": "v"}, AllOf((Not(_value("x", "v")), Not(_value("y", "v"))))),
     ],
 )
 def test_a_field_of_two_names_is_absent_only_where_both_are(detection, tree):
