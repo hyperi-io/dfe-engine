@@ -1446,11 +1446,10 @@ class TestScimBreakglassDoesNotHoldTheAdminFloor:
         store.create("ops", secrets.token_urlsafe(16), groups=["ops-admins"])
         store.update("admin", enabled=False, allow_protected=True)
         assert store.get(BREAKGLASS).enabled is True
-        token = session_token(app, app.state.settings, {"sub": BREAKGLASS, "org_id": "test-org"})
+        # A break-glass session reaches no SCIM route, so an admin API key makes the write.
+        _meta, key = recovery_accounts.state.api_key_store.create("floor", groups=["dfe-admins"])
 
-        resp = client.request(
-            method, f"{BASE}/{path}", json=body, headers={"Authorization": f"Bearer {token}"}
-        )
+        resp = client.request(method, f"{BASE}/{path}", json=body, headers={"X-API-Key": key})
 
         assert resp.status_code == 409, resp.text
         assert "break-glass" in resp.json()["detail"]

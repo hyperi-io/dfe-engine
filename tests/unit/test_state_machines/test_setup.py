@@ -167,9 +167,10 @@ def test_the_break_glass_account_does_not_count_as_the_first_user(ctx):
     assert STEP_FIRST_USER in SETUP_MACHINE.evaluate(ctx).completed_steps
 
 
-def test_disabled_account_does_not_count_as_the_first_user(ctx):
+@pytest.mark.parametrize("flags", [{"enabled": False}, {"blocked": True}], ids=["off", "blocked"])
+def test_an_account_that_cannot_sign_in_does_not_count_as_the_first_user(ctx, flags):
     _add_user(ctx)
-    ctx.account_store.update("alice", enabled=False)
+    ctx.account_store.update("alice", **flags)
 
     assert STEP_FIRST_USER not in SETUP_MACHINE.evaluate(ctx).completed_steps
 
@@ -304,6 +305,46 @@ def test_context_takes_the_bootstrap_credential_from_settings(tmp_path):
 
     assert ctx.bootstrap_admin_name == "root"
     assert SETUP_MACHINE.status(ctx).default_credentials is True
+
+
+@pytest.mark.parametrize("attached", [False, True], ids=["held", "cloned"])
+def test_the_default_password_is_not_reported_while_the_admin_is_held(tmp_path, attached):
+    accounts = AccountStore(tmp_path / "accounts")
+    accounts.create("admin", "changeme", groups=["dfe-admins"], allow_protected=True)
+    repo = GitopsRepo(local_path=str(tmp_path / "deploy"), repo_url=str(tmp_path / "no-remote.git"))
+    if attached:
+        repo = GitopsRepo(local_path=str(tmp_path / "deploy"), push=False)
+        repo.ensure()
+    local = SimpleNamespace(admin_name="", admin_password="")
+    settings = SimpleNamespace(
+        auth=SimpleNamespace(local=local),
+        env="dev",
+        gitops=SimpleNamespace(mode="team"),
+        deployment=SimpleNamespace(target="docker", namespace=""),
+    )
+    state = SimpleNamespace(
+        account_store=accounts,
+        settings=settings,
+        gitcrud=GitCrud(repo, default_registry(), wait_for_clone=True),
+    )
+
+    ctx = SetupContext.from_app_state(state)
+
+    assert ctx.admin_held is not attached
+    assert SETUP_MACHINE.status(ctx).default_credentials is attached
+
+
+def test_a_damaged_account_file_does_not_hide_the_first_user(ctx):
+    _add_user(ctx, name="zed")
+    present(ctx.account_store)._dir.joinpath("aaron.yaml").write_text("password_hash: [", "utf-8")
+
+    assert STEP_FIRST_USER in SETUP_MACHINE.evaluate(ctx).completed_steps
+
+
+def test_a_damaged_admin_record_is_not_on_the_default_password(ctx):
+    present(ctx.account_store)._dir.joinpath("admin.yaml").write_text("password_hash: [", "utf-8")
+
+    assert SETUP_MACHINE.status(ctx).default_credentials is False
 
 
 def test_context_carries_the_deploy_kind_and_fetch_command(tmp_path):

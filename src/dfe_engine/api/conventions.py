@@ -86,11 +86,12 @@ HIERARCHY = Hierarchy(
 # endpoints, UI-only surfaces, and the flows `dfe login` handles itself.
 CLI_HIDDEN = scalo_extra(cli=CliHints(hidden=True))
 
-# Routers whose shape a protocol fixes: token issue, OIDC, SCIM (RFC 7644), JWKS, the e2e helpers.
+# Routers whose shape a protocol fixes: token issue and recovery sign-in, OIDC, SCIM (RFC 7644), JWKS, the e2e helpers.
 PROTOCOL_ROUTERS = (
     "dfe_engine.api.e2e",
     "dfe_engine.api.v1.auth",
     "dfe_engine.api.v1.oidc_login",
+    "dfe_engine.api.v1.recovery",
     "dfe_engine.api.v1.scim",
     "dfe_engine.api.well_known",
 )

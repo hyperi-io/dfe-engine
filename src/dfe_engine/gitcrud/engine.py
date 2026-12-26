@@ -20,7 +20,7 @@ every doc-level operation keeps working against the manifest unchanged.
 """
 
 import builtins
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -83,6 +83,14 @@ class ConcurrencyConflictError(Exception):
         self.name = name
         self.current = current
         self.head = head
+
+
+class DeployRepoBusyError(Exception):
+    """A conditional write lost to another writer on every attempt, so it was not made."""
+
+
+# Attempts a conditional write gets before it gives up as busy.
+WRITE_ATTEMPTS = 3
 
 
 def flatten(doc: Any, prefix: str = "") -> dict[str, Any]:
@@ -384,6 +392,26 @@ class GitCrud:
         """Current repo HEAD SHA - the optimistic-concurrency version token."""
         with self.reading():
             return self._repo.head_revision()
+
+    def retry_on_conflict[T](
+        self, attempt: Callable[[], T], *, attempts: int = WRITE_ATTEMPTS
+    ) -> T:
+        """Run a conditional write until it lands on the head it read, or give up.
+
+        *attempt* reads the revision it writes against (``head_revision`` or
+        ``get_with_revision``) and passes it as ``base_revision``, so a commit another
+        writer lands between its read and its push raises ConcurrencyConflictError
+        instead of being written over. Each retry reads again.
+
+        Raises:
+            DeployRepoBusyError: The head moved under every one of *attempts*.
+        """
+        for _attempt in range(attempts):
+            try:
+                return attempt()
+            except ConcurrencyConflictError:
+                continue
+        raise DeployRepoBusyError("The deploy repo kept changing under this write; try again")
 
     def get_with_revision(self, cls_name: str, name: str) -> tuple[dict, str | None]:
         """Read a resource doc plus the current HEAD revision (for If-Match writes)."""

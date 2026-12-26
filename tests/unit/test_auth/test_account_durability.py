@@ -15,6 +15,8 @@ direct commit vs review PR vs CLI fallback -- is exercised end to end.
 """
 
 import itertools
+import os
+import subprocess
 import time
 from collections import Counter
 from pathlib import Path
@@ -1001,3 +1003,43 @@ def test_not_git_backed_state_is_durable():
     assert state.committed is False  # not in git, durable in its own store
     assert state.merged is True
     assert state.pending is None
+
+
+@pytest.mark.parametrize("request_id", ["", "rq-(2)"], ids=["minted", "needs-quoting"])
+def test_the_merge_command_lands_the_change_from_a_fresh_clone(tmp_path, request_id):
+    """A clone made after the review holds the branch as ``origin/<branch>`` alone."""
+    remote, branch = seeded_remote(tmp_path)
+    repo = GitopsRepo(
+        local_path=str(tmp_path / "engine"), repo_url=str(remote), branch=branch, push=True
+    )
+    repo.ensure()
+    gc = GitCrud(repo)
+    _publish_seed(gc, _account(password_hash=_HASH_A))
+    outcome = ad.publish_account(
+        gc,
+        None,
+        environment=PROD,
+        mode="team",
+        username="admin",
+        doc=_doc(_account(password_hash=_HASH_B)),
+        summary="reset password",
+        actor="admin",
+        request_id=request_id,
+    )
+    pending = present(ad.state_from_outcome(gc, outcome).pending)
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "operator",
+        "GIT_AUTHOR_EMAIL": "operator@example.com",
+        "GIT_COMMITTER_NAME": "operator",
+        "GIT_COMMITTER_EMAIL": "operator@example.com",
+    }
+    clone = tmp_path / "operator"
+    subprocess.run(["git", "clone", str(remote), str(clone)], env=env, check=True)
+
+    subprocess.run(["sh", "-c", present(pending.command)], cwd=clone, env=env, check=True)
+
+    on_main = repo.read_remote_file("governance/rbac/accounts/admin.yaml")
+    assert _HASH_B in present(on_main)

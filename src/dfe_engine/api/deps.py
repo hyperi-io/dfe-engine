@@ -19,6 +19,7 @@ from fastapi import Depends, Header, Request, status
 from fastapi.dependencies.models import Dependant
 from fastapi.routing import APIRoute, iter_route_contexts
 from scalo.api import ProblemError, permission
+from scalo.concurrency import run_blocking
 from scalo.logger import logger
 from scalo.secrets import SecretsError
 from starlette.routing import BaseRoute
@@ -26,13 +27,22 @@ from starlette.routing import BaseRoute
 from dfe_engine.api.errors import backend_failure
 from dfe_engine.api.metrics import ApiMetrics
 from dfe_engine.api.password_change import refuse_until_password_changed
-from dfe_engine.auth import AuthContext, AuthorizationError, Scope, ScopedGrant, authorize
+from dfe_engine.api.recovery_session import refuse_outside_recovery
+from dfe_engine.auth import (
+    AuthContext,
+    AuthorizationError,
+    Scope,
+    ScopedGrant,
+    authorize,
+    recovery_tokens,
+)
 from dfe_engine.auth.api_keys import KEY_PREFIX, APIKeyStore
 from dfe_engine.auth.audit import (
     audit_jit_failed,
     audit_login_denied,
     audit_permission_denied,
 )
+from dfe_engine.auth.breakglass import USERNAME as BREAKGLASS_USERNAME
 from dfe_engine.auth.groups import Group, GroupStore
 from dfe_engine.auth.identity_links import linked_person, linked_through
 from dfe_engine.auth.jit import (
@@ -45,8 +55,9 @@ from dfe_engine.auth.jit import (
 from dfe_engine.auth.membership import groups_held_by
 from dfe_engine.auth.models import ORG_ADMIN_ROLE, held_grants, is_platform_role, platform_caller
 from dfe_engine.auth.reauth import REAUTH_HEADER, ReauthKind, grant_allows, grant_target
+from dfe_engine.auth.recovery_tokens import SUBJECT_PREFIX as RECOVERY_SUBJECT_PREFIX
 from dfe_engine.auth.roles import RoleConfig
-from dfe_engine.auth.sessions import session_ended
+from dfe_engine.auth.sessions import SESSION_CLAIM, session_ended
 from dfe_engine.gitcrud.retention import effective_settings
 from dfe_engine.http_errors import describe_http_error, failure_reference
 from dfe_engine.orgs.role_groups import org_role_groups_held
@@ -595,7 +606,7 @@ def account_for_session_subject(store: Any, user_id: str):
     session's whichever lookup found it. A link record binds the account it points
     at, one hop, and nothing once that account no longer lists the sign-in.
     """
-    if user_id.startswith(API_KEY_SUBJECT_PREFIX):
+    if user_id.startswith((API_KEY_SUBJECT_PREFIX, RECOVERY_SUBJECT_PREFIX)):
         return None
     account = store.get(user_id)
     if account is not None:
@@ -667,6 +678,57 @@ def refuse_denied_account(*, account: Any, request: Request) -> None:
     raise ProblemError(
         status.HTTP_401_UNAUTHORIZED, message, code=code, headers={"WWW-Authenticate": "Bearer"}
     )
+
+
+def recovery_context(request: Request, user_id: str, *, email: str | None = None) -> AuthContext:
+    """The context of a break-glass or recovery-token session, once the gate lets its route through.
+
+    It carries no roles, groups or orgs, so an authorisation check anywhere refuses
+    it as well (:mod:`dfe_engine.api.recovery_session`).
+
+    Raises:
+        ProblemError: 403 ``recovery_session`` on any route but the two it may call.
+    """
+    refuse_outside_recovery(request, user_id)
+    return AuthContext(
+        user_id=user_id,
+        email=email,
+        recovery_session=True,
+        request_id=request.headers.get("X-Request-ID"),
+        client_ip=_get_client_ip(request),
+        user_agent=request.headers.get("User-Agent"),
+    )
+
+
+async def _recovery_token_session(
+    request: Request, user_id: str, claims: dict[str, Any], client_ip: str | None
+) -> AuthContext:
+    """The recovery session a recovery token opened, while the deploy repo still says it is open.
+
+    Rotation and sign-out clear the token's session there, so either ends it.
+
+    Raises:
+        ProblemError: 401 ``session_ended`` once it has ended, else what
+            :func:`recovery_context` raises.
+    """
+    crud = getattr(request.app.state, "gitcrud", None)
+    marker = claims.get(SESSION_CLAIM)
+    token_id = user_id.removeprefix(RECOVERY_SUBJECT_PREFIX)
+    live = (
+        crud is not None
+        and isinstance(marker, str)
+        and await run_blocking(recovery_tokens.session_live, crud, token_id, marker)
+    )
+    if not live:
+        audit_login_denied(user_id, "jwt", client_ip, "session_ended")
+        raise ProblemError(
+            status.HTTP_401_UNAUTHORIZED,
+            "This session has ended; sign in again",
+            code="session_ended",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    request.state.token_claims = claims
+    return recovery_context(request, user_id)
 
 
 def throttled(request: Request, wait: int) -> ProblemError:
@@ -774,6 +836,8 @@ async def get_current_user(request: Request) -> AuthContext:
                 ) from exc
 
         bound = require_local_account_enabled(request, oidc_subject)
+        if bound is not None and bound.username == BREAKGLASS_USERNAME:
+            return recovery_context(request, oidc_subject, email=oidc_email)
         # The token path's resolution, so a member an operator added by hand holds the group here too.
         live = resolve_live_grants_for_user(request, oidc_subject, groups=listed)
         logger.debug("OIDC auth", user_id=oidc_subject, groups=live.groups, roles=live.roles)
@@ -879,6 +943,8 @@ async def get_current_user(request: Request) -> AuthContext:
 
         jwt_user_id = payload.get("sub", "")
         jwt_email = payload.get("email") or None
+        if jwt_user_id.startswith(RECOVERY_SUBJECT_PREFIX):
+            return await _recovery_token_session(request, jwt_user_id, payload, client_ip)
         account, named = session_accounts(request, jwt_user_id)
         # Ended first: a token whose session is over learns nothing of the account's state.
         if session_ended(account, payload):
@@ -892,6 +958,9 @@ async def get_current_user(request: Request) -> AuthContext:
         refuse_denied_account(account=named, request=request)
         # The refresh route carries the session's sign-in time forward from these.
         request.state.token_claims = payload
+        if account is not None and account.username == BREAKGLASS_USERNAME:
+            # Decided by the account, not the token, so no break-glass token holds more.
+            return recovery_context(request, jwt_user_id, email=jwt_email)
         refuse_until_password_changed(request, account)
         if account is not None and account.password_change_required:
             # Its token carries no roles, groups or orgs, so neither does the session.
@@ -1418,6 +1487,7 @@ require_api_key_reauth = require_reauth(kind="api_key", param="short_token")
 require_credential_reauth = require_reauth(kind="credential", param="credential")
 require_org_reauth = require_reauth(kind="org", param="name")
 require_retention_setting_reauth = require_setting_reauth(setting="retention")
+require_recovery_tokens_reauth = require_setting_reauth(setting="recovery-tokens")
 require_ingest_listeners_reauth = require_setting_reauth(setting="ingest_listeners")
 require_group_reauth = require_reauth(kind="group", param="name")
 require_provider_reauth = require_reauth(kind="provider", param="name")
