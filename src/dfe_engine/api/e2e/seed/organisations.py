@@ -16,7 +16,7 @@ from dfe_engine.api.e2e.seed.base import Seed
 from dfe_engine.api.e2e.seed.sources import SEED_ACTOR
 from dfe_engine.api.v1.orgs import refuse_held_tenant_ids, store_hunt_tenant_ids
 from dfe_engine.orgs.ingest_credentials import BEARER_LISTENERS
-from dfe_engine.orgs.role_groups import drop_org_role_groups
+from dfe_engine.orgs.role_groups import clear_earlier_org
 
 _DEFAULT_ORGANISATION_NAME = "organisation"
 _SEARCHABLE_COUNT = 50
@@ -86,7 +86,12 @@ class Organisations(Seed):
         refuse_held_tenant_ids(self._hunt_registry, name, org_ids)
         store_hunt_tenant_ids(self._hunt_registry, name, org_ids, SEED_ACTOR)
         if existing is None:
-            drop_org_role_groups(group_store=self._group_store, org=name)
+            clear_earlier_org(
+                actor=SEED_ACTOR,
+                group_store=self._group_store,
+                key_store=self._api_key_store,
+                org=name,
+            )
             self._org_registry.create(name, org_ids=org_ids, display_name=display_name)
             return True
         self._org_registry.update(

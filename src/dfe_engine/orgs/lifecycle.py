@@ -42,9 +42,14 @@ from dfe_engine.auth.audit import (
 from dfe_engine.orgs.ingest_credentials import IngestListener
 from dfe_engine.orgs.models import Org
 from dfe_engine.orgs.registry import OrgRegistry
-from dfe_engine.orgs.role_groups import drop_org_role_groups, ensure_org_role_groups
+from dfe_engine.orgs.role_groups import (
+    clear_earlier_org,
+    drop_org_role_groups,
+    ensure_org_role_groups,
+)
 
 if TYPE_CHECKING:
+    from dfe_engine.auth.api_keys import APIKeyStore
     from dfe_engine.auth.groups import GroupStore
     from dfe_engine.hyperdx.client import HyperDXClient
 
@@ -63,10 +68,12 @@ class OrgLifecycleManager:
         registry: OrgRegistry,
         hyperdx_client: HyperDXClient | None = None,
         group_store: GroupStore | None = None,
+        key_store: APIKeyStore | None = None,
     ) -> None:
         self._registry = registry
         self._hdx = hyperdx_client
         self._groups = group_store
+        self._keys = key_store
         # Creates and deletes take turns, so neither removes the other's groups.
         self._lock = threading.Lock()
 
@@ -99,12 +106,14 @@ class OrgLifecycleManager:
 
         Raises:
             ValueError: If an org with this name already exists.
-            RoleGroupsLeftError: If groups an earlier org of this name left are still
-                there, so nothing is created.
+            RoleGroupsLeftError: If groups an earlier org of this name left, or keys
+                naming them, are still there, so nothing is created.
         """
         # Off the event loop, since the write waits for any bearer secret sync under way.
         org = await run_blocking(
-            functools.partial(self._create, name, org_ids=org_ids, display_name=display_name)
+            functools.partial(
+                self._create, name, actor=admin_id, org_ids=org_ids, display_name=display_name
+            )
         )
         await self._provision_hyperdx(org)
         audit_org_change(admin_id=admin_id, org_name=name, change="created")
@@ -142,11 +151,15 @@ class OrgLifecycleManager:
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _create(self, name: str, *, org_ids: list[str] | None, display_name: str) -> Org:
+    def _create(
+        self, name: str, *, actor: str, org_ids: list[str] | None, display_name: str
+    ) -> Org:
         with self._lock:
-            if self._registry.get(name) is None:
-                # A delete that could not remove them left the old org's members in them.
-                self._drop_groups(name)
+            if self._registry.get(name) is None and self._groups is not None:
+                # An earlier org of this name may have left members in them, or keys naming them.
+                clear_earlier_org(
+                    actor=actor, group_store=self._groups, key_store=self._keys, org=name
+                )
             # Ahead of the record, so a create that fails here can be sent again.
             if self._groups is not None:
                 ensure_org_role_groups(group_store=self._groups, org=name)

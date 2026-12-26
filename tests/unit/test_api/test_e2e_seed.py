@@ -14,6 +14,7 @@ from scalo.secrets import SecretsError
 
 from dfe_engine.appmgmt import instances
 from dfe_engine.auth.accounts import AccountStore
+from dfe_engine.auth.api_keys import APIKeyStore
 from dfe_engine.auth.bootstrap import bootstrap_auth
 from dfe_engine.auth.groups import GroupStore
 from dfe_engine.gitcrud import GitCrud
@@ -266,6 +267,25 @@ class TestTheOrganisationSeedMovesTheHuntsNamingIt:
         assert seeder.seed_organisation() is True
 
         assert seeder._group_store.get("organisation-admins") is None
+
+    def test_a_seeded_org_takes_no_key_an_earlier_org_left(self, tmp_path, monkeypatch):
+        from dfe_engine.api.e2e.seed.organisations import Organisations
+
+        monkeypatch.setenv("DFE_ENGINE_ENV", "test")
+        accounts, groups, orgs = _stores(tmp_path)
+        keys = APIKeyStore(tmp_path / "config" / "auth" / "api-keys")
+        keys.create("left", groups=["organisation-admins"])
+        seeder = Organisations(
+            account_store=accounts,
+            api_key_store=keys,
+            group_store=groups,
+            org_registry=orgs,
+            hunt_registry=_hunts(tmp_path, ["organisation"]),
+        )
+
+        assert seeder.seed_organisation() is True
+
+        assert keys.get("left") is None
 
     def test_a_token_that_cannot_be_taken_back_keeps_its_credential(self, tmp_path, monkeypatch):
         monkeypatch.setenv("DFE_ENGINE_ENV", "test")

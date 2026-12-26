@@ -148,9 +148,10 @@ def _build_org_registry(app: FastAPI, settings: DFESettings) -> None:
     )
 
 
-def _seed_orgs(app: FastAPI, settings: DFESettings, *, groups_dir: Path) -> None:
+def _seed_orgs(app: FastAPI, settings: DFESettings, *, auth_dir: Path) -> None:
     """Read where your org is named, then seed the orgs the settings name."""
     from dfe_engine.api.deps import get_hunt_config_registry_optional
+    from dfe_engine.auth.api_keys import APIKeyStore
     from dfe_engine.auth.groups import GroupStore
     from dfe_engine.gitops.repo import GitopsRemoteError
     from dfe_engine.orgs.seed import seed_orgs
@@ -163,7 +164,8 @@ def _seed_orgs(app: FastAPI, settings: DFESettings, *, groups_dir: Path) -> None
 
     try:
         seed_orgs(
-            group_store=GroupStore(groups_dir, admin_name=settings.auth.local.admin_name),
+            group_store=GroupStore(auth_dir / "groups", admin_name=settings.auth.local.admin_name),
+            key_store=APIKeyStore(auth_dir / "api-keys"),
             registry=app.state.org_registry,
             seeds=settings.orgs.seed_orgs,
             hunts=get_hunt_config_registry_optional(),
@@ -326,7 +328,7 @@ def _start_from_stored_content(
     # Ahead of the reconcile below, which compiles the orgs into the apps' tenancy,
     # and of the CH RBAC reconcile, so a seeded org is fenced on this boot.
     with _named_step("organisations"):
-        _seed_orgs(app, settings, groups_dir=auth_dir / "groups")
+        _seed_orgs(app, settings, auth_dir=auth_dir)
     _log_rules_without_sources(source_registry)
 
     # The deploy repo's derived app state follows the sources, and a fresh deploy
@@ -795,6 +797,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         registry=app.state.org_registry,
         hyperdx_client=hdx_client,
         group_store=app.state.group_store,
+        key_store=app.state.api_key_store,
     )
     # Bootstrap JIT provisioner
     from dfe_engine.auth.jit import JitProvisioner

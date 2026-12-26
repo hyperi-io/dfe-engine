@@ -110,7 +110,7 @@ A bearer token is verified for its signature (ES384 by default), issuer and expi
 | Disabled | Dev/test | - |
 
 - OIDC headers suit an engine an OIDC proxy fronts, with no other way in. The credential is held at the IdP (Entra, Google, etc.).
-- An API key is stored in `config/auth/api-keys/*.yaml` (SHA-384 hash). It lasts until `expires_at` if set, else `auth.api_key_default_ttl_days` from creation (default 90, `0` for no expiry). Revoke it by deleting the file.
+- An API key is stored in `config/auth/api-keys/*.yaml` (SHA-384 hash). It lasts until `expires_at` if set, else `auth.api_key_default_ttl_days` from creation (default 90, `0` for no expiry). Revoke it by deleting the file. A new key may name only stored groups, by name or provider id, else `422 unknown_group`.
 - A JWT Bearer token is issued by `POST /api/v1/auth/login`, the OIDC login callback and `POST /api/v1/auth/refresh`. It lasts `api.jwt_expire_minutes` (`DFE_ENGINE_API_JWT_EXPIRE_MINUTES`, default 60).
 - Disabled auth has no credential and no lifetime.
 

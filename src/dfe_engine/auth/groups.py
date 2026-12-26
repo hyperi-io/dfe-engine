@@ -425,6 +425,10 @@ class GroupStore:
             return False
         return True
 
+    def twin(self, name: str) -> str | None:
+        """The stored group whose name differs from *name* only in case, or None."""
+        return case_twin(self._dir, name)
+
     def list(self) -> builtins.list[Group]:
         """Return all groups sorted by name."""
         groups = []

@@ -66,7 +66,6 @@ from dfe_engine.api.deps import (
 from dfe_engine.api.errors import ErrorCode, backend_failure, listeners_problem
 from dfe_engine.api.review import apply_review_headers, review_audit_detail
 from dfe_engine.api.v1.accounts import delete_org_accounts
-from dfe_engine.api.v1.api_keys import revoke_org_keys
 from dfe_engine.api.v1.oidc_providers import delete_org_providers
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth import Scope
@@ -93,7 +92,12 @@ from dfe_engine.orgs.registry import (
     OrgRegistry,
     refuse_bound_delete,
 )
-from dfe_engine.orgs.role_groups import RoleGroupsLeftError
+from dfe_engine.orgs.role_groups import (
+    RoleGroupsLeftError,
+    check_org_role_groups,
+    org_group_twin,
+    revoke_org_keys,
+)
 from dfe_engine.orgs.tenant_scope import colliding_org, collision_refusal, org_tenant_ids
 from dfe_engine.orgs.token_listeners import ListenersNotStoredError
 
@@ -218,12 +222,15 @@ async def create_org(
     org's tenant ids stored first. A production+team posture routes that hunt
     change to review, and the ``X-DFE-Review-Required`` header says so.
 
-    The admin and viewer groups a deleted org of this name left are removed first, and
-    the create answers 503, creating nothing, when they cannot be.
+    The admin and viewer groups a deleted org of this name left are removed first, with
+    the API keys bound to the name or naming only those groups, and the groups come off
+    every other key. The create answers 503, creating nothing, when that cannot be done,
+    and 409 for a name differing only in case from a stored group's.
     """
     registry: OrgRegistry = request.app.state.org_registry
+    groups = request.app.state.group_store
     outcome = await run_blocking(
-        functools.partial(_create_hunts_first, registry, hunts, body, user.user_id)
+        functools.partial(_create_hunts_first, registry, groups, hunts, body, user.user_id)
     )
 
     lifecycle: OrgLifecycleManager = request.app.state.org_lifecycle
@@ -238,9 +245,9 @@ async def create_org(
         raise backend_failure(
             503,
             ErrorCode.SERVICE_UNAVAILABLE,
-            "The org was not created, because the groups an earlier org of this name left "
-            "could not be removed. Any hunt naming it was already updated. Fix what the "
-            "server log names, then send the request again.",
+            "The org was not created, because the groups an earlier org of this name left, "
+            "or the API keys naming them, could not be removed. Any hunt naming it was "
+            "already updated. Fix what the server log names, then send the request again.",
             exc.__cause__ or exc,
             event="org role groups not removed",
             route="/api/v1/orgs",
@@ -261,19 +268,26 @@ def _collision(*, name: str, org_ids: list[str], other: Any) -> ProblemError:
 
 
 def _create_hunts_first(
-    registry: OrgRegistry, hunts: Any, body: CreateOrgRequest, actor: str
+    registry: OrgRegistry, groups: Any, hunts: Any, body: CreateOrgRequest, actor: str
 ) -> WriteOutcome | None:
     """Refuse a taken name or a collision, then store the new org's tenant ids in its hunts.
 
     Raises:
-        ProblemError: 409 ``conflict`` for a name taken or a tenant id another org holds,
-            or 409 ``tenant_id_held`` for one a hunt still reads for another org.
+        ProblemError: 409 ``conflict`` for a name taken, a tenant id another org holds or a
+            group differing from one of the new org's only in case, or 409
+            ``tenant_id_held`` for a tenant id a hunt still reads for another org.
     """
     if registry.get(body.name) is not None:
         raise ProblemError(409, f"Org '{body.name}' already exists", code="conflict")
     other = colliding_org(body.name, body.org_ids, registry.list())
     if other is not None:
         raise _collision(name=body.name, org_ids=body.org_ids, other=other)
+    if (twin := org_group_twin(group_store=groups, org=body.name)) is not None:
+        raise ProblemError(
+            409,
+            f"Org name '{body.name}' differs only in case from that of the stored group '{twin}'",
+            code="conflict",
+        )
     tenant_ids = org_tenant_ids(body)
     refuse_held_tenant_ids(hunts, body.name, tenant_ids)
     return store_hunt_tenant_ids(hunts, body.name, tenant_ids, actor)
@@ -540,6 +554,9 @@ async def delete_org(
     rather than reading the rows the org left behind. A production+team posture
     routes that hunt change to review, and the ``X-DFE-Review-Required`` header says so.
 
+    A file of the org's admin or viewer group that does not load answers 503, changing
+    nothing.
+
     Your org cannot be deleted, nor can an org another org's ingest credential binds
     or a fetched source names: each answers 409. The listeners its ingest credentials
     list are closed first, and the delete answers 503, changing nothing, when the closed
@@ -556,8 +573,9 @@ async def delete_org(
     answers 500, saying the org is gone and the groups are left.
     """
     registry: OrgRegistry = request.app.state.org_registry
+    groups = request.app.state.group_store
     outcome, held = await run_blocking(
-        functools.partial(_delete_hunts_first, registry, hunts, name, user.user_id)
+        functools.partial(_delete_hunts_first, registry, groups, hunts, name, user.user_id)
     )
     # Everything bound to the org goes with it, and only after every refusal above.
     await delete_org_providers(actor=user.user_id, org=name, request=request)
@@ -565,7 +583,13 @@ async def delete_org(
         functools.partial(delete_org_accounts, actor=user.user_id, org=name, request=request)
     )
     await run_blocking(
-        functools.partial(revoke_org_keys, actor=user.user_id, org=name, request=request)
+        functools.partial(
+            revoke_org_keys,
+            actor=user.user_id,
+            group_store=groups,
+            key_store=request.app.state.api_key_store,
+            org=name,
+        )
     )
 
     lifecycle: OrgLifecycleManager = request.app.state.org_lifecycle
@@ -596,14 +620,15 @@ async def delete_org(
 
 
 def _delete_hunts_first(
-    registry: OrgRegistry, hunts: Any, name: str, actor: str
+    registry: OrgRegistry, groups: Any, hunts: Any, name: str, actor: str
 ) -> tuple[WriteOutcome | None, frozenset[IngestListener]]:
     """Refuse a delete the org's dependants forbid, then take its tenant ids out of its hunts.
 
     Raises:
         ProblemError: 404 ``not_found``, 409 ``home_org`` for your org,
-            409 ``org_bound`` for one another org's ingest credential binds, or 409
-            ``org_in_use`` for one a fetched source names.
+            409 ``org_bound`` for one another org's ingest credential binds, 409
+            ``org_in_use`` for one a fetched source names, or 503 ``service_unavailable``
+            where a file of its admin or viewer group does not load.
         ListenersNotStoredError: Answered 503, its listeners could not be closed first.
 
     Returns:
@@ -619,6 +644,19 @@ def _delete_hunts_first(
     except OrgBoundError as exc:
         raise ProblemError(409, str(exc), code="org_bound") from exc
     refuse_org_named_by_sources(name)
+    try:
+        check_org_role_groups(group_store=groups, org=name)
+    except RoleGroupsLeftError as exc:
+        raise backend_failure(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            "The org was not deleted, and nothing changed, because a file of its admin or "
+            "viewer group does not load. Fix what the server log names, then send the "
+            "request again.",
+            exc.__cause__ or exc,
+            event="org role groups not readable",
+            route="/api/v1/orgs",
+        ) from exc
     held = registry.hold_listeners(name)
     registry.revoke_org(name)
     return store_hunt_tenant_ids(hunts, name, None, actor), held

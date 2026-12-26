@@ -24,12 +24,14 @@ from now, and none only when that setting is 0. Once it passes, the key stops
 authenticating but stays listed (``expired: true``) until it is revoked.
 """
 
+import functools
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Annotated
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 from scalo.api import ListQuery, Page, ProblemError, list_query, paginate, sort_by_order
+from scalo.concurrency import run_blocking
 
 from dfe_engine.api.conventions import apply_search
 from dfe_engine.api.deps import (
@@ -47,7 +49,7 @@ from dfe_engine.auth.membership import groups_named
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.auth.reauth import grant_target
 from dfe_engine.names import StoreName
-from dfe_engine.orgs.role_groups import org_role_breach, org_role_groups
+from dfe_engine.orgs.role_groups import org_role_breach
 
 if TYPE_CHECKING:
     from dfe_engine.auth.api_keys import APIKey, APIKeyStore
@@ -131,7 +133,13 @@ async def refuse_new_api_key(
     if store.get(body.name) is not None:
         raise ProblemError(409, f"API key '{body.name}' already exists", code="conflict")
     # The key's session takes every role its groups carry, so minting it hands them out.
-    named = groups_named(body.groups, request.app.state.group_store.list())
+    groups = request.app.state.group_store.list()
+    # A key naming a group not stored would take the roles of one made under the name later.
+    unknown = [name for name in body.groups if not groups_named([name], groups)]
+    if unknown:
+        listed = ", ".join(f"'{name}'" for name in dict.fromkeys(unknown))
+        raise ProblemError(422, f"Not a stored group: {listed}", code="unknown_group")
+    named = groups_named(body.groups, groups)
     for group in named:
         check_role_assignment(request, user, group.roles, scope_of(group))
     refuse_unknown_orgs(request, [body.org])
@@ -172,7 +180,7 @@ async def create_api_key(
 ):
     """Create a new API key. Returns the full key exactly once.
 
-    422 ``unknown_org`` when ``org`` names no registered org, ``org_role_only`` when a key bound to an org other than yours names a group outside that org's admin and viewer roles.
+    422 ``unknown_group`` when a group is neither a stored group's name nor its provider id, ``unknown_org`` when ``org`` names no registered org, ``org_role_only`` when a key bound to an org other than yours names a group outside that org's admin and viewer roles.
     """
     store: APIKeyStore = request.app.state.api_key_store
     expires_at = body.expires_at
@@ -252,32 +260,8 @@ async def revoke_api_key(
     # Read the name first: the revoke deletes the only record that carries it.
     key_name = next((k.name for k in store.list() if k.short_token == short_token), "")
     try:
-        store.revoke(short_token)
+        # Off the loop, since the store's lock may be held by an org delete's key sweep.
+        await run_blocking(functools.partial(store.revoke, short_token))
     except KeyError:
         raise ProblemError(404, f"No API key with short_token '{short_token}'", code="not_found")
     audit_api_key_change(user.user_id, key_name, short_token, "revoked")
-
-
-def revoke_org_keys(*, actor: str, org: str, request: Request) -> list[str]:
-    """Revoke every API key bound to *org* and take its groups off every other key, once the org goes.
-
-    A later org of this name has groups of the same names. A key that named no other group is revoked, and one that did keeps those.
-
-    Returns:
-        The names of the keys revoked.
-    """
-    store = request.app.state.api_key_store
-    # A same-named group tied to another org or none stays, and so do the keys naming it.
-    stays = {group.name for group in request.app.state.group_store.list() if group.scope_org != org}
-    gone = set(org_role_groups(org=org)) - stays
-    revoked = []
-    for key in store.list():
-        kept = [name for name in key.groups if name not in gone]
-        if key.org == org or (key.groups and not kept):
-            store.revoke(key.short_token)
-            audit_api_key_change(actor, key.name, key.short_token, "revoked")
-            revoked.append(key.name)
-        elif kept != key.groups:
-            store.set_groups(key.name, kept)
-            audit_api_key_change(actor, key.name, key.short_token, "updated", {"groups": kept})
-    return revoked
