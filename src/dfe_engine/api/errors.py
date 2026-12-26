@@ -87,6 +87,10 @@ SECRETS_UNAVAILABLE_MESSAGE = (
     "The secrets backend refused the request, and the engine log has the reason"
 )
 GITOPS_UNAVAILABLE_MESSAGE = "The deploy repo is unreachable, retry in {seconds}s"
+GITOPS_HELD_MESSAGE = (
+    "The deploy repo is cloned and the engine hasn't started from it yet, retry in {seconds}s. "
+    "If this lasts, the engine log gives the reason"
+)
 LISTENERS_NOT_STORED_MESSAGE = (
     "Nothing was changed, and any token this request would revoke stays live."
 )
@@ -400,8 +404,9 @@ def install_exception_handlers(app: FastAPI) -> None:
     # Starlette matches the most derived handler, so this wins over ServiceUnavailable.
     @app.exception_handler(GitopsUnavailableError)
     async def gitops_unavailable(request: Request, exc: GitopsUnavailableError):
+        told = GITOPS_HELD_MESSAGE if exc.cloned else GITOPS_UNAVAILABLE_MESSAGE
         message = hide_backend_text(
-            GITOPS_UNAVAILABLE_MESSAGE.format(seconds=exc.retry_after_seconds),
+            told.format(seconds=exc.retry_after_seconds),
             exc,
             event="deploy repo unavailable",
             route=route_template(request.scope),

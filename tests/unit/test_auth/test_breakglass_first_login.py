@@ -229,7 +229,9 @@ class TestAdminSeed:
     def test_an_admin_from_before_the_flag_is_issued_a_forced_change(self, tmp_path: Path):
         """An upgraded deployment's admin has no flag and no digest, yet serves the minted value."""
         auth_dir = tmp_path / "auth"
-        AccountStore(auth_dir / "accounts").create("admin", MINTED_ADMIN, groups=["dfe-admins"])
+        AccountStore(auth_dir / "accounts").create(
+            "admin", MINTED_ADMIN, groups=["dfe-admins"], allow_protected=True
+        )
 
         store, *_ = bootstrap_auth(auth_dir, default_admin_password=MINTED_ADMIN)
 

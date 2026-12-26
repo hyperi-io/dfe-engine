@@ -796,8 +796,8 @@ def _refuse_new_account(*, body: CreateAccountRequest, request: Request, user) -
     )
     store = request.app.state.account_store
     group_store = request.app.state.group_store
-    if store.get(body.username) is not None:
-        raise ProblemError(409, f"Account '{body.username}' already exists", code="conflict")
+    if (taken := store.taken_name(body.username)) is not None:
+        raise ProblemError(409, f"Account '{taken}' already exists", code="conflict")
     if body.email.strip():
         _refuse_taken_email(email=body.email, request=request, username=body.username)
     refuse_unknown_orgs(request, [body.org])

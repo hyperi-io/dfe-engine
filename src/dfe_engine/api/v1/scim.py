@@ -327,12 +327,13 @@ def _stored_user(*, store: AccountStore, user_id: str) -> Account | None:
 
 def _user_name_taken(*, excluding: str = "", store: AccountStore, user_name: str) -> bool:
     """Whether an account other than *excluding* has the ``userName`` *user_name*, or it is a recovery credential's."""
+    if store.protected.matching(user_name) is not None:
+        return True
     held = {
         ascii_fold(account.provisioned_name)
         for account in store.scan()
         if account.username != excluding and not account.is_link_record
     }
-    held.update(ascii_fold(name) for name in store.protected.usernames)
     return ascii_fold(user_name) in held
 
 
@@ -341,9 +342,9 @@ def _account_names(*, store: AccountStore, user_name: str) -> list[str]:
     stem = JitProvisioner.sanitise_username(user_name)
     digest = hashlib.sha256(ascii_fold(user_name)).hexdigest()[:8]
     hashed = f"{stem[: MAX_NAME_LENGTH - len(digest) - 1]}-{digest}"
-    protected = {name.lower() for name in store.protected.usernames}
+    unusable = store.protected.matching(stem) is not None
     # A name ending in -deleted reads as a soft-deleted account's.
-    return [hashed] if stem in protected or stem.endswith("-deleted") else [stem, hashed]
+    return [hashed] if unusable or stem.endswith("-deleted") else [stem, hashed]
 
 
 def _email_fields(*, address: str, store: AccountStore, username: str) -> dict[str, object]:

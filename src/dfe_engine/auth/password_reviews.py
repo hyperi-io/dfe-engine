@@ -53,11 +53,15 @@ class PasswordFile:
         """The password's fields in the file's *content*, with an empty hash when it has none.
 
         Raises:
-            Exception: The content doesn't load, which the YAML reader has no one type for.
+            Exception: The content doesn't load, which the YAML reader has no one type for, or
+                the password's section isn't a mapping.
         """
         doc = yaml_load_string(content) or {}
         if self.section:
-            doc = doc.get(self.section) or {}
+            doc = doc.get(self.section)
+            doc = {} if doc is None else doc
+        if not isinstance(doc, dict):
+            raise ValueError("The password's section is not a mapping")
         held = {field: doc[field] for field in PASSWORD_STATE if field in doc}
         account = Account.model_validate({"username": self.name, "password_hash": "", **held})
         return account.model_dump(include=set(PASSWORD_STATE))

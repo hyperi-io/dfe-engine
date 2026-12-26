@@ -93,7 +93,7 @@ def external_account(
 
     With no *subject* it is an account made before the subject was recorded.
     """
-    store.create(username, "", groups=groups)
+    store.create(username, "", allow_protected=True, groups=groups)
     return store.update(username, external=True, source_provider=provider, subject=subject)
 
 
@@ -103,7 +103,7 @@ def scim_account(store, username: str, *, external_id: str = "", user_name: str 
     The stamp comes from the mapper the route uses, so the test follows a change
     of stamp rather than pinning a copy of it.
     """
-    store.create(username, "provisioned-Pw-1", groups=[])
+    store.create(username, "provisioned-Pw-1", allow_protected=True, groups=[])
     return store.update(
         username,
         enabled=True,
@@ -1357,7 +1357,13 @@ class TestRecoveryCredentialFloor:
     @pytest.mark.parametrize("protected", ["admin", BREAKGLASS_USERNAME])
     def test_a_seeded_recovery_account_is_refused(self, stores, protected):
         accounts, groups = stores
-        accounts.create(protected, "localpass", groups=["dfe-admins"], email="op@dfe.local")
+        accounts.create(
+            protected,
+            "localpass",
+            allow_protected=True,
+            groups=["dfe-admins"],
+            email="op@dfe.local",
+        )
         jit = JitProvisioner(account_store=accounts, group_store=groups)
 
         with pytest.raises(JitIdentityCollisionError) as refused:
@@ -1424,7 +1430,7 @@ class TestRecoveryCredentialFloor:
     def test_a_subject_that_sanitises_onto_a_recovery_name_is_refused(self, stores, subject):
         """sanitise_username collapses case and punctuation, so the floor compares the key."""
         accounts, groups = stores
-        accounts.create("admin", "localpass", groups=["dfe-admins"])
+        accounts.create("admin", "localpass", groups=["dfe-admins"], allow_protected=True)
         jit = JitProvisioner(account_store=accounts, group_store=groups)
 
         with pytest.raises(JitIdentityCollisionError) as refused:

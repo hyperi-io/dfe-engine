@@ -10,6 +10,9 @@
 
 from pathlib import Path
 
+import pytest
+
+from dfe_engine.auth.accounts import Account, AccountStore
 from dfe_engine.auth.bootstrap import bootstrap_auth, seeded_account_email
 from dfe_engine.settings import SeedAccount
 from tests.support.case_twins import store_case_twin_group
@@ -25,6 +28,21 @@ def test_seed_admin_defaults_to_admin(tmp_path: Path, monkeypatch):
     assert "admin" in group.members
     assert account_store.verify_password("admin", "changeme")
     assert present(account_store.get("admin")).email == "admin@dfe.local"
+
+
+def test_the_admin_is_seeded_once_the_account_with_its_name_in_other_case_is_deleted(
+    audit_events: list[dict], tmp_path: Path
+):
+    AccountStore(tmp_path / "auth" / "accounts").put(Account(username="Admin", password_hash="x"))
+
+    store, *_ = bootstrap_auth(tmp_path / "auth")
+    blocked = [account.username for account in store.list()]
+    store.delete("Admin")
+    store, *_ = bootstrap_auth(tmp_path / "auth")
+
+    assert blocked == ["Admin"]
+    assert store.verify_password("admin", "changeme")
+    assert [e["account"] for e in audit_events if "was not created" in e["event"]] == ["Admin"]
 
 
 def test_bootstrap_backfills_admin_email_when_missing(tmp_path: Path):
@@ -152,6 +170,19 @@ def test_a_seed_named_admin_is_created_when_the_break_glass_is_renamed(tmp_path:
     )
 
     assert account_store.verify_password("admin", "admin-seed-password")
+
+
+@pytest.mark.parametrize("stored", [False, True])
+@pytest.mark.parametrize("name", ["Admin", "BREAKGLASS"])
+def test_a_seed_with_a_recovery_name_in_other_case_stops_the_start(
+    tmp_path: Path, name: str, stored: bool
+):
+    seeds = [SeedAccount(username=name, password="case-seed-password", groups=["dfe-viewers"])]
+    if stored:
+        AccountStore(tmp_path / "auth" / "accounts").put(Account(username=name, password_hash="x"))
+
+    with pytest.raises(ValueError, match=f"seed_accounts has '{name}'"):
+        bootstrap_auth(tmp_path / "auth", seed_accounts=seeds)
 
 
 def test_seed_account_unknown_group_is_skipped_not_fatal(tmp_path: Path, monkeypatch):

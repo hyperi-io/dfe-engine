@@ -332,6 +332,10 @@ def test_a_fault_names_the_key_or_line_and_no_value(content, fault):
     assert yaml_fault(content) == fault
 
 
+def test_content_that_loads_has_no_fault():
+    assert yaml_fault("a: 1\n") == ""
+
+
 class TestARefusedWriteIsReported:
     def test_each_refusal_is_counted_by_reason(self, tmp_path, reported):
         for bad in ({"v": _Colour.RED}, {"v": "\x85"}, {"v": LiteralScalarString("a\r\n")}):
