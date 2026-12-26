@@ -54,6 +54,22 @@ class Renames(BaseModel):
         return self
 
 
+class Values(BaseModel):
+    """The values a Sigma rule writes and the ones the standard's events hold instead.
+
+    A rule testing a field listed here for any other value is rejected. Values are
+    looked up whatever their case, and before any field is renamed.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    category: str | None = Field(default=None, description="Only rules of this Sigma category")
+    service: str | None = Field(default=None, description="Only rules of this Sigma service")
+    values: Mapping[_Name, Annotated[Mapping[_Name, _Name], Field(min_length=1)]] = Field(
+        ..., min_length=1, description="Sigma field -> the value a rule writes -> the events' value"
+    )
+
+
 class LogSources(BaseModel):
     """Which of a source's events each Sigma log source means, in the standard's names."""
 
@@ -99,12 +115,12 @@ class FieldMap(BaseModel):
         default_factory=dict,
         description="standard_field -> column name, or {column, json_path, type}",
     )
-    sigma: dict[str, list[str | Renames | LogSources]] = Field(
+    sigma: dict[str, list[str | Renames | Values | LogSources]] = Field(
         default_factory=dict,
         description=(
             "Sigma product ('*' for the rest) -> the steps that rename a rule's fields to this "
-            "standard's, each a mapping an installed pySigma package holds or the renames, and "
-            "the events each of its log sources means"
+            "standard's, each a mapping an installed pySigma package holds or the renames, the "
+            "values its events hold and the events each of its log sources means"
         ),
     )
 

@@ -112,6 +112,8 @@ class RuleFields:
             standard=self._standard,
             own=self._own,
             fields=self,
+            # A standard's field the source lacks is read under the rule's own name.
+            as_written={name for name, target in self._mapped.items() if not self._at(target)},
         )
         if logsource.category or logsource.service:
             drop_added_tests(renaming)

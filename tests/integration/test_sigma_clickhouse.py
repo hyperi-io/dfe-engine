@@ -51,7 +51,7 @@ ELASTIC_NAMES = {
     "Image": "process.executable",
     "OriginalFileName": "process.pe.original_file_name",
     "CommandLine": "process.command_line",
-    "Initiated": "winlog.event_data.Initiated",
+    "Initiated": "network.direction",
     "DestinationIp": "destination.ip",
     "Channel": "winlog.channel",
     "EventID": "event.code",
@@ -178,8 +178,10 @@ def _where_for(fixture: str, standard: str = "sigma") -> str:
 
 
 def _elastic(payload: dict[str, str | int]) -> dict:
-    """The event as Elastic nests it."""
+    """The event as Elastic nests it, a connection by its direction."""
     event: dict = {}
+    if initiated := payload.get("Initiated"):
+        payload = payload | {"Initiated": {"true": "egress", "false": "ingress"}[str(initiated)]}
     for name, value in payload.items():
         *outer, last = ELASTIC_NAMES[name].split(".")
         at = event
@@ -203,6 +205,39 @@ def test_a_sigmahq_rule_matches_exactly_the_rows_it_describes(ch_client, dfe_db,
     result = ch_client.query(f"SELECT _org_id FROM `{dfe_db}`.main WHERE ({where})")
 
     assert {row[0] for row in result.result_rows} == EXPECTED[fixture], where
+
+
+# Initiated, destination address, destination port.
+CONNECTIONS = {
+    "to_callback_port": ("true", "93.184.216.34", 4444),
+    "accepted_on_callback_port": ("false", "93.184.216.34", 4444),
+    "to_https": ("true", "93.184.216.34", 443),
+    "to_private_address": ("true", "10.1.2.3", 4444),
+}
+
+
+def _connection(standard: str, initiated: str, address: str, port: int) -> dict:
+    """A connection as Sysmon for Linux writes it, or as the ECS parser does."""
+    if standard == "sigma":
+        sysmon = {"Channel": "Linux-Sysmon/Operational", "EventID": 3, "Initiated": initiated}
+        return sysmon | {"DestinationIp": address, "DestinationPort": port}
+    event = _elastic({"Initiated": initiated, "DestinationIp": address})
+    event["destination"]["port"] = port
+    return event | {"event": {"category": ["network"], "type": ["start", "connection"]}}
+
+
+@pytest.mark.parametrize("standard", ["sigma", "ecs"])
+def test_a_linux_rule_reads_the_direction_an_event_holds(ch_client, dfe_db, standard):
+    for case, connection in CONNECTIONS.items():
+        event = _connection(standard, *connection)
+        ch_client.insert(
+            f"{dfe_db}.main", [[case, json.dumps(event)]], column_names=["_org_id", "_json"]
+        )
+    where = _where_for("callback_port_linux.yml", standard)
+
+    result = ch_client.query(f"SELECT _org_id FROM `{dfe_db}`.main WHERE ({where})")
+
+    assert {row[0] for row in result.result_rows} == {"to_callback_port"}, where
 
 
 def test_a_plain_value_matches_whatever_its_case(ch_client, dfe_db):

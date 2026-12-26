@@ -16,12 +16,14 @@ the name of a mapping an installed pySigma package holds, or the renames themsel
       - category: process_creation
         fields: {Image: process.executable}
       - prefixes: {Processes.: ""}
+      - values: {Initiated: {"true": egress, "false": ingress}}
       - log_sources:
           - category: process_creation
             where: [{event.category: process, event.type: start}]
 
 Renaming steps apply in order. ``"*"`` serves the products not listed. None of them means
-the rule's names are the standard's. A ``log_sources`` step renames nothing.
+the rule's names are the standard's. A ``values`` step applies before any renaming, and a
+``log_sources`` step renames nothing.
 """
 
 import copy
@@ -39,11 +41,23 @@ from sigma.processing.transformations import (
     FieldMappingTransformation,
     FieldPrefixMappingTransformation,
 )
-from sigma.processing.transformations.base import FieldMappingTransformationBase, Transformation
+from sigma.processing.transformations.base import (
+    DetectionItemTransformation,
+    FieldMappingTransformationBase,
+    PreprocessingTransformation,
+)
 from sigma.rule import SigmaDetection, SigmaDetectionItem, SigmaLogSource, SigmaRule
-from sigma.types import SigmaExists, SigmaFieldReference, SigmaNull, SigmaType
+from sigma.types import (
+    SigmaBool,
+    SigmaExists,
+    SigmaFieldReference,
+    SigmaNull,
+    SigmaNumber,
+    SigmaString,
+    SigmaType,
+)
 
-from dfe_engine.fieldmap.models import LogSources, Renames
+from dfe_engine.fieldmap.models import LogSources, Renames, Values
 from dfe_engine.source.models import LogSource
 
 ANY_PRODUCT = "*"
@@ -55,7 +69,11 @@ class UnknownMappingError(ValueError):
     """A standard has no mapping for a product, or names one that isn't installed."""
 
 
-type Steps = Sequence[str | Renames | LogSources]
+class UnknownValueError(ValueError):
+    """A rule tests a value the standard has no word of its own for."""
+
+
+type Steps = Sequence[str | Renames | Values | LogSources]
 
 
 @functools.cache
@@ -87,6 +105,52 @@ def _renaming(step: Renames, product: str | None) -> ProcessingPipeline:
             ProcessingItem(rename, rule_conditions=source) for rename in renames if rename.mapping
         ]
     )
+
+
+@dataclasses.dataclass
+class _StandardValues(DetectionItemTransformation):
+    """Write a rule's values as the standard's events hold them."""
+
+    values: Mapping[str, Mapping[str, str]]
+    standard: str
+    as_written: Container[str]
+
+    def apply_detection_item(self, detection_item: SigmaDetectionItem) -> None:
+        field = detection_item.field
+        if field is None or field not in self.values or field in self.as_written:
+            return
+        held = {written.lower(): value for written, value in self.values[field].items()}
+        detection_item.value = [self._said(field, held, value) for value in detection_item.value]
+        detection_item.disable_conversion_to_plain()
+
+    def _said(self, field: str, held: Mapping[str, str], value: SigmaType) -> SigmaType:
+        match value:
+            case SigmaNull() | SigmaExists():
+                return value
+            case SigmaBool():
+                written = str(value.boolean)
+            case SigmaNumber():
+                written = str(value.number)
+            case SigmaString() if not value.contains_special():
+                written = str(value)
+            case _:
+                written = None
+        if written is None or written.lower() not in held:
+            raise UnknownValueError(
+                f"{self.standard} has no value for {field} {str(value)!r}, "
+                f"only for {', '.join(sorted(held))}"
+            )
+        return SigmaString.from_str(held[written.lower()])
+
+
+def _values(
+    step: Values, product: str | None, standard: str, as_written: Container[str]
+) -> ProcessingPipeline:
+    source: list[RuleProcessingCondition] = []
+    if product or step.category or step.service:
+        source.append(LogsourceCondition(step.category, product, step.service))
+    said = _StandardValues(step.values, standard, as_written)
+    return ProcessingPipeline(items=[ProcessingItem(said, rule_conditions=source)])
 
 
 def marked(name: str) -> str:
@@ -170,7 +234,7 @@ def _rename_under_names(item: ProcessingItem, spread: list[SigmaDetection]) -> N
 
 
 @dataclasses.dataclass
-class _HeldNames(Transformation):
+class _HeldNames(PreprocessingTransformation):
     """Test a field with several names under those the source has, where it has any."""
 
     spread: list[SigmaDetection]
@@ -184,7 +248,7 @@ class _HeldNames(Transformation):
     def _holds(self, part: SigmaDetection | SigmaDetectionItem) -> bool:
         if isinstance(part, SigmaDetection):
             return any(map(self._holds, part.detection_items))
-        return part.field in self.fields
+        return part.field is not None and part.field in self.fields
 
 
 def lower_logsource(logsource: SigmaLogSource) -> SigmaLogSource:
@@ -207,6 +271,7 @@ def renaming_for(
     standard: str,
     own: Iterable[str] = (),
     fields: Container[str] | None = None,
+    as_written: Container[str] = (),
 ) -> ProcessingPipeline:
     """Return the renaming of one product's rules to a standard.
 
@@ -217,6 +282,8 @@ def renaming_for(
         own: The Sigma fields the source maps itself, which are left out of the renaming.
         fields: The fields the source has. A field with several names is tested under
             those of them it has, or under them all where it has none. None tests them all.
+        as_written: The Sigma fields the source holds as a rule writes them, whose values
+            are left alone.
 
     Returns:
         A new pipeline, because applying one leaves its state behind.
@@ -233,6 +300,9 @@ def renaming_for(
     if held:
         whole += _renaming(Renames(fields=held), None)
     first = len(whole.items)
+    for step in steps:
+        if isinstance(step, Values):
+            whole += _values(step, listed, standard, as_written)
     for step in steps:
         if isinstance(step, Renames):
             whole += _renaming(step, listed)

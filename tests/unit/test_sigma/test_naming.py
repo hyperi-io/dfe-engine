@@ -4,7 +4,7 @@ import pytest
 from pydantic import ValidationError
 from sigma.rule import SigmaRule
 
-from dfe_engine.fieldmap.models import LogSources
+from dfe_engine.fieldmap.models import LogSources, Values
 from dfe_engine.sigma.condition import (
     AllOf,
     AnyOf,
@@ -17,6 +17,7 @@ from dfe_engine.sigma.condition import (
 from dfe_engine.sigma.naming import (
     Renames,
     UnknownMappingError,
+    UnknownValueError,
     drop_added_tests,
     log_sources_for,
     renaming_for,
@@ -116,6 +117,81 @@ def test_a_field_of_two_names_is_tested_under_those_the_source_has(has, detectio
     rule = _rule("linux", detection, category="any")
     pipeline = renaming_for(steps, "linux", standard="ours", fields=has)
     assert rule_condition(rule, pipeline) == tree
+
+
+# The values step follows the rename in the data, and applies before it all the same.
+DIRECTION = {
+    "*": [
+        Renames(fields={"Initiated": "way"}),
+        Values(values={"Initiated": {"true": "egress", "false": "ingress", "3": "out*"}}),
+    ]
+}
+
+
+@pytest.mark.parametrize(
+    ("value", "held"),
+    [
+        ("true", ("egress",)),
+        ("FALSE", ("ingress",)),
+        (True, ("egress",)),
+        (3, ("out*",)),
+    ],
+)
+def test_a_value_is_written_as_the_events_hold_it(value, held):
+    rule = _rule("linux", {"Initiated": value}, category="any")
+    pipeline = renaming_for(DIRECTION, "linux", standard="ours")
+    assert rule_condition(rule, pipeline) == Text("way", held)
+
+
+@pytest.mark.parametrize(
+    "detection",
+    [
+        {"Initiated": "maybe"},
+        {"Initiated": ["true", "maybe"]},
+        {"Initiated|contains": "tru"},
+        {"Initiated|re": "true"},
+        {"Initiated|fieldref": "other"},
+    ],
+    ids=["unknown", "one_of_a_list", "wildcard", "regex", "field"],
+)
+def test_a_value_the_standard_has_no_word_for_is_refused_by_name(detection):
+    rule = _rule("linux", detection, category="any")
+    with pytest.raises(UnknownValueError, match="ours has no value for Initiated"):
+        rule_condition(rule, renaming_for(DIRECTION, "linux", standard="ours"))
+
+
+@pytest.mark.parametrize(
+    ("steps", "detection", "kept"),
+    [
+        (DIRECTION, {"Initiated": None}, Missing("way")),
+        (DIRECTION, {"Initiated|exists": True}, Not(Missing("way"))),
+        (DIRECTION, {"Other": "true"}, Text("Other", ("true",))),
+        (
+            {"*": [Values(category="other", values={"Initiated": {"true": "egress"}})]},
+            {"Initiated": "true"},
+            Text("Initiated", ("true",)),
+        ),
+    ],
+    ids=["null", "exists", "another_field", "another_category"],
+)
+def test_a_values_step_leaves_the_rest_alone(steps, detection, kept):
+    rule = _rule("linux", detection, category="any")
+    assert rule_condition(rule, renaming_for(steps, "linux", standard="ours")) == kept
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {},
+        {"Initiated": {}},
+        {"Initiated": "egress"},
+        {"Initiated": {True: "egress"}},
+        {"Initiated": {"true": ""}},
+    ],
+)
+def test_a_values_step_takes_text_for_text_alone(bad):
+    with pytest.raises(ValidationError):
+        Values(values=bad)
 
 
 @pytest.mark.parametrize(

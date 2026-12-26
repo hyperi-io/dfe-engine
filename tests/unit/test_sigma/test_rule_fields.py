@@ -171,6 +171,22 @@ def _two_names(table: dict[str, str]) -> Converted:
     return convert_detection_to_where(rule, fields)
 
 
+@pytest.mark.parametrize(
+    ("standard", "table", "own", "read"),
+    [
+        ("ecs", JSON, {}, ".`network.direction` AS Nullable(String))) = 'egress'"),
+        ("sigma", JSON | {"network_direction": "String"}, {}, "`network_direction`) = 'egress'"),
+        ("sigma", JSON, {}, ".`Initiated` AS Nullable(String))) = 'true'"),
+        ("sigma", JSON | {"mine": "String"}, {"Initiated": "mine"}, "`mine`) = 'true'"),
+    ],
+    ids=["renamed", "the_standards_column", "the_rules_own_name", "the_sources_own"],
+)
+def test_a_value_is_translated_only_where_the_standards_field_is_read(standard, table, own, read):
+    fields = _fields(table, standard, own=own)
+    source = {"product": "linux", "category": "network_connection"}
+    assert read in _where(fields, {"Initiated": "true"}, **source).condition
+
+
 @pytest.mark.parametrize("name", ["x", "y"])
 def test_one_of_two_names_is_enough_to_leave_events_out_by(name):
     converted = _two_names({"k": "String", name: "String"})

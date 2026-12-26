@@ -280,6 +280,8 @@ A rule naming both takes the entry holding both, else one for each. It is reject
 
 A source follows one naming standard: `rule_standard` on its `sigma` view, else the deployment's `fieldmap.default_standard`, which ships as `ecs`. The standard's default field map says how a rule's fields are renamed to it, by the rule's product ([dfe-schemas registries](https://github.com/hyperi-io/dfe-schemas/blob/main/docs/registries.md)). Another standard is a change of data, not of code.
 
+Where an event holds other words than the rule writes, the field map says which. Sysmon's `Initiated: 'true'` is read as `egress`, and a rule testing a value the map has no word for is rejected.
+
 The first of these that has the renamed field is read:
 
 1. What the source's `sigma` view maps itself, which is not renamed at all.
