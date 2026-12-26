@@ -821,13 +821,11 @@ class ChRbacReconciler:
         service_roles = resolve_grant_databases(service_roles, self._database)
         # Read before the tables, so the policy of a source deployed meanwhile is never one to drop.
         existing_policies = self._droppable_policies()
+        # Reachable tables first, so one made between the two reads is never taken for a table with no _org_id.
+        reachable = self.discover_tenant_reachable_tables(_tenant_granted_dbs(tiers))
         org_tables = self.discover_org_id_tables()
         org_set = set(org_tables)
-        deny_tables = [
-            t
-            for t in self.discover_tenant_reachable_tables(_tenant_granted_dbs(tiers))
-            if t not in org_set
-        ]
+        deny_tables = [t for t in reachable if t not in org_set]
         if deny_tables:
             logger.info(
                 "tenant deny-policy over non-_org_id tables in granted dbs",
@@ -993,13 +991,13 @@ def fence_tables(
     reconciler = ChRbacReconciler(admin_client, database=database or None)
     resolved = resolve_grant_databases(list(tiers or default_tiers()), reconciler._database)
     granted = _tenant_granted_dbs(resolved)
+    reachable = reconciler.discover_tenant_reachable_tables(granted)
     org_tables = reconciler.discover_org_id_tables(granted)
     org_set = set(org_tables)
-    reachable = reconciler.discover_tenant_reachable_tables(granted)
     deny_tables = [t for t in reachable if t not in org_set]
     for name, has_org_id in (ahead or {}).items():
         table = (reconciler._database, name)
-        if table not in reachable and table[0] in granted:
+        if table not in {*reachable, *org_set} and table[0] in granted:
             (org_tables if has_org_id else deny_tables).append(table)
     denied = ReconcileResult()
     if refusal := reconciler.refuse_renamed_setting([*org_tables, *deny_tables], denied, granted):
