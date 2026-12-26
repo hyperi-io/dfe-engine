@@ -215,12 +215,17 @@ def convert_detection_to_where(
     if refusal := refuse_rule_condition(converted.where):
         raise ValueError(refusal)
     # The runner replaces this one and fills the others, in the title as in the condition.
-    title = str(rule_dict.get("title", ""))
+    title = str(rule_dict.get("title", "")) if title is None else title
     if strip_time_placeholder(converted.where) != converted.where or any(
         token in title for token in RESERVED_TOKENS
     ):
         raise ValueError(f"the rule holds one of {', '.join(RESERVED_TOKENS)}, which a hunt fills")
     return converted
+
+
+def _binding_title(sigma_id: str, doc: dict[str, Any]) -> str:
+    """The title a sigma rule's bindings are named with."""
+    return str(doc.get("title") or (doc.get("rule", {}) or {}).get("title") or sigma_id)
 
 
 def _with_requirement(error: str, rule_dict: dict[str, Any]) -> str:
@@ -275,10 +280,9 @@ def build_binding_rule(
     """
     rule_dict = doc.get("rule", {}) or {}
     prov = doc.get("provenance", {}) or {}
-    title = doc.get("title") or rule_dict.get("title") or sigma_id
     return Rule(
         rule_id=binding_rule_id(sigma_id, source),
-        name=f"[sigma] {title}",
+        name=f"[sigma] {_binding_title(sigma_id, doc)}",
         severity=sigma_level(rule_dict),
         source=source,
         source_db=database,
@@ -310,11 +314,11 @@ class PropagationReport:
     created: list[str] = field(default_factory=list)  # binding rule ids created
     updated: list[str] = field(default_factory=list)  # binding rule ids regenerated
     skipped_drifted: list[dict[str, Any]] = field(default_factory=list)
-    skipped_no_source: list[str] = field(default_factory=list)  # sigma ids, no source
+    # {sigma_rule_id, logsource, reason}
+    skipped_no_source: list[dict[str, Any]] = field(default_factory=list)
     failed: list[dict[str, Any]] = field(default_factory=list)  # {sigma_rule_id, source, error}
     hunts_touched: list[str] = field(default_factory=list)
-    # Bindings whose sigma rule is no longer selected - a deselect left them behind
-    # and they keep firing until pruned. Surfaced so the operator sees them.
+    # Bindings this run didn't bind, each with why. They keep firing until deleted.
     stale_bindings: list[dict[str, Any]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     # In production+team every generated rule and hunt is committed to its own
@@ -597,7 +601,13 @@ class SigmaPropagator:
                 report.failed.append({"sigma_rule_id": sigma_id, "source": "", "error": str(exc)})
                 continue
             if not sources:
-                report.skipped_no_source.append(sigma_id)
+                report.skipped_no_source.append(
+                    {
+                        "sigma_rule_id": sigma_id,
+                        "logsource": (doc.get("rule", {}) or {}).get("logsource"),
+                        "reason": "no source declares it",
+                    }
+                )
                 continue
 
             for source in sources:
@@ -605,7 +615,9 @@ class SigmaPropagator:
                     if source not in fields_by_source:
                         fields_by_source[source] = self._mapper.get_rule_fields(source)
                     converted = convert_detection_to_where(
-                        doc.get("rule", {}) or {}, fields_by_source[source]
+                        doc.get("rule", {}) or {},
+                        fields_by_source[source],
+                        title=_binding_title(sigma_id, doc),
                     )
                 except Exception as exc:  # one unconvertible rule must not sink the run
                     logger.warning(
@@ -648,22 +660,36 @@ class SigmaPropagator:
                 routing.record(outcome)
                 report.hunts_touched.append(hunt)
 
-        # Surface bindings left behind by a deselect: an existing sigma binding
-        # whose sigma id is not in the current selection keeps firing but is no
-        # longer wanted. Report it so the operator can DELETE it.
-        selected_set = set(selected)
+        bound = {rid for rids in bindings_by_source.values() for rid in rids}
+        report.stale_bindings.extend(self._stale(report, set(selected), bound))
+        report.apply_routing(routing)
+
+    def _stale(
+        self, report: PropagationReport, selected: set[str], bound: set[str]
+    ) -> list[dict[str, Any]]:
+        """Every binding the run didn't bind, which keeps firing as it was, with why."""
+        failures = {(f["sigma_rule_id"], f["source"]): f["error"] for f in report.failed}
+        stale: list[dict[str, Any]] = []
         for row in self._rules.list_rules():
             sigma_id = row.get("sigma_rule_id")
-            if sigma_id and sigma_id not in selected_set:
-                report.stale_bindings.append(
-                    {
-                        "rule_id": row["name"],
-                        "sigma_rule_id": sigma_id,
-                        "source": row.get("source", ""),
-                    }
-                )
-
-        report.apply_routing(routing)
+            if not sigma_id or row["name"] in bound:
+                continue
+            source = row.get("source", "")
+            if sigma_id not in selected:
+                reason = "the rule is no longer selected"
+            elif error := failures.get((sigma_id, source)) or failures.get((sigma_id, "")):
+                reason = f"the rule now fails: {error}"
+            else:
+                reason = "this run didn't bind the rule to this source"
+            stale.append(
+                {
+                    "rule_id": row["name"],
+                    "sigma_rule_id": sigma_id,
+                    "source": source,
+                    "reason": reason,
+                }
+            )
+        return stale
 
     # -- binding queries (for the API list/get/delete) --
 

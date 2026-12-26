@@ -258,6 +258,10 @@ A field the source doesn't have reads as absent, and the binding lists it in `mi
 - A keyword rule (`- needle`), because no column holds the whole event as text.
 - A rule whose log source the source can't tell apart. The error ends with the rule's `definition` where it has one, such as an audit setting it needs.
 
+A rule goes to the sources whose `sigma` view names its product. A rule with no product goes to the sources that declare its category or service, or have their own entry for it. A rule no source takes is listed in `skipped_no_source` with its log source.
+
+A binding the run didn't bind, such as one whose rule now fails, keeps running as it was. The report lists it in `stale_bindings` with the reason, and deleting it stops it.
+
 ## Which events a log source means
 
 A rule's `logsource` names a `category`, a `service` or both. The standard's default field map says which events each one means (`log_sources`), and propagation ANDs that test into the rule. A source's `sigma` view adds or replaces entries:

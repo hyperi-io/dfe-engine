@@ -161,7 +161,35 @@ def test_a_rule_whose_logsource_is_no_mapping_reaches_no_source(env):
     rule = env.catalog.get_rule(_ID)["rule"] | {"logsource": "windows"}
     env.catalog.edit_rule(_ID, rule, actor="tester")
 
-    assert _propagator(env).propagate().skipped_no_source == [_ID]
+    assert _propagator(env).propagate().skipped_no_source == [_unsourced("windows")]
+
+
+def _unsourced(logsource: object) -> dict:
+    return {"sigma_rule_id": _ID, "logsource": logsource, "reason": "no source declares it"}
+
+
+@pytest.mark.parametrize(
+    ("view", "takes"),
+    [
+        ({"category": "process_creation"}, True),
+        ({"log_sources": [{"category": "Process_Creation", "where": []}]}, True),
+        ({"category": "webserver"}, False),
+        ({}, False),
+    ],
+    ids=["declares_it", "has_an_entry_for_it", "declares_another", "declares_nothing"],
+)
+def test_a_rule_naming_no_product_goes_to_the_sources_declaring_its_log_source(env, view, takes):
+    _add_windows_source(env, views=[SIGMA_VIEW | {"rule_standard": "sigma"} | view])
+    text = _rule_yaml().replace("    product: windows\n", "")
+    assert "product:" not in text
+    _import_and_select(env, text, _ID)
+
+    columns = dict.fromkeys(("Image", "Channel", "EventID"), "String")
+    report = _propagator(env, columns=columns).propagate()
+
+    assert report.created == ([binding_rule_id(_ID, "windows-audit")] if takes else [])
+    skipped = [] if takes else [_unsourced({"category": "process_creation"})]
+    assert (report.skipped_no_source, report.failed) == (skipped, [])
 
 
 def test_a_rule_no_field_of_the_source_answers_fails_for_that_source(env):
@@ -304,6 +332,37 @@ def test_deselect_then_repropagate_reports_stale_binding(env):
     assert summary["drift"] is True  # stale folds into drift for the review surface
 
 
+def test_a_binding_that_now_fails_runs_on_and_is_listed_with_why(env):
+    _add_windows_source(env)
+    _import_and_select(env, _rule_yaml(), _ID)
+    _propagator(env).propagate()
+    rid = binding_rule_id(_ID, "windows-audit")
+    before = env.rules.get(rid).where_clause
+
+    columns = {name: kind for name, kind in COLUMNS.items() if name != "process_executable"}
+    report = _propagator(env, columns=columns).propagate()
+
+    [stale] = report.stale_bindings
+    assert (stale["rule_id"], stale["source"]) == (rid, "windows-audit")
+    assert stale["reason"] == f"the rule now fails: {report.failed[0]['error']}"
+    assert env.rules.get(rid).where_clause == before
+
+
+def test_the_title_a_binding_is_stored_under_is_the_one_checked(env):
+    _add_windows_source(env)
+    _import_and_select(env, _rule_yaml(), _ID)
+    doc = env.catalog.get_rule(_ID)
+    GitCrud(env.gc.repo, sigma_registry()).put(
+        RULES_CLASS, _ID, doc | {"title": "In {window}"}, "tester", message="retitle"
+    )
+
+    report = _propagator(env).propagate()
+
+    [failed] = report.failed
+    assert "{window}" in failed["error"]
+    assert not report.created
+
+
 def test_propagate_skips_rule_with_no_matching_source(env):
     # source taxonomy 'linux' does not match the rule's product 'windows'
     env.sources.save_source(
@@ -319,7 +378,9 @@ def test_propagate_skips_rule_with_no_matching_source(env):
 
     report = _propagator(env).propagate()
     assert report.created == []
-    assert report.skipped_no_source == [_ID]
+    assert report.skipped_no_source == [
+        _unsourced({"category": "process_creation", "product": "windows"})
+    ]
 
 
 def test_propagate_records_failed_for_unconvertible_rule(env):

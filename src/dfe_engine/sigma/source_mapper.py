@@ -26,6 +26,16 @@ if TYPE_CHECKING:
     from dfe_engine.fieldmap.registry import FieldMapRegistry
 
 
+def _covers(view: SourceView, category: str | None, service: str | None) -> bool:
+    """Whether a source declares a rule's category or service, or has an entry for it."""
+    wanted = {(category, None), (None, service), (category, service)} - {(None, None)}
+    return any(
+        (entry.category and entry.category.lower(), entry.service and entry.service.lower())
+        in wanted
+        for entry in [*_declared(view), *view.log_sources]
+    )
+
+
 def _declared(view: SourceView) -> list[LogSource]:
     """A source declaring a category or a service holds that one's events alone."""
     facets = [(view.category, None), (None, view.service)]
@@ -137,6 +147,9 @@ class SigmaSourceMapper:
         rule. A source with no declared category/service keeps product-only
         behaviour.
 
+        A rule naming no product goes to the sources that declare its category or
+        service, or have their own log source entry for it.
+
         Args:
             product: Sigma product (e.g. 'windows', 'linux').
             category: Sigma category (e.g. 'process_creation').
@@ -145,17 +158,21 @@ class SigmaSourceMapper:
         Returns:
             List of matching Source models.
         """
+        category, service = category and category.lower(), service and service.lower()
         matches: list[Source] = []
         for source in self._source_registry.get_all_sources(enabled_only=True):
             sig = self._sigma_view(source)
-            if sig is None or not (product and sig.taxonomy):
+            if sig is None:
                 continue
-            if sig.taxonomy.lower() != product.lower():
+            if product:
+                if not sig.taxonomy or sig.taxonomy.lower() != product.lower():
+                    continue
+            elif not _covers(sig, category, service):
                 continue
             # Narrow by any facet the source declares. A None facet matches any.
-            if category and sig.category and sig.category.lower() != category.lower():
+            if category and sig.category and sig.category.lower() != category:
                 continue
-            if service and sig.service and sig.service.lower() != service.lower():
+            if service and sig.service and sig.service.lower() != service:
                 continue
             matches.append(source)
 
