@@ -10,7 +10,7 @@
 This is the last stage of the sigma pipeline. The earlier stages produced:
   * a curated CATALOGUE of normalised sigma rules (sigma/catalog.py) plus a
     SELECTION list of the rule ids an operator chose to implement, and
-  * a per-source ``{source}_sigma`` VIEW (sigma/views.py) whose columns are
+  * a per-source ``{source}_sigma`` VIEW (fieldmap/remap_view.py) whose columns are
     aliased to Sigma field names.
 
 For each selected rule this GENERATES a DFE detection Rule per matching source:
@@ -190,7 +190,7 @@ def build_binding_rule(
 
 
 def sigma_view_name(source: str) -> str:
-    """The generated sigma view table name for a source (see sigma/views.py)."""
+    """The sigma view table name a source deploy creates."""
     return f"{source}_sigma"
 
 

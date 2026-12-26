@@ -21,8 +21,7 @@ from dfe_engine.fieldmap.remap_view import RemapColumn
 from dfe_engine.schema.schema_builder_v2 import SchemaBuildError, SchemaBuilderV2
 from dfe_engine.schema.schema_ddl import DDLGenerationError, DDLGenerator
 from dfe_engine.schema.schema_manager import SchemaVersionError, add_version_in
-from dfe_engine.sigma.views import SigmaViewColumn
-from dfe_engine.source.models import SchemaColumn, Source, SourceSchema
+from dfe_engine.source.models import FieldTarget, SchemaColumn, Source, SourceSchema
 from dfe_engine.source.type_registry import MAX_COLUMN_TEXT_LENGTH, TypeRegistry
 from dfe_engine.yaml_utils import yaml_dump
 from tests.support.ddl_text import ACCEPTED_TEXT, REFUSED_TEXT
@@ -110,7 +109,7 @@ def test_a_schema_file_holding_text_over_the_longest_does_not_build(tmp_path: Pa
         (SourceSchema, {}, "engine"),
         (SystemDefaultsPatch, {}, "engine"),
         (RemapColumn, {"field": "f", "source_column": "c"}, "type"),
-        (SigmaViewColumn, {"sigma_field": "f", "source_column": "c"}, "type"),
+        (FieldTarget, {"column": "c"}, "type"),
     ],
 )
 def test_text_over_the_longest_is_refused_before_it_is_read(

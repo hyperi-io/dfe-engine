@@ -1633,7 +1633,13 @@ class FieldMapSettings(BaseModel):
     """Field map registry settings."""
 
     fieldmaps_dir: str = Field(
-        default="", description="YAML directory for FieldMap definitions (SSoT)"
+        default="",
+        description="YAML directory of the operator's field maps, over the shipped ones",
+    )
+    default_standard: str = Field(
+        default="ecs",
+        pattern=r"^[a-z][a-z0-9_]*$",
+        description="Naming standard a source view that names none is built through",
     )
 
 
@@ -2881,6 +2887,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_SOURCE_PLANS_DIR": "source.plans_dir",
             "DFE_ENGINE_SOURCE_DEPLOYS_DIR": "source.deploys_dir",
             "DFE_ENGINE_FIELDMAPS_DIR": "fieldmap.fieldmaps_dir",
+            "DFE_ENGINE_FIELDMAPS_DEFAULT_STANDARD": "fieldmap.default_standard",
             "DFE_ENGINE_SERVICES_CONFIG_YAML_DIR": "services.config_yaml_dir",
             "DFE_ENGINE_DEPLOYMENT_NAMESPACE": "deployment.namespace",
             "DFE_ENGINE_AUTH_DIR": "auth.auth_dir",

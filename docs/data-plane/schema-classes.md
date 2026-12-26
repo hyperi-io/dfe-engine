@@ -22,7 +22,7 @@ The table lists each source file that holds a schema class and what the file def
 | `schema/schema_manager.py` | In-memory version edits |
 | `schema/applier.py` | `SchemaApplier`, `ManifestApplier`, `plan_source_table` |
 | dfe-schemas `dfe_schemas/clickhouse.py` | `PlatformProbe`, `engine_clause` and more |
-| `fieldmap/view_generator.py` | `ViewGenerator` |
+| `fieldmap/remap_view.py` | `build_source_view_ddl` |
 
 What each file does:
 
@@ -31,12 +31,12 @@ What each file does:
 - `types.yaml` lists the primitives, the use_case constraints, the attribute constraints and the `ch_override` catalogue.
 - `engine_registry.py` holds the permitted table engines and their argument rules, read from dfe-schemas `registries/engines.yaml`.
 - `schema_loader.py` does the YAML loading, composition and validation.
-- `schema_ddl.py` generates the column, index and view DDL.
+- `schema_ddl.py` generates the column and index DDL.
 - `schema_builder_v2.py` orchestrates Source to DDL.
 - `schema_manager.py` adds, deletes, sets current and forks versions.
 - `applier.py` brings a live table to its CREATE TABLE, for a source deploy and the manifest alike. It also holds `read_table`.
 - `clickhouse.py` holds `PlatformProbe` (Cloud or self-hosted, probed once per connection), `engine_clause` (the one `Replicated*` form), `create_database` and the settings realign.
-- `view_generator.py` turns a standard field map into view DDL.
+- `remap_view.py` turns a standard field map and a table's columns into view DDL.
 
 ## Build pipeline
 
@@ -96,7 +96,7 @@ config:
 ---
 flowchart TB
   accTitle: L4 Detail -- Schema build
-  accDescr: SchemaBuilderV2 loads the header profile's columns and the source's schema columns, composes them, and validates them against the TypeRegistry. DDLGenerator writes the CREATE TABLE and ViewGenerator the standard views, and both go into the SchemaBuildResult.
+  accDescr: SchemaBuilderV2 loads the header profile's columns and the source's schema columns, composes them, and validates them against the TypeRegistry. DDLGenerator writes the CREATE TABLE and the view builder the standard views, and both go into the SchemaBuildResult.
 
   subgraph LOAD["Load and validate"]
     direction LR
@@ -111,7 +111,7 @@ flowchart TB
   subgraph GEN["Generate"]
     direction LR
     ddl["<b>DDLGenerator</b><br/><span>CREATE TABLE</span>"]
-    views["<b>ViewGenerator</b><br/><span>standard views</span>"]
+    views["<b>View builder</b><br/><span>standard views</span>"]
     result["<b>SchemaBuildResult</b>"]
     ddl --> result
     views --> result
@@ -205,7 +205,6 @@ from dfe_engine.schema.schema_ddl import DDLGenerator, DDLConfig
 gen = DDLGenerator(TypeRegistry.default())
 ddl = gen.generate_create_table("my_table", columns, DDLConfig(ttl_days=90))
 add_ddl = gen.generate_alter_add_column("my_table", column)
-view_ddl = gen.generate_view("my_table", {"SourceIP": "source_ip"}, "sigma")
 ```
 
 ### Schema version edits (`src/dfe_engine/schema/schema_manager.py`)

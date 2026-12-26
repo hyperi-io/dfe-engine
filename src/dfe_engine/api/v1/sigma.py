@@ -6,7 +6,7 @@
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-"""Sigma router - rule listing, field mappings, and view generation.
+"""Sigma router - rule catalogue, field mappings, and propagation.
 
 Wraps ``SigmaSourceMapper`` for REST access to Sigma field resolution,
 ``SigmaCatalogStore`` for rule listing, and ``SigmaPropagator`` for turning
@@ -14,7 +14,6 @@ selected rules into DFE rules.
 """
 
 import asyncio
-from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -39,13 +38,11 @@ from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.clickhouse.quoting import plain_table_name
-from dfe_engine.fieldmap.registry import FieldMapError
+from dfe_engine.fieldmap.registry import FieldMapError, FieldMapFileError
 from dfe_engine.gitcrud import GitCrud, ResourceNotFoundError
 from dfe_engine.gitcrud.routing import WritePosture
 from dfe_engine.outbound_tls import OutboundTls
 from dfe_engine.outbound_url import confine_outbound_url
-from dfe_engine.schema.schema_builder_v2 import SchemaBuildError
-from dfe_engine.schema.schema_loader import SchemaLoadError
 from dfe_engine.sigma.catalog import (
     SigmaCatalogStore,
     SigmaProviderStore,
@@ -54,13 +51,6 @@ from dfe_engine.sigma.catalog import (
 )
 from dfe_engine.sigma.propagation import PropagationError, SigmaPropagator
 from dfe_engine.sigma.providers import ProviderConfig, ProviderKind, build_provider
-from dfe_engine.sigma.views import (
-    SigmaViewColumn,
-    SigmaViewDefinition,
-    SigmaViewError,
-    SigmaViewStore,
-)
-from dfe_engine.source.models import Source
 from dfe_engine.source.registry import SourceNotFoundError
 
 router = APIRouter(prefix="/sigma", tags=["sigma"], dependencies=[WRITE_TURN])
@@ -76,17 +66,11 @@ _ADMIN = Depends(require_action(scopes_dict["sigma_admin"]))
 
 
 class FieldMapping(BaseModel):
-    """A single Sigma field -> column mapping."""
+    """Where one Sigma field is read from: a column, a path inside _json, or both."""
 
     sigma_field: str
-    column_name: str
-
-
-class SigmaViewResult(BaseModel):
-    """Generated Sigma view DDL for a source."""
-
-    source_name: str
-    ddl: str | None = Field(description="DDL for the view, or null if no mappings")
+    column_name: str | None = None
+    json_path: str | None = None
 
 
 class SourceMappingSummary(BaseModel):
@@ -104,41 +88,7 @@ class LogsourceMatch(BaseModel):
     display_name: str = ""
 
 
-class SigmaViewWriteRequest(BaseModel):
-    """Create/replace body for a source's Sigma view definition (source_name is the path).
-
-    Each column maps a Sigma field to a real source column OR a path inside the
-    source's ``_json`` payload (a JSON-derived column). The ``SigmaViewColumn``
-    validator enforces exactly one per column.
-    """
-
-    description: str = Field(default="", description="Human-readable description")
-    columns: list[SigmaViewColumn] = Field(
-        default_factory=list, description="Sigma-aligned column mappings"
-    )
-    include_source_columns: bool = Field(
-        default=True, description="Also SELECT * (keep the base table columns in the view)"
-    )
-
-
-class SigmaViewSummary(BaseModel):
-    """A row in the stored-view-definition list."""
-
-    source_name: str
-    description: str = ""
-    column_count: int = 0
-    json_derived_count: int = 0
-
-
 # -- Dependencies --------------------------------------------
-
-
-def _view_store_or_none(request: Request) -> SigmaViewStore | None:
-    """A SigmaViewStore when gitops is enabled, else None (generation degrades)."""
-    gc = getattr(request.app.state, "gitcrud", None)
-    if gc is None:
-        return None
-    return SigmaViewStore(gc, posture=_posture(request))
 
 
 def _posture(request: Request) -> WritePosture:
@@ -148,35 +98,8 @@ def _posture(request: Request) -> WritePosture:
     )
 
 
-def _table_columns_loader(request: Request) -> Callable[[Source], list[str]]:
-    """Column names of a source's table, composed the way its deploy composes them.
-
-    Raises SchemaBuildError or SchemaLoadError when the source's schema cannot load.
-    """
-    from dfe_engine.schema.derived_registry import derived_reference_root
-    from dfe_engine.schema.schema_builder_v2 import SchemaBuilderV2, inherited_builder_kwargs
-
-    settings = request.app.state.settings
-    builder = SchemaBuilderV2(
-        schemas_base_dir=settings.schemas.schemas_dir or None,
-        derived_base_dir=derived_reference_root(settings),
-        **inherited_builder_kwargs(settings),
-    )
-
-    def columns_for(source: Source) -> list[str]:
-        return [col.name for col in builder.load_columns_for_source_version(source)]
-
-    return columns_for
-
-
-def _get_source_mapper(request: Request, *, with_columns: bool = False):
-    """Build a SigmaSourceMapper from app state registries.
-
-    A stored view definition (when gitops is enabled) drives generation over the
-    static field maps, so the mapper is handed the SigmaViewStore too.
-    ``with_columns`` makes a field-map view keep only the mappings its table can
-    carry, for the endpoints that render DDL.
-    """
+def _get_source_mapper():
+    """Build a SigmaSourceMapper over the app's source and field-map registries."""
     from dfe_engine.api.deps import _registries
     from dfe_engine.sigma.source_mapper import SigmaSourceMapper
 
@@ -187,20 +110,10 @@ def _get_source_mapper(request: Request, *, with_columns: bool = False):
             "SourceRegistry not configured - required for Sigma mappings",
             code="not_configured",
         )
-
-    fieldmap_registry = _registries.get("fieldmap")
     return SigmaSourceMapper(
         source_registry=source_registry,
-        registry=None,
-        field_map_registry=fieldmap_registry,
-        view_store=_view_store_or_none(request),
-        columns_for=_table_columns_loader(request) if with_columns else None,
+        field_map_registry=_registries.get("fieldmap"),
     )
-
-
-def _view_build_error(exc: Exception) -> ProblemError:
-    """The 400 a view render answers when the source's schema or field-map pin is invalid."""
-    return ProblemError(400, str(exc), code="build_error")
 
 
 def _source_not_found(source_name: str) -> ProblemError:
@@ -217,160 +130,29 @@ def _source_not_found(source_name: str) -> ProblemError:
 )
 def get_field_mappings(
     source_name: str,
-    request: Request,
     user: CurrentUser,
 ) -> SourceMappingSummary:
     """Get Sigma field mappings for a source."""
-    mapper = _get_source_mapper(request)
+    mapper = _get_source_mapper()
     try:
         mappings = mapper.get_field_mappings(source_name)
     except KeyError, FileNotFoundError, SourceNotFoundError:
         raise _source_not_found(source_name)
+    except FieldMapFileError:
+        raise
     except FieldMapError as exc:
-        raise _view_build_error(exc) from exc
-    items = [FieldMapping(sigma_field=k, column_name=v) for k, v in mappings.items()]
+        raise ProblemError(400, str(exc), code="build_error") from exc
+    items = [
+        FieldMapping(sigma_field=name, column_name=target)
+        if isinstance(target, str)
+        else FieldMapping(sigma_field=name, column_name=target.column, json_path=target.json_path)
+        for name, target in mappings.items()
+    ]
     return SourceMappingSummary(
         source_name=source_name,
         field_count=len(items),
         mappings=items,
     )
-
-
-# -- View definition CRUD (Task A/B) -------------------------
-#
-# A stored, operator-editable Sigma view definition per source (gitcrud
-# sigma_views, keyed by source name). Unlike the static field maps (real column
-# -> Sigma field), a definition can also declare columns DERIVED FROM a path
-# inside the source's _json payload - the meta schema only knows the fixed
-# _timestamp_load / _org_id / _source / _raw / _json columns. The definition is
-# the SSoT the generate action (POST below) renders DDL from. All governed by
-# sigma:read (reads) / sigma:write (mutations). Gitops must be enabled (else 503).
-
-
-@router.get("/views", response_model=Page[SigmaViewSummary], dependencies=[_READ])
-def list_sigma_view_definitions(
-    request: Request,
-    user: CurrentUser,
-    query: ListParams,
-) -> Page[SigmaViewSummary]:
-    """List the sources that have a stored Sigma view definition, paginated."""
-    store = SigmaViewStore(_gitcrud(request), posture=_posture(request))
-    items = [SigmaViewSummary(**row) for row in store.summaries()]
-    return paginate(items, query)
-
-
-@router.get("/views/{source_name}", response_model=SigmaViewDefinition, dependencies=[_READ])
-def get_sigma_view_definition(
-    source_name: str, request: Request, user: CurrentUser
-) -> SigmaViewDefinition:
-    """Get a source's stored Sigma view definition."""
-    store = SigmaViewStore(_gitcrud(request), posture=_posture(request))
-    try:
-        return store.get(source_name)
-    except ResourceNotFoundError as exc:
-        raise ProblemError(404, f"no sigma view for '{source_name}'", code="not_found") from exc
-
-
-@router.put("/views/{source_name}", response_model=SigmaViewDefinition, dependencies=[_WRITE])
-async def put_sigma_view_definition(
-    source_name: str,
-    body: SigmaViewWriteRequest,
-    request: Request,
-    response: Response,
-    user: CurrentUser,
-) -> SigmaViewDefinition:
-    """Create or replace a source's Sigma view definition."""
-    definition = SigmaViewDefinition(
-        source_name=source_name,
-        description=body.description,
-        columns=body.columns,
-        include_source_columns=body.include_source_columns,
-    )
-    store = SigmaViewStore(_gitcrud(request), posture=_posture(request))
-    saved = await asyncio.to_thread(store.save, definition, user.user_id)
-    audit_resource_change(user.user_id, "sigma_view", source_name, "updated")
-    apply_routing_headers(response, store.writes.routing)
-    return saved
-
-
-@router.delete("/views/{source_name}", status_code=204, dependencies=[_WRITE])
-async def delete_sigma_view_definition(
-    source_name: str, request: Request, response: Response, user: CurrentUser
-) -> None:
-    """Delete a source's Sigma view definition."""
-    store = SigmaViewStore(_gitcrud(request), posture=_posture(request))
-    try:
-        await asyncio.to_thread(store.delete, source_name, user.user_id)
-    except ResourceNotFoundError as exc:
-        raise ProblemError(404, f"no sigma view for '{source_name}'", code="not_found") from exc
-    audit_resource_change(user.user_id, "sigma_view", source_name, "deleted")
-    apply_routing_headers(response, store.writes.routing)
-
-
-# -- View DDL generation / preview ---------------------------
-
-
-@router.post("/views/{source_name}", response_model=SigmaViewResult, dependencies=[_WRITE])
-def generate_sigma_view(
-    source_name: str,
-    request: Request,
-    user: CurrentUser,
-    database: str | None = Query(
-        None, description="Target database; defaults to the data database"
-    ),
-) -> SigmaViewResult:
-    """Generate (preview) Sigma view DDL for a source.
-
-    A stored view definition drives generation - including its JSON-derived
-    columns - when one exists. Otherwise falls back to the static field maps via
-    the source mapper, keeping only the mappings whose column the source's table
-    carries. Returns the DDL string. Does NOT execute it against ClickHouse.
-
-    Defaults to the data database, since that is where a propagated hunt reads
-    the view from (``{source}_sigma``). An explicit ``database`` still overrides it.
-    """
-    target_db = database or request.app.state.settings.clickhouse.effective_data_database
-    store = _view_store_or_none(request)
-    if store is not None and store.exists(source_name):
-        try:
-            ddl = store.generate_ddl(source_name, db=target_db)
-        except SigmaViewError as exc:
-            raise ProblemError(422, str(exc), code="invalid_view") from exc
-        return SigmaViewResult(source_name=source_name, ddl=ddl)
-
-    mapper = _get_source_mapper(request, with_columns=True)
-    try:
-        ddl = mapper.generate_sigma_view(source_name, target_db)
-    except KeyError, FileNotFoundError, SourceNotFoundError:
-        raise _source_not_found(source_name)
-    except SigmaViewError as exc:
-        raise ProblemError(422, str(exc), code="invalid_view") from exc
-    except (SchemaBuildError, SchemaLoadError, FieldMapError) as exc:
-        raise _view_build_error(exc) from exc
-    return SigmaViewResult(source_name=source_name, ddl=ddl)
-
-
-@router.post("/views", response_model=list[SigmaViewResult], dependencies=[_WRITE])
-def generate_all_sigma_views(
-    request: Request,
-    user: CurrentUser,
-    database: str | None = Query(
-        None, description="Target database; defaults to the data database"
-    ),
-    enabled_only: bool = Query(True, description="Only generate for enabled sources"),
-) -> list[SigmaViewResult]:
-    """Generate Sigma view DDL for all sources (stored definitions win over field maps).
-
-    Defaults to the data database, since that is where a propagated hunt reads
-    the view from (``{source}_sigma``). An explicit ``database`` still overrides it.
-    """
-    target_db = database or request.app.state.settings.clickhouse.effective_data_database
-    mapper = _get_source_mapper(request, with_columns=True)
-    try:
-        views = mapper.generate_all_sigma_views(target_db, enabled_only=enabled_only)
-    except (SchemaBuildError, SchemaLoadError, FieldMapError, SigmaViewError) as exc:
-        raise _view_build_error(exc) from exc
-    return [SigmaViewResult(source_name=src, ddl=ddl) for src, ddl in views.items()]
 
 
 @router.get(
@@ -380,7 +162,6 @@ def generate_all_sigma_views(
 )
 def find_sources_for_logsource(
     query: ListParams,
-    request: Request,
     user: CurrentUser,
     product: str | None = Query(None, description="Sigma logsource product (e.g. windows, aws)"),
     category: str | None = Query(
@@ -391,7 +172,7 @@ def find_sources_for_logsource(
     ),
 ) -> Page[LogsourceMatch]:
     """Find sources matching a Sigma logsource selector."""
-    mapper = _get_source_mapper(request)
+    mapper = _get_source_mapper()
     sources = mapper.get_sources_for_logsource(
         product=product or "",
         category=category or "",
@@ -1001,15 +782,13 @@ def _propagator(
 ) -> SigmaPropagator:
     """Assemble the SigmaPropagator from the sigma stores + rule/hunt registries.
 
-    The source mapper is handed the SigmaViewStore too, so logsource->source
-    binding sees the same sources the view generation does. Raises 503 (via the
-    _gitcrud / _get_source_mapper / RuleReg / HuntConfigReg deps) when a required
-    store is unconfigured.
+    Raises 503 (via the _gitcrud / _get_source_mapper / RuleReg / HuntConfigReg
+    deps) when a required store is unconfigured.
     """
     return SigmaPropagator(
         catalog=_catalog(request),
         selection=_selection_store(request),
-        source_mapper=_get_source_mapper(request),
+        source_mapper=_get_source_mapper(),
         rule_registry=rules,
         hunt_registry=hunts,
         actor=actor,

@@ -94,6 +94,12 @@ def _log_skipped(exc: SourceUnreadableError) -> None:
     logger.warning("source skipped", source=exc.source, error=str(exc))
 
 
+def _default_standard() -> str:
+    from dfe_engine.settings import get_settings
+
+    return get_settings().fieldmap.default_standard
+
+
 def _parse_stored(name: str, stored: dict[str, Any]) -> Source:
     """The stored document as a source, or :class:`SourceUnreadableError` saying why it isn't one."""
     try:
@@ -938,7 +944,7 @@ class SourceRegistry:
                     "fetcher_org": source.fetcher.org if source.fetcher else None,
                     "origin": source.origin,
                     "current_table_topic_type": source.table_topic_type,
-                    "views": [v.standard for v in source.views],
+                    "views": [v.standard or _default_standard() for v in source.views],
                     "updated_at": updated_at or "",
                 }
             )
@@ -1039,6 +1045,7 @@ class SourceRegistry:
             self._validate_fetcher_types(source, candidate_version)
             self._validate_fetcher_schema(source, candidate_version)
             self._validate_engine_arguments(source, candidate_version)
+            self._validate_view_standards(source, candidate_version)
             # The version being written is the one a deploy would run, so the flow
             # and the room are judged on it and not on the version already deployed.
             candidate = source.model_copy(update={"deployed_version": source.current})
@@ -1242,6 +1249,30 @@ class SourceRegistry:
             engine_registry().validate_arguments(engine)
         except InvalidEngineError as exc:
             raise SourceValidationError(f"source {source.source!r}: {exc}") from exc
+
+    @staticmethod
+    def _validate_view_standards(source: Source, version: SourceVersion | None) -> None:
+        """Each view's standard has a map, and no two views resolve to the same one."""
+        from dfe_engine.fieldmap.registry import known_standards
+        from dfe_engine.settings import get_settings
+
+        if version is None or not version.views:
+            return
+        settings = get_settings().fieldmap
+        known = known_standards(settings.fieldmaps_dir)
+        seen: set[str] = set()
+        for view in version.views:
+            standard = view.standard or settings.default_standard
+            if standard not in known:
+                raise SourceValidationError(
+                    f"source {source.source!r}: no field map for view standard {standard!r}. "
+                    f"Known: {', '.join(sorted(known))}"
+                )
+            if standard in seen:
+                raise SourceValidationError(
+                    f"source {source.source!r}: two views resolve to standard {standard!r}"
+                )
+            seen.add(standard)
 
     def _validate_flow(self, source: Source) -> None:
         """The source's stages must be runnable on this deployment.

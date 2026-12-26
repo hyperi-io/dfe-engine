@@ -9,7 +9,6 @@ from dfe_engine.fieldmap.registry import FieldMapRegistry
 from dfe_engine.ingest.models import IngestRules
 from dfe_engine.source.models import Source, SourceView
 from dfe_engine.source.registry import SourceNotFoundError
-from dfe_engine.source.type_registry import TypeRegistry
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -80,11 +79,6 @@ class FakeSourceRegistry:
 
 
 @pytest.fixture
-def type_registry():
-    return TypeRegistry.default()
-
-
-@pytest.fixture
 def windows_sigma():
     return _make_sigma(
         taxonomy="windows",
@@ -126,10 +120,12 @@ def source_registry(windows_sigma, linux_sigma, empty_sigma):
 
 
 @pytest.fixture
-def mapper(source_registry, type_registry):
+def mapper(source_registry):
     from dfe_engine.sigma.source_mapper import SigmaSourceMapper
 
-    return SigmaSourceMapper(source_registry, registry=type_registry)
+    return SigmaSourceMapper(
+        source_registry,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -183,130 +179,6 @@ class TestGetFieldMappings:
 
 
 # ---------------------------------------------------------------------------
-# Tests: generate_sigma_view
-# ---------------------------------------------------------------------------
-
-
-class TestGenerateSigmaView:
-    def test_generates_view_ddl(self, mapper):
-        ddl = mapper.generate_sigma_view("windows-audit")
-        assert ddl is not None
-        assert "CREATE OR REPLACE VIEW" in ddl
-        assert "windows-audit_sigma" in ddl
-        # Mappings should appear as aliases
-        assert "event_id" in ddl
-        assert "EventID" in ddl
-        assert "command_line" in ddl
-        assert "CommandLine" in ddl
-
-    def test_uses_custom_db(self, mapper):
-        ddl = mapper.generate_sigma_view("windows-audit", db="my_db")
-        assert ddl is not None
-        assert "my_db" in ddl
-
-    def test_returns_none_for_no_sigma(self, mapper):
-        ddl = mapper.generate_sigma_view("raw-passthrough")
-        assert ddl is None
-
-    def test_returns_none_for_empty_mappings(self, mapper):
-        ddl = mapper.generate_sigma_view("network-flow")
-        assert ddl is None
-
-    def test_missing_source_raises(self, mapper):
-        with pytest.raises(SourceNotFoundError):
-            mapper.generate_sigma_view("nonexistent")
-
-    def test_columns_for_keeps_only_mappings_the_table_carries(
-        self, source_registry, type_registry
-    ):
-        from dfe_engine.sigma.source_mapper import SigmaSourceMapper
-
-        asked: list[str] = []
-
-        def columns_for(source: Source) -> list[str]:
-            asked.append(source.source)
-            return ["event_id", "process_name", "_raw"]
-
-        m = SigmaSourceMapper(source_registry, registry=type_registry, columns_for=columns_for)
-        ddl = m.generate_sigma_view("windows-audit")
-
-        assert asked == ["windows-audit"]
-        assert ddl is not None
-        assert "`event_id` AS `EventID`" in ddl
-        assert "`process_name` AS `Image`" in ddl
-        assert "command_line" not in ddl
-        assert "parent_process_name" not in ddl
-
-    def test_columns_for_with_no_match_returns_none(self, source_registry, type_registry):
-        from dfe_engine.sigma.source_mapper import SigmaSourceMapper
-
-        m = SigmaSourceMapper(
-            source_registry, registry=type_registry, columns_for=lambda _source: ["_raw"]
-        )
-        assert m.generate_sigma_view("windows-audit") is None
-        assert m.generate_all_sigma_views() == {}
-
-    def test_columns_for_does_not_change_the_reported_mappings(
-        self, source_registry, type_registry
-    ):
-        """GET mappings reports the configuration, not what one table can carry."""
-        from dfe_engine.sigma.source_mapper import SigmaSourceMapper
-
-        m = SigmaSourceMapper(
-            source_registry, registry=type_registry, columns_for=lambda _source: ["_raw"]
-        )
-        assert m.get_field_mappings("windows-audit")["CommandLine"] == "command_line"
-
-
-# ---------------------------------------------------------------------------
-# Tests: generate_all_sigma_views
-# ---------------------------------------------------------------------------
-
-
-class TestGenerateAllSigmaViews:
-    def test_generates_views_for_sources_with_mappings(self, mapper):
-        views = mapper.generate_all_sigma_views()
-        # Should include windows-audit and linux-syslog (have non-empty mappings)
-        assert "windows-audit" in views
-        assert "linux-syslog" in views
-        # Should NOT include network-flow (empty mappings) or raw-passthrough (no sigma)
-        assert "network-flow" not in views
-        assert "raw-passthrough" not in views
-
-    def test_enabled_only_excludes_disabled(self, mapper):
-        views = mapper.generate_all_sigma_views(enabled_only=True)
-        assert "disabled-source" not in views
-        assert "windows-audit" in views
-
-    def test_enabled_only_false_includes_disabled(self, mapper):
-        views = mapper.generate_all_sigma_views(enabled_only=False)
-        assert "disabled-source" in views
-
-    def test_views_contain_valid_ddl(self, mapper):
-        views = mapper.generate_all_sigma_views()
-        for source_name, ddl in views.items():
-            assert "CREATE OR REPLACE VIEW" in ddl
-            assert f"{source_name}_sigma" in ddl
-
-    def test_a_source_whose_schema_cannot_load_leaves_the_others(
-        self, source_registry, type_registry
-    ):
-        from dfe_engine.schema.schema_builder_v2 import SchemaBuildError
-        from dfe_engine.sigma.source_mapper import SigmaSourceMapper
-
-        def columns_for(source: Source) -> list[str]:
-            if source.source == "windows-audit":
-                raise SchemaBuildError("meta_schema missing")
-            return ["process_name", "command_line"]
-
-        m = SigmaSourceMapper(source_registry, registry=type_registry, columns_for=columns_for)
-        views = m.generate_all_sigma_views()
-
-        assert "windows-audit" not in views
-        assert "linux-syslog" in views
-
-
-# ---------------------------------------------------------------------------
 # Tests: get_sources_for_logsource
 # ---------------------------------------------------------------------------
 
@@ -344,7 +216,7 @@ class TestGetSourcesForLogsource:
         # disabled-source has windows taxonomy but is disabled
         assert "disabled-source" not in names
 
-    def test_service_narrowing_excludes_wrong_source(self, type_registry):
+    def test_service_narrowing_excludes_wrong_source(self):
         # Two same-product sources - a sysmon-service rule must bind ONLY
         # the sysmon source, not the audit source that declares a different service.
         audit = _make_source(
@@ -358,7 +230,9 @@ class TestGetSourcesForLogsource:
         bare = _make_source("windows-any", sigma=SourceView(standard="sigma", taxonomy="windows"))
         from dfe_engine.sigma.source_mapper import SigmaSourceMapper
 
-        m = SigmaSourceMapper(FakeSourceRegistry([audit, sysmon, bare]), registry=type_registry)
+        m = SigmaSourceMapper(
+            FakeSourceRegistry([audit, sysmon, bare]),
+        )
 
         names = {s.source for s in m.get_sources_for_logsource(product="windows", service="sysmon")}
         assert "windows-sysmon" in names
@@ -384,18 +258,17 @@ def fm_registry(field_maps_dir):
         field_maps_directory=field_maps_dir,
         writable=True,
         refresh_interval=0,
+        shipped_directory=field_maps_dir.parent / "no-shipped-maps",
     )
     yield reg
     reg.close()
 
 
 @pytest.fixture
-def mapper_with_registry(source_registry, type_registry, fm_registry):
+def mapper_with_registry(source_registry, fm_registry):
     from dfe_engine.sigma.source_mapper import SigmaSourceMapper
 
-    return SigmaSourceMapper(
-        source_registry, registry=type_registry, field_map_registry=fm_registry
-    )
+    return SigmaSourceMapper(source_registry, field_map_registry=fm_registry)
 
 
 class TestFieldMapRegistryIntegration:
@@ -441,33 +314,7 @@ class TestFieldMapRegistryIntegration:
         assert mappings["User"] == "win_user"
         assert mappings["Extra"] == "extra_col"
 
-    def test_generate_view_merges_registry_and_inline(self, mapper_with_registry, fm_registry):
-        """generate_sigma_view renders the merged registry + inline mappings."""
-        fm_registry.save_map(
-            FieldMap(
-                standard="sigma",
-                mappings={"RegistryField": "registry_col"},
-            )
-        )
-        ddl = mapper_with_registry.generate_sigma_view("windows-audit")
-        assert ddl is not None
-        assert "`registry_col` AS `RegistryField`" in ddl
-        assert "`event_id` AS `EventID`" in ddl  # inline mapping in the same view
-
-    def test_generate_all_views_uses_registry(self, mapper_with_registry, fm_registry):
-        """generate_all_sigma_views picks up registry mappings for all sources."""
-        fm_registry.save_map(
-            FieldMap(
-                standard="sigma",
-                mappings={"CommonField": "common_col"},
-            )
-        )
-        views = mapper_with_registry.generate_all_sigma_views()
-        # All sources with sigma config OR registry maps should have views
-        for _source_name, ddl in views.items():
-            assert "`common_col` AS `CommonField`" in ddl
-
-    def test_field_map_pin_honoured(self, type_registry, fm_registry):
+    def test_field_map_pin_honoured(self, fm_registry):
         """A sigma view's field_map pins the registry override layer end-to-end."""
         from dfe_engine.sigma.source_mapper import SigmaSourceMapper
 
@@ -492,7 +339,6 @@ class TestFieldMapRegistryIntegration:
         )
         m = SigmaSourceMapper(
             FakeSourceRegistry([source]),
-            registry=type_registry,
             field_map_registry=fm_registry,
         )
 
@@ -500,12 +346,7 @@ class TestFieldMapRegistryIntegration:
         assert mappings["User"] == "pinned_user"  # pin, not the convention map
         assert mappings["EventID"] == "inline_event_id"  # inline still wins per-key
 
-        ddl = m.generate_sigma_view("windows-audit")
-        assert ddl is not None
-        assert "`pinned_user` AS `User`" in ddl
-        assert "convention_user" not in ddl
-
-    def test_field_map_pin_standard_slash_form(self, type_registry, fm_registry):
+    def test_field_map_pin_standard_slash_form(self, fm_registry):
         """The 'standard/name' pin form resolves. A mismatched standard raises."""
         from dfe_engine.fieldmap.registry import FieldMapError
         from dfe_engine.sigma.source_mapper import SigmaSourceMapper
@@ -523,7 +364,6 @@ class TestFieldMapRegistryIntegration:
         )
         m = SigmaSourceMapper(
             FakeSourceRegistry([good, bad]),
-            registry=type_registry,
             field_map_registry=fm_registry,
         )
 
@@ -540,3 +380,21 @@ class TestFieldMapRegistryIntegration:
             "Image": "process_name",
             "ParentImage": "parent_process_name",
         }
+
+
+@pytest.mark.parametrize(("default", "matched"), [("sigma", ["winlog"]), ("ecs", [])])
+def test_a_view_naming_no_standard_is_a_sigma_view_when_sigma_is_the_default(default, matched):
+    source = Source.model_validate(
+        {
+            "source": "winlog",
+            "match": {"field": "tags.collector.type", "value": "winlog"},
+            "views": [{"taxonomy": "windows"}],
+        }
+    )
+    from dfe_engine.sigma.source_mapper import SigmaSourceMapper
+
+    mapper = SigmaSourceMapper(FakeSourceRegistry([source]), default_standard=default)
+
+    found = mapper.get_sources_for_logsource(product="windows")
+
+    assert [s.source for s in found] == matched

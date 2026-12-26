@@ -13,11 +13,13 @@ running side by side would interleave those steps. The turn is awaited on the ev
 loop, so a queued write holds no worker thread and no read waits for it.
 """
 
+import asyncio
 import contextlib
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 
 import anyio
-from fastapi import Depends, Request
+import anyio.to_thread
+from fastapi import Depends, FastAPI, Request
 
 from dfe_engine.api.metrics import ApiMetrics
 from dfe_engine.api.middleware.console_reads import (
@@ -59,6 +61,27 @@ async def background_write_turn(request: Request) -> AsyncGenerator[None]:
         yield
 
 
+def write_turn_from_thread(
+    app: FastAPI, loop: asyncio.AbstractEventLoop
+) -> Callable[[Callable[[], None]], None]:
+    """A runner that does a thread's work inside the write turn, on the app's loop.
+
+    For a background thread that writes what an API write also writes. Never call it
+    on the loop itself, which it would block.
+    """
+    # The turn reads request.app, as an API write does.
+    request = Request({"type": "http", "method": "POST", "app": app, "headers": []})
+
+    async def in_turn(work: Callable[[], None]) -> None:
+        async with background_write_turn(request):
+            await anyio.to_thread.run_sync(work)
+
+    def run(work: Callable[[], None]) -> None:
+        asyncio.run_coroutine_threadsafe(in_turn(work), loop).result()
+
+    return run
+
+
 def _only_reads(request: Request) -> bool:
     """Whether this POST is one that only reads, which its console budget marks."""
     dependant = getattr(request.scope.get("route"), "dependant", None)
@@ -81,4 +104,10 @@ async def take_write_turn(request: Request) -> AsyncIterator[None]:
 WRITE_TURN = Depends(take_write_turn)
 """The dependency a router or route declares to put its writes in turn."""
 
-__all__ = ["WRITE_TURN", "background_write_turn", "take_write_turn", "write_turn"]
+__all__ = [
+    "WRITE_TURN",
+    "background_write_turn",
+    "take_write_turn",
+    "write_turn",
+    "write_turn_from_thread",
+]

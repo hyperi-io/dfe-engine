@@ -17,6 +17,7 @@ import time
 from types import SimpleNamespace
 
 import clickhouse_connect
+import pytest
 from prometheus_client.parser import text_string_to_metric_families
 from scalo.logger import logger
 from scalo.metrics import create_metrics
@@ -514,3 +515,27 @@ def test_note_ch_projection_reaches_the_apps_counter_and_tolerates_an_app_withou
     note_ch_projection(SimpleNamespace(), _SKIPPED)
 
     assert _projection_skips(manager) == 1.0
+
+
+def test_a_run_that_has_failed_for_weeks_still_waits_the_maximum() -> None:
+    """An uncapped power overflows a float, which would end the worker for good."""
+    trigger = ReconcileTrigger(ReconcileResult, retry_initial_seconds=5.0, retry_max_seconds=300.0)
+
+    assert 150.0 <= trigger._backoff(100_000) <= 300.0
+
+
+@pytest.mark.parametrize("asked_by", ["a change", "a startup run"])
+def test_a_new_change_does_not_wait_out_the_back_off(asked_by) -> None:
+    recorder = _Recorder()
+    recorder.raise_next = ConnectionRefusedError("clickhouse is down")
+    trigger = ReconcileTrigger(recorder, settle_seconds=0.0, retry_initial_seconds=_WAIT * 6)
+    if asked_by == "a change":
+        trigger.request()
+        assert _wait_for(lambda: recorder.calls == 1 and recorder.running == 0)
+    else:
+        assert trigger.run_now() is False
+
+    trigger.request()
+
+    assert trigger.wait_idle(_WAIT / 2)
+    assert recorder.calls == 2

@@ -7,7 +7,6 @@ from dfe_engine.fieldmap.registry import FieldMapError, FieldMapRegistry
 from dfe_engine.fieldmap.resolver import (
     resolve_field_map,
     resolve_registry_mappings,
-    split_by_columns,
 )
 
 # ---------------------------------------------------------------
@@ -97,6 +96,7 @@ def fm_registry(tmp_path):
         field_maps_directory=tmp_path / "field-maps",
         writable=True,
         refresh_interval=0,
+        shipped_directory=tmp_path / "no-shipped-maps",
     )
     yield reg
     reg.close()
@@ -167,32 +167,3 @@ class TestResolveRegistryMappings:
             "A": "default_a",
             "B": "b",
         }
-
-
-class TestSplitByColumns:
-    def test_splits_on_target_column(self):
-        mappings = {
-            "EventID": "event_code",
-            "Image": "process_executable",
-            "@timestamp": "_timestamp",
-        }
-        usable, dropped = split_by_columns(mappings, ["event_code", "_timestamp", "_raw"])
-        assert usable == {"EventID": "event_code", "@timestamp": "_timestamp"}
-        assert dropped == {"Image": "process_executable"}
-
-    def test_matches_the_column_not_the_field(self):
-        """`network_protocol` is a field name here, not the column it reads."""
-        usable, dropped = split_by_columns(
-            {"network_protocol": "network_transport"}, ["network_protocol"]
-        )
-        assert usable == {}
-        assert dropped == {"network_protocol": "network_transport"}
-
-    def test_column_names_are_case_sensitive(self):
-        usable, dropped = split_by_columns({"User": "user_name"}, ["User_Name"])
-        assert usable == {}
-        assert dropped == {"User": "user_name"}
-
-    def test_empty_inputs(self):
-        assert split_by_columns({}, ["a"]) == ({}, {})
-        assert split_by_columns({"A": "a"}, []) == ({}, {"A": "a"})

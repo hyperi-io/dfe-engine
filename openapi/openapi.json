@@ -13911,78 +13911,6 @@
         }
       }
     },
-    "/api/v1/field-maps/seed": {
-      "post": {
-        "tags": [
-          "Field Maps"
-        ],
-        "summary": "Seed Field Maps",
-        "description": "Seed built-in default field maps. Non-destructive.",
-        "operationId": "field-maps.seed",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/dfe_engine__api__v1__fieldmaps__SeedResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "default": {
-            "description": "Problem details (RFC 9457)",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "BearerAuth": []
-          }
-        ],
-        "x-scalo": {
-          "group": "field-maps",
-          "resource": "field-maps",
-          "hierarchy": [
-            "field-maps"
-          ],
-          "verb": "seed",
-          "read_only": false,
-          "cli": {
-            "hidden": false,
-            "aliases": [],
-            "positional": []
-          },
-          "action": "fieldmap:write"
-        }
-      }
-    },
     "/api/v1/rules": {
       "get": {
         "tags": [
@@ -25981,652 +25909,6 @@
             "positional": []
           },
           "action": "sigma:read"
-        }
-      }
-    },
-    "/api/v1/sigma/views": {
-      "get": {
-        "tags": [
-          "sigma"
-        ],
-        "summary": "List Sigma View Definitions",
-        "description": "List the sources that have a stored Sigma view definition, paginated.",
-        "operationId": "sigma.views.list",
-        "parameters": [
-          {
-            "name": "page_size",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "minimum": 0,
-              "description": "Items per page: 0 means 50, above 1000 is cut to it",
-              "default": 0,
-              "title": "Page Size"
-            },
-            "description": "Items per page: 0 means 50, above 1000 is cut to it"
-          },
-          {
-            "name": "page_token",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "The next_page_token of the previous page",
-              "title": "Page Token"
-            },
-            "description": "The next_page_token of the previous page"
-          },
-          {
-            "name": "skip",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "minimum": 0,
-              "description": "Items to skip, after page_token",
-              "default": 0,
-              "title": "Skip"
-            },
-            "description": "Items to skip, after page_token"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Page_SigmaViewSummary_"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "default": {
-            "description": "Problem details (RFC 9457)",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "BearerAuth": []
-          }
-        ],
-        "x-scalo": {
-          "group": "sigma",
-          "resource": "views",
-          "hierarchy": [
-            "sigma",
-            "views"
-          ],
-          "verb": "list",
-          "read_only": true,
-          "cli": {
-            "hidden": false,
-            "aliases": [],
-            "positional": []
-          },
-          "action": "sigma:read",
-          "list": {
-            "page_size": {
-              "default": 50,
-              "max": 1000,
-              "over_max": "capped"
-            },
-            "skip": true,
-            "filter": false
-          }
-        }
-      },
-      "post": {
-        "tags": [
-          "sigma"
-        ],
-        "summary": "Generate All Sigma Views",
-        "description": "Generate Sigma view DDL for all sources (stored definitions win over field maps).\n\nDefaults to the data database, since that is where a propagated hunt reads\nthe view from (``{source}_sigma``). An explicit ``database`` still overrides it.",
-        "operationId": "sigma.views.create",
-        "parameters": [
-          {
-            "name": "database",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Target database; defaults to the data database",
-              "title": "Database"
-            },
-            "description": "Target database; defaults to the data database"
-          },
-          {
-            "name": "enabled_only",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "description": "Only generate for enabled sources",
-              "default": true,
-              "title": "Enabled Only"
-            },
-            "description": "Only generate for enabled sources"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/SigmaViewResult"
-                  },
-                  "title": "Response Sigma.Views.Create"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "default": {
-            "description": "Problem details (RFC 9457)",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "BearerAuth": []
-          }
-        ],
-        "x-scalo": {
-          "group": "sigma",
-          "resource": "views",
-          "hierarchy": [
-            "sigma",
-            "views"
-          ],
-          "verb": "create",
-          "read_only": false,
-          "cli": {
-            "hidden": false,
-            "aliases": [],
-            "positional": []
-          },
-          "action": "sigma:write"
-        }
-      }
-    },
-    "/api/v1/sigma/views/{source_name}": {
-      "get": {
-        "tags": [
-          "sigma"
-        ],
-        "summary": "Get Sigma View Definition",
-        "description": "Get a source's stored Sigma view definition.",
-        "operationId": "sigma.views.get",
-        "parameters": [
-          {
-            "name": "source_name",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Source Name"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SigmaViewDefinition"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "default": {
-            "description": "Problem details (RFC 9457)",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "BearerAuth": []
-          }
-        ],
-        "x-scalo": {
-          "group": "sigma",
-          "resource": "views",
-          "hierarchy": [
-            "sigma",
-            "views"
-          ],
-          "verb": "get",
-          "read_only": true,
-          "cli": {
-            "hidden": false,
-            "aliases": [],
-            "positional": []
-          },
-          "action": "sigma:read"
-        }
-      },
-      "put": {
-        "tags": [
-          "sigma"
-        ],
-        "summary": "Put Sigma View Definition",
-        "description": "Create or replace a source's Sigma view definition.",
-        "operationId": "sigma.views.apply",
-        "parameters": [
-          {
-            "name": "source_name",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Source Name"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SigmaViewWriteRequest"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SigmaViewDefinition"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "default": {
-            "description": "Problem details (RFC 9457)",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "BearerAuth": []
-          }
-        ],
-        "x-scalo": {
-          "group": "sigma",
-          "resource": "views",
-          "hierarchy": [
-            "sigma",
-            "views"
-          ],
-          "verb": "apply",
-          "read_only": false,
-          "cli": {
-            "hidden": false,
-            "aliases": [],
-            "positional": []
-          },
-          "action": "sigma:write"
-        }
-      },
-      "delete": {
-        "tags": [
-          "sigma"
-        ],
-        "summary": "Delete Sigma View Definition",
-        "description": "Delete a source's Sigma view definition.",
-        "operationId": "sigma.views.delete",
-        "parameters": [
-          {
-            "name": "source_name",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Source Name"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Successful Response"
-          },
-          "401": {
-            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "default": {
-            "description": "Problem details (RFC 9457)",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "BearerAuth": []
-          }
-        ],
-        "x-scalo": {
-          "group": "sigma",
-          "resource": "views",
-          "hierarchy": [
-            "sigma",
-            "views"
-          ],
-          "verb": "delete",
-          "read_only": false,
-          "cli": {
-            "hidden": false,
-            "aliases": [],
-            "positional": []
-          },
-          "action": "sigma:write"
-        }
-      },
-      "post": {
-        "tags": [
-          "sigma"
-        ],
-        "summary": "Generate Sigma View",
-        "description": "Generate (preview) Sigma view DDL for a source.\n\nA stored view definition drives generation - including its JSON-derived\ncolumns - when one exists. Otherwise falls back to the static field maps via\nthe source mapper, keeping only the mappings whose column the source's table\ncarries. Returns the DDL string. Does NOT execute it against ClickHouse.\n\nDefaults to the data database, since that is where a propagated hunt reads\nthe view from (``{source}_sigma``). An explicit ``database`` still overrides it.",
-        "operationId": "sigma.views.post",
-        "parameters": [
-          {
-            "name": "source_name",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Source Name"
-            }
-          },
-          {
-            "name": "database",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Target database; defaults to the data database",
-              "title": "Database"
-            },
-            "description": "Target database; defaults to the data database"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SigmaViewResult"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "default": {
-            "description": "Problem details (RFC 9457)",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "BearerAuth": []
-          }
-        ],
-        "x-scalo": {
-          "group": "sigma",
-          "resource": "views",
-          "hierarchy": [
-            "sigma",
-            "views"
-          ],
-          "verb": "post",
-          "read_only": false,
-          "cli": {
-            "hidden": false,
-            "aliases": [],
-            "positional": []
-          },
-          "action": "sigma:write"
         }
       }
     },
@@ -44844,7 +44126,7 @@
           "standard": {
             "type": "string",
             "title": "Standard",
-            "description": "Standard identifier (sigma, ecs, cim)"
+            "description": "Standard identifier (sigma, ecs, cim, ...)"
           },
           "source": {
             "anyOf": [
@@ -44896,11 +44178,18 @@
           },
           "mappings": {
             "additionalProperties": {
-              "type": "string"
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "$ref": "#/components/schemas/FieldTarget"
+                }
+              ]
             },
             "type": "object",
             "title": "Mappings",
-            "description": "standard_field -> dfe_column_name"
+            "description": "standard_field -> column name, or {column, json_path, type}"
           }
         },
         "type": "object",
@@ -44908,7 +44197,7 @@
           "standard"
         ],
         "title": "FieldMap",
-        "description": "A mapping from a detection/analytics standard's fields to DFE columns.\n\nTwo-tier resolution: a default map applies to all sources for a\nstandard, and source-specific maps override individual entries.\n\nAttributes:\n    standard: Standard identifier (e.g. \"sigma\", \"ecs\", \"cim\").\n    source: Source name this map applies to, or None for default map.\n    version: Standard version (e.g. \"8.11\" for ECS). Informational.\n    description: Human-readable description.\n    inherits: Reference to base map (e.g. \"_default\"). Declarative\n        -- the resolver does not auto-fetch, caller is responsible.\n    mappings: Dict of standard_field -> dfe_column_name."
+        "description": "A mapping from a detection/analytics standard's fields to DFE columns.\n\nTwo-tier resolution: a default map applies to all sources for a\nstandard, and source-specific maps override individual entries.\n\nAttributes:\n    standard: Standard identifier (e.g. \"sigma\", \"ecs\", \"cim\").\n    source: Source name this map applies to, or None for default map.\n    version: Standard version (e.g. \"8.11\" for ECS). Informational.\n    description: Human-readable description.\n    inherits: Reference to base map (e.g. \"_default\"). Declarative\n        -- the resolver does not auto-fetch, caller is responsible.\n    mappings: Dict of standard_field -> column name, or a FieldTarget."
       },
       "FieldMapSummary": {
         "properties": {
@@ -44974,17 +44263,34 @@
             "title": "Sigma Field"
           },
           "column_name": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Column Name"
+          },
+          "json_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Json Path"
           }
         },
         "type": "object",
         "required": [
-          "sigma_field",
-          "column_name"
+          "sigma_field"
         ],
         "title": "FieldMapping",
-        "description": "A single Sigma field -> column mapping."
+        "description": "Where one Sigma field is read from: a column, a path inside _json, or both."
       },
       "FieldMapsListOrderBy": {
         "type": "string",
@@ -45033,6 +44339,51 @@
         ],
         "title": "FieldNotApplied",
         "description": "A pinned value the deployed table did not take."
+      },
+      "FieldTarget": {
+        "properties": {
+          "column": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Column",
+            "description": "A column on the source's table"
+          },
+          "json_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Json Path",
+            "description": "A dotted path inside _json (e.g. 'EventID', 'process.command_line')"
+          },
+          "type": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 10000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Type",
+            "description": "ClickHouse type the value is read as"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "FieldTarget",
+        "description": "What a standard field reads, where a column name alone can't say it.\n\nA view takes ``column`` when its table has it, else the ``json_path`` inside\n``_json``, else leaves the field out."
       },
       "FileDetail": {
         "properties": {
@@ -51194,44 +50545,6 @@
         ],
         "title": "Page[ServiceInfo]"
       },
-      "Page_SigmaViewSummary_": {
-        "properties": {
-          "items": {
-            "items": {
-              "$ref": "#/components/schemas/SigmaViewSummary"
-            },
-            "type": "array",
-            "title": "Items"
-          },
-          "next_page_token": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Next Page Token"
-          },
-          "total_size": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Total Size"
-          }
-        },
-        "type": "object",
-        "required": [
-          "items"
-        ],
-        "title": "Page[SigmaViewSummary]"
-      },
       "Page_SourceDefaultDrift_": {
         "properties": {
           "items": {
@@ -56758,6 +56071,14 @@
             "type": "array",
             "title": "Validation Errors"
           },
+          "views_skipped": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Views Skipped",
+            "description": "Standards whose view was not created because a table holds its name"
+          },
           "statements_applied": {
             "type": "integer",
             "title": "Statements Applied",
@@ -57852,176 +57173,6 @@
         ],
         "title": "SetupStep",
         "description": "One step of the first-run wizard."
-      },
-      "SigmaViewColumn": {
-        "properties": {
-          "sigma_field": {
-            "type": "string",
-            "title": "Sigma Field",
-            "description": "Standard Sigma field name (the view alias)"
-          },
-          "source_column": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Source Column",
-            "description": "A real column on the source table"
-          },
-          "json_path": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Json Path",
-            "description": "A dotted path inside _json (e.g. 'EventID', 'process.command_line')"
-          },
-          "type": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 10000
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Type",
-            "description": "Optional ClickHouse type for the value (e.g. 'String', 'UInt32')"
-          }
-        },
-        "type": "object",
-        "required": [
-          "sigma_field"
-        ],
-        "title": "SigmaViewColumn",
-        "description": "One column exposed by a Sigma source-view.\n\nA column maps a standard ``sigma_field`` (the alias the view exposes) to EITHER\na real table column (``source_column``) OR a dotted path inside the source's\n``_json`` column (``json_path``) - exactly one of the two. ``type`` is an\noptional ClickHouse type for the value, read as RemapColumn reads it. This is the\nSigma-named shape of :class:`~dfe_engine.fieldmap.remap_view.RemapColumn`."
-      },
-      "SigmaViewDefinition": {
-        "properties": {
-          "source_name": {
-            "type": "string",
-            "title": "Source Name",
-            "description": "The _source label the view is for (the store key)"
-          },
-          "description": {
-            "type": "string",
-            "title": "Description",
-            "description": "Human-readable description",
-            "default": ""
-          },
-          "columns": {
-            "items": {
-              "$ref": "#/components/schemas/SigmaViewColumn"
-            },
-            "type": "array",
-            "title": "Columns",
-            "description": "Sigma-aligned column mappings"
-          },
-          "include_source_columns": {
-            "type": "boolean",
-            "title": "Include Source Columns",
-            "description": "Also SELECT * (keep the base table columns in the view)",
-            "default": true
-          }
-        },
-        "type": "object",
-        "required": [
-          "source_name"
-        ],
-        "title": "SigmaViewDefinition",
-        "description": "A CRUD-managed Sigma view definition for one source.\n\nKeyed (in the store) by ``source_name``. The generated view targets table\n``source_name`` and is named ``{source_name}_sigma``. ``include_source_columns``\nappends ``SELECT *`` so the base table columns remain visible alongside the\nSigma-aligned aliases (the legacy view's behaviour)."
-      },
-      "SigmaViewResult": {
-        "properties": {
-          "source_name": {
-            "type": "string",
-            "title": "Source Name"
-          },
-          "ddl": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Ddl",
-            "description": "DDL for the view, or null if no mappings"
-          }
-        },
-        "type": "object",
-        "required": [
-          "source_name",
-          "ddl"
-        ],
-        "title": "SigmaViewResult",
-        "description": "Generated Sigma view DDL for a source."
-      },
-      "SigmaViewSummary": {
-        "properties": {
-          "source_name": {
-            "type": "string",
-            "title": "Source Name"
-          },
-          "description": {
-            "type": "string",
-            "title": "Description",
-            "default": ""
-          },
-          "column_count": {
-            "type": "integer",
-            "title": "Column Count",
-            "default": 0
-          },
-          "json_derived_count": {
-            "type": "integer",
-            "title": "Json Derived Count",
-            "default": 0
-          }
-        },
-        "type": "object",
-        "required": [
-          "source_name"
-        ],
-        "title": "SigmaViewSummary",
-        "description": "A row in the stored-view-definition list."
-      },
-      "SigmaViewWriteRequest": {
-        "properties": {
-          "description": {
-            "type": "string",
-            "title": "Description",
-            "description": "Human-readable description",
-            "default": ""
-          },
-          "columns": {
-            "items": {
-              "$ref": "#/components/schemas/SigmaViewColumn"
-            },
-            "type": "array",
-            "title": "Columns",
-            "description": "Sigma-aligned column mappings"
-          },
-          "include_source_columns": {
-            "type": "boolean",
-            "title": "Include Source Columns",
-            "description": "Also SELECT * (keep the base table columns in the view)",
-            "default": true
-          }
-        },
-        "type": "object",
-        "title": "SigmaViewWriteRequest",
-        "description": "Create/replace body for a source's Sigma view definition (source_name is the path).\n\nEach column maps a Sigma field to a real source column OR a path inside the\nsource's ``_json`` payload (a JSON-derived column). The ``SigmaViewColumn``\nvalidator enforces exactly one per column."
       },
       "SourceBundle-Input": {
         "properties": {
@@ -60316,9 +59467,16 @@
       "SourceView": {
         "properties": {
           "standard": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Standard",
-            "description": "Naming standard (sigma, ecs, cim, ocsf)"
+            "description": "Naming standard: one the field-map registry holds a map for. Unset follows the deployment's fieldmap.default_standard"
           },
           "field_map": {
             "anyOf": [
@@ -60334,11 +59492,24 @@
           },
           "custom_mappings": {
             "additionalProperties": {
-              "type": "string"
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "$ref": "#/components/schemas/FieldTarget"
+                }
+              ]
             },
             "type": "object",
             "title": "Custom Mappings",
-            "description": "Inline per-source field overrides (standard_field: column_name); wins over the registry field_map"
+            "description": "Inline per-source field overrides, each a column name or a field target; wins over the registry field_map"
+          },
+          "include_source_columns": {
+            "type": "boolean",
+            "title": "Include Source Columns",
+            "description": "Also SELECT * (keep the table's own columns in the view)",
+            "default": true
           },
           "taxonomy": {
             "anyOf": [
@@ -60378,9 +59549,6 @@
           }
         },
         "type": "object",
-        "required": [
-          "standard"
-        ],
         "title": "SourceView",
         "description": "A naming-standard view this source exposes (sigma, ecs, cim, ocsf).\n\nCollapses the former ``mapping_standards`` + ``sigma`` + ``field_mappings``\ntrio into one generic entry per standard. Inline ``custom_mappings`` WIN\nover the registry ``field_map`` when both are present."
       },
@@ -63653,20 +62821,6 @@
         ],
         "title": "WriteResult",
         "description": "The outcome of a write: its commit, review routing, validation and reload."
-      },
-      "dfe_engine__api__v1__fieldmaps__SeedResponse": {
-        "properties": {
-          "seeded": {
-            "type": "integer",
-            "title": "Seeded"
-          }
-        },
-        "type": "object",
-        "required": [
-          "seeded"
-        ],
-        "title": "SeedResponse",
-        "description": "How many default field maps were seeded."
       },
       "dfe_engine__api__v1__helm__WriteResult": {
         "properties": {

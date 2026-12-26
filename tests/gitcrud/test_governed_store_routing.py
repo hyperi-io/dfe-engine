@@ -29,7 +29,6 @@ from dfe_engine.sigma.catalog import (
     SigmaSelectionStore,
     default_provider_configs,
 )
-from dfe_engine.sigma.views import SigmaViewDefinition, SigmaViewStore
 
 
 def _seed_bare(tmp_path):
@@ -84,10 +83,6 @@ def posture(monkeypatch, request):
 _RULE = {"title": "Certutil Abuse", "logsource": {"product": "windows"}, "detection": {}}
 
 
-def _view() -> SigmaViewDefinition:
-    return SigmaViewDefinition.model_validate({"source_name": "winlog", "columns": []})
-
-
 # Each writer: (store, the write) for one store method a route calls.
 WRITERS: dict[str, Callable[[GitCrud], Any]] = {
     "sigma rule edit": lambda gc: SigmaCatalogStore(gc).edit_rule("r1", _RULE, "alice"),
@@ -95,7 +90,6 @@ WRITERS: dict[str, Callable[[GitCrud], Any]] = {
     "sigma provider": lambda gc: SigmaProviderStore(gc).save_config(
         default_provider_configs()[0], "alice"
     ),
-    "sigma view": lambda gc: SigmaViewStore(gc).save(_view(), "alice"),
     "ingest compat": lambda gc: IngestStore(gc).put_compat(
         CompatSetting(), "alice", base_revision=None
     ),

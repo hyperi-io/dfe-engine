@@ -213,8 +213,6 @@ Sigma is a beta behind `sigma.enabled`, default `false`, and with it off every p
 | Path | Method | Purpose |
 |---|---|---|
 | `/sigma/mappings/{source}` | GET | Sigma field mappings for a source |
-| `/sigma/views/{source}` | POST | Generate Sigma view DDL |
-| `/sigma/views` | POST | Generate all Sigma views |
 | `/sigma/logsource` | GET | Find sources for a logsource selector |
 
 ### Schemas (`/api/v1/schemas`)

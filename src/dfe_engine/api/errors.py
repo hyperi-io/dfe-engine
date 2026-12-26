@@ -336,6 +336,7 @@ def install_exception_handlers(app: FastAPI) -> None:
     from dfe_engine.auth.auth_settings import AuthSettingsError
     from dfe_engine.auth.models import AuthenticationError, AuthorizationError
     from dfe_engine.auth.protected_accounts import ProtectedAccountError
+    from dfe_engine.fieldmap.registry import FieldMapFileError
     from dfe_engine.gitcrud.engine import DeployRepoBusyError, ResourceNotFoundError
     from dfe_engine.gitops.repo import (
         GitopsRefusedError,
@@ -391,6 +392,10 @@ def install_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(DeployRepoBusyError)
     async def deploy_repo_busy(_request: Request, exc: DeployRepoBusyError):
         return _answer(503, ErrorCode.DEPLOY_REPO_BUSY, str(exc), {"Retry-After": "1"})
+
+    @app.exception_handler(FieldMapFileError)
+    async def field_map_file(request: Request, exc: FieldMapFileError):
+        return _answer(422, ErrorCode.VALIDATION_ERROR, str(exc))
 
     @app.exception_handler(SourceUnreadableError)
     async def source_unreadable(request: Request, exc: SourceUnreadableError):
