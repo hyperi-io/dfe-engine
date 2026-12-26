@@ -1327,7 +1327,8 @@ class FieldTarget(BaseModel):
     column: str | None = Field(default=None, description="A column on the source's table")
     json_path: str | None = Field(
         default=None,
-        description="A dotted path inside _json (e.g. 'EventID', 'process.command_line')",
+        description="A dotted path inside _json (e.g. 'EventID', 'process.command_line'), or one "
+        "item of a list of text, counted from 0 ('process.args[1]')",
     )
     type: str | None = Field(
         default=None,
@@ -1384,8 +1385,15 @@ class SourceView(BaseModel):
     service: str | None = Field(
         default=None, description="Sigma logsource service this source serves (None = any)"
     )
+    rule_standard: str | None = Field(
+        default=None,
+        description=(
+            "Naming standard this source's fields follow, which a Sigma rule's fields are renamed "
+            "to (sigma views only). Unset follows the deployment's fieldmap.default_standard"
+        ),
+    )
 
-    @field_validator("standard")
+    @field_validator("standard", "rule_standard")
     @classmethod
     def _validate_standard(cls, v: str | None) -> str | None:
         if v is None:

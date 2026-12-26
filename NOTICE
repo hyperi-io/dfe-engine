@@ -8,7 +8,8 @@ replaced with a modified version of it.
   pySigma -- https://pypi.org/project/pySigma/ -- LGPL-2.1-only
   The licence text ships with the package, in pysigma-<version>.dist-info/licenses/LICENSE.
 
-  pysigma-backend-clickhouse -- https://pypi.org/project/pysigma-backend-clickhouse/ -- LGPL-3.0
-  The licence text ships with the package, in
-  pysigma_backend_clickhouse-<version>.dist-info/licenses/LICENSE.md.
-  The GNU GPL v3.0 it refers to is at https://www.gnu.org/licenses/gpl-3.0.txt.
+  pySigma-backend-elasticsearch -- https://pypi.org/project/pySigma-backend-elasticsearch/ -- LGPL-3.0-only
+  The licence text is in pysigma_backend_elasticsearch-<version>.dist-info/licenses/LICENSE.
+
+  pysigma-backend-splunk -- https://pypi.org/project/pysigma-backend-splunk/ -- LGPL-2.1-only
+  The licence text is in pysigma_backend_splunk-<version>.dist-info/licenses/LICENSE.

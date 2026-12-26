@@ -5,17 +5,19 @@
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
-"""SigmaPropagator: selected sigma rule -> DFE rule over {source}_sigma view -> hunt.
+"""SigmaPropagator: selected sigma rule -> DFE rule over the source's table -> hunt.
 
 No mocks and no live ClickHouse: a real (no-remote) gitcrud sigma catalogue, a real
 SourceRegistry / RuleRegistry / HuntConfigRegistry over tmp dirs, and the real
 SqlBackend conversion. The generated WHERE clause is asserted as a string only.
 """
 
+from collections.abc import Sequence
 from types import SimpleNamespace
 
 import pytest
 
+from dfe_engine.fieldmap.registry import FieldMapRegistry
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.gitops.repo import GitopsRepo
@@ -33,7 +35,6 @@ from dfe_engine.sigma.propagation import (
     PropagationError,
     SigmaPropagator,
     binding_rule_id,
-    convert_detection_to_where,
     sigma_hunt_name,
     sigma_level,
 )
@@ -43,6 +44,11 @@ from dfe_engine.source.registry import SourceRegistry
 from tests.support.present import present
 
 _ID = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+COLUMNS = {
+    "process_executable": "String",
+    "event_code": "UInt32",
+    "process_command_line": "String",
+}
 
 
 def _rule_yaml(rule_id: str = _ID, level: str = "high", modified: str = "2023-05-01") -> str:
@@ -70,22 +76,27 @@ def env(tmp_path):
     gc = GitCrud(repo, default_registry())
     catalog = SigmaCatalogStore(gc)
     selection = SigmaSelectionStore(gc)
-    sources = SourceRegistry(sources_directory=str(tmp_path / "sources"))
-    rules = RuleRegistry(rules_directory=str(tmp_path / "rules"))
-    hunts = HuntConfigRegistry(hunts_directory=str(tmp_path / "hunts"))
+    sources = SourceRegistry(sources_directory=str(tmp_path / "sources"), refresh_interval=0)
+    rules = RuleRegistry(rules_directory=str(tmp_path / "rules"), refresh_interval=0)
+    hunts = HuntConfigRegistry(hunts_directory=str(tmp_path / "hunts"), refresh_interval=0)
     return SimpleNamespace(
         gc=gc, catalog=catalog, selection=selection, sources=sources, rules=rules, hunts=hunts
     )
 
 
-def _add_windows_source(env, name: str = "windows-audit") -> None:
+SIGMA_VIEW = {"standard": "sigma", "taxonomy": "windows"}
+
+
+def _add_windows_source(
+    env, name: str = "windows-audit", views: Sequence[dict[str, str]] = (SIGMA_VIEW,)
+) -> None:
     env.sources.save_source(
         {
             "source": name,
             "enabled": True,
             "match": {"field": "tags.collector.type", "value": name},
             "schema": {"engine": "MergeTree"},
-            "views": [{"standard": "sigma", "taxonomy": "windows"}],
+            "views": list(views),
         }
     )
 
@@ -96,11 +107,18 @@ def _import_and_select(env, yaml_text: str, rule_id: str) -> None:
     env.selection.select(rule_id, actor="tester")
 
 
-def _propagator(env, orgs: list | None = None) -> SigmaPropagator:
+def _propagator(
+    env, orgs: list | None = None, columns: dict[str, str] | None = None
+) -> SigmaPropagator:
     return SigmaPropagator(
         catalog=env.catalog,
         selection=env.selection,
-        source_mapper=SigmaSourceMapper(env.sources),
+        source_mapper=SigmaSourceMapper(
+            env.sources,
+            FieldMapRegistry(""),
+            default_standard="ecs",
+            column_types=lambda _source: COLUMNS if columns is None else columns,
+        ),
         rule_registry=env.rules,
         hunt_registry=env.hunts,
         actor="tester",
@@ -109,41 +127,53 @@ def _propagator(env, orgs: list | None = None) -> SigmaPropagator:
     )
 
 
-# -- Conversion helpers --------------------------------------
+def test_a_field_the_source_lacks_is_named_on_the_binding(env):
+    _add_windows_source(env)
+    partial = _rule_yaml().replace(
+        "condition: selection", "other:\n        User: x\n    condition: selection or other"
+    )
+    _import_and_select(env, partial, _ID)
+
+    propagator = _propagator(env)
+    propagator.propagate()
+
+    [binding] = propagator.list_bindings()
+    assert binding["missing_fields"] == ["user.name"]
 
 
-def test_convert_uses_sigma_field_names_verbatim():
-    """No field map: the view aliases columns, so field names emit verbatim."""
-    from sigma.collection import SigmaCollection
+def test_a_rule_follows_the_standard_its_source_names(env):
+    _add_windows_source(env, views=[SIGMA_VIEW | {"rule_standard": "sigma"}])
+    _import_and_select(env, _rule_yaml(), _ID)
 
-    rule_dict = SigmaCollection.from_yaml(_rule_yaml()).rules[0].to_dict()
-    where = convert_detection_to_where(rule_dict)
-    assert "Image ILIKE '%\\\\\\\\certutil.exe'" in where  # LIKE then literal escaping
+    report = _propagator(env, columns={"Image": "String"}).propagate()
 
-
-def test_convert_handles_a_boolean_field_value():
-    """A detection value of true/false is a SigmaBool, not a plain bool -- keying
-    the true/false lookup on the object itself is a TypeError (unhashable)."""
-    rule_dict = {
-        "title": "Bool",
-        "id": _ID,
-        "logsource": {"category": "test", "product": "windows"},
-        "detection": {"sel": {"fieldA": True}, "condition": "sel"},
-    }
-    where = convert_detection_to_where(rule_dict)
-    assert where == "fieldA=true"
+    [created] = report.created
+    assert "lower(`Image`) LIKE" in env.rules.get(created).where_clause
 
 
-def test_convert_raises_on_unconvertible_detection():
-    # deprecated aggregation-pipe syntax fails to parse -> raises (caller records it)
-    bad = {
-        "title": "Agg",
-        "id": _ID,
-        "logsource": {"category": "test", "product": "windows"},
-        "detection": {"sel": {"EventID": 1}, "condition": "sel | count() > 5"},
-    }
-    with pytest.raises(Exception):
-        convert_detection_to_where(bad)
+def test_a_rule_whose_logsource_is_no_mapping_reaches_no_source(env):
+    _add_windows_source(env)
+    _import_and_select(env, _rule_yaml(), _ID)
+    rule = env.catalog.get_rule(_ID)["rule"] | {"logsource": "windows"}
+    env.catalog.edit_rule(_ID, rule, actor="tester")
+
+    assert _propagator(env).propagate().skipped_no_source == [_ID]
+
+
+def test_a_rule_no_field_of_the_source_answers_fails_for_that_source(env):
+    _add_windows_source(env)
+    _import_and_select(env, _rule_yaml(), _ID)
+
+    report = _propagator(env, columns={"process_command_line": "String"}).propagate()
+
+    assert report.failed == [
+        {
+            "sigma_rule_id": _ID,
+            "source": "windows-audit",
+            "error": "the source has no field for process.executable",
+        }
+    ]
+    assert not report.created
 
 
 def test_binding_rule_id_is_deterministic_and_source_scoped():
@@ -159,10 +189,10 @@ def test_sigma_level_maps_informational_to_low():
     assert sigma_level({}) == "medium"
 
 
-# -- Task A: rule generation over the {source}_sigma view ----
+# -- Task A: rule generation over the source's table ----
 
 
-def test_propagate_creates_binding_over_sigma_view(env):
+def test_propagate_creates_a_binding_over_the_sources_table(env):
     _add_windows_source(env)
     _import_and_select(env, _rule_yaml(), _ID)
 
@@ -172,11 +202,10 @@ def test_propagate_creates_binding_over_sigma_view(env):
     assert report.total_selected == 1
 
     rule = env.rules.get(rid)
-    # targets the sigma VIEW, references Sigma field names, carries the back-ref
     assert rule.source_db == "dfe"
-    assert rule.source_table == "windows-audit_sigma"
+    assert rule.source_table == "windows-audit"
     assert rule.source == "windows-audit"
-    assert "Image ILIKE" in rule.where_clause
+    assert "lower(`process_executable`) LIKE" in rule.where_clause
     assert rule.sigma_rule_id == _ID
     assert rule.severity == "high"
     assert rule.sigma_provenance["source"] == "windows-audit"
@@ -351,7 +380,7 @@ def test_propagate_creates_per_source_hunt_including_binding(env):
     assert [r["rule_name"] for r in hunt["rules"]] == [rid]
     assert hunt["cron"] == "*/5 * * * *"
     assert hunt["customers"] == ["acme"]
-    assert hunt["global_source_table_name"] == "dfe.windows-audit_sigma"
+    assert hunt["global_source_table_name"] == "dfe.windows-audit"
 
 
 def test_a_new_hunt_stores_the_tenant_ids_its_customers_resolve_to(env):

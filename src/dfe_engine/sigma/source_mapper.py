@@ -14,9 +14,11 @@ Usage:
     mappings = mapper.get_field_mappings("windows_audit")
 """
 
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
 from dfe_engine.fieldmap.resolver import view_mappings
+from dfe_engine.sigma.rule_fields import RuleFields
 from dfe_engine.source.models import FieldTarget, Source, SourceView
 from dfe_engine.source.reader import SourceReader
 
@@ -32,6 +34,8 @@ class SigmaSourceMapper:
         source_registry: SourceReader,
         field_map_registry: FieldMapRegistry | None = None,
         default_standard: str = "",
+        *,
+        column_types: Callable[[Source], Mapping[str, str]] | None = None,
     ) -> None:
         """Bind the mapper to the registries its mappings come from.
 
@@ -40,18 +44,22 @@ class SigmaSourceMapper:
             field_map_registry: Registry field maps, the base of every mapping.
             default_standard: What a view naming no standard follows. Empty takes
                 the deployment's setting.
+            column_types: The ClickHouse type of each column on a source's table.
         """
+        self._column_types = column_types
         self._source_registry = source_registry
         self._field_map_registry = field_map_registry
         self._default_standard = default_standard
 
-    def _sigma_view(self, source: Source) -> SourceView | None:
-        default = self._default_standard
-        if not default:
-            from dfe_engine.settings import get_settings
+    def _standard(self) -> str:
+        if self._default_standard:
+            return self._default_standard
+        from dfe_engine.settings import get_settings
 
-            default = get_settings().fieldmap.default_standard
-        return source.view_for("sigma", default_standard=default)
+        return get_settings().fieldmap.default_standard
+
+    def _sigma_view(self, source: Source) -> SourceView | None:
+        return source.view_for("sigma", default_standard=self._standard())
 
     def get_source(self, source_name: str) -> Source:
         """Get a Source by name from the registry."""
@@ -67,6 +75,37 @@ class SigmaSourceMapper:
         source = self._source_registry.get_source(source_name)
         view = self._sigma_view(source) or SourceView(standard="sigma")
         return view_mappings(view, "sigma", source.source, self._field_map_registry)
+
+    def get_rule_fields(self, source_name: str) -> RuleFields:
+        """How a rule reads each field of a source's table.
+
+        Raises:
+            SourceNotFoundError: Source not found in registry.
+            FieldMapError: A view's ``field_map`` pin names another standard.
+            FieldMapNotFoundError: The source's naming standard has no field map.
+            SchemaBuildError: The source's table cannot be built from its schema.
+            ValueError: The source's records land in a table it shares.
+        """
+        maps = self._field_map_registry
+        if self._column_types is None or maps is None:
+            raise ValueError("a rule's fields need the field maps and the table's column types")
+        source = self._source_registry.get_source(source_name)
+        if not source.owns_landing_topic:
+            raise ValueError(
+                f"{source_name}'s records land in the shared {source.landing_label()} table"
+            )
+        sigma = self._sigma_view(source) or SourceView(standard="sigma")
+        standard = sigma.rule_standard or self._standard()
+        view = source.view_for(standard, default_standard=self._standard())
+        return RuleFields(
+            self._column_types(source),
+            standard=standard,
+            steps=maps.rule_steps(standard),
+            mapped=view_mappings(
+                view or SourceView(standard=standard), standard, source.source, maps
+            ),
+            own=view_mappings(sigma, "sigma", source.source, maps, shipped=False),
+        )
 
     def get_sources_for_logsource(
         self,

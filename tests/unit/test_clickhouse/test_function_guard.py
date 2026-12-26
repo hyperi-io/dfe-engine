@@ -14,14 +14,12 @@ here opens a socket.
 """
 
 import pytest
-from sigma.collection import SigmaCollection
 
 from dfe_engine.clickhouse.function_guard import (
     CallNotPermittedError,
     refuse_calls_outside_the_row,
 )
 from dfe_engine.sampling import clickhouse_reader
-from dfe_engine.sigma.sigma_backend_clickhouse import SqlBackend
 from tests.support.caller_conditions import ACCEPTED, REFUSED
 
 # One call per family that leaves the row, and what the refusal has to say about it.
@@ -150,30 +148,6 @@ def test_the_in_call_refusal_without_a_keyword_before_it_is_unchanged():
     assert str(caught.value) == (
         "filter may not call in(), which can read a table: use the IN operator with a list of values"
     )
-
-
-def test_sigma_backend_output_passes():
-    rule = SigmaCollection.from_yaml(
-        """
-        title: Certutil decode
-        status: test
-        logsource:
-            category: process_creation
-            product: windows
-        detection:
-            selection:
-                EventID:
-                    - 4688
-                    - 1
-                Image|endswith: '\\\\certutil.exe'
-                DestinationIp|cidr:
-                    - '10.0.0.0/8'
-            condition: selection
-        """
-    )
-    [condition] = SqlBackend().convert(rule)
-
-    refuse_calls_outside_the_row(condition, subject="A rule's detection condition")
 
 
 def test_the_subject_names_what_the_caller_supplied():

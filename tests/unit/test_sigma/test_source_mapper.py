@@ -398,3 +398,21 @@ def test_a_view_naming_no_standard_is_a_sigma_view_when_sigma_is_the_default(def
     found = mapper.get_sources_for_logsource(product="windows")
 
     assert [s.source for s in found] == matched
+
+
+def test_a_source_that_lands_in_the_shared_table_has_no_fields_for_a_rule(fm_registry):
+    source = Source.model_validate(
+        {
+            "source": "cloud-feed",
+            "fetcher": {"source_type": "aws", "topic": "main", "config": {}},
+            "views": [{"standard": "sigma", "taxonomy": "aws"}],
+        }
+    )
+    from dfe_engine.sigma.source_mapper import SigmaSourceMapper
+
+    mapper = SigmaSourceMapper(
+        FakeSourceRegistry([source]), fm_registry, "ecs", column_types=lambda _: {"_json": "JSON"}
+    )
+
+    with pytest.raises(ValueError, match="shared main table"):
+        mapper.get_rule_fields("cloud-feed")

@@ -17,6 +17,7 @@ import asyncio
 import functools
 from collections.abc import Callable
 from datetime import datetime
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -107,9 +108,10 @@ def _posture(request: Request) -> WritePosture:
     )
 
 
-def _get_source_mapper():
+def _get_source_mapper(request: Request):
     """Build a SigmaSourceMapper over the app's source and field-map registries."""
     from dfe_engine.api.deps import _registries
+    from dfe_engine.schema.schema_builder_v2 import source_column_types
     from dfe_engine.sigma.source_mapper import SigmaSourceMapper
 
     source_registry = _registries.get("source")
@@ -119,9 +121,12 @@ def _get_source_mapper():
             "SourceRegistry not configured - required for Sigma mappings",
             code="not_configured",
         )
+    settings = request.app.state.settings
     return SigmaSourceMapper(
         source_registry=source_registry,
         field_map_registry=_registries.get("fieldmap"),
+        default_standard=settings.fieldmap.default_standard,
+        column_types=partial(source_column_types, settings=settings),
     )
 
 
@@ -138,11 +143,12 @@ def _source_not_found(source_name: str) -> ProblemError:
     dependencies=[Depends(require_action(scopes_dict["sigma_read"]))],
 )
 def get_field_mappings(
+    request: Request,
     source_name: str,
     user: CurrentUser,
 ) -> SourceMappingSummary:
     """Get Sigma field mappings for a source."""
-    mapper = _get_source_mapper()
+    mapper = _get_source_mapper(request)
     try:
         mappings = mapper.get_field_mappings(source_name)
     except KeyError, FileNotFoundError, SourceNotFoundError:
@@ -170,6 +176,7 @@ def get_field_mappings(
     dependencies=[Depends(require_action(scopes_dict["sigma_read"]))],
 )
 def find_sources_for_logsource(
+    request: Request,
     query: ListParams,
     user: CurrentUser,
     product: str | None = Query(None, description="Sigma logsource product (e.g. windows, aws)"),
@@ -181,7 +188,7 @@ def find_sources_for_logsource(
     ),
 ) -> Page[LogsourceMatch]:
     """Find sources matching a Sigma logsource selector."""
-    mapper = _get_source_mapper()
+    mapper = _get_source_mapper(request)
     sources = mapper.get_sources_for_logsource(
         product=product or "",
         category=category or "",
@@ -676,7 +683,7 @@ async def deselect_rule(
 #
 # The final pipeline stage. POST /sigma/propagate GENERATES a DFE detection rule
 # per (selected sigma rule x matching source), converting the sigma detection to a
-# ClickHouse WHERE over the source's `{source}_sigma` view (5b), then binds each
+# ClickHouse WHERE over the source's table, then binds each
 # generated rule into a per-source hunt. It is a generator over the EXISTING rule +
 # hunt registries (never a second CRUD). Drift is honoured: a binding derived from
 # a locally-edited/drifted sigma rule - or one hand-edited since generation - is
@@ -772,6 +779,9 @@ class BindingSummary(BaseModel):
     source: str = ""
     source_table: str = ""
     severity: str = "medium"
+    missing_fields: list[str] = Field(
+        default_factory=list, description="Fields the rule tests that the source doesn't have"
+    )
     hunts: list[str] = Field(default_factory=list)
     hand_edited: bool = False
     orphaned: bool = False
@@ -797,7 +807,7 @@ def _propagator(
     return SigmaPropagator(
         catalog=_catalog(request),
         selection=_selection_store(request),
-        source_mapper=_get_source_mapper(),
+        source_mapper=_get_source_mapper(request),
         rule_registry=rules,
         hunt_registry=hunts,
         actor=actor,
@@ -915,7 +925,7 @@ async def propagate(
     """Generate sigma-bound DFE rules + hunts from the current selection.
 
     For each SELECTED sigma rule, converts its detection to a ClickHouse WHERE over
-    the matching source's ``{source}_sigma`` view and stores a DFE rule (with a
+    the matching source's table and stores a DFE rule (with a
     ``sigma_rule_id`` back-reference), then binds it into a per-source hunt. Drifted
     or hand-edited bindings are reported ``skipped_drifted`` unless ``force``.
     Submitted to the task manager. Blocks up to ``wait`` seconds for inline

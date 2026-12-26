@@ -11,13 +11,42 @@ Usage:
     fm_dict = fm.to_yaml_dict()
 """
 
-from typing import Any
+from collections.abc import Mapping
+from typing import Annotated, Any, Self
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from dfe_engine.source.models import STANDARD_NAME_PATTERN, FieldTarget, validate_source_name
 
 DEFAULT_MAP_NAME = "_default"
+
+
+type _Name = Annotated[str, Field(min_length=1, pattern=r"\S")]
+
+
+class Renames(BaseModel):
+    """Sigma field names and the standard's, for the rules of one log source.
+
+    A field with several names is tested under each of them. Whole names are renamed
+    before the starts of names.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    category: str | None = Field(default=None, description="Only rules of this Sigma category")
+    service: str | None = Field(default=None, description="Only rules of this Sigma service")
+    fields: Mapping[_Name, _Name | Annotated[tuple[_Name, ...], Field(min_length=1)]] = Field(
+        default_factory=dict, description="Sigma field -> the standard's field, or several"
+    )
+    prefixes: Mapping[_Name, str] = Field(
+        default_factory=dict, description="Start of a field's name -> what replaces it"
+    )
+
+    @model_validator(mode="after")
+    def _renames_something(self) -> Self:
+        if not self.fields and not self.prefixes:
+            raise ValueError("a step needs fields or prefixes")
+        return self
 
 
 class FieldMap(BaseModel):
@@ -34,6 +63,8 @@ class FieldMap(BaseModel):
         inherits: Reference to base map (e.g. "_default"). Declarative
             -- the resolver does not auto-fetch, caller is responsible.
         mappings: Dict of standard_field -> column name, or a FieldTarget.
+        sigma: How a Sigma rule's fields are renamed to this standard's, by the rule's
+            product. Only the default map of a standard is read for it.
     """
 
     standard: str = Field(..., description="Standard identifier (sigma, ecs, cim, ...)")
@@ -54,6 +85,13 @@ class FieldMap(BaseModel):
         default_factory=dict,
         description="standard_field -> column name, or {column, json_path, type}",
     )
+    sigma: dict[str, list[str | Renames]] = Field(
+        default_factory=dict,
+        description=(
+            "Sigma product ('*' for the rest) -> the steps that rename a rule's fields to this "
+            "standard's, each a mapping an installed pySigma package holds or the renames"
+        ),
+    )
 
     @field_validator("standard")
     @classmethod
@@ -70,6 +108,12 @@ class FieldMap(BaseModel):
         if v is None:
             return None
         return validate_source_name(v.lower())
+
+    @model_validator(mode="after")
+    def _only_a_default_renames_rules(self) -> Self:
+        if self.sigma and self.source is not None:
+            raise ValueError("only a standard's default map takes sigma")
+        return self
 
     @property
     def is_default(self) -> bool:

@@ -302,16 +302,16 @@ def list_promoted_json_fields(
 
 
 def json_subcolumn(path: str) -> str:
-    """SQL accessor for a discovered JSON path, e.g. ``assumeNotNull(_json).`user.email```.
+    """SQL accessor for a discovered JSON path, e.g. ``_json.`user.email```.
 
     The whole dotted path is one backtick-quoted identifier (that is how
-    JSONDynamicPathsWithTypes reports nested paths). ``assumeNotNull`` unwraps the
-    ``Nullable(JSON)`` column (a no-op on a non-nullable column) so subcolumn
-    access type-checks. Rejects backticks to keep the identifier injection-safe.
+    JSONDynamicPathsWithTypes reports nested paths). Any function around ``_json``
+    makes ClickHouse read the whole column, so the path is read directly. Rejects
+    backticks to keep the identifier injection-safe.
     """
     if "`" in path:
         raise JsonPromotionError(f"Illegal JSON path: {path!r}")
-    return f"assumeNotNull({JSON_COLUMN}).{quote_identifier(path)}"
+    return f"{JSON_COLUMN}.{quote_identifier(path)}"
 
 
 def _match_accessor(match_field: str) -> tuple[str, bool]:
@@ -420,7 +420,12 @@ def _test_condition(
     op = match_operator or "equals"
 
     if op == "exists":
-        return f"isNotNull({sub}) AND notEmpty(toString({sub}))", {}
+        held = f"isNotNull({sub}) AND notEmpty(toString({sub}))"
+        if not in_json:
+            return held, {}
+        # A path that holds an object has no value of its own, only paths below it.
+        below = sub.replace(".", ".^", 1)
+        return f"({held}) OR ifNull(toString({below}), '{{}}') != '{{}}'", {}
 
     if not match_value:
         return "", {}
@@ -624,7 +629,7 @@ def _fetch_samples(
     sub = json_subcolumn(path)
     where = f"{sub} IS NOT NULL"
     if match_sql:
-        where += f" AND {match_sql}"
+        where += f" AND ({match_sql})"
     sql = (
         f"SELECT DISTINCT toString({sub}) AS value FROM {table} "  # noqa: S608 - table quoted by qualified_table, path refuses backticks, values bound
         f"WHERE {where} ORDER BY rand() LIMIT {{n:UInt32}}"

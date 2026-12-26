@@ -353,10 +353,7 @@ class TestDiscoverJsonPaths:
         # Rows restricted to this source via its match rule.
         sql, params = ch.calls[0]
         assert f"FROM `{db}`.`{landing}`" in sql
-        assert (
-            "WHERE toString(assumeNotNull(_json).`tags.collector.type`) = {match_value:String}"
-            in sql
-        )
+        assert "WHERE toString(_json.`tags.collector.type`) = {match_value:String}" in sql
         assert params["match_value"] == NOMETA_SOURCE
 
     def test_the_app_s_database_and_the_manifest_s_landing_table_are_queried(
@@ -475,10 +472,7 @@ class TestSampleRows:
         assert body["promoted"] == []
         sql, params = ch.calls[0]
         assert f"FROM `{db}`.`{landing}`" in sql
-        assert (
-            "WHERE toString(assumeNotNull(_json).`tags.collector.type`) = {match_value:String}"
-            in sql
-        )
+        assert "WHERE toString(_json.`tags.collector.type`) = {match_value:String}" in sql
         assert params["match_value"] == NOMETA_SOURCE
 
     def test_sample_rows_lists_promoted_meta_schema_fields(self, app, client, admin_headers):

@@ -13,7 +13,7 @@ import pytest
 from sigma.rule import SigmaRule
 
 from tests.support.clickhouse_local import clickhouse_local
-from tests.support.sigma_proof import Case, cases, score
+from tests.support.sigma_proof import Case, cases, one_query_each, score
 
 RULE: dict[str, Any] = {
     "title": "RunDLL32 spawning Explorer",
@@ -54,7 +54,7 @@ def scored(tmp_path_factory):
     made = _made(RULE["detection"])
     scores = score(
         [made] * len(conditions),
-        list(conditions.values()),
+        one_query_each(list(conditions.values())),
         clickhouse_local(),
         tmp_path_factory.mktemp("proof") / "store",
     )
@@ -85,6 +85,25 @@ def test_a_known_mistake_is_caught(scored, condition, found, kind):
 )
 def test_a_rule_with_no_result_is_named(scored, condition, error):
     assert scored[condition].error == error
+
+
+@pytest.mark.parametrize(
+    ("number", "found"),
+    [
+        pytest.param("_rule + 1", set(), id="right"),
+        pytest.param("arrayJoin([_rule + 1, _rule + 1])", {"false"}, id="twice"),
+        pytest.param("2 - _rule", {"missed"}, id="another_rule"),
+        pytest.param("_rule + 2", {"error"}, id="no_such_rule"),
+    ],
+)
+def test_a_batch_that_miscounts_is_caught(tmp_path, number, found):
+    made = _made(RULE["detection"])
+    batch = f"SELECT {number} AS rule, _rule, _case FROM events WHERE {RIGHT}"
+
+    scores = score([made] * 2, [([0, 1], batch)], clickhouse_local(), tmp_path / "store")
+
+    for each in scores:
+        assert {name for name in ("missed", "false", "error") if getattr(each, name)} == found
 
 
 @pytest.mark.parametrize(

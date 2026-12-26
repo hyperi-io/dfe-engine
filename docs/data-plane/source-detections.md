@@ -251,9 +251,9 @@ SELECT
 FROM {db}.{source}
 ```
 
-The rules query the view, the base schema stays ClickHouse-native, and the
-mapping is per-source because different sources map differently. A view costs
-no storage.
+The base schema stays ClickHouse-native, and the mapping is per-source because
+different sources map differently. A view costs no storage. People query it.
+Converted rules read the table, by the source's own mappings first ([sigma.md](sigma.md#which-field-a-rule-reads)).
 
 ```yaml
 # In the source definition (a views entry with standard: sigma)
@@ -265,7 +265,6 @@ views:
       ParentCommandLine: parent_cmd
 ```
 
-The view deploys whether Sigma is on or off. Converting a Sigma rule is a beta behind `sigma.enabled`, default `false`, tracked in <https://github.com/hyperi-io/dfe-engine/issues/887>. A converted Sigma rule becomes a DFE rule tied to the source, querying the
-`{source}_sigma` view. The provider pipeline that keeps the rule catalogue
+The view deploys whether Sigma is on or off. Converting a Sigma rule is a beta behind `sigma.enabled`, default `false`, tracked in <https://github.com/hyperi-io/dfe-engine/issues/887>. A converted Sigma rule becomes a DFE rule tied to the source, querying its table. The provider pipeline that keeps the rule catalogue
 current is [sigma.md](sigma.md). The mapping layer itself is
 [field-mapping.md](field-mapping.md).
