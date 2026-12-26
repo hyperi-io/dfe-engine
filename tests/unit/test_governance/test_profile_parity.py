@@ -18,7 +18,7 @@ from dfe_schemas.manifest import load_manifest
 from dfe_schemas.render import Renderer
 
 from dfe_engine.governance.ch.bootstrap import service_roles_for
-from dfe_engine.governance.ch.models import DEFAULT_TIERS
+from dfe_engine.governance.ch.models import default_tiers
 from dfe_engine.governance.ch.render import render_service_role, render_tier
 from dfe_engine.settings import DFESettings
 
@@ -42,7 +42,7 @@ def _schema_phase_profiles() -> dict[str, str]:
 
 
 def _reconciler_profiles() -> dict[str, str]:
-    profiles = {t.name: _profile_statement(render_tier(t)) for t in DEFAULT_TIERS if t.settings}
+    profiles = {t.name: _profile_statement(render_tier(t)) for t in default_tiers() if t.settings}
     for role in service_roles_for(DFESettings(env="dev")):
         if role.settings:
             profiles[role.name] = _profile_statement(render_service_role(role))

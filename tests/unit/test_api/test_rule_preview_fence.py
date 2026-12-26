@@ -18,7 +18,7 @@ import pytest
 from common.hunt_files import plant_hunt
 
 from dfe_engine.api.deps import get_hunt_config_registry
-from dfe_engine.governance.ch.models import HUNT_RULE_ROLE
+from dfe_engine.governance.ch.models import hunt_rule_role
 from dfe_engine.hunts.rule_creation_service import RuleCreationService
 from tests.support.held_callers import caller_in_group, define_role
 
@@ -210,7 +210,7 @@ class TestAHeldCallersRuleRunsAsTheHuntDoes:
         assert resp.is_success, resp.text
         assert engine.sent == []
         assert [sql for sql, _settings in runner.sent if "PLAN SELECT _org_id" in sql]
-        assert {settings.get("role") for _sql, settings in runner.sent} == {HUNT_RULE_ROLE}
+        assert {settings.get("role") for _sql, settings in runner.sent} == {hunt_rule_role()}
 
     def test_a_reader_across_orgs_is_planned_as_the_engine(self, client, admin_headers, clients):
         engine, runner = clients

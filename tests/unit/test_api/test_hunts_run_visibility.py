@@ -146,7 +146,7 @@ class _CoordinationClient:
     """A ClickHouse client whose run-status row says whether the hunt is auto-disabled."""
 
     def __init__(self, hunt_id: str, disabled_at: int | None, reason: str = "") -> None:
-        self._row = [hunt_id, 0, 0, 3, 1, 0, 0, 0, disabled_at, reason]
+        self._row = [hunt_id, 0, 0, 3, 1, 0, 0, 0, disabled_at, reason, ""]
         self.inserts: list[tuple] = []
 
     def query(self, sql: str, parameters: dict | None = None):

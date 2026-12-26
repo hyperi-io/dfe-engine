@@ -63,6 +63,9 @@ ENGINE_NEEDS_REBUILD = "needs a table rebuild; applies to new tables only"
 # An outcome's reason reaches API callers, so ClickHouse's own text stays in the log.
 CLICKHOUSE_REFUSED = "ClickHouse could not be read or refused the change; the engine log has why"
 
+# About 2,700 years, so no table's own retention can equal it.
+_PROBE_TTL_DAYS = 1_000_003
+
 # What one source's table can refuse: the build, its types, its DDL or the server.
 _TABLE_ERRORS = (
     SchemaApplyError,
@@ -98,19 +101,17 @@ def _no_step() -> None:
 def default_followers(settings: Any) -> frozenset[str]:
     """Manifest ids of the core tables whose TTL is the deployment default.
 
-    Rendered twice, without a server: a follower carries a TTL only when a default
-    is given, while a table that declares its own renders it either way.
+    Rendered without a server, under a default no table declares for itself, so a table
+    that carries it took it from the default.
     """
-    probe = build_plan(settings=with_default_ttl_days(settings, 1))
-    unset = build_plan(settings=with_default_ttl_days(settings, 0))
-    no_own_ttl = {obj.id for obj in unset.tables() if obj.kind == "table" and not _ttl(obj)}
-    return frozenset(obj.id for obj in probe.tables() if obj.id in no_own_ttl and _ttl(obj))
-
-
-def _ttl(rendered: Any) -> bool:
-    """Whether a rendered table declares a TTL of whole days."""
-    ttl = read_table(rendered.statements[0]).ttl
-    return ttl is not None and ttl.days is not None
+    probe = build_plan(settings=with_default_ttl_days(settings, _PROBE_TTL_DAYS))
+    return frozenset(
+        obj.id
+        for obj in probe.tables()
+        if obj.kind == "table"
+        and (ttl := read_table(obj.statements[0]).ttl) is not None
+        and ttl.days == _PROBE_TTL_DAYS
+    )
 
 
 def reconcile_core_ttls(

@@ -35,11 +35,12 @@ from dfe_engine.api.deps import (
     live_role_config,
     require_action,
 )
-from dfe_engine.api.errors import backend_failure
+from dfe_engine.api.errors import ErrorCode, backend_failure
 from dfe_engine.api.review import apply_review_headers
 from dfe_engine.api.v1.backing_services import SCALE_DOWN_REFUSAL, guard_action_change
 from dfe_engine.api.v1.gitops import may_read_resource
 from dfe_engine.api.v1.helm import has_override
+from dfe_engine.api.v1.hunts import hunt_targets
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.appmgmt import contract
 from dfe_engine.auth import AuthContext, AuthorizationError
@@ -60,7 +61,8 @@ from dfe_engine.governance import (
     ProtectedPolicy,
     ProtectedVarError,
 )
-from dfe_engine.governance.actions import Told
+from dfe_engine.governance.actions import HUNT_CLASS, Told
+from dfe_engine.hunts.rule_creation_service import service_from_settings
 from dfe_engine.source.flow import stage_instance_ceiling
 
 router = APIRouter(prefix="/governance", tags=["Governed Ops: Actions"], dependencies=[WRITE_TURN])
@@ -150,6 +152,34 @@ def _shown_diff(diff: list[dict[str, Any]], unreadable: list[str]) -> list[dict[
     return [entry for entry in diff if f"{entry['cls']}/{entry['name']}" not in unreadable]
 
 
+def _new_hunt_targets(request: Request, name: str, document: dict) -> list[tuple[str, str]]:
+    """The results tables hunt ``name`` writes to once it is ``document`` and doesn't yet.
+
+    A disabled hunt writes to none, so switching one on makes each of its tables new.
+    """
+    gc = _gitcrud(request)
+    rules_dir = _actions(request).rules_dir
+
+    def written(hunt: dict) -> dict[tuple[str, str], None]:
+        if hunt.get("enabled", True) is False:
+            return {}
+        return hunt_targets(hunt, request.app.state.settings, rules_dir)
+
+    try:
+        held = written(gc.get(HUNT_CLASS, name))
+    except ResourceNotFoundError:
+        held = {}
+    return [target for target in written(document) if target not in held]
+
+
+def _target_refusal(request: Request, cls: str, name: str, document: dict) -> str | None:
+    """Why the runner can't write to a results table ``document`` moves a hunt to, or None."""
+    if cls != HUNT_CLASS:
+        return None
+    service = service_from_settings(request.app.state.settings)
+    return service.targets_error(_new_hunt_targets(request, name, document))
+
+
 def _route_admin_write(
     request: Request, *, resource: str, actor: str, title: str, body: str, write
 ) -> WriteOutcome:
@@ -230,8 +260,10 @@ def invoke_action(
     409 ``managed_by_provider`` for a read-only value of a service DFE does not run,
     then 400 ``scale_down_refused`` where it lowers or un-declares a node or broker
     count.
+    A hunt moved to a results table the runner can't write to is 422 ``invalid_target``.
     ``diff`` holds the changes to what the caller may read, and ``not_shown`` names the
-    rest. A refusal there gives no reason.
+    rest. A refusal there gives no reason that depends on what is stored, and is 403
+    ``action_forbidden`` where its own code would give one.
     Direct commit in dev/solo. A production+team invoke is routed to a review PR (or
     409 ``review_required`` when no forge is configured).
     """
@@ -251,19 +283,26 @@ def invoke_action(
     override = has_override(request, user)
     unreadable = _unreadable(request, user, action)
 
+    def told(cls: str, resource: str, reason: str) -> str:
+        return _UNREAD_REFUSAL if f"{cls}/{resource}" in unreadable else reason
+
     # Validate + build the diff via a dry run first: this surfaces protected-var /
     # forbidden / policy / param violations BEFORE any review-vs-direct routing,
     # so a bad invoke never opens a PR (and 4xx keeps precedence over 409).
     try:
         preview = store.invoke(
-            name, user.user_id, params=params, policy=policy, dry_run=True, override=override
+            name,
+            user.user_id,
+            params=params,
+            policy=policy,
+            dry_run=True,
+            override=override,
+            told=told,
         )
     except InvalidParamsError as exc:
         raise ProblemError(422, str(exc), code="invalid_params") from exc
     except InvalidDocumentError as exc:
-        target = str(exc).partition(":")[0]
-        told = f"{target}: {_UNREAD_REFUSAL}" if target in unreadable else str(exc)
-        raise ProblemError(422, told, code="invalid_document") from exc
+        raise ProblemError(422, str(exc), code="invalid_document") from exc
     except ProtectedVarError as exc:
         raise ProblemError(403, str(exc), code="protected_var") from exc
     except ActionForbiddenError as exc:
@@ -288,14 +327,29 @@ def invoke_action(
             if target not in unreadable or exc.problem.code != SCALE_DOWN_REFUSAL:
                 raise
             raise ProblemError(
-                400, f"{target}:{change.path}: {_UNREAD_REFUSAL}", code=SCALE_DOWN_REFUSAL
+                403, f"{target}:{change.path}: {_UNREAD_REFUSAL}", code="action_forbidden"
             ) from exc
+
+    for (cls, resource), document in preview.documents.items():
+        refusal = _target_refusal(request, cls, resource, document)
+        if refusal is None:
+            continue
+        target = f"{cls}/{resource}"
+        if target in unreadable:
+            raise ProblemError(403, f"{target}: {_UNREAD_REFUSAL}", code="action_forbidden")
+        raise ProblemError(422, f"{target}: {refusal}", code=ErrorCode.INVALID_TARGET)
 
     diff = _shown_diff(preview.diff, unreadable)
     if dry_run:
         return InvokeResponse(
             dry_run=True, changed=False, commit_sha=None, diff=diff, not_shown=unreadable
         )
+
+    for (cls, resource), document in preview.documents.items():
+        if cls == HUNT_CLASS:
+            service_from_settings(settings).fence_targets(
+                _new_hunt_targets(request, resource, document)
+            )
 
     def _write(branch: str):
         return store.invoke(
@@ -306,6 +360,7 @@ def invoke_action(
             dry_run=False,
             override=override,
             branch=branch,
+            told=told,
         )
 
     try:
@@ -390,10 +445,13 @@ def _told(
     return _UNREAD_REFUSAL if is_action_allowed(request, user, writes) else None
 
 
-def _overlay_refusal(
+def _change_refusal(
     request: Request, told: Told, cls: str, name: str, path: str, document: dict
 ) -> str | None:
-    """The message invoke refuses this change with under the infra overlay guards, or None."""
+    """The message invoke refuses this change with under the overlay guards or the results table check, or None."""
+    refusal = _target_refusal(request, cls, name, document)
+    if refusal is not None:
+        return told(cls, name, refusal)
     try:
         guard_action_change(request, cls, name, path, document)
     except ProblemError as exc:
@@ -414,9 +472,10 @@ def validate_action(body: ActionDef, user: CurrentUser, request: Request) -> Val
     Nothing is committed - this is the authoring hand-hold, run before the
     define endpoint so a wizard can show the full diff and every problem in
     one round trip. That includes each class the caller lacks write on, and each change invoke would refuse under the
-    infra overlay guards (``managed_by_provider``, ``scale_down_refused``), on
-    every enum map branch, reported by its message. ``diff`` holds the changes to what
-    the caller may read, and ``not_shown`` names the rest.
+    infra overlay guards (``managed_by_provider``, ``scale_down_refused``) or for a
+    hunt's results table (``invalid_target``), on every enum map branch, reported by its
+    message. ``diff`` holds the changes to what the caller may read, and ``not_shown``
+    names the rest.
     """
     _check_name(body.name)
     policy = getattr(request.app.state, "policy_store", None)
@@ -427,7 +486,7 @@ def validate_action(body: ActionDef, user: CurrentUser, request: Request) -> Val
         body,
         policy=policy,
         override=override,
-        guard=functools.partial(_overlay_refusal, request, told),
+        guard=functools.partial(_change_refusal, request, told),
         told=told,
     )
     errors += _class_write_refusals(request, user, body)

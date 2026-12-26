@@ -93,9 +93,9 @@ A rule stored before sources were registered is read as the registered source it
 
 `GET /api/v1/hunts?rule=<name>` lists the hunts with exactly that name in `rules`.
 
-A hunt can only name a stored rule: `POST /api/v1/hunts` answers 422 `unknown_rule` for one that is not, and so does a `PUT` that adds one. Under review-required writes a rule is stored once its review merges, so a hunt naming it gets 422 until then. A hunt whose rule file is deleted afterwards stays editable, and its list row and detail carry `missing_rules` and an `error` saying the runner cannot fire it.
+A hunt can only name a stored rule: `POST /api/v1/hunts` answers 422 `unknown_rule` for one that is not, and so does a `PUT` that adds one. Under review-required writes a rule is stored once its review merges, so a hunt naming it gets 422 until then. A hunt whose rule file is deleted afterwards stays editable, and its list row and detail carry `missing_rules` and an `error` saying the runner cannot fire it. A hunt whose newest fire failed carries that fire's `error`, which names each rule the runner refused, until a fire completes.
 
-A hunt write also runs each stored rule through the query check a rule save runs (422 `invalid_sql`, naming the rule), and reads the results table's columns from `system.columns` against the columns the runner inserts (422 `invalid_target`).
+A hunt write also runs each stored rule through the query check a rule save runs (422 `invalid_sql`, naming the rule), and reads the results table's columns from `system.columns` against the columns the runner inserts (422 `invalid_target`). The results table must be a MergeTree table or a materialized view. A Sigma propagate that binds hunts, and an action that moves a hunt to another results table, get the same results table check, for each stored Sigma hunt the propagate binds rules into as well.
 
 ## Hunts
 

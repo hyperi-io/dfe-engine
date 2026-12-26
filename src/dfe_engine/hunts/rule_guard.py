@@ -46,7 +46,7 @@ from ..clickhouse.function_guard import (
     takes_settings,
 )
 from ..clickhouse.quoting import quote_identifier
-from ..clickhouse.role_catalogue import TENANT_SETTING
+from ..clickhouse.role_catalogue import tenant_setting
 from ..settings import LOOKUP_DATABASE_PATTERN, DetectionGuardSettings
 from .hunt_output import (
     ORG_ID_COLUMN,
@@ -475,8 +475,9 @@ def refuse_condition_escape(
             return f"{subject} may not hold {placeholder}, which the hunt fills in: take it out"
     if takes_settings(text, tokens):
         return f"{subject} may not use SETTINGS: the hunt sends its own settings"
-    if any(token.text.lower() == TENANT_SETTING.lower() for token in tokens):
-        return f"{subject} may not use {TENANT_SETTING}: the hunt sends its own settings"
+    setting = tenant_setting()
+    if any(token.text.lower() == setting.lower() for token in tokens):
+        return f"{subject} may not use {setting}: the hunt sends its own settings"
     lookups = tuple(lookup_databases)
     for index, token in enumerate(tokens):
         if token.token_type is TokenType.SELECT:

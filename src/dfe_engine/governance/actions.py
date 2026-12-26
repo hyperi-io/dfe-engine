@@ -187,7 +187,7 @@ def _apply(doc: dict, path: str, value: Any) -> None:
         del_path(doc, ".".join(parents[:depth]))
 
 
-def _hunt_as_written(doc: dict) -> dict:
+def hunt_as_written(doc: dict) -> dict:
     """A hunt document with each bare rule name as the mapping the hunts API writes."""
     rules = doc.get("rules")
     if not isinstance(rules, list):
@@ -455,7 +455,9 @@ class ActionStore:
         collect=False is the invoke path: the first violation raises, keeping the
         action atomic. collect=True is the validate path: every violation is
         reported in one pass so an author fixes the lot in one round trip.
-        ``told`` words each reason taken from a stored document for the report.
+        ``told`` words each reason taken from a stored document for the caller. On the
+        invoke path a commit-policy, credential or creation reason it rewords raises
+        :class:`ActionForbiddenError`, because the error's own type gives the reason.
         ``resolved`` carries the checked param values. Substitution happens
         BEFORE commit-policy validation so the resolved literal is what gets
         validated.
@@ -474,6 +476,15 @@ class ActionStore:
         stored: dict[tuple[str, str], dict] = {}
         diff: list[dict[str, Any]] = []
         errors: list[str] = []
+
+        def refuse(exc: Exception, key: tuple[str, str], where: str) -> None:
+            reason = told(*key, str(exc))
+            if collect:
+                _report(errors, where, reason)
+            elif reason == str(exc):
+                raise exc
+            else:
+                raise ActionForbiddenError(f"{where}: {reason}")
 
         for ch in action.changes:
             value = _substitute(ch.value, resolved or {})
@@ -521,9 +532,8 @@ class ActionStore:
                         continue
                     refusal = self._creation_refusal(ch.cls, ch.name)
                     if refusal is not None:
-                        if not collect:
-                            raise ActionForbiddenError(refusal) from None
-                        _report(errors, f"{ch.cls}/{ch.name}:{ch.path}", told(*key, refusal))
+                        refused = ActionForbiddenError(refusal)
+                        refuse(refused, key, f"{ch.cls}/{ch.name}:{ch.path}")
                         continue
                     docs[key] = self._new_document(ch.cls, ch.name)
                 stored[key] = copy.deepcopy(docs[key])
@@ -533,9 +543,7 @@ class ActionStore:
                 if not is_unset(value):
                     value = contract.restore_masked_at(doc, ch.path, value)
             except contract.MaskedValueError as exc:
-                if not collect:
-                    raise
-                _report(errors, f"{ch.cls}/{ch.name}:{ch.path}", told(*key, str(exc)))
+                refuse(exc, key, f"{ch.cls}/{ch.name}:{ch.path}")
                 continue
             # The diff is returned to the caller, so a credential in it is masked.
             diff.append(
@@ -553,14 +561,13 @@ class ActionStore:
                 stored[(cls, name)], doc, keda_by_default=keda_by_default(cls, name)
             )
             for violation in added:
-                if not collect:
-                    raise violation
-                _report(errors, f"{cls}/{name}", told(cls, name, str(violation)))
+                refuse(violation, (cls, name), f"{cls}/{name}")
             refusal = self._document_refusal(cls, name, doc)
             if refusal is not None:
+                reason = told(cls, name, refusal)
                 if not collect:
-                    raise InvalidDocumentError(f"{cls}/{name}: {refusal}")
-                _report(errors, f"{cls}/{name}", told(cls, name, refusal))
+                    raise InvalidDocumentError(f"{cls}/{name}: {reason}")
+                _report(errors, f"{cls}/{name}", reason)
         return docs, diff, errors
 
     def _document_refusal(self, cls: str, name: str, doc: dict) -> str | None:
@@ -577,7 +584,7 @@ class ActionStore:
             if cls == HUNT_CLASS:
                 checkpoint = doc.get("checkpoint_timestamp_field") or TIMESTAMP_FIELD
                 HuntValidator.validate_hunt_configuration(
-                    _hunt_as_written(doc), self._rules_dir(), checkpoint
+                    hunt_as_written(doc), self.rules_dir, checkpoint
                 )
             elif cls == RULE_CLASS:
                 HuntValidator.validate_rule_source(doc, "the rule")
@@ -594,7 +601,8 @@ class ActionStore:
             return f"it is not a {cls} document the hunts API writes ({type(exc).__name__}: {exc})"
         return None
 
-    def _rules_dir(self) -> Path:
+    @property
+    def rules_dir(self) -> Path:
         """The deploy-repo directory the hunt runner reads rule files from."""
         return self._crud.repo_path / self._crud.resource_class(RULE_CLASS).directory
 
@@ -687,17 +695,24 @@ class ActionStore:
         dry_run: bool = False,
         override: bool = False,
         branch: str = "",
+        told: Told = _whole_reason,
     ) -> InvokeResult:
         """Apply all of an action's changes atomically (or preview with dry_run).
 
         ``params`` are checked against the action's declared constraints
         (InvalidParamsError on violation) and substituted into change values
-        before any validation or write.
+        before any validation or write. ``told`` words a reason taken from a stored
+        document for the caller.
         """
         action = self.get(name)
         resolved = resolve_params(action, params)
         docs, diff, _ = self._walk(
-            action, policy=policy, override=override, collect=False, resolved=resolved
+            action,
+            policy=policy,
+            override=override,
+            collect=False,
+            resolved=resolved,
+            told=told,
         )
 
         if dry_run:

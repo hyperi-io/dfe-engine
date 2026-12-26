@@ -10,7 +10,7 @@ from dfe_engine.governance.ch.bootstrap import (
     service_user_password,
     tenant_isolation_enabled,
 )
-from dfe_engine.governance.ch.models import DEFAULT_SERVICE_ROLES
+from dfe_engine.governance.ch.models import default_service_roles
 from dfe_engine.secrets import build_secrets
 from dfe_engine.settings import SecretsSettings, provided_service_password
 
@@ -22,7 +22,7 @@ def _password_env(role: str) -> str:
 @pytest.fixture(autouse=True)
 def _clear_env(monkeypatch):
     monkeypatch.delenv(TENANT_ISOLATION_ENV, raising=False)
-    for role in DEFAULT_SERVICE_ROLES:
+    for role in default_service_roles():
         monkeypatch.delenv(_password_env(role.name), raising=False)
 
 

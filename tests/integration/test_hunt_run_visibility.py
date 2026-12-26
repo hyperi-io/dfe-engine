@@ -260,3 +260,28 @@ def test_a_skipped_rule_says_why_on_its_hunts_fires(
     assert "rule by_org did not run: " in shown.error
     assert "may not name _org_id" in shown.error
     assert coord.get_watermark(hunt) == (fire if sibling else None)
+
+
+def test_a_hunt_the_runner_refuses_says_so_until_a_fire_completes(
+    ch_client, dfe_db, tmp_path, hunt_client
+):
+    hunt = f"refused_{uuid.uuid4().hex[:8]}"
+    rules, hunts = tmp_path / "rules", tmp_path / "hunts"
+    write_rule(rules, "aliased", "_json.kind = 'seen' AS kept_private")
+    write_hunt(hunts, hunt, "aliased", dfe_db)
+    coord = _coord(ch_client, dfe_db)
+    fire = current_fire(hunt, 60, int(time.time()))
+
+    def tick(at: int) -> str:
+        worker = HuntWorker(hunt_client, coord)
+        HuntRunner(coord, worker, load_specs(hunts, rules_dir=rules), cap=4).tick(at)
+        return read_run_status(ch_client, dfe_db, [hunt], now=at)[hunt].error
+
+    refused = tick(fire + 1)
+
+    assert "refused rule aliased" in refused
+    assert "kept_private" not in refused
+
+    write_rule(rules, "aliased", "_json.kind = 'seen'")
+
+    assert tick(fire + 61) == ""

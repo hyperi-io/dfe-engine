@@ -256,9 +256,7 @@ sit over the Sigma field maps, and each field reads a column or a path inside
 `_json`. The deploy creates `{source}_sigma`, as for any naming standard, and
 [field-mapping.md](field-mapping.md) has the rules.
 
-dfe-schemas ships a default Sigma map, from the pySigma ECS pipelines. A field
-whose ECS column depends on the rule's logsource (`CommandLine`, `User`) has no
-default there, so a source maps it.
+dfe-schemas ships a default Sigma map, `registries/field-maps/sigma/_default.yaml`. It maps the Sigma names of Windows, macOS, Zeek and Kubernetes events to ECS columns, from the pySigma ECS pipelines. A field with an ECS column that depends on the rule's logsource (`CommandLine`, `User`, `OriginalFileName`) has no default there, so a source maps it.
 
 ## API + RBAC
 

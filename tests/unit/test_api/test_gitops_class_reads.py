@@ -194,6 +194,9 @@ def dialled(deploy):
     hunt |= {"global_source_table_name": "dfe.main", "global_target_table_name": "dfe.detection"}
     deploy.put("hunts", "beacon", hunt, actor="a")
     deploy.put("infravars", "kafka", {"kafka": {"replicas": 5}}, actor="a")
+    kafka = {"brokers": "stored:9092", "sasl": {"password": "stored-pw"}}
+    receiver = {"keda": {"enabled": True}, "config": {"kafka": kafka}}
+    deploy.put("helmvars", "receiver-default", receiver, actor="a")
     source = deploy.get("sources", "other-fetch")
     deploy.put("sources", "other-fetch", source | {"description": "other text"}, actor="a")
     return deploy
@@ -252,20 +255,42 @@ def test_an_action_diff_shows_what_the_caller_may_read(
 _REFUSED = {
     "scale_down_refused": ({("infravars", "kafka", "kafka.replicas"): 3}, "5 -> 3"),
     "invalid_document": ({("rules", "aliased", "description"): "new text"}, "stored_alias"),
+    "policy_violation": ({("helmvars", "receiver-default", "replicaCount"): 3}, "KEDA"),
+    "credential_reentry_required": (
+        {("helmvars", "receiver-default", "config.kafka.brokers"): "new:9092"},
+        "credential",
+    ),
+    "action_forbidden": (
+        {("helmvars", "dfe-fetcher-acme-values", "keda.maxReplicas"): 3},
+        "does not exist",
+    ),
+    "invalid_target": ({("hunts", "beacon", "enabled"): True}, "dfe.gone"),
 }
+_HIDDEN_CODES = dict.fromkeys(
+    (
+        "credential_reentry_required",
+        "invalid_target",
+        "policy_violation",
+        "scale_down_refused",
+    ),
+    "action_forbidden",
+)
+"""The refusals whose own code would give the reason, and the code a caller kept from it reads."""
 
 
 @pytest.mark.parametrize("route", ["validate", "invoke"])
 @pytest.mark.parametrize("code", list(_REFUSED))
 @pytest.mark.parametrize("reads", [True, False], ids=["reader", "no-reads"])
 def test_an_action_refusal_quotes_only_what_the_caller_may_read(
-    dialled, caller, route, code, reads
+    dialled, caller, results_tables, route, code, reads
 ):
+    paused = {"enabled": False, "global_target_table_name": "dfe.gone"}
+    dialled.put("hunts", "beacon", dialled.get("hunts", "beacon") | paused, actor="a")
     changes, quoted = _REFUSED[code]
     ((cls, name, path),) = changes
     action = _dial(changes)
     dialled.put("actions", "dial", action, actor="a")
-    grants = ["helmvars:read", "rule:read"] if reads else []
+    grants = ["helmvars:read", "hunt:read", "rule:read"] if reads else []
     author = caller([*_AUTHOR, "action:invoke:dial", *grants], scoped=False)
 
     if route == "validate":
@@ -274,12 +299,16 @@ def test_an_action_refusal_quotes_only_what_the_caller_may_read(
         (told,) = resp.json()["errors"]
     else:
         resp = author.post(f"{_ACTIONS}/actions/dial/invoke")
-        assert resp.json()["code"] == code
+        assert resp.json()["code"] == (code if reads else _HIDDEN_CODES.get(code, code))
+        if resp.json()["code"] == "action_forbidden":
+            assert resp.status_code == 403
         told = resp.json()["detail"]
 
     assert (quoted in told) is reads, told
     if not reads:
-        where = f"{cls}/{name}" + (f":{path}" if cls == "infravars" else "")
+        whole = code in ("invalid_document", "policy_violation")
+        whole |= (code, route) == ("invalid_target", "invoke")
+        where = f"{cls}/{name}" + ("" if whole else f":{path}")
         assert told == f"{where}: refused, and the reason is not shown because you may not read it"
 
 

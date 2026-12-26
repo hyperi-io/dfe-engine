@@ -13,15 +13,13 @@ here answers the column read and the plan, and nothing else.
 """
 
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from common.hunt_files import store_rule_file
 from scalo.api import ProblemError
 
 from dfe_engine.api.v1.hunts import _check_hunt_will_run
-from dfe_engine.hunts.hunt_output import HuntResultSchema
-from dfe_engine.hunts.rule_creation_service import RuleCreationService
+from tests.support.results_tables import INSERT_COLUMNS, ResultsTables
 
 pytestmark = pytest.mark.usefixtures("customer_orgs", "certutil_rule")
 
@@ -33,46 +31,15 @@ _HUNT = {
     "rules": ["certutil"],
     "global_source_table_name": "dfe.main",
 }
-_INSERT_COLUMNS = HuntResultSchema().insert_columns()
 _UNKNOWN_COLUMN = Exception(
     "Code: 47. DB::Exception: Unknown expression identifier `nope` in scope "
     "SELECT 1 FROM dfe.main WHERE nope = 1. (UNKNOWN_IDENTIFIER)"
 )
 
 
-class _ClickHouse:
-    """Reports the columns each table holds, and plans every rule unless told to refuse one."""
-
-    def __init__(self) -> None:
-        self.tables: dict[tuple[str, str], list[str]] = {("dfe", "detection"): _INSERT_COLUMNS}
-        self.plan_error: Exception | None = None
-        self.plan_refused_table: str | None = None
-        self.unreadable = False
-
-    def command(self, cmd: str, *_args, **_kwargs) -> str:
-        """Answer EXPLAIN PLAN, refusing it when ``plan_error`` is set.
-
-        With ``plan_refused_table`` set, only a plan of that table is refused.
-        """
-        refused = self.plan_refused_table is None or self.plan_refused_table in cmd
-        if cmd.startswith("EXPLAIN PLAN") and self.plan_error is not None and refused:
-            raise self.plan_error
-        return ""
-
-    def query(self, _sql: str, parameters: dict | None = None, **_kwargs) -> SimpleNamespace:
-        """Answer the ``system.columns`` read for the table the parameters name."""
-        if self.unreadable:
-            raise ConnectionError("clickhouse is down")
-        named = parameters or {}
-        columns = self.tables.get((named["db"], named["tbl"]), [])
-        return SimpleNamespace(result_rows=[(name, "String") for name in columns])
-
-
 @pytest.fixture
-def clickhouse(monkeypatch) -> _ClickHouse:
-    stub = _ClickHouse()
-    monkeypatch.setattr(RuleCreationService, "_query_client", lambda _self: stub)
-    return stub
+def clickhouse(results_tables) -> ResultsTables:
+    return results_tables
 
 
 def _hunt(**changes) -> dict:
@@ -88,8 +55,8 @@ class TestTheResultsTableTakesWhatTheRunnerInserts:
         ("tables", "fragment"),
         [
             pytest.param(
-                {("dfe", "detection"): _INSERT_COLUMNS[:-2]},
-                f"lacks the columns the runner writes: {', '.join(_INSERT_COLUMNS[-2:])}",
+                {("dfe", "detection"): INSERT_COLUMNS[:-2]},
+                f"lacks the columns the runner writes: {', '.join(INSERT_COLUMNS[-2:])}",
                 id="columns missing",
             ),
             pytest.param({}, "dfe.detection does not exist", id="table absent"),
@@ -135,7 +102,7 @@ class TestTheResultsTableTakesWhatTheRunnerInserts:
         self, client, admin_headers, clickhouse, target
     ):
         """The console's hunt form posts the target as typed and nothing else."""
-        clickhouse.tables[("dfe", "logs_alerts")] = _INSERT_COLUMNS
+        clickhouse.tables[("dfe", "logs_alerts")] = INSERT_COLUMNS
         body = _hunt() if target is None else _hunt(global_target_table_name=target)
 
         resp = client.post(HUNTS, json=body, headers=admin_headers)
@@ -263,7 +230,7 @@ class TestEachRuleIsCheckedWhereTheRunnerReadsAndWrites:
         self, client, clickhouse, api_settings
     ):
         _plant_rule(api_settings, "targeted", "dfe.main")
-        clickhouse.tables = {("dfe", "alerts"): _INSERT_COLUMNS}
+        clickhouse.tables = {("dfe", "alerts"): INSERT_COLUMNS}
 
         _check_hunt_will_run(
             _yaml_hunt({"rule_name": "targeted", "target_table_name": "alerts"}),
@@ -273,14 +240,10 @@ class TestEachRuleIsCheckedWhereTheRunnerReadsAndWrites:
         )
 
     def test_a_results_table_of_its_own_is_fenced_at_the_save(
-        self, client, admin_headers, clickhouse, api_settings, monkeypatch
+        self, client, admin_headers, clickhouse, api_settings
     ):
-        fenced = []
-        monkeypatch.setattr(
-            RuleCreationService, "fence_targets", lambda _self, targets: fenced.extend(targets)
-        )
         _plant_rule(api_settings, "targeted", "dfe.main")
-        clickhouse.tables = {("dfe", "alerts"): _INSERT_COLUMNS}
+        clickhouse.tables = {("dfe", "alerts"): INSERT_COLUMNS}
 
         resp = client.post(
             HUNTS,
@@ -289,7 +252,7 @@ class TestEachRuleIsCheckedWhereTheRunnerReadsAndWrites:
         )
 
         assert resp.status_code == 201, resp.text
-        assert fenced == [("dfe", "alerts")]
+        assert clickhouse.fenced == [("dfe", "alerts")]
 
     def test_a_broken_per_rule_target_is_refused(self, client, clickhouse, api_settings):
         _plant_rule(api_settings, "targeted", "dfe.main")
@@ -309,7 +272,7 @@ class TestEachRuleIsCheckedWhereTheRunnerReadsAndWrites:
         self, client, admin_headers, clickhouse, api_settings
     ):
         _plant_rule(api_settings, "elsewhere", "other.events")
-        clickhouse.tables = {("other", "alerts"): _INSERT_COLUMNS}
+        clickhouse.tables = {("other", "alerts"): INSERT_COLUMNS}
 
         resp = client.post(
             HUNTS,
