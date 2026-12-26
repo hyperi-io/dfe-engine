@@ -30,6 +30,7 @@ from dfe_engine.log_limit import LineLimit
 from dfe_engine.source.registry import SourceUnreadableError
 
 TOPICS_NOT_CREATED = "topics_not_created"
+ACCESS_RULES_NOT_APPLIED = "access_rules_not_applied"
 
 
 # -- Error codes ----------------------------------------------

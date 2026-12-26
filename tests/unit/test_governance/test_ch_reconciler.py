@@ -12,6 +12,7 @@ integration tests. Here we prove the ordered DDL composition and the stale-objec
 diff, both of which are pure functions.
 """
 
+import contextlib
 import hashlib
 import re
 from collections.abc import Generator
@@ -32,6 +33,7 @@ from dfe_engine.governance.ch.models import (
 )
 from dfe_engine.governance.ch.reconciler import (
     ChRbacReconciler,
+    TenantFenceError,
     _default_tier_name,
     _tenant_granted_dbs,
     compute_drops,
@@ -1382,10 +1384,31 @@ class TestFenceTables:
                 super().command(stmt)
 
         client = _Refuses()
-        fence_tables(client, database="dfe")
+        raises = pytest.raises(TenantFenceError) if "zeek" in refused else contextlib.nullcontext()
+        with raises:
+            fence_tables(client, database="dfe")
 
         grants = [stmt for stmt in client.executed if stmt.startswith("GRANT SELECT ON `dfe`")]
         assert grants == [f"GRANT SELECT ON `dfe`.`{t}` TO `dfe_hunt_rule_role`" for t in opened]
+
+    @pytest.mark.parametrize(
+        ("refused", "whole"),
+        [("`dfe`.`zeek` AS", False), ("`dfe`.`main` AS", True), ("GRANT", True)],
+        ids=["its-own-policy", "another-tables-policy", "a-grant"],
+    )
+    def test_only_a_refused_policy_of_a_table_asked_for_raises(self, refused, whole):
+        class _Refuses(_DiscoveringAdminClient):
+            def command(self, stmt: str) -> None:
+                if refused in stmt:
+                    raise RuntimeError("Code: 497. DB::Exception: refused")
+                super().command(stmt)
+
+        client = _Refuses()
+        with contextlib.nullcontext() if whole else pytest.raises(TenantFenceError):
+            fence_tables(client, database="dfe", tables=["zeek"], with_unfenced=True)
+
+        # What ClickHouse does take is applied either way.
+        assert any("ON `dfe`.`hunt_state`" in stmt for stmt in client.executed)
 
     def test_the_conftest_guard_refuses_a_real_driver_client_and_runs_a_stand_in(self):
         """The source deploy route reaches the fence by name with the manager's own client."""
@@ -1400,3 +1423,21 @@ class TestFenceTables:
         stand_in = _DiscoveringAdminClient()
         assert reconciler.fence_tables(stand_in, database="dfe") > 0
         assert stand_in.executed
+
+    @pytest.mark.parametrize(
+        ("table", "ahead", "using"),
+        [
+            ("fresh", True, "_org_id"),
+            ("fresh", False, "USING 0"),
+            # One that is there already is fenced as the table it is.
+            ("zeek", False, "_org_id"),
+        ],
+    )
+    def test_a_table_about_to_be_made_is_fenced_as_it_will_be(self, table, ahead, using):
+        client = _DiscoveringAdminClient()
+
+        fence_tables(client, database="dfe", tables=[table], ahead={table: ahead})
+
+        policies = [stmt for stmt in client.executed if "ROW POLICY" in stmt]
+        assert len(policies) == 2
+        assert all(f"ON `dfe`.`{table}`" in stmt and using in stmt for stmt in policies)

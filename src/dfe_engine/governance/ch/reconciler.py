@@ -930,6 +930,10 @@ class ChRbacReconciler:
         return result
 
 
+class TenantFenceError(RuntimeError):
+    """ClickHouse refused the tenant policy of a table the fence was asked for."""
+
+
 def fence_tables(
     admin_client: Any,
     *,
@@ -937,6 +941,7 @@ def fence_tables(
     tables: Collection[str] | None = None,
     tiers: list[Any] | None = None,
     with_unfenced: bool = False,
+    ahead: Mapping[str, bool] | None = None,
 ) -> int:
     """Re-apply the tenant row policies alone, and report how many statements ran.
 
@@ -955,20 +960,30 @@ def fence_tables(
 
     ``with_unfenced`` adds to ``tables`` every table holding no tenant policy, so a fence that failed on one deploy is applied by the next.
 
+    ``ahead`` names tables of the reconciler's database about to be made, each with whether it carries ``_org_id``, so the policy stands before the table does.
+
     A tree that renames the tenant setting under pinned users runs none of this (:meth:`ChRbacReconciler.refuse_renamed_setting`).
+
+    Raises:
+        TenantFenceError: ClickHouse refused a policy of ``tables``, or of any table where that is None. Every other statement has run by then.
     """
     reconciler = ChRbacReconciler(admin_client, database=database or None)
     resolved = resolve_grant_databases(list(tiers or default_tiers()), reconciler._database)
     granted = _tenant_granted_dbs(resolved)
     org_tables = reconciler.discover_org_id_tables(granted)
     org_set = set(org_tables)
-    deny_tables = [
-        t for t in reconciler.discover_tenant_reachable_tables(granted) if t not in org_set
-    ]
+    reachable = reconciler.discover_tenant_reachable_tables(granted)
+    deny_tables = [t for t in reachable if t not in org_set]
+    for name, has_org_id in (ahead or {}).items():
+        table = (reconciler._database, name)
+        if table not in reachable and table[0] in granted:
+            (org_tables if has_org_id else deny_tables).append(table)
     if reconciler.refuse_renamed_setting([*org_tables, *deny_tables], granted):
         return 0
+    asked = {*org_tables, *deny_tables}
     if tables is not None:
-        wanted = {(reconciler._database, name) for name in tables}
+        asked = {(reconciler._database, name) for name in tables}
+        wanted = set(asked)
         if with_unfenced:
             held = set(reconciler._existing_row_policies())
             wanted |= {
@@ -1002,6 +1017,13 @@ def fence_tables(
         org_tables=len(org_tables),
         deny_tables=len(deny_tables),
     )
+    required = render_tenant_policies(
+        [t for t in org_tables if t in asked],
+        [t for t in deny_tables if t in asked],
+        former=former,
+    )
+    if refused := failed.intersection(required):
+        raise TenantFenceError(f"ClickHouse refused {len(refused)} tenant policy statements")
     return applied
 
 

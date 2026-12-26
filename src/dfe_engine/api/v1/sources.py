@@ -81,6 +81,7 @@ from dfe_engine.api.deps import (
     ttl_settings,
 )
 from dfe_engine.api.errors import (
+    ACCESS_RULES_NOT_APPLIED,
     TOPICS_NOT_CREATED,
     backend_failure,
     hide_backend_text,
@@ -3028,7 +3029,8 @@ async def _run_source_deploy_task(
             "description": (
                 "A backing service refused the deploy: ClickHouse rejected the DDL, or "
                 "the source rides the bus and the broker did not create its topics "
-                "(code topics_not_created, naming each topic and the broker's error code)"
+                "(code topics_not_created, naming each topic and the broker's error code), or "
+                "ClickHouse did not take the source's access rules (code access_rules_not_applied)"
             ),
         },
     },
@@ -3234,6 +3236,31 @@ def _refuse_invalid_schema(validation_errors: list[str]) -> None:
         )
 
 
+def _fence_source_table(ch: Any, database: str, source: Source, **how: Any) -> None:
+    """Put the tenant policy of a source's table in place.
+
+    Raises:
+        ProblemError: 502 ``access_rules_not_applied`` when ClickHouse doesn't take it and the
+            deployment isolates tenants.
+    """
+    from dfe_engine.governance.ch.bootstrap import tenant_isolation_enabled
+    from dfe_engine.governance.ch.reconciler import fence_tables
+
+    name = source.source
+    try:
+        fence_tables(ch._client, database=database, tables=[source.table_name], **how)
+    except Exception as exc:
+        logger.warning("Tenant fence not applied for a deploy", source=name, error=str(exc))
+        if tenant_isolation_enabled():
+            raise ProblemError(
+                502,
+                f"ClickHouse didn't take the access rules of source '{name}', so it was not "
+                "deployed. Deploy again once ClickHouse takes them",
+                code=ACCESS_RULES_NOT_APPLIED,
+                source=name,
+            ) from exc
+
+
 def _apply_source_schema(
     name: str, registry: Any, settings: Any, version: str | None, dry_run: bool
 ) -> SchemaDeployResult | _AppliedSchema:
@@ -3331,6 +3358,9 @@ def _apply_source_schema(
     # need no server, and before the first statement reaches one.
     _require_replication(probe, name)
     db = settings.clickhouse.effective_data_database
+    # The rules go in before the table they cover is made.
+    org_scoped = any(column.name == "_org_id" for column in result.columns)
+    _fence_source_table(ch, db, source, ahead={source.table_name: org_scoped})
     # Planned under the lease too, so the columns it diffs against are the ones the DDL meets.
     try:
         with ddl_lease(
@@ -3357,16 +3387,8 @@ def _apply_source_schema(
     except SchemaLockError as exc:
         raise _ch_unreadable(exc, name) from exc
 
-    # The tier grant is database-wide, so the new table is readable the moment it
-    # exists while its row policy would otherwise wait for the next reconcile.
-    try:
-        from dfe_engine.governance.ch.reconciler import fence_tables
-
-        # Only a dry run leaves ch unset, and a dry run has returned before this.
-        if ch is not None:
-            fence_tables(ch._client, database=db, tables=[source.table_name], with_unfenced=True)
-    except Exception as exc:
-        logger.warning("Tenant fence not applied after deploying", source=name, error=str(exc))
+    # Again now the columns are final, and for any table an earlier fence missed.
+    _fence_source_table(ch, db, source, with_unfenced=True)
 
     return _AppliedSchema(
         source,

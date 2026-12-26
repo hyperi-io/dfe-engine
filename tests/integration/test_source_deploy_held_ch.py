@@ -14,18 +14,26 @@ the deploy an unheld one runs, committing the app overlays it compiles to main w
 no second review. A branch closed unmerged never reaches main, so its table stays
 as it was. Merging and closing are done on the local deploy repo, as a forge does on
 the remote.
+
+A deploy held or not finishes only once its table's access rules are in place.
 """
 
 import uuid
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
+from clickhouse_connect.driver.exceptions import DatabaseError
+from clickhouse_connect.driver.httpclient import HttpClient
 from confluent_kafka.admin import AdminClient
 from dulwich import porcelain
 from dulwich.repo import Repo
 
+from dfe_engine.api.v1.sources import converge_merged_deploys
 from dfe_engine.appmgmt import derived, instances
 from dfe_engine.gitcrud.forge import PullRequest
+from dfe_engine.governance.ch.bootstrap import TENANT_ISOLATION_ENV
+from dfe_engine.governance.ch.models import tenant_policy_name
 from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.schema.retention import request_converge
 from dfe_engine.source.deployment import SourceDeploymentStore
@@ -258,3 +266,136 @@ def test_a_review_closed_unmerged_leaves_the_table_untouched(ch_client, held_kaf
     assert doc is not None
     assert doc.deployed_version == first["version"]
     assert doc.versions[second["version"]].applied is False
+
+
+@contextmanager
+def _rules_refused(table: str):
+    """A ClickHouse that refuses each access rule on *table* and takes every other statement."""
+    run = HttpClient.command
+
+    def refusing(self, cmd, *args, **kwargs):
+        if "ROW POLICY" in str(cmd) and f"`{table}`" in str(cmd):
+            raise DatabaseError("Code: 497. DB::Exception: refused")
+        return run(self, cmd, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(HttpClient, "command", refusing)
+        yield
+
+
+def _has_rules(ch_client, database: str, table: str) -> bool:
+    """Whether the table's access rule is in place."""
+    rows = ch_client.query(
+        "SELECT count() FROM system.row_policies "
+        "WHERE database = {db:String} AND table = {t:String} AND short_name = {name:String}",
+        parameters={"db": database, "t": table, "name": tenant_policy_name(database, table)},
+    ).result_rows
+    return rows[0][0] == 1
+
+
+def _assert_unfinished(ch_client, stack, name: str, bootstrap: str) -> None:
+    """Neither the table nor anything else of the deploy is there."""
+    assert not _columns(ch_client, stack.database, name)
+    doc = _store(stack).load_deploy_document(name)
+    assert doc is None or doc.deployed_version is None
+    assert f"{name}_land" not in _topics(bootstrap)
+
+
+def _assert_finished(ch_client, stack, name: str, version: str, loader, bootstrap: str) -> None:
+    assert _has_rules(ch_client, stack.database, name)
+    doc = _store(stack).load_deploy_document(name)
+    assert doc is not None
+    assert (doc.deployed_version, doc.versions[version].applied) == (version, True)
+    assert f"{name}_land" in _topics(bootstrap)
+    assert name in str(instances.read_overlay(stack.crud, loader))
+
+
+def test_a_merged_deploy_waits_for_its_access_rules(ch_client, held_kafka_stack, kafka_bootstrap):
+    stack = held_kafka_stack
+    stack.app.state.forge = _RecordingForge()
+    name = f"rules-{uuid.uuid4().hex[:8]}"
+    _create(stack, name, {"type": "timeseries", "version": "1.0.0"})
+    loader = _run_loader(stack)
+    version = _deploy(stack, name)["version"]
+    _merge_reviews(stack)
+
+    with _rules_refused(name):
+        outcome = stack.client.portal.call(converge_merged_deploys, stack.app)
+        assert outcome.deployed == []
+        assert [error.partition(":")[0] for error in outcome.errors] == [f"{name}@{version}"]
+        _assert_unfinished(ch_client, stack, name, kafka_bootstrap)
+
+    outcome = stack.client.portal.call(converge_merged_deploys, stack.app)
+
+    assert (outcome.deployed, outcome.errors) == ([f"{name}@{version}"], [])
+    _assert_finished(ch_client, stack, name, version, loader, kafka_bootstrap)
+
+
+@pytest.mark.parametrize("gains_a_table", [False, True], ids=["new", "gains-a-table"])
+def test_a_direct_deploy_waits_for_its_access_rules(
+    ch_client, kafka_stack, kafka_bootstrap, gains_a_table
+):
+    stack = kafka_stack
+    name = f"rules-{uuid.uuid4().hex[:8]}"
+    body = _body(name, {"type": "timeseries", "version": "1.0.0"})
+    first = {key: value for key, value in body.items() if not (gains_a_table and key == "schema")}
+    created = stack.client.post("/api/v1/sources", headers=stack.headers, json=first)
+    assert created.status_code == 201, created.text
+    loader = _run_loader(stack)
+    if gains_a_table:
+        updated = stack.client.put(f"/api/v1/sources/{name}", headers=stack.headers, json=body)
+        assert updated.status_code == 200, updated.text
+
+    with _rules_refused(name):
+        resp = stack.client.post(f"/api/v1/sources/{name}/deploy", headers=stack.headers)
+        assert (resp.status_code, resp.json()["code"]) == (502, "access_rules_not_applied")
+        _assert_unfinished(ch_client, stack, name, kafka_bootstrap)
+
+    version = _deploy(stack, name)["version"]
+
+    _assert_finished(ch_client, stack, name, version, loader, kafka_bootstrap)
+
+
+def test_a_deployment_that_keeps_no_access_rules_deploys_without_them(kafka_stack, monkeypatch):
+    monkeypatch.setenv(TENANT_ISOLATION_ENV, "false")
+    name = f"rules-{uuid.uuid4().hex[:8]}"
+    created = kafka_stack.client.post(
+        "/api/v1/sources",
+        headers=kafka_stack.headers,
+        json=_body(name, {"type": "minimal", "version": "1.0.0"}),
+    )
+    assert created.status_code == 201, created.text
+
+    with _rules_refused(name):
+        assert _deploy(kafka_stack, name)["applied"] is True
+
+
+def test_a_new_version_waits_for_its_access_rules(ch_client, kafka_stack, kafka_bootstrap):
+    stack = kafka_stack
+    name = f"rules-{uuid.uuid4().hex[:8]}"
+    created = stack.client.post(
+        "/api/v1/sources",
+        headers=stack.headers,
+        json=_body(name, {"type": "minimal", "version": "1.0.0"}),
+    )
+    assert created.status_code == 201, created.text
+    loader = _run_loader(stack)
+    first = _deploy(stack, name)["version"]
+    updated = stack.client.put(
+        f"/api/v1/sources/{name}",
+        headers=stack.headers,
+        json=_body(name, {"type": "timeseries", "version": "1.0.0"}),
+    )
+    assert updated.status_code == 200, updated.text
+
+    with _rules_refused(name):
+        resp = stack.client.post(f"/api/v1/sources/{name}/deploy", headers=stack.headers)
+        assert (resp.status_code, resp.json()["code"]) == (502, "access_rules_not_applied")
+    doc = _store(stack).load_deploy_document(name)
+    assert doc is not None
+    assert doc.deployed_version == first
+
+    version = _deploy(stack, name)["version"]
+
+    assert version != first
+    _assert_finished(ch_client, stack, name, version, loader, kafka_bootstrap)
