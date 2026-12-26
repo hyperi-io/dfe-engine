@@ -10646,7 +10646,7 @@
           "Sources"
         ],
         "summary": "Bulk Action",
-        "description": "Perform a bulk action on multiple sources.\n\n``enable`` / ``disable`` / ``dormant`` / ``delete`` apply immediately.\n``deploy`` submits one ``source:deploy`` background task per accepted source\n(poll ``GET /operations/{operation}``). Refused names land in ``failed``.\n\nAn action that applies immediately reports the one reconcile it ends with, as\na single-source write does.",
+        "description": "Perform a bulk action on multiple sources.\n\n``enable`` / ``disable`` / ``dormant`` / ``delete`` apply immediately.\n``deploy`` submits one ``source:deploy`` background task per accepted source\n(poll ``GET /operations/{operation}``). Refused names land in ``failed``.\nEach action needs the permission its single call needs.\n\nAn action that applies immediately reports the one reconcile it ends with, as\na single-source write does.",
         "operationId": "sources.bulk",
         "requestBody": {
           "content": {

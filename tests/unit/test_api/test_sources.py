@@ -11,6 +11,7 @@ from scalo.api import ProblemError
 from dfe_engine.api.deps import _registries
 from dfe_engine.api.v1.sources import BulkActionRequest, _raise_save_validation_http
 from dfe_engine.appmgmt import catalogue
+from dfe_engine.auth.roles import RoleDefinition
 from dfe_engine.kafka.topics import TopicRemoveResult
 from dfe_engine.settings import DFESettings
 from dfe_engine.source.deployment import SchemaDeployResult, SourceDeploymentStore
@@ -1430,6 +1431,56 @@ class TestPatchSourceEnabled:
 
 class TestBulkAction:
     """POST /api/v1/sources/bulk"""
+
+    @pytest.mark.parametrize("granted", [True, False], ids=["granted", "missing"])
+    @pytest.mark.parametrize(
+        ("action", "method", "path", "body", "permission"),
+        [
+            ("enable", "PATCH", "", {"enabled": True}, "source:write"),
+            ("disable", "PATCH", "", {"enabled": False}, "source:write"),
+            ("dormant", "PATCH", "", {"enabled": False}, "source:write"),
+            ("deploy", "POST", "/deploy?dry_run=true", None, "source:write"),
+            ("delete", "DELETE", "", None, "source:delete"),
+        ],
+    )
+    def test_each_action_needs_what_its_single_call_needs(
+        self,
+        client: TestClient,
+        app,
+        admin_headers: dict,
+        viewer_headers: dict,
+        action: str,
+        method: str,
+        path: str,
+        body: dict | None,
+        permission: str,
+        granted: bool,
+    ):
+        for name in ("bulk-one", "bulk-two"):
+            made = {"source": name, "match": {"field": "tags.collector.type", "value": name}}
+            client.post("/api/v1/sources", json=made, headers=admin_headers)
+        held = {"source:read", "source:write", "source:delete"} - (
+            set() if granted else {permission}
+        )
+        app.state.role_config.roles["bulk-caller"] = RoleDefinition(
+            description="the bulk caller", permissions=sorted(held)
+        )
+        app.state.group_store.update("dfe-viewers", roles=["bulk-caller"])
+
+        bulk = client.post(
+            "/api/v1/sources/bulk",
+            json={"action": action, "sources": ["bulk-one"]},
+            headers=viewer_headers,
+        )
+        single = client.request(
+            method, f"/api/v1/sources/bulk-two{path}", json=body, headers=viewer_headers
+        )
+
+        assert ((bulk.status_code == 403), (single.status_code == 403)) == (not granted,) * 2, (
+            bulk.text + single.text
+        )
+        there = client.get("/api/v1/sources/bulk-one", headers=admin_headers).status_code
+        assert there == (404 if granted and action == "delete" else 200)
 
     def test_bulk_delete(self, client: TestClient, admin_headers: dict):
         for name in ["bulk_a", "bulk_b", "bulk_c"]:
