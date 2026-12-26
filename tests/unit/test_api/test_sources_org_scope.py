@@ -14,6 +14,7 @@ held to its orgs lists the fetcher sources of those orgs only.
 
 import pytest
 
+from dfe_engine.api.deps import get_source_registry
 from tests.unit.test_api.test_ingest_rules_api import _wire
 
 SHARED = {"main", "shared-source"}
@@ -288,3 +289,50 @@ def test_the_hyperdx_source_listing_stays_with_callers_that_read_every_org(
     resp = client_as(identity).get("/api/v1/hyperdx/sources")
 
     assert resp.status_code == status, resp.text
+
+
+# A source whose versions name two orgs, read by name through each route that returns versions.
+TWO_ORG_READS = [
+    "/api/v1/sources/{name}",
+    "/api/v1/sources/{name}/versions/1.0.0",
+    "/api/v1/sources/{name}/versions/2.0.0",
+    "/api/v1/sources/{name}/export",
+    "/api/v1/gitops/classes/sources/resources/{name}/vars",
+]
+
+
+@pytest.mark.usefixtures("composed_columns")
+@pytest.mark.parametrize("deployed", ["1.0.0", "2.0.0"], ids=["a-draft", "moved"])
+@pytest.mark.parametrize(
+    ("identity", "other", "opens"),
+    [
+        pytest.param("dfe-admin", "test_org_3", True, id="system-admin"),
+        pytest.param("dfe-multi-viewer", "test_org_2", True, id="viewer-of-both-orgs"),
+        pytest.param("dfe-multi-viewer", "test_org_3", False, id="viewer-of-two-other-orgs"),
+        pytest.param("dfe-test-org-viewer", "test_org_2", False, id="viewer-of-one-org"),
+    ],
+)
+def test_a_source_opens_only_for_a_caller_holding_the_org_of_every_version(
+    client_as, app, wired_sources, identity, other, opens, deployed
+):
+    if other == "test_org_3":
+        app.state.org_registry.create(other, org_ids=[other])
+    registry = get_source_registry()
+    source = registry.get_source("acme-fetch")
+    first = source.versions["1.0.0"]
+    second = first.model_copy(update={"fetcher": first.fetcher.model_copy(update={"org": other})})
+    versions = {"1.0.0": first, "2.0.0": second}
+    update = {"versions": versions, "current": "2.0.0", "deployed_version": deployed}
+    registry.save_source(source.model_copy(update=update))
+    caller = client_as(identity)
+
+    listed = [
+        caller.get("/api/v1/sources", params={"page_size": 100}),
+        caller.get("/api/v1/gitops/classes/sources/resources", params={"page_size": 100}),
+    ]
+    statuses = {r: caller.get(r.format(name="acme-fetch")).status_code for r in TWO_ORG_READS}
+
+    assert statuses == dict.fromkeys(TWO_ORG_READS, 200 if opens else 403)
+    # A caller of one org is refused the gitops class outright.
+    shown = [resp.status_code == 200 and "acme-fetch" in resp.text for resp in listed]
+    assert shown == [opens, opens], [r.text for r in listed]

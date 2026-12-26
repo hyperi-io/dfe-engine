@@ -18,8 +18,10 @@ from dfe_engine.auth.accounts import (
     Account,
     AccountExistsError,
     AccountStore,
+    LinkedIdentity,
     discard_created,
 )
+from dfe_engine.auth.identity_links import unlink_provider
 from dfe_engine.yaml_utils import YAMLError
 from tests.support.present import present
 
@@ -31,7 +33,10 @@ from tests.support.present import present
 @pytest.fixture
 def store(tmp_path):
     """AccountStore backed by a temporary directory."""
-    return AccountStore(tmp_path / "accounts")
+    store = AccountStore(tmp_path / "accounts")
+    # As the app gives it one, so a deleted name can be used again.
+    store.clear_saved = lambda _scope, _scope_id: None
+    return store
 
 
 # ---------------------------------------------------------------------------
@@ -815,3 +820,83 @@ class TestDiscardCreated:
         discard_created(store, created)
 
         assert store.get("alice") is None
+
+
+class TestDeleteAndUnlinkTakeTheAccountLock:
+    def test_a_delete_waits_for_a_write_under_way(self, tmp_path, monkeypatch):
+        store = AccountStore(tmp_path / "accounts")
+        store.create("kim", "Correct-Horse-Battery-9")
+        inside, go, real = threading.Event(), threading.Event(), AccountStore._write
+
+        def write(self, path, account):
+            inside.set()
+            go.wait(10)
+            real(self, path, account)
+
+        monkeypatch.setattr(AccountStore, "_write", write)
+        writer = threading.Thread(target=store.end_sessions, args=("kim",))
+        writer.start()
+        inside.wait(10)
+        deleter = threading.Thread(target=store.delete, args=("kim",))
+        deleter.start()
+        deleter.join(0.3)
+        go.set()
+        writer.join(10)
+        deleter.join(10)
+
+        assert store.get("kim") is None
+
+    def test_an_unlink_keeps_a_sign_in_added_since_it_listed_the_accounts(
+        self, tmp_path, monkeypatch
+    ):
+        store = AccountStore(tmp_path / "accounts")
+        store.create("kim", "Correct-Horse-Battery-9")
+        old = LinkedIdentity(key="old-kim", provider="old", subject="1")
+        store.update("kim", identities=[old])
+        added = LinkedIdentity(key="new-kim", provider="new", subject="2")
+        real = AccountStore.scan
+
+        def scan(self, **kwargs):
+            listed = list(real(self, **kwargs))
+            store.update("kim", identities=[old, added])
+            return listed
+
+        monkeypatch.setattr(AccountStore, "scan", scan)
+
+        assert unlink_provider(provider="old", store=store) == ["kim"]
+        assert present(store.get("kim")).identities == [added]
+
+
+@pytest.mark.parametrize(
+    "damage", ["\nenabled: [", "\nenabled: sometimes"], ids=["does not parse", "no account"]
+)
+@pytest.mark.parametrize(
+    ("entry", "subject"),
+    [
+        ("sub-7@corp", "sub-7@corp"),
+        ("o'brien@corp.com", "o'brien@corp.com"),
+        ("'o''brien@corp.com'", "o'brien@corp.com"),
+        ("zo\u00eb@corp.com", "zo\u00eb@corp.com"),
+        ("Jane Citizen\n  of Corp", "Jane Citizen of Corp"),
+        (
+            '"https://idp.example/a-very-\\\n  long-subject"',
+            "https://idp.example/a-very-long-subject",
+        ),
+    ],
+    ids=["plain", "apostrophe", "quoted", "non-ascii", "folded", "continued"],
+)
+def test_an_account_file_that_does_not_load_keeps_its_subject(tmp_path, damage, entry, subject):
+    cleared: list[tuple[str, str]] = []
+    store = AccountStore(tmp_path / "accounts")
+    store.clear_saved = lambda scope, scope_id: cleared.append((scope, scope_id))
+    store.create("kim", "a-long-passphrase")
+    store.update("kim", subject="replaced")
+    path = tmp_path / "accounts" / "kim.yaml"
+    text = path.read_text(encoding="utf-8").replace("enabled: true", "enabled_was: true")
+    text = text.replace("subject: replaced", f"subject: {entry}")
+    path.write_text(text + damage, encoding="utf-8")
+
+    store.delete("kim")
+    store.finish_delete("kim")
+
+    assert cleared == [("user", "kim"), ("user", subject)]

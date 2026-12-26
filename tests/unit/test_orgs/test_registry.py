@@ -14,9 +14,10 @@ from pathlib import Path
 
 import pytest
 
+from dfe_engine.orgs import registry as registry_module
 from dfe_engine.orgs.home import PLAIN_FILE
 from dfe_engine.orgs.models import UNASSIGNED_REFUSAL, HomeOrgError, Org
-from dfe_engine.orgs.registry import OrgRegistry
+from dfe_engine.orgs.registry import OrgRegistry, UnreadableOrgError
 from tests.support.present import present
 from tests.unit.test_orgs.factories import make_home_org_store, make_org_registry
 
@@ -450,3 +451,71 @@ def test_every_method_annotation_evaluates(method):
     hints = typing.get_type_hints(getattr(OrgRegistry, method))
 
     assert "return" in hints
+
+
+class TestBadFiles:
+    def test_a_file_that_keeps_failing_is_not_parsed_on_every_read(self, registry, monkeypatch):
+        registry.create("acme")
+        bad = registry._dir / "beta.yaml"
+        bad.write_text("a: [", encoding="utf-8")
+        parsed: list[str] = []
+        real = registry_module.yaml_load_cached
+
+        def load(path):
+            parsed.append(path.name)
+            return real(path)
+
+        monkeypatch.setattr(registry_module, "yaml_load_cached", load)
+        for _ in range(5):
+            assert registry.unreadable() == {"beta"}
+        assert parsed.count("beta.yaml") == 2
+
+        bad.write_text("a: ]", encoding="utf-8")
+        for _ in range(5):
+            assert registry.unreadable() == {"beta"}
+        assert parsed.count("beta.yaml") == 3
+
+        acme = (registry._dir / "acme.yaml").read_text(encoding="utf-8")
+        bad.write_text(acme.replace("- acme", "- beta"), encoding="utf-8")
+        assert registry.unreadable() == frozenset()
+
+    @pytest.mark.parametrize("cut_before", ["org_ids:", "enabled:", "created_at:", "updated_at:"])
+    def test_a_file_cut_short_of_a_field_is_broken(self, registry, cut_before):
+        """What is left still parses, and would sign a disabled org back in."""
+        registry.create("acme")
+        registry.update("acme", enabled=False)
+        path = registry._dir / "acme.yaml"
+        raw = path.read_bytes()
+        path.write_bytes(raw[: raw.index(cut_before.encode())])
+
+        assert registry.unreadable() == {"acme"}
+        with pytest.raises(UnreadableOrgError):
+            registry.get("acme")
+
+    def test_two_orgs_claiming_one_id_are_both_closed(self, registry, monkeypatch):
+        registry.create("home")
+        registry.create("acme", org_ids=["t-1"])
+        errors: list[dict] = []
+        monkeypatch.setattr(
+            registry_module.logger, "error", lambda _message, **fields: errors.append(fields)
+        )
+        # Written past the create, which refuses the clash.
+        registry._write(registry._path("beta"), Org(name="beta", org_ids=["t-1"]))
+
+        for _ in range(2):
+            orgs, unreadable = registry.snapshot()
+            assert [org.name for org in orgs] == ["home"]
+            assert unreadable == {"acme", "beta"}
+        for name in ("acme", "beta"):
+            with pytest.raises(UnreadableOrgError):
+                registry.get(name)
+        assert errors == [{"orgs": ["acme", "beta"], "tenant_ids": ["t-1"]}]
+
+        registry._write(registry._path("beta"), Org(name="beta", org_ids=["t-2"]))
+        assert registry.unreadable() == frozenset()
+        assert present(registry.get("acme")).org_ids == ["t-1"]
+
+    def test_a_name_that_is_anothers_tenant_id_closes_neither(self, registry):
+        registry.create("acme", org_ids=["t-acme"])
+        registry._write(registry._path("t-acme"), Org(name="t-acme", org_ids=["other"]))
+        assert registry.unreadable() == frozenset()

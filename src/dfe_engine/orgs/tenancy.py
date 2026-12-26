@@ -46,12 +46,14 @@ class Tenancy:
         credentials: Every ingest credential.
         home: Your org's name, None while none is named.
         token_listeners: The listeners stored as needing a token.
+        unreadable: The names of the orgs whose files do not load, none of which is in ``orgs``.
     """
 
     orgs: tuple[Org, ...] = ()
     credentials: tuple[IngestCredential, ...] = ()
     home: str | None = None
     token_listeners: frozenset[IngestListener] = frozenset()
+    unreadable: frozenset[str] = frozenset()
 
     @classmethod
     def read(cls, registry: OrgRegistry) -> Tenancy:
@@ -77,8 +79,10 @@ class Tenancy:
                 error=str(exc),
             )
             closed = frozenset(BEARER_LISTENERS)
+        orgs, unreadable = registry.snapshot()
         return cls(
-            orgs=tuple(registry.list()),
+            orgs=tuple(orgs),
+            unreadable=unreadable,
             credentials=tuple(registry.ingest_credentials.list()),
             home=home,
             token_listeners=closed,
@@ -87,6 +91,11 @@ class Tenancy:
     def without_org(self, name: str) -> Tenancy:
         """This, as it will be once org *name* is disabled or deleted."""
         return replace(self, orgs=tuple(org for org in self.orgs if org.name != name))
+
+    def touches_unreadable(self, credential: IngestCredential) -> bool:
+        """Whether *credential* names an org whose file does not load."""
+        named = {credential.org, credential.default_org, *credential.orgs}
+        return not self.unreadable.isdisjoint(named)
 
     def narrowed(self, credential: IngestCredential) -> Tenancy:
         """This, with the credential of *credential*'s id on none of the listeners it drops."""
@@ -176,7 +185,8 @@ def compile_ingest_bindings(tenancy: Tenancy) -> dict[str, Any]:
     A credential binding an org the registry no longer holds is left out, so its
     records take ``default_org_id`` alone (:meth:`Tenancy.default_tenant_id`), never the
     org that is gone. So is a credential whose owning org is disabled, whose token no listener accepts. A
-    disabled org is left out of every other binding, so no record lands in it.
+    disabled org is left out of every other binding, so no record lands in it. A credential
+    naming an org whose file does not load is bound to ``unassigned``, which no org reads.
 
     Args:
         tenancy: The orgs and credentials to compile.
@@ -186,6 +196,12 @@ def compile_ingest_bindings(tenancy: Tenancy) -> dict[str, Any]:
     """
     credentials: dict[str, Any] = {}
     for credential in sorted(tenancy.credentials, key=lambda c: c.name):
+        if tenancy.touches_unreadable(credential):
+            credentials[credential.name] = {
+                "default_org": UNASSIGNED_ORG_ID,
+                "orgs": [UNASSIGNED_ORG_ID],
+            }
+            continue
         try:
             if not tenancy.org(credential.org).enabled:
                 continue

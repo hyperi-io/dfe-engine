@@ -67,6 +67,13 @@ WHERE scope = %(scope)s AND scope_id = %(scope_id)s
 ORDER BY key\
 """
 
+_SCOPE_SQL = """\
+SELECT namespace, key, updated_at
+FROM {db}.repository FINAL
+WHERE scope = %(scope)s AND scope_id = %(scope_id)s
+  AND is_deleted = 0\
+"""
+
 # SHORTCUT: a writer stalled past this window between its check and its insert still wins
 # alongside another. Upgrade to a per-key lock if the store sees concurrent editing (#1046).
 _SETTLE_SECONDS = 0.25
@@ -300,6 +307,38 @@ class RepositoryStore:
             [(scope, scope_id, namespace, key, "", b"", 0, "", _now_ms(), 1)],
         )
         return True
+
+    def clear(self, scope: str, scope_id: str, updated_by: str) -> int:
+        """Tombstone every live key of a (scope, scope_id). Returns how many."""
+        self.ensure_schema()
+        # Not injectable: only the deployment-config database name is formatted in, and every value is bound.
+        # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
+        rows = self._client.execute(
+            _SCOPE_SQL.format(db=self._db),
+            parameters={"scope": scope, "scope_id": scope_id},
+        )
+        if not rows:
+            return 0
+        tombstones = [
+            (
+                scope,
+                scope_id,
+                namespace,
+                key,
+                "",
+                b"",
+                0,
+                updated_by,
+                # Past the stored row's stamp, so the tombstone is the one that wins.
+                _stamp_after({"updated_at": updated_at}),
+                1,
+            )
+            for namespace, key, updated_at in rows
+        ]
+        # Not injectable: only the deployment-config database name is formatted in, and the rows are insert data.
+        # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
+        self._client.execute(_INSERT_SQL.format(db=self._db), tombstones)
+        return len(rows)
 
     def list(self, scope: str, scope_id: str, namespace: str) -> RecordList:
         """Metadata for all live keys in a (scope, scope_id, namespace)."""

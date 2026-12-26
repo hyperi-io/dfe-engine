@@ -21,7 +21,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import pytest
@@ -32,6 +32,7 @@ from scalo.metrics import create_metrics
 from scalo.secrets import SecretsError
 
 from dfe_engine.api.deps import _registries
+from dfe_engine.api.v1 import ingest as ingest_api
 from dfe_engine.api.v1 import ingest_credentials as credentials_api
 from dfe_engine.api.v1 import orgs as orgs_api
 from dfe_engine.api.v1 import sources as sources_api
@@ -49,6 +50,7 @@ from dfe_engine.orgs import ingest_tokens
 from dfe_engine.orgs import token_listeners as listener_store
 from dfe_engine.orgs.home import PLAIN_FILE
 from dfe_engine.orgs.ingest_credentials import (
+    BEARER_LISTENERS,
     SYNTHETIC_DATA_CREDENTIAL,
     IngestCredential,
     IngestListener,
@@ -64,7 +66,7 @@ from dfe_engine.orgs.ingest_tokens import (
 )
 from dfe_engine.orgs.registry import OrgRegistry
 from dfe_engine.orgs.token_listeners import PLAIN_FILE as LISTENERS_FILE
-from dfe_engine.orgs.token_listeners import TokenListenerStore
+from dfe_engine.orgs.token_listeners import TokenListenerStore, UnreadableListenersError
 from dfe_engine.secrets import SecretNameHeldError
 from dfe_engine.settings import IngestSettings
 from tests.support.accounts import session_token
@@ -393,7 +395,9 @@ class TestBindingAnotherOrg:
         assert resp.status_code == 403, resp.text
         assert client.get(f"{BASE}/agents", headers=admin_headers).json()["orgs"] == ["acme"]
 
-    def test_an_org_admin_may_bind_its_own_org(self, client, acme_admin):
+    def test_an_org_admin_may_bind_its_own_org(self, client, admin_headers, acme_admin):
+        _close(client, admin_headers)
+
         resp = _create(client, acme_admin)
 
         assert resp.status_code == 201, resp.text
@@ -698,6 +702,12 @@ LISTENERS = "/api/v1/ingest/listeners"
 def _delete(client, headers, name="agents", etag="", query=""):
     etag = etag or client.get(f"{BASE}/{name}", headers=headers).headers["ETag"]
     return client.delete(f"{BASE}/{name}{query}", headers={**headers, "If-Match": etag})
+
+
+def _close(client, headers, *names: str) -> None:
+    for name in names or BEARER_LISTENERS:
+        resp = client.post(f"{LISTENERS}/{name}/close", headers=headers)
+        assert resp.status_code == 200, resp.text
 
 
 def _listeners(client, headers) -> dict[str, tuple[bool, int]]:
@@ -1310,8 +1320,9 @@ class TestAListenerStaysClosed:
         listed = client.get(LISTENERS, headers=admin_headers).json()["items"]
         previewed = client.post(f"{LISTENERS}/http/open?dry_run=true", headers=admin_headers)
         opened = client.post(f"{LISTENERS}/http/open", headers=admin_headers)
+        shut = client.post(f"{LISTENERS}/http/close", headers=admin_headers)
 
-        for resp in (created, previewed, opened):
+        for resp in (created, previewed, opened, shut):
             assert resp.status_code == 409, resp.text
             assert resp.json()["code"] == "ingest_listeners_unreadable"
         assert all(UNREADABLE in item["closed_reason"] for item in listed)
@@ -1332,6 +1343,194 @@ class TestAListenerStaysClosed:
         resp = client.post(f"{LISTENERS}/http/open", headers=acme_admin)
 
         assert resp.status_code == 403
+
+
+class TestClosingAListener:
+    """Every org's senders share a listener, so only a caller at system scope closes one."""
+
+    @pytest.mark.parametrize("query", ["", "?dry_run=true"])
+    def test_an_org_admin_s_create_leaves_an_open_one_open(
+        self, client, app, admin_headers, acme_admin, query
+    ):
+        _close(client, admin_headers, "grpc")
+
+        resp = client.put(
+            f"{BASE}/agents{query}",
+            json={"listeners": ["grpc", "http"]},
+            headers={**acme_admin, **CREATE},
+        )
+
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["code"] == "listener_open"
+        assert f"{LISTENERS}/http/close" in resp.json()["detail"]
+        assert "grpc/close" not in resp.json()["detail"]
+        assert client.get(f"{BASE}/agents", headers=admin_headers).status_code == 404
+        assert _stored_tokens(app, "agents") == []
+        assert _listeners(client, admin_headers)["http"] == (False, 0)
+
+    def test_an_org_admin_s_edit_cannot_add_an_open_one(self, client, admin_headers, acme_admin):
+        _close(client, admin_headers, "grpc")
+        created = _create(client, acme_admin, listeners=["grpc"])
+        assert created.status_code == 201, created.text
+
+        added = client.put(
+            f"{BASE}/agents",
+            json={"listeners": ["grpc", "http"]},
+            headers={**acme_admin, "If-Match": created.headers["ETag"]},
+        )
+        kept = client.put(
+            f"{BASE}/agents",
+            json={"listeners": ["grpc"]},
+            headers={**acme_admin, "If-Match": created.headers["ETag"]},
+        )
+
+        assert added.status_code == 409, added.text
+        assert added.json()["code"] == "listener_open"
+        assert kept.status_code == 200, kept.text
+        assert _listeners(client, admin_headers)["http"] == (False, 0)
+
+    def test_an_org_admin_adds_one_after_the_close(self, client, admin_headers, acme_admin):
+        _close(client, admin_headers, "http")
+
+        resp = _create(client, acme_admin, listeners=["http"])
+
+        assert resp.status_code == 201, resp.text
+        assert _listeners(client, admin_headers)["http"] == (True, 1)
+
+    def test_a_close_reaches_the_receiver_and_an_open_undoes_it(
+        self, client, app, admin_headers, orgs, tmp_path
+    ):
+        gc = _wire(app, tmp_path)
+
+        previewed = client.post(f"{LISTENERS}/http/close?dry_run=true", headers=admin_headers)
+        before = _listeners(client, admin_headers)["http"]
+        closed = client.post(f"{LISTENERS}/http/close", headers=admin_headers)
+        again = client.post(f"{LISTENERS}/http/close", headers=admin_headers)
+
+        assert previewed.json()["dry_run"] is True
+        assert previewed.json()["token_required"] is True
+        assert before == (False, 0)
+        assert closed.json()["token_required"] is True, closed.text
+        assert closed.json()["apps_synced"]
+        assert again.status_code == 200, again.text
+        assert _mode(gc, "server") == "bearer"
+        assert client.post(f"{LISTENERS}/http/open", headers=admin_headers).status_code == 200
+        assert _mode(gc, "server") == "none"
+
+    def test_one_a_credential_lists_stays_closed(self, client, admin_headers, orgs):
+        _create(client, admin_headers, listeners=["http"])
+
+        resp = client.post(f"{LISTENERS}/http/close", headers=admin_headers)
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["credential_count"] == 1
+
+    @pytest.mark.parametrize("who", ["viewer_headers", "acme_admin"])
+    def test_only_a_caller_at_system_scope_closes_one(self, client, request, admin_headers, who):
+        headers = request.getfixturevalue(who)
+
+        resp = client.post(f"{LISTENERS}/http/close", headers=headers)
+
+        assert resp.status_code == 403, resp.text
+        assert _listeners(client, admin_headers)["http"] == (False, 0)
+
+
+class _Otel:
+    """The otel tables as the receiver that started at ``started`` fills them, None for a failed read."""
+
+    def __init__(self) -> None:
+        self.started: float | None = None
+
+    def execute(self, sql, parameters, settings):
+        if self.started is None:
+            raise OSError("ClickHouse is down")
+        assert parameters["service"].startswith("dfe-receiver")
+        if "names" in parameters:
+            return [("start_time_seconds", self.started)]
+        return [(self.started, 1)]
+
+
+@pytest.fixture
+def otel(monkeypatch) -> _Otel:
+    held = _Otel()
+    monkeypatch.setattr(ingest_api, "get_interactive_clickhouse_client", lambda settings: held)
+    return held
+
+
+def _compose(app, tmp_path) -> GitCrud:
+    """``_wire`` on a deployment that renders the receiver's config itself, rendered once."""
+    gc = _wire(app, tmp_path)
+    app.state.settings.deployment.target = "docker"
+    app.state.settings.deployment.app_config_dir = str(tmp_path / "app-config")
+    appconfig.render(gc, app.state.settings)
+    return gc
+
+
+def _restarts(client, headers) -> dict[str, list[str]]:
+    """Each listener still waiting on a restart, with the commands it waits on."""
+    resp = client.get(LISTENERS, headers=headers)
+    assert resp.status_code == 200, resp.text
+    return {i["name"]: i["restart_required"] for i in resp.json()["items"] if i["restart_required"]}
+
+
+class TestAChangeWaitingOnARestart:
+    """With no chart to restart the receiver, the list says which changes it has yet to take."""
+
+    def test_a_close_is_reported_until_the_receiver_starts_again(
+        self, client, app, admin_headers, orgs, tmp_path, otel
+    ):
+        _compose(app, tmp_path)
+        before = _restarts(client, admin_headers)
+        closed = client.post(f"{LISTENERS}/http/close", headers=admin_headers).json()
+
+        otel.started = time.time() - 3600
+        waiting = _restarts(client, admin_headers)
+        otel.started = None
+        unread = _restarts(client, admin_headers)
+        otel.started = time.time() + 1
+        taken = _restarts(client, admin_headers)
+        otel.started = None
+        forgotten = _restarts(client, admin_headers)
+
+        assert before == {}
+        assert closed["restart_required"]
+        assert list(waiting) == ["http"]
+        assert waiting["http"][0] in closed["restart_required"]
+        assert unread == waiting
+        assert taken == {}
+        assert forgotten == {}
+
+    def test_an_open_is_reported_the_same_way(
+        self, client, app, admin_headers, orgs, tmp_path, otel
+    ):
+        _compose(app, tmp_path)
+        _close(client, admin_headers, "grpc")
+        otel.started = time.time() + 1
+        assert _restarts(client, admin_headers) == {}
+
+        otel.started = time.time() - 3600
+        client.post(f"{LISTENERS}/grpc/open", headers=admin_headers)
+
+        assert list(_restarts(client, admin_headers)) == ["grpc"]
+        assert _listeners(client, admin_headers)["grpc"] == (False, 0)
+
+    def test_a_credential_that_closes_one_is_reported(
+        self, client, app, admin_headers, orgs, tmp_path, otel
+    ):
+        _compose(app, tmp_path)
+
+        _create(client, admin_headers, listeners=["otlp"])
+
+        assert list(_restarts(client, admin_headers)) == ["otlp"]
+
+    def test_a_chart_deployment_reports_none(
+        self, client, app, admin_headers, orgs, tmp_path, otel
+    ):
+        _wire(app, tmp_path)
+
+        _close(client, admin_headers, "http")
+
+        assert _restarts(client, admin_headers) == {}
 
 
 class TestYourOrg:
@@ -1702,6 +1901,15 @@ def replica_b(client, api_settings) -> Generator[TestClient]:
         yield other
 
 
+@pytest.fixture
+def lockless_b(replica_b, monkeypatch) -> TestClient:
+    """A second engine whose lock holds nothing back, as on a mount that keeps locks to one host."""
+    registry = replica_b.app.state.org_registry
+    monkeypatch.setattr(registry, "bearer_lock", nullcontext())
+    monkeypatch.setattr(registry.ingest_credentials, "_lock", nullcontext())
+    return replica_b
+
+
 class TestTwoReplicasWritingOneCredential:
     """The write that loses touches nothing the winner wrote, its token above all."""
 
@@ -1709,13 +1917,13 @@ class TestTwoReplicasWritingOneCredential:
         "theirs", [_rotate, _edit_off, _delete_and_create], ids=["rotate", "edit", "re-created"]
     )
     def test_a_write_made_during_a_deletes_revoke_is_kept(
-        self, client, app, admin_headers, orgs, replica_b, monkeypatch, theirs, audit_events
+        self, client, app, admin_headers, orgs, lockless_b, monkeypatch, theirs, audit_events
     ):
         token = _create(client, admin_headers, listeners=["http"]).json()["token"]
         won = {}
 
         def b_writes() -> None:
-            won["resp"] = theirs(replica_b, admin_headers)
+            won["resp"] = theirs(lockless_b, admin_headers)
             won["record"] = _record(app)
 
         _lands_during_the_revoke(monkeypatch, b_writes)
@@ -1735,11 +1943,11 @@ class TestTwoReplicasWritingOneCredential:
 
     @pytest.mark.parametrize("when", ["during-the-revoke", "at-the-unlink"])
     def test_a_delete_that_finds_its_credential_gone_answers_as_a_repeat_does(
-        self, client, app, admin_headers, orgs, replica_b, monkeypatch, when
+        self, client, app, admin_headers, orgs, lockless_b, monkeypatch, when
     ):
         etag = _create(client, admin_headers, listeners=["http"]).headers["ETag"]
         if when == "during-the-revoke":
-            _lands_during_the_revoke(monkeypatch, lambda: _delete(replica_b, admin_headers))
+            _lands_during_the_revoke(monkeypatch, lambda: _delete(lockless_b, admin_headers))
         else:
             _removed_at_the_unlink(monkeypatch)
 
@@ -1788,7 +1996,7 @@ class TestTwoReplicasWritingOneCredential:
         assert _stored_tokens(app, "agents") == won["tokens"]
 
     def test_an_edit_beaten_once_its_token_is_off_puts_the_winners_back(
-        self, client, app, admin_headers, orgs, replica_b, monkeypatch
+        self, client, app, admin_headers, orgs, lockless_b, monkeypatch
     ):
         _create(client, admin_headers, listeners=["http"])
         credentials = app.state.org_registry.ingest_credentials
@@ -1796,7 +2004,7 @@ class TestTwoReplicasWritingOneCredential:
         won = {}
 
         def beaten(credential) -> None:
-            won["token"] = _rotate(replica_b, admin_headers).json()["token"]
+            won["token"] = _rotate(lockless_b, admin_headers).json()["token"]
             revoking(credential)
 
         monkeypatch.setattr(credentials, "_revoking", beaten)
@@ -1807,7 +2015,7 @@ class TestTwoReplicasWritingOneCredential:
         assert _bearer(app, "http") == f"agents:{won['token']}\n"
 
     def test_an_org_disable_beaten_once_its_token_is_off_puts_it_back(
-        self, client, app, admin_headers, orgs, replica_b, monkeypatch
+        self, client, app, admin_headers, orgs, lockless_b, monkeypatch
     ):
         token = _create(client, admin_headers, listeners=["http"]).json()["token"]
         registry = app.state.org_registry
@@ -1818,7 +2026,7 @@ class TestTwoReplicasWritingOneCredential:
             calls.append(name)
             # The second revoke is the one the org write makes under its lock.
             if len(calls) == 2:
-                renamed = replica_b.put(
+                renamed = lockless_b.put(
                     f"/api/v1/orgs/{name}",
                     json={"display_name": "Beaten"},
                     headers=admin_headers,
@@ -1840,14 +2048,14 @@ class TestTwoReplicasWritingOneCredential:
         ids=["org-disabled", "edit-off", "delete", "rotate"],
     )
     def test_a_sync_storing_the_list_writes_what_a_peer_left(
-        self, client, app, admin_headers, orgs, replica_b, monkeypatch, theirs
+        self, client, app, admin_headers, orgs, lockless_b, monkeypatch, theirs
     ):
         _create(client, admin_headers, listeners=["http"])
         app.state.org_registry.token_listeners.release(["http"], actor="test")
         won = {}
 
         def peer_writes() -> None:
-            won["resp"] = theirs(replica_b, admin_headers)
+            won["resp"] = theirs(lockless_b, admin_headers)
             won["bearer"] = _bearer(app, "http")
 
         _lands_during_the_list_write(monkeypatch, app, peer_writes)
@@ -2679,3 +2887,23 @@ class TestAPutBackThatFails:
         assert resp.status_code == 500, resp.text
         [path] = _stored_paths(app, "agents")
         assert [line for line in lines if "token kept" in line and path in line]
+
+
+def test_a_closed_list_that_cannot_be_read_stops_the_write(
+    client, app, admin_headers, acme_admin, monkeypatch
+):
+    """One failed read, then a good one: nothing may be written or closed on the failed one."""
+    real, reads = TokenListenerStore.get, []
+
+    def get(self):
+        reads.append(1)
+        if len(reads) == 1:
+            raise UnreadableListenersError("read failed")
+        return real(self)
+
+    monkeypatch.setattr(TokenListenerStore, "get", get)
+    resp = _create(client, acme_admin)
+
+    assert (resp.status_code, resp.json()["code"]) == (503, "service_unavailable")
+    assert client.get(f"{BASE}/agents", headers=admin_headers).status_code == 404
+    assert "http" not in app.state.org_registry.token_listeners.get()

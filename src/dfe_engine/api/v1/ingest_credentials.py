@@ -25,9 +25,12 @@ else 409 ``conflict``, and may be sent again as it is. The exception is a delete
 has revoked the token by then: it keeps the credential without it and answers 409, and
 a rotate gives the credential a new one.
 
-A listener stays closed after its last credential goes. A delete names the listeners it
-leaves like that in ``closed_listeners``, and ``POST /ingest/listeners/{listener}/open``
-opens one.
+A listener is every org's, so only a caller holding ``org:ingest_credentials:write`` at
+system scope closes one: by ``POST /ingest/listeners/{listener}/close``, or by applying a
+credential that lists it. Anyone else's apply that lists an open listener answers 409
+``listener_open``. A listener stays closed after its last credential goes. A delete names
+the listeners it leaves like that in ``closed_listeners``, and
+``POST /ingest/listeners/{listener}/open`` opens one.
 
 Reads need ``org:read`` at the owning org's scope. Writes need
 ``org:ingest_credentials:write`` there, and at the scope of every other org the
@@ -37,6 +40,7 @@ it, ``org:write`` alone does not, so a role can hold it without org create and e
 
 import functools
 import re
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -60,6 +64,7 @@ from scalo.secrets.exceptions import SecretsError
 from dfe_engine.api.deps import (
     CurrentUser,
     check_action,
+    is_action_allowed,
     require_credential_reauth,
     require_org_action,
 )
@@ -70,6 +75,7 @@ from dfe_engine.auth import Scope
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud import ConcurrencyConflictError
+from dfe_engine.orgs.credential_lock import CredentialLockError
 from dfe_engine.orgs.ingest_credentials import (
     BEARER_LISTENERS,
     CREDENTIAL_ID_PATTERN,
@@ -86,12 +92,13 @@ from dfe_engine.orgs.ingest_tokens import (
     credential_secret_path,
     drop_token,
     listeners_left_closed,
+    listeners_needing_token,
     mint_token,
     new_token_id,
     store_token,
     sync_bearer_tokens,
 )
-from dfe_engine.orgs.registry import OrgRegistry
+from dfe_engine.orgs.registry import OrgRegistry, UnreadableOrgError
 from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.orgs.token_listeners import UnreadableListenersError
 from dfe_engine.secrets import DfeSecrets
@@ -289,7 +296,10 @@ def _desired(
     """
     orgs = spec.orgs if spec.orgs is not None else [org]
     default_org = spec.default_org if spec.default_org is not None else org
-    known = {registered.name for registered in registry.list()}
+    listed, unreadable = registry.snapshot()
+    if broken := sorted(unreadable.intersection(orgs)):
+        raise UnreadableOrgError(broken)
+    known = {registered.name for registered in listed}
     errors: list[FieldError] = []
     for index, bound in enumerate(orgs):
         if bound not in known:
@@ -326,6 +336,41 @@ def _check_bound_orgs(request: Request, user: Any, credential: IngestCredential)
     for bound in credential.orgs:
         if bound != credential.org:
             check_action(request, user, action, scope=Scope(type="org", id=bound))
+
+
+def _refuse_open_listeners(request: Request, user: Any, credential: IngestCredential) -> None:
+    """409 ``listener_open`` where *credential* would close a listener for a caller who may not.
+
+    Raises:
+        ProblemError: 409 ``listener_open``, or 503 ``service_unavailable`` where the list of
+            closed listeners can't be read.
+    """
+    if is_action_allowed(request, user, scopes_dict["org_ingest_credentials_write"]):
+        return
+    registry = _registry(request)
+    try:
+        closed = registry.token_listeners.get()
+    except Exception as exc:  # what can't be read can't be said to be closed
+        raise backend_failure(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            "The list of closed ingest listeners can't be read, so nothing was written; the "
+            "engine log has the reason",
+            exc,
+            event="closed ingest listeners not read",
+        ) from exc
+    shut = listeners_needing_token(replace(Tenancy.read(registry), token_listeners=closed))
+    opened = [name for name in credential.listeners if name not in shut]
+    if not opened:
+        return
+    named = ", ".join(f"'{name}'" for name in opened)
+    closes = " and ".join(f"POST /api/v1/ingest/listeners/{name}/close" for name in opened)
+    raise ProblemError(
+        409,
+        f"No token is needed yet on listener {named}, which every org's senders share. Ask an "
+        f"operator to close it first: {closes}",
+        code="listener_open",
+    )
 
 
 def unreadable_listeners(exc: UnreadableListenersError) -> ProblemError:
@@ -388,6 +433,23 @@ def _changed_since_read(
     )
 
 
+def _require_added_orgs(
+    registry: OrgRegistry, credential: IngestCredential, current: IngestCredential | None
+) -> None:
+    """Raise 409 ``conflict`` where an org *credential* adds has gone since the request was checked.
+
+    One *current* binds already cannot go, since an org delete refuses while it is bound.
+    """
+    bound = current.orgs if current is not None else []
+    gone = [org for org in credential.orgs if org not in bound and registry.get(org) is None]
+    if gone:
+        raise ProblemError(
+            409,
+            f"Org '{gone[0]}' was deleted while this request was writing the credential",
+            code=ErrorCode.CONFLICT,
+        )
+
+
 def _store(
     request: Request,
     credential: IngestCredential,
@@ -405,12 +467,19 @@ def _store(
         ProblemError: 409 ``credential_id_taken`` when another org took the id first.
         ProblemError: 412 or 409 ``conflict`` when another write created, changed or
             removed it since, as :func:`_changed_since_read` judges, and 409
-            ``conflict`` when the deploy repo kept moving under the listener list.
+            ``conflict`` when the deploy repo kept moving under the listener list, or an
+            org it names was deleted.
         ListenersNotStoredError: Answered 503, an edit that drops a listener the list
             could not be shown to hold.
     """
+    registry = _registry(request)
     try:
-        return _registry(request).ingest_credentials.put(credential, new=new, current=current)
+        return registry.ingest_credentials.put(
+            credential,
+            new=new,
+            current=current,
+            admit=functools.partial(_require_added_orgs, registry, credential, current),
+        )
     except CredentialIdTakenError as exc:
         raise ProblemError(409, str(exc), code="credential_id_taken") from exc
     except CredentialChangedError as exc:
@@ -589,6 +658,14 @@ def _mint(
         except Exception as exc:
             try:
                 _put_back_record(request, credential)
+            except CredentialLockError:
+                # Nobody was given the token, so it goes now and no sync can make it live.
+                _drop_quietly(secrets, credential)
+                _registry(request).leave(
+                    f"put-back:{credential.token_id}",
+                    functools.partial(_put_back_record, request, credential),
+                )
+                raise
             finally:
                 _drop_unless_named(request, credential)
             if closed:
@@ -726,7 +803,8 @@ async def apply_ingest_credential(
     answers 200, and ``apps_sync_error`` says so where the bearer secrets were not
     rewritten. A credential id is unique across every org, so creating one another org
     holds answers 409 ``credential_id_taken``, as does the engine's own
-    ``dfe-engine-synthetic-data``. A binding the receiver could not
+    ``dfe-engine-synthetic-data``. Below system scope, listing a listener that needs no
+    token yet answers 409 ``listener_open``. A binding the receiver could not
     hold answers 422 ``invalid_binding`` with a field error for each problem. A write
     another one got to first answers 412 where its precondition no longer holds, else
     409 ``conflict``, and changes nothing.
@@ -758,6 +836,7 @@ async def apply_ingest_credential(
         )
     desired = _desired(registry, org, credential, body)
     _check_bound_orgs(request, user, desired)
+    await run_blocking(functools.partial(_refuse_open_listeners, request, user, desired))
     response.headers["ETag"] = credential_etag(desired)
 
     if current is not None:
