@@ -177,6 +177,17 @@ def group_of_user(user: str) -> str | None:
     return group if group and group_user_name(group) == user else None
 
 
+def org_of_user(user: str) -> str | None:
+    """The org a pinned user name was made from, or None for any other name."""
+    org = user.removeprefix(org_user_name(""))
+    return org if org and org_user_name(org) == user else None
+
+
+def org_secret_path(org: str) -> str:
+    """Where an org's pinned CH user password lives in the engine's secrets store."""
+    return f"ch/orgs/{org}"
+
+
 def group_secret_path(group: str) -> str:
     """Where a group's CH user password lives in the engine's secrets store."""
     return f"ch/groups/{group}"

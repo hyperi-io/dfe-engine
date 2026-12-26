@@ -201,13 +201,24 @@ class OrgLifecycleManager:
         removed: list[str],
     ) -> None:
         with self._lock:
-            self._registry.delete(name, held=held)
+            # Stored ahead of the record going, so a delete cut short is known after a restart.
+            self._registry.begin_delete(name)
+            try:
+                self._registry.delete(name, held=held)
+            except Exception:
+                self._registry.abandon_delete(name)
+                raise
             audit_org_change(admin_id=admin_id, org_name=name, change="deleted")
             # Once the org has gone, so a refused delete leaves them, and nothing made during it stays.
             if self._stores is not None:
                 clear_earlier_org(
-                    actor=admin_id, org=name, removed_providers=removed, stores=self._stores
+                    actor=admin_id,
+                    org=name,
+                    passwords_required=False,
+                    removed_providers=removed,
+                    stores=self._stores,
                 )
+            self._registry.finish_delete(name)
 
     def _drop_groups_with_no_record(self, name: str) -> None:
         """Take back the groups a create made for an org it could not write."""

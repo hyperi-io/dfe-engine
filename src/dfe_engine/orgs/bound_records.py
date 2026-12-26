@@ -27,6 +27,7 @@ from dfe_engine.auth.audit import (
 from dfe_engine.auth.identity_links import unlink_provider
 from dfe_engine.auth.membership import forget_member
 from dfe_engine.auth.oidc.credential_env import delete_stored_secrets
+from dfe_engine.governance.ch.models import group_secret_path, org_secret_path
 from dfe_engine.orgs.role_groups import (
     OrgRecordsLeftError,
     drop_org_role_groups,
@@ -65,7 +66,7 @@ class OrgStores:
         keys: API keys.
         accounts: Accounts.
         providers: Sign-in providers.
-        secrets: Where the providers' secrets are stored.
+        secrets: Where the providers' secrets and the ClickHouse passwords are stored.
         registry: The org registry, which holds the ingest credentials.
     """
 
@@ -220,8 +221,36 @@ def remove_org_providers(
         audit_resource_change(actor, "oidc_provider", name, "deleted")
 
 
+def _forget_passwords(*, org: str, required: bool, stores: OrgStores) -> None:
+    """Delete the stored ClickHouse passwords of *org* and its two groups, so a later org of the name gets its own.
+
+    With *required* False one that will not go is logged and left to the reconcile that drops its user.
+    """
+    if stores.secrets is None:
+        return
+    # A same-named group tied elsewhere is still there, and keeps its password.
+    gone = [name for name in org_role_groups(org=org) if not stores.groups.holds(name)]
+    for path in [org_secret_path(org), *map(group_secret_path, gone)]:
+        try:
+            stores.secrets.delete(path)
+        except Exception as exc:
+            if required:
+                raise
+            logger.warning(
+                "ClickHouse password not deleted, so the next reconcile deletes it",
+                org=org,
+                secret=path,
+                error=str(exc),
+            )
+
+
 def clear_earlier_org(
-    *, actor: str, org: str, removed_providers: list[str] | None = None, stores: OrgStores
+    *,
+    actor: str,
+    org: str,
+    passwords_required: bool = True,
+    removed_providers: list[str] | None = None,
+    stores: OrgStores,
 ) -> None:
     """Remove what is bound to *org*: its ingest tokens, its two groups, then its keys, providers and accounts.
 
@@ -230,6 +259,7 @@ def clear_earlier_org(
     Args:
         actor: Who the audit events name.
         org: The org's name.
+        passwords_required: False for a delete, whose ClickHouse passwords the reconcile also deletes.
         removed_providers: Collects the sign-in providers deleted, for the caller to stop serving.
         stores: Where the records are.
 
@@ -246,6 +276,7 @@ def clear_earlier_org(
             for credential in stores.registry.remove_left_credentials(org):
                 audit_resource_change(actor, "ingest_credential", credential, "deleted")
         drop_org_role_groups(group_store=stores.groups, org=org)
+        _forget_passwords(org=org, required=passwords_required, stores=stores)
         if stores.keys is not None:
             revoke_org_keys(actor=actor, identifiers=identifiers, key_store=stores.keys, org=org)
         if stores.accounts is None:

@@ -6,6 +6,7 @@
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
+import errno
 import threading
 
 import pytest
@@ -13,15 +14,23 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from scalo.secrets.exceptions import SecretNotFoundError
 
+from dfe_engine.api.deps import _registries
 from dfe_engine.api.v1 import accounts as accounts_routes
 from dfe_engine.api.v1 import oidc_providers as provider_routes
 from dfe_engine.api.v1 import orgs as orgs_routes
 from dfe_engine.auth.api_keys import APIKeyStore
+from dfe_engine.auth.groups import GroupStore
 from dfe_engine.auth.oidc.models import OIDCProvider
+from dfe_engine.settings import DFESettings, SeedOrg
 from tests.support.present import present
+from tests.support.reauth import create_app_without_reauth
 
 ORGS = "/api/v1/orgs"
 PASSWORD = "Correct-Horse-Battery-9"
+
+
+def _disk_full(*_args: object, **_kwargs: object) -> None:
+    raise OSError(errno.ENOSPC, "No space left on device")
 
 
 def _bound(*, app: FastAPI, org: str) -> dict[str, list[str]]:
@@ -411,3 +420,97 @@ class TestKeysAndTheirFiles:
         assert resp.status_code == 201, resp.text
         assert client.get(credential, headers=admin_headers).status_code == 404
         assert token not in (app.state.dfe_secrets.get_or_none("ingest/bearer-tokens/http") or "")
+
+
+class TestStoredPasswords:
+    def test_an_org_delete_takes_its_clickhouse_passwords(
+        self, admin_headers: dict[str, str], app: FastAPI, client: TestClient, two_orgs: None
+    ):
+        secrets = app.state.dfe_secrets
+        paths = ["ch/orgs/globex", "ch/groups/globex-admins", "ch/groups/globex-viewers"]
+        for path in [*paths, "ch/orgs/initech"]:
+            secrets.put(path, "old-password")
+
+        assert client.delete(f"{ORGS}/globex", headers=admin_headers).status_code == 204
+
+        assert [secrets.exists(path) for path in paths] == [False, False, False]
+        assert secrets.exists("ch/orgs/initech")
+
+    def test_a_new_org_takes_no_password_left_from_an_earlier_one(
+        self, admin_headers: dict[str, str], app: FastAPI, client: TestClient
+    ):
+        secrets = app.state.dfe_secrets
+        secrets.put("ch/orgs/globex", "old-password")
+
+        assert client.post(ORGS, headers=admin_headers, json={"name": "globex"}).status_code == 201
+
+        assert not secrets.exists("ch/orgs/globex")
+
+
+class TestSeedAfterADeadDelete:
+    @staticmethod
+    def _dead_delete(
+        *,
+        admin_headers: dict[str, str],
+        app: FastAPI,
+        client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Delete acme with its group files refusing every write, as a full disk does."""
+        assert client.post(ORGS, headers=admin_headers, json={"name": "acme"}).status_code == 201
+        app.state.account_store.create("free", PASSWORD, groups=["acme-admins"])
+        app.state.group_store.add_member("acme-admins", "free")
+        with monkeypatch.context() as patch:
+            for method in ("delete", "update", "remove_member"):
+                patch.setattr(GroupStore, method, _disk_full)
+            assert client.delete(f"{ORGS}/acme", headers=admin_headers).status_code == 500
+        assert app.state.group_store.get("acme-admins").members == ["free"]
+
+    @pytest.mark.parametrize("disk", ["freed", "still full"])
+    def test_the_seed_finishes_the_delete_or_leaves_the_org_unmade(
+        self,
+        disk: str,
+        admin_headers: dict[str, str],
+        api_settings: DFESettings,
+        app: FastAPI,
+        client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        self._dead_delete(
+            admin_headers=admin_headers, app=app, client=client, monkeypatch=monkeypatch
+        )
+        api_settings.orgs.seed_orgs = [SeedOrg(name="acme")]
+        if disk == "still full":
+            monkeypatch.setattr(GroupStore, "update", _disk_full)
+
+        _registries.clear()
+        again = create_app_without_reauth(settings=api_settings)
+        with TestClient(again):
+            seeded = again.state.org_registry.get("acme") is not None
+            members = again.state.group_store.get("acme-admins").members
+        _registries.clear()
+
+        assert (seeded, members) == ((True, []) if disk == "freed" else (False, ["free"]))
+
+
+def test_a_password_that_will_not_delete_fails_the_create_and_not_the_delete(
+    admin_headers: dict[str, str],
+    app: FastAPI,
+    client: TestClient,
+    two_orgs: None,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    real = app.state.dfe_secrets.delete
+
+    def delete(path: str) -> None:
+        if path.startswith("ch/"):
+            raise RuntimeError("store is read-only")
+        real(path)
+
+    monkeypatch.setattr(app.state.dfe_secrets, "delete", delete)
+
+    assert client.delete(f"{ORGS}/globex", headers=admin_headers).status_code == 204
+    again = client.post(ORGS, headers=admin_headers, json={"name": "globex"})
+
+    assert again.status_code >= 500, again.text
+    assert app.state.org_registry.get("globex") is None

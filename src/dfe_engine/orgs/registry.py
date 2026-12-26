@@ -24,6 +24,7 @@ Usage::
 """
 
 import builtins
+import hashlib
 import re
 import threading
 from collections.abc import Callable
@@ -48,7 +49,7 @@ from dfe_engine.orgs.models import (
     HomeOrgError,
     Org,
 )
-from dfe_engine.orgs.tenant_scope import colliding_org, collision_refusal
+from dfe_engine.orgs.tenant_scope import colliding_org, collision_refusal, org_tenant_ids
 from dfe_engine.orgs.token_listeners import TokenListenerStore
 from dfe_engine.yaml_utils import contained_yaml_file, yaml_dump, yaml_load_cached
 
@@ -119,6 +120,10 @@ class OrgRegistry:
         self.home: HomeOrgStore | None = None
         # The files reported as not loading, so each is logged once until it loads again.
         self._reported: set[str] = set()
+        # The digest of each file that failed twice, which is not parsed again while it matches.
+        self._failed: dict[str, bytes] = {}
+        # The orgs last reported as claiming one tenant id, so each clash is logged once.
+        self._clash: frozenset[str] = frozenset()
 
     # ------------------------------------------------------------------
     # Public API
@@ -284,6 +289,7 @@ class OrgRegistry:
             updated_at=now,
         )
         self._write(path, org)
+        self.finish_delete(name)
         self._changed(name)
         return org
 
@@ -297,13 +303,17 @@ class OrgRegistry:
             Org if found, None otherwise.
 
         Raises:
-            UnreadableOrgError: Its file does not load.
+            UnreadableOrgError: Its file does not load, or another org claims one of its
+                tenant ids.
         """
         try:
             path = self._path(name)
         except KeyError:
             return None
-        return self._load(path)
+        org = self._load(path)
+        if org is not None and name in self._claiming_one_id(self._read_all()[0]):
+            raise UnreadableOrgError([name])
+        return org
 
     def list(self) -> builtins.list[Org]:
         """Return the orgs whose files load.
@@ -314,7 +324,16 @@ class OrgRegistry:
         return self.snapshot()[0]
 
     def snapshot(self) -> tuple[builtins.list[Org], frozenset[str]]:
-        """The orgs whose files load, and the names of those whose files do not, in one read."""
+        """The orgs whose files load, and the names of those whose files do not, in one read.
+
+        Orgs claiming one tenant id count as not loading, since neither's rows can be told apart.
+        """
+        orgs, unreadable = self._read_all()
+        clashing = self._claiming_one_id(orgs)
+        return [org for org in orgs if org.name not in clashing], unreadable | clashing
+
+    def _read_all(self) -> tuple[builtins.list[Org], frozenset[str]]:
+        """Every org whose file parses, and the names of the files that do not."""
         orgs: builtins.list[Org] = []
         unreadable: set[str] = set()
         for path in sorted(self._dir.glob("*.yaml")):
@@ -326,6 +345,23 @@ class OrgRegistry:
             if org is not None:
                 orgs.append(org)
         return orgs, frozenset(unreadable)
+
+    def _claiming_one_id(self, orgs: builtins.list[Org]) -> frozenset[str]:
+        """The names of the orgs that declare a tenant id another of *orgs* declares."""
+        holders: dict[str, set[str]] = {}
+        for org in orgs:
+            for tenant in org_tenant_ids(org):
+                holders.setdefault(tenant, set()).add(org.name)
+        shared = {tenant: names for tenant, names in holders.items() if len(names) > 1}
+        clashing = frozenset().union(*shared.values())
+        if clashing and clashing != self._clash:
+            logger.error(
+                "orgs claim one tenant id, so each is skipped until their files are fixed",
+                orgs=sorted(clashing),
+                tenant_ids=sorted(shared),
+            )
+        self._clash = clashing
+        return clashing
 
     def unreadable(self) -> frozenset[str]:
         """The names of the orgs whose files do not load."""
@@ -446,6 +482,35 @@ class OrgRegistry:
                 raise RecordNotChangedError(f"Org '{name}' not removed") from exc
         self._changed(name)
 
+    def begin_delete(self, name: str) -> None:
+        """Store that org *name* is being deleted, until what is bound to it has gone.
+
+        Raises:
+            RecordNotChangedError: If the disk refused the mark.
+        """
+        mark = self._delete_mark(name)
+        try:
+            mark.parent.mkdir(exist_ok=True)
+            mark.touch()
+        except OSError as exc:
+            raise RecordNotChangedError(f"Org '{name}' not removed") from exc
+
+    def finish_delete(self, name: str) -> None:
+        """Forget the mark of :meth:`begin_delete`. A disk that keeps it is logged."""
+        try:
+            self._delete_mark(name).unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("mark of a finished org delete not removed", org=name, error=str(exc))
+
+    def abandon_delete(self, name: str) -> None:
+        """Forget the mark of a delete that left org *name*'s record where it was."""
+        if self._path(name).exists():
+            self.finish_delete(name)
+
+    def delete_unfinished(self, name: str) -> bool:
+        """Whether a delete of org *name* stopped before what was bound to it had gone."""
+        return self._delete_mark(name).exists()
+
     def remove_left_credentials(self, name: str) -> builtins.list[str]:
         """Remove the ingest credentials left under *name*, which has no record, with their tokens.
 
@@ -489,6 +554,10 @@ class OrgRegistry:
     # Internal helpers
     # ------------------------------------------------------------------
 
+    def _delete_mark(self, name: str) -> Path:
+        """The file whose presence says a delete of org *name* is unfinished."""
+        return self._dir / ".deleting" / self._path(name).stem
+
     def _is_home(self, *, name: str) -> bool:
         """Whether *name* is your org. An unreadable doc refuses with ``HomeOrgError``, since it may name *name*."""
         try:
@@ -522,6 +591,10 @@ class OrgRegistry:
         Raises:
             UnreadableOrgError: The file is there and does not load.
         """
+        # Taken ahead of the parse, and only for a file that has failed before.
+        seen = _digest(path) if path.name in self._reported else None
+        if seen is not None and self._failed.get(path.name) == seen:
+            raise UnreadableOrgError([path.stem])
         try:
             data: dict = yaml_load_cached(path)
             data["name"] = path.stem
@@ -538,8 +611,11 @@ class OrgRegistry:
                     file=str(path),
                     error_type=type(exc).__name__,
                 )
+            if seen is not None and not isinstance(exc, OSError):
+                self._failed[path.name] = seen
             raise UnreadableOrgError([path.stem]) from exc
         self._reported.discard(path.name)
+        self._failed.pop(path.name, None)
         return org
 
     def _write(self, path: Path, org: Org) -> None:
@@ -567,6 +643,14 @@ def refuse_bound_delete(name: str, credentials: IngestCredentialRegistry) -> Non
         raise OrgBoundError(
             f"Org '{name}' is bound by ingest credential {held}: take it out of their orgs first"
         )
+
+
+def _digest(path: Path) -> bytes | None:
+    """The digest of *path*'s bytes, None where they can't be read."""
+    try:
+        return hashlib.sha256(path.read_bytes()).digest()
+    except OSError:
+        return None
 
 
 def _now() -> str:

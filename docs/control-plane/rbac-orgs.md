@@ -16,6 +16,8 @@ An org file that does not load leaves its org out, and the engine logs one error
 - A write or delete that needs the file answers `503` naming it, and changes nothing. That includes creating any org and changing another org's `org_ids`, because tenant ids are checked across orgs.
 - The boot seed creates no org.
 
+Org files declaring one tenant id are treated the same way, every one of them, because their rows can't be told apart. One error names them, and the fix is in the files.
+
 ### 6.2 Org Creation Flow
 
 `POST /api/v1/orgs` stores the org's tenant ids in its hunts, creates the org and its `<org>-admins` and `<org>-viewers` groups, then reconciles ClickHouse RBAC and asks dfe-hyperdx for a team (`src/dfe_engine/api/v1/orgs.py`, `src/dfe_engine/orgs/lifecycle.py`).
@@ -75,8 +77,8 @@ A reconcile that raises, ClickHouse unreachable being the usual cause, is logged
 A hunt stores the tenant ids each of its customer orgs resolved to, because the hunt runner reads the deploy repo and the org registry is not in it. `POST /api/v1/orgs`, and `PUT` and `DELETE` on `/api/v1/orgs/{name}`, store the org's tenant ids afresh in every hunt naming it, as one deploy-repo commit, before the org itself is written. A hunt write that fails leaves the org as it was, so the same request can be sent again, and a `PUT` with nothing changed repairs a hunt holding stale ids.
 
 - Delete: the hunt keeps the org's name and loses its ids, so it fails as `unknown_customers` and holds its watermark until someone edits it.
-- Bound records: the delete removes the org's providers and accounts and revokes its API keys, takes `<org>-admins` and `<org>-viewers` off every other key, then drops both groups. A key that named no other group is revoked, and provider ids come off keys as names do.
-- A create removes whatever an earlier org of the name left, its ingest tokens included. The boot seed removes nothing: it writes a missing org back with what is stored under its name and logs one warning with the counts. A delete clears everything before it answers, so only a delete that died leaves records for a seed to revive.
+- Bound records: the delete removes the org's providers and accounts and revokes its API keys, takes `<org>-admins` and `<org>-viewers` off every other key, then drops both groups and their ClickHouse passwords, with the org's own. A key that named no other group is revoked, and provider ids come off keys as names do. A group written by hand for the org is the operator's to remove.
+- A create removes whatever an earlier org of the name left, its ingest tokens included. The boot seed writes a missing org back with what is stored under its name and logs one warning with the counts. Where a delete of that org was cut short, the seed first removes what it left, and creates nothing while it can't.
 - A group file that does not load stops the delete or create with `503`. So does an API key, account or sign-in provider file, for any delete and for a create it may name. The key list and revoke answer `503` for any damaged key file.
 - Rename: an org's name is its identity, so `PUT` cannot change it.
 - Review: production with `DFE_ENGINE_GITOPS_MODE=team` puts the hunt change on one review branch, the org answer has the `X-DFE-Review-Required` header, and the runner keeps the old ids until it is merged.

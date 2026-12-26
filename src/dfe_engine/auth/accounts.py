@@ -545,6 +545,17 @@ class AccountStore:
             self._write(path, account)
         return account
 
+    def drop_identities(self, username: str, *, provider: str) -> None:
+        """Take every sign-in through *provider* off *username*, as the account is stored now.
+
+        Raises:
+            KeyError: If no account with *username* exists.
+        """
+        with self._changing(username) as (path, account):
+            kept = [identity for identity in account.identities if identity.provider != provider]
+            updates = _access_updates(account, {"identities": kept})
+            self._write(path, account.model_copy(update={**updates, "updated_at": _now()}))
+
     def record_sign_in(self, username: str) -> None:
         """Stamp ``last_login_at`` with now and leave ``updated_at``, since a sign-in changes nothing on the account. An unknown username records nothing."""
         if self._stored(username) is None:
@@ -652,7 +663,14 @@ class AccountStore:
             raise KeyError(username)
         if not allow_protected:
             self.protected.check_account_delete(username)
-        path.unlink()
+        try:
+            # Under the lock, or a write under way would put the file back.
+            with _locked(path, "r"):
+                path.unlink()
+        except FileNotFoundError:
+            raise KeyError(username) from None
+        except PermissionError:
+            path.unlink()  # no write can be under way on a file that can't be opened
 
     def verify_password(self, username: str, password: str) -> bool:
         """Check whether *password* matches the stored hash.

@@ -132,10 +132,9 @@ def unlink_provider(
             if account.source_provider == provider:
                 store.delete(account.username)
             continue
-        kept = [identity for identity in account.identities if identity.provider != provider]
-        if len(kept) == len(account.identities):
+        if all(identity.provider != provider for identity in account.identities):
             continue
-        store.update(account.username, identities=kept)
+        store.drop_identities(account.username, provider=provider)
         store.end_sessions(account.username)
         changed.append(account.username)
     return changed

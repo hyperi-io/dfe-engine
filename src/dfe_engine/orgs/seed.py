@@ -9,22 +9,23 @@
 """Organisation seeding from settings.
 
 A seeded org is created only when the registry does not hold it, so an org edited
-in the console keeps its edits across restarts, and no org is ever deleted. The seed
-removes nothing: a missing org is written back with the members, accounts, keys and
-providers stored under its name, and one warning counts them. A delete clears them all
-before it answers, so only a delete that died leaves any for a seed to revive. The seed
-rewrites no hunt, so a hunt naming a seeded org keeps what it stored: one whose org was
-deleted holds no ids for it and stays refused until it is edited.
+in the console keeps its edits across restarts, and no org is ever deleted. A missing
+org is written back with the members, accounts, keys and providers stored under its
+name, and one warning counts them. Where a delete of it was cut short, the seed first
+removes what that delete left, and creates nothing while it can't. The seed rewrites no
+hunt, so a hunt naming a seeded org keeps what it stored: one whose org was deleted
+holds no ids for it and stays refused until it is edited.
 """
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from scalo.logger import logger
 
 from dfe_engine.auth.audit import audit_org_change
 from dfe_engine.gitops.repo import GitopsRemoteError
-from dfe_engine.orgs.bound_records import key_identifiers
-from dfe_engine.orgs.role_groups import org_group_twin, org_role_groups
+from dfe_engine.orgs.bound_records import clear_earlier_org, key_identifiers
+from dfe_engine.orgs.role_groups import OrgRecordsLeftError, org_group_twin, org_role_groups
 from dfe_engine.orgs.tenant_scope import org_tenant_ids
 
 if TYPE_CHECKING:
@@ -65,6 +66,21 @@ def _stored_under(*, name: str, registry: OrgRegistry, stores: OrgStores) -> dic
         "providers": sum(provider.org == name for _, provider in providers),
         "ingest_credentials": sum(c.org == name for c in registry.ingest_credentials.readable()),
     }
+
+
+def _finish_delete(*, name: str, registry: OrgRegistry, stores: OrgStores) -> bool:
+    """Remove what a delete of *name* left behind. False, with an error logged, where it stays."""
+    try:
+        clear_earlier_org(actor=SEED_ACTOR, org=name, stores=replace(stores, registry=registry))
+    except OrgRecordsLeftError as exc:
+        logger.error(
+            "organisation not seeded: a delete of it was cut short, and what was bound to it "
+            "can't be removed",
+            org=name,
+            error=str(exc.__cause__ or exc),
+        )
+        return False
+    return True
 
 
 def seed_orgs(
@@ -132,6 +148,10 @@ def seed_orgs(
                 org=seed.name,
                 hunts=sorted({h.hunt for h in held}),
             )
+            continue
+        if registry.delete_unfinished(seed.name) and not _finish_delete(
+            name=seed.name, registry=registry, stores=stores
+        ):
             continue
         kept = _stored_under(name=seed.name, registry=registry, stores=stores)
         if any(kept.values()):

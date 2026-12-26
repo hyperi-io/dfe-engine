@@ -54,7 +54,7 @@ from dfe_engine.api.deps import (
 )
 from dfe_engine.api.v1.sources import held_source_orgs
 from dfe_engine.auth.rbac_scopes import scopes_dict
-from dfe_engine.governance.ch.models import DEFAULT_SERVICE_ROLES, org_user_name
+from dfe_engine.governance.ch.models import DEFAULT_SERVICE_ROLES, org_secret_path, org_user_name
 from dfe_engine.schema.plan import object_names
 
 router = APIRouter(prefix="/hyperdx", tags=["Search"])
@@ -146,7 +146,7 @@ def _resolve_identity(request: Request, user) -> ConnectionIdentity | _Refusal:
         return _Refusal("no_single_org", "caller does not resolve to exactly one org")
 
     org = matched[0]
-    return ConnectionIdentity(org.name, org_user_name(org.name), f"ch/orgs/{org.name}")
+    return ConnectionIdentity(org.name, org_user_name(org.name), org_secret_path(org.name))
 
 
 def hyperdx_identity(request: Request, user) -> str:

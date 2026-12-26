@@ -23,10 +23,10 @@ from scalo.logger import logger
 from scalo.secrets.exceptions import SecretAlreadyExistsError
 
 from dfe_engine.clickhouse.errors import is_connection_error
-from dfe_engine.clickhouse.quoting import quote_identifier
+from dfe_engine.clickhouse.quoting import quote_identifier, quote_literal
 from dfe_engine.orgs.tenant_scope import org_tenant_ids
 from dfe_engine.schema.require import missing_objects
-from dfe_engine.secrets import mint_value
+from dfe_engine.secrets import SecretNameHeldError, mint_value
 
 from .models import (
     DB,
@@ -41,6 +41,8 @@ from .models import (
     group_of_user,
     group_secret_path,
     meta_projection,
+    org_of_user,
+    org_secret_path,
     org_user_name,
     role_name,
     tenant_policy_name,
@@ -136,6 +138,36 @@ def _stale_group_users(existing_group_users: set[str], bindings: list[Any]) -> l
         for user in sorted(existing_group_users)
         if user.startswith(GROUP_USER_PREFIX) and user not in desired
     ]
+
+
+def _unstored_hash() -> str:
+    """The sha256 of a password minted and thrown away, so nothing can sign in with it."""
+    return hashlib.sha256(mint_value().encode()).hexdigest()
+
+
+def _dropped_secrets(
+    org_users: set[str],
+    kept_orgs: set[str],
+    group_users: set[str],
+    bindings: list[Any],
+) -> list[tuple[str, str, str, str]]:
+    """(user, kind, name, secret path) for each dropped user whose secret goes with it.
+
+    An org whose file does not load is in ``kept_orgs``, and a group bound under another
+    user name keeps its secret.
+    """
+    found = [
+        (user, "org", org, org_secret_path(org))
+        for user in sorted(org_users)
+        if (org := org_of_user(user)) is not None and org not in kept_orgs
+    ]
+    bound = {b.group for b in bindings}
+    found += [
+        (user, "group", group, group_secret_path(group))
+        for user in _stale_group_users(group_users, bindings)
+        if (group := group_of_user(user)) is not None and group not in bound
+    ]
+    return found
 
 
 def compute_drops(
@@ -360,6 +392,23 @@ class ChRbacReconciler:
                 self._secrets.put(path, provided)
         return hashlib.sha256(provided.encode()).hexdigest()
 
+    def _principal_hash(self, path: str, label: str, result: ReconcileResult) -> str:
+        """:meth:`_hash_for` for an org or group user, recorded in ``result``.
+
+        A name its deleted secret still holds costs that user its password, never the run.
+        """
+        try:
+            pw_hash = self._hash_for(path)
+        except SecretNameHeldError as exc:
+            logger.warning("CH user password not stored", principal=label, error=str(exc))
+            result.errors.append(
+                f"the password of {label} was not stored: its deleted secret still holds the name"
+            )
+            # Not the earlier owner's, which the user would otherwise keep.
+            return _unstored_hash()
+        result.minted.append(label)
+        return pw_hash
+
     def _service_hashes(self, service_roles: list[Any], result: ReconcileResult) -> dict[str, str]:
         """Hash every minted service user that has a password, recording each in ``result``."""
         hashes: dict[str, str] = {}
@@ -407,37 +456,41 @@ class ChRbacReconciler:
                     failed |= self._apply(stmt.fallback(), result)
         return failed
 
-    def _forget_dropped_groups(
+    def _forget_dropped(
         self,
-        dropped_users: list[str],
-        bindings: list[Any],
+        dropped: list[tuple[str, str, str, str]],
         failed: set[str],
         result: ReconcileResult,
     ) -> None:
-        """Delete the secret of each group whose user was dropped and no binding still names.
+        """Delete the secret of each (user, kind, name, path) dropped.
 
         A drop that failed keeps its secret, because that user is still live and the
         stored password is still the one it answers to. The next run drops it again.
+        A delete that failed puts the user back under a password nothing holds, so
+        the next run finds it and tries again.
         """
         if self._secrets is None:
             return
-        bound = {b.group for b in bindings}
-        for user in dropped_users:
-            group = group_of_user(user)
-            if group is None or group in bound or _drop_user(user) in failed:
+        for user, kind, name, path in dropped:
+            if _drop_user(user) in failed:
                 continue
             try:
-                self._secrets.delete(group_secret_path(group))
-            except Exception as exc:  # the user is gone, so a leftover secret opens nothing
-                logger.warning(
-                    "deleting a dropped group's secret failed", group=group, error=str(exc)
-                )
+                self._secrets.delete(path)
+            except Exception as exc:
+                logger.warning("deleting a dropped user's secret failed", user=user, error=str(exc))
                 result.errors.append(
-                    f"deleting the secret of dropped group {group!r} failed; "
+                    f"deleting the secret of dropped {kind} {name!r} failed; "
                     "the engine log has the reason"
                 )
+                self._apply(
+                    [
+                        f"CREATE USER IF NOT EXISTS {quote_identifier(user)} IDENTIFIED WITH "
+                        f"sha256_hash BY {quote_literal(_unstored_hash())}"
+                    ],
+                    result,
+                )
                 continue
-            result.forgotten.append(f"group/{group}")
+            result.forgotten.append(f"{kind}/{name}")
 
     def _materialise(
         self,
@@ -633,11 +686,11 @@ class ChRbacReconciler:
         org_hashes: dict[str, str] = {}
         if self._secrets is not None:
             for o in orgs:
-                org_hashes[o.name] = self._hash_for(f"ch/orgs/{o.name}")
-                result.minted.append(f"org/{o.name}")
+                path = org_secret_path(o.name)
+                org_hashes[o.name] = self._principal_hash(path, f"org/{o.name}", result)
             for b in bindings:
-                group_hashes[b.group] = self._hash_for(group_secret_path(b.group))
-                result.minted.append(f"group/{b.group}")
+                path = group_secret_path(b.group)
+                group_hashes[b.group] = self._principal_hash(path, f"group/{b.group}", result)
 
         missing_roles: list[str] = []
         existing_roles = self._existing_roles()
@@ -660,10 +713,11 @@ class ChRbacReconciler:
             logger.warning("CH RBAC role not granted: it does not exist", role=entry)
             result.errors.append(f"role {entry} not granted: it does not exist")
         existing_group_users = self._existing_group_users()
+        existing_org_users = self._existing_org_users()
         drops = compute_drops(
             self._existing_org_roles(),
             existing_policies,
-            self._existing_org_users(),
+            existing_org_users,
             orgs,
             org_tables,
             deny_tables,
@@ -674,8 +728,11 @@ class ChRbacReconciler:
         materialise = self._materialise(orgs, tiers, result, keep_orgs=unreadable_orgs)
 
         failed = self._apply(stmts + drops + materialise, result)
-        self._forget_dropped_groups(
-            _stale_group_users(existing_group_users, bindings), bindings, failed, result
+        kept = {o.name for o in orgs} | set(unreadable_orgs)
+        self._forget_dropped(
+            _dropped_secrets(existing_org_users, kept, existing_group_users, bindings),
+            failed,
+            result,
         )
         late = self._open_late_tables(org_set, result)
         result.statements = stmts + materialise + late

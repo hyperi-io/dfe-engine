@@ -40,6 +40,7 @@ it, ``org:write`` alone does not, so a role can hold it without org create and e
 
 import functools
 import re
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -337,10 +338,27 @@ def _check_bound_orgs(request: Request, user: Any, credential: IngestCredential)
 
 
 def _refuse_open_listeners(request: Request, user: Any, credential: IngestCredential) -> None:
-    """409 ``listener_open`` where *credential* would close a listener for a caller who may not."""
+    """409 ``listener_open`` where *credential* would close a listener for a caller who may not.
+
+    Raises:
+        ProblemError: 409 ``listener_open``, or 503 ``service_unavailable`` where the list of
+            closed listeners can't be read.
+    """
     if is_action_allowed(request, user, scopes_dict["org_ingest_credentials_write"]):
         return
-    shut = listeners_needing_token(Tenancy.read(_registry(request)))
+    registry = _registry(request)
+    try:
+        closed = registry.token_listeners.get()
+    except Exception as exc:  # what can't be read can't be said to be closed
+        raise backend_failure(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            "The list of closed ingest listeners can't be read, so nothing was written; the "
+            "engine log has the reason",
+            exc,
+            event="closed ingest listeners not read",
+        ) from exc
+    shut = listeners_needing_token(replace(Tenancy.read(registry), token_listeners=closed))
     opened = [name for name in credential.listeners if name not in shut]
     if not opened:
         return

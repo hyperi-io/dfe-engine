@@ -66,7 +66,7 @@ from dfe_engine.orgs.ingest_tokens import (
 )
 from dfe_engine.orgs.registry import OrgRegistry
 from dfe_engine.orgs.token_listeners import PLAIN_FILE as LISTENERS_FILE
-from dfe_engine.orgs.token_listeners import TokenListenerStore
+from dfe_engine.orgs.token_listeners import TokenListenerStore, UnreadableListenersError
 from dfe_engine.secrets import SecretNameHeldError
 from dfe_engine.settings import IngestSettings
 from tests.support.accounts import session_token
@@ -2878,3 +2878,23 @@ class TestAPutBackThatFails:
         assert resp.status_code == 500, resp.text
         [path] = _stored_paths(app, "agents")
         assert [line for line in lines if "token kept" in line and path in line]
+
+
+def test_a_closed_list_that_cannot_be_read_stops_the_write(
+    client, app, admin_headers, acme_admin, monkeypatch
+):
+    """One failed read, then a good one: nothing may be written or closed on the failed one."""
+    real, reads = TokenListenerStore.get, []
+
+    def get(self):
+        reads.append(1)
+        if len(reads) == 1:
+            raise UnreadableListenersError("read failed")
+        return real(self)
+
+    monkeypatch.setattr(TokenListenerStore, "get", get)
+    resp = _create(client, acme_admin)
+
+    assert (resp.status_code, resp.json()["code"]) == (503, "service_unavailable")
+    assert client.get(f"{BASE}/agents", headers=admin_headers).status_code == 404
+    assert "http" not in app.state.org_registry.token_listeners.get()

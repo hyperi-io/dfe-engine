@@ -35,7 +35,7 @@ from dfe_engine.governance.ch.reconciler import (
     compute_drops,
     fence_tables,
 )
-from dfe_engine.secrets import build_secrets
+from dfe_engine.secrets import SecretNameHeldError, build_secrets
 from dfe_engine.settings import SecretsSettings
 from tests.support.racing_stores import RacingSecrets
 from tests.unit.test_governance.ch_reconciler_cases import (
@@ -91,6 +91,27 @@ class _FakeAdminClient:
 
     def command(self, stmt: str) -> None:
         self.executed.append(stmt)
+
+
+class _UsersClient(_FakeAdminClient):
+    """A fake whose users are those created and not dropped."""
+
+    def __init__(self, *users: str) -> None:
+        super().__init__()
+        self.users = set(users)
+
+    def query(self, sql: str, parameters: dict | None = None) -> SimpleNamespace:
+        if "system.users" in sql:
+            prefix = (parameters or {}).get("prefix", "dfe_org_")
+            return SimpleNamespace(result_rows=[(u,) for u in self.users if u.startswith(prefix)])
+        return super().query(sql, parameters)
+
+    def command(self, stmt: str) -> None:
+        super().command(stmt)
+        if stmt.startswith("CREATE USER"):
+            self.users.add(stmt.split("`")[1])
+        if stmt.startswith("DROP USER"):
+            self.users.discard(stmt.split("`")[1])
 
 
 class _DiscoveringAdminClient(_FakeAdminClient):
@@ -310,6 +331,91 @@ class TestReconcilePasswordSync:
         assert result.forgotten == []
         assert result.errors == [
             "deleting the secret of dropped group 'deleted' failed; the engine log has the reason"
+        ]
+
+    def test_a_dropped_orgs_secret_is_deleted_and_an_unreadable_orgs_kept(self, tmp_path):
+        store = self._store(tmp_path)
+        for org in ("gone", "broken"):
+            store.put(f"ch/orgs/{org}", "old-password")
+        result = ChRbacReconciler(
+            _UsersClient("dfe_org_gone", "dfe_org_broken", "dfe_org_acme"), secrets_store=store
+        ).reconcile(
+            tiers=self._analyst_tiers(),
+            service_roles=[],
+            orgs=[_org("acme", ["acme"])],
+            bindings=[],
+            unreadable_orgs=["broken"],
+        )
+        assert not store.exists("ch/orgs/gone")
+        assert store.exists("ch/orgs/broken")
+        assert store.exists("ch/orgs/acme")
+        assert result.forgotten == ["org/gone"]
+
+    @pytest.mark.parametrize(
+        ("user", "path"),
+        [("dfe_org_gone", "ch/orgs/gone"), ("dfe_grp_gone", "ch/groups/gone")],
+    )
+    def test_a_secret_that_did_not_delete_is_deleted_by_the_next_run(self, tmp_path, user, path):
+        class _FailsOnce:
+            def __init__(self, inner) -> None:
+                self._inner, self._failed = inner, False
+
+            def __getattr__(self, name: str):
+                return getattr(self._inner, name)
+
+            def delete(self, path: str) -> None:
+                if not self._failed:
+                    self._failed = True
+                    raise RuntimeError("store is read-only")
+                self._inner.delete(path)
+
+        inner = self._store(tmp_path)
+        inner.put(path, "old-password")
+        client = _UsersClient(user)
+        reconciler = ChRbacReconciler(client, secrets_store=_FailsOnce(inner))
+
+        def run():
+            return reconciler.reconcile(
+                tiers=self._analyst_tiers(), service_roles=[], orgs=[], bindings=[]
+            )
+
+        assert run().forgotten == []
+        assert inner.exists(path)
+        run()
+        assert not inner.exists(path)
+        assert user not in client.users
+
+    def test_a_held_secret_name_costs_that_org_its_password_and_no_one_else(self, tmp_path):
+        """A secrets manager with a recovery window holds a deleted name until it passes."""
+
+        class _Held:
+            def __init__(self, inner) -> None:
+                self._inner = inner
+
+            def __getattr__(self, name: str):
+                return getattr(self._inner, name)
+
+            def get_or_none(self, path: str) -> str | None:
+                if path == "ch/orgs/back":
+                    raise SecretNameHeldError("aws", path, 7)
+                return self._inner.get_or_none(path)
+
+        store = self._store(tmp_path)
+        store.put("ch/orgs/acme", "kept")
+        client = _FakeAdminClient()
+        result = ChRbacReconciler(client, secrets_store=_Held(store)).reconcile(
+            tiers=self._analyst_tiers(),
+            service_roles=[],
+            orgs=[_org("back", ["back"]), _org("acme", ["acme"])],
+            bindings=[],
+        )
+        kept = hashlib.sha256(b"kept").hexdigest()
+        acme = f"ALTER USER `dfe_org_acme` IDENTIFIED WITH sha256_hash BY '{kept}'"
+        assert acme in client.executed
+        assert any(s.startswith("ALTER USER `dfe_org_back` IDENTIFIED") for s in client.executed)
+        assert "org/back" not in result.minted
+        assert result.errors == [
+            "the password of org/back was not stored: its deleted secret still holds the name"
         ]
 
     def test_service_user_password_matches_the_served_secret(self, tmp_path):

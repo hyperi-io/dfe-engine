@@ -7,7 +7,7 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
 import os
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -53,7 +53,7 @@ def _break(app: FastAPI, how: str, org: str = "acme") -> Path:
 
 
 @contextmanager
-def _restarted(settings: DFESettings) -> Iterator[TestClient]:
+def _restarted(settings: DFESettings) -> Generator[TestClient]:
     """The engine started again over the same files."""
     _registries.clear()
     app = create_app_without_reauth(settings=settings)
