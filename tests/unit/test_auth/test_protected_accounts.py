@@ -17,7 +17,7 @@ keep working: password reset, contact edits, adding a group, and the
 
 import pytest
 
-from dfe_engine.auth.accounts import Account, AccountStore
+from dfe_engine.auth.accounts import Account, AccountExistsError, AccountStore
 from dfe_engine.auth.breakglass import GROUP as RECOVERY_GROUP
 from dfe_engine.auth.breakglass import USERNAME as BREAKGLASS
 from dfe_engine.auth.groups import GroupStore
@@ -40,7 +40,7 @@ def groups(tmp_path):
 
 
 def _seed(store: AccountStore, username: str) -> Account:
-    return store.create(username, "s3cret-Pw", groups=[RECOVERY_GROUP])
+    return store.create(username, "s3cret-Pw", allow_protected=True, groups=[RECOVERY_GROUP])
 
 
 class TestFloorResolution:
@@ -125,6 +125,13 @@ class TestAccountStoreRefuses:
             store.update(BREAKGLASS, enabled=False)
         assert BREAKGLASS in str(exc.value)
         assert "breakglass.enabled" in str(exc.value)
+
+    @pytest.mark.parametrize("spelt", [str.lower, str.upper, str.title])
+    @pytest.mark.parametrize("username", PROTECTED)
+    def test_a_new_account_never_takes_the_name_in_any_case(self, store, username, spelt):
+        with pytest.raises(AccountExistsError, match=username):
+            store.create(spelt(username), "s3cret-Pw", groups=[RECOVERY_GROUP])
+        assert store.list() == []
 
 
 class TestAccountStoreStillAllows:
@@ -267,7 +274,7 @@ class TestGroupStoreStillAllows:
 class TestRenamedAdmin:
     def test_the_configured_name_is_protected_and_the_default_is_not(self, tmp_path):
         store = AccountStore(tmp_path / "accounts", admin_name="root")
-        store.create("root", "s3cret-Pw", groups=[RECOVERY_GROUP])
+        store.create("root", "s3cret-Pw", groups=[RECOVERY_GROUP], allow_protected=True)
         store.create("admin", "s3cret-Pw", groups=[RECOVERY_GROUP])
         with pytest.raises(ProtectedAccountError):
             store.update("root", enabled=False)
