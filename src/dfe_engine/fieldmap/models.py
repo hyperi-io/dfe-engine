@@ -12,13 +12,16 @@ Usage:
 """
 
 from collections.abc import Mapping
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from dfe_engine.source.models import STANDARD_NAME_PATTERN, FieldTarget, validate_source_name
 
 DEFAULT_MAP_NAME = "_default"
+
+
+type _Name = Annotated[str, Field(min_length=1, pattern=r"\S")]
 
 
 class Renames(BaseModel):
@@ -31,7 +34,7 @@ class Renames(BaseModel):
 
     category: str | None = Field(default=None, description="Only rules of this Sigma category")
     service: str | None = Field(default=None, description="Only rules of this Sigma service")
-    fields: Mapping[str, str | tuple[str, ...]] = Field(
+    fields: Mapping[_Name, _Name | Annotated[tuple[_Name, ...], Field(min_length=1)]] = Field(
         min_length=1, description="Sigma field -> the standard's field, or several"
     )
 

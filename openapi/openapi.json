@@ -27431,7 +27431,7 @@
           "sigma"
         ],
         "summary": "Propagate",
-        "description": "Generate sigma-bound DFE rules + hunts from the current selection.\n\nFor each SELECTED sigma rule, converts its detection to a ClickHouse WHERE over\nthe matching source's ``{source}_sigma`` view and stores a DFE rule (with a\n``sigma_rule_id`` back-reference), then binds it into a per-source hunt. Drifted\nor hand-edited bindings are reported ``skipped_drifted`` unless ``force``.\nSubmitted to the task manager. Blocks up to ``wait`` seconds for inline\ncompletion, else returns ``pending`` - poll via GET /sigma/propagations/{id}.\n\nA production+team run commits each generated rule and hunt to its own review\nbranch rather than the branch the hunt runner syncs. The report carries every\nbranch and PR, and ``X-DFE-Review-Required`` says so on a run that completed\ninline. 422 ``unknown_org`` when ``hunt_customers`` names no registered org, and\n403 ``org_not_granted`` when it names one the caller may not read.",
+        "description": "Generate sigma-bound DFE rules + hunts from the current selection.\n\nFor each SELECTED sigma rule, converts its detection to a ClickHouse WHERE over\nthe matching source's table and stores a DFE rule (with a\n``sigma_rule_id`` back-reference), then binds it into a per-source hunt. Drifted\nor hand-edited bindings are reported ``skipped_drifted`` unless ``force``.\nSubmitted to the task manager. Blocks up to ``wait`` seconds for inline\ncompletion, else returns ``pending`` - poll via GET /sigma/propagations/{id}.\n\nA production+team run commits each generated rule and hunt to its own review\nbranch rather than the branch the hunt runner syncs. The report carries every\nbranch and PR, and ``X-DFE-Review-Required`` says so on a run that completed\ninline. 422 ``unknown_org`` when ``hunt_customers`` names no registered org, and\n403 ``org_not_granted`` when it names one the caller may not read.",
         "operationId": "sigma.propagate",
         "parameters": [
           {
@@ -43791,6 +43791,24 @@
             "type": "object",
             "title": "Mappings",
             "description": "standard_field -> column name, or {column, json_path, type}"
+          },
+          "sigma": {
+            "additionalProperties": {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "$ref": "#/components/schemas/Renames"
+                  }
+                ]
+              },
+              "type": "array"
+            },
+            "type": "object",
+            "title": "Sigma",
+            "description": "Sigma product ('*' for the rest) -> the steps that rename a rule's fields to this standard's, each a mapping an installed pySigma package holds or the renames"
           }
         },
         "type": "object",
@@ -43798,7 +43816,7 @@
           "standard"
         ],
         "title": "FieldMap",
-        "description": "A mapping from a detection/analytics standard's fields to DFE columns.\n\nTwo-tier resolution: a default map applies to all sources for a\nstandard, and source-specific maps override individual entries.\n\nAttributes:\n    standard: Standard identifier (e.g. \"sigma\", \"ecs\", \"cim\").\n    source: Source name this map applies to, or None for default map.\n    version: Standard version (e.g. \"8.11\" for ECS). Informational.\n    description: Human-readable description.\n    inherits: Reference to base map (e.g. \"_default\"). Declarative\n        -- the resolver does not auto-fetch, caller is responsible.\n    mappings: Dict of standard_field -> column name, or a FieldTarget."
+        "description": "A mapping from a detection/analytics standard's fields to DFE columns.\n\nTwo-tier resolution: a default map applies to all sources for a\nstandard, and source-specific maps override individual entries.\n\nAttributes:\n    standard: Standard identifier (e.g. \"sigma\", \"ecs\", \"cim\").\n    source: Source name this map applies to, or None for default map.\n    version: Standard version (e.g. \"8.11\" for ECS). Informational.\n    description: Human-readable description.\n    inherits: Reference to base map (e.g. \"_default\"). Declarative\n        -- the resolver does not auto-fetch, caller is responsible.\n    mappings: Dict of standard_field -> column name, or a FieldTarget.\n    sigma: How a Sigma rule's fields are renamed to this standard's, by the rule's\n        product. Only the default map of a standard is read for it."
       },
       "FieldMapSummary": {
         "properties": {
@@ -52035,6 +52053,64 @@
         "title": "RelinkResult",
         "description": "The write result, with the links it moved."
       },
+      "Renames": {
+        "properties": {
+          "category": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Category",
+            "description": "Only rules of this Sigma category"
+          },
+          "service": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Service",
+            "description": "Only rules of this Sigma service"
+          },
+          "fields": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/_Name"
+                },
+                {
+                  "items": {
+                    "$ref": "#/components/schemas/_Name"
+                  },
+                  "type": "array",
+                  "minItems": 1
+                }
+              ]
+            },
+            "propertyNames": {
+              "$ref": "#/components/schemas/_Name"
+            },
+            "type": "object",
+            "minProperties": 1,
+            "title": "Fields",
+            "description": "Sigma field -> the standard's field, or several"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "fields"
+        ],
+        "title": "Renames",
+        "description": "Sigma field names and the standard's, for the rules of one log source.\n\nA field with several names is tested under each of them."
+      },
       "ResetPasswordRequest": {
         "properties": {
           "new_password": {
@@ -58917,6 +58993,18 @@
             ],
             "title": "Service",
             "description": "Sigma logsource service this source serves (None = any)"
+          },
+          "rule_standard": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rule Standard",
+            "description": "Naming standard this source's fields follow, which a Sigma rule's fields are renamed to (sigma views only). Unset follows the deployment's fieldmap.default_standard"
           }
         },
         "type": "object",
@@ -62086,6 +62174,11 @@
         ],
         "title": "YourOrganisationUpdate",
         "description": "The registered org to name as yours."
+      },
+      "_Name": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "\\S"
       },
       "dfe_engine__api__v1__account_groups__AttributesRequest": {
         "properties": {

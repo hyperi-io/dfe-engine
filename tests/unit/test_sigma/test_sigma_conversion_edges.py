@@ -16,7 +16,7 @@ from sigma.exceptions import SigmaError, SigmaLevelError, SigmaLogsourceError
 
 from dfe_engine.clickhouse.function_guard import refuse_calls_outside_the_row
 from dfe_engine.sigma.propagation import NoReadableFieldError, convert_detection_to_where
-from dfe_engine.sigma.source_mapper import text_column
+from dfe_engine.sigma.rule_fields import RuleFields, text_column
 
 
 def _rule(selection: dict, condition: str = "selection", **detection) -> dict:
@@ -28,8 +28,10 @@ def _rule(selection: dict, condition: str = "selection", **detection) -> dict:
     }
 
 
-def _view(*fields: str) -> dict:
-    return {name: text_column(name, "Nullable(String)") for name in fields}
+def _source(*columns: str, **types: str) -> RuleFields:
+    """A source whose columns carry the rules' names."""
+    table = dict.fromkeys(columns, "Nullable(String)") | types
+    return RuleFields(table, standard="sigma", steps={"*": []}, mapped={}, own={})
 
 
 @pytest.mark.parametrize(
@@ -41,7 +43,8 @@ def _view(*fields: str) -> dict:
         ("DateTime64(3)", "toString(`f`)", False),
         (
             "Nullable(IPv6)",
-            "if(startsWith(toString(`f`), '::ffff:'), substring(toString(`f`), 8), toString(`f`))",
+            "if(isIPv4String(substring(toString(`f`), 8)), substring(toString(`f`), 8), "
+            "toString(`f`))",
             False,
         ),
         ("Array(String)", "`f`", True),
@@ -58,7 +61,7 @@ def test_each_column_type_reads_as_text(ch_type, text, many):
 def test_any_field_name_is_quoted():
     name = "a`b\\c d"
 
-    where, _ = convert_detection_to_where(_rule({name: "v"}), _view(name))
+    where, _ = convert_detection_to_where(_rule({name: "v"}), _source(name))
 
     assert where == "ifNull(lower(`a``b\\\\c d`) = 'v', 0)"
 
@@ -66,7 +69,7 @@ def test_any_field_name_is_quoted():
 def test_a_thousand_conditions_join_into_one_conjunction():
     names = [f"field{i}" for i in range(1000)]
 
-    where, _ = convert_detection_to_where(_rule(dict.fromkeys(names, "v")), _view(*names))
+    where, _ = convert_detection_to_where(_rule(dict.fromkeys(names, "v")), _source(*names))
 
     assert where.count(" AND ") == 999
 
@@ -81,9 +84,9 @@ def test_a_condition_calls_nothing_a_hunt_may_not():
         "f|fieldref": "a",
         "many": "v",
     }
-    columns = _view(*"abcdef") | {"many": text_column("many", "Array(IPv6)")}
+    source = _source(*"abcdef", many="Array(IPv6)")
 
-    where, missing = convert_detection_to_where(_rule(selection), columns)
+    where, missing = convert_detection_to_where(_rule(selection), source)
 
     assert missing == []
     refuse_calls_outside_the_row(where, subject="A rule's detection condition")
@@ -92,7 +95,7 @@ def test_a_condition_calls_nothing_a_hunt_may_not():
 def test_a_field_the_source_lacks_is_reported_and_reads_as_absent():
     rule = _rule({"Image": ["a.exe", "b.exe"]}, "selection and not filter", filter={"User": "x"})
 
-    where, missing = convert_detection_to_where(rule, _view("Image"))
+    where, missing = convert_detection_to_where(rule, _source("Image"))
 
     assert missing == ["User"]
     assert "User" not in where
@@ -103,19 +106,19 @@ def test_a_field_the_source_lacks_is_reported_and_reads_as_absent():
 )
 def test_a_rule_left_with_no_test_is_refused(condition):
     with pytest.raises(NoReadableFieldError, match="no field for User"):
-        convert_detection_to_where(_rule({"User": "x"}, condition), _view("Image"))
+        convert_detection_to_where(_rule({"User": "x"}, condition), _source("Image"))
 
 
 def test_a_rule_without_a_logsource_is_refused():
     rule = {"title": "t", "detection": {"s": {"f": "v"}, "condition": "s"}}
 
     with pytest.raises(SigmaLogsourceError, match="must have a log source"):
-        convert_detection_to_where(rule, _view("f"))
+        convert_detection_to_where(rule, _source("f"))
 
 
 def test_an_unknown_level_is_refused():
     with pytest.raises(SigmaLevelError, match="not a valid Sigma rule level"):
-        convert_detection_to_where(_rule({"f": "v"}) | {"level": "invalid_level"}, _view("f"))
+        convert_detection_to_where(_rule({"f": "v"}) | {"level": "invalid_level"}, _source("f"))
 
 
 def test_a_correlation_rule_is_refused():
@@ -131,4 +134,4 @@ def test_a_correlation_rule_is_refused():
     }
 
     with pytest.raises(SigmaError):
-        convert_detection_to_where(rule, _view("User"))
+        convert_detection_to_where(rule, _source("User"))

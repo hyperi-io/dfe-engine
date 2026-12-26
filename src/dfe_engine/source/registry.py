@@ -1273,6 +1273,11 @@ class SourceRegistry:
                     f"source {source.source!r}: two views resolve to standard {standard!r}"
                 )
             seen.add(standard)
+            if view.rule_standard and view.rule_standard not in known:
+                raise SourceValidationError(
+                    f"source {source.source!r}: no field map for rule standard "
+                    f"{view.rule_standard!r}. Known: {', '.join(sorted(known))}"
+                )
 
     def _validate_flow(self, source: Source) -> None:
         """The source's stages must be runnable on this deployment.

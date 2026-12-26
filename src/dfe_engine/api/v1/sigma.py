@@ -672,7 +672,7 @@ async def deselect_rule(
 #
 # The final pipeline stage. POST /sigma/propagate GENERATES a DFE detection rule
 # per (selected sigma rule x matching source), converting the sigma detection to a
-# ClickHouse WHERE over the source's `{source}_sigma` view (5b), then binds each
+# ClickHouse WHERE over the source's table, then binds each
 # generated rule into a per-source hunt. It is a generator over the EXISTING rule +
 # hunt registries (never a second CRUD). Drift is honoured: a binding derived from
 # a locally-edited/drifted sigma rule - or one hand-edited since generation - is
@@ -861,7 +861,7 @@ async def propagate(
     """Generate sigma-bound DFE rules + hunts from the current selection.
 
     For each SELECTED sigma rule, converts its detection to a ClickHouse WHERE over
-    the matching source's ``{source}_sigma`` view and stores a DFE rule (with a
+    the matching source's table and stores a DFE rule (with a
     ``sigma_rule_id`` back-reference), then binds it into a per-source hunt. Drifted
     or hand-edited bindings are reported ``skipped_drifted`` unless ``force``.
     Submitted to the task manager. Blocks up to ``wait`` seconds for inline

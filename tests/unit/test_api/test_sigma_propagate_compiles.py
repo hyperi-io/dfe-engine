@@ -96,12 +96,12 @@ def test_the_propagated_rule_and_hunt_name_the_data_database(
 
     rule = client.get(f"/api/v1/rules/{_BINDING}", headers=admin_headers).json()
     assert rule["source_db"] == database
-    assert rule["source_table"] == "windows-audit_sigma"
+    assert rule["source_table"] == "windows-audit"
     hunt = client.get(f"/api/v1/hunts/{_HUNT}", headers=admin_headers).json()
-    assert hunt["global_source_table_name"] == f"{database}.windows-audit_sigma"
+    assert hunt["global_source_table_name"] == f"{database}.windows-audit"
 
 
-def test_a_propagated_hunt_compiles_over_its_sigma_view(
+def test_a_propagated_hunt_compiles_over_its_sources_table(
     client, app, admin_headers, api_settings, tmp_path
 ):
     _propagate(client, app, admin_headers, tmp_path)
@@ -111,6 +111,6 @@ def test_a_propagated_hunt_compiles_over_its_sigma_view(
 
     [statement] = specs[_HUNT].queries
     assert statement.rule_id == _BINDING
-    assert f"\n    FROM `{database}`.`windows-audit_sigma` AS `dfe row " in statement.sql
-    assert "lower(`Image`) LIKE" in statement.sql
+    assert f"\n    FROM `{database}`.`windows-audit` AS `dfe row " in statement.sql
+    assert "(_json).`Image` AS Nullable(String))) LIKE" in statement.sql
     assert statement.sql.startswith(f"INSERT INTO `{database}`.`detection`\n")

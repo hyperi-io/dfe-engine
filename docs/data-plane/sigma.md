@@ -17,7 +17,7 @@ The design turns community and commercial Sigma rules into DFE detections. Exter
 feeds are pulled into an operator-curated catalogue. The operator SELECTS the
 rules they want. Propagation then generates a DFE detection rule for each selected rule and each
 source it matches and binds each rule into that source's one hunt, running
-against a per-source Sigma VIEW that exposes the Sigma-aligned columns. Everything is stored in the deploy repo via gitcrud, so
+against the source's own table. Everything is stored in the deploy repo via gitcrud, so
 every change is one attributed commit (survivable + audited).
 
 ```mermaid
@@ -164,20 +164,18 @@ config:
 ---
 flowchart LR
   accTitle: L4 Detail -- Sigma propagation and run
-  accDescr: Propagation generates a DFE rule for each selected rule and each source it matches, and binds the rule into that source's one Sigma hunt. The hunt runner runs it against the source's Sigma view over the source's _json.
+  accDescr: Propagation generates a DFE rule for each selected rule and each source it matches, and binds the rule into that source's one Sigma hunt. The hunt runner runs it against the source's table.
 
   SEL["<b>selection</b>"]
   RULES["<b>DFE rules + hunts</b>"]
   subgraph RUN["Run"]
     HR["<b>hunt runner</b>"]
-    VIEW[("<b>{source}_sigma view</b>")]
-    SRC[("<b>source _json</b>")]
+    SRC[("<b>source table</b>")]
   end
   SEL -->|propagate| RULES
   RULES --> HR
-  HR --> VIEW
-  SRC --> VIEW
-  class SRC,VIEW store
+  HR --> SRC
+  class SRC store
   class SEL,RULES,HR part
   %% merrow:begin
   classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
@@ -234,29 +232,43 @@ Writing a new rule is not built. `PUT /api/v1/sigma/catalogue/{rule_id}` edits a
 
 `SigmaPropagator.propagate()` walks the selection and, for each selected rule,
 generates a DFE detection `Rule` (the Sigma detection converted to a ClickHouse
-WHERE over the source's `{source}_sigma` view) plus a per-source hunt. The
+WHERE over the source's table) plus a per-source hunt. The
 generated rule carries a `sigma_rule_id` back-reference and a `sigma_provenance`
 marker (the upstream change signal + a hash of the generated WHERE) so drift and
 hand-edits are detected. Deselecting a rule leaves its binding STALE until pruned.
 
-Propagation runs through the API only. There is no console flow for it, and it has not yet run against real rules and a real source.
+Propagation runs through the API only. There is no console flow for it.
 
 pySigma parses the rule, and `condition.py` takes each test while its value is still typed. `plain_sql.py` writes the ClickHouse condition. Each test is true or false on every event, never NULL.
 
 - Text matches whatever its case, as Sigma says, unless the rule uses `|cased`. `|re` keeps the pattern's own case rules.
-- A view column of any type is compared as text, so `EventID: 4688` finds a number or a string. `|gt` and `|lt` read the text as a number, and one that isn't a number matches nothing.
+- A column of any type is compared as text, so `EventID: 4688` finds a number or a string. `|gt` and `|lt` read the text as a number, and one that isn't a number matches nothing.
 - A list column passes a test when any one of its values does.
 - `|cidr` finds an IPv4 address in an IPv4, IPv6 or text column.
 
 A field the source doesn't have reads as absent, and the binding lists it in `missing_fields`. These go in the report as `failed`, with the source:
 
 - A rule that matches nothing, or everything, once its missing fields are gone.
+- A rule whose product the source's naming standard has no renaming for.
 - A correlation rule, which is a whole query and not a condition.
-- A keyword rule (`- needle`), because the view has no column with the whole event.
+- A keyword rule (`- needle`), because no column holds the whole event as text.
+
+### Which field a rule reads
+
+A source follows one naming standard: `rule_standard` on its `sigma` view, else the deployment's `fieldmap.default_standard`, which ships as `ecs`. The standard's default field map says how a rule's fields are renamed to it, by the rule's product (dfe-schemas `docs/registries.md`). Another standard is a change of data, not of code.
+
+The first of these that has the renamed field is read:
+
+1. What the source's `sigma` view maps itself, which is not renamed at all.
+2. The column or `_json` path the standard's field map gives.
+3. A column of that name, or of that name with its dots as underscores (`process_command_line`).
+4. The same path inside `_json`.
+
+A source that keeps the product's own names, such as raw CloudTrail, takes `rule_standard: sigma`. Its rules read the fields as they are written.
 
 ## Source views - Sigma-aligned columns
 
-A Sigma rule references fields (`Image`, `EventID`) that may not be real columns.
+A person can query a source by Sigma's names (`Image`, `EventID`). Hunts don't read this view.
 A source's `sigma` entry in `views` is the view definition: its `custom_mappings`
 sit over the Sigma field maps, and each field reads a column or a path inside
 `_json`. The deploy creates `{source}_sigma`, as for any naming standard, and

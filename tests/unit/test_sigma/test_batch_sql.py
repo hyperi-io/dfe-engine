@@ -22,14 +22,41 @@ from dfe_engine.sigma.plain_sql import Column, write_condition
 from tests.support.clickhouse_local import clickhouse_local
 
 ANY, ONE = SpecialChars.WILDCARD_MULTI, SpecialChars.WILDCARD_SINGLE
-FIELDS = ("a", "b", "c")
-COLUMNS: dict[str | None, Column] = {name: Column(name) for name in FIELDS}
+FIELDS = ("a", "b", "c", "d")
+TYPES = dict.fromkeys(FIELDS, "Nullable(String)") | {"d": "Array(String)"}
+COLUMNS: dict[str | None, Column] = {name: Column(name, many=name == "d") for name in FIELDS}
 WORDS = [
     *("a", "s", "k", "ask", "x.exe", "\\ask.exe", "\\S", "$", "\\", "é", "É-", "7", "443"),
-    *("\n", "a\n", "%_", "' ", "sk\\", "ß", "\u01c5"),
+    *("\n", "a\n", "%_", "' ", "sk\\", "ß", "\u01c5", "kapal\u0131", "\u00f6i", "\u03c2", "?" * 3),
 ]
-FILL = ["", "", "", "\n", "\n\n", "x" * 20, "\\", "\u017f", "\u212a", "\U0001f600", "/dir\\", "a"]
-REGEXES = [r"s\w+\.exe$", r"^\S+$", r"k{2,}|\d$", r"(?i)ASK", r"[a-k]$", r"a.{0,40}\\", r"\bask\b"]
+FILL = [
+    "",
+    "",
+    "",
+    "\n",
+    "\u0130",
+    "\n\n",
+    "x" * 20,
+    "\\",
+    "\u017f",
+    "\u212a",
+    "\U0001f600",
+    "/dir\\",
+    "a",
+]
+REGEXES = [
+    r"s\w+\.exe$",
+    r"^\S+$",
+    r"k{2,}|\d$",
+    r"(?i)ASK",
+    r"[a-k]$",
+    r"a.{0,40}\\",
+    r"\bask\b",
+    r"(?i)[-/]a",
+    r"x(^a|s)",
+    r"[\s-_]x",
+    "(?i)\u00f6",
+]
 
 
 def _test(random: Random):
@@ -40,7 +67,8 @@ def _test(random: Random):
     if roll < 0.15:
         return Number(name, "=", random.choice([7, 443]))
     if roll < 0.2:
-        return SameAs(name, random.choice(FIELDS), "end")
+        place = random.choice(["whole", "start", "end", "anywhere"])
+        return SameAs(name, random.choice(FIELDS), place, cased=random.random() < 0.2)
     ends = [(word,), (ANY, word), (word, ANY), (ANY, word, ANY), (ANY, word, ONE), (word, ANY, "e")]
     return Text(name, random.choice(ends), cased=random.random() < 0.2)
 
@@ -56,6 +84,11 @@ def _tree(random: Random, depth: int = 3):
 
 
 def _event(random: Random) -> str:
+    many = [_value(random).replace("NULL", "''") for _ in range(random.randint(0, 2))]
+    return f"{', '.join(_value(random) for _ in FIELDS[:3])}, [{', '.join(many)}]"
+
+
+def _value(random: Random) -> str:
     text = "".join(
         random.choice(FILL) + random.choice((str, str.upper, str.lower))(random.choice(WORDS))
         for _ in range(random.randint(0, 3))
@@ -85,7 +118,7 @@ def _differences(batches: list[dict], events: list[str]) -> list[list]:
         assert (done.refused, len(done.queries) <= 2) == ({}, True)
         queries += done.queries
     assert sorted(key for batch in queries for key in batch.rules) == sorted(rules)
-    declared = ", ".join(f"{name} Nullable(String)" for name in FIELDS)
+    declared = ", ".join(f"{name} {ch_type}" for name, ch_type in TYPES.items())
     statements = [
         f"CREATE TABLE events (id UInt32, {declared}) ENGINE = Memory",
         f"INSERT INTO events VALUES {', '.join(events)}",
@@ -116,7 +149,7 @@ def test_a_batch_finds_what_each_rule_finds_by_itself(depth, size):
         {f"r{first + n}": _tree(random, depth) for n in range(size)}
         for first in range(0, 300, size)
     ]
-    events = [f"({n}, {', '.join(_event(random) for _ in FIELDS)})" for n in range(3000)]
+    events = [f"({n}, {_event(random)})" for n in range(3000)]
     *wrong, [fired, hits] = _differences(batches, events)
     rules = {key: rule for batch in batches for key, rule in batch.items()}
     assert [(rules[key], events[n], plain, batch) for key, n, plain, batch in wrong] == []
@@ -142,6 +175,23 @@ def test_rules_too_many_for_one_query_split_on_whether_they_name_a_program():
     assert set(where) == {tuple(named), tuple(loose)}
     assert where[tuple(loose)] == []
     assert where[tuple(named)] != []
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [("x", *[ONE] * 100, "y"), (ANY, "x" * 5000, ANY), (ANY, "")],
+    ids=["many_wildcards", "a_long_text", "an_empty_ending"],
+)
+def test_a_text_no_scan_can_hold_still_runs(parts):
+    fitting = "".join("z" if part in (ANY, ONE) else part for part in parts)
+    events = [f"(0, {quote_literal(fitting)}, '', '', [])", "(1, 'other', '', '', [])"]
+    *wrong, [fired, _] = _differences([{"rule": Text("a", parts)}], events)
+    assert (wrong, fired) == ([], 1)
+
+
+def test_a_kept_column_may_not_take_a_name_the_query_uses():
+    with pytest.raises(ValueError, match="hits"):
+        write_batches({}, COLUMNS, events="events", keep=("hits",), most_bytes=1024)
 
 
 def test_a_field_is_scanned_once_a_batch():

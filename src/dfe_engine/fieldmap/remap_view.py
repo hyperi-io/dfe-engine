@@ -198,6 +198,15 @@ def _json_typed(accessor: str, ch_type: str | None) -> str:
     return f"accurateCastOrNull(toString({accessor}), {quote_literal(safe)})"
 
 
+def json_text(json_path: str) -> str:
+    """SQL for a path inside ``_json`` as text, NULL where the event has none.
+
+    Raises:
+        RemapViewError: The path is empty or holds a backtick.
+    """
+    return _json_typed(_json_accessor(json_path), None)
+
+
 def _column_select_expr(col: RemapColumn) -> str:
     """Render one column to a ``<expr> AS `<field>``` SELECT term."""
     alias = _safe_ident(col.field, what="field")

@@ -12,9 +12,9 @@ type shortcut. It is the form every faster one is checked against, so it has to 
 right before it is quick. No test here can throw on a value it doesn't expect.
 """
 
-from collections.abc import Mapping
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv6Address
+from typing import Protocol
 
 from sigma.types import SpecialChars
 
@@ -55,12 +55,20 @@ class Column:
     many: bool = False
 
 
-def write_condition(condition: Node, columns: Mapping[str | None, Column]) -> str:
+class Columns(Protocol):
+    """Where each field is, with the whole event's text under None."""
+
+    def __getitem__(self, name: str | None, /) -> Column:
+        """Return how to read one field."""
+        ...
+
+
+def write_condition(condition: Node, columns: Columns) -> str:
     """Write *condition* as a ClickHouse expression that is 0 or 1, never NULL.
 
     Args:
         condition: The condition, bound to the fields in *columns*.
-        columns: Where each field is, with the whole event's text under None.
+        columns: Where each field is.
 
     Returns:
         The expression, for a WHERE clause.
@@ -96,12 +104,11 @@ def file_name(test: Text) -> tuple[str, str] | None:
     A whole value or a whole file name folds case as Windows does when it compares names.
     Text inside a field also takes a long s for an s and a Kelvin sign for a k.
     """
-    if len(test.parts) != 2 or test.parts[0] != SpecialChars.WILDCARD_MULTI:
-        return None
-    tail = test.parts[1]
-    if not isinstance(tail, str) or tail[0] not in "\\/" or not tail[1:] or tail[0] in tail[1:]:
-        return None
-    return tail[0], tail[1:]
+    match test.parts:
+        case (SpecialChars.WILDCARD_MULTI, str(tail)) if tail[:1] in ("\\", "/"):
+            separator, name = tail[0], tail[1:]
+            return (separator, name) if name and separator not in name else None
+    return None
 
 
 def _folded(text: str, *, cased: bool, ascii_only: bool) -> str:
@@ -121,7 +128,8 @@ def _test(node: Text | Regex | Number | Truth | Network, text: str) -> str:
         case Number(_, operator, limit):
             return f"toFloat64OrNull({text}) {operator} {limit}"
         case Truth(_, value):
-            return f"lower({text}) = {quote_literal(str(value).lower())}"
+            # A UInt8 column holds a boolean as 0 or 1.
+            return f"lower({text}) IN {('true', '1') if value else ('false', '0')}"
         case Network(_, first, last):
             low, high = (f"toIPv6({quote_literal(_as_v6(end))})" for end in (first, last))
             return f"toIPv6OrNull({text}) BETWEEN {low} AND {high}"
@@ -152,10 +160,11 @@ def _text(node: Text, text: str) -> str:
     return f"{subject} {operator} {quote_literal(value if node.cased else value.lower().translate(fold))}"
 
 
-def _same(node: SameAs, columns: Mapping[str | None, Column]) -> str:
+def _same(node: SameAs, columns: Columns) -> str:
+    held = [columns[name] for name in (node.field, node.other)]
     one, other = (
-        _folded(columns[name].text, cased=node.cased, ascii_only=False)
-        for name in (node.field, node.other)
+        _folded(element if column.many else column.text, cased=node.cased, ascii_only=False)
+        for element, column in zip(("x", "y"), held, strict=True)
     )
     test = {
         "whole": f"{one} = {other}",
@@ -163,4 +172,8 @@ def _same(node: SameAs, columns: Mapping[str | None, Column]) -> str:
         "end": f"endsWith({one}, {other})",
         "anywhere": f"position({one}, {other}) > 0",
     }[node.place]
-    return f"ifNull({test}, 0)"
+    test = f"ifNull({test}, 0)"
+    for element, column in zip(("x", "y"), held, strict=True):
+        if column.many:
+            test = f"arrayExists({element} -> {test}, {column.text})"
+    return test

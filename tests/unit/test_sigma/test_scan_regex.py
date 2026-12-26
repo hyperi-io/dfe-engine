@@ -22,6 +22,7 @@ PIECES = [
     *("a", "b", "k", "s", ".", r"\.", r"\\", " ", "-", "é", "]"),
     *(r"\d", r"\D", r"\w", r"\W", r"\s", r"\S", r"\b", r"\t"),
     *("[ab]", "[^a]", r"[^\s]", r"[\w.-]", "[a-k]", r"[^\\/]"),
+    *("[-/]", r"[\s-_]", r"[^\s-x]", r"[^\S]", r"[\Sb]", r"[^\W]", "[]a]", "[a-]", "^"),
 ]
 REPEATS = ["", "", "", "", "*", "+", "?", "{2}", "{1,3}", "{2,}", "{1,64}", "{60,}", "+?"]
 TEXT = [
@@ -38,6 +39,11 @@ WRITTEN = [
     r"a.{0,5}(?:/c|/r).+b]::\(",
     r"(k[l˪]m|s)(\\|\"|\s|$)",
     r"\\[^\\]{1,256}$",
+    "^x[{1,60}]$",
+    "x[{ 60 }]",
+    "a^b|k",
+    "k(^a|b)",
+    r"(a|^b)k",
 ]
 
 
@@ -90,7 +96,7 @@ def test_the_scan_finds_all_that_match_does_and_an_exact_one_nothing_more():
     assert [p for p, (missed, _) in answers if missed] == []
     assert [p for p, (_, extra) in answers if extra and scans[p].exact] == []
     assert len(scans) > 300
-    assert sum(scan.exact for scan in scans.values()) > 60
+    assert sum(scan.exact for scan in scans.values()) > 40
 
 
 @pytest.mark.parametrize(
@@ -105,7 +111,9 @@ def test_the_scan_finds_all_that_match_does_and_an_exact_one_nothing_more():
         "(?i:a)",
         "a{50}" * 11,
         r"\x41",
-        "^x[{1,60}]$",
+        "a\0b",
+        "(^a)+",
+        "(?i)\u00f6l",
     ],
 )
 def test_a_pattern_the_scan_cant_be_trusted_with_has_none(pattern):

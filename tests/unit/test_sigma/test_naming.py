@@ -65,7 +65,7 @@ def test_one_pipeline_leaves_nothing_behind_for_the_next_rule():
     ("products", "says"),
     [
         ({}, "no mapping for Sigma product 'windows'"),
-        ({"windows": []}, "no mapping for Sigma product 'windows'"),
+        ({"linux": []}, "no mapping for Sigma product 'windows'"),
         ({"windows": ["no_such_mapping"]}, "'no_such_mapping'"),
     ],
 )

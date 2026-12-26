@@ -7,3 +7,9 @@ replaced with a modified version of it.
 
   pySigma -- https://pypi.org/project/pySigma/ -- LGPL-2.1-only
   The licence text ships with the package, in pysigma-<version>.dist-info/licenses/LICENSE.
+
+  pySigma-backend-elasticsearch -- https://pypi.org/project/pySigma-backend-elasticsearch/ -- LGPL-3.0-only
+  The licence text is in pysigma_backend_elasticsearch-<version>.dist-info/licenses/LICENSE.
+
+  pysigma-backend-splunk -- https://pypi.org/project/pysigma-backend-splunk/ -- LGPL-2.1-only
+  The licence text is in pysigma_backend_splunk-<version>.dist-info/licenses/LICENSE.

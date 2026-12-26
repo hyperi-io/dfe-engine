@@ -17,40 +17,13 @@ Usage:
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
-from dfe_engine.clickhouse.quoting import quote_identifier
-from dfe_engine.fieldmap.remap_view import remap_columns
 from dfe_engine.fieldmap.resolver import view_mappings
-from dfe_engine.sigma.plain_sql import Column
+from dfe_engine.sigma.rule_fields import RuleFields
 from dfe_engine.source.models import FieldTarget, Source, SourceView
 from dfe_engine.source.reader import SourceReader
 
 if TYPE_CHECKING:
     from dfe_engine.fieldmap.registry import FieldMapRegistry
-
-
-_JSON_TEXT = "Nullable(String)"
-
-
-def text_column(name: str, ch_type: str) -> Column:
-    """How a condition reads column *name* of type *ch_type* as text.
-
-    An IPv4 address in an IPv6 column prints as ``::ffff:192.0.2.1``, so the prefix goes.
-    """
-    column = quote_identifier(name)
-    many = ch_type.startswith("Array(")
-    inner = ch_type.removeprefix("Array(") if many else ch_type
-    if "IPv6" in inner:
-        printed = (
-            "if(startsWith(toString({0}), '::ffff:'), substring(toString({0}), 8), toString({0}))"
-        )
-    elif inner.removeprefix("LowCardinality(").removeprefix("Nullable(").startswith("String"):
-        printed = "{0}"
-    else:
-        printed = "toString({0})"
-    if not many:
-        return Column(printed.format(column))
-    text = column if printed == "{0}" else f"arrayMap(v -> {printed.format('v')}, {column})"
-    return Column(text, many=True)
 
 
 class SigmaSourceMapper:
@@ -78,13 +51,15 @@ class SigmaSourceMapper:
         self._field_map_registry = field_map_registry
         self._default_standard = default_standard
 
-    def _sigma_view(self, source: Source) -> SourceView | None:
-        default = self._default_standard
-        if not default:
-            from dfe_engine.settings import get_settings
+    def _standard(self) -> str:
+        if self._default_standard:
+            return self._default_standard
+        from dfe_engine.settings import get_settings
 
-            default = get_settings().fieldmap.default_standard
-        return source.view_for("sigma", default_standard=default)
+        return get_settings().fieldmap.default_standard
+
+    def _sigma_view(self, source: Source) -> SourceView | None:
+        return source.view_for("sigma", default_standard=self._standard())
 
     def get_source(self, source_name: str) -> Source:
         """Get a Source by name from the registry."""
@@ -101,29 +76,31 @@ class SigmaSourceMapper:
         view = self._sigma_view(source) or SourceView(standard="sigma")
         return view_mappings(view, "sigma", source.source, self._field_map_registry)
 
-    def get_view_columns(self, source_name: str) -> dict[str | None, Column]:
-        """How a condition reads each field of a source's Sigma view.
+    def get_rule_fields(self, source_name: str) -> RuleFields:
+        """How a rule reads each field of a source's table.
 
         Raises:
             SourceNotFoundError: Source not found in registry.
-            FieldMapError: The view's ``field_map`` pin names another standard.
+            FieldMapError: A view's ``field_map`` pin names another standard.
+            FieldMapNotFoundError: The source's naming standard has no field map.
             SchemaBuildError: The source's table cannot be built from its schema.
         """
-        if self._column_types is None:
-            raise ValueError("a mapper built without column types can't read a view's columns")
+        maps = self._field_map_registry
+        if self._column_types is None or maps is None:
+            raise ValueError("a rule's fields need the field maps and the table's column types")
         source = self._source_registry.get_source(source_name)
-        view = self._sigma_view(source) or SourceView(standard="sigma")
-        table = self._column_types(source)
-        types = dict(table) if view.include_source_columns else {}
-        for column in remap_columns(
-            self.get_field_mappings(source_name),
-            table,
-            view_name=f"{source_name}_sigma",
-            include_source_columns=view.include_source_columns,
-        ):
-            held = table[column.source_column] if column.source_column else _JSON_TEXT
-            types[column.field] = column.type or held
-        return {name: text_column(name, ch_type) for name, ch_type in types.items()}
+        sigma = self._sigma_view(source) or SourceView(standard="sigma")
+        standard = sigma.rule_standard or self._standard()
+        view = source.view_for(standard, default_standard=self._standard())
+        return RuleFields(
+            self._column_types(source),
+            standard=standard,
+            steps=maps.get_map(standard).sigma,
+            mapped=view_mappings(
+                view or SourceView(standard=standard), standard, source.source, maps
+            ),
+            own=view_mappings(sigma, "sigma", source.source, maps, with_default=False),
+        )
 
     def get_sources_for_logsource(
         self,

@@ -5,7 +5,7 @@
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
-"""SigmaPropagator: selected sigma rule -> DFE rule over {source}_sigma view -> hunt.
+"""SigmaPropagator: selected sigma rule -> DFE rule over the source's table -> hunt.
 
 No mocks and no live ClickHouse: a real (no-remote) gitcrud sigma catalogue, a real
 SourceRegistry / RuleRegistry / HuntConfigRegistry over tmp dirs, and the real
@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from dfe_engine.fieldmap.registry import FieldMapRegistry
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.gitops.repo import GitopsRepo
@@ -42,7 +43,11 @@ from dfe_engine.source.registry import SourceRegistry
 from tests.support.present import present
 
 _ID = "dddddddd-dddd-dddd-dddd-dddddddddddd"
-COLUMNS = {"Image": "String", "EventID": "UInt32", "CommandLine": "String"}
+COLUMNS = {
+    "process_executable": "String",
+    "event_code": "UInt32",
+    "process_command_line": "String",
+}
 
 
 def _rule_yaml(rule_id: str = _ID, level: str = "high", modified: str = "2023-05-01") -> str:
@@ -103,7 +108,10 @@ def _propagator(
         catalog=env.catalog,
         selection=env.selection,
         source_mapper=SigmaSourceMapper(
-            env.sources, column_types=lambda _source: COLUMNS if columns is None else columns
+            env.sources,
+            FieldMapRegistry(""),
+            default_standard="ecs",
+            column_types=lambda _source: COLUMNS if columns is None else columns,
         ),
         rule_registry=env.rules,
         hunt_registry=env.hunts,
@@ -124,20 +132,20 @@ def test_a_field_the_source_lacks_is_named_on_the_binding(env):
     propagator.propagate()
 
     [binding] = propagator.list_bindings()
-    assert binding["missing_fields"] == ["User"]
+    assert binding["missing_fields"] == ["user.name"]
 
 
 def test_a_rule_no_field_of_the_source_answers_fails_for_that_source(env):
     _add_windows_source(env)
     _import_and_select(env, _rule_yaml(), _ID)
 
-    report = _propagator(env, columns={"CommandLine": "String"}).propagate()
+    report = _propagator(env, columns={"process_command_line": "String"}).propagate()
 
     assert report.failed == [
         {
             "sigma_rule_id": _ID,
             "source": "windows-audit",
-            "error": "the source has no field for Image",
+            "error": "the source has no field for process.executable",
         }
     ]
     assert not report.created
@@ -156,10 +164,10 @@ def test_sigma_level_maps_informational_to_low():
     assert sigma_level({}) == "medium"
 
 
-# -- Task A: rule generation over the {source}_sigma view ----
+# -- Task A: rule generation over the source's table ----
 
 
-def test_propagate_creates_binding_over_sigma_view(env):
+def test_propagate_creates_a_binding_over_the_sources_table(env):
     _add_windows_source(env)
     _import_and_select(env, _rule_yaml(), _ID)
 
@@ -169,11 +177,10 @@ def test_propagate_creates_binding_over_sigma_view(env):
     assert report.total_selected == 1
 
     rule = env.rules.get(rid)
-    # targets the sigma VIEW, references Sigma field names, carries the back-ref
     assert rule.source_db == "dfe"
-    assert rule.source_table == "windows-audit_sigma"
+    assert rule.source_table == "windows-audit"
     assert rule.source == "windows-audit"
-    assert "lower(`Image`) LIKE" in rule.where_clause
+    assert "lower(`process_executable`) LIKE" in rule.where_clause
     assert rule.sigma_rule_id == _ID
     assert rule.severity == "high"
     assert rule.sigma_provenance["source"] == "windows-audit"
@@ -348,7 +355,7 @@ def test_propagate_creates_per_source_hunt_including_binding(env):
     assert [r["rule_name"] for r in hunt["rules"]] == [rid]
     assert hunt["cron"] == "*/5 * * * *"
     assert hunt["customers"] == ["acme"]
-    assert hunt["global_source_table_name"] == "dfe.windows-audit_sigma"
+    assert hunt["global_source_table_name"] == "dfe.windows-audit"
 
 
 def test_a_new_hunt_stores_the_tenant_ids_its_customers_resolve_to(env):

@@ -10,14 +10,12 @@
 This is the last stage of the sigma pipeline. The earlier stages produced:
   * a curated CATALOGUE of normalised sigma rules (sigma/catalog.py) plus a
     SELECTION list of the rule ids an operator chose to implement, and
-  * a per-source ``{source}_sigma`` VIEW (fieldmap/remap_view.py) whose columns are
-    aliased to Sigma field names.
+  * each source's fields (sigma/rule_fields.py), by the naming standard it follows.
 
 For each selected rule this GENERATES a DFE detection Rule per matching source:
 
   sigma rule detection  --condition, plain_sql-->  ClickHouse WHERE condition
-        over the source's ``{source}_sigma`` view (so the condition references
-        Sigma field names DIRECTLY - the view aliases them), carried on a Rule with a back-reference to the
+        over the source's table, carried on a Rule with a back-reference to the
         sigma ``id`` (``sigma_rule_id``) + a provenance marker, stored via the
         existing RuleRegistry. The generated rule is then bound into a per-source
         hunt (HuntConfigRegistry) so it actually runs.
@@ -40,11 +38,11 @@ service) is matched to DFE sources via ``SigmaSourceMapper`` - a rule generates
 one binding per matching source.
 
 The hunt runner reads a source as ``database.table``, so every generated rule and
-hunt names the view in the data database the propagator is given.
+hunt names the table in the data database the propagator is given.
 """
 
 import hashlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -65,7 +63,9 @@ from dfe_engine.hunts.rule_registry import RuleNotFoundError, RuleRegistry
 from dfe_engine.orgs.tenant_scope import tenant_ids_by_org
 from dfe_engine.sigma.catalog import SigmaCatalogStore, SigmaSelectionStore, as_text
 from dfe_engine.sigma.condition import Constant, bind, rule_condition
-from dfe_engine.sigma.plain_sql import Column, write_condition
+from dfe_engine.sigma.naming import unmarked
+from dfe_engine.sigma.plain_sql import write_condition
+from dfe_engine.sigma.rule_fields import RuleFields
 from dfe_engine.sigma.source_mapper import SigmaSourceMapper
 
 # Prefixes for the deterministic generated-artifact names. A binding rule keys on
@@ -111,29 +111,31 @@ class NoReadableFieldError(ValueError):
 
 
 def convert_detection_to_where(
-    rule_dict: dict[str, Any], columns: Mapping[str | None, Column]
+    rule_dict: dict[str, Any], fields: RuleFields
 ) -> tuple[str, list[str]]:
-    """Write a Sigma rule as a ClickHouse condition over a source's Sigma view.
+    """Write a Sigma rule as a ClickHouse condition over a source's table.
 
-    A test on a field the view lacks is false, as on an event without that field.
+    A test on a field the source lacks is false, as on an event without that field.
 
     Args:
         rule_dict: The rule, as the catalogue holds it.
-        columns: How to read each field of the view.
+        fields: How to read each of the source's fields.
 
     Returns:
-        The condition, and the fields the rule tests that the view lacks.
+        The condition, and the fields the rule tests that the source lacks.
 
     Raises:
         SigmaError: The rule doesn't parse, or holds something no condition can say.
+        UnknownMappingError: The source's naming standard doesn't cover the rule's product.
         NoReadableFieldError: Without its missing fields the rule matches nothing,
             or everything.
     """
-    bound = bind(rule_condition(SigmaRule.from_dict(rule_dict)), columns)
-    missing = sorted(bound.missing)
+    rule = SigmaRule.from_dict(rule_dict)
+    bound = bind(rule_condition(rule, fields.renaming(rule.logsource.product)), fields)
+    missing = sorted(unmarked(name) or name for name in bound.missing)
     if isinstance(bound.condition, Constant):
         raise NoReadableFieldError(f"the source has no field for {', '.join(missing)}")
-    return write_condition(bound.condition, columns), missing
+    return write_condition(bound.condition, fields), missing
 
 
 def sigma_level(rule_dict: dict[str, Any]) -> str:
@@ -169,13 +171,12 @@ def build_binding_rule(
     where_clause: str,
     *,
     database: str,
+    table: str,
     missing_fields: Sequence[str] = (),
 ) -> Rule:
-    """Build the sigma-bound DFE Rule (targets the ``{source}_sigma`` view).
+    """Build the sigma-bound DFE Rule, which reads the source's *table*.
 
-    The rule references the view (``source_db = database``, ``source_table =
-    {source}_sigma``) so the WHERE clause's Sigma field names resolve to the view's
-    aliased columns. It carries the ``sigma_rule_id`` back-reference and a
+    It carries the ``sigma_rule_id`` back-reference and a
     ``sigma_provenance`` marker snapshot of the catalogue state + a WHERE-clause
     hash for later hand-edit detection. ``missing_fields`` are the fields the rule
     tests that the source lacks, kept so an operator can see what the rule can't check.
@@ -189,7 +190,7 @@ def build_binding_rule(
         severity=sigma_level(rule_dict),
         source=source,
         source_db=database,
-        source_table=sigma_view_name(source),
+        source_table=table,
         where_clause=where_clause,
         original_sql="",
         hunt_name=sigma_hunt_name(source),
@@ -204,11 +205,6 @@ def build_binding_rule(
             "missing_fields": list(missing_fields),
         },
     )
-
-
-def sigma_view_name(source: str) -> str:
-    """The sigma view table name a source deploy creates."""
-    return f"{source}_sigma"
 
 
 # -- Report --------------------------------------------------
@@ -287,7 +283,7 @@ class SigmaPropagator:
     (DirectoryConfigStore). It reads the selection + catalogue + source mappings
     and WRITES through the existing ``RuleRegistry`` / ``HuntConfigRegistry`` - it
     is a generator, not a second CRUD implementation. ``database`` is the data
-    database the ``{source}_sigma`` views live in (``effective_data_database``).
+    database the sources' tables live in (``effective_data_database``).
     ``orgs`` are the org registry's entries, which a new hunt's customers resolve
     against.
     """
@@ -358,7 +354,13 @@ class SigmaPropagator:
                 return "skipped_drifted", None
 
         rule = build_binding_rule(
-            sigma_id, doc, source, where, database=self._database, missing_fields=missing
+            sigma_id,
+            doc,
+            source,
+            where,
+            database=self._database,
+            table=self._mapper.get_source(source).table_name,
+            missing_fields=missing,
         )
         if existing is not None:
             # Preserve the original creation time so a re-propagate of an
@@ -393,12 +395,13 @@ class SigmaPropagator:
             existing = None
 
         if existing is None:
+            table = self._mapper.get_source(source).table_name
             config: dict[str, Any] = {
                 "display_name": default_display_name(hunt_name),
                 "cron": cron,
                 "log_buffer": 60,
                 "global_target_table_name": target_table,
-                "global_source_table_name": f"{self._database}.{sigma_view_name(source)}",
+                "global_source_table_name": f"{self._database}.{table}",
                 "customers": list(customers),
                 CUSTOMER_TENANT_IDS: tenant_ids_by_org(customers, self._orgs),
                 "rules": [{"rule_name": rid} for rid in rule_ids],
@@ -465,7 +468,7 @@ class SigmaPropagator:
         """Run the writes, filling *report* and *routing* as each one completes."""
         # rule ids to (re)bind into each source's hunt (created/updated/still-present).
         bindings_by_source: dict[str, list[str]] = {}
-        columns_by_source: dict[str, dict[str | None, Column]] = {}
+        fields_by_source: dict[str, RuleFields] = {}
 
         for sigma_id in selected:
             try:
@@ -481,10 +484,10 @@ class SigmaPropagator:
 
             for source in sources:
                 try:
-                    if source not in columns_by_source:
-                        columns_by_source[source] = self._mapper.get_view_columns(source)
+                    if source not in fields_by_source:
+                        fields_by_source[source] = self._mapper.get_rule_fields(source)
                     where, missing = convert_detection_to_where(
-                        doc.get("rule", {}) or {}, columns_by_source[source]
+                        doc.get("rule", {}) or {}, fields_by_source[source]
                     )
                 except Exception as exc:  # one unconvertible rule must not sink the run
                     logger.warning(

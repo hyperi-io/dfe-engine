@@ -51,7 +51,7 @@ from dfe_engine.sigma.condition import (
     Test,
     Text,
 )
-from dfe_engine.sigma.plain_sql import Column, file_name, folds_ascii, write_condition
+from dfe_engine.sigma.plain_sql import Column, Columns, file_name, folds_ascii, write_condition
 from dfe_engine.sigma.scan_regex import scan_pattern
 
 _MOST_WAYS = 64
@@ -59,6 +59,16 @@ _MOST_WAYS = 64
 
 _MOST_BRANCHES = 64
 """Past this many branches a rule's ORs are tested as they are written."""
+
+_MOST_STATES = 500
+"""Vectorscan refuses a pattern past its state limit, which would fail the whole query."""
+_WILDCARD_STATES = 7
+"""A wildcard takes any character, and its states are counted by byte."""
+
+_MOST_NUMBERS = 2**16 - 1
+"""Tests, groups, terms and rules are numbered in UInt16."""
+
+_ALIASES = frozenset({"rule", "hits", "maybe", "groups", "held", "cut"})
 
 _QUIET = re2.Options()
 _QUIET.log_errors = False
@@ -150,7 +160,7 @@ class Batches:
 
 def write_batches(
     conditions: Mapping[str, Node],
-    columns: Mapping[str | None, Column],
+    columns: Columns,
     *,
     events: str,
     keep: Sequence[str],
@@ -160,14 +170,19 @@ def write_batches(
 
     Args:
         conditions: Each rule's condition, bound to the fields in *columns*.
-        columns: Where each field is, with the whole event's text under None.
+        columns: Where each field is.
         events: The table to read, or a subquery in its brackets.
-        keep: The columns to return beside the rule. None may be named ``rule``.
+        keep: The columns to return beside the rule.
         most_bytes: The longest query to write.
 
     Returns:
         The queries, and the rules no query of that size can answer.
+
+    Raises:
+        ValueError: A column in *keep* has a name the query uses itself.
     """
+    if taken := _ALIASES.intersection(keep):
+        raise ValueError(f"the query uses these names itself: {', '.join(sorted(taken))}")
     done = Batches()
     for key, condition in conditions.items():
         if isinstance(condition, Constant):
@@ -177,8 +192,9 @@ def write_batches(
 
     def write(keys: tuple[str, ...]) -> bool:
         """Add the query for *keys* when it is short enough."""
-        sql = _Query(columns, [conditions[key] for key in keys]).write(events, keep)
-        fits = len(sql.encode()) <= most_bytes
+        query = _Query(columns, [conditions[key] for key in keys])
+        sql = query.write(events, keep)
+        fits = len(sql.encode()) <= most_bytes and query.numbered <= _MOST_NUMBERS
         if fits:
             done.queries.append(Batch(keys, sql))
         return fits
@@ -253,12 +269,12 @@ def _has_not(node: Node) -> bool:
 class _Fields:
     """The fields one query uses, each read once under a short name."""
 
-    def __init__(self, columns: Mapping[str | None, Column]) -> None:
+    def __init__(self, columns: Columns) -> None:
         self._from = columns
         self.names: dict[str | None, str] = {}
 
     def __getitem__(self, name: str | None) -> Column:
-        alias = self.names.setdefault(name, f"f{len(self.names)}")
+        alias = self.names.setdefault(name, f"__f{len(self.names)}")
         return replace(self._from[name], text=alias)
 
     def read(self) -> list[str]:
@@ -363,10 +379,14 @@ def _whole(present: str, test: Text) -> _Value | None:
 def _text_pattern(test: Text) -> str | None:
     """Return *test* as a scan pattern, or None where it holds no text to look for."""
     literal = _literal(test)
-    if not literal or "\0" in literal:
+    # Vectorscan and ClickHouse fold the case of some letters outside ASCII differently.
+    if not literal or "\0" in literal or not (test.cased or folds_ascii(literal)):
+        return None
+    wildcards = sum(not isinstance(part, str) for part in test.parts)
+    if len(literal.encode()) + wildcards * _WILDCARD_STATES > _MOST_STATES:
         return None
     parts = [
-        "".join(map(_escaped if test.cased else _either_case, part))
+        "".join(map(_escaped, part if test.cased else part.lower()))
         if isinstance(part, str)
         else _WILDCARD[part]
         for part in test.parts
@@ -381,14 +401,6 @@ def _text_pattern(test: Text) -> str | None:
 
 def _escaped(char: str) -> str:
     return f"\\{char}" if char in r"\.^$*+?()[]{}|" else char
-
-
-def _either_case(char: str) -> str:
-    """Return *char*, in each of its cases when the scan's own table may lack one."""
-    if char.isascii():
-        return _escaped(char.lower())
-    cases = {case for case in (char, char.lower(), char.upper(), char.title()) if len(case) == 1}
-    return char if len(cases) == 1 else f"[{''.join(sorted(cases))}]"
 
 
 def _commonness(key: _Key) -> float:
@@ -416,7 +428,7 @@ def _array(rows: Iterable[Iterable[int]]) -> str:
 class _Query:
     """The numbering of one batch's tests, groups and terms."""
 
-    def __init__(self, columns: Mapping[str | None, Column], conditions: Iterable[Node]) -> None:
+    def __init__(self, columns: Columns, conditions: Iterable[Node]) -> None:
         self._fields = fields = _Fields(columns)
         planned = list(map(fields.plan, conditions))
         self._rules = rules = list(itertools.chain(*planned))
@@ -451,6 +463,11 @@ class _Query:
         looked_up = itertools.chain(*self._scans.values(), *self._values.values())
         for key in (*looked_up, *self._checks, *self._derived):
             self._number(key)
+
+    @property
+    def numbered(self) -> int:
+        """The highest number in use, once the query is written."""
+        return max(map(len, (self._tests, self._groups, self._terms, self._rules)))
 
     def _number(self, key: _Key) -> int:
         return self._tests.setdefault(key, len(self._tests) + 1)

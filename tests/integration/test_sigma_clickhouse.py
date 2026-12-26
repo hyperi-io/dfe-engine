@@ -5,12 +5,11 @@
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
-"""SigmaHQ rules run on real ClickHouse, over the same ``{source}_sigma`` view hunts read.
+"""SigmaHQ rules run on real ClickHouse, over the landing table hunts read.
 
-Each rule is converted by ``convert_detection_to_where``, the call propagation makes,
-then filtered over a view that pulls Sigma fields out of ``_json``. The landed rows
-are Sysmon-shaped JSON, so a rule only matches if the generated SQL means in
-ClickHouse what the Sigma rule means.
+Each rule is converted by ``convert_detection_to_where``, the call propagation makes. The
+landed rows are Sysmon's JSON, with its own names and with Elastic's, so a rule only
+matches if the generated SQL means in ClickHouse what the Sigma rule means.
 
 The rules in ``tests/fixtures/sigma`` are SigmaHQ's, verbatim, under the Detection
 Rule License 1.1.
@@ -26,6 +25,7 @@ import pytest
 from common.hunt_files import write_hunt
 from sigma.collection import SigmaCollection
 
+from dfe_engine.fieldmap.registry import FieldMapRegistry
 from dfe_engine.fieldmap.remap_view import build_source_view_ddl
 from dfe_engine.hunts.ch_coordinator import ChCoordinator
 from dfe_engine.hunts.rule_registry import RuleRegistry
@@ -34,19 +34,19 @@ from dfe_engine.hunts.schedule import current_fire
 from dfe_engine.hunts.spec_loader import load_specs
 from dfe_engine.hunts.worker import HuntWorker
 from dfe_engine.sigma.propagation import build_binding_rule, convert_detection_to_where
-from dfe_engine.sigma.source_mapper import text_column
+from dfe_engine.sigma.rule_fields import RuleFields
 from dfe_engine.source.models import FieldTarget
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "sigma"
 VIEW = "main_sigma"
-JSON_FIELDS = (
-    "Image",
-    "OriginalFileName",
-    "CommandLine",
-    "Initiated",
-    "DestinationIp",
-    "EventID",
-)
+ELASTIC_NAMES = {
+    "Image": "process.executable",
+    "OriginalFileName": "process.pe.original_file_name",
+    "CommandLine": "process.command_line",
+    "Initiated": "winlog.event_data.Initiated",
+    "DestinationIp": "destination.ip",
+    "EventID": "event.code",
+}
 
 DECODE = "certutil.exe -decode in.b64 out.exe"
 ROWS: dict[str, dict[str, str | int]] = {
@@ -147,38 +147,44 @@ EXPECTED: dict[str, set[str]] = {
 }
 
 
-@pytest.fixture
-def sigma_view(ch_client, dfe_db) -> str:
-    """The landing table's Sigma view, which pulls the Sigma fields out of ``_json``."""
-    mappings = {name: FieldTarget(json_path=name) for name in JSON_FIELDS}
-    ch_client.command(build_source_view_ddl("sigma", "main", mappings, ["_json"], db=dfe_db))
-    return f"`{dfe_db}`.`{VIEW}`"
-
-
-def _where_for(fixture: str) -> str:
+def _where_for(fixture: str, standard: str = "sigma") -> str:
     """The WHERE condition propagation generates for a vendored rule."""
     rule = SigmaCollection.from_yaml((FIXTURES / fixture).read_text(encoding="utf-8")).rules[0]
-    columns = {name: text_column(name, "Nullable(String)") for name in JSON_FIELDS}
-    where, _ = convert_detection_to_where(rule.to_dict(), columns)
-    return where
+    names = FieldMapRegistry("").get_map(standard)
+    fields = RuleFields(
+        {"_json": "JSON"}, standard=standard, steps=names.sigma, mapped=names.mappings, own={}
+    )
+    return convert_detection_to_where(rule.to_dict(), fields)[0]
 
 
+def _elastic(payload: dict[str, str | int]) -> dict:
+    """The event as Elastic nests it, from the security channel."""
+    event: dict = {"winlog": {"channel": "Security"}}
+    for name, value in payload.items():
+        *outer, last = ELASTIC_NAMES[name].split(".")
+        at = event
+        for key in outer:
+            at = at.setdefault(key, {})
+        at[last] = value
+    return event
+
+
+@pytest.mark.parametrize("standard", ["sigma", "ecs"])
 @pytest.mark.parametrize("fixture", sorted(EXPECTED))
-def test_a_sigmahq_rule_matches_exactly_the_rows_it_describes(
-    ch_client, dfe_db, sigma_view, fixture
-):
+def test_a_sigmahq_rule_matches_exactly_the_rows_it_describes(ch_client, dfe_db, fixture, standard):
     for case, payload in ROWS.items():
+        event = _elastic(payload) if standard == "ecs" else payload
         ch_client.insert(
-            f"{dfe_db}.main", [[case, json.dumps(payload)]], column_names=["_org_id", "_json"]
+            f"{dfe_db}.main", [[case, json.dumps(event)]], column_names=["_org_id", "_json"]
         )
-    where = _where_for(fixture)
+    where = _where_for(fixture, standard)
 
-    result = ch_client.query(f"SELECT _org_id FROM {sigma_view} WHERE ({where}) ORDER BY _org_id")
+    result = ch_client.query(f"SELECT _org_id FROM `{dfe_db}`.main WHERE ({where})")
 
     assert {row[0] for row in result.result_rows} == EXPECTED[fixture], where
 
 
-def test_a_plain_value_matches_whatever_its_case(ch_client, dfe_db, sigma_view):
+def test_a_plain_value_matches_whatever_its_case(ch_client, dfe_db):
     """OriginalFileName is a plain value in certutil_decode.yml, so 'certutil.exe' must match."""
     payload = {"Image": r"C:\temp\r.exe", "OriginalFileName": "certutil.exe", "CommandLine": DECODE}
     ch_client.insert(
@@ -188,7 +194,7 @@ def test_a_plain_value_matches_whatever_its_case(ch_client, dfe_db, sigma_view):
     )
 
     result = ch_client.query(
-        f"SELECT _org_id FROM {sigma_view} WHERE ({_where_for('certutil_decode.yml')})"
+        f"SELECT _org_id FROM `{dfe_db}`.main WHERE ({_where_for('certutil_decode.yml')})"
     )
 
     assert result.result_rows == [("lowercase_name",)]
@@ -224,8 +230,8 @@ def test_a_typed_column_reads_null_where_a_value_does_not_convert(
     assert {row[0] for row in result.result_rows} == expected
 
 
-def test_a_sigmahq_rule_runs_as_a_hunt_over_the_sigma_view(
-    ch_client, dfe_db, sigma_view, tmp_path, hunt_client
+def test_a_sigmahq_rule_runs_as_a_hunt_over_the_sources_table(
+    ch_client, dfe_db, tmp_path, hunt_client
 ):
     """The generated rule and the per-source hunt propagation writes land a detection row."""
     marker = f"org-{uuid.uuid4().hex[:8]}"
@@ -237,11 +243,12 @@ def test_a_sigmahq_rule_runs_as_a_hunt_over_the_sigma_view(
         "main",
         _where_for("certutil_decode.yml"),
         database=dfe_db,
+        table="main",
     )
     registry = RuleRegistry(rules_directory=tmp_path / "rules", writable=True, refresh_interval=0)
     registry.save(rule)
     registry.close()
-    write_hunt(tmp_path / "hunts", hunt, rule.rule_id, dfe_db, source=VIEW, customers=[marker])
+    write_hunt(tmp_path / "hunts", hunt, rule.rule_id, dfe_db, source="main", customers=[marker])
 
     fire = current_fire(hunt, 60, int(time.time()))
     landed = datetime.fromtimestamp(fire - 1, UTC)
@@ -261,4 +268,4 @@ def test_a_sigmahq_rule_runs_as_a_hunt_over_the_sigma_view(
         f"SELECT rule_id, source_table FROM `{dfe_db}`.detection WHERE hunt_name = {{h:String}}",
         parameters={"h": hunt},
     ).result_rows
-    assert rows == [(rule.rule_id, VIEW)]
+    assert rows == [(rule.rule_id, "main")]

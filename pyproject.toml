@@ -27,8 +27,8 @@ dependencies = [
     "requests>=2.34.2",
     "urllib3>=2.7.0",
     "Jinja2>=3.1.6",
-    "pysigma>=2.0.2,<3",
-    # LGPL-3.0: the one ClickHouse backend for pySigma.
+    "pysigma>=2.3.0,<3",
+    "google-re2>=1.1.20261208,<2",
     "tabulate>=0.10.0",
     "dulwich>=1.2.7",
     "bcrypt>=5.0.0",
@@ -66,6 +66,7 @@ dependencies = [
     "certifi>=2026.11.20",
     "anyio>=4.16.0",
     "python-dotenv>=1.2.4",
+    # LGPL: installed unmodified and listed in NOTICE, for the field names they hold.
     "pysigma-backend-elasticsearch>=2.3.0,<3",
     "pysigma-backend-splunk>=3.3.0,<4",
 ]

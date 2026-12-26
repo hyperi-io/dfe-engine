@@ -16,12 +16,13 @@ the name of a mapping an installed pySigma package holds, or the renames themsel
       - category: process_creation
         fields: {Image: process.executable}
 
-Steps apply in order. ``"*"`` serves the products not listed.
+Steps apply in order. ``"*"`` serves the products not listed. No steps means the rule's
+names are the standard's.
 """
 
 import copy
 import functools
-from collections.abc import Callable, Container, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 
 from sigma.plugins import InstalledSigmaPlugins
 from sigma.processing.conditions import LogsourceCondition, RuleProcessingCondition
@@ -31,6 +32,8 @@ from sigma.processing.transformations import AddConditionTransformation, FieldMa
 from dfe_engine.fieldmap.models import Renames
 
 ANY_PRODUCT = "*"
+_OWN = "sigma:"
+"""Marks a field the source maps itself, so that no later step renames it."""
 
 
 class UnknownMappingError(ValueError):
@@ -67,8 +70,21 @@ def _renaming(step: Renames, product: str | None) -> ProcessingPipeline:
     )
 
 
+def unmarked(name: str) -> str | None:
+    """Return the Sigma field behind a name the source maps itself, or None for others.
+
+    A package may put a prefix on every name it doesn't know, the marked ones too.
+    """
+    _, marked, field = name.rpartition(_OWN)
+    return field if marked else None
+
+
 def renaming_for(
-    products: Mapping[str, Steps], product: str | None, *, standard: str
+    products: Mapping[str, Steps],
+    product: str | None,
+    *,
+    standard: str,
+    own: Iterable[str] = (),
 ) -> ProcessingPipeline:
     """Return the renaming of one product's rules to a standard.
 
@@ -76,6 +92,7 @@ def renaming_for(
         products: The standard's mapping, by Sigma product.
         product: The rule's product, or None when it names none.
         standard: The standard's name, for the error.
+        own: The Sigma fields the source maps itself, which are left out of the renaming.
 
     Returns:
         A new pipeline, because applying one leaves its state behind.
@@ -84,13 +101,15 @@ def renaming_for(
         UnknownMappingError: The standard doesn't cover the product, or names a mapping
             no installed package holds.
     """
-    own = product if product in products else None
-    steps = products.get(own or ANY_PRODUCT)
-    if not steps:
+    listed = product if product in products else None
+    steps = products.get(listed or ANY_PRODUCT)
+    if steps is None:
         raise UnknownMappingError(f"{standard} has no mapping for Sigma product {product!r}")
     whole = ProcessingPipeline()
+    if marked := {name: f"{_OWN}{name}" for name in own}:
+        whole += _renaming(Renames(fields=marked), None)
     for step in steps:
-        whole += _renaming(step, own) if isinstance(step, Renames) else _named(step, standard)
+        whole += _renaming(step, listed) if isinstance(step, Renames) else _named(step, standard)
     return whole
 
 
@@ -107,10 +126,12 @@ def leave_out_unreadable(pipeline: ProcessingPipeline, fields: Container[str]) -
     dropped: set[str] = set()
     for item in pipeline.items:
         added = item.transformation
-        tested = added.conditions if isinstance(added, AddConditionTransformation) else ()
-        absent = {name for name in tested if name not in fields}
-        dropped |= absent
-        if not absent:
-            kept.append(item)
+        if isinstance(added, AddConditionTransformation):
+            absent = {name for name in added.conditions if name not in fields}
+            dropped |= absent
+            added.conditions = {k: v for k, v in added.conditions.items() if k not in absent}
+            if not added.conditions:
+                continue
+        kept.append(item)
     pipeline.items = kept
     return dropped

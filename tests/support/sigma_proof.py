@@ -18,6 +18,7 @@ import itertools
 import json
 import re
 import subprocess
+from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -353,13 +354,13 @@ def score(
     if answers.pop(_LOADED, None) != [sum(map(len, judged))]:
         raise RuntimeError(f"clickhouse-local didn't load the events: {done.stderr[:2000]}")
     compiled = {r for rules, _ in queries for r in rules}
-    hits: dict[int, set[int]] = {r: set() for n in answers for r in queries[n][0]}
+    hits: dict[int, Counter[int]] = {r: Counter() for n in answers for r in queries[n][0]}
     for rule, case in itertools.chain.from_iterable(answers.values()):
-        hits[rule].add(case)
+        hits[rule][case] += 1
     return [_compare(rule, hits.get(r), compiled=r in compiled) for r, rule in enumerate(judged)]
 
 
-def _compare(rule: Sequence[Case], hits: set[int] | None, *, compiled: bool) -> Score:
+def _compare(rule: Sequence[Case], hits: Counter[int] | None, *, compiled: bool) -> Score:
     result = Score(exercised=any(case.matches for case in rule))
     if hits is None:
         result.error = "the query failed" if compiled else "no SQL compiled"
@@ -367,6 +368,6 @@ def _compare(rule: Sequence[Case], hits: set[int] | None, *, compiled: bool) -> 
     for number, case in enumerate(rule):
         if case.matches and number not in hits:
             result.missed.append(case)
-        elif not case.matches and number in hits:
+        elif hits[number] > case.matches:
             result.false.append(case)
     return result

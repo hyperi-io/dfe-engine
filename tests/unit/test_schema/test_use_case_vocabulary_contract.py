@@ -29,7 +29,7 @@ from dfe_engine.schema.schema_loader import SchemaLoader, resolve_registry_path
 from dfe_engine.services.schema import elastic_schema_service
 from dfe_engine.services.schema.elastic_schema_service import _map_es_type
 from dfe_engine.sigma.propagation import convert_detection_to_where
-from dfe_engine.sigma.source_mapper import text_column
+from dfe_engine.sigma.rule_fields import RuleFields
 from dfe_engine.source.models import SchemaColumn
 from dfe_engine.source.type_registry import RETIRED_USE_CASES, TypeRegistry
 from dfe_engine.yaml_utils import yaml_load
@@ -209,7 +209,8 @@ def _queried_expression() -> str:
         "logsource": {"category": "test", "product": "test"},
         "detection": {"selection": {"message|contains": "needle"}, "condition": "selection"},
     }
-    where, _ = convert_detection_to_where(rule, {"message": text_column("message", "String")})
+    fields = RuleFields({"message": "String"}, standard="sigma", steps={"*": []}, mapped={}, own={})
+    where, _ = convert_detection_to_where(rule, fields)
     return where.removeprefix("ifNull(").split(" LIKE ", 1)[0].replace("`", "")
 
 
@@ -219,9 +220,8 @@ class TestTheQuerySideReadsTheSameVocabulary:
     @pytest.mark.xfail(
         strict=True,
         reason=(
-            "the renderers index the bare column, so lower(col) LIKE prunes nothing yet: "
-            "dfe-engine#496's schema half (the dfe-schemas DDL catalogue, "
-            "registries/ddl.yaml) has still to index lower(col)"
+            "the renderers index the bare column and a hunt filters on a folded one, so the "
+            "index prunes nothing: dfe-engine#496 settles which expression both use"
         ),
     )
     @pytest.mark.parametrize("use_case", ["substring_search", "word_search"])
