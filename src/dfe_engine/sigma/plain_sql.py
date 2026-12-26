@@ -1,0 +1,139 @@
+#  Project:      dfe-engine
+#  File:         sigma/plain_sql.py
+#  Purpose:      Write a rule condition as ClickHouse SQL, one test at a time
+#  Language:     Python
+#
+#  License:      BUSL-1.1
+#  Copyright:    (c) 2026 HYPERI PTY LIMITED
+"""The plain ClickHouse form of a rule condition.
+
+Each test is written by itself against the field's text, with no index, batching or
+type shortcut. It is the form every faster one is checked against, so it has to be
+right before it is quick. No test here can throw on a value it doesn't expect.
+"""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from ipaddress import IPv4Address, IPv6Address
+
+from sigma.types import SpecialChars
+
+from dfe_engine.clickhouse.quoting import quote_literal
+from dfe_engine.sigma.condition import (
+    AllOf,
+    AnyOf,
+    Constant,
+    Missing,
+    Network,
+    Node,
+    Not,
+    Number,
+    Regex,
+    SameAs,
+    Text,
+    Truth,
+)
+
+_ELEMENT = "x"
+_LIKE_SPECIAL = str.maketrans({"\\": "\\\\", "%": "\\%", "_": "\\_"})
+_LIKE_WILDCARD = {SpecialChars.WILDCARD_MULTI: "%", SpecialChars.WILDCARD_SINGLE: "_"}
+
+
+@dataclass(frozen=True, slots=True)
+class Column:
+    """Where a source keeps a field.
+
+    Attributes:
+        text: SQL for the field as a string, NULL where the event has none. With
+            *many* it is an array of strings.
+        many: Whether the field holds a list, which passes a test on any one value.
+    """
+
+    text: str
+    many: bool = False
+
+
+def write_condition(condition: Node, columns: Mapping[str | None, Column]) -> str:
+    """Write *condition* as a ClickHouse expression that is 0 or 1, never NULL.
+
+    Args:
+        condition: The condition, bound to the fields in *columns*.
+        columns: Where each field is, with the whole event's text under None.
+
+    Returns:
+        The expression, for a WHERE clause.
+    """
+    match condition:
+        case Constant(value):
+            return "1" if value else "0"
+        case Not(child):
+            return f"(NOT {write_condition(child, columns)})"
+        case AllOf(children) | AnyOf(children):
+            joint = " AND " if isinstance(condition, AllOf) else " OR "
+            return f"({joint.join(write_condition(child, columns) for child in children)})"
+        case Missing(name):
+            column = columns[name]
+            return f"empty({column.text})" if column.many else f"({column.text} IS NULL)"
+        case SameAs():
+            return _same(condition, columns)
+    column = columns[condition.field]
+    if column.many:
+        test = _test(condition, _ELEMENT)
+        return f"arrayExists({_ELEMENT} -> ifNull({test}, 0), {column.text})"
+    return f"ifNull({_test(condition, column.text)}, 0)"
+
+
+def _folded(text: str, *, cased: bool, ascii_only: bool) -> str:
+    if cased:
+        return text
+    return f"lower({text})" if ascii_only else f"lowerUTF8({text})"
+
+
+def _test(node: Text | Regex | Number | Truth | Network, text: str) -> str:
+    match node:
+        case Text():
+            return _text(node, text)
+        case Regex(_, pattern):
+            return f"match({text}, {quote_literal(pattern)})"
+        case Number(_, "=", int(limit)):
+            return f"{text} = {quote_literal(str(limit))}"
+        case Number(_, operator, limit):
+            return f"toFloat64OrNull({text}) {operator} {limit}"
+        case Truth(_, value):
+            return f"lower({text}) = {quote_literal(str(value).lower())}"
+        case Network(_, first, last):
+            low, high = (f"toIPv6({quote_literal(_as_v6(end))})" for end in (first, last))
+            return f"toIPv6OrNull({text}) BETWEEN {low} AND {high}"
+
+
+def _as_v6(address: IPv4Address | IPv6Address) -> str:
+    """Return the address as an IPv6 column holds it, an IPv4 one mapped."""
+    return f"::ffff:{address}" if address.version == 4 else str(address)
+
+
+def _text(node: Text, text: str) -> str:
+    plain = [part for part in node.parts if isinstance(part, str)]
+    subject = _folded(text, cased=node.cased, ascii_only="".join(plain).isascii())
+    if len(plain) == len(node.parts):
+        operator, value = "=", "".join(plain)
+    else:
+        operator = "LIKE"
+        value = "".join(
+            part.translate(_LIKE_SPECIAL) if isinstance(part, str) else _LIKE_WILDCARD[part]
+            for part in node.parts
+        )
+    return f"{subject} {operator} {quote_literal(value if node.cased else value.lower())}"
+
+
+def _same(node: SameAs, columns: Mapping[str | None, Column]) -> str:
+    one, other = (
+        _folded(columns[name].text, cased=node.cased, ascii_only=False)
+        for name in (node.field, node.other)
+    )
+    test = {
+        "whole": f"{one} = {other}",
+        "start": f"startsWith({one}, {other})",
+        "end": f"endsWith({one}, {other})",
+        "anywhere": f"position({one}, {other}) > 0",
+    }[node.place]
+    return f"ifNull({test}, 0)"

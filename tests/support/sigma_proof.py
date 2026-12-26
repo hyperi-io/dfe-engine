@@ -126,9 +126,12 @@ def _regex_text(pattern: str) -> str:
         return NEUTRAL
 
 
-def _text(patterns: Sequence[SigmaString]) -> str:
-    """Return one text that fits every pattern, where their ends agree."""
-    head, middle, tail = "", [], ""
+def _text(patterns: Sequence[SigmaString], inside: Sequence[str] = ()) -> str:
+    """Return one text that fits every pattern, where their ends agree.
+
+    It also holds each text of *inside*, unless a pattern has no room for more.
+    """
+    head, middle, tail = "", list(inside), ""
     for pattern in patterns:
         if not pattern.contains_special():
             return pattern.to_plain_regex()
@@ -155,11 +158,22 @@ def _number(test: SigmaCompareExpression, *, passes: bool) -> int | float:
     return limit - 1 if below == passes else limit + 1
 
 
+def _whole_event(tests: Sequence[Any]) -> str:
+    """Return an event's text holding every keyword."""
+    found = (
+        _regex_text(str(t.regexp)) if isinstance(t, SigmaRegularExpression) else _text([t])
+        for t in tests
+        if isinstance(t, (SigmaRegularExpression, SigmaString))
+    )
+    return " ".join(found) or NEUTRAL
+
+
 def _value(tests: Sequence[Any]) -> Any:
     """Return a value that passes every test, or None to leave the field out."""
     strings = [t for t in tests if isinstance(t, SigmaString)]
     if strings:
-        return _text(strings)
+        found = [_regex_text(str(t.regexp)) for t in tests if isinstance(t, SigmaRegularExpression)]
+        return _text(strings, found)
     test = tests[0]
     if isinstance(test, SigmaNull):
         return None
@@ -192,10 +206,12 @@ def _event(leaves: Iterable[Leaf], *, untested: Any = NEUTRAL) -> dict[str, Any]
             passing[name].append(value)
         elif isinstance(value, SigmaCompareExpression) and untested is not None:
             failing[name] = _number(value, passes=False)
-    event = {
-        name: _value(tests) if tests else failing.get(name, untested)
-        for name, tests in passing.items()
-    }
+    event = {}
+    for name, tests in passing.items():
+        if tests:
+            event[name] = _whole_event(tests) if name == RAW else _value(tests)
+        else:
+            event[name] = failing.get(name, untested)
     for name, tests in passing.items():
         for test in tests:
             if isinstance(test, SigmaFieldReference):
