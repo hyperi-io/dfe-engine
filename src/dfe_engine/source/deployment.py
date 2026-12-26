@@ -1,7 +1,9 @@
 """Source ClickHouse plan/deploy -- build artifacts, dry-run plans, and deploy execution."""
 
+from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 from dfe_schemas.clickhouse import Platform
@@ -130,6 +132,10 @@ class SchemaDeployResult(BaseModel):
     create_table: str = Field(description="CREATE TABLE DDL")
     views: dict[str, str] = Field(default_factory=dict, description="View name -> DDL")
     validation_errors: list[str] = Field(default_factory=list)
+    views_skipped: list[str] = Field(
+        default_factory=list,
+        description="Standards whose view was not created because a table holds its name",
+    )
     statements_applied: int = 0
     topics_ensured: list[str] = Field(
         default_factory=list,
@@ -266,6 +272,16 @@ class SourceDeployDocument(BaseModel):
         description="Last successfully deployed version (at most one live deploy)",
     )
     versions: dict[str, SchemaDeployResult] = Field(default_factory=dict)
+    views_version: str | None = Field(
+        default=None, description="Version whose view SQL was last applied"
+    )
+    view_columns: list[str] = Field(
+        default_factory=list, description="Table columns that version's deploy applied"
+    )
+    live_views: dict[str, str] = Field(
+        default_factory=dict,
+        description="Standard -> SQL of each view the engine created and has not dropped",
+    )
 
 
 def _semver_sort_key(version_id: str) -> tuple[int, int, int]:
@@ -373,6 +389,7 @@ class DeployStatements(NamedTuple):
     table_exists: bool
     ttl_change: TtlChange | None
     columns_added: tuple[str, ...] = ()
+    views: Mapping[str, str] = MappingProxyType({})
 
 
 def ttl_change_for_table(
@@ -504,11 +521,10 @@ def plan_deploy_statements(
                 statement=planned.ttl.statement,
             )
     taken = view_names_held_by_tables(ch_client, db, source.table_name, result.view_ddls)
-    statements += [
-        view_ddl.strip() for name, view_ddl in (result.view_ddls or {}).items() if name not in taken
-    ]
+    views = {name: ddl for name, ddl in (result.view_ddls or {}).items() if name not in taken}
+    statements += [view_ddl.strip() for view_ddl in views.values()]
     return DeployStatements(
-        qualify_ddl_statements(statements, db), table_exists, ttl_change, columns_added
+        qualify_ddl_statements(statements, db), table_exists, ttl_change, columns_added, views
     )
 
 
@@ -883,6 +899,36 @@ class SourceDeploymentStore:
         path = self._source_file(self.deploys_dir, source.source)
         yaml_dump(doc.model_dump(mode="json"), path)
         return path
+
+    def save_live_views(
+        self,
+        source: Source,
+        version: str,
+        *,
+        applied: Mapping[str, str],
+        dropped: Collection[str] = (),
+        columns: Sequence[str] | None = None,
+    ) -> None:
+        """Record the views just applied or dropped for *version*, by standard.
+
+        Call it under the schema lease the DDL ran under, so a view converge that
+        takes the lease next reads what the server holds.
+        """
+        _assert_version_on_source(source, version)
+        doc = self._read_document(
+            self.deploys_dir,
+            source.source,
+            SourceDeployDocument,
+            track_deployed_version=True,
+        ) or SourceDeployDocument(source=source.source, deployed_version=None, versions={})
+        live = {**doc.live_views, **applied}
+        for standard in dropped:
+            live.pop(standard, None)
+        doc.views_version = version
+        doc.live_views = live
+        if columns is not None:
+            doc.view_columns = list(columns)
+        yaml_dump(doc.model_dump(mode="json"), self._source_file(self.deploys_dir, source.source))
 
     def load_deploy_document(self, source_name: str) -> SourceDeployDocument | None:
         """Every stored deploy of a source, or None."""

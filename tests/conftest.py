@@ -334,17 +334,22 @@ def _no_ch_rbac_reconcile_against_a_real_clickhouse(request):
 
     import dfe_engine.governance.ch as _ch_rbac
     import dfe_engine.governance.ch.bootstrap as _ch_rbac_bootstrap
+    import dfe_engine.source.view_converge as _view_converge
 
     def _refuse(*_args, **_kwargs):
         raise RuntimeError("unit tests do not reconcile against a ClickHouse (conftest guard)")
 
     originals = (_ch_rbac.ch_admin_client, _ch_rbac_bootstrap.ch_admin_client)
+    # The view converge asks the server its platform before any DDL, so it stops there too.
+    probe = _view_converge.platform_probe
+    _view_converge.platform_probe = _refuse  # ty: ignore[invalid-assignment]  # the guard swaps in a stand-in for the session
     _ch_rbac.ch_admin_client = _refuse  # ty: ignore[invalid-assignment]  # the guard swaps in a stand-in for the session
     _ch_rbac_bootstrap.ch_admin_client = _refuse  # ty: ignore[invalid-assignment]  # the guard swaps in a stand-in for the session
     try:
         yield
     finally:
         _ch_rbac.ch_admin_client, _ch_rbac_bootstrap.ch_admin_client = originals
+        _view_converge.platform_probe = probe
 
 
 @pytest.fixture(autouse=True)

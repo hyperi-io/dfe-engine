@@ -51,7 +51,13 @@ def _add_windows_source(name: str = "windows-audit") -> None:
             "enabled": True,
             "match": {"field": "tags.collector.type", "value": name},
             "schema": {"engine": "MergeTree"},
-            "views": [{"standard": "sigma", "taxonomy": "windows"}],
+            "views": [
+                {
+                    "standard": "sigma",
+                    "taxonomy": "windows",
+                    "custom_mappings": {"Image": {"json_path": "Image"}},
+                }
+            ],
         }
     )
 
@@ -133,7 +139,7 @@ def test_propagate_generates_binding_and_hunt(client, app, admin_headers, tmp_pa
     # the generated DFE rule targets the sigma view + carries the back-ref
     rule = client.get(f"/api/v1/rules/{_BINDING}", headers=admin_headers).json()
     assert rule["source_table"] == "windows-audit_sigma"
-    assert "Image ILIKE" in rule["where_clause"]
+    assert "lower(`Image`) LIKE" in rule["where_clause"]
 
     # the per-source hunt includes the binding
     hunt = client.get("/api/v1/hunts/sigma_hunt_windows-audit", headers=admin_headers).json()

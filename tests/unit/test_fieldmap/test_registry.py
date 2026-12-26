@@ -5,9 +5,12 @@ import pytest
 from dfe_engine.fieldmap.models import FieldMap
 from dfe_engine.fieldmap.registry import (
     FieldMapNotFoundError,
+    FieldMapReadOnlyError,
     FieldMapRegistry,
     FieldMapValidationError,
 )
+from dfe_engine.yaml_utils import yaml_dump
+from tests.support.present import present
 
 # ---------------------------------------------------------------
 # Helpers
@@ -319,3 +322,33 @@ class TestMultiStandard:
         specific = registry.get_map("sigma", "windows-audit")
         assert default.mappings["User"] == "user_name"
         assert specific.mappings["User"] == "account_name"
+
+
+def test_a_map_changed_on_disk_tells_the_listeners_once(tmp_path):
+    registry = FieldMapRegistry(tmp_path, refresh_interval=0, shipped_directory=tmp_path / "none")
+    seen: list[str] = []
+    registry.on_change(lambda: seen.append("changed"))
+    assert registry.check_for_change() is False
+
+    # A standard no listener could have named in advance, added as a file.
+    yaml_dump(
+        {"standard": "acme", "mappings": {"who": "user_name"}}, tmp_path / "acme" / "_default.yaml"
+    )
+    present(registry._store).refresh()
+
+    assert registry.check_for_change() is True
+    assert registry.check_for_change() is False
+    assert seen == ["changed"]
+    registry.close()
+
+
+def test_a_registry_with_no_operator_directory_takes_no_write(tmp_path):
+    registry = FieldMapRegistry("", refresh_interval=0)
+
+    assert registry.writable is False
+    assert registry.get_map("ecs").mappings
+    with pytest.raises(FieldMapReadOnlyError):
+        registry.save_map(FieldMap(standard="acme", mappings={"who": "user_name"}))
+    with pytest.raises(FieldMapReadOnlyError):
+        registry.delete_map("ecs")
+    registry.close()

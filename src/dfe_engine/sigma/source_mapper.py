@@ -60,6 +60,7 @@ class SigmaSourceMapper:
         self,
         source_registry: SourceReader,
         field_map_registry: FieldMapRegistry | None = None,
+        default_standard: str = "",
         *,
         column_types: Callable[[Source], Mapping[str, str]] | None = None,
     ) -> None:
@@ -68,11 +69,22 @@ class SigmaSourceMapper:
         Args:
             source_registry: Where sources are looked up.
             field_map_registry: Registry field maps, the base of every mapping.
+            default_standard: What a view naming no standard follows. Empty takes
+                the deployment's setting.
             column_types: The ClickHouse type of each column on a source's table.
         """
         self._column_types = column_types
         self._source_registry = source_registry
         self._field_map_registry = field_map_registry
+        self._default_standard = default_standard
+
+    def _sigma_view(self, source: Source) -> SourceView | None:
+        default = self._default_standard
+        if not default:
+            from dfe_engine.settings import get_settings
+
+            default = get_settings().fieldmap.default_standard
+        return source.view_for("sigma", default_standard=default)
 
     def get_source(self, source_name: str) -> Source:
         """Get a Source by name from the registry."""
@@ -86,7 +98,7 @@ class SigmaSourceMapper:
             FieldMapError: The view's ``field_map`` pin names another standard.
         """
         source = self._source_registry.get_source(source_name)
-        view = source.view_for("sigma") or SourceView(standard="sigma")
+        view = self._sigma_view(source) or SourceView(standard="sigma")
         return view_mappings(view, "sigma", source.source, self._field_map_registry)
 
     def get_view_columns(self, source_name: str) -> dict[str | None, Column]:
@@ -100,7 +112,7 @@ class SigmaSourceMapper:
         if self._column_types is None:
             raise ValueError("a mapper built without column types can't read a view's columns")
         source = self._source_registry.get_source(source_name)
-        view = source.view_for("sigma") or SourceView(standard="sigma")
+        view = self._sigma_view(source) or SourceView(standard="sigma")
         table = self._column_types(source)
         types = dict(table) if view.include_source_columns else {}
         for column in remap_columns(
@@ -143,7 +155,7 @@ class SigmaSourceMapper:
         """
         matches: list[Source] = []
         for source in self._source_registry.get_all_sources(enabled_only=True):
-            sig = source.view_for("sigma")
+            sig = self._sigma_view(source)
             if sig is None or not (product and sig.taxonomy):
                 continue
             if sig.taxonomy.lower() != product.lower():

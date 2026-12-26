@@ -1590,9 +1590,12 @@ class SourceVersion(BaseModel):
         """Header for runtime/DDL resolution, defaulting the profile when unauthored."""
         return self.header or SourceHeader()
 
-    def view_for(self, standard: str) -> SourceView | None:
-        """This version's view entry for *standard*, or None when not declared."""
-        return next((v for v in self.views if v.standard == standard), None)
+    def view_for(self, standard: str, *, default_standard: str = "") -> SourceView | None:
+        """This version's view entry for *standard*, or None when not declared.
+
+        A view naming no standard follows *default_standard*.
+        """
+        return next((v for v in self.views if (v.standard or default_standard) == standard), None)
 
     def effective_schema(self) -> SourceSchema:
         """Schema config for runtime/DDL resolution, defaulting to empty when unauthored."""
@@ -2195,9 +2198,9 @@ class Source(BaseModel):
         """Deployed version naming-standard views (legacy accessor)."""
         return self.version().views
 
-    def view_for(self, standard: str) -> SourceView | None:
+    def view_for(self, standard: str, *, default_standard: str = "") -> SourceView | None:
         """Deployed version's view entry for *standard*, or None when not declared."""
-        return self.version().view_for(standard)
+        return self.version().view_for(standard, default_standard=default_standard)
 
     @property
     def fetcher(self) -> SourceFetcher | None:

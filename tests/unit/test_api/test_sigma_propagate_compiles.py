@@ -60,7 +60,13 @@ def _propagate(client, app, headers, tmp_path) -> None:
             "enabled": True,
             "match": {"field": "tags.collector.type", "value": "windows-audit"},
             "schema": {"engine": "MergeTree"},
-            "views": [{"standard": "sigma", "taxonomy": "windows"}],
+            "views": [
+                {
+                    "standard": "sigma",
+                    "taxonomy": "windows",
+                    "custom_mappings": {"Image": {"json_path": "Image"}},
+                }
+            ],
         }
     )
     import_dir = tmp_path / "import"
@@ -106,5 +112,5 @@ def test_a_propagated_hunt_compiles_over_its_sigma_view(
     [statement] = specs[_HUNT].queries
     assert statement.rule_id == _BINDING
     assert f"\n    FROM `{database}`.`windows-audit_sigma` AS `dfe row " in statement.sql
-    assert "Image ILIKE" in statement.sql
+    assert "lower(`Image`) LIKE" in statement.sql
     assert statement.sql.startswith(f"INSERT INTO `{database}`.`detection`\n")

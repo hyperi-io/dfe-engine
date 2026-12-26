@@ -63,7 +63,7 @@ def fieldmap_target_is_core(
     if registry is None or not standard:
         return False
     src = source if source not in (None, "", DEFAULT_MAP_NAME) else None
-    config = registry.document(standard, src)
+    config = registry.operator_document(standard, src)
     if not isinstance(config, dict):
         return False
     return config_is_core(config)

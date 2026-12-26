@@ -55442,6 +55442,14 @@
             "type": "array",
             "title": "Validation Errors"
           },
+          "views_skipped": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Views Skipped",
+            "description": "Standards whose view was not created because a table holds its name"
+          },
           "statements_applied": {
             "type": "integer",
             "title": "Statements Applied",

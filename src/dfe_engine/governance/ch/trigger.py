@@ -72,6 +72,9 @@ RETRY_INITIAL_SECONDS = 5.0
 # five minutes and a dead one costs one failed run in that time.
 RETRY_MAX_SECONDS = 300.0
 
+# Past this many doublings every wait is the maximum, and the power stays a small number.
+_MAX_DOUBLINGS = 32
+
 _DESCRIBED: dict[str, str] = {
     "rbac": "CH RBAC",
     "service_roles": "CH service-role",
@@ -233,6 +236,8 @@ class ReconcileTrigger:
         self._retry_pending = False
         # The worker thread is alive, settling or running.
         self._active = False
+        # The worker is waiting out a back-off, which a new request cuts short.
+        self._backing_off = False
 
     def request(self) -> None:
         """Ask for a reconcile. Never raises and never waits for one."""
@@ -241,8 +246,12 @@ class ReconcileTrigger:
                 return
             self._pending = True
             if self._active:
+                if self._backing_off:
+                    self._failures = 0
+                    self._wake.set()
                 return
             self._active = True
+            self._wake.clear()
         self._start(self._settle)
 
     def run_now(self) -> bool:
@@ -275,6 +284,8 @@ class ReconcileTrigger:
             if self._active:
                 return
             self._active = True
+            self._wake.clear()
+            self._backing_off = True
             wait = self._backoff(self._failures)
         self._start(wait)
 
@@ -325,16 +336,19 @@ class ReconcileTrigger:
 
     def _backoff(self, failures: int) -> float:
         """The jittered wait after ``failures`` runs in a row that did not get through."""
-        nominal = min(self._retry_initial * 2 ** (failures - 1), self._retry_max)
+        doublings = min(failures - 1, _MAX_DOUBLINGS)
+        nominal = min(self._retry_initial * 2**doublings, self._retry_max)
         return jittered(nominal)
 
     def _work(self, wait: float) -> None:
         """Wait, run while changes keep arriving or a run keeps failing, then stand down."""
         while True:
-            self._wake.clear()
             if not self._closed.is_set():
                 self._wake.wait(wait)
             with self._lock:
+                self._backing_off = False
+                # Cleared under the lock, so a request from here on is seen by the next wait.
+                self._wake.clear()
                 due = self._pending or self._retry_pending
                 if not due or self._closed.is_set():
                     self._pending = False
@@ -355,7 +369,12 @@ class ReconcileTrigger:
             with self._lock:
                 self._failures += 1
                 self._retry_pending = True
-                wait = self._backoff(self._failures)
+                # A change that landed during the run is applied now, not after the back-off.
+                if self._pending:
+                    wait = self._settle
+                else:
+                    wait = self._backoff(self._failures)
+                    self._backing_off = True
 
     def _run_once(self, *, failures: int) -> bool:
         """Run one reconcile and count how it ended. Returns False unless it applied everything.
