@@ -19,7 +19,7 @@ import pytest
 from prometheus_client.parser import text_string_to_metric_families
 from scalo.metrics import create_metrics
 
-from dfe_engine.governance.ch.models import HUNT_RULE_ROLE
+from dfe_engine.governance.ch.models import hunt_rule_role
 from dfe_engine.governance.ch.reconciler import fence_tables
 from dfe_engine.hunts.connect import connect_when_available
 from dfe_engine.hunts.runner_cli import _connect_coordinator
@@ -76,7 +76,7 @@ def test_a_refused_login_or_role_backs_off_and_connects_once_both_exist(ch_param
         if len(waits) == REFUSALS_BEFORE_THE_ROLE_EXISTS:
             fence_tables(admin, database=dfe_db)
         if len(waits) == REFUSALS_BEFORE_THE_ROLE_IS_GRANTED:
-            admin.command(f"GRANT {HUNT_RULE_ROLE} TO `{user}`")
+            admin.command(f"GRANT {hunt_rule_role()} TO `{user}`")
 
     try:
         client, coord = connect_when_available(

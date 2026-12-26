@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from dfe_engine.api.deps import get_clickhouse_client
-from dfe_engine.clickhouse.role_catalogue import TENANT_SETTING
+from dfe_engine.clickhouse.role_catalogue import tenant_setting
 from dfe_engine.governance.ch.bootstrap import reconcile_from_stores
 from dfe_engine.governance.ch.models import group_user_name, org_user_name
 from dfe_engine.orgs.models import Org
@@ -97,7 +97,7 @@ def _pins(app, api_settings) -> dict[str, str]:
     )
     pins: dict[str, str] = {}
     for stmt in client.executed:
-        if TENANT_SETTING not in stmt or not stmt.startswith("ALTER USER"):
+        if tenant_setting() not in stmt or not stmt.startswith("ALTER USER"):
             continue
         user = stmt.split(" ")[2].strip("`")
         pins[user] = stmt.rsplit(" = ", 1)[1].removesuffix(" READONLY").strip("'")

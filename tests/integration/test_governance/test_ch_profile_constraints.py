@@ -17,7 +17,7 @@ import httpx
 import pytest
 
 from dfe_engine.governance.ch.bootstrap import service_roles_for
-from dfe_engine.governance.ch.models import DEFAULT_TIERS
+from dfe_engine.governance.ch.models import default_tiers
 from dfe_engine.governance.ch.reconciler import ChRbacReconciler, resolve_grant_databases
 from dfe_engine.governance.ch.render import render_tier
 from dfe_engine.settings import DFESettings
@@ -86,7 +86,7 @@ def reader(ch_client, ch_params, clickhouse_test_database):
 def tier_user(ch_client, ch_params, clickhouse_test_database):
     """analyst_tier_3, the tightest time cap, held through its role as an org user holds it."""
     name = f"probe{uuid.uuid4().hex[:8]}"
-    (shipped,) = [t for t in DEFAULT_TIERS if t.name == "analyst_tier_3"]
+    (shipped,) = [t for t in default_tiers() if t.name == "analyst_tier_3"]
     (tier,) = resolve_grant_databases(
         [_renamed(shipped, name).model_copy(update={"grants": ["SELECT ON {db}.*"]})],
         clickhouse_test_database,

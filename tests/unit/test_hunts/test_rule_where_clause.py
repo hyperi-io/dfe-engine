@@ -187,6 +187,8 @@ class _Clickhouse:
             named = parameters or {}
             names = self.columns.get((named["db"], named["tbl"]), [])
             return types.SimpleNamespace(result_rows=[(n, "String") for n in names])
+        if "system.tables" in sql:
+            return types.SimpleNamespace(result_rows=[("MergeTree",)])
         if "distinctJSONPaths" in sql:
             return types.SimpleNamespace(result_rows=[(self.paths,)])
         return types.SimpleNamespace(result_rows=[(10, 1)])

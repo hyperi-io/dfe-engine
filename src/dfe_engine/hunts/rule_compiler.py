@@ -265,6 +265,7 @@ def compile_hunt_queries(
     lookup_databases: Collection[str] = (),
     columns_of: ColumnLookup | None = None,
     skipped: dict[str, str] | None = None,
+    refused: list[str] | None = None,
 ) -> list[HuntStatement]:
     """Compile every rule the hunt names into one capped INSERT ... SELECT each.
 
@@ -284,6 +285,7 @@ def compile_hunt_queries(
             no SQL is transpiled again against the source the hunt binds it to, so
             a name that table has no column for reads from ``_json``.
         skipped: Filled with each rule left out for naming the org column, and why.
+        refused: Filled with each other rule that did not compile, by name.
 
     Returns:
         The statements, in the hunt's own rule order. Empty when any other rule was
@@ -421,16 +423,19 @@ def compile_hunt_queries(
                 row=row_alias(where),
             )
         )
-    refused = Counter(
+    uncompiled = Counter(
         str(entry["rule_name"]) for entry in entries if entry["rule_name"] not in left_out
     )
-    refused.subtract(statement.rule_id for statement in statements)
-    if any(count > 0 for count in refused.values()):
+    uncompiled.subtract(statement.rule_id for statement in statements)
+    names = sorted(name for name, count in uncompiled.items() if count > 0)
+    if names:
+        if refused is not None:
+            refused += names
         # Each refusal already logged its own ERROR, and this line names the consequence.
         logger.warning(
             "hunt names rules that did not compile, so it runs none of them until each does",
             hunt_id=hunt_id,
-            rules=sorted(name for name, count in refused.items() if count > 0),
+            rules=names,
         )
         return []
     return statements

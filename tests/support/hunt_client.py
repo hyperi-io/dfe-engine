@@ -18,7 +18,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any
 
-from dfe_engine.governance.ch.models import HUNT_RULE_ROLE
+from dfe_engine.governance.ch.models import hunt_rule_role
 from dfe_engine.governance.ch.reconciler import fence_tables
 
 
@@ -39,7 +39,7 @@ def hunt_user(admin: Any, params: dict[str, Any], database: str) -> Generator[di
     admin.command(f"CREATE USER {user} IDENTIFIED WITH sha256_password BY '{password}'")
     try:
         admin.command(f"GRANT CURRENT GRANTS ON *.* TO {user}")
-        admin.command(f"GRANT {HUNT_RULE_ROLE} TO {user}")
+        admin.command(f"GRANT {hunt_rule_role()} TO {user}")
         admin.command(f"ALTER USER {user} DEFAULT ROLE NONE")
         yield params | {"username": user, "password": password}
     finally:

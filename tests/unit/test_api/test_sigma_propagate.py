@@ -22,6 +22,7 @@ from dfe_engine.hunts.deploy_repo import DeployRepoStore
 from dfe_engine.hunts.hunt_config_registry import HuntConfigRegistry
 from dfe_engine.hunts.rule_registry import RuleRegistry
 from tests.support.held_callers import caller_in_group, define_role
+from tests.support.results_tables import INSERT_COLUMNS
 
 pytestmark = pytest.mark.usefixtures("customer_orgs")
 
@@ -157,6 +158,114 @@ def test_propagate_generates_binding_and_hunt(client, app, admin_headers, tmp_pa
     assert got.status_code == 200
     assert got.json()["sigma_rule_id"] == _ID
     assert got.json()["hunts"] == ["sigma_hunt_windows-audit"]
+
+
+@pytest.mark.parametrize("target", ["alerts", "dfe.alerts"])
+def test_a_new_hunts_results_table_is_fenced(
+    client, app, admin_headers, tmp_path, results_tables, target
+):
+    _wire_gitcrud(app, tmp_path)
+    _add_windows_source()
+    _seed_selected(client, admin_headers, tmp_path)
+    results_tables.hold("alerts")
+
+    resp = client.post(
+        "/api/v1/sigma/propagate", json={"hunt_target_table": target}, headers=admin_headers
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["report"]["hunts_touched"] == ["sigma_hunt_windows-audit"]
+    assert results_tables.fenced == [("dfe", "alerts")]
+
+
+def test_a_results_table_the_runner_cannot_write_to_stops_the_run(
+    client, app, admin_headers, tmp_path, results_tables
+):
+    _wire_gitcrud(app, tmp_path)
+    _add_windows_source()
+    _seed_selected(client, admin_headers, tmp_path)
+    results_tables.hold("alerts", columns=["rule_id"])
+
+    resp = client.post(
+        "/api/v1/sigma/propagate", json={"hunt_target_table": "alerts"}, headers=admin_headers
+    )
+
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["code"] == "invalid_target"
+    assert "dfe.alerts lacks the columns" in resp.json()["detail"]
+    assert results_tables.fenced == []
+    assert client.get("/api/v1/sigma/bindings", headers=admin_headers).json()["items"] == []
+
+
+@pytest.mark.parametrize("named_by", ["hunt", "rule"])
+@pytest.mark.parametrize("reads", [True, False], ids=["reads hunts", "refused hunts"])
+@pytest.mark.parametrize(
+    ("columns", "enabled", "status", "fenced"),
+    [
+        pytest.param(INSERT_COLUMNS, True, 200, [("dfe", "alerts")], id="fits"),
+        pytest.param(["rule_id"], True, 422, [], id="lacks-columns"),
+        pytest.param(["rule_id"], False, 200, [], id="disabled"),
+    ],
+)
+def test_a_results_table_a_stored_hunt_names_is_checked(
+    client,
+    app,
+    api_settings,
+    admin_headers,
+    tmp_path,
+    results_tables,
+    columns,
+    enabled,
+    status,
+    fenced,
+    reads,
+    named_by,
+):
+    _wire_gitcrud(app, tmp_path)
+    _add_windows_source()
+    _seed_selected(client, admin_headers, tmp_path)
+    assert client.post("/api/v1/sigma/propagate", headers=admin_headers).status_code == 200
+    hunts = _registries["hunt_configs"]
+    stored = hunts.get("sigma_hunt_windows-audit")
+    stored |= {"enabled": enabled}
+    if named_by == "hunt":
+        stored |= {"global_target_table_name": "alerts"}
+    else:
+        stored |= {"rules": [{"rule_name": _BINDING, "target_table_name": "alerts"}]}
+    hunts.save("sigma_hunt_windows-audit", stored, created_by="a")
+    results_tables.hold("alerts", columns=columns)
+    grants = ["sigma:write", *(["hunt:read"] if reads else [])]
+    define_role(app, "propagator", grants, scoped=False)
+    caller = caller_in_group(app, api_settings, "p1", roles=["propagator"], org_ids=[])
+    hunt_url = "/api/v1/hunts/sigma_hunt_windows-audit"
+    assert caller.get(hunt_url).status_code == (200 if reads else 403)
+
+    resp = caller.post("/api/v1/sigma/propagate")
+
+    assert resp.status_code == status, resp.text
+    if status == 422:
+        assert resp.json()["code"] == "invalid_target"
+        told = resp.json()["detail"]
+        assert ("dfe.alerts lacks the columns" in told) is reads
+        assert reads or not any(word in told for word in ("alerts", *INSERT_COLUMNS)), told
+    assert results_tables.fenced == fenced
+
+
+def test_a_run_that_binds_no_hunt_leaves_the_results_table_alone(
+    client, app, admin_headers, tmp_path, results_tables
+):
+    _wire_gitcrud(app, tmp_path)
+    _add_windows_source()
+    _seed_selected(client, admin_headers, tmp_path)
+
+    resp = client.post(
+        "/api/v1/sigma/propagate",
+        json={"hunt_target_table": "absent", "create_hunts": False},
+        headers=admin_headers,
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert results_tables.fenced == []
 
 
 def test_propagate_poll_endpoint(client, app, admin_headers, tmp_path):

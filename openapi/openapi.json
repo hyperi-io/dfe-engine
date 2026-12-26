@@ -18256,7 +18256,7 @@
           "hunts"
         ],
         "summary": "List Hunts",
-        "description": "List persisted hunt configurations, each with its run state, paginated.\n\nRun state comes from ONE ClickHouse read across every listed hunt: the watermark\n(last run), the lease (running now), hunt_state (too aggressive) and hunt_run\n(rows the last run wrote). Next due is derived, not stored. A hunt naming a rule\nwith no stored rule file carries ``missing_rules`` and an ``error``.",
+        "description": "List persisted hunt configurations, each with its run state, paginated.\n\nRun state comes from ONE ClickHouse read across every listed hunt: the watermark\n(last run), the lease (running now), hunt_state (too aggressive) and hunt_run\n(rows the last run wrote, and the ``error`` of a newest fire that failed). Next due is\nderived, not stored. A hunt naming a rule with no stored rule file carries\n``missing_rules`` and an ``error``.",
         "operationId": "hunts.list",
         "parameters": [
           {
@@ -18711,7 +18711,7 @@
           "hunts"
         ],
         "summary": "Get Hunt",
-        "description": "Get full hunt configuration by file name, with the runner's stop on it if any.\n\nEach rule item carries the stored rule's description. A hunt naming a rule with\nno stored rule file carries ``missing_rules`` and an ``error``, and that item's\ndescription is absent.",
+        "description": "Get full hunt configuration by file name, with the runner's stop on it if any.\n\nEach rule item carries the stored rule's description. A hunt naming a rule with\nno stored rule file carries ``missing_rules`` and an ``error``, and that item's\ndescription is absent. Any other ``error`` is why the hunt's newest fire failed.",
         "operationId": "hunts.get",
         "parameters": [
           {
@@ -27838,7 +27838,7 @@
           "sigma"
         ],
         "summary": "Propagate",
-        "description": "Generate sigma-bound DFE rules + hunts from the current selection.\n\nFor each SELECTED sigma rule, converts its detection to a ClickHouse WHERE over\nthe matching source's table and stores a DFE rule (with a\n``sigma_rule_id`` back-reference), then binds it into a per-source hunt. Drifted\nor hand-edited bindings are reported ``skipped_drifted`` unless ``force``.\nSubmitted to the task manager. Blocks up to ``wait`` seconds for inline\ncompletion, else returns ``pending`` - poll via GET /sigma/propagations/{id}.\n\nA production+team run commits each generated rule and hunt to its own review\nbranch rather than the branch the hunt runner syncs. The report carries every\nbranch and PR, and ``X-DFE-Review-Required`` says so on a run that completed\ninline. 422 ``unknown_org`` when ``hunt_customers`` names no registered org, and\n403 ``org_not_granted`` when it names one the caller may not read.",
+        "description": "Generate sigma-bound DFE rules + hunts from the current selection.\n\nFor each SELECTED sigma rule, converts its detection to a ClickHouse WHERE over\nthe matching source's table and stores a DFE rule (with a\n``sigma_rule_id`` back-reference), then binds it into a per-source hunt. Drifted\nor hand-edited bindings are reported ``skipped_drifted`` unless ``force``.\nSubmitted to the task manager. Blocks up to ``wait`` seconds for inline\ncompletion, else returns ``pending`` - poll via GET /sigma/propagations/{id}.\n\nA production+team run commits each generated rule and hunt to its own review\nbranch rather than the branch the hunt runner syncs. The report carries every\nbranch and PR, and ``X-DFE-Review-Required`` says so on a run that completed\ninline. 422 ``invalid_target`` when the runner can't write to ``hunt_target_table``, or\nto a results table of a stored hunt the run binds rules into.\n422 ``unknown_org`` when ``hunt_customers`` names no registered org, and 403\n``org_not_granted`` when it names one the caller may not read.",
         "operationId": "sigma.propagate",
         "parameters": [
           {
@@ -35483,7 +35483,7 @@
           "Governed Ops: Actions"
         ],
         "summary": "Invoke Action",
-        "description": "Invoke a defined action - gated on the action's OWN required_action.\n\n``body.params`` supplies values for the action's declared params (422 on a\nconstraint violation. Omitted params take their defaults). A hunt or rule\ndocument the action would leave invalid is 422 ``invalid_document``, with the\nhunts API's own message. A change to the infra overlay meets the backing-services\nguards on what the action leaves, dry run included, whatever the caller holds:\n409 ``managed_by_provider`` for a read-only value of a service DFE does not run,\nthen 400 ``scale_down_refused`` where it lowers or un-declares a node or broker\ncount.\n``diff`` holds the changes to what the caller may read, and ``not_shown`` names the\nrest. A refusal there gives no reason.\nDirect commit in dev/solo. A production+team invoke is routed to a review PR (or\n409 ``review_required`` when no forge is configured).",
+        "description": "Invoke a defined action - gated on the action's OWN required_action.\n\n``body.params`` supplies values for the action's declared params (422 on a\nconstraint violation. Omitted params take their defaults). A hunt or rule\ndocument the action would leave invalid is 422 ``invalid_document``, with the\nhunts API's own message. A change to the infra overlay meets the backing-services\nguards on what the action leaves, dry run included, whatever the caller holds:\n409 ``managed_by_provider`` for a read-only value of a service DFE does not run,\nthen 400 ``scale_down_refused`` where it lowers or un-declares a node or broker\ncount.\nA hunt moved to a results table the runner can't write to is 422 ``invalid_target``.\n``diff`` holds the changes to what the caller may read, and ``not_shown`` names the\nrest. A refusal there gives no reason that depends on what is stored, and is 403\n``action_forbidden`` where its own code would give one.\nDirect commit in dev/solo. A production+team invoke is routed to a review PR (or\n409 ``review_required`` when no forge is configured).",
         "operationId": "governance.actions.invoke",
         "parameters": [
           {
@@ -35605,7 +35605,7 @@
           "Governed Ops: Actions"
         ],
         "summary": "Validate Action",
-        "description": "Dry-check an action definition: every violation + the would-be diff.\n\nNothing is committed - this is the authoring hand-hold, run before the\ndefine endpoint so a wizard can show the full diff and every problem in\none round trip. That includes each class the caller lacks write on, and each change invoke would refuse under the\ninfra overlay guards (``managed_by_provider``, ``scale_down_refused``), on\nevery enum map branch, reported by its message. ``diff`` holds the changes to what\nthe caller may read, and ``not_shown`` names the rest.",
+        "description": "Dry-check an action definition: every violation + the would-be diff.\n\nNothing is committed - this is the authoring hand-hold, run before the\ndefine endpoint so a wizard can show the full diff and every problem in\none round trip. That includes each class the caller lacks write on, and each change invoke would refuse under the\ninfra overlay guards (``managed_by_provider``, ``scale_down_refused``) or for a\nhunt's results table (``invalid_target``), on every enum map branch, reported by its\nmessage. ``diff`` holds the changes to what the caller may read, and ``not_shown``\nnames the rest.",
         "operationId": "governance.admin.actions.validate",
         "requestBody": {
           "content": {
@@ -44390,7 +44390,7 @@
               }
             ],
             "title": "Json Path",
-            "description": "A dotted path inside _json (e.g. 'EventID', 'process.command_line')"
+            "description": "A dotted path inside _json (e.g. 'EventID', 'process.command_line'), or one item of a list of text, counted from 0 ('process.args[1]')"
           },
           "type": {
             "anyOf": [
@@ -45544,7 +45544,7 @@
           "error": {
             "type": "string",
             "title": "Error",
-            "description": "Why the runner cannot fire the hunt; empty when nothing stops it",
+            "description": "Why the runner cannot fire the hunt, or why its newest fire failed. Empty otherwise",
             "default": ""
           }
         },
@@ -45891,7 +45891,7 @@
           "error": {
             "type": "string",
             "title": "Error",
-            "description": "Why the runner cannot fire the hunt; empty when nothing stops it",
+            "description": "Why the runner cannot fire the hunt, or why its newest fire failed. Empty otherwise",
             "default": ""
           }
         },

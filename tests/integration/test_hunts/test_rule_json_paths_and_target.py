@@ -108,3 +108,25 @@ def test_the_target_check_reads_system_columns(ch_client, database, results_tabl
     assert service.target_error(database, "absent") == (
         f"{database}.absent does not exist, so the runner has nowhere to write detections"
     )
+
+
+@pytest.mark.parametrize(
+    ("engine", "ddl"),
+    [
+        (
+            "Distributed",
+            "TABLE {name} AS {db}.detection ENGINE = Distributed('default', '{db}', 'detection')",
+        ),
+        ("Merge", "TABLE {name} AS {db}.detection ENGINE = Merge('{db}', '^detection$')"),
+        ("View", "VIEW {name} AS SELECT * FROM {db}.detection"),
+    ],
+)
+def test_a_results_table_the_runner_could_never_write_to_is_named(
+    ch_client, database, results_tables, engine, ddl
+):
+    ch_client.command("CREATE " + ddl.format(name=f"`{database}`.other", db=database))
+
+    assert _service(ch_client, database).target_error(database, "other") == (
+        f"{database}.other has the {engine} engine, and the runner writes detections only to a "
+        "MergeTree table"
+    )

@@ -29,14 +29,14 @@ from .bootstrap import (
     tenant_isolation_enabled,
 )
 from .models import (
-    DEFAULT_SERVICE_ROLES,
-    DEFAULT_TIERS,
-    TENANT_ROLE,
     ChServiceRole,
     ChTier,
     GroupChBinding,
+    default_service_roles,
+    default_tiers,
     org_user_name,
     tenant_policy_name,
+    tenant_role,
 )
 from .reconciler import (
     ChRbacReconciler,
@@ -64,9 +64,9 @@ from .trigger import (
 )
 
 __all__ = [
-    "DEFAULT_SERVICE_ROLES",
-    "DEFAULT_TIERS",
-    "TENANT_ROLE",
+    "default_service_roles",
+    "default_tiers",
+    "tenant_role",
     "TRIGGER_ATTRIBUTES",
     "ChRbacReconciler",
     "ChServiceRole",

@@ -188,7 +188,8 @@ class TestAnActionCannotShrinkAMemberCount:
 
         resp = _invoke(client, invoker, "shrink-keeper")
 
-        assert resp.status_code == 400, resp.text
+        assert resp.status_code == 403, resp.text
+        assert resp.json()["code"] == "action_forbidden"
         assert "clickhouse.keeper.replicas" in resp.json()["detail"]
         assert gc.get("infravars", "clickhouse-cluster")["clickhouse"]["keeper"]["replicas"] == 3
 
