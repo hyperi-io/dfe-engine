@@ -47024,6 +47024,24 @@
             "title": "Closed Reason",
             "description": "Why every listener reads as closed, when the closed list cannot be read"
           },
+          "receiver_in_step": {
+            "type": "boolean",
+            "title": "Receiver In Step",
+            "description": "False where the receiver's config in the deploy repo holds another auth mode than token_required calls for, or cannot be read. Sending the same change again writes it",
+            "default": true
+          },
+          "restart_command": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Restart Command",
+            "description": "The command an operator runs to restart the receiver here. None where the platform restarts it itself"
+          },
           "restart_required": {
             "items": {
               "type": "string"
@@ -47085,6 +47103,24 @@
             ],
             "title": "Closed Reason",
             "description": "Why every listener reads as closed, when the closed list cannot be read"
+          },
+          "receiver_in_step": {
+            "type": "boolean",
+            "title": "Receiver In Step",
+            "description": "False where the receiver's config in the deploy repo holds another auth mode than token_required calls for, or cannot be read. Sending the same change again writes it",
+            "default": true
+          },
+          "restart_command": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Restart Command",
+            "description": "The command an operator runs to restart the receiver here. None where the platform restarts it itself"
           },
           "restart_required": {
             "items": {

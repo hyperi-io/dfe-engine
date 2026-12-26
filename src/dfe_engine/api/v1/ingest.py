@@ -76,11 +76,14 @@ from dfe_engine.api.v1.sources import (
     source_model_is_readable,
 )
 from dfe_engine.api.write_turn import WRITE_TURN
-from dfe_engine.appmgmt import appconfig
+from dfe_engine.appmgmt import appconfig, catalogue, instances
 from dfe_engine.appmgmt.operations import OperationalReader
+from dfe_engine.appmgmt.routing import AUTH_BLOCK_SUFFIX
+from dfe_engine.appmgmt.scaling import DeployTarget
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud import ConcurrencyConflictError
+from dfe_engine.gitcrud.engine import get_path
 from dfe_engine.gitops.repo import (
     GitopsRefusedError,
     GitopsRemoteError,
@@ -103,10 +106,12 @@ from dfe_engine.ingest.store import (
 )
 from dfe_engine.orgs.ingest_credentials import (
     BEARER_LISTENERS,
+    LISTENER_SECTIONS,
     IngestCredential,
     IngestListener,
 )
 from dfe_engine.orgs.ingest_tokens import (
+    compile_listener_auth,
     listeners_needing_token,
     listing_credentials,
     unreadable_listed,
@@ -646,6 +651,17 @@ class IngestListenerResponse(BaseModel):
         default=None,
         description="Why every listener reads as closed, when the closed list cannot be read",
     )
+    receiver_in_step: bool = Field(
+        default=True,
+        description="False where the receiver's config in the deploy repo holds another auth "
+        "mode than token_required calls for, or cannot be read. Sending the same change again "
+        "writes it",
+    )
+    restart_command: str | None = Field(
+        default=None,
+        description="The command an operator runs to restart the receiver here. None where the "
+        "platform restarts it itself",
+    )
     restart_required: list[str] = Field(
         default_factory=list,
         description="One command per app still to restart before this listener behaves as "
@@ -701,6 +717,13 @@ def _list_trouble(exc: BaseException) -> tuple[str, int | None]:
             "The engine log says why.",
             None,
         )
+    if isinstance(exc, UnreadableListenersError):
+        return (
+            "The list is damaged, so fix governance/settings/ingest_listeners.yaml in the "
+            "engine's settings. It holds token_required: followed by the closed listeners, "
+            "such as [http, otlp].",
+            None,
+        )
     if isinstance(exc, ListNotReadError):
         return "The engine couldn't read the list of closed listeners.", 1
     if isinstance(exc, OSError):
@@ -723,6 +746,36 @@ def _not_saved(request: Request, exc: BaseException) -> ProblemError:
         headers={} if retry_after is None else {"Retry-After": str(retry_after)},
         service="gitops",
     )
+
+
+def _out_of_step(request: Request, tenancy: Tenancy) -> frozenset[IngestListener]:
+    """The listeners whose auth mode in the receiver's config is not what a write would put there."""
+    gc = getattr(request.app.state, "gitcrud", None)
+    if gc is None:
+        return frozenset()
+    wanted = compile_listener_auth(tenancy, request.app.state.settings.secrets)
+    missed: set[IngestListener] = set()
+    try:
+        for app in instances.instances_routed_by(gc, "receiver"):
+            doc = instances.read_overlay(gc, app)
+            for listener, auth in wanted.items():
+                block = f"{LISTENER_SECTIONS[listener]}{AUTH_BLOCK_SUFFIX}"
+                path = app.descriptor.routing_paths[block]
+                if get_path(doc, f"{path}.mode", default="none") != auth["mode"]:
+                    missed.add(listener)
+    except Exception as exc:  # a config that cannot be read cannot be said to agree
+        logger.warning("receiver config not compared", error=str(exc))
+        return frozenset(BEARER_LISTENERS)
+    return frozenset(missed)
+
+
+def _restart_command(settings: Any) -> str | None:
+    """The command that restarts the receiver here, None where the platform restarts it."""
+    if DeployTarget(settings.deployment.target) is not DeployTarget.DOCKER:
+        return None
+    apps = catalogue.APP_CATALOGUE.values()
+    receiver = next(app.service for app in apps if app.routing_compiler == "receiver")
+    return appconfig.apply_command(settings).format(service=receiver)
 
 
 def _started(settings: Any, telemetry_name: str) -> float | None:
@@ -763,11 +816,13 @@ def _listener(
     *,
     closed_reason: str | None = None,
     restart_required: list[str] | None = None,
+    receiver_in_step: bool = True,
 ) -> IngestListenerResponse:
     holders = _covering(listing_credentials(tenancy, listener))
     return IngestListenerResponse(
         closed_reason=closed_reason,
         restart_required=restart_required or [],
+        receiver_in_step=receiver_in_step,
         name=listener,
         token_required=listener in listeners_needing_token(tenancy),
         credential_count=len(holders),
@@ -790,8 +845,17 @@ def list_ingest_listeners(request: Request, query: ListParams) -> Page[IngestLis
     tenancy = Tenancy.read(registry)
     reason = _unread(registry)
     waiting = _awaiting_restart(request.app.state.settings)
+    # An unreadable list says nothing about what a listener should hold.
+    missed = frozenset() if reason else _out_of_step(request, tenancy)
+    command = _restart_command(request.app.state.settings)
     listeners = [
-        _listener(tenancy, name, closed_reason=reason, restart_required=waiting.get(name))
+        _listener(
+            tenancy,
+            name,
+            closed_reason=reason,
+            restart_required=waiting.get(name),
+            receiver_in_step=name not in missed,
+        ).model_copy(update={"restart_command": command})
         for name in BEARER_LISTENERS
     ]
     return paginate(listeners, query)
@@ -871,14 +935,17 @@ async def _listener_write(
             dry_run=dry_run,
         )
     )
-    stored = written.model_dump(exclude={"restart_required"})
+    stored = written.model_dump(exclude={"receiver_in_step", "restart_required"})
     if dry_run:
         return IngestListenerWriteResponse(**stored, dry_run=True)
     change = "closed" if close else "opened"
     audit_resource_change(user.user_id, "ingest_listener", listener, change)
     synced = await run_blocking(functools.partial(reconcile_tenancy, request, user))
+    tenancy = await run_blocking(functools.partial(Tenancy.read, request.app.state.org_registry))
+    missed = await run_blocking(functools.partial(_out_of_step, request, tenancy))
     return IngestListenerWriteResponse(
         **stored,
+        receiver_in_step=listener not in missed,
         dry_run=False,
         apps_synced=list(synced.changes) if synced is not None else [],
         apps_sync_error=synced.error if synced is not None else None,

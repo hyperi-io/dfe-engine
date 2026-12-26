@@ -720,6 +720,13 @@ def _listeners(client, headers) -> dict[str, tuple[bool, int]]:
     }
 
 
+def _out_of_step(client, headers) -> list[str]:
+    """The listeners the list says the receiver's config does not match."""
+    resp = client.get(LISTENERS, headers=headers)
+    assert resp.status_code == 200, resp.text
+    return [item["name"] for item in resp.json()["items"] if not item["receiver_in_step"]]
+
+
 def _mode(gc: GitCrud, section: str) -> str:
     return gc.get("helmvars", RECEIVER_OVERLAY)["config"][section]["auth"]["mode"]
 
@@ -1348,20 +1355,66 @@ class TestAListenerStaysClosed:
         assert "deploy" not in resp.json()["detail"]
         assert resp.headers.get("Retry-After") == retry_after
 
-    def test_closing_again_writes_the_settings_a_first_close_did_not(
-        self, client, app, admin_headers, orgs, tmp_path, monkeypatch
+    @pytest.mark.parametrize(
+        ("change", "before", "mode"), [("close", "open", "bearer"), ("open", "close", "none")]
+    )
+    def test_a_write_the_receiver_missed_is_listed_until_it_is_sent_again(
+        self, client, app, admin_headers, orgs, tmp_path, monkeypatch, change, before, mode
     ):
         gc = _wire(app, tmp_path)
+        client.post(f"{LISTENERS}/http/{before}", headers=admin_headers)
+        assert _out_of_step(client, admin_headers) == []
+
         with monkeypatch.context() as patched:
             patched.setattr(sources_api.derived, "plan", _raising(RuntimeError("repo locked")))
-            first = client.post(f"{LISTENERS}/http/close", headers=admin_headers).json()
+            first = client.post(f"{LISTENERS}/http/{change}", headers=admin_headers).json()
 
         assert first["apps_sync_error"]
+        assert first["receiver_in_step"] is False
+        assert _out_of_step(client, admin_headers) == ["http"]
 
-        again = client.post(f"{LISTENERS}/http/close", headers=admin_headers).json()
+        again = client.post(f"{LISTENERS}/http/{change}", headers=admin_headers).json()
 
         assert again["apps_sync_error"] is None
-        assert _mode(gc, "server") == "bearer"
+        assert again["receiver_in_step"] is True
+        assert _mode(gc, "server") == mode
+        assert _out_of_step(client, admin_headers) == []
+
+    @pytest.mark.parametrize(
+        ("target", "command"),
+        [("docker", "make apply SERVICES=dfe-receiver"), ("kubernetes", None)],
+    )
+    def test_the_list_names_the_command_that_restarts_the_receiver(
+        self, client, app, admin_headers, orgs, target, command
+    ):
+        app.state.settings.deployment.target = target
+
+        listed = client.get(LISTENERS, headers=admin_headers).json()["items"]
+
+        assert {item["restart_command"] for item in listed} == {command}
+
+    def test_a_receiver_config_that_cannot_be_read_is_not_said_to_agree(
+        self, client, app, admin_headers, orgs, tmp_path, monkeypatch
+    ):
+        _wire(app, tmp_path)
+        monkeypatch.setattr(ingest_api.instances, "read_overlay", _raising(OSError("gone")))
+
+        assert _out_of_step(client, admin_headers) == list(BEARER_LISTENERS)
+
+    def test_an_unreadable_list_is_not_compared_with_the_receiver(
+        self, client, app, admin_headers, orgs, tmp_path
+    ):
+        _wire(app, tmp_path)
+        _damage(app, tmp_path, "deploy-repo", b"token_required: http\n")
+
+        assert _out_of_step(client, admin_headers) == []
+
+    def test_with_no_deploy_repo_there_is_nothing_to_be_out_of_step_with(
+        self, client, admin_headers, orgs
+    ):
+        _create(client, admin_headers, listeners=["http"])
+
+        assert _out_of_step(client, admin_headers) == []
 
     def test_disabling_the_org_keeps_it_closed_and_lets_it_be_opened(
         self, client, app, admin_headers, orgs, tmp_path
