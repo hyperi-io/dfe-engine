@@ -58,6 +58,7 @@ from dfe_engine.auth.reauth import REAUTH_HEADER, ReauthKind, grant_allows, gran
 from dfe_engine.auth.recovery_tokens import SUBJECT_PREFIX as RECOVERY_SUBJECT_PREFIX
 from dfe_engine.auth.roles import RoleConfig
 from dfe_engine.auth.sessions import SESSION_CLAIM, session_ended
+from dfe_engine.delete_marks import SavedObjectsLeftError
 from dfe_engine.gitcrud.retention import effective_settings
 from dfe_engine.http_errors import describe_http_error, failure_reference
 from dfe_engine.orgs.registry import UnreadableOrgError
@@ -1511,6 +1512,23 @@ require_org_reauth = require_reauth(kind="org", param="name")
 require_retention_setting_reauth = require_setting_reauth(setting="retention")
 require_recovery_tokens_reauth = require_setting_reauth(setting="recovery-tokens")
 require_ingest_listeners_reauth = require_setting_reauth(setting="ingest_listeners")
+
+
+def clear_deleted_group(state: Any, name: str) -> None:
+    """Clear the saved objects of the group just deleted, leaving them to the reconcile where that fails."""
+    try:
+        state.group_store.finish_delete(name)
+    except SavedObjectsLeftError as exc:
+        logger.warning(
+            "saved objects of a deleted group are still stored, for a reconcile to clear",
+            group=name,
+            error=str(exc.__cause__ or exc),
+        )
+        trigger = getattr(state, "saved_objects_reconcile", None)
+        if trigger is not None:
+            trigger.request()
+
+
 require_group_reauth = require_reauth(kind="group", param="name")
 require_provider_reauth = require_reauth(kind="provider", param="name")
 require_role_reauth = require_reauth(kind="role", param="name")

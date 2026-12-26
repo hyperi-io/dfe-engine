@@ -25,6 +25,7 @@ A group the caller cannot see answers every route as a missing one, and a caller
 A membership change is mirrored onto a local account's ``groups`` list, never onto an IdP-owned account's, which holds what its IdP asserts.
 """
 
+import functools
 import unicodedata
 from collections.abc import Iterable
 from typing import Annotated, Any, NamedTuple
@@ -32,6 +33,7 @@ from typing import Annotated, Any, NamedTuple
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from scalo.api import ListQuery, Page, ProblemError, list_query, paginate, sort_by_order
+from scalo.concurrency import run_blocking
 from scalo.logger import logger
 
 from dfe_engine.api.conventions import apply_search
@@ -41,6 +43,7 @@ from dfe_engine.api.deps import (
     bound_account,
     bound_org,
     check_action,
+    clear_deleted_group,
     groups_granting,
     is_action_allowed,
     live_role_config,
@@ -1016,6 +1019,7 @@ async def delete_group(
         store.delete(name)
     except ValueError as exc:
         raise ProblemError(409, str(exc), code="conflict") from exc
+    await run_blocking(functools.partial(clear_deleted_group, request.app.state, name))
     request_ch_rbac_reconcile(request.app.state)
     audit_group_change(
         admin_id=user.user_id,

@@ -27,6 +27,7 @@ from dfe_engine.auth.audit import (
 from dfe_engine.auth.identity_links import unlink_provider
 from dfe_engine.auth.membership import forget_member
 from dfe_engine.auth.oidc.credential_env import delete_stored_secrets
+from dfe_engine.delete_marks import ClearSaved, clear_saved_scopes
 from dfe_engine.governance.ch.models import group_secret_path, org_secret_path
 from dfe_engine.orgs.role_groups import (
     OrgRecordsLeftError,
@@ -34,6 +35,7 @@ from dfe_engine.orgs.role_groups import (
     org_role_groups,
     stored_group,
 )
+from dfe_engine.orgs.tenant_scope import org_tenant_ids
 
 if TYPE_CHECKING:
     from dfe_engine.auth.accounts import AccountStore
@@ -68,6 +70,7 @@ class OrgStores:
         providers: Sign-in providers.
         secrets: Where the providers' secrets and the ClickHouse passwords are stored.
         registry: The org registry, which holds the ingest credentials.
+        clear_saved: Clears saved objects.
     """
 
     groups: GroupStore
@@ -76,6 +79,7 @@ class OrgStores:
     providers: OIDCProviderRegistry | None = None
     secrets: Any | None = None
     registry: OrgRegistry | None = None
+    clear_saved: ClearSaved | None = None
 
 
 def key_identifiers(*, group_store: GroupStore, org: str) -> set[str]:
@@ -297,3 +301,80 @@ def clear_earlier_org(
         raise
     except Exception as exc:  # whatever stops it, something may still be bound to the name
         raise OrgRecordsLeftError(f"Records bound to org '{org}' not removed") from exc
+
+
+def clear_org_objects(*, org: str, stores: OrgStores, tenant_ids: list[str]) -> None:
+    """Clear the saved objects of the deleted *org*, by name and tenant id, and of its two groups.
+
+    A scope another org or a group still there now holds is left.
+
+    Raises:
+        SavedObjectsLeftError: Some are still stored.
+    """
+    held: set[str] = set()
+    if stores.registry is not None:
+        for other in stores.registry.list():
+            held |= {other.name, *org_tenant_ids(other)}
+    gone = [name for name in org_role_groups(org=org) if not stores.groups.holds(name)]
+    scopes = [("org", marker) for marker in dict.fromkeys([org, *tenant_ids]) if marker not in held]
+    scopes += [("group", name) for name in gone]
+    clear_saved_scopes(clear=stores.clear_saved, scopes=scopes, what=f"org '{org}'")
+    for name in gone:
+        stores.groups.forget_delete(name)
+
+
+def finish_org_delete(
+    *, actor: str, org: str, removed_providers: list[str] | None = None, stores: OrgStores
+) -> None:
+    """Finish the marked delete of *org*: what is bound to it, then its saved objects, then the mark.
+
+    A mark beside the org's record is of a delete that never removed it, and goes alone.
+
+    Raises:
+        OrgRecordsLeftError: Records bound to the org may still be there.
+        SavedObjectsLeftError: Its saved objects are still stored.
+    """
+    registry = stores.registry
+    if registry is None:
+        return
+    with registry.deletes.held(org) as tenant_ids:
+        if tenant_ids is None:
+            return
+        if not registry.holds(org):
+            clear_earlier_org(
+                actor=actor,
+                org=org,
+                passwords_required=False,
+                removed_providers=removed_providers,
+                stores=stores,
+            )
+            clear_org_objects(org=org, stores=stores, tenant_ids=tenant_ids)
+        registry.deletes.remove(org)
+
+
+def finish_claimed_deletes(
+    *,
+    actor: str,
+    markers: set[str],
+    removed_providers: list[str] | None = None,
+    stores: OrgStores,
+) -> None:
+    """Finish each marked delete of an org that held one of *markers*, as its name or a tenant id.
+
+    Whatever gives an org a name or a tenant id calls this first, so it never takes what an
+    earlier holder left.
+
+    Raises:
+        OrgRecordsLeftError: Records bound to one may still be there.
+        SavedObjectsLeftError: The saved objects of one are still stored.
+    """
+    registry = stores.registry
+    if registry is None:
+        return
+    for org in registry.deletes.names():
+        with registry.deletes.held(org) as tenant_ids:
+            claimed = tenant_ids is not None and not markers.isdisjoint([org, *tenant_ids])
+        if claimed:
+            finish_org_delete(
+                actor=actor, org=org, removed_providers=removed_providers, stores=stores
+            )

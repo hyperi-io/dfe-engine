@@ -18,6 +18,7 @@ from scalo.logger import logger
 
 from dfe_engine.auth.protected_accounts import resolve_floor
 from dfe_engine.auth.store_names import case_twin, store_key
+from dfe_engine.delete_marks import ClearSaved, DeleteMarks, clear_saved_scopes
 from dfe_engine.names import VALID_NAME
 from dfe_engine.orgs.models import ORG_NAME_PATTERN
 from dfe_engine.yaml_utils import YAMLError, yaml_dump, yaml_load_cached
@@ -289,6 +290,10 @@ class GroupStore:
         self._dir.mkdir(parents=True, exist_ok=True)
         self.protected = resolve_floor(admin_name)
         self._skips = _Skips(metrics)
+        # The deletes whose saved objects are still stored.
+        self.deletes = DeleteMarks(self._dir)
+        # Clears a deleted group's saved objects. The app gives it ClickHouse.
+        self.clear_saved: ClearSaved | None = None
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -380,6 +385,7 @@ class GroupStore:
 
         Raises:
             GroupExistsError: A group file already holds this name in any case, loadable or not.
+            SavedObjectsLeftError: A deleted group of the name still has saved objects.
             ValueError: The name is not one a group can have, or the scope is not
                 ``system`` / ``org:<name>``.
         """
@@ -405,6 +411,8 @@ class GroupStore:
             source_provider=source_provider,
             source_id=source_id,
         )
+        # Ahead of the write, so no group reads what an earlier one of its name saved.
+        self.finish_delete(name)
         self._write(group)
         return group
 
@@ -518,9 +526,12 @@ class GroupStore:
     def delete(self, name: str) -> None:
         """Delete the named group.
 
+        The delete stays marked until :meth:`finish_delete` has cleared its saved objects.
+
         Raises:
             KeyError: If the group does not exist.
             ValueError: If the group still has members.
+            MarkNotStoredError: If the disk refused the mark, so the group is kept.
         """
         group = self._read(name)
         if group is None:
@@ -529,7 +540,28 @@ class GroupStore:
             raise ValueError(
                 f"Cannot delete group '{name}': remove all {len(group.members)} member(s) first"
             )
-        self._path(name).unlink()
+        with self.deletes.marking(name):
+            self._path(name).unlink()
+
+    def finish_delete(self, name: str) -> None:
+        """Clear the saved objects of the deleted group *name*, if its delete is still marked.
+
+        Raises:
+            SavedObjectsLeftError: They are still stored.
+        """
+        with self.deletes.held(name) as marked:
+            if marked is None:
+                return
+            if not self.holds(name):  # a group still there was never deleted
+                scopes = [("group", name)]
+                clear_saved_scopes(clear=self.clear_saved, scopes=scopes, what=f"group '{name}'")
+            self.deletes.remove(name)
+
+    def forget_delete(self, name: str) -> None:
+        """Forget the delete of *name*, whose saved objects the caller has cleared."""
+        with self.deletes.held(name) as marked:
+            if marked is not None:
+                self.deletes.remove(name)
 
     def add_member(self, group_name: str, username: str) -> None:
         """Add a username to the group's member list (idempotent).

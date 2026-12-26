@@ -483,6 +483,10 @@ async def update_org(
     answers 503 with the org still enabled when that fails.
     """
     registry: OrgRegistry = request.app.state.org_registry
+    if body.org_ids is not None:
+        # An id a deleted org held is taken only once what it saved under it has gone.
+        claiming: OrgLifecycleManager = request.app.state.org_lifecycle
+        await claiming.claim(actor=user.user_id, markers=set(body.org_ids))
     org, outcome = await run_blocking(
         functools.partial(_update_org, registry, hunts, name, body, user.user_id)
     )

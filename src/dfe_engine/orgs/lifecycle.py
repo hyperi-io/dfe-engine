@@ -30,6 +30,7 @@ Usage::
 
 import functools
 import threading
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from scalo.concurrency import run_blocking
@@ -40,16 +41,48 @@ from dfe_engine.auth.audit import (
     audit_org_hyperdx_failed,
     audit_org_hyperdx_provisioned,
 )
-from dfe_engine.orgs.bound_records import OrgStores, clear_earlier_org
-from dfe_engine.orgs.ingest_credentials import IngestListener
+from dfe_engine.delete_marks import MarkNotStoredError, SavedObjectsLeftError
+from dfe_engine.orgs.bound_records import (
+    OrgStores,
+    clear_earlier_org,
+    clear_org_objects,
+    finish_claimed_deletes,
+    finish_org_delete,
+)
+from dfe_engine.orgs.ingest_credentials import IngestListener, RecordNotChangedError
 from dfe_engine.orgs.models import Org
 from dfe_engine.orgs.registry import OrgRegistry
-from dfe_engine.orgs.role_groups import drop_org_role_groups, ensure_org_role_groups
+from dfe_engine.orgs.role_groups import (
+    OrgRecordsLeftError,
+    drop_org_role_groups,
+    ensure_org_role_groups,
+    org_role_groups,
+)
+from dfe_engine.orgs.tenant_scope import org_tenant_ids
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from dfe_engine.hyperdx.client import HyperDXClient
+
+
+ENGINE_ACTOR = "engine"
+
+
+@dataclass(frozen=True, slots=True)
+class FinishedDeletes:
+    """What one run over the marked deletes left."""
+
+    errors: list[str]
+    """One line for each delete still unfinished."""
+
+
+def _unfinished(*, exc: Exception, kind: str, name: str) -> str:
+    """Log why a marked delete stays, and say which."""
+    logger.warning(
+        "a delete is not finished", kind=kind, name=name, error=str(exc.__cause__ or exc)
+    )
+    return f"the delete of {kind} {name!r} is not finished; the engine log has the reason"
 
 
 class OrgLifecycleManager:
@@ -160,6 +193,51 @@ class OrgLifecycleManager:
         finally:
             await self._stop_serving(removed)
 
+    async def claim(self, *, actor: str, markers: set[str]) -> None:
+        """Finish each marked delete holding one of *markers*, for a write about to take them.
+
+        Raises:
+            OrgRecordsLeftError: Records bound to a deleted org may still be there.
+            SavedObjectsLeftError: Its saved objects are still stored.
+        """
+        removed: list[str] = []
+        try:
+            await run_blocking(functools.partial(self._claim, actor, markers, removed))
+        finally:
+            await self._stop_serving(removed)
+
+    def _claim(self, actor: str, markers: set[str], removed: list[str]) -> None:
+        with self._lock:
+            if self._stores is not None:
+                finish_claimed_deletes(
+                    actor=actor, markers=markers, removed_providers=removed, stores=self._stores
+                )
+
+    def finish_marked_deletes(self, *, removed: list[str]) -> FinishedDeletes:
+        """Finish every delete of an org or group still marked.
+
+        Args:
+            removed: Collects the sign-in providers deleted, for the caller to stop serving.
+
+        """
+        if self._stores is None:
+            return FinishedDeletes(errors=[])
+        stores = self._stores
+        unfinished = []
+        for name in self._registry.deletes.names():
+            try:
+                finish_org_delete(
+                    actor=ENGINE_ACTOR, org=name, removed_providers=removed, stores=stores
+                )
+            except (OrgRecordsLeftError, SavedObjectsLeftError) as exc:
+                unfinished.append(_unfinished(kind="org", name=name, exc=exc))
+        for name in stores.groups.deletes.names():
+            try:
+                stores.groups.finish_delete(name)
+            except SavedObjectsLeftError as exc:
+                unfinished.append(_unfinished(kind="group", name=name, exc=exc))
+        return FinishedDeletes(errors=unfinished)
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
@@ -179,6 +257,12 @@ class OrgLifecycleManager:
                 # Ahead of any write: the create checks every org's tenant ids.
                 self._registry.require_readable()
             if absent and self._stores is not None:
+                finish_claimed_deletes(
+                    actor=actor,
+                    markers={name, *(org_ids or [])},
+                    removed_providers=removed,
+                    stores=self._stores,
+                )
                 # An earlier org of this name may have left records the new one would take.
                 clear_earlier_org(
                     actor=actor, org=name, removed_providers=removed, stores=self._stores
@@ -201,24 +285,59 @@ class OrgLifecycleManager:
         removed: list[str],
     ) -> None:
         with self._lock:
-            # Stored ahead of the record going, so a delete cut short is known after a restart.
-            self._registry.begin_delete(name)
+            org = self._registry.get(name)
+            if org is None:
+                raise KeyError(name)
+            tenant_ids = org_tenant_ids(org)
             try:
-                self._registry.delete(name, held=held)
-            except Exception:
-                self._registry.abandon_delete(name)
-                raise
-            audit_org_change(admin_id=admin_id, org_name=name, change="deleted")
-            # Once the org has gone, so a refused delete leaves them, and nothing made during it stays.
-            if self._stores is not None:
-                clear_earlier_org(
-                    actor=admin_id,
+                # Stored ahead of the record going, so a delete cut short is known after a restart.
+                with self._registry.deletes.marking(name, tenant_ids):
+                    self._delete_marked(
+                        name,
+                        admin_id=admin_id,
+                        held=held,
+                        removed=removed,
+                        tenant_ids=tenant_ids,
+                    )
+            except MarkNotStoredError as exc:
+                raise RecordNotChangedError(f"Org '{name}' not removed") from exc
+
+    def _delete_marked(
+        self,
+        name: str,
+        *,
+        admin_id: str,
+        held: frozenset[IngestListener],
+        removed: list[str],
+        tenant_ids: list[str],
+    ) -> None:
+        """Delete org *name* while its delete is marked, keeping the mark while anything is left."""
+        try:
+            self._registry.delete(name, held=held)
+        except Exception:
+            if self._registry.holds(name):
+                self._registry.deletes.remove(name)
+            raise
+        audit_org_change(admin_id=admin_id, org_name=name, change="deleted")
+        # Once the org has gone, so a refused delete leaves them, and nothing made during it stays.
+        if self._stores is not None:
+            clear_earlier_org(
+                actor=admin_id,
+                org=name,
+                passwords_required=False,
+                removed_providers=removed,
+                stores=self._stores,
+            )
+            try:
+                clear_org_objects(org=name, stores=self._stores, tenant_ids=tenant_ids)
+            except SavedObjectsLeftError as exc:
+                logger.warning(
+                    "saved objects of a deleted org are still stored, for a reconcile to clear",
                     org=name,
-                    passwords_required=False,
-                    removed_providers=removed,
-                    stores=self._stores,
+                    error=str(exc.__cause__ or exc),
                 )
-            self._registry.finish_delete(name)
+                return
+        self._registry.deletes.remove(name)
 
     def _drop_groups_with_no_record(self, name: str) -> None:
         """Take back the groups a create made for an org it could not write."""
@@ -226,7 +345,13 @@ class OrgLifecycleManager:
             return
         try:
             if self._registry.get(name) is None:
-                drop_org_role_groups(group_store=self._stores.groups, org=name)
+                groups = self._stores.groups
+                made = [group for group in org_role_groups(org=name) if groups.holds(group)]
+                drop_org_role_groups(group_store=groups, org=name)
+                for group in made:
+                    # Made by this create, so nothing was saved under it.
+                    if not groups.holds(group):
+                        groups.forget_delete(group)
         except Exception as exc:  # the create's own failure is the one to report
             logger.warning("org role groups left by a failed create", org=name, error=str(exc))
 

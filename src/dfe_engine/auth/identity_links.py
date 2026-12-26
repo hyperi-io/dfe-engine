@@ -10,6 +10,7 @@
 
 from collections.abc import Collection, Iterable
 from datetime import timedelta
+from functools import partial
 
 from pydantic import BaseModel, Field
 
@@ -117,6 +118,10 @@ def trusted_email(*, email: str, email_verified: bool, trusted_domains: Collecti
     return email_verified and bool(local and at) and ascii_fold(domain) in trusted
 
 
+def _without_provider(account: Account, *, provider: str) -> list[LinkedIdentity]:
+    return [identity for identity in account.identities if identity.provider != provider]
+
+
 def unlink_provider(
     *, org: str = "", provider: str, store: AccountStore, skip_unreadable: bool = False
 ) -> list[str]:
@@ -134,7 +139,7 @@ def unlink_provider(
             continue
         if all(identity.provider != provider for identity in account.identities):
             continue
-        store.drop_identities(account.username, provider=provider)
+        store.change_identities(account.username, partial(_without_provider, provider=provider))
         store.end_sessions(account.username)
         changed.append(account.username)
     return changed

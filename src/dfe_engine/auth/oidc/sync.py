@@ -17,7 +17,7 @@ unique and its users may choose them.
 
 Usage::
 
-    from dfe_engine.auth.oidc.sync import sync_provider
+from dfe_engine.auth.oidc.sync import sync_provider
 
     result = await sync_provider("my-provider", provider_registry, group_store)
     # {"created": 3, "updated": 1, "total": 4, "groups_skipped": 0, "error": None,
@@ -50,6 +50,7 @@ from dfe_engine.auth.oidc.adapters.base import (
 )
 from dfe_engine.auth.oidc.credential_env import unreadable_credential_message
 from dfe_engine.auth.oidc.models import PARTIAL_SYNC_PREFIX, FixedSyncStatus
+from dfe_engine.delete_marks import SavedObjectsLeftError
 from dfe_engine.http_errors import (
     credential_failure_message,
     describe_http_error,
@@ -399,7 +400,8 @@ def _upsert_groups(
                 metrics.skipped("stored_unloadable")
                 skips["stored_unloadable"] += 1
                 continue
-            except (OSError, YAMLError) as exc:
+            except (OSError, SavedObjectsLeftError, YAMLError) as exc:
+                # A deleted group still holding the name is tried again by the next sync.
                 _write_failed(
                     exc=exc,
                     group_id=group_info.id,

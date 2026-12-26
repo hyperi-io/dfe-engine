@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any
 from ruamel.yaml.error import YAMLError
 from scalo.logger import logger
 
+from dfe_engine.delete_marks import DeleteMarks
 from dfe_engine.orgs.ingest_credentials import (
     SYNTHETIC_DATA_CREDENTIAL,
     IngestCredential,
@@ -99,6 +100,8 @@ class OrgRegistry:
     def __init__(self, orgs_dir: Path) -> None:
         self._dir = Path(orgs_dir)
         self._dir.mkdir(parents=True, exist_ok=True)
+        # The deletes whose leftovers are not all gone.
+        self.deletes = DeleteMarks(self._dir)
         self._listeners: list[Callable[[], None]] = []
         self._removal_listeners: list[Callable[[IngestCredential], None]] = []
         self._revoker: Callable[[Callable[[Any], Any]], object] | None = None
@@ -289,7 +292,6 @@ class OrgRegistry:
             updated_at=now,
         )
         self._write(path, org)
-        self.finish_delete(name)
         self._changed(name)
         return org
 
@@ -482,34 +484,10 @@ class OrgRegistry:
                 raise RecordNotChangedError(f"Org '{name}' not removed") from exc
         self._changed(name)
 
-    def begin_delete(self, name: str) -> None:
-        """Store that org *name* is being deleted, until what is bound to it has gone.
-
-        Raises:
-            RecordNotChangedError: If the disk refused the mark.
-        """
-        mark = self._delete_mark(name)
-        try:
-            mark.parent.mkdir(exist_ok=True)
-            mark.touch()
-        except OSError as exc:
-            raise RecordNotChangedError(f"Org '{name}' not removed") from exc
-
-    def finish_delete(self, name: str) -> None:
-        """Forget the mark of :meth:`begin_delete`. A disk that keeps it is logged."""
-        try:
-            self._delete_mark(name).unlink(missing_ok=True)
-        except OSError as exc:
-            logger.warning("mark of a finished org delete not removed", org=name, error=str(exc))
-
-    def abandon_delete(self, name: str) -> None:
-        """Forget the mark of a delete that left org *name*'s record where it was."""
-        if self._path(name).exists():
-            self.finish_delete(name)
-
-    def delete_unfinished(self, name: str) -> bool:
-        """Whether a delete of org *name* stopped before what was bound to it had gone."""
-        return self._delete_mark(name).exists()
+    def holds(self, name: str) -> bool:
+        """Whether a file is there for org *name*, loadable or not."""
+        path = self._path(name)
+        return path.exists() or path.is_symlink()
 
     def remove_left_credentials(self, name: str) -> builtins.list[str]:
         """Remove the ingest credentials left under *name*, which has no record, with their tokens.
@@ -553,10 +531,6 @@ class OrgRegistry:
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
-
-    def _delete_mark(self, name: str) -> Path:
-        """The file whose presence says a delete of org *name* is unfinished."""
-        return self._dir / ".deleting" / self._path(name).stem
 
     def _is_home(self, *, name: str) -> bool:
         """Whether *name* is your org. An unreadable doc refuses with ``HomeOrgError``, since it may name *name*."""

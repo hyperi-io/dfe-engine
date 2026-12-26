@@ -32,6 +32,7 @@ open (IdPs probe them before presenting a token). Responses use the SCIM
 media type and the SCIM error envelope.
 """
 
+import functools
 import hashlib
 import json
 import re
@@ -42,6 +43,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
+from scalo.concurrency import run_blocking
 from scalo.logger import logger
 from scim2_models import (
     AuthenticationScheme,
@@ -70,6 +72,7 @@ from dfe_engine.api.deps import (
     CurrentUser,
     ReauthGrant,
     accept_connector_key,
+    clear_deleted_group,
     is_own_account,
     provider_bindings,
     refuse_without_grant,
@@ -1227,6 +1230,7 @@ async def delete_group(group_id: str, user: CurrentUser, request: Request) -> Re
         store.remove_member(group_id, username)
     sync_account_groups_for_membership_change(account_store, group_id, removed=members)
     store.delete(group_id)
+    await run_blocking(functools.partial(clear_deleted_group, request.app.state, group_id))
     request_ch_rbac_reconcile(request.app.state)
     details = _audit_details(
         members=members, source_id=group.source_id, source_provider=group.source_provider

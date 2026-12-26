@@ -11,10 +11,10 @@
 A seeded org is created only when the registry does not hold it, so an org edited
 in the console keeps its edits across restarts, and no org is ever deleted. A missing
 org is written back with the members, accounts, keys and providers stored under its
-name, and one warning counts them. Where a delete of it was cut short, the seed first
-removes what that delete left, and creates nothing while it can't. The seed rewrites no
-hunt, so a hunt naming a seeded org keeps what it stored: one whose org was deleted
-holds no ids for it and stays refused until it is edited.
+name, and one warning counts them. Where an unfinished delete held its name or a tenant
+id, the seed first removes what that delete left, and creates nothing while it can't.
+The seed rewrites no hunt, so a hunt naming a seeded org keeps what it stored: one whose
+org was deleted holds no ids for it and stays refused until it is edited.
 """
 
 from dataclasses import replace
@@ -23,8 +23,9 @@ from typing import TYPE_CHECKING, Any
 from scalo.logger import logger
 
 from dfe_engine.auth.audit import audit_org_change
+from dfe_engine.delete_marks import SavedObjectsLeftError
 from dfe_engine.gitops.repo import GitopsRemoteError
-from dfe_engine.orgs.bound_records import clear_earlier_org, key_identifiers
+from dfe_engine.orgs.bound_records import finish_claimed_deletes, key_identifiers
 from dfe_engine.orgs.role_groups import OrgRecordsLeftError, org_group_twin, org_role_groups
 from dfe_engine.orgs.tenant_scope import org_tenant_ids
 
@@ -68,15 +69,18 @@ def _stored_under(*, name: str, registry: OrgRegistry, stores: OrgStores) -> dic
     }
 
 
-def _finish_delete(*, name: str, registry: OrgRegistry, stores: OrgStores) -> bool:
-    """Remove what a delete of *name* left behind. False, with an error logged, where it stays."""
+def _finish_deletes(*, registry: OrgRegistry, seed: SeedOrg, stores: OrgStores) -> bool:
+    """Finish the deletes whose name or ids *seed* takes. False, with an error logged, where one can't be."""
     try:
-        clear_earlier_org(actor=SEED_ACTOR, org=name, stores=replace(stores, registry=registry))
-    except OrgRecordsLeftError as exc:
+        finish_claimed_deletes(
+            actor=SEED_ACTOR,
+            markers={seed.name, *org_tenant_ids(seed)},
+            stores=replace(stores, registry=registry),
+        )
+    except (OrgRecordsLeftError, SavedObjectsLeftError) as exc:
         logger.error(
-            "organisation not seeded: a delete of it was cut short, and what was bound to it "
-            "can't be removed",
-            org=name,
+            "organisation not seeded: a delete is unfinished, and what it left can't be removed",
+            org=seed.name,
             error=str(exc.__cause__ or exc),
         )
         return False
@@ -149,9 +153,7 @@ def seed_orgs(
                 hunts=sorted({h.hunt for h in held}),
             )
             continue
-        if registry.delete_unfinished(seed.name) and not _finish_delete(
-            name=seed.name, registry=registry, stores=stores
-        ):
+        if not _finish_deletes(registry=registry, seed=seed, stores=stores):
             continue
         kept = _stored_under(name=seed.name, registry=registry, stores=stores)
         if any(kept.values()):

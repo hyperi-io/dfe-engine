@@ -33,7 +33,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Generator, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from functools import cache
@@ -545,16 +545,26 @@ class AccountStore:
             self._write(path, account)
         return account
 
-    def drop_identities(self, username: str, *, provider: str) -> None:
-        """Take every sign-in through *provider* off *username*, as the account is stored now.
+    def change_identities(
+        self,
+        username: str,
+        change: Callable[[Account], builtins.list[LinkedIdentity]],
+        **fields: object,
+    ) -> Account:
+        """Replace *username*'s linked sign-ins with what *change* makes of the account as it is stored now.
+
+        *change* runs under the account's lock, so a sign-in another request added or removed is
+        kept or stays removed. What it raises leaves the account as it was. *fields* are applied
+        as :meth:`update` applies them.
 
         Raises:
             KeyError: If no account with *username* exists.
         """
         with self._changing(username) as (path, account):
-            kept = [identity for identity in account.identities if identity.provider != provider]
-            updates = _access_updates(account, {"identities": kept})
-            self._write(path, account.model_copy(update={**updates, "updated_at": _now()}))
+            updates = _access_updates(account, {**fields, "identities": change(account)})
+            account = account.model_copy(update={**updates, "updated_at": _now()})
+            self._write(path, account)
+        return account
 
     def record_sign_in(self, username: str) -> None:
         """Stamp ``last_login_at`` with now and leave ``updated_at``, since a sign-in changes nothing on the account. An unknown username records nothing."""

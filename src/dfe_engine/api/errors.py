@@ -337,6 +337,7 @@ def install_exception_handlers(app: FastAPI) -> None:
     from dfe_engine.auth.auth_settings import AuthSettingsError
     from dfe_engine.auth.models import AuthenticationError, AuthorizationError
     from dfe_engine.auth.protected_accounts import ProtectedAccountError
+    from dfe_engine.delete_marks import SavedObjectsLeftError
     from dfe_engine.fieldmap.registry import FieldMapFileError
     from dfe_engine.gitcrud.engine import DeployRepoBusyError, ResourceNotFoundError
     from dfe_engine.gitops.repo import (
@@ -482,6 +483,20 @@ def install_exception_handlers(app: FastAPI) -> None:
             f"{exc}. Fix the file, then send the request again.",
             exc,
             event="API key file not loadable",
+            route=route_template(request.scope),
+        )
+        return problem_response(error.problem, error.headers)
+
+    # A name a deleted org or group still holds, because ClickHouse would not clear it.
+    @app.exception_handler(SavedObjectsLeftError)
+    async def saved_objects_left(request: Request, exc: SavedObjectsLeftError):
+        error = backend_failure(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            f"{exc}, so nothing may take the name yet. Send the request again once "
+            "ClickHouse answers.",
+            exc.__cause__ or exc,
+            event="saved objects of a delete not cleared",
             route=route_template(request.scope),
         )
         return problem_response(error.problem, error.headers)
