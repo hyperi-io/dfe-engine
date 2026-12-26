@@ -42,7 +42,7 @@ from dfe_engine.api.password_change import PASSWORD_CHANGE_CLAIM
 from dfe_engine.api.recovery_session import RECOVERY_CLAIM
 from dfe_engine.api.v1.hyperdx import hyperdx_identity
 from dfe_engine.api.v1.oidc_login import TOKEN_COOKIE, token_cookie_secure
-from dfe_engine.api.write_turn import WRITE_TURN
+from dfe_engine.api.write_turn import WRITE_TURN, write_turn
 from dfe_engine.auth import (
     account_durability,
     admin_retirement,
@@ -590,7 +590,12 @@ async def logout(user: CurrentUser, request: Request, settings: Settings) -> Res
     this one included, and the engine's login cookie is cleared. A peer that
     verifies engine tokens by signature alone still accepts one until it expires.
     """
-    await end_caller_sessions(request, user)
+    if user.recovery_session:
+        # An admin being made with this session is finished first.
+        async with write_turn(request):
+            await end_caller_sessions(request, user)
+    else:
+        await end_caller_sessions(request, user)
     response = Response(status_code=204)
     response.delete_cookie(
         TOKEN_COOKIE, secure=token_cookie_secure(settings), httponly=True, samesite="lax"

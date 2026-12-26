@@ -18,10 +18,11 @@ which holds no roles and reaches the admin route and sign-out alone
 one local admin and then ends the session, so a leaked credential buys one audited
 event and has to be used again for a second.
 
-A token session is first bound to the username in the deploy repo, so one that
-can't be ended afterwards can only set that account again. A break-glass session
-takes no binding: it must work while the forge is down, so its admin and its end
-are this replica's own.
+Every session is first bound to the username, so one that can't be ended afterwards
+can only set that account again, and a write that stopped part way can be finished.
+A token session is bound in the deploy repo, which spends the token. A break-glass
+session is bound in its own account record: it must work while the forge is down, so
+its binding, its admin and its end are this replica's own.
 """
 
 import functools
@@ -41,6 +42,7 @@ from dfe_engine.api.deps import (
     Settings,
     _get_client_ip,
     bound_account,
+    bound_org,
     create_access_token,
     get_role_config,
     org_session_denied,
@@ -131,7 +133,7 @@ def _refuse_target(request: Request, username: str, bound: str) -> tuple[Account
     Args:
         request: The recovery request.
         username: The admin asked for.
-        bound: The name a token session is bound to, empty for any other.
+        bound: The name the session is bound to, empty for none.
 
     Returns:
         The stored account, or None for a new one, and whether this session began
@@ -150,7 +152,15 @@ def _refuse_target(request: Request, username: str, bound: str) -> tuple[Account
             f"'{username}' is a recovery credential, so a recovery session cannot change it",
             code="protected_account",
         )
-    account = store.get(username)
+    try:
+        account = store.get(username)
+    except Exception as exc:
+        logger.warning("Recovery named an account file that does not load", error=str(exc))
+        raise ProblemError(
+            409,
+            f"The account file for '{username}' doesn't load. Name a new account.",
+            code="conflict",
+        ) from None
     if account is None:
         if store.taken_name(username) is not None:
             raise ProblemError(
@@ -186,6 +196,14 @@ def _refuse_target(request: Request, username: str, bound: str) -> tuple[Account
             "Name a new account.",
             code=denied[0],
         )
+    # Sign-in strips an account of another org of every admin group (org_role_groups_held).
+    if account.org and account.org != bound_org(account_org="", request=request):
+        raise ProblemError(
+            409,
+            f"'{username}' belongs to another organisation, so it can't hold the admin role. "
+            "Name a new account.",
+            code="not_a_local_admin",
+        )
     if not holds_admin:
         _refuse_dead_group(request)
     return account, not holds_admin
@@ -206,7 +224,8 @@ def _refuse_dead_group(request: Request) -> None:
 def _bound_elsewhere(name: str) -> ProblemError:
     return ProblemError(
         409,
-        f"This session can only finish the admin '{name}'. Sign in again for another name.",
+        f"This session can only finish the admin '{name}'. Sign out, then sign in again "
+        "for another name.",
         code="session_bound",
     )
 
@@ -253,9 +272,21 @@ def _write_admin(
     return "created"
 
 
+def _token_repo(request: Request) -> Any | None:
+    """The deploy repo tokens are kept in, or None where one token couldn't be spent once.
+
+    That is with gitops off, and with a remote the engine doesn't push to, where each
+    clone would spend it again.
+    """
+    crud = getattr(request.app.state, "gitcrud", None)
+    if crud is None or (crud.repo.has_remote and not crud.repo.pushes()):
+        return None
+    return crud
+
+
 async def _bound_name(request: Request, token_id: str) -> str:
     """The name the token session is bound to, after refusing one with no deploy repo."""
-    crud = getattr(request.app.state, "gitcrud", None)
+    crud = _token_repo(request)
     if crud is None:
         raise _session_ended()
     return await run_blocking(recovery_tokens.bound_admin, crud, token_id)
@@ -264,8 +295,8 @@ async def _bound_name(request: Request, token_id: str) -> str:
 async def _end_after_admin(request: Request, user: CurrentUser) -> bool:
     """End the session the admin was made with. Returns whether the deploy repo has the end.
 
-    The admin is made by now, so a failure is logged and not raised. A token session
-    left open can only set that admin again (:func:`~dfe_engine.auth.recovery_tokens.bind_session`).
+    The admin is made by now, so a failure is logged and not raised. The session is
+    bound, so one left open can only set that admin again.
     """
     try:
         return (await end_caller_sessions(request, user)).published
@@ -284,7 +315,7 @@ async def _end_after_admin(request: Request, user: CurrentUser) -> bool:
             "description": "The account is a recovery credential (protected_account), signs "
             "in through an identity provider (external_account), is not a local admin "
             "(not_a_local_admin), has the name in another case (conflict) or belongs to a "
-            "disabled organisation (org_disabled). Or the token session can only finish "
+            "disabled organisation (org_disabled). Or the session can only finish "
             "another name (session_bound)",
         },
         422: {
@@ -307,11 +338,13 @@ async def recover_admin(
     account can be named. Everything is checked before anything is written, so a
     refused name leaves the session as it was.
 
-    A token session is bound to the username in the deploy repo before the admin is
-    written, so a write that fails can be sent again, for that name alone. The session
-    ends once the admin is made, and each admin is audited (``auth.recovery.admin``),
-    with whether the end reached the deploy repo. A break-glass session is not bound
-    and works while the deploy repo is unreachable.
+    The session is bound to the username before the admin is written, so a write that
+    fails can be sent again, for that name alone. The session ends once the admin is
+    made, and each admin is audited (``auth.recovery.admin``), with whether the end
+    reached the deploy repo. A session that couldn't be ended stays usable for that
+    name until it expires. A token session is bound in the deploy repo, a break-glass
+    one in this replica's account store, so it works while the deploy repo is
+    unreachable.
     """
     if not user.recovery_session:
         raise ProblemError(
@@ -320,28 +353,41 @@ async def recover_admin(
             "An admin manages accounts through /api/v1/auth/accounts.",
             code="recovery_session_required",
         )
-    token_id = ""
+    claims = request.state.token_claims
+    marker = claims.get(SESSION_CLAIM, "")
+    token_id, breakglass_account = "", None
     if user.user_id.startswith(recovery_tokens.SUBJECT_PREFIX):
         token_id = user.user_id.removeprefix(recovery_tokens.SUBJECT_PREFIX)
-    bound = await _bound_name(request, token_id) if token_id else ""
+        bound = await _bound_name(request, token_id)
+    else:
+        # Read again in the write turn: a request before this one may have ended the session.
+        breakglass_account = bound_account(request, user.user_id)
+        if breakglass_account is None or session_ended(breakglass_account, claims):
+            raise _session_ended()
+        bound = breakglass_account.recovery_bound()
     existing, unfinished = _refuse_target(request, body.username, bound)
-    claims = request.state.token_claims
-    if token_id:
+    # Both bindings check the session again. Signing out takes the write turn held here,
+    # so it can't end the session between this and the write.
+    if breakglass_account is None:
         name = await run_blocking(
             recovery_tokens.bind_session,
             request.app.state.gitcrud,
             token_id,
-            claims.get(SESSION_CLAIM, ""),
+            marker,
             body.username,
             user.user_id,
         )
-        if name is None:
-            raise _session_ended()
-        if name != body.username:
-            raise _bound_elsewhere(name)
-    # Read again in the write turn: a request before this one may have ended the session.
-    elif session_ended(bound_account(request, user.user_id), claims):
+    else:
+        name = await run_blocking(
+            request.app.state.account_store.bind_recovery,
+            breakglass_account.username,
+            marker,
+            body.username,
+        )
+    if name is None:
         raise _session_ended()
+    if name != body.username:
+        raise _bound_elsewhere(name)
     action = await run_blocking(
         _write_admin, request, existing, unfinished, body.username, body.password
     )
@@ -433,21 +479,21 @@ async def require_admin_issuer(request: Request, user: CurrentUser) -> None:
 
 
 def _require_deploy_repo(request: Request) -> Any:
-    """The deploy repo the tokens live in, or 409 with gitops off."""
-    crud = getattr(request.app.state, "gitcrud", None)
+    """The deploy repo the tokens live in, or 409 where there is none to hold them."""
+    crud = _token_repo(request)
     if crud is None:
         raise ProblemError(
             409,
-            "Recovery tokens are kept in the deploy repo, and this deployment has none: "
-            "enable gitops to issue them",
+            "Recovery tokens need a deploy repo the engine pushes to: enable gitops, and "
+            "gitops.push where it has a remote",
             code="recovery_tokens_unavailable",
         )
     return crud
 
 
 async def _redeem(request: Request, token: str) -> recovery_tokens.Redeemed | None:
-    """Burn *token* in the deploy repo, or None when there is none or the token is refused."""
-    crud = getattr(request.app.state, "gitcrud", None)
+    """Open *token*'s session, or None when there is no repo for it or the token is refused."""
+    crud = _token_repo(request)
     if crud is None:
         return None
     try:
@@ -494,22 +540,23 @@ async def _redeem(request: Request, token: str) -> recovery_tokens.Redeemed | No
             "the seconds to wait",
         },
         503: {
-            "description": "The deploy repo kept changing, so try the token again. Or its "
-            "auth settings can't be used until fixed, or it refused the engine's push",
+            "description": "The deploy repo kept changing or stopped answering, so send the "
+            "token again: it isn't spent until it makes an admin. Or its auth settings "
+            "can't be used until fixed, or it refused the engine's push",
         },
     },
 )
 async def recovery_login(
     body: RecoveryLoginRequest, request: Request, settings: Settings
 ) -> RecoveryLoginResponse:
-    """Burn a recovery token and open a recovery session with it.
+    """Open a recovery session with a recovery token.
 
     The session is the one break-glass opens: no roles, and only
-    ``POST /api/v1/auth/recovery/admin`` and sign-out answer it. The token is burnt by
-    a conditional commit to the deploy repo, so it works once across every replica,
-    and every attempt it reads is audited (``auth.recovery_token.login``). A malformed,
-    unknown, wrong, used or revoked token is refused alike and counted against the
-    address.
+    ``POST /api/v1/auth/recovery/admin`` and sign-out answer it. The token is spent
+    when that route binds an admin to it, so one token makes one admin. Until then it
+    signs in again, and the newer session stops the older. Every attempt it reads is
+    audited (``auth.recovery_token.login``). A malformed, unknown, wrong, spent or
+    revoked token is refused alike and counted against the address.
     """
     throttle = request.app.state.login_throttle
     client_ip = _get_client_ip(request)
@@ -607,10 +654,12 @@ async def get_recovery_tokens(request: Request) -> RecoveryTokenSet:
             "description": "The caller could not grant the admin role itself, or sent no "
             "re-auth grant for recovery-tokens (reauth_required)",
         },
-        409: {"description": "Gitops is off, so there is nowhere to keep the hashes"},
+        409: {"description": "No deploy repo the engine pushes to, so nowhere to keep the hashes"},
         503: {
             "description": "No tokens were issued: the deploy repo or a settings file can't "
-            "be used, or the forge didn't open the review",
+            "be used, or the forge didn't open the review. Or the deploy repo stopped "
+            "answering a push, so it isn't known whether the set was issued: look at "
+            "issued_at and pending before issuing again",
         },
     },
 )
@@ -632,7 +681,11 @@ async def issue_recovery_tokens(
     taken = await run_blocking(recovery_tokens.taken_ids, crud)
     issued = recovery_tokens.new_set(body.count, user.user_id, taken=taken)
 
+    branches: list[str] = []
+
     def _write(branch: str) -> PublishResult:
+        if branch:
+            branches.append(branch)
         return recovery_tokens.write_set(crud, issued, user.user_id, branch=branch)
 
     publish = functools.partial(
@@ -658,6 +711,21 @@ async def issue_recovery_tokens(
             503,
             "The forge didn't open the review, so no tokens were issued. The engine log "
             f"says why.{left}",
+            code="service_unavailable",
+        ) from None
+    except GitopsRemoteError as exc:
+        if not exc.unconfirmed:
+            raise
+        logger.warning("New recovery token set not confirmed", error=str(exc))
+        left = "".join(
+            f" The branch {branch} may be left behind: it holds a set nobody was shown."
+            for branch in branches
+        )
+        raise ProblemError(
+            503,
+            "The deploy repo stopped answering, so it isn't known whether the set was "
+            "issued. Look at issued_at and pending (GET /api/v1/auth/recovery/tokens) "
+            f"before issuing again.{left}",
             code="service_unavailable",
         ) from None
     git = account_durability.state_from_outcome(crud, outcome)

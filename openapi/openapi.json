@@ -6266,7 +6266,7 @@
           "Recovery"
         ],
         "summary": "Recover Admin",
-        "description": "Create or reset a local admin with a recovery session, and end the session.\n\nA new name is created in the admin group. An existing local account holding the\nadmin role takes the new password and is enabled and unblocked. Neither recovery\ncredential, the bootstrap admin, an identity provider's account nor any other\naccount can be named. Everything is checked before anything is written, so a\nrefused name leaves the session as it was.\n\nA token session is bound to the username in the deploy repo before the admin is\nwritten, so a write that fails can be sent again, for that name alone. The session\nends once the admin is made, and each admin is audited (``auth.recovery.admin``),\nwith whether the end reached the deploy repo. A break-glass session is not bound\nand works while the deploy repo is unreachable.",
+        "description": "Create or reset a local admin with a recovery session, and end the session.\n\nA new name is created in the admin group. An existing local account holding the\nadmin role takes the new password and is enabled and unblocked. Neither recovery\ncredential, the bootstrap admin, an identity provider's account nor any other\naccount can be named. Everything is checked before anything is written, so a\nrefused name leaves the session as it was.\n\nThe session is bound to the username before the admin is written, so a write that\nfails can be sent again, for that name alone. The session ends once the admin is\nmade, and each admin is audited (``auth.recovery.admin``), with whether the end\nreached the deploy repo. A session that couldn't be ended stays usable for that\nname until it expires. A token session is bound in the deploy repo, a break-glass\none in this replica's account store, so it works while the deploy repo is\nunreachable.",
         "operationId": "auth.recovery.admin",
         "requestBody": {
           "content": {
@@ -6310,7 +6310,7 @@
             }
           },
           "409": {
-            "description": "The account is a recovery credential (protected_account), signs in through an identity provider (external_account), is not a local admin (not_a_local_admin), has the name in another case (conflict) or belongs to a disabled organisation (org_disabled). Or the token session can only finish another name (session_bound)",
+            "description": "The account is a recovery credential (protected_account), signs in through an identity provider (external_account), is not a local admin (not_a_local_admin), has the name in another case (conflict) or belongs to a disabled organisation (org_disabled). Or the session can only finish another name (session_bound)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -6378,7 +6378,7 @@
           "Recovery"
         ],
         "summary": "Recovery Login",
-        "description": "Burn a recovery token and open a recovery session with it.\n\nThe session is the one break-glass opens: no roles, and only\n``POST /api/v1/auth/recovery/admin`` and sign-out answer it. The token is burnt by\na conditional commit to the deploy repo, so it works once across every replica,\nand every attempt it reads is audited (``auth.recovery_token.login``). A malformed,\nunknown, wrong, used or revoked token is refused alike and counted against the\naddress.",
+        "description": "Open a recovery session with a recovery token.\n\nThe session is the one break-glass opens: no roles, and only\n``POST /api/v1/auth/recovery/admin`` and sign-out answer it. The token is spent\nwhen that route binds an admin to it, so one token makes one admin. Until then it\nsigns in again, and the newer session stops the older. Every attempt it reads is\naudited (``auth.recovery_token.login``). A malformed, unknown, wrong, spent or\nrevoked token is refused alike and counted against the address.",
         "operationId": "auth.recovery.login",
         "requestBody": {
           "content": {
@@ -6422,7 +6422,7 @@
             }
           },
           "503": {
-            "description": "The deploy repo kept changing, so try the token again. Or its auth settings can't be used until fixed, or it refused the engine's push",
+            "description": "The deploy repo kept changing or stopped answering, so send the token again: it isn't spent until it makes an admin. Or its auth settings can't be used until fixed, or it refused the engine's push",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -6604,7 +6604,7 @@
             }
           },
           "409": {
-            "description": "Gitops is off, so there is nowhere to keep the hashes",
+            "description": "No deploy repo the engine pushes to, so nowhere to keep the hashes",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -6624,7 +6624,7 @@
             }
           },
           "503": {
-            "description": "No tokens were issued: the deploy repo or a settings file can't be used, or the forge didn't open the review",
+            "description": "No tokens were issued: the deploy repo or a settings file can't be used, or the forge didn't open the review. Or the deploy repo stopped answering a push, so it isn't known whether the set was issued: look at issued_at and pending before issuing again",
             "content": {
               "application/problem+json": {
                 "schema": {

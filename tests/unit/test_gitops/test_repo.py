@@ -220,6 +220,56 @@ def test_an_unanswered_push_is_settled_by_asking_the_remote(
     assert (b"review/a" in local_branches) is (branch_write and lands)
 
 
+def test_a_first_commit_the_remote_never_took_leaves_no_trace(tmp_path: Path, monkeypatch) -> None:
+    """An empty deploy repo has no commit for the clone to move back to."""
+    remote = _bare_remote(tmp_path)
+    work = tmp_path / "a"
+    # An empty remote can't be cloned, so the clone is one made before it had a remote.
+    porcelain.init(str(work))
+    branch = porcelain.active_branch(str(work)).decode()
+    repo = GitopsRepo(local_path=str(work), repo_url=remote, branch=branch, push=True)
+    repo.ensure()
+
+    def refuse(refspec: bytes) -> None:
+        raise GitopsRemoteError("remote said no")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(repo, "_push_refspec", refuse)
+        with pytest.raises(GitopsRemoteError, match="remote said no"):
+            repo.publish({"values/a.yaml": "a: 1\n"}, message="from a")
+
+    assert repo.head_revision() is None
+    assert not (tmp_path / "a" / "values" / "a.yaml").exists()
+    again = repo.publish({"values/a.yaml": "a: 1\n"}, message="from a")
+    assert (again.changed, again.pushed) == (True, True)
+
+
+@pytest.mark.parametrize("lands", [True, False], ids=["deleted", "not-deleted"])
+def test_a_branch_delete_with_its_answer_lost_is_settled_by_asking(
+    tmp_path: Path, monkeypatch, lands: bool
+) -> None:
+    remote, branch = _seeded_remote(tmp_path)
+    repo = GitopsRepo(local_path=str(tmp_path / "a"), repo_url=remote, branch=branch, push=True)
+    repo.ensure()
+    repo.publish({"a.yaml": "a: 1\n"}, message="from a", branch="review/a")
+    push = repo._push_refspec
+
+    def unanswered(refspec: bytes) -> None:
+        if lands:
+            push(refspec)
+        raise GitopsUnavailableError("gitops deploy repo unreachable")
+
+    monkeypatch.setattr(repo, "_push_refspec", unanswered)
+    if lands:
+        repo.delete_review_branch("review/a")
+    else:
+        with pytest.raises(GitopsUnavailableError):
+            repo.delete_review_branch("review/a")
+
+    assert (b"review/a" in porcelain.branch_list(str(tmp_path / "a"))) is not lands
+    assert (b"refs/heads/review/a" in porcelain.ls_remote(remote).refs) is not lands
+
+
 def _local_commit(work: Path, rel: str, content: str, message: bytes) -> None:
     """Commit a file in ``work`` without pushing it -- a replica mid-write."""
     target = work / rel

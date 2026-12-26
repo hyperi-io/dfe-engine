@@ -606,7 +606,7 @@ def test_a_forge_that_serves_fetches_but_drops_push_answers_opens_the_breaker(
     manager = _manager()
 
     def hold(app: Callable) -> _HoldAnswers:
-        return _HoldAnswers(app, when=_is_push_upload, seconds=1.0, times=100)
+        return _HoldAnswers(app, when=_is_push_upload, seconds=3.0, times=100)
 
     repo = _clone(
         tmp_path,
@@ -615,7 +615,7 @@ def test_a_forge_that_serves_fetches_but_drops_push_answers_opens_the_breaker(
         serve(bare, hold),
         metrics=GitopsMetrics(manager),
         write=GitopsWriteSettings(
-            timeout_seconds=0.3, budget_seconds=0.0, failure_threshold=2, reset_timeout=60.0
+            timeout_seconds=1.0, budget_seconds=0.0, failure_threshold=2, reset_timeout=60.0
         ),
     )
 

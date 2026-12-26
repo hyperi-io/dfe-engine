@@ -25,6 +25,7 @@ through.
 """
 
 import math
+import os
 import re
 import shutil
 import stat
@@ -200,11 +201,13 @@ class GitopsRemoteError(RuntimeError):
     Attributes:
         transient: Whether another attempt could succeed -- a timeout, a refused or
             reset connection, a 5xx -- rather than a failure retrying cannot fix.
+        unconfirmed: A push went out and whether the remote holds it isn't known.
     """
 
     def __init__(self, message: str, *, transient: bool = False) -> None:
         super().__init__(message)
         self.transient = transient
+        self.unconfirmed = False
 
 
 class GitopsUnavailableError(GitopsRemoteError, ServiceUnavailable):
@@ -1991,19 +1994,35 @@ class GitopsRepo:
                         remote=remote_head.decode(),
                     )
                     return None
-                self._move_onto(remote_head or self._parent_of(sha), discard_local=True)
+                self._take_back(sha, remote_head)
             if unanswered or remote_head is None:
+                exc.unconfirmed = not isinstance(exc, GitopsRefusedError)
                 raise
             return exc
         return None
 
-    def _parent_of(self, sha: str) -> bytes | None:
-        """The commit *sha* was made on, None for a repo's first."""
+    def _take_back(self, sha: str, remote_head: bytes | None) -> None:
+        """Take commit *sha*, which the remote doesn't show, off this clone.
+
+        The clone moves to *remote_head*, else to the commit's parent. A repo's first
+        commit has neither, so its branch and files go. Caller holds the writer lock,
+        then the tree lock.
+        """
+        from dulwich.refs import Ref
         from dulwich.repo import Repo
 
         with Repo(str(self._path)) as repo:
             parents = cast("Commit", repo[sha.encode()]).parents
-        return parents[0] if parents else None
+            base = remote_head or (parents[0] if parents else None)
+            if base is None:
+                index = repo.open_index()
+                for path in list(index):
+                    (self._path / os.fsdecode(path)).unlink(missing_ok=True)
+                    del index[path]
+                index.write()
+                del repo.refs[Ref(b"refs/heads/" + self._branch.encode())]
+                return
+        self._move_onto(base, discard_local=True)
 
     def pushes(self) -> bool:
         """Whether this clone pushes to a remote, and so writes on the remote's head."""
@@ -2256,12 +2275,12 @@ class GitopsRepo:
         porcelain.update_ref(repo_path, tracked_ref, base_head.encode())
         porcelain.reset(repo_path, "hard", base_head.encode())
 
-    def _remote_holds(self, ref: bytes, sha: str) -> bool:
-        """Whether the remote's *ref* is at *sha*. False when it can't be asked."""
+    def _asked_refs(self) -> dict[bytes, bytes] | None:
+        """Every ref the remote holds, or None when it can't be asked."""
         try:
-            return self._fetch_refs(write=False).get(ref) == sha.encode()
+            return self._fetch_refs(write=False)
         except GitopsRemoteError:
-            return False
+            return None
 
     def delete_review_branch(self, branch: str) -> None:
         """Delete review *branch*, on the remote for a pushing clone and then here.
@@ -2271,7 +2290,13 @@ class GitopsRepo:
         """
         with self._write_lock:
             if self.pushes():
-                self._push_refspec(f":refs/heads/{branch}".encode())
+                try:
+                    self._push_refspec(f":refs/heads/{branch}".encode())
+                except GitopsRemoteError:
+                    # Only the answer may be lost, so the remote says whether it kept it.
+                    refs = self._asked_refs()
+                    if refs is None or f"refs/heads/{branch}".encode() in refs:
+                        raise
             with self._lock:
                 porcelain.branch_delete(str(self._path), branch)
 
@@ -2304,11 +2329,13 @@ class GitopsRepo:
         if self.pushes():
             try:
                 self._push_refspec(side_ref + b":" + side_ref)
-            except GitopsUnavailableError:
+            except GitopsUnavailableError as exc:
                 # Only the answer may be lost, so the remote says whether it has the branch.
-                if not self._remote_holds(side_ref, sha_str):
+                refs = self._asked_refs()
+                if refs is None or refs.get(side_ref) != sha_str.encode():
                     with self._lock:
                         porcelain.branch_delete(str(self._path), branch)
+                    exc.unconfirmed = True
                     raise
             pushed = True
 

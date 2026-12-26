@@ -9,8 +9,9 @@
 """Recovery tokens: the alternative to handing an operator the break-glass password.
 
 An admin issues a set, typically at the end of setup, and sees each token once.
-Each opens one recovery session (:mod:`dfe_engine.api.recovery_session`), the same
-narrow session break-glass opens, and is burnt by that sign-in. The hashes live in
+Each makes one admin through a recovery session
+(:mod:`dfe_engine.api.recovery_session`), the same narrow session break-glass opens.
+The hashes live in
 the deploy repo beside the break-glass hash, so a set survives losing the engine,
 the account store and the UI it exists to recover::
 
@@ -25,7 +26,7 @@ the account store and the UI it exists to recover::
     # governance/settings/recovery_token_use.yaml
     3f9a1c2e:
       used_at: "2026-12-20T08:15:00+00:00"
-      session: ""                 # the session it opened, cleared when that ends
+      session: ""                 # the session it has open, cleared when that ends
       admin: ops                  # the one admin that session may make
       admin_at: "2026-12-20T08:16:00+00:00"
 
@@ -33,8 +34,9 @@ Use is kept in a file of its own, which a set waiting on review never changes, s
 signing in with an old token can't put that review into conflict.
 
 A session is bound to a username before it writes that admin
-(:func:`bind_session`) and ends after, so a write that fails leaves the session
-to try again, and one session still makes one admin.
+(:func:`bind_session`), which is what spends the token. Until then the token opens
+again, the newer session replacing the older, so a sign-in whose answer was lost
+costs nothing and one token still makes one admin.
 
 A new set replaces the old one in one commit, so every old token and every session
 one opened stops working at once. The admin who issues it is signed in and can
@@ -134,21 +136,30 @@ def _entries(doc: dict) -> dict[str, dict]:
     return {str(key): entry for key, entry in tokens.items() if isinstance(entry, dict)}
 
 
+# The ``used_at`` of an entry that can't be read.
+_UNREADABLE = "unreadable"
+
+
 def _used(use: dict, token_id: str) -> dict:
     """What the use file holds for *token_id*, empty for a token never signed in with.
 
-    An entry that can't be read counts as used, with no session.
+    An entry that can't be read counts as spent, with no session.
     """
     if token_id not in use:
         return {}
     entry = use[token_id]
     if isinstance(entry, dict) and entry.get("used_at"):
         return entry
-    return {"used_at": "unreadable"}
+    return {"used_at": _UNREADABLE}
+
+
+def _spent(entry: dict) -> bool:
+    """Whether the token of a use *entry* opens no further session: an admin is bound to it."""
+    return bool(entry.get("admin")) or entry.get("used_at") == _UNREADABLE
 
 
 def _remaining(entries: dict[str, dict], use: dict) -> int:
-    return sum(1 for token_id in entries if not _used(use, token_id).get("used_at"))
+    return sum(1 for token_id in entries if not _spent(_used(use, token_id)))
 
 
 def _read(crud: GitCrud, name: str = NAME) -> dict:
@@ -328,7 +339,7 @@ def write_set(crud: GitCrud, issued: IssuedSet, actor: str, *, branch: str = "")
 
 
 def status(crud: GitCrud) -> SetStatus:
-    """The current set's issue record and how many of its tokens are unused.
+    """The current set's issue record and how many of its tokens have made no admin.
 
     Raises:
         AuthSettingsError: The file doesn't load.
@@ -364,10 +375,10 @@ def token_id_of(token: str) -> str:
 
 
 def redeem(crud: GitCrud, token: str) -> Redeemed | None:
-    """Burn *token* and open its session, or None when it is not an unused token of the set.
+    """Open *token*'s session, or None when it is not an unspent token of the set.
 
-    The burn is a conditional commit (:func:`_update`), so two replicas redeeming one
-    token at once cannot both win: the loser reads the doc again and finds it used.
+    The session is a conditional commit (:func:`_update_use`), and one token has one:
+    signing in with it again stops the older session.
 
     Raises:
         AuthSettingsError: The file doesn't load or can't be written back.
@@ -385,14 +396,14 @@ def redeem(crud: GitCrud, token: str) -> Redeemed | None:
         entry = entries.get(token_id)
         if entry is None or not token_matches(str(entry.get("hash", "")), secret):
             return False
-        if _used(use, token_id).get("used_at"):
+        if _spent(_used(use, token_id)):
             return False
         use[token_id] = {"used_at": datetime.now(UTC).isoformat(), "session": marker}
-        left = _remaining(entries, use)
+        left = _remaining(entries, use) - 1
         burnt.append(Redeemed(token_id=token_id, marker=marker, remaining=left))
         return True
 
-    message = _message(f"burn recovery token {token_id}", subject(token_id))
+    message = _message(f"sign in with recovery token {token_id}", subject(token_id))
     if _update_use(crud, _burn, subject(token_id), message) is None:
         return None
     return burnt[0]
@@ -423,7 +434,7 @@ def bound_admin(crud: GitCrud, token_id: str) -> str:
     Raises:
         AuthSettingsError: The use file doesn't load.
     """
-    return str(_used(_read_use(crud), token_id).get("admin", ""))
+    return str(_used(_read_use(crud), token_id).get("admin") or "")
 
 
 def bind_session(

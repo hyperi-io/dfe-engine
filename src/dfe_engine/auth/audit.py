@@ -123,8 +123,8 @@ def audit_recovery_admin(
         action: ``created`` or ``reset``.
         client_ip: Client IP address, or None if unavailable.
         end_published: Whether the deploy repo holds the session's end. False leaves a
-            token session open for this one username, and an account session ended on
-            this replica's store alone.
+            token session open for this one username. A break-glass session then ended
+            on this replica's store alone, or is open for that username if it couldn't.
     """
     logger.warning(
         "auth.recovery.admin",

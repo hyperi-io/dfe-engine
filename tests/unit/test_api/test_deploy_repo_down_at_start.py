@@ -250,6 +250,13 @@ def test_what_needs_the_repo_answers_503_and_changes_nothing(tmp_path: Path):
             json={"username": "ops", "password": _BREAKGLASS_PASSWORD},
             headers={"Authorization": f"Bearer {recovery.json()['access_token']}"},
         )
+        # The session ended with that admin, though the repo can't be reached.
+        second = client.post(
+            "/api/v1/auth/recovery/admin",
+            json={"username": "ops2", "password": _BREAKGLASS_PASSWORD},
+            headers={"Authorization": f"Bearer {recovery.json()['access_token']}"},
+        )
+        assert (second.status_code, second.json()["code"]) == (401, "session_ended")
         for ask in (
             auth_settings.current,
             auth_settings.check_writable,

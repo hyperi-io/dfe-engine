@@ -179,6 +179,10 @@ class Account(BaseModel):
     The epoch is random, so this is what orders two copies of one account: the copy
     with the higher count holds the later epoch, and a restore keeps it
     (:func:`later_session_end`)."""
+    recovery_admin: str = ""
+    """On a recovery credential, the one admin its sessions on :attr:`recovery_session` may make."""
+    recovery_session: str = ""
+    """The session marker :attr:`recovery_admin` was bound on. Once it moves, the binding lapses."""
     previous_username: str = ""
     """Account id before soft-delete anonymization.
 
@@ -223,6 +227,10 @@ class Account(BaseModel):
         """
         material = "\n".join((self.session_epoch, self.created_at, self.password_hash))
         return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+
+    def recovery_bound(self) -> str:
+        """The admin a recovery session on this account is bound to, empty for none."""
+        return self.recovery_admin if self.recovery_session == self.session_marker() else ""
 
     def session_denied(self) -> tuple[str, str] | None:
         """Return ``(code, message)`` when this account may not hold a session."""
@@ -557,6 +565,34 @@ class AccountStore:
             update=_password_update(account, new_password, change_required)
         )
         self._write(path, account)
+
+    def bind_recovery(self, username: str, marker: str, admin: str) -> str | None:
+        """Bind *username*'s sessions on *marker* to the one admin they may make.
+
+        Args:
+            username: The recovery account.
+            marker: The session marker the caller's token carries.
+            admin: The admin asked for.
+
+        Returns:
+            The admin the sessions are bound to: *admin*, or the one an earlier call
+            bound. None when the session has ended.
+
+        Raises:
+            KeyError: If no account with *username* exists.
+        """
+        path = self._stored(username)
+        if path is None:
+            raise KeyError(username)
+
+        account = self._read(path)
+        if account.session_marker() != marker:
+            return None
+        if bound := account.recovery_bound():
+            return bound
+        update = {"recovery_admin": admin, "recovery_session": marker}
+        self._write(path, account.model_copy(update=update))
+        return admin
 
     def end_sessions(self, username: str) -> Account:
         """End every session of an account: each token minted for it before now is refused.

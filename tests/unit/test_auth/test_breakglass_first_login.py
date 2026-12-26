@@ -16,6 +16,7 @@ whoever copies the fixture next.
 
 import secrets
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -792,17 +793,30 @@ def _on_review(tmp_path: Path, branch: str) -> dict:
 class TestRecoveryTokens:
     """Single-use tokens whose hashes sit beside the break-glass hash (#347)."""
 
-    def test_a_token_burns_once_and_the_count_goes_down(self, crud):
+    def test_a_token_opens_again_until_it_has_an_admin(self, crud):
         issued = _issue(crud, 2, "alice")
 
-        first = recovery_tokens.redeem(crud, issued.tokens[0])
-        again = recovery_tokens.redeem(crud, issued.tokens[0])
+        first = present(recovery_tokens.redeem(crud, issued.tokens[0]))
+        second = present(recovery_tokens.redeem(crud, issued.tokens[0]))
 
-        assert first is not None
-        assert first.remaining == 1
-        assert again is None
+        assert (first.remaining, second.remaining) == (1, 1)
+        assert recovery_tokens.status(crud).remaining == 2
+        assert not recovery_tokens.session_live(crud, first.token_id, first.marker)
+        assert recovery_tokens.session_live(crud, second.token_id, second.marker)
+
+        _bound(crud, second, "ops")
+
+        assert recovery_tokens.redeem(crud, issued.tokens[0]) is None
         assert recovery_tokens.status(crud).remaining == 1
-        assert recovery_tokens.session_live(crud, first.token_id, first.marker)
+
+    @pytest.mark.parametrize("admin", ["null", '""'])
+    def test_an_entry_with_an_empty_admin_binds_the_name_asked_for(self, crud, admin):
+        token_id = recovery_tokens.token_id_of(_issue(crud, 1, "alice").tokens[0])
+        entry = f"{{used_at: x, session: m, admin: {admin}}}"
+        crud.repo.publish({_USE_YAML: f"'{token_id}': {entry}\n"}, "edit")
+
+        assert recovery_tokens.bound_admin(crud, token_id) == ""
+        assert recovery_tokens.bind_session(crud, token_id, "m", "ops", "tester") == "ops"
 
     def test_the_set_shares_the_file_with_the_break_glass_hash(self, crud):
         breakglass.mint_hash(crud, MINTED_BREAKGLASS)
@@ -823,10 +837,10 @@ class TestRecoveryTokens:
         assert recovery_tokens.redeem(crud, old.tokens[1]) is None
         assert not recovery_tokens.session_live(crud, opened.token_id, opened.marker)
 
-    def test_ending_the_session_leaves_the_token_burnt(self, crud):
+    def test_ending_a_bound_session_leaves_the_token_spent(self, crud):
         issued = _issue(crud, 1, "alice")
-        opened = recovery_tokens.redeem(crud, issued.tokens[0])
-        assert opened is not None
+        opened = present(recovery_tokens.redeem(crud, issued.tokens[0]))
+        _bound(crud, opened, "ops")
 
         recovery_tokens.end_session(crud, opened.token_id, "tester")
 
@@ -842,17 +856,17 @@ class TestRecoveryTokens:
         assert recovery_tokens.redeem(crud, "dfe_rt_00000000_" + "0" * 64) is None
         assert recovery_tokens.status(crud).issued == 0
 
-    def test_two_replicas_cannot_both_burn_one_token(self, tmp_path: Path):
+    def test_a_stale_replica_cannot_reopen_a_spent_token(self, tmp_path: Path):
         remote, branch = _shared_deploy_repo(tmp_path)
         first = _replica(tmp_path, "a", remote, branch)
         token = _issue(first, 1, "alice").tokens[0]
         second = _StaleOnce(_replica(tmp_path, "b", remote, branch))
 
-        won = recovery_tokens.redeem(first, token)
-        # The second replica's first read predates the burn, so only its commit can tell.
+        won = present(recovery_tokens.redeem(first, token))
+        _bound(first, won, "ops")
+        # The second replica's first read predates the binding, so only its commit can tell.
         lost = recovery_tokens.redeem(second, token)
 
-        assert won is not None
         assert lost is None
         assert second.stale_reads == 1
         assert recovery_tokens.status(first).remaining == 0
@@ -932,11 +946,12 @@ class TestRecoveryTokenWritesOnAStaleView:
         assert adopted == peers[0]
 
     @staticmethod
-    def _at_once[T](monkeypatch, *calls: Callable[[], T]) -> list[T]:
+    def _at_once[T](monkeypatch, *calls: Callable[[], T], committed_first: bool = False) -> list[T]:
         """Run *calls* together, each having read the use file before any of them writes.
 
         Their pushes go one at a time, as a forge applies them: dulwich's local transport
-        fails a push that meets another's ref lock.
+        fails a push that meets another's ref lock. With *committed_first* no push goes
+        out until every call has made its commit.
         """
         read = recovery_tokens._read_use
         send = GitopsRepo._send_pack
@@ -945,10 +960,14 @@ class TestRecoveryTokenWritesOnAStaleView:
         def _one_push_at_a_time(
             repo: GitopsRepo, refspec: bytes, errstream: RedactingErrStream, *, timeout: float
         ) -> SendPackResult:
+            if committed_first and not getattr(waited, "pushing", False):
+                waited.pushing = True
+                all_committed.wait()
             with forge:
                 return send(repo, refspec, errstream, timeout=timeout)
 
         all_read = threading.Barrier(len(calls), timeout=30)
+        all_committed = threading.Barrier(len(calls), timeout=30)
         waited = threading.local()
 
         def _read_then_wait(crud: GitCrud) -> dict:
@@ -986,20 +1005,32 @@ class TestRecoveryTokenWritesOnAStaleView:
         def _end(crud: GitCrud) -> Callable[[], bool]:
             return lambda: recovery_tokens.end_session(crud, opened.token_id, "tester")
 
-        ended = self._at_once(monkeypatch, _end(first), _end(second))
+        # Both commits carry one second, and both are made before either is pushed.
+        now = time.time()
+        monkeypatch.setattr(time, "time", lambda: now)
+        ended = self._at_once(monkeypatch, _end(first), _end(second), committed_first=True)
 
         assert sorted(ended) == [False, True]
 
-    def test_two_replicas_racing_burn_a_token_once(self, tmp_path, monkeypatch):
+    def test_two_sign_ins_with_one_token_leave_one_to_bind(self, tmp_path, monkeypatch):
         first, second = self._replicas(tmp_path)
         token = _issue(first, 1, "alice").tokens[0]
 
-        def _burn(crud: GitCrud) -> Callable[[], object]:
+        def _redeem(crud: GitCrud) -> Callable[[], recovery_tokens.Redeemed | None]:
             return lambda: recovery_tokens.redeem(crud, token)
 
-        opened = self._at_once(monkeypatch, _burn(first), _burn(second))
+        opened = self._at_once(monkeypatch, _redeem(first), _redeem(second))
+        one, two = (present(session) for session in opened)
 
-        assert sorted(session is None for session in opened) == [False, True]
+        def _bind(crud: GitCrud, session: recovery_tokens.Redeemed, name: str):
+            return lambda: recovery_tokens.bind_session(
+                crud, session.token_id, session.marker, name, "tester"
+            )
+
+        bound = self._at_once(monkeypatch, _bind(first, one, "ops"), _bind(second, two, "eve"))
+
+        assert [name is None for name in bound].count(True) == 1
+        assert recovery_tokens.redeem(first, token) is None
 
     @pytest.mark.parametrize("entry", ['"used"', "{session: x}", "[]", "null"])
     def test_an_entry_that_cannot_be_read_counts_as_used(self, crud, entry):
@@ -1019,7 +1050,11 @@ class TestRecoveryTokenWritesOnAStaleView:
             recovery_tokens.write_set(crud, first, "alice")
 
     def test_a_new_set_skips_every_id_already_used(self, crud, monkeypatch):
-        spent = recovery_tokens.token_id_of(_issue(crud, 1, "alice").tokens[0])
+        token = _issue(crud, 1, "alice").tokens[0]
+        spent = recovery_tokens.token_id_of(token)
+        assert recovery_tokens.redeem(crud, token) is not None
+        # The next set drops the id, so only the use file still holds it.
+        _issue(crud, 1, "alice")
         mint = recovery_tokens.mint_token
         drawn: list[str] = []
 
@@ -1103,6 +1138,12 @@ class TestRecoveryTokenWritesOnAStaleView:
 
         assert breakglass.is_enabled(first) is False
         assert admin_retirement.is_retired(first) is True
+
+
+def _bound(crud: GitCrud, session: recovery_tokens.Redeemed, name: str) -> None:
+    """Bind *session* to the admin *name*, which spends its token."""
+    bound = recovery_tokens.bind_session(crud, session.token_id, session.marker, name, "tester")
+    assert bound == name
 
 
 class _StaleOnce(GitCrud):
