@@ -118,3 +118,36 @@ def test_the_scan_finds_all_that_match_does_and_an_exact_one_nothing_more():
 )
 def test_a_pattern_the_scan_cant_be_trusted_with_has_none(pattern):
     assert scan_pattern(pattern) is None
+
+
+@pytest.mark.parametrize(
+    ("pattern", "holds"),
+    [
+        (r"(?i)Net\s+Config", "config"),
+        ("abc?d", "ab"),
+        ("ab{00,3}cdef", "cdef"),
+        ("ab{2}cd", "ab"),
+        (r"(abc|x)yz\.exe$", "yz.exe"),
+        ("x(ab)*longer", "longer"),
+        (r"a\\bc", r"a\bc"),
+        ("a\u00c9bc", "bc"),
+        ("abc|def", ""),
+        (r"\w+[ab]", ""),
+    ],
+)
+def test_the_text_every_match_holds(pattern, holds):
+    assert scan_pattern(pattern).holds == holds
+
+
+def test_a_match_always_holds_the_text():
+    random = Random(23)
+    made = filter(_valid, (_pattern(random) for _ in range(600)))
+    scans = {p: scan for p in made if (scan := scan_pattern(p))}
+    texts = ["".join(random.choices(TEXT, k=random.randint(1, 30))) for _ in range(2000)]
+    folded = str.maketrans({"\u017f": "s", "\u212a": "k"})
+    held = 0
+    for pattern, scan in scans.items():
+        found = [text for text in texts if scan.holds and re2.search(pattern, text)]
+        held += len(found)
+        assert [t for t in found if scan.holds not in t.lower().translate(folded)] == []
+    assert held > 1000

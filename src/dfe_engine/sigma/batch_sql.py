@@ -12,9 +12,11 @@ rule looks for, and a lookup finds a whole value or a file name, so an event bec
 of the tests it passes. The rules are then lists of test numbers, worked through one step
 at a time:
 
-1. ``maybe`` holds the rules with a hit in both of their two rarest groups.
-2. ``held`` keeps those with a hit in every group.
-3. A rule drops out when one of its "unless" terms holds.
+1. The late patterns, which are all that isn't plain text, are looked for in the events
+   where one of them can still matter.
+2. ``maybe`` holds the rules with a hit in both of their two rarest groups.
+3. ``held`` keeps those with a hit in every group.
+4. A rule drops out when one of its "unless" terms holds.
 
 :mod:`dfe_engine.sigma.plain_sql` writes the reference form, and both forms give the same
 answer on every event.
@@ -23,9 +25,10 @@ Rules that fit one query are read once. Past that, most rules name a program, an
 in batches of their own, which drop every other event before they read the longer fields.
 Rules with a regular expression go last, because one slows the scan it is in.
 
-A field gets one scan at most. ClickHouse keeps 500 compiled scans a server, each in the
-one slot its patterns hash to, and two in use that share a slot are compiled again on every
-block.
+Vectorscan is quick while every pattern is plain text of a few characters. One regular
+expression, anchor or single character beside them slows the whole scan, so those are the
+late patterns. ClickHouse keeps 500 compiled scans a server, each in the one slot its
+patterns hash to, and two in use that share a slot are compiled again on every block.
 """
 
 import itertools
@@ -46,6 +49,7 @@ from dfe_engine.sigma.condition import (
     Node,
     Not,
     Number,
+    Place,
     Regex,
     SameAs,
     Test,
@@ -60,6 +64,21 @@ _MOST_WAYS = 64
 _MOST_BRANCHES = 64
 """Past this many branches a rule's ORs are tested as they are written."""
 
+_EVERYDAY = (
+    "c:\\windows\\system32\\",
+    "c:\\program files (x86)\\",
+    "c:\\program files\\",
+    "c:\\users\\",
+    "nt authority\\system",
+    "/usr/local/bin/",
+    "/usr/sbin/",
+    "/applications/",
+)
+"""Ordinary events are full of these, so a text found inside one tells little."""
+
+_LEAST_TEXT = 3
+"""A shorter text hits so often that it slows the scan it is in."""
+
 _MOST_STATES = 500
 """Vectorscan refuses a pattern past its state limit, which would fail the whole query."""
 _WILDCARD_STATES = 7
@@ -73,18 +92,36 @@ _ALIASES = frozenset({"rule", "hits", "maybe", "groups", "held", "cut"})
 _QUIET = re2.Options()
 _QUIET.log_errors = False
 
+_PLACES: tuple[Place, ...] = ("anywhere", "start", "end")
+
+_SMALL = {ord(c): c.lower() for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"} | {0x17F: "s", 0x212A: "k"}
+"""The letters :func:`_small` writes in SQL, with the long s and the Kelvin sign."""
+
 _WILDCARD = {SpecialChars.WILDCARD_MULTI: r"[\s\S]*", SpecialChars.WILDCARD_SINGLE: r"[\s\S]"}
 
 
 @dataclass(frozen=True, slots=True)
+class _Plain:
+    """A text looked for in one field whatever its case, along with every other."""
+
+    subject: str
+    text: str
+    place: Place = "anywhere"
+
+
+@dataclass(frozen=True, slots=True)
 class _Scan:
-    """A pattern looked for in one field, along with every other pattern for it."""
+    """A late pattern, looked for in one field along with every other.
+
+    ``holds`` is a text every match holds, or nothing.
+    """
 
     subject: str
     pattern: str
     folded: bool = False
     ends: bool = False
     confirm: bool = False
+    holds: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,7 +146,7 @@ class _Derived:
     node: Node
 
 
-type _Key = _Scan | _Value | _Check | _Derived
+type _Key = _Plain | _Scan | _Value | _Check | _Derived
 type _Group = frozenset[_Key]
 """Tests of which any one is enough."""
 type _Term = frozenset[_Group]
@@ -325,38 +362,56 @@ class _Fields:
             return self._whole(node)
         return frozenset({frozenset({key})})
 
-    def find(self, test: Test) -> _Scan | _Value | _Check:
+    def find(self, test: Test) -> _Plain | _Scan | _Value | _Check:
         """Return how *test* is found in an event."""
         column = self[test.field]
         if not column.many:
-            present = f"ifNull({column.text}, '')"
+            present = _present(column.text)
             match test:
                 case Text():
                     if value := _whole(present, test):
                         return value
+                    if plain := _plain(present, test):
+                        return plain
                     if pattern := _text_pattern(test):
                         last = [part for part in test.parts if part][-1]
                         ends = last != SpecialChars.WILDCARD_MULTI
-                        plain = isinstance(last, str) and not last.endswith("\n")
+                        exact = isinstance(last, str) and not last.endswith("\n")
                         return _Scan(
                             present,
                             pattern,
                             folded=not test.cased,
-                            ends=ends and plain,
-                            confirm=ends and not plain,
+                            ends=ends and exact,
+                            confirm=ends and not exact,
+                            holds=max(_texts_of(test), key=len).translate(_SMALL),
                         )
                 case Number(_, "=", int(limit)):
                     return _Value(present, str(limit))
                 case Regex(_, pattern):
                     if scan := scan_pattern(pattern):
-                        return _Scan(present, scan.pattern, confirm=not scan.exact)
+                        return _Scan(
+                            present, scan.pattern, confirm=not scan.exact, holds=scan.holds
+                        )
             if isinstance(test, Text) and _needs_non_ascii(test):
                 return _Check(f"if(isValidASCII({present}), 0, {self.sql(test)})")
         return _Check(self.sql(test))
 
 
+def _present(text: str) -> str:
+    return f"ifNull({text}, '')"
+
+
+def _small(present: str) -> str:
+    """Return a value in small letters, as a text inside a field is compared."""
+    return f"lower(replaceAll(replaceAll({present}, '\u017f', 's'), '\u212a', 'k'))"
+
+
+def _texts_of(test: Text) -> list[str]:
+    return [part for part in test.parts if isinstance(part, str)]
+
+
 def _literal(test: Text) -> str:
-    return "".join(part for part in test.parts if isinstance(part, str))
+    return "".join(_texts_of(test))
 
 
 def _needs_non_ascii(test: Text) -> bool:
@@ -381,6 +436,27 @@ def _whole(present: str, test: Text) -> _Value | None:
     else:
         return None
     return _Value(subject, value if test.cased else value.lower())
+
+
+def _plain(present: str, test: Text) -> _Plain | None:
+    """Return *test* as a plain text to look for, or None when it is more than that."""
+    literal = _literal(test)
+    if (
+        test.cased
+        or not folds_ascii(literal)
+        or "\0" in literal
+        or not _LEAST_TEXT <= len(literal.encode()) <= _MOST_STATES
+    ):
+        return None
+    anything = SpecialChars.WILDCARD_MULTI
+    match tuple(part for part in test.parts if part):
+        case (first, str(text), last) if first == last == anything:
+            return _Plain(present, text.translate(_SMALL))
+        case (str(text), last) if last == anything:
+            return _Plain(present, text.translate(_SMALL), "start")
+        case (first, str(text)) if first == anything:
+            return _Plain(present, text.translate(_SMALL), "end")
+    return None
 
 
 def _text_pattern(test: Text) -> str | None:
@@ -412,8 +488,9 @@ def _escaped(char: str) -> str:
 
 def _commonness(key: _Key) -> float:
     """Return a rough share of events *key* hits, so the rarest groups are tried first."""
-    if isinstance(key, _Value):
-        return 2.0 ** -len(key.value)
+    if isinstance(key, (_Plain, _Value)):
+        text = key.text if isinstance(key, _Plain) else key.value
+        return 0.5 if any(text in often for often in _EVERYDAY) else 2.0 ** -len(text)
     if not isinstance(key, _Scan):
         return 1.0
     return 2.0 ** -len(re.sub(r"\[.*?\]|\\", "", key.pattern))
@@ -452,24 +529,61 @@ class _Query:
             for key in group
         )
         self._derived = [key for key in used if isinstance(key, _Derived)]
-        found = {key for key in used if not isinstance(key, _Derived)}
-        for key in self._derived:
-            found.update(fields.find(test) for test in _tests(key.node))
-        self._scans: dict[str, list[_Scan]] = defaultdict(list)
-        scans = (key for key in found if isinstance(key, _Scan))
-        # The patterns for how a value ends sit side by side, for _hits to drop as one range.
-        for key in sorted(
-            scans, key=lambda k: (k.subject, not k.folded, k.ends == k.folded, k.pattern)
-        ):
-            self._scans[key.subject].append(key)
+        found = set(itertools.chain(*map(self._asks, used)))
+        late = {key for key in found if isinstance(key, _Scan)}
+        ways_in = self._ways_in(late)
+        found.update(*(keys for keys in ways_in.values() if keys))
+
+        self._plains: dict[tuple[str, bool], list[_Plain]] = defaultdict(list)
+        plains = (key for key in found if isinstance(key, _Plain))
+        # The texts for how a value starts and ends come last, for _placed to test.
+        for key in sorted(plains, key=lambda k: (k.subject, _PLACES.index(k.place), k.text)):
+            self._plains[key.subject, key.text.isascii()].append(key)
         self._values: dict[str, list[_Value]] = defaultdict(list)
         values = (key for key in found if isinstance(key, _Value))
         for key in sorted(values, key=lambda k: (k.subject, k.value)):
             self._values[key.subject].append(key)
         self._checks = sorted((k for k in found if isinstance(k, _Check)), key=str)
-        looked_up = itertools.chain(*self._scans.values(), *self._values.values())
-        for key in (*looked_up, *self._checks, *self._derived):
+        self._late: dict[tuple[str, bool], list[_Scan]] = defaultdict(list)
+        # The patterns for how a value ends sit side by side, for _late_hits to drop as one range.
+        for key in sorted(
+            late, key=lambda k: (k.subject, not k.folded, k.ends == k.folded, k.pattern)
+        ):
+            self._late[key.subject, ways_in[key] is not None].append(key)
+        early = itertools.chain(*self._plains.values(), *self._values.values(), self._checks)
+        for key in (*early, *itertools.chain(*self._late.values()), *self._derived):
             self._number(key)
+        self._gate = {
+            scan: sorted({self._tests[way] for key in keys for way in ways_in[key] or ()})
+            for scan, keys in self._late.items()
+        }
+
+    def _asks(self, key: _Key) -> Iterable[_Key]:
+        """Return the tests *key* is worked out from, or itself when it is one."""
+        if isinstance(key, _Derived):
+            return map(self._fields.find, _tests(key.node))
+        return (key,)
+
+    def _ways_in(self, late: Iterable[_Scan]) -> dict[_Scan, _Group | None]:
+        """Return tests of which one holds wherever each late pattern can matter, or None."""
+        rarest: dict[_Scan, list[_Group | None]] = defaultdict(list)
+        for rule in self._rules:
+            groups = itertools.chain(*(rule.needs, *rule.unless))
+            asked = set(itertools.chain(*map(self._asks, itertools.chain(*groups))))
+            known = [g for g in rule.needs if not any(isinstance(k, (_Scan, _Derived)) for k in g)]
+            for key in asked:
+                if isinstance(key, _Scan):
+                    rarest[key].append(min(known, key=_rarity, default=None))
+        ways_in: dict[_Scan, _Group | None] = {}
+        for key in late:
+            ways = []
+            if len(key.holds.encode()) >= _LEAST_TEXT:
+                ways.append(frozenset({_Plain(key.subject, key.holds)}))
+            known = [group for group in rarest[key] if group is not None]
+            if len(known) == len(rarest[key]):
+                ways.append(frozenset().union(*known))
+            ways_in[key] = min(ways, key=_rarity, default=None)
+        return ways_in
 
     @property
     def numbered(self) -> int:
@@ -504,21 +618,19 @@ class _Query:
         return seen
 
     def _hits(self) -> str:
-        """Return the array of the tests an event passes, the derived ones left out.
+        """Return the array of the tests an event passes, the late and derived ones left out.
 
         A lookup that finds nothing leaves a 0, which is no test's number.
         """
-        lists, first = [], 0
-        for subject, keys in self._scans.items():
-            folded = _texts(key.pattern for key in keys if key.folded)
-            written = _texts(key.pattern for key in keys if not key.folded)
-            patterns = f"arrayConcat(arrayMap(p -> concat('(?i)', p), {folded}), {written})"
-            found = f"multiMatchAllIndices({subject}, {patterns})"
-            if ends := [number for number, key in enumerate(keys, 1) if key.ends]:
-                others = f"arrayFilter(i -> i < {ends[0]} OR i > {ends[-1]}, {found})"
-                found = f"if(endsWith({subject}, '\\n'), {others}, {found})"
-            lists.append(f"arrayMap(i -> toUInt16(i + {first}), {found})")
-            first += len(keys)
+        lists = []
+        for number, ((subject, ascii_only), keys) in enumerate(self._plains.items()):
+            texts = f"arrayMap(t -> regexpQuoteMeta(t), {_texts(key.text for key in keys)})"
+            found = f"multiMatchAllIndices({_small(subject)}, {texts})"
+            if any(key.place != "anywhere" for key in keys):
+                found = _placed(found, f"__s{number}", _small(subject), keys)
+            if not ascii_only:
+                found = f"if(isValidASCII({subject}), [], {found})"
+            lists.append(self._numbers(keys[0], found))
         if self._values:
             lookups = []
             for subject, keys in self._values.items():
@@ -528,7 +640,28 @@ class _Query:
             lists.append(f"[{', '.join(lookups)}]")
         if self._checks:
             lists.append(_passed((key.sql, self._tests[key]) for key in self._checks))
+        return f"arrayConcat({', '.join(lists)})" if lists else "[]::Array(UInt16)"
+
+    def _late_hits(self) -> str:
+        """Return ``hits`` with the late patterns an event holds."""
+        lists = ["hits"]
+        for (subject, gated), keys in self._late.items():
+            folded = _texts(key.pattern for key in keys if key.folded)
+            written = _texts(key.pattern for key in keys if not key.folded)
+            patterns = f"arrayConcat(arrayMap(p -> concat('(?i)', p), {folded}), {written})"
+            found = f"multiMatchAllIndices({subject}, {patterns})"
+            if ends := [number for number, key in enumerate(keys, 1) if key.ends]:
+                others = f"arrayFilter(i -> i < {ends[0]} OR i > {ends[-1]}, {found})"
+                found = f"if(endsWith({subject}, '\\n'), {others}, {found})"
+            if gated:
+                gate = ", ".join(map(str, self._gate[subject, gated]))
+                found = f"if(arrayExists(x -> x IN ({gate}), hits), {found}, [])"
+            lists.append(self._numbers(keys[0], found))
         return f"arrayConcat({', '.join(lists)})"
+
+    def _numbers(self, first: _Key, found: str) -> str:
+        """Return the places a scan *found* as test numbers, *first* being at place 1."""
+        return f"arrayMap(i -> toUInt16(i + {self._tests[first] - 1}), {found})"
 
     def _gates(self) -> tuple[dict[int, list[int]], dict[int, list[int]]]:
         """Return the rules each test is a way in to, by their two rarest groups."""
@@ -587,6 +720,8 @@ class _Query:
             for test in _tests(key.node)
             if isinstance(scan := self._fields.find(test), _Scan) and scan.confirm
         }
+        scanned = {subject for subject, _ in self._late}
+        late = {name for name in self._fields.names.values() if _present(name) in scanned}
         maybe = f"arrayIntersect({', '.join(map(by_test, self._gates()))})"
         if always := [number for number, rule in enumerate(self._rules, 1) if not rule.needs]:
             maybe = f"arrayConcat({maybe}, {always}::Array(UInt16))"
@@ -595,7 +730,9 @@ class _Query:
 
         names = self._names()
         sql = _select((*keep, *self._fields.read()), f"{events} WHERE {names}" if names else events)
-        sql = _select((*keep, *sorted(confirmed), f"{self._hits()} AS hits"), f"({sql})")
+        sql = _select((*keep, *sorted(confirmed | late), f"{self._hits()} AS hits"), f"({sql})")
+        if late:
+            sql = _select((*keep, *sorted(confirmed), f"{self._late_hits()} AS hits"), f"({sql})")
         if self._derived:
             sql = _select((*keep, f"arrayConcat(hits, {derived}) AS hits"), f"({sql})")
         sql = _select((*keep, "hits", f"{maybe} AS maybe"), f"({sql})")
@@ -613,6 +750,29 @@ class _Query:
         if len(set(self._owner)) < len(self._owner):
             fired = f"arrayDistinct(arrayMap(r -> {self._owner}::Array(UInt16)[r], {fired}))"
         return _select((f"arrayJoin({fired}) AS rule", *keep), f"({sql})")
+
+
+def _placed(scan: str, name: str, value: str, keys: Sequence[_Plain]) -> str:
+    """Return the places *scan* found, a text for a start or an end tested to be there.
+
+    Args:
+        scan: The scan for *keys*, whose starts and then ends come last.
+        name: A name for its result.
+        value: The value it scans.
+        keys: The texts.
+    """
+    edges = [key for key in keys if key.place != "anywhere"]
+    inside = len(keys) - len(edges)
+    starts = inside + sum(key.place == "start" for key in edges)
+    size = max(len(key.text.encode()) for key in edges)
+    text = f"{_texts(key.text for key in edges)}[i - {inside}]"
+    # A whole value would be copied once a text found.
+    first, last = f"left({value}, {size})", f"right({value}, {size})"
+    there = f"if(i <= {starts}, startsWith({first}, {text}), endsWith({last}, {text}))"
+    return (
+        f"arrayConcat(arrayFilter(i -> i <= {inside}, ({scan} AS {name})),"
+        f" arrayFilter(i -> {there}, arrayFilter(i -> i > {inside}, {name})))"
+    )
 
 
 def _select(columns: Iterable[str], source: str) -> str:

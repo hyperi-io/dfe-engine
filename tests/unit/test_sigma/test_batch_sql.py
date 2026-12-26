@@ -194,15 +194,35 @@ def test_a_kept_column_may_not_take_a_name_the_query_uses():
         write_batches({}, COLUMNS, events="events", keep=("hits",), most_bytes=1024)
 
 
-def test_a_field_is_scanned_once_a_batch():
-    rules = {
-        "folded": Text("a", (ANY, "one", ANY)),
-        "cased": Text("a", (ANY, "Two", ANY), cased=True),
-        "ends": Text("a", (ANY, "ee", ONE, "x")),
-        "regex": Regex("a", "f[ou]+r"),
-    }
-    done = write_batches(rules, COLUMNS, events="events", keep=("id",), most_bytes=48 * 1024)
-    assert [batch.sql.count("multiMatchAllIndices(") for batch in done.queries] == [2]
+@pytest.mark.parametrize(
+    ("rules", "early", "late"),
+    [
+        (
+            {
+                "inside": Text("a", (ANY, "one", ANY)),
+                "ends": Text("a", (ANY, "three")),
+                "starts": Text("a", ("four", ANY)),
+            },
+            1,
+            0,
+        ),
+        ({"dash": Text("a", (ANY, "a\u2013b", ANY)), "one": Text("a", (ANY, "one", ANY))}, 2, 0),
+        ({"regex": Regex("a", r"three\s+four")}, 1, 1),
+        ({"regex_and_more": AllOf((Regex("a", "[ab]c"), Text("b", ("two",))))}, 0, 1),
+        ({"always": Regex("a", "[ab][cd]"), "one": Text("a", (ANY, "one", ANY))}, 1, 1),
+        ({"always": Regex("a", "[ab][cd]"), "regex": Regex("a", r"three\s+four")}, 1, 2),
+        ({"short": Text("a", (ANY, "-c", ANY))}, 0, 1),
+        ({"cased": Text("a", (ANY, "Two", ANY), cased=True)}, 1, 1),
+    ],
+    ids=["plain", "dash", "regex", "regex_and_more", "always", "always_apart", "short", "cased"],
+)
+def test_only_plain_text_is_scanned_for_in_every_event(rules, early, late):
+    """One slow pattern in a scan costs more than the scan does without it."""
+    [batch] = write_batches(
+        rules, COLUMNS, events="events", keep=("id",), most_bytes=48 * 1024
+    ).queries
+    scans = re.findall(r"multiMatchAllIndices\((\w+)", batch.sql)
+    assert (scans.count("lower"), scans.count("ifNull")) == (early, late)
 
 
 @pytest.mark.parametrize("pattern", ["(", "a{2000}"])

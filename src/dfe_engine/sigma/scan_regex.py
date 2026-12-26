@@ -85,10 +85,17 @@ class _Group:
 
 
 class Scan(NamedTuple):
-    """A pattern for the scan, and whether it finds just what ``match()`` does."""
+    """A pattern for the scan.
+
+    Attributes:
+        pattern: The pattern.
+        exact: Whether it finds just what ``match()`` does.
+        holds: The longest text every match holds, in small letters, or nothing.
+    """
 
     pattern: str
     exact: bool
+    holds: str
 
 
 def scan_pattern(pattern: str) -> Scan | None:
@@ -111,12 +118,14 @@ def scan_pattern(pattern: str) -> Scan | None:
     outer: list[_Group] = []
     last: int | None = None
     exact = single = True
+    runs, either = [""], False
     while at < len(pattern):
         token = _TOKEN.match(pattern, at)
         if token is None:
             return None
         text, before, last = token[0], last, None
         if token["open"]:
+            runs.append("")
             outer.append(group)
             group = _Group(begun=group.begun, opened_begun=group.begun)
         elif token["close"]:
@@ -130,12 +139,17 @@ def scan_pattern(pattern: str) -> Scan | None:
             repeatable = not inner.starts
         elif token["either"]:
             group.begun = group.opened_begun
+            either |= not outer
         elif token["repeat"]:
             if not (before and repeatable):
                 return None
             text, count = _repeat(token, None if single else before)
             exact &= text == token[0]
             group.size += before * (count - 1)
+            if single and not outer:
+                if token[0][0] in "*?" or int(token["low"] or 1) == 0:
+                    runs[-1] = runs[-1][:-1]
+                runs.append("")
         elif token["start"]:
             # Vectorscan refuses a start with anything before it.
             text = "" if group.begun else "^"
@@ -150,6 +164,11 @@ def scan_pattern(pattern: str) -> Scan | None:
             spelled = _spelled_out(text, caseless=caseless)
             if spelled is None:
                 return None
+            char = text[1:] if text[0] == "\\" and not text[1:].isalpha() else text
+            if outer or len(char) > 1 or text == "." or has_cased_letter_outside_ascii(char):
+                runs.append("")
+            else:
+                runs[-1] += char.lower()
             text, single, repeatable = spelled, True, True
             last = _states(text)
             group.size += last
@@ -169,7 +188,7 @@ def scan_pattern(pattern: str) -> Scan | None:
         return None
     if finds_every_event:
         return None
-    return Scan(scan, exact)
+    return Scan(scan, exact, "" if either else max(runs, key=len))
 
 
 def _states(atom: str) -> int:
