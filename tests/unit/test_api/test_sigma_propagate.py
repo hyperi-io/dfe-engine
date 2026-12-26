@@ -191,6 +191,8 @@ def test_a_results_table_the_runner_cannot_write_to_stops_the_run(
     assert client.get("/api/v1/sigma/bindings", headers=admin_headers).json()["items"] == []
 
 
+@pytest.mark.parametrize("named_by", ["hunt", "rule"])
+@pytest.mark.parametrize("reads", [True, False], ids=["reads hunts", "refused hunts"])
 @pytest.mark.parametrize(
     ("columns", "enabled", "status", "fenced"),
     [
@@ -199,8 +201,19 @@ def test_a_results_table_the_runner_cannot_write_to_stops_the_run(
         pytest.param(["rule_id"], False, 200, [], id="disabled"),
     ],
 )
-def test_an_existing_hunts_own_results_table_is_checked(
-    client, app, admin_headers, tmp_path, results_tables, columns, enabled, status, fenced
+def test_a_results_table_a_stored_hunt_names_is_checked(
+    client,
+    app,
+    api_settings,
+    admin_headers,
+    tmp_path,
+    results_tables,
+    columns,
+    enabled,
+    status,
+    fenced,
+    reads,
+    named_by,
 ):
     _wire_gitcrud(app, tmp_path)
     _add_windows_source()
@@ -208,16 +221,27 @@ def test_an_existing_hunts_own_results_table_is_checked(
     assert client.post("/api/v1/sigma/propagate", headers=admin_headers).status_code == 200
     hunts = _registries["hunt_configs"]
     stored = hunts.get("sigma_hunt_windows-audit")
-    stored |= {"global_target_table_name": "alerts", "enabled": enabled}
+    stored |= {"enabled": enabled}
+    if named_by == "hunt":
+        stored |= {"global_target_table_name": "alerts"}
+    else:
+        stored |= {"rules": [{"rule_name": _BINDING, "target_table_name": "alerts"}]}
     hunts.save("sigma_hunt_windows-audit", stored, created_by="a")
     results_tables.hold("alerts", columns=columns)
+    grants = ["sigma:write", *(["hunt:read"] if reads else [])]
+    define_role(app, "propagator", grants, scoped=False)
+    caller = caller_in_group(app, api_settings, "p1", roles=["propagator"], org_ids=[])
+    hunt_url = "/api/v1/hunts/sigma_hunt_windows-audit"
+    assert caller.get(hunt_url).status_code == (200 if reads else 403)
 
-    resp = client.post("/api/v1/sigma/propagate", headers=admin_headers)
+    resp = caller.post("/api/v1/sigma/propagate")
 
     assert resp.status_code == status, resp.text
     if status == 422:
         assert resp.json()["code"] == "invalid_target"
-        assert "dfe.alerts lacks the columns" in resp.json()["detail"]
+        told = resp.json()["detail"]
+        assert ("dfe.alerts lacks the columns" in told) is reads
+        assert reads or not any(word in told for word in ("alerts", *INSERT_COLUMNS)), told
     assert results_tables.fenced == fenced
 
 

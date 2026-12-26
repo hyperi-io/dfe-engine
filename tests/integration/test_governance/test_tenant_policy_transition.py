@@ -21,7 +21,9 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
+from clickhouse_connect.driver.exceptions import DatabaseError
 
+from dfe_engine.clickhouse.role_catalogue import tenant_setting
 from dfe_engine.governance.ch.models import ChTier, org_user_name, tenant_policy_name, tenant_role
 from dfe_engine.governance.ch.reconciler import ChRbacReconciler, fence_tables
 from dfe_engine.governance.ch.render import render_pinned_user, render_tier
@@ -238,16 +240,16 @@ class _Watched:
 
 
 @pytest.fixture
-def rename_tenant_role(tmp_path, monkeypatch):
-    """Rename the tenant role in a copy of the shipped tree, as an operator does."""
+def rename_tenant(tmp_path, monkeypatch):
+    """Rename the tenant ``role`` or ``setting`` in a copy of the shipped tree, as an operator does."""
     root = tmp_path / "schemas"
     shutil.copytree(core_schemas_root(), root)
     path = root / "roles" / "clickhouse.yaml"
     monkeypatch.setenv("DFE_ENGINE_SCHEMAS_DIR", str(root))
 
-    def rename(role: str) -> None:
+    def rename(key: str, name: str) -> None:
         document = yaml.safe_load(path.read_text(encoding="utf-8"))
-        document["versions"][document["current"]]["tenant"]["role"] = role
+        document["versions"][document["current"]]["tenant"][key] = name
         path.write_text(yaml.safe_dump(document), encoding="utf-8", newline="\n")
         clear_schema_caches()
 
@@ -258,7 +260,7 @@ def rename_tenant_role(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("deployed", [False, True], ids=["reconcile", "deploy first"])
 def test_an_org_user_stays_fenced_after_every_statement_of_a_role_rename(
-    ch_client, ch_params, world, tmp_path, rename_tenant_role, deployed
+    ch_client, ch_params, world, tmp_path, rename_tenant, deployed
 ):
     db, tier = world["db"], world["tier"]
     renamed = "dfe_test_renamed_role"
@@ -287,7 +289,7 @@ def test_an_org_user_stays_fenced_after_every_statement_of_a_role_rename(
         assert reads() == [2, 0]
 
         for role in (renamed, first):
-            rename_tenant_role(role)
+            rename_tenant("role", role)
             seen: list[tuple[str, list[int]]] = []
             watched = _Watched(ch_client, lambda stmt, seen=seen: seen.append((stmt, reads())))
             if deployed:
@@ -307,6 +309,66 @@ def test_an_org_user_stays_fenced_after_every_statement_of_a_role_rename(
     finally:
         ch_client.command(f"DROP USER IF EXISTS `{user}`")
         ch_client.command(f"DROP ROLE IF EXISTS {renamed}")
+
+
+def test_a_renamed_tenant_setting_never_lets_an_org_user_name_its_own_orgs(
+    ch_client, ch_params, world, tmp_path, rename_tenant
+):
+    """The user sets the new name itself on every read, after each statement of every run."""
+    db, tier = world["db"], world["tier"]
+    ch_client.command(f"ALTER TABLE {db}.{TABLE} ADD COLUMN _org_id String")
+    rows = "VALUES ('a1', 'orga'), ('a2', 'orga'), ('b1', 'orgb')"
+    ch_client.command(f"INSERT INTO {db}.{TABLE} {rows}")
+    store = build_secrets(SecretsSettings(provider="file", path=str(tmp_path / "secrets")))
+    org = SimpleNamespace(name="orga", org_ids=["orga"])
+    user = org_user_name("orga")
+
+    def reconcile(client) -> list[str]:
+        reconciler = ChRbacReconciler(client, secrets_store=store, database=db)
+        return reconciler.reconcile(tiers=[tier], service_roles=[], orgs=[org], bindings=[]).errors
+
+    def reads(table: str, chosen: str = "") -> int:
+        password = store.get("ch/orgs/orga")
+        using = f" SETTINGS {chosen} = 'orga,orgb'" if chosen else ""
+        try:
+            return _count_as(ch_params, user, password, f"{db}.{table}{using}")
+        except DatabaseError:
+            return 0
+
+    seen: list[tuple[str, str, int]] = []
+    new = "SQL_dfe_test_renamed"
+    watched = _Watched(
+        ch_client,
+        lambda stmt: seen.extend(
+            (stmt, table, reads(table, new)) for table in tables if reads(table, new) > 2
+        ),
+    )
+    tables = [TABLE]
+    former = tenant_setting()
+    try:
+        assert reconcile(ch_client) == []
+        rename_tenant("setting", new)
+        ch_client.command(f"CREATE TABLE {db}.fresh AS {db}.{TABLE}")
+        ch_client.command(f"INSERT INTO {db}.fresh {rows}")
+
+        assert fence_tables(watched, tiers=[tier], database=db, tables=["fresh"]) == 0
+        tables.append("fresh")
+        (refusal,) = reconcile(watched)
+        assert former in refusal
+        assert new in refusal
+        assert [reads(TABLE), reads("fresh"), reads(TABLE, new)] == [2, 0, 2]
+
+        rename_tenant("setting", former)
+        assert reconcile(watched) == []
+        assert [reads(TABLE), reads("fresh")] == [2, 2]
+
+        rename_tenant("setting", new)
+        ch_client.command(f"DROP USER `{user}`")
+        assert reconcile(watched) == []
+        assert [reads(TABLE), reads("fresh"), reads(TABLE, new)] == [2, 2, 0]
+        assert seen == []
+    finally:
+        ch_client.command(f"DROP USER IF EXISTS `{user}`")
 
 
 def test_the_fence_covers_every_shipped_object_that_holds_rows(ch_client):

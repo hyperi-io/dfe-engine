@@ -61,7 +61,7 @@ from dfe_engine.governance import (
     ProtectedPolicy,
     ProtectedVarError,
 )
-from dfe_engine.governance.actions import HUNT_CLASS, Told, hunt_as_written
+from dfe_engine.governance.actions import HUNT_CLASS, Told
 from dfe_engine.hunts.rule_creation_service import service_from_settings
 from dfe_engine.source.flow import stage_instance_ceiling
 
@@ -163,11 +163,7 @@ def _new_hunt_targets(request: Request, name: str, document: dict) -> list[tuple
     def written(hunt: dict) -> dict[tuple[str, str], None]:
         if hunt.get("enabled", True) is False:
             return {}
-        rules = hunt_as_written(hunt).get("rules")
-        entries = rules if isinstance(rules, list) else []
-        # The document check refuses an entry naming no rule, but validate goes on past it.
-        named = [entry for entry in entries if isinstance(entry, dict) and "rule_name" in entry]
-        return hunt_targets({**hunt, "rules": named}, request.app.state.settings, rules_dir)
+        return hunt_targets(hunt, request.app.state.settings, rules_dir)
 
     try:
         held = written(gc.get(HUNT_CLASS, name))

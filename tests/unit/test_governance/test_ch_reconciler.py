@@ -96,14 +96,18 @@ class _FakeAdminClient:
 
 
 class _DiscoveringAdminClient(_FakeAdminClient):
-    """Records executed DDL. The fence's discovery finds ``ORG_TABLES`` carrying ``_org_id`` and ``REACHABLE_TABLES`` in the granted database, plus ``extra`` tables in both. ``held`` are the (name, database, table) policies already in ClickHouse."""
+    """Records executed DDL. The fence's discovery finds ``ORG_TABLES`` carrying ``_org_id`` and ``REACHABLE_TABLES`` in the granted database, plus ``extra`` tables in both. ``held`` are the (name, database, table) policies already in ClickHouse. They read ``setting``, which each user in ``pinned`` is pinned to."""
 
     def __init__(
         self,
         extra: list[tuple[str, str]] | None = None,
         held: list[tuple[str, str, str]] | None = None,
+        setting: str = "SQL_current_tenant_id",
+        pinned: tuple[str, ...] = (),
     ) -> None:
         super().__init__()
+        self._setting = setting
+        self._pinned = pinned
         self._extra = extra or []
         self._held = held or []
 
@@ -118,7 +122,13 @@ class _DiscoveringAdminClient(_FakeAdminClient):
         if "FROM system.tables" in sql:
             return SimpleNamespace(result_rows=REACHABLE_TABLES + self._extra)
         if "FROM system.row_policies" in sql:
-            return SimpleNamespace(result_rows=[(*held, [tenant_role()]) for held in self._held])
+            using = f"has(splitByChar(',', getSetting('{self._setting}')), _org_id)"
+            return SimpleNamespace(
+                result_rows=[(*held, [tenant_role()], using) for held in self._held]
+            )
+        if "FROM system.settings_profile_elements" in sql:
+            pinned = self._setting in (parameters or {})["names"]
+            return SimpleNamespace(result_rows=[(user,) for user in self._pinned if pinned])
         return super().query(sql=sql, parameters=parameters)
 
 
@@ -504,7 +514,8 @@ class _RenamedAdminClient(_DiscoveringAdminClient):
 
     def query(self, sql: str, parameters: dict | None = None) -> SimpleNamespace:
         if "FROM system.row_policies" in sql:
-            return SimpleNamespace(result_rows=[(n, *held) for n, held in self.policies.items()])
+            rows = [(n, *held, "0") for n, held in self.policies.items()]
+            return SimpleNamespace(result_rows=rows)
         if "FROM system.role_grants" in sql:
             rows = [(role, user, None) for user, held in self.holders.items() for role in held]
             return SimpleNamespace(result_rows=rows)
@@ -574,6 +585,49 @@ class TestTenantRoleRename:
         named = [roles for _db, _table, roles in client.policies.values()]
         assert named == [["dfe_tenant_role", "was_tenant"]] * len(REACHABLE_TABLES)
         assert not [stmt for stmt in client.executed if "DROP ROLE" in stmt]
+
+
+def _full_run(client: _FakeAdminClient) -> list[str]:
+    """The errors of a full reconcile that renders no user."""
+    reconciler = ChRbacReconciler(client, database="dfe")
+    return reconciler.reconcile(tiers=[], service_roles=[], orgs=[], bindings=[]).errors
+
+
+def _service_run(client: _FakeAdminClient) -> list[str]:
+    """The errors of the service-only reconcile, whose runner has a password."""
+    runner = ChServiceRole(name="hunt_runner", mint_user=True, grants=["INSERT ON {db}.*"])
+    given = {"hunt_runner": "given-by-deploy"}
+    reconciler = ChRbacReconciler(client, database="dfe", provided_passwords=given)
+    return reconciler.reconcile_service_roles([runner]).errors
+
+
+def _fence_run(client: _FakeAdminClient) -> list[str]:
+    """A deploy's fence, which reports no error of its own."""
+    fence_tables(client, database="dfe")
+    return []
+
+
+@pytest.mark.parametrize("run", [_full_run, _service_run, _fence_run])
+@pytest.mark.parametrize("pinned", [("dfe_org_acme",), ()], ids=["pinned users", "none pinned"])
+def test_a_renamed_tenant_setting_waits_for_the_users_pinned_to_the_old_one(run, pinned):
+    """``zeek`` has no policy yet, so it is denied rather than left open while the run is refused."""
+    held = [(tenant_policy_name(db, t), db, t) for db, t in ORG_TABLES if t != "zeek"]
+    client = _DiscoveringAdminClient(held=held, setting="SQL_former", pinned=pinned)
+
+    errors = run(client)
+
+    altered = [stmt for stmt in client.executed if stmt.startswith("ALTER ROW POLICY")]
+    if not pinned:
+        assert errors == []
+        assert any("SQL_current_tenant_id" in stmt and "`main`" in stmt for stmt in altered)
+        return
+    assert not [stmt for stmt in client.executed if "getSetting" in stmt or "USER" in stmt]
+    assert [stmt for stmt in altered if "`zeek`" in stmt and "USING 0" in stmt]
+    assert not [stmt for stmt in altered if any(f"`{t}`" in stmt for _, _, t in held)]
+    if run is not _fence_run:
+        (error,) = errors
+        assert "SQL_former" in error
+        assert "SQL_current_tenant_id" in error
 
 
 class TestReconcileServiceRoles:

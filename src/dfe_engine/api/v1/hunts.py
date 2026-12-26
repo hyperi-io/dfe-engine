@@ -61,6 +61,7 @@ from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud.routing import WriteOutcome
+from dfe_engine.governance.actions import hunt_as_written
 from dfe_engine.hunts.alert_hunt_link import delete_destinations_owned_by_hunt
 from dfe_engine.hunts.customers import CUSTOMER_TENANT_IDS, hunt_customers
 from dfe_engine.hunts.hunt_config_registry import (
@@ -228,12 +229,17 @@ def hunt_targets(
 ) -> dict[tuple[str, str], None]:
     """Each ``(database, table)`` a rule of the hunt writes detections to, once, in rule order.
 
+    An entry naming no rule is left out, since a hunt read from the deploy repo can hold one.
+
     Args:
-        config: The hunt, each of its rules a mapping.
+        config: The hunt, each of its rules a mapping or a bare rule name.
         settings: The engine settings.
         rules_dir: The directory the runner reads rule files from.
     """
-    runnable = _runnable_rules(config, settings, rules_dir)
+    rules = hunt_as_written(config).get("rules")
+    entries = rules if isinstance(rules, list) else []
+    named = [entry for entry in entries if isinstance(entry, dict) and "rule_name" in entry]
+    runnable = _runnable_rules({**config, "rules": named}, settings, rules_dir)
     return dict.fromkeys((tables.target_db, tables.target_table) for _, _, tables in runnable)
 
 

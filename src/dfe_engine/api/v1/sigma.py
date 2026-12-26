@@ -14,6 +14,7 @@ selected rules into DFE rules.
 """
 
 import asyncio
+import functools
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -37,6 +38,8 @@ from dfe_engine.api.deps import (
 from dfe_engine.api.errors import ErrorCode
 from dfe_engine.api.review import ReviewFields, apply_routing_headers, set_review_headers
 from dfe_engine.api.task_manager import TaskInfo, TaskManager, TaskStatus
+from dfe_engine.api.v1.gitops import may_read_resource
+from dfe_engine.api.v1.hunts import hunt_targets
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
@@ -44,6 +47,7 @@ from dfe_engine.clickhouse.quoting import plain_table_name
 from dfe_engine.fieldmap.registry import FieldMapError
 from dfe_engine.gitcrud import GitCrud, ResourceNotFoundError
 from dfe_engine.gitcrud.routing import WritePosture
+from dfe_engine.governance.actions import HUNT_CLASS
 from dfe_engine.hunts.hunt_target_check import DETECTION_TABLE
 from dfe_engine.hunts.rule_creation_service import service_from_settings
 from dfe_engine.outbound_tls import OutboundTls
@@ -1022,28 +1026,55 @@ def _propagator(
     )
 
 
-def _hold_results_tables(requested: str, propagator: SigmaPropagator, settings: Any) -> None:
+def _hold_results_tables(
+    requested: str,
+    propagator: SigmaPropagator,
+    rules_dir: Any,
+    settings: Any,
+    may_read: Callable[[str], bool],
+) -> None:
     """Refuse a run writing to a results table the runner can't, and give each other its row policy.
 
-    A new hunt writes to ``requested`` and a stored one to the table it names. An
-    unqualified name is in the data database, where the ``{source}_sigma`` views are.
+    A new hunt writes to ``requested``, and a stored one to the table it names and to each
+    its rules name. An unqualified name is in the data database, where the
+    ``{source}_sigma`` views are.
+
+    Args:
+        requested: The results table of a new hunt.
+        propagator: The run.
+        rules_dir: The directory the runner reads rule files from.
+        settings: The engine settings.
+        may_read: Whether the caller may read a stored hunt, by name.
 
     Raises:
-        ProblemError: 422 ``invalid_target``.
+        ProblemError: 422 ``invalid_target``, without the reason for a hunt the caller may
+            not read.
     """
-    targets: dict[tuple[str, str], None] = {}
-    for name in (requested, *propagator.stored_hunt_targets()):
-        try:
-            database, table = plain_table_name(name or DETECTION_TABLE)
-        except ValueError as exc:
-            raise ProblemError(
-                422, f"Nothing propagated: {exc}", code=ErrorCode.INVALID_TARGET
-            ) from exc
-        targets[(database or settings.clickhouse.effective_data_database, table)] = None
     service = service_from_settings(settings)
-    refusal = service.targets_error(targets)
-    if refusal:
-        raise ProblemError(422, f"Nothing propagated: {refusal}", code=ErrorCode.INVALID_TARGET)
+    checked = functools.cache(service.target_error)
+    targets: dict[tuple[str, str], None] = {}
+    refusals: list[str] = []
+    new_hunt = {"global_target_table_name": requested}
+    for name, hunt in {"": new_hunt, **propagator.stored_hunts()}.items():
+        try:
+            database, table = plain_table_name(
+                str(hunt.get("global_target_table_name") or DETECTION_TABLE)
+            )
+            own = (database or settings.clickhouse.effective_data_database, table)
+            written = {own: None} | hunt_targets(hunt, settings, rules_dir)
+            reasons = [reason for target in written if (reason := checked(*target))]
+        except ValueError as exc:
+            written, reasons = {}, [str(exc)]
+        if reasons and name and not may_read(name):
+            reasons = [
+                f"the runner can't write to a results table of the stored hunt {name}, and the "
+                "reason is not shown because you may not read it"
+            ]
+        targets |= written
+        refusals += reasons
+    if refusals:
+        detail = "; ".join(dict.fromkeys(refusals))
+        raise ProblemError(422, f"Nothing propagated: {detail}", code=ErrorCode.INVALID_TARGET)
     service.fence_targets(targets)
 
 
@@ -1114,7 +1145,7 @@ async def propagate(
     branch rather than the branch the hunt runner syncs. The report carries every
     branch and PR, and ``X-DFE-Review-Required`` says so on a run that completed
     inline. 422 ``invalid_target`` when the runner can't write to ``hunt_target_table``, or
-    to the results table of a stored hunt the run binds rules into.
+    to a results table of a stored hunt the run binds rules into.
     422 ``unknown_org`` when ``hunt_customers`` names no registered org, and 403
     ``org_not_granted`` when it names one the caller may not read.
     """
@@ -1124,7 +1155,12 @@ async def propagate(
     propagator = _propagator(request, rules, hunts, user.user_id)
     if options.create_hunts:
         await asyncio.to_thread(
-            _hold_results_tables, options.hunt_target_table, propagator, settings
+            _hold_results_tables,
+            options.hunt_target_table,
+            propagator,
+            rules.directory,
+            settings,
+            functools.partial(may_read_resource, request, user, _gitcrud(request), HUNT_CLASS),
         )
     manager = _task_manager(request)
     info = manager.submit("sigma:propagate", _run_propagate, propagator, options)

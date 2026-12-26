@@ -15,6 +15,7 @@ EXISTS`` / computed diff for drops), so a second run is a no-op.
 """
 
 import hashlib
+import re
 from collections.abc import Collection, Mapping
 from typing import Any
 
@@ -24,6 +25,7 @@ from scalo.secrets.exceptions import SecretAlreadyExistsError
 
 from dfe_engine.clickhouse.errors import is_connection_error
 from dfe_engine.clickhouse.quoting import quote_identifier
+from dfe_engine.clickhouse.role_catalogue import CATALOGUE_REF, tenant_setting
 from dfe_engine.orgs.tenant_scope import org_tenant_ids
 from dfe_engine.schema.require import missing_objects
 from dfe_engine.secrets import mint_value
@@ -61,6 +63,8 @@ from .render import (
 
 # Databases whose columns we never scan for _org_id or reconcile against.
 _SKIP_DBS = ["system", "information_schema", "INFORMATION_SCHEMA"]
+
+_SETTING_READ = re.compile(r"getSetting\('([^']+)'\)")
 
 
 class ReconcileResult(BaseModel):
@@ -292,13 +296,13 @@ class ChRbacReconciler:
         """(db, table) for every table whose tenant policy names the current tenant role."""
         return {
             (db, table)
-            for name, db, table, roles in self._policy_roles()
+            for name, db, table, roles, _filter in self._tenant_policies()
             if name == tenant_policy_name(db, table) and tenant_role() in roles
         }
 
     def _former_tenant_roles(self) -> list[str]:
         """The roles a tenant policy names other than the current one, which a rename leaves."""
-        named = {role for *_, roles in self._policy_roles() for role in roles}
+        named = {role for _, _, _, roles, _ in self._tenant_policies() for role in roles}
         return sorted(named - {tenant_role()})
 
     def _existing_roles(self) -> set[str]:
@@ -324,16 +328,61 @@ class ChRbacReconciler:
         ).result_rows
         return {r[0] for r in rows}
 
-    def _policy_roles(self) -> list[tuple[str, str, str, list[str]]]:
-        """(short_name, database, table, roles named) of every tenant policy."""
+    def _tenant_policies(self) -> list[tuple[str, str, str, list[str], str]]:
+        """(short_name, database, table, roles named, filter) of every tenant policy."""
         rows = self._client.query(
-            "SELECT short_name, database, table, apply_to_list FROM system.row_policies "
-            "WHERE short_name LIKE 'dfe_rowpol_%'"
+            "SELECT short_name, database, table, apply_to_list, select_filter "
+            "FROM system.row_policies WHERE short_name LIKE 'dfe_rowpol_%'"
         ).result_rows
-        return [(r[0], r[1], r[2], list(r[3])) for r in rows]
+        return [(r[0], r[1], r[2], list(r[3]), r[4] or "") for r in rows]
 
     def _existing_row_policies(self) -> list[tuple[str, str, str]]:
-        return [(name, db, table) for name, db, table, _roles in self._policy_roles()]
+        return [(name, db, table) for name, db, table, _, _ in self._tenant_policies()]
+
+    def refuse_renamed_setting(
+        self, tables: Collection[tuple[str, str]], dbs: Collection[str] | None = None
+    ) -> str:
+        """Why no policy may move to the tree's tenant setting yet, or empty when each may.
+
+        A user pinned to the former name can set the current one itself, so a policy reading
+        the current one wouldn't hold it. On a refusal each of ``tables`` with no policy gets
+        a deny one, since nothing else fences it until the tree is put right.
+
+        Args:
+            tables: The tables the run fences.
+            dbs: The databases the run fences. ``None`` is every one.
+        """
+        policies = [p for p in self._tenant_policies() if dbs is None or p[1] in dbs]
+        read = {name for *_, using in policies for name in _SETTING_READ.findall(using)}
+        former = sorted(read - {tenant_setting()})
+        if not former:
+            return ""
+        pinned = self._client.query(
+            "SELECT DISTINCT user_name FROM system.settings_profile_elements "
+            "WHERE user_name IS NOT NULL AND setting_name IN {names:Array(String)}",
+            parameters={"names": former},
+        ).result_rows
+        if not pinned:
+            return ""
+        held = {
+            (db, table)
+            for name, db, table, _, _ in policies
+            if name == tenant_policy_name(db, table)
+        }
+        unfenced = [t for t in tables if t not in held]
+        if unfenced:
+            self._apply(
+                render_tenant_axis([], unfenced, former=self._former_tenant_roles()),
+                ReconcileResult(),
+            )
+        refusal = (
+            f"tenant.setting in {CATALOGUE_REF}.yaml is now {tenant_setting()}, and "
+            f"ClickHouse still has users pinned to {', '.join(former)}, so no tenant policy "
+            f"was changed. Put {', '.join(former)} back, or drop those users "
+            "(system.settings_profile_elements lists them) and reconcile to create them again"
+        )
+        logger.error("tenant setting renamed under live users", reason=refusal)
+        return refusal
 
     # ---- secret mint-or-reuse -------------------------------------------
 
@@ -681,6 +730,11 @@ class ChRbacReconciler:
                 count=len(deny_tables),
             )
 
+        refusal = self.refuse_renamed_setting([*org_tables, *deny_tables])
+        if refusal:
+            result.errors.append(refusal)
+            return result
+
         service_hashes = self._service_hashes(service_roles, result)
         group_hashes: dict[str, str] = {}
         org_hashes: dict[str, str] = {}
@@ -762,9 +816,13 @@ class ChRbacReconciler:
         """
         result = ReconcileResult()
         service_roles = resolve_grant_databases(service_roles, self._database)
+        org_tables = self.discover_org_id_tables([self._database])
+        refusal = self.refuse_renamed_setting(org_tables, [self._database])
+        if refusal:
+            result.errors.append(refusal)
+            return result
         hashes = self._service_hashes(service_roles, result)
         stmts = self._render_service_identities(service_roles, hashes)
-        org_tables = self.discover_org_id_tables([self._database])
         former = self._former_tenant_roles()
         rule_role = self._render_rule_role(
             service_roles, hashes, self._rule_tables(org_tables), self._fenced_tables(), former
@@ -810,6 +868,8 @@ def fence_tables(
     Each fenced table a hunt rule may read is opened to the hunt rule role after its policy, so a hunt on a new source runs without waiting for a reconcile.
 
     ``with_unfenced`` adds to ``tables`` every table holding no tenant policy, so a fence that failed on one deploy is applied by the next.
+
+    A tree that renames the tenant setting under pinned users runs none of this (:meth:`ChRbacReconciler.refuse_renamed_setting`).
     """
     reconciler = ChRbacReconciler(admin_client, database=database or None)
     resolved = resolve_grant_databases(list(tiers or default_tiers()), reconciler._database)
@@ -819,6 +879,8 @@ def fence_tables(
     deny_tables = [
         t for t in reconciler.discover_tenant_reachable_tables(granted) if t not in org_set
     ]
+    if reconciler.refuse_renamed_setting([*org_tables, *deny_tables], granted):
+        return 0
     if tables is not None:
         wanted = {(reconciler._database, name) for name in tables}
         if with_unfenced:

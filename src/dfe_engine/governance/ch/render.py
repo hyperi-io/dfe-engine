@@ -395,10 +395,11 @@ def render_pinned_user(
     stmts = [
         f"CREATE USER IF NOT EXISTS {qu} IDENTIFIED WITH sha256_hash BY {quote_literal(pw_hash)}",
         f"ALTER USER {qu} IDENTIFIED WITH sha256_hash BY {quote_literal(pw_hash)}",
-        FencedGrant(f"GRANT {granted} TO {qu} WITH REPLACE OPTION", after=after),
     ]
+    # Pinned before it may read, or it could set the tenant ids itself in between.
     if pin:
         stmts.append(f"ALTER USER {qu} SETTINGS {tenant_setting()} = {quote_literal(pin)} READONLY")
+    stmts.append(FencedGrant(f"GRANT {granted} TO {qu} WITH REPLACE OPTION", after=after))
     return stmts
 
 
