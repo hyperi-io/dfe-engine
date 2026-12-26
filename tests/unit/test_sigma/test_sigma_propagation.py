@@ -33,7 +33,6 @@ from dfe_engine.sigma.propagation import (
     PropagationError,
     SigmaPropagator,
     binding_rule_id,
-    convert_detection_to_where,
     sigma_hunt_name,
     sigma_level,
 )
@@ -43,6 +42,7 @@ from dfe_engine.source.registry import SourceRegistry
 from tests.support.present import present
 
 _ID = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+COLUMNS = {"Image": "String", "EventID": "UInt32", "CommandLine": "String"}
 
 
 def _rule_yaml(rule_id: str = _ID, level: str = "high", modified: str = "2023-05-01") -> str:
@@ -96,11 +96,15 @@ def _import_and_select(env, yaml_text: str, rule_id: str) -> None:
     env.selection.select(rule_id, actor="tester")
 
 
-def _propagator(env, orgs: list | None = None) -> SigmaPropagator:
+def _propagator(
+    env, orgs: list | None = None, columns: dict[str, str] | None = None
+) -> SigmaPropagator:
     return SigmaPropagator(
         catalog=env.catalog,
         selection=env.selection,
-        source_mapper=SigmaSourceMapper(env.sources),
+        source_mapper=SigmaSourceMapper(
+            env.sources, column_types=lambda _source: COLUMNS if columns is None else columns
+        ),
         rule_registry=env.rules,
         hunt_registry=env.hunts,
         actor="tester",
@@ -109,41 +113,34 @@ def _propagator(env, orgs: list | None = None) -> SigmaPropagator:
     )
 
 
-# -- Conversion helpers --------------------------------------
+def test_a_field_the_source_lacks_is_named_on_the_binding(env):
+    _add_windows_source(env)
+    partial = _rule_yaml().replace(
+        "condition: selection", "filter:\n        User: x\n    condition: selection and not filter"
+    )
+    _import_and_select(env, partial, _ID)
+
+    propagator = _propagator(env)
+    propagator.propagate()
+
+    [binding] = propagator.list_bindings()
+    assert binding["missing_fields"] == ["User"]
 
 
-def test_convert_uses_sigma_field_names_verbatim():
-    """No field map: the view aliases columns, so field names emit verbatim."""
-    from sigma.collection import SigmaCollection
+def test_a_rule_no_field_of_the_source_answers_fails_for_that_source(env):
+    _add_windows_source(env)
+    _import_and_select(env, _rule_yaml(), _ID)
 
-    rule_dict = SigmaCollection.from_yaml(_rule_yaml()).rules[0].to_dict()
-    where = convert_detection_to_where(rule_dict)
-    assert "Image ILIKE '%\\\\\\\\certutil.exe'" in where  # LIKE then literal escaping
+    report = _propagator(env, columns={"CommandLine": "String"}).propagate()
 
-
-def test_convert_handles_a_boolean_field_value():
-    """A detection value of true/false is a SigmaBool, not a plain bool -- keying
-    the true/false lookup on the object itself is a TypeError (unhashable)."""
-    rule_dict = {
-        "title": "Bool",
-        "id": _ID,
-        "logsource": {"category": "test", "product": "windows"},
-        "detection": {"sel": {"fieldA": True}, "condition": "sel"},
-    }
-    where = convert_detection_to_where(rule_dict)
-    assert where == "fieldA=true"
-
-
-def test_convert_raises_on_unconvertible_detection():
-    # deprecated aggregation-pipe syntax fails to parse -> raises (caller records it)
-    bad = {
-        "title": "Agg",
-        "id": _ID,
-        "logsource": {"category": "test", "product": "windows"},
-        "detection": {"sel": {"EventID": 1}, "condition": "sel | count() > 5"},
-    }
-    with pytest.raises(Exception):
-        convert_detection_to_where(bad)
+    assert report.failed == [
+        {
+            "sigma_rule_id": _ID,
+            "source": "windows-audit",
+            "error": "the source has no field for Image",
+        }
+    ]
+    assert not report.created
 
 
 def test_binding_rule_id_is_deterministic_and_source_scoped():
@@ -176,7 +173,7 @@ def test_propagate_creates_binding_over_sigma_view(env):
     assert rule.source_db == "dfe"
     assert rule.source_table == "windows-audit_sigma"
     assert rule.source == "windows-audit"
-    assert "Image ILIKE" in rule.where_clause
+    assert "lower(`Image`) LIKE" in rule.where_clause
     assert rule.sigma_rule_id == _ID
     assert rule.severity == "high"
     assert rule.sigma_provenance["source"] == "windows-audit"

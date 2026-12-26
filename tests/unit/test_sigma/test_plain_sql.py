@@ -150,12 +150,11 @@ def test_a_field_the_source_lacks_is_settled(condition, fields, left, missing):
     bound = bind(tree, fields)
     assert bound.condition == (tree if left == "whole" else left)
     assert bound.missing == missing
-    assert bound.blind == (left == Constant(False))
 
 
 def test_a_source_with_no_event_text_is_blind_to_keywords():
     bound = bind(rule_condition(_rule(["wevtutil"])), {"A"})
-    assert (bound.blind, bound.missing) == (True, {"the event's text"})
+    assert (bound.condition, bound.missing) == (Constant(False), {"the event's text"})
 
 
 def test_two_conditions_match_on_either():

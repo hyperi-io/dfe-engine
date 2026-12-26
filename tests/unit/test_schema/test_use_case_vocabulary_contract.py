@@ -23,17 +23,13 @@ import ast
 from pathlib import Path
 
 import pytest
-from sigma.collection import SigmaCollection
 
 from dfe_engine.schema.schema_ddl import DDLConfig, DDLGenerator
 from dfe_engine.schema.schema_loader import SchemaLoader, resolve_registry_path
 from dfe_engine.services.schema import elastic_schema_service
 from dfe_engine.services.schema.elastic_schema_service import _map_es_type
-from dfe_engine.sigma.sigma_backend_clickhouse import (
-    TEXT_INDEX_USE_CASES,
-    SqlBackend,
-    declares_text_index,
-)
+from dfe_engine.sigma.propagation import convert_detection_to_where
+from dfe_engine.sigma.source_mapper import text_column
 from dfe_engine.source.models import SchemaColumn
 from dfe_engine.source.type_registry import RETIRED_USE_CASES, TypeRegistry
 from dfe_engine.yaml_utils import yaml_load
@@ -206,56 +202,19 @@ def _indexed_expression(use_case: str, registry: TypeRegistry) -> str:
     return between_name_and_type.replace("`", "")
 
 
-def _queried_expression(use_case: str) -> str:
-    """The expression the Sigma backend filters on, read off the emitted predicate."""
-    backend = SqlBackend(schema_metadata={"message": {"type": "text", "use_case": use_case}})
-    rule = """
-        title: Contract
-        status: test
-        logsource: {category: test, product: test}
-        detection:
-            selection:
-                message|contains: 'needle'
-            condition: selection
-    """
-    return backend.convert(SigmaCollection.from_yaml(rule))[0].split(" LIKE ", 1)[0]
+def _queried_expression() -> str:
+    """The expression a Sigma hunt filters on, read off the condition it runs."""
+    rule = {
+        "title": "Contract",
+        "logsource": {"category": "test", "product": "test"},
+        "detection": {"selection": {"message|contains": "needle"}, "condition": "selection"},
+    }
+    where, _ = convert_detection_to_where(rule, {"message": text_column("message", "String")})
+    return where.removeprefix("ifNull(").split(" LIKE ", 1)[0].replace("`", "")
 
 
 class TestTheQuerySideReadsTheSameVocabulary:
-    """The Sigma backend gates its text-index query form on the same vocabulary.
-
-    It gated on the retired ``index_type`` / ``text_search`` pair instead, so the
-    branch could never execute and no test saw it (dfe-engine#497).
-    """
-
-    def test_the_backend_keys_on_names_the_registry_accepts(self):
-        """A gate keyed on a retired name can never fire."""
-        assert TEXT_INDEX_USE_CASES <= ACCEPTED, (
-            f"the Sigma backend keys its text-index path on "
-            f"{sorted(TEXT_INDEX_USE_CASES - ACCEPTED)}, which the registry rejects"
-        )
-
-    @pytest.mark.parametrize("use_case", sorted(TEXT_INDEX_USE_CASES))
-    def test_the_backend_keys_on_every_use_case_that_renders_a_text_index(
-        self, use_case: str, registry: TypeRegistry
-    ):
-        """A use case rendering a text index the query side ignores buys storage for nothing."""
-        (line,) = DDLGenerator(registry)._index_defs(
-            SchemaColumn(name="message", type="text", use_case=use_case)
-        )
-
-        assert "TYPE text(" in line
-
-    @pytest.mark.parametrize("retired", sorted(RETIRED_USE_CASES))
-    def test_a_retired_name_reaches_the_text_index_query_path_iff_its_current_name_does(
-        self, retired: str
-    ):
-        """Translation is one rename, so both spellings answer the same question."""
-        current = RETIRED_USE_CASES[retired]
-
-        assert declares_text_index({"use_case": retired}) == declares_text_index(
-            {"use_case": current}
-        )
+    """A Sigma hunt filters on the expression a text index holds (dfe-engine#497)."""
 
     @pytest.mark.xfail(
         strict=True,
@@ -265,7 +224,7 @@ class TestTheQuerySideReadsTheSameVocabulary:
             "registries/ddl.yaml) has still to index lower(col)"
         ),
     )
-    @pytest.mark.parametrize("use_case", sorted(TEXT_INDEX_USE_CASES))
+    @pytest.mark.parametrize("use_case", ["substring_search", "word_search"])
     def test_the_queried_expression_is_the_indexed_expression(
         self, use_case: str, registry: TypeRegistry
     ):
@@ -273,4 +232,4 @@ class TestTheQuerySideReadsTheSameVocabulary:
 
         Passing means the schema half landed and this xfail is the thing to delete.
         """
-        assert _queried_expression(use_case) == _indexed_expression(use_case, registry)
+        assert _queried_expression() == _indexed_expression(use_case, registry)

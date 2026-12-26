@@ -15,6 +15,7 @@ selected rules into DFE rules.
 
 import asyncio
 from datetime import datetime
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -98,9 +99,10 @@ def _posture(request: Request) -> WritePosture:
     )
 
 
-def _get_source_mapper():
+def _get_source_mapper(request: Request):
     """Build a SigmaSourceMapper over the app's source and field-map registries."""
     from dfe_engine.api.deps import _registries
+    from dfe_engine.schema.schema_builder_v2 import source_column_types
     from dfe_engine.sigma.source_mapper import SigmaSourceMapper
 
     source_registry = _registries.get("source")
@@ -113,6 +115,7 @@ def _get_source_mapper():
     return SigmaSourceMapper(
         source_registry=source_registry,
         field_map_registry=_registries.get("fieldmap"),
+        column_types=partial(source_column_types, settings=request.app.state.settings),
     )
 
 
@@ -129,11 +132,12 @@ def _source_not_found(source_name: str) -> ProblemError:
     dependencies=[Depends(require_action(scopes_dict["sigma_read"]))],
 )
 def get_field_mappings(
+    request: Request,
     source_name: str,
     user: CurrentUser,
 ) -> SourceMappingSummary:
     """Get Sigma field mappings for a source."""
-    mapper = _get_source_mapper()
+    mapper = _get_source_mapper(request)
     try:
         mappings = mapper.get_field_mappings(source_name)
     except KeyError, FileNotFoundError, SourceNotFoundError:
@@ -159,6 +163,7 @@ def get_field_mappings(
     dependencies=[Depends(require_action(scopes_dict["sigma_read"]))],
 )
 def find_sources_for_logsource(
+    request: Request,
     query: ListParams,
     user: CurrentUser,
     product: str | None = Query(None, description="Sigma logsource product (e.g. windows, aws)"),
@@ -170,7 +175,7 @@ def find_sources_for_logsource(
     ),
 ) -> Page[LogsourceMatch]:
     """Find sources matching a Sigma logsource selector."""
-    mapper = _get_source_mapper()
+    mapper = _get_source_mapper(request)
     sources = mapper.get_sources_for_logsource(
         product=product or "",
         category=category or "",
@@ -761,6 +766,9 @@ class BindingSummary(BaseModel):
     source: str = ""
     source_table: str = ""
     severity: str = "medium"
+    missing_fields: list[str] = Field(
+        default_factory=list, description="Fields the rule tests that the source doesn't have"
+    )
     hunts: list[str] = Field(default_factory=list)
     hand_edited: bool = False
     orphaned: bool = False
@@ -786,7 +794,7 @@ def _propagator(
     return SigmaPropagator(
         catalog=_catalog(request),
         selection=_selection_store(request),
-        source_mapper=_get_source_mapper(),
+        source_mapper=_get_source_mapper(request),
         rule_registry=rules,
         hunt_registry=hunts,
         actor=actor,

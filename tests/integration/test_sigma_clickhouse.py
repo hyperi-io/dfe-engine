@@ -34,6 +34,7 @@ from dfe_engine.hunts.schedule import current_fire
 from dfe_engine.hunts.spec_loader import load_specs
 from dfe_engine.hunts.worker import HuntWorker
 from dfe_engine.sigma.propagation import build_binding_rule, convert_detection_to_where
+from dfe_engine.sigma.source_mapper import text_column
 from dfe_engine.source.models import FieldTarget
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "sigma"
@@ -157,7 +158,9 @@ def sigma_view(ch_client, dfe_db) -> str:
 def _where_for(fixture: str) -> str:
     """The WHERE condition propagation generates for a vendored rule."""
     rule = SigmaCollection.from_yaml((FIXTURES / fixture).read_text(encoding="utf-8")).rules[0]
-    return convert_detection_to_where(rule.to_dict())
+    columns = {name: text_column(name, "Nullable(String)") for name in JSON_FIELDS}
+    where, _ = convert_detection_to_where(rule.to_dict(), columns)
+    return where
 
 
 @pytest.mark.parametrize("fixture", sorted(EXPECTED))
@@ -175,10 +178,6 @@ def test_a_sigmahq_rule_matches_exactly_the_rows_it_describes(
     assert {row[0] for row in result.result_rows} == EXPECTED[fixture], where
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="a plain string value is matched with =, which is case-sensitive where Sigma is not",
-)
 def test_a_plain_value_matches_whatever_its_case(ch_client, dfe_db, sigma_view):
     """OriginalFileName is a plain value in certutil_decode.yml, so 'certutil.exe' must match."""
     payload = {"Image": r"C:\temp\r.exe", "OriginalFileName": "certutil.exe", "CommandLine": DECODE}

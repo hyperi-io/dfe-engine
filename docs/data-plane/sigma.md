@@ -241,12 +241,18 @@ hand-edits are detected. Deselecting a rule leaves its binding STALE until prune
 
 Propagation runs through the API only. There is no console flow for it, and it has not yet run against real rules and a real source.
 
-The conversion is the [pysigma-backend-clickhouse](https://pypi.org/project/pysigma-backend-clickhouse/) backend, which owns the Sigma modifiers, wildcards and LIKE, regex and CIDR escaping. `sigma_backend_clickhouse.py` subclasses it to emit the bare condition, quote field names through the engine's column quoting and match a text-indexed column through `lower(col) LIKE`. What does not convert is recorded as `failed` in the report:
+pySigma parses the rule, and `condition.py` takes each test while its value is still typed. `plain_sql.py` writes the ClickHouse condition. Each test is true or false on every event, never NULL.
 
+- Text matches whatever its case, as Sigma says, unless the rule uses `|cased`. `|re` keeps the pattern's own case rules.
+- A view column of any type is compared as text, so `EventID: 4688` finds a number or a string. `|gt` and `|lt` read the text as a number, and one that isn't a number matches nothing.
+- A list column passes a test when any one of its values does.
+- `|cidr` finds an IPv4 address in an IPv4, IPv6 or text column.
+
+A field the source doesn't have reads as absent, and the binding lists it in `missing_fields`. These go in the report as `failed`, with the source:
+
+- A rule that matches nothing, or everything, once its missing fields are gone.
 - A correlation rule, which is a whole query and not a condition.
-- A keyword-only rule (`- needle`), which has no column to search.
-
-Plain string equality is case-sensitive, where Sigma matches case-insensitively (`OriginalFileName: CertUtil.exe` misses `certutil.exe`). A JSON-derived view column with no `type` reads as `Nullable(String)`, so `|contains`, `|startswith`, equality and lists work whatever type each row sent, and a missing field is still NULL. Numbers in an equality or a list are compared as quoted text, which suits that column. A `|gt` or `|lt` needs a numeric `type` such as `UInt32`: the view reads it with `toUInt32OrNull`, so a row whose value is not a number reads NULL and matches nothing. Any other declared type reads through `accurateCastOrNull`, with the same NULL for a value that does not convert.
+- A keyword rule (`- needle`), because the view has no column with the whole event.
 
 ## Source views - Sigma-aligned columns
 

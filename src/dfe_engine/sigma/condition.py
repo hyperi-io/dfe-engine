@@ -311,11 +311,6 @@ class Bound:
     condition: Node
     missing: set[str] = field(default_factory=set)
 
-    @property
-    def blind(self) -> bool:
-        """Whether no event from this source can match."""
-        return self.condition == Constant(False)
-
 
 def bind(condition: Node, fields: Iterable[str | None]) -> Bound:
     """Settle every test on a field the source doesn't have.

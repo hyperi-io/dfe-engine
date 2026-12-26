@@ -470,7 +470,6 @@ dependencies = [
     { name = "pydantic" },
     { name = "pyjwt", extra = ["crypto"] },
     { name = "pysigma" },
-    { name = "pysigma-backend-clickhouse" },
     { name = "python-dotenv" },
     { name = "python-multipart" },
     { name = "pyyaml" },
@@ -532,7 +531,6 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.14.1" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.15.1" },
     { name = "pysigma", specifier = ">=2.0.2,<3" },
-    { name = "pysigma-backend-clickhouse", specifier = ">=1.1.1" },
     { name = "python-dotenv", specifier = ">=1.2.4" },
     { name = "python-multipart", specifier = ">=0.0.32" },
     { name = "pyyaml", specifier = ">=6.0.4" },
@@ -1696,19 +1694,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/ef/36/239e84acfbcdc9dba73ace9e6bc4e99d57e885af440430b49ff9bb5e3833/pysigma-2.4.0.tar.gz", hash = "sha256:70ba4976d8664090a2b1787edab4a41a9213d8d2d09ffa7bdc2a9212a40b636f", size = 181036, upload-time = "2026-12-05T00:35:23.553Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/3c/0a/82810d456805f3a01ee5296be3f103e52fdc352ff423fedd2707fbc11f45/pysigma-2.4.0-py3-none-any.whl", hash = "sha256:0f737f3d6852acb5c8c3dff310ed63ba239cc7cd2cfc371f941157336d94e3a7", size = 216869, upload-time = "2026-12-05T00:35:22.027Z" },
-]
-
-[[package]]
-name = "pysigma-backend-clickhouse"
-version = "1.1.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "pysigma" },
-    { name = "pyyaml" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/b6/9b/ac228ccabe57bff6b31cde9f540723bb3efb8933398b79825ee319d54eea/pysigma_backend_clickhouse-1.1.1.tar.gz", hash = "sha256:48dc662f63a69ab7202ceccc2ca06b3f3bb5e1039812be3312ba06c3dd2171b5", size = 45189, upload-time = "2026-08-10T17:25:44.764Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/84/e9/2aed20705e38f6a163fe35c28a70d94f6f394f0fe8f6fbeb9400d5e84223/pysigma_backend_clickhouse-1.1.1-py3-none-any.whl", hash = "sha256:aaef75b07f7bce01aef1d6806490ecf39cddf6b1f0e0eb5930c140f54a47ce94", size = 11357, upload-time = "2026-08-10T17:25:43.951Z" },
 ]
 
 [[package]]

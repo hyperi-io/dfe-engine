@@ -40011,6 +40011,14 @@
             "title": "Severity",
             "default": "medium"
           },
+          "missing_fields": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Missing Fields",
+            "description": "Fields the rule tests that the source doesn't have"
+          },
           "hunts": {
             "items": {
               "type": "string"

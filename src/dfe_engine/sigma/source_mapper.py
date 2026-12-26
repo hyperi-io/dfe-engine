@@ -14,14 +14,43 @@ Usage:
     mappings = mapper.get_field_mappings("windows_audit")
 """
 
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
+from dfe_engine.clickhouse.quoting import quote_identifier
+from dfe_engine.fieldmap.remap_view import remap_columns
 from dfe_engine.fieldmap.resolver import view_mappings
+from dfe_engine.sigma.plain_sql import Column
 from dfe_engine.source.models import FieldTarget, Source, SourceView
 from dfe_engine.source.reader import SourceReader
 
 if TYPE_CHECKING:
     from dfe_engine.fieldmap.registry import FieldMapRegistry
+
+
+_JSON_TEXT = "Nullable(String)"
+
+
+def text_column(name: str, ch_type: str) -> Column:
+    """How a condition reads column *name* of type *ch_type* as text.
+
+    An IPv4 address in an IPv6 column prints as ``::ffff:192.0.2.1``, so the prefix goes.
+    """
+    column = quote_identifier(name)
+    many = ch_type.startswith("Array(")
+    inner = ch_type.removeprefix("Array(") if many else ch_type
+    if "IPv6" in inner:
+        printed = (
+            "if(startsWith(toString({0}), '::ffff:'), substring(toString({0}), 8), toString({0}))"
+        )
+    elif inner.removeprefix("LowCardinality(").removeprefix("Nullable(").startswith("String"):
+        printed = "{0}"
+    else:
+        printed = "toString({0})"
+    if not many:
+        return Column(printed.format(column))
+    text = column if printed == "{0}" else f"arrayMap(v -> {printed.format('v')}, {column})"
+    return Column(text, many=True)
 
 
 class SigmaSourceMapper:
@@ -31,13 +60,17 @@ class SigmaSourceMapper:
         self,
         source_registry: SourceReader,
         field_map_registry: FieldMapRegistry | None = None,
+        *,
+        column_types: Callable[[Source], Mapping[str, str]] | None = None,
     ) -> None:
         """Bind the mapper to the registries its mappings come from.
 
         Args:
             source_registry: Where sources are looked up.
             field_map_registry: Registry field maps, the base of every mapping.
+            column_types: The ClickHouse type of each column on a source's table.
         """
+        self._column_types = column_types
         self._source_registry = source_registry
         self._field_map_registry = field_map_registry
 
@@ -55,6 +88,30 @@ class SigmaSourceMapper:
         source = self._source_registry.get_source(source_name)
         view = source.view_for("sigma") or SourceView(standard="sigma")
         return view_mappings(view, "sigma", source.source, self._field_map_registry)
+
+    def get_view_columns(self, source_name: str) -> dict[str | None, Column]:
+        """How a condition reads each field of a source's Sigma view.
+
+        Raises:
+            SourceNotFoundError: Source not found in registry.
+            FieldMapError: The view's ``field_map`` pin names another standard.
+            SchemaBuildError: The source's table cannot be built from its schema.
+        """
+        if self._column_types is None:
+            raise ValueError("a mapper built without column types can't read a view's columns")
+        source = self._source_registry.get_source(source_name)
+        view = source.view_for("sigma") or SourceView(standard="sigma")
+        table = self._column_types(source)
+        types = dict(table) if view.include_source_columns else {}
+        for column in remap_columns(
+            self.get_field_mappings(source_name),
+            table,
+            view_name=f"{source_name}_sigma",
+            include_source_columns=view.include_source_columns,
+        ):
+            held = table[column.source_column] if column.source_column else _JSON_TEXT
+            types[column.field] = column.type or held
+        return {name: text_column(name, ch_type) for name, ch_type in types.items()}
 
     def get_sources_for_logsource(
         self,

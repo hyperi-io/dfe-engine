@@ -5,16 +5,18 @@
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
-"""Unusual Sigma detections convert to the WHERE a hunt actually runs.
+"""What propagation makes of a rule, for one source's Sigma view.
 
 Every case goes through ``propagation.convert_detection_to_where``, the path that
 turns a selected catalogue rule into a DFE rule.
 """
 
 import pytest
-from sigma.exceptions import SigmaLevelError, SigmaLogsourceError
+from sigma.exceptions import SigmaError, SigmaLevelError, SigmaLogsourceError
 
-from dfe_engine.sigma.propagation import convert_detection_to_where
+from dfe_engine.clickhouse.function_guard import refuse_calls_outside_the_row
+from dfe_engine.sigma.propagation import NoReadableFieldError, convert_detection_to_where
+from dfe_engine.sigma.source_mapper import text_column
 
 
 def _rule(selection: dict, condition: str = "selection", **detection) -> dict:
@@ -26,85 +28,107 @@ def _rule(selection: dict, condition: str = "selection", **detection) -> dict:
     }
 
 
+def _view(*fields: str) -> dict:
+    return {name: text_column(name, "Nullable(String)") for name in fields}
+
+
 @pytest.mark.parametrize(
-    ("selection", "expected"),
+    ("ch_type", "text", "many"),
     [
-        pytest.param(
-            {
-                "field!@#$%": "value!@#$%",
-                "field\\with\\backslash": "value\\with\\backslash",
-                'field"with"quotes': 'value"with"quotes',
-            },
-            "`field!@#$%` ILIKE 'value!@#$\\\\%' AND `field\\\\with\\\\backslash` ILIKE "
-            "'value\\\\\\\\with\\\\\\\\backslash' AND `field\"with\"quotes`='value\"with\"quotes'",
-            id="special_characters",
+        ("String", "`f`", False),
+        ("LowCardinality(Nullable(String))", "`f`", False),
+        ("Nullable(UInt32)", "toString(`f`)", False),
+        ("DateTime64(3)", "toString(`f`)", False),
+        (
+            "Nullable(IPv6)",
+            "if(startsWith(toString(`f`), '::ffff:'), substring(toString(`f`), 8), toString(`f`))",
+            False,
         ),
-        pytest.param(
-            {"field1": "unicode ♠♣♥♦", "field2": "éèêë"},
-            "field1='unicode ♠♣♥♦' AND field2='éèêë'",
-            id="unicode",
-        ),
-        pytest.param(
-            {"empty": "", "one": " ", "three": "   ", "newline": "\n", "tab": "\t"},
-            "empty='' AND one=' ' AND three='   ' AND newline='\n' AND tab='\t'",
-            id="whitespace",
-        ),
-        pytest.param(
-            {"field1": None, "field2": "None"},
-            "isNull(field1) AND field2='None'",
-            id="null_and_the_string_none",
-        ),
-        pytest.param(
-            {"Image": ["a.exe", None]},
-            "Image='a.exe' OR isNull(Image)",
-            id="null_among_values",
-        ),
-        pytest.param(
-            {"process.parent.name": "v1", "ProcessName": "v2", "processName": "v3"},
-            "process.parent.name='v1' AND ProcessName='v2' AND processName='v3'",
-            id="dotted_and_mixed_case_fields",
-        ),
-        pytest.param({"null": "v", "not": "w"}, "`null`='v' AND `not`='w'", id="keyword_fields"),
-        pytest.param({"a" * 255: "b" * 1000}, f"{'a' * 255}='{'b' * 1000}'", id="long"),
+        ("Array(String)", "`f`", True),
+        ("Array(LowCardinality(String))", "`f`", True),
+        ("Array(UInt16)", "arrayMap(v -> toString(v), `f`)", True),
     ],
 )
-def test_an_unusual_detection_converts_to_the_where_a_hunt_runs(selection: dict, expected: str):
-    assert convert_detection_to_where(_rule(selection)) == expected
+def test_each_column_type_reads_as_text(ch_type, text, many):
+    column = text_column("f", ch_type)
+
+    assert (column.text, column.many) == (text, many)
+
+
+def test_any_field_name_is_quoted():
+    name = "a`b\\c d"
+
+    where, _ = convert_detection_to_where(_rule({name: "v"}), _view(name))
+
+    assert where == "ifNull(lower(`a``b\\\\c d`) = 'v', 0)"
 
 
 def test_a_thousand_conditions_join_into_one_conjunction():
-    where = convert_detection_to_where(_rule({f"field{i}": f"value{i}" for i in range(1000)}))
+    names = [f"field{i}" for i in range(1000)]
+
+    where, _ = convert_detection_to_where(_rule(dict.fromkeys(names, "v")), _view(*names))
 
     assert where.count(" AND ") == 999
-    assert "field0='value0'" in where
-    assert "field999='value999'" in where
 
 
-def test_nested_conditions_keep_their_grouping():
-    where = convert_detection_to_where(
-        _rule(
-            {"field1": "value1"},
-            condition="(selection and selection2 or selection3) and not 1 of filter*",
-            selection2={"field2|contains": ["value2", "value3"]},
-            selection3={"field3|endswith": ["value4", "value5"]},
-            filter1={"field4|startswith": ["prefix1", "prefix2"]},
-            filter2={"field5|re": "pattern.*"},
-        )
-    )
+def test_a_condition_calls_nothing_a_hunt_may_not():
+    selection = {
+        "a|contains": "é",
+        "b|re": "x.*",
+        "c|cidr": "10.0.0.0/8",
+        "d|gt": 4,
+        "e": None,
+        "f|fieldref": "a",
+        "many": "v",
+    }
+    columns = _view(*"abcdef") | {"many": text_column("many", "Array(IPv6)")}
 
-    assert where == (
-        "((field1='value1' AND (field2 ILIKE '%value2%' OR field2 ILIKE '%value3%'))"
-        " OR (field3 ILIKE '%value4' OR field3 ILIKE '%value5'))"
-        " AND (NOT ((field4 ILIKE 'prefix1%' OR field4 ILIKE 'prefix2%')"
-        " OR match(field5, 'pattern.*')))"
-    )
+    where, missing = convert_detection_to_where(_rule(selection), columns)
+
+    assert missing == []
+    refuse_calls_outside_the_row(where, subject="A rule's detection condition")
+
+
+def test_a_field_the_source_lacks_is_reported_and_reads_as_absent():
+    rule = _rule({"Image": ["a.exe", "b.exe"]}, "selection and not filter", filter={"User": "x"})
+
+    where, missing = convert_detection_to_where(rule, _view("Image"))
+
+    assert missing == ["User"]
+    assert "User" not in where
+
+
+@pytest.mark.parametrize(
+    "condition", ["selection", "not selection"], ids=["matches-nothing", "matches-everything"]
+)
+def test_a_rule_left_with_no_test_is_refused(condition):
+    with pytest.raises(NoReadableFieldError, match="no field for User"):
+        convert_detection_to_where(_rule({"User": "x"}, condition), _view("Image"))
 
 
 def test_a_rule_without_a_logsource_is_refused():
+    rule = {"title": "t", "detection": {"s": {"f": "v"}, "condition": "s"}}
+
     with pytest.raises(SigmaLogsourceError, match="must have a log source"):
-        convert_detection_to_where({"title": "t", "detection": {"s": {"f": "v"}, "condition": "s"}})
+        convert_detection_to_where(rule, _view("f"))
 
 
 def test_an_unknown_level_is_refused():
     with pytest.raises(SigmaLevelError, match="not a valid Sigma rule level"):
-        convert_detection_to_where(_rule({"f": "v"}) | {"level": "invalid_level"})
+        convert_detection_to_where(_rule({"f": "v"}) | {"level": "invalid_level"}, _view("f"))
+
+
+def test_a_correlation_rule_is_refused():
+    rule = {
+        "title": "Many failures",
+        "correlation": {
+            "type": "event_count",
+            "rules": ["failed_logon"],
+            "group-by": ["User"],
+            "timespan": "10m",
+            "condition": {"gte": 5},
+        },
+    }
+
+    with pytest.raises(SigmaError):
+        convert_detection_to_where(rule, _view("User"))

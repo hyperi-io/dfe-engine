@@ -29,7 +29,6 @@ dependencies = [
     "Jinja2>=3.1.6",
     "pysigma>=2.0.2,<3",
     # LGPL-3.0: the one ClickHouse backend for pySigma.
-    "pysigma-backend-clickhouse>=1.1.1",
     "tabulate>=0.10.0",
     "dulwich>=1.2.7",
     "bcrypt>=5.0.0",
