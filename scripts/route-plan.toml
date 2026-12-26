@@ -152,6 +152,8 @@ routes = [
   { old = "GET /api/v1/hunts/{name}/executions", status = "decide", note = "hunts-orgs" },
   { old = "PUT /api/v1/hunts/{name}", status = "decide", note = "hunts-orgs" },
   { old = "POST /api/v1/hunts/{name}/run", status = "decide", note = "hunts-orgs" },
+  { old = "PUT /api/v1/hunts/{name}/alert-destinations/{destination}", status = "decide", note = "hunts-orgs" },
+  { old = "DELETE /api/v1/hunts/{name}/alert-destinations/{destination}", status = "decide", note = "hunts-orgs" },
   { old = "GET /api/v1/hyperdx/connection", status = "decide", note = "hyperdx" },
   { old = "GET /api/v1/hyperdx/sources", status = "decide", note = "hyperdx" },
   { old = "GET /api/v1/ingest/compat", status = "unchanged" },

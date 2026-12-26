@@ -38,6 +38,41 @@ def add_destination_to_hunt(
     return registry.save(hunt_name, config)
 
 
+def remove_destination_from_hunt(
+    registry: HuntConfigRegistry, hunt_name: str, destination_name: str
+) -> WriteOutcome | None:
+    """Take ``destination_name`` out of the hunt's ``alerts.destinations`` list.
+
+    Returns the hunt write's git routing outcome: in production+team the change sits
+    on a review branch, so the hunt keeps alerting that destination until it merges.
+    """
+    config = registry.get(hunt_name)
+    config["alerts"]["destinations"] = [
+        name for name in config["alerts"]["destinations"] if name != destination_name
+    ]
+    return registry.save(hunt_name, config)
+
+
+def disown_destination(registry: AlertDestinationRegistry, hunt_name: str, name: str) -> None:
+    """Stop *hunt_name* owning destination *name*, so deleting that hunt leaves it.
+
+    A failure is logged and never fails the unlink, which has been written by then.
+    """
+    try:
+        destination = registry.get(name)
+        if destination.hunt_name == hunt_name:
+            registry.add(destination.model_copy(update={"hunt_name": None}))
+    except KeyError:
+        return
+    except (SecretsError, OSError, *STORED_YAML_ERRORS) as exc:
+        logger.warning(
+            "alert destination still owned by the hunt it left",
+            hunt=hunt_name,
+            destination=name,
+            error=type(exc).__name__,
+        )
+
+
 def require_hunt(registry: HuntConfigRegistry, hunt_name: str) -> None:
     """Raise ``HuntConfigNotFoundError`` if the hunt file stem does not exist."""
     registry.get(hunt_name)

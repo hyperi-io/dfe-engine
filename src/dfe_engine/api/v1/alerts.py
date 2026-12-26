@@ -20,7 +20,7 @@ PUT    /api/v1/alerts/destinations/{name}     -> Update destination
 DELETE /api/v1/alerts/destinations/{name}     -> Delete destination
 """
 
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, Field
@@ -33,6 +33,7 @@ from scalo.api import (
     scalo_extra,
     sort_by_order,
 )
+from scalo.logger import logger
 
 from dfe_engine.api.conventions import apply_search
 from dfe_engine.api.deps import (
@@ -43,11 +44,17 @@ from dfe_engine.api.deps import (
     require_action,
     require_platform_action,
 )
-from dfe_engine.api.review import apply_review_headers, review_audit_detail
+from dfe_engine.api.review import (
+    ReviewFields,
+    apply_review_headers,
+    open_review_url,
+    review_audit_detail,
+)
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.appmgmt import contract
 from dfe_engine.auth.audit import audit_permission_denied, audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
+from dfe_engine.gitops.repo import GitopsRemoteError
 from dfe_engine.hunts.alert import DESTINATION_NAME_RULE, is_destination_name
 from dfe_engine.hunts.alert import AlertDestination as RegistryAlertDestination
 from dfe_engine.hunts.alert_hunt_link import (
@@ -97,13 +104,21 @@ class AlertDestination(BaseModel):
     )
 
 
-class AlertDestinationSummary(BaseModel):
+class AlertDestinationSummary(ReviewFields):
     """An alert destination in a listing, without its URL."""
 
     name: str
     description: str = ""
     enabled: bool = True
     url_scheme: str = Field(default="", description="URL scheme (slack, mailto, etc.)")
+    hunts: list[str] = Field(default_factory=list, description="The hunts that notify it")
+    pending_change: Literal["add", "remove"] | None = Field(
+        default=None,
+        description=(
+            "With `hunt` set, what a waiting review would do to this hunt's use of the "
+            "destination. One deleted since is listed by its name alone"
+        ),
+    )
 
 
 # -- Endpoints ------------------------------------------------
@@ -128,12 +143,17 @@ def list_destinations(
     registry: AlertDestRegistry,
     hunt_registry: OptionalHuntConfigReg,
     query: DestinationsList,
+    request: Request,
     hunt: str | None = Query(
         None,
         description="Hunt file name (YAML stem); only destinations referenced in that hunt's alerts",
     ),
 ):
-    """List alert destinations."""
+    """List alert destinations.
+
+    With ``hunt``, those it notifies and those a waiting review would add to it, each
+    waiting one marked by ``pending_change`` with its review branch and pull request.
+    """
     raw = [
         {
             "name": dest.name,
@@ -145,6 +165,7 @@ def list_destinations(
         for dest in sorted(registry.list(), key=lambda dest: dest.name)
     ]
 
+    waiting: dict[str, tuple[Literal["add", "remove"], str]] = {}
     if hunt is not None:
         if hunt_registry is None:
             raise ProblemError(
@@ -156,7 +177,15 @@ def list_destinations(
             allowed = set(hunt_registry.alert_destination_names_for_hunt(hunt))
         except HuntConfigNotFoundError:
             raise ProblemError(404, f"Hunt '{hunt}' not found", code="not_found") from None
-        raw = [item for item in raw if item.get("name") in allowed]
+        waiting = _waiting_links(hunt_registry, hunt, allowed)
+        raw = [item for item in raw if item.get("name") in allowed | waiting.keys()]
+        held = {item["name"] for item in raw}
+        # A destination deleted since still waits to leave the hunt.
+        raw += [
+            {"name": name, "enabled": False}
+            for name, (change, _branch) in waiting.items()
+            if change == "remove" and name not in held
+        ]
 
     raw = apply_search(raw, query.search, _SEARCH_FIELDS)
     raw = sort_by_order(raw, query.order_by)
@@ -170,7 +199,19 @@ def list_destinations(
         )
         for item in raw
     ]
-    return paginate(summaries, query, bound={"hunt": hunt})
+    page = paginate(summaries, query, bound={"hunt": hunt})
+    users = hunt_registry.destination_users() if hunt_registry is not None else {}
+    urls: dict[str, str | None] = {}
+    for summary in page.items:
+        summary.hunts = users.get(summary.name, [])
+        if summary.name not in waiting:
+            continue
+        summary.pending_change, branch = waiting[summary.name]
+        summary.review_required, summary.review_branch = True, branch
+        if branch not in urls:
+            urls[branch] = open_review_url(request, branch)
+        summary.pr_url = urls[branch]
+    return page
 
 
 # Declared, since the path alone names the same action as GET /destinations.
@@ -366,6 +407,25 @@ def _refuse_other_orgs_hunts(
                 "so nothing was changed",
                 code="org_not_granted",
             )
+
+
+def _waiting_links(
+    hunt_registry: Any, hunt: str, linked: set[str]
+) -> dict[str, tuple[Literal["add", "remove"], str]]:
+    """What reviews would still change about the destinations *hunt* notifies, *linked* now.
+
+    None where the review branches can't be read, so the list answers from main alone.
+    """
+    try:
+        changes = hunt_registry.destination_changes_in_review(hunt)
+    except GitopsRemoteError as exc:
+        logger.warning("alert destination review branches unreadable", error=str(exc))
+        return {}
+    return {
+        name: (change, branch)
+        for name, (change, branch) in changes.items()
+        if (change == "add") != (name in linked)
+    }
 
 
 def _destination_url_shown(url: str) -> str:

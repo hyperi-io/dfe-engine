@@ -55,15 +55,21 @@ from dfe_engine.api.deps import (
     registered_orgs,
     require_action,
     require_platform_action,
+    unheld_orgs,
 )
 from dfe_engine.api.errors import ErrorCode, backend_failure
 from dfe_engine.api.review import apply_review_headers, name_taken, review_audit_detail
 from dfe_engine.api.write_turn import WRITE_TURN
-from dfe_engine.auth.audit import audit_resource_change
+from dfe_engine.auth.audit import audit_permission_denied, audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud.routing import WriteOutcome
 from dfe_engine.governance.actions import hunt_as_written
-from dfe_engine.hunts.alert_hunt_link import delete_destinations_owned_by_hunt
+from dfe_engine.hunts.alert_hunt_link import (
+    add_destination_to_hunt,
+    delete_destinations_owned_by_hunt,
+    disown_destination,
+    remove_destination_from_hunt,
+)
 from dfe_engine.hunts.customers import CUSTOMER_TENANT_IDS, hunt_customers
 from dfe_engine.hunts.hunt_config_registry import (
     HuntConfigNotFoundError,
@@ -1149,6 +1155,101 @@ def delete_hunt(
         if left:
             detail = {**(detail or {}), "destinations_left": left}
         audit_resource_change(user.user_id, "hunt", name, "deleted", detail)
+
+
+def _hunt_to_link(
+    request: Request, user: CurrentUser, registry: HuntConfigReg, name: str
+) -> dict[str, Any]:
+    """The stored hunt *name*, whose alert destinations the caller may change.
+
+    Raises:
+        ProblemError: 404 where it isn't stored, 403 ``org_not_granted`` where it reads an
+            org the caller may not change. The refusal names no org.
+    """
+    try:
+        stored = registry.get(name)
+    except HuntConfigNotFoundError:
+        raise ProblemError(404, f"Hunt '{name}' not found", code="not_found") from None
+    action = scopes_dict["hunt_write"]
+    if unheld_orgs(request, user, action, hunt_customers(stored)):
+        reason = f"hunt '{name}' reads an org '{action}' doesn't reach"
+        audit_permission_denied(user.user_id, action, user.roles, reason)
+        raise ProblemError(
+            403, f"Hunt '{name}' reads an org you may not change", code="org_not_granted"
+        )
+    return stored
+
+
+@router.put(
+    "/{name}/alert-destinations/{destination}",
+    status_code=204,
+    dependencies=[Depends(require_action(scopes_dict["hunt_write"]))],
+)
+def link_alert_destination(
+    name: str,
+    destination: str,
+    user: CurrentUser,
+    registry: HuntConfigReg,
+    alert_registry: OptionalAlertDestRegistry,
+    request: Request,
+    response: Response,
+) -> None:
+    """Add a stored alert destination to a hunt, which then notifies it.
+
+    Repeating it changes nothing. A production+team write is routed to a review branch,
+    so the hunt notifies the destination once that merges, and ``X-DFE-Review-Required``
+    says so. 404 where the hunt or the destination isn't stored, 403 ``org_not_granted``
+    where the hunt reads an org the caller may not change.
+    """
+    stored = _hunt_to_link(request, user, registry, name)
+    if alert_registry is None:
+        raise ProblemError(
+            503,
+            "Alert destination registry not initialized -- set "
+            "DFE_ENGINE_HUNTS_ALERT_DESTINATIONS_DIR (hunts.alert_destinations_dir)",
+            code="not_configured",
+        )
+    if destination not in alert_registry:
+        raise ProblemError(404, f"Alert destination '{destination}' not found", code="not_found")
+    if destination in alert_destination_names_from_config(stored):
+        return
+    outcome = add_destination_to_hunt(registry, name, destination)
+    apply_review_headers(response, outcome)
+    detail = {**(review_audit_detail(outcome) or {}), "destination_linked": destination}
+    audit_resource_change(user.user_id, "hunt", name, "updated", detail)
+
+
+@router.delete(
+    "/{name}/alert-destinations/{destination}",
+    status_code=204,
+    dependencies=[Depends(require_action(scopes_dict["hunt_write"]))],
+)
+def unlink_alert_destination(
+    name: str,
+    destination: str,
+    user: CurrentUser,
+    registry: HuntConfigReg,
+    alert_registry: OptionalAlertDestRegistry,
+    request: Request,
+    response: Response,
+) -> None:
+    """Take an alert destination off one hunt. The destination itself stays.
+
+    A production+team write is routed to a review branch, so the hunt keeps notifying
+    the destination until that merges, and ``X-DFE-Review-Required`` says so. 404 where
+    the hunt isn't stored or doesn't name the destination, 403 ``org_not_granted`` where
+    it reads an org the caller may not change.
+    """
+    stored = _hunt_to_link(request, user, registry, name)
+    if destination not in alert_destination_names_from_config(stored):
+        raise ProblemError(404, f"Hunt '{name}' doesn't notify '{destination}'", code="not_found")
+    outcome = remove_destination_from_hunt(registry, name, destination)
+    apply_review_headers(response, outcome)
+    held = outcome is not None and outcome.review_required
+    if not held and alert_registry is not None:
+        disown_destination(alert_registry, name, destination)
+    detail = {**(review_audit_detail(outcome) or {}), "destination_unlinked": destination}
+    audit_resource_change(user.user_id, "hunt", name, "updated", detail)
 
 
 @router.post(

@@ -6,7 +6,7 @@ One row per operation in the app's spec, which holds every operation a deploymen
 
 ## Summary
 
-The 344 operations, by what happens to each:
+The 346 operations, by what happens to each:
 
 | Status | Operations | Meaning |
 | --- | ---: | --- |
@@ -14,9 +14,9 @@ The 344 operations, by what happens to each:
 | merged into | 10 | Folded into the operation **New** names |
 | unchanged | 50 | Same method and path |
 | frozen | 55 | Kept as it is |
-| decide | 141 | Not placed yet: see its question |
+| decide | 143 | Not placed yet: see its question |
 | removed | 0 | Gone, with nothing in its place |
-| total | 344 | - |
+| total | 346 | - |
 
 ## Questions
 
@@ -27,8 +27,8 @@ The 26 open questions, with the operations each holds:
 | [apps-depth](#apps-depth) | 22 |
 | [detection-rules](#detection-rules) | 20 |
 | [groups-scope](#groups-scope) | 11 |
+| [hunts-orgs](#hunts-orgs) | 10 |
 | [compute-helpers](#compute-helpers) | 8 |
-| [hunts-orgs](#hunts-orgs) | 8 |
 | [synthetic-data](#synthetic-data) | 7 |
 | [queries](#queries) | 6 |
 | [repository](#repository) | 6 |
@@ -693,6 +693,25 @@ The 11 operations this question holds:
 | `GET /auth/groups/{name}/sensitive-attributes` | 0 |
 | `PUT /auth/groups/{name}/sensitive-attributes` | 0 |
 
+### hunts-orgs
+
+A hunt can target several customer orgs, so `orgs/{org}/hunts` cannot own every hunt.
+
+The 10 operations this question holds:
+
+| Operation | Consumers |
+| --- | --- |
+| `GET /hunts` | ui 6, infra 1 |
+| `POST /hunts` | ui 6, infra 1 |
+| `GET /hunts/status` | ui 2 |
+| `GET /hunts/{name}` | ui 7 |
+| `PUT /hunts/{name}` | ui 7 |
+| `DELETE /hunts/{name}` | ui 7 |
+| `PUT /hunts/{name}/alert-destinations/{destination}` | 0 |
+| `DELETE /hunts/{name}/alert-destinations/{destination}` | 0 |
+| `GET /hunts/{name}/executions` | ui 2 |
+| `POST /hunts/{name}/run` | 0 |
+
 ### compute-helpers
 
 A compute-only helper that owns no resource: an action on the resource it serves, or a shared root for helpers.
@@ -709,23 +728,6 @@ The 8 operations this question holds:
 | `POST /authoring/scaffold` | 0 |
 | `POST /cel/check` | ui 2 |
 | `POST /cel/check-batch` | ui 2 |
-
-### hunts-orgs
-
-A hunt can target several customer orgs, so `orgs/{org}/hunts` cannot own every hunt.
-
-The 8 operations this question holds:
-
-| Operation | Consumers |
-| --- | --- |
-| `GET /hunts` | ui 6, infra 1 |
-| `POST /hunts` | ui 6, infra 1 |
-| `GET /hunts/status` | ui 2 |
-| `GET /hunts/{name}` | ui 7 |
-| `PUT /hunts/{name}` | ui 7 |
-| `DELETE /hunts/{name}` | ui 7 |
-| `GET /hunts/{name}/executions` | ui 2 |
-| `POST /hunts/{name}/run` | 0 |
 
 ### synthetic-data
 

@@ -30,7 +30,7 @@ from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitcrud.forge import ForgeError, PullRequest
 from dfe_engine.gitcrud.log import read_log
 from dfe_engine.gitops import repo as repo_module
-from dfe_engine.gitops.repo import GitopsRepo, GitopsUnavailableError
+from dfe_engine.gitops.repo import GitopsRemoteError, GitopsRepo, GitopsUnavailableError
 from dfe_engine.hunts.alert import AlertDestination, AlertDestinationRegistry
 from dfe_engine.hunts.deploy_repo import DeployRepoStore
 from dfe_engine.hunts.hunt_config_registry import HuntConfigRegistry
@@ -64,6 +64,15 @@ class _RecordingForge:
             raise ForgeError(f"A pull request already exists for acme:{head}.", status=422)
         self.calls.append({"head": head, "base": base, "title": title, "body": body})
         return PullRequest(number=11, url=self._url, branch=head)
+
+
+class _FindingForge(_RecordingForge):
+    """A forge that also answers the open PR of a branch it was asked for."""
+
+    def find_open_pull_request(self, *, head, base) -> PullRequest | None:
+        if head in [call["head"] for call in self.calls]:
+            return PullRequest(number=11, url=self._url, branch=head)
+        return None
 
 
 def _left_behind(events: list[dict]) -> list[list[str]]:
@@ -326,6 +335,143 @@ class TestProductionTeamWritesReportReview:
         assert main == [["kept"], []]
         with porcelain.open_repo_closing(str(deploy_repo.repo_path)) as repo:
             assert repo.get_parents(repo.head()) == [before.encode()]
+
+    @pytest.mark.parametrize("held", [True, False], ids=["held-for-review", "direct"])
+    def test_a_destination_is_linked_to_one_hunt_and_the_list_says_what_waits(
+        self, client, admin_headers, deploy_repo, held
+    ):
+        destinations = AlertDestinationRegistry()
+        _registries["alert_destinations"] = destinations
+        destinations.add(AlertDestination(name="oncall", url="slack://token"))
+        deploy_repo.put("hunts", "windows_hunt", dict(_HUNT), "seed")
+        forge = _FindingForge(url="http://forge/pr/47")
+        _rebind(deploy_repo, environment="production" if held else "dev", mode="team", forge=forge)
+        client.app.state.gitcrud, client.app.state.forge = deploy_repo, forge
+        link = "/api/v1/hunts/windows_hunt/alert-destinations/oncall"
+
+        first = client.put(link, headers=admin_headers)
+        again = client.put(link, headers=admin_headers)
+
+        assert (first.status_code, again.status_code) == (204, 204), first.text + again.text
+        assert first.headers.get("X-DFE-Review-Required") == ("true" if held else None)
+        stored = deploy_repo.get("hunts", "windows_hunt")
+        assert stored.get("alerts") == (None if held else {"destinations": ["oncall"]})
+        listed = client.get(
+            "/api/v1/alerts/destinations", params={"hunt": "windows_hunt"}, headers=admin_headers
+        )
+        (item,) = listed.json()["items"]
+        assert (item["name"], item["url_scheme"]) == ("oncall", "slack")
+        assert item["hunts"] == ([] if held else ["windows_hunt"])
+        assert (item["pending_change"], item["review_required"], item["pr_url"]) == (
+            ("add", True, "http://forge/pr/47") if held else (None, False, None)
+        )
+        assert bool(item["review_branch"]) is held
+
+    @pytest.mark.parametrize("held", [True, False], ids=["held-for-review", "direct"])
+    def test_a_destination_taken_off_one_hunt_stays_for_the_others(
+        self, client, admin_headers, deploy_repo, audit_events, held
+    ):
+        destinations = AlertDestinationRegistry()
+        _registries["alert_destinations"] = destinations
+        for name in ("oncall", "kept"):
+            destinations.add(
+                AlertDestination(name=name, url="slack://token", hunt_name="windows_hunt")
+            )
+        hunt = {**_HUNT, "alerts": {"destinations": ["oncall", "kept"]}}
+        deploy_repo.put("hunts", "windows_hunt", hunt, "seed")
+        forge = _FindingForge(url="http://forge/pr/48")
+        _rebind(deploy_repo, environment="production" if held else "dev", mode="team", forge=forge)
+        client.app.state.gitcrud, client.app.state.forge = deploy_repo, forge
+        listing = {"params": {"hunt": "windows_hunt"}, "headers": admin_headers}
+
+        resp = client.delete(
+            "/api/v1/hunts/windows_hunt/alert-destinations/oncall", headers=admin_headers
+        )
+
+        assert resp.status_code == 204, resp.text
+        assert resp.headers.get("X-DFE-Review-Required") == ("true" if held else None)
+        main = deploy_repo.get("hunts", "windows_hunt")["alerts"]["destinations"]
+        assert main == (["oncall", "kept"] if held else ["kept"])
+        # Its owner no longer takes it with it, once the change is in.
+        assert destinations.get("oncall").hunt_name == ("windows_hunt" if held else None)
+        (event,) = [e for e in audit_events if e["event"] == "resource.hunt.updated"]
+        assert event["details"]["destination_unlinked"] == "oncall"
+
+        listed = client.get("/api/v1/alerts/destinations", **listing).json()["items"]
+        waiting = {item["name"]: (item["pending_change"], item["pr_url"]) for item in listed}
+        unchanged = {"kept": (None, None)}
+        assert waiting == unchanged | ({"oncall": ("remove", "http://forge/pr/48")} if held else {})
+
+        # Deleted everywhere since, it is still on the hunt until the review merges.
+        destinations.remove("oncall")
+        listed = client.get("/api/v1/alerts/destinations", **listing).json()["items"]
+        names = {item["name"]: item["pending_change"] for item in listed}
+        assert names == {"kept": None} | ({"oncall": "remove"} if held else {})
+
+    @pytest.mark.parametrize(
+        ("method", "hunt", "destination", "status"),
+        [
+            ("put", "no_such_hunt", "oncall", 404),
+            ("put", "windows_hunt", "no_such", 404),
+            ("delete", "no_such_hunt", "oncall", 404),
+            ("delete", "windows_hunt", "oncall", 404),
+        ],
+        ids=["link-no-hunt", "link-no-destination", "unlink-no-hunt", "unlink-not-on-the-hunt"],
+    )
+    def test_a_link_to_nothing_is_404_and_writes_nothing(
+        self, client, admin_headers, deploy_repo, method, hunt, destination, status
+    ):
+        destinations = AlertDestinationRegistry()
+        _registries["alert_destinations"] = destinations
+        destinations.add(AlertDestination(name="oncall", url="slack://token"))
+        deploy_repo.put("hunts", "windows_hunt", dict(_HUNT), "seed")
+        _rebind(deploy_repo, environment="dev", mode="solo")
+        before = deploy_repo.head_revision()
+
+        resp = client.request(
+            method, f"/api/v1/hunts/{hunt}/alert-destinations/{destination}", headers=admin_headers
+        )
+
+        assert resp.status_code == status, resp.text
+        assert deploy_repo.head_revision() == before
+
+    @pytest.mark.parametrize("method", ["put", "delete"])
+    def test_linking_takes_the_right_to_edit_the_hunt(
+        self, client, viewer_headers, deploy_repo, method
+    ):
+        _registries["alert_destinations"] = AlertDestinationRegistry()
+        before = deploy_repo.head_revision()
+
+        resp = client.request(
+            method, "/api/v1/hunts/seed/alert-destinations/oncall", headers=viewer_headers
+        )
+
+        assert resp.status_code == 403, resp.text
+        assert deploy_repo.head_revision() == before
+
+    def test_unreadable_review_branches_leave_the_list_answering_from_main(
+        self, client, admin_headers, deploy_repo, monkeypatch
+    ):
+        destinations = AlertDestinationRegistry()
+        _registries["alert_destinations"] = destinations
+        destinations.add(AlertDestination(name="oncall", url="slack://token"))
+        deploy_repo.put(
+            "hunts", "windows_hunt", {**_HUNT, "alerts": {"destinations": ["oncall"]}}, "seed"
+        )
+        _rebind(deploy_repo, environment="production", mode="team", forge=_FindingForge())
+
+        def unreachable(*_args, **_kwargs):
+            raise GitopsRemoteError("the deploy repo can't be reached")
+
+        monkeypatch.setattr(HuntConfigRegistry, "destination_changes_in_review", unreachable)
+
+        listed = client.get(
+            "/api/v1/alerts/destinations", params={"hunt": "windows_hunt"}, headers=admin_headers
+        )
+
+        assert listed.status_code == 200, listed.text
+        (item,) = listed.json()["items"]
+        assert (item["name"], item["pending_change"]) == ("oncall", None)
 
     @pytest.mark.parametrize("held", [True, False], ids=["held-for-review", "refused"])
     def test_a_hunt_delete_that_has_not_landed_keeps_its_alert_destinations(

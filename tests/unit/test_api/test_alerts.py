@@ -283,6 +283,10 @@ class TestAlertDestinationsCRUD:
             pytest.param("put", ["globex"], 403, id="change-another"),
             pytest.param("link", ["acme"], 201, id="link-own"),
             pytest.param("link", ["globex"], 403, id="link-another"),
+            pytest.param("link-stored", ["acme"], 204, id="link-stored-own"),
+            pytest.param("link-stored", ["acme", "globex"], 403, id="link-stored-shared"),
+            pytest.param("unlink", ["acme"], 204, id="unlink-own"),
+            pytest.param("unlink", ["globex"], 403, id="unlink-another"),
         ],
     )
     def test_a_caller_held_to_an_org_never_touches_another_orgs_hunt(
@@ -300,7 +304,7 @@ class TestAlertDestinationsCRUD:
 
         for org in ("acme", "globex"):
             app_with_alerts.state.org_registry.create(org, org_ids=[f"{org}-1"])
-        define_role(app_with_alerts, "alert_editor", ["alert:*"], scoped=True)
+        define_role(app_with_alerts, "alert_editor", ["alert:*", "hunt:*"], scoped=True)
         held = caller_in_group(
             app_with_alerts,
             app_with_alerts.state.settings,
@@ -309,7 +313,7 @@ class TestAlertDestinationsCRUD:
             org_ids=["acme"],
         )
         hunts = _registries["hunt_configs"]
-        named = [] if write == "link" else ["slack-alerts"]
+        named = [] if write.startswith("link") else ["slack-alerts"]
         hunts.save(
             "their_hunt",
             {
@@ -332,6 +336,10 @@ class TestAlertDestinationsCRUD:
             resp = held.delete(url)
         elif write == "put":
             resp = held.put(url, json={**sample_destination, "enabled": False})
+        elif write == "link-stored":
+            resp = held.put("/api/v1/hunts/their_hunt/alert-destinations/slack-alerts")
+        elif write == "unlink":
+            resp = held.delete("/api/v1/hunts/their_hunt/alert-destinations/slack-alerts")
         else:
             resp = held.post(
                 "/api/v1/alerts/destinations",
@@ -344,7 +352,8 @@ class TestAlertDestinationsCRUD:
         if status == 403:
             assert resp.json()["code"] == "org_not_granted"
             assert "globex" not in resp.json()["detail"]
-            assert "their_hunt" not in resp.json()["detail"]
+            if write not in {"link-stored", "unlink"}:
+                assert "their_hunt" not in resp.json()["detail"]
             assert linked == named
             if write != "link":
                 assert stored.json()["enabled"] is True
@@ -352,6 +361,9 @@ class TestAlertDestinationsCRUD:
                 assert stored.status_code == 404
         elif write == "delete":
             assert stored.status_code == 404
+            assert linked == []
+        elif write == "unlink":
+            assert stored.status_code == 200
             assert linked == []
         else:
             assert linked == ["slack-alerts"]
