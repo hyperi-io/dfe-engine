@@ -1,6 +1,7 @@
 """Tests for FieldMap Pydantic model."""
 
 import pytest
+from pydantic import ValidationError
 
 from dfe_engine.fieldmap.models import FieldMap
 
@@ -130,6 +131,12 @@ class TestFieldMapValidation:
         """The two ends cannot drift: an underscore is refused in both places."""
         with pytest.raises(ValueError, match="use '-' instead of '_'"):
             _make_field_map(source="windows_audit")
+
+    def test_only_a_default_map_renames_rules(self):
+        steps = {"windows": [{"fields": {"Image": "exe"}}]}
+        assert FieldMap(standard="ecs", sigma=steps).is_default
+        with pytest.raises(ValidationError, match="only a standard's default map"):
+            FieldMap(standard="ecs", source="audit", sigma=steps)
 
     def test_standard_required(self):
         with pytest.raises(Exception):

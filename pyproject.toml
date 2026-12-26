@@ -12,7 +12,7 @@ dependencies = [
     # [kafka] supplies genson to scalo.kafka.providers. Without [metrics], /metrics 404s.
     "scalo[api,cli,expression,http,kafka,metrics,secrets-kubernetes]>=2.32.55,<3",
     # Floor: min_bytes_for_wide_part in JSON_TABLE_SETTINGS, so JSON tables keep fresh parts Compact.
-    "dfe-schemas>=0.2.34,<1",
+    "dfe-schemas>=0.2.35,<1",
     "pandas>=3.0.3",
     "numpy>=2.5.4",
     "clickhouse-connect>=1.10.0",
@@ -27,9 +27,8 @@ dependencies = [
     "requests>=2.34.2",
     "urllib3>=2.7.0",
     "Jinja2>=3.1.6",
-    "pysigma>=2.0.2,<3",
-    # LGPL-3.0: the one ClickHouse backend for pySigma.
-    "pysigma-backend-clickhouse>=1.1.1",
+    "pysigma>=2.3.0,<3",
+    "google-re2>=1.1.20261208,<2",
     "tabulate>=0.10.0",
     "dulwich>=1.2.7",
     "bcrypt>=5.0.0",
@@ -67,6 +66,9 @@ dependencies = [
     "certifi>=2026.11.20",
     "anyio>=4.16.0",
     "python-dotenv>=1.2.4",
+    # LGPL: installed unmodified and listed in NOTICE, for the field names they hold.
+    "pysigma-backend-elasticsearch>=2.3.0,<3",
+    "pysigma-backend-splunk>=3.3.0,<4",
 ]
 
 [project.urls]

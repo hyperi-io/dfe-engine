@@ -17,7 +17,7 @@ Usage:
 
 from typing import TYPE_CHECKING
 
-from dfe_engine.fieldmap.models import FieldMap
+from dfe_engine.fieldmap.models import DEFAULT_MAP_NAME, FieldMap
 from dfe_engine.source.models import FieldTarget, SourceView
 
 if TYPE_CHECKING:
@@ -57,6 +57,7 @@ def resolve_registry_mappings(
     source_name: str | None = None,
     *,
     field_map: str | None = None,
+    shipped: bool = True,
 ) -> dict[str, str | FieldTarget]:
     """Resolve the two-tier registry mappings for a standard + source.
 
@@ -68,7 +69,7 @@ def resolve_registry_mappings(
     the source-specific layer INSTEAD of the ``source_name`` convention -
     either ``"{standard}/{name}"`` (the leading segment must match
     *standard*) or a bare ``"{name}"``. The standard's ``_default`` map
-    stays the base either way.
+    stays the base either way, unless ``shipped`` is off and it is the shipped one.
 
     Raises:
         FieldMapError: *field_map* declares a standard other than *standard*.
@@ -92,12 +93,13 @@ def resolve_registry_mappings(
     default_map: FieldMap | None = None
     source_map: FieldMap | None = None
 
-    try:
-        default_map = registry.get_map(standard)
-    except FieldMapNotFoundError:
-        pass
+    if shipped or registry.operator_document(standard) is not None:
+        try:
+            default_map = registry.get_map(standard)
+        except FieldMapNotFoundError:
+            pass
 
-    if override_name:
+    if override_name and override_name != DEFAULT_MAP_NAME:
         try:
             source_map = registry.get_map(standard, override_name)
         except FieldMapNotFoundError:
@@ -111,6 +113,8 @@ def view_mappings(
     standard: str,
     source_name: str,
     registry: FieldMapRegistry | None,
+    *,
+    shipped: bool = True,
 ) -> dict[str, str | FieldTarget]:
     """The mappings a source's view renders from.
 
@@ -118,6 +122,7 @@ def view_mappings(
     win per field. Without a registry only the inline ones apply.
 
     ``standard`` is the view's own, or the deployment's default when it names none.
+    ``shipped`` off leaves out the default map a release ships.
 
     Raises:
         FieldMapError: The view's ``field_map`` pin names another standard.
@@ -125,7 +130,11 @@ def view_mappings(
     mappings: dict[str, str | FieldTarget] = {}
     if registry is not None:
         mappings = resolve_registry_mappings(
-            registry, standard, source_name, field_map=view.field_map
+            registry,
+            standard,
+            source_name,
+            field_map=view.field_map,
+            shipped=shipped,
         )
     mappings.update(view.custom_mappings)
     return mappings

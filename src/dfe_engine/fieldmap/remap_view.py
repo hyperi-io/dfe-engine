@@ -13,8 +13,8 @@ adds). It is named ``{table}_{standard}``.
 
 :func:`build_source_view_ddl` takes the resolved field map and the table's columns.
 A field reads its column when the table has it, else a dotted path inside ``_json``
-when the map gives one (``assumeNotNull(_json).`path```, as text or a declared
-type), else it is left out.
+when the map gives one (``_json.`path```, as text or a declared type), else it is
+left out.
 """
 
 import re
@@ -37,6 +37,9 @@ from dfe_engine.source.type_registry import MAX_COLUMN_TEXT_LENGTH
 # literal here (as in sampling/clickhouse_reader) to avoid a service-layer import
 # from the fieldmap package - keep the two in step if the column is ever renamed.
 JSON_COLUMN = "_json"
+
+# A name with a position, as in process.args[1], which counts from 0.
+LIST_ITEM = re.compile(r"(?P<name>.+)\[(?P<item>\d{1,4})\]")
 
 # Declared types a JSON-derived column reads with ClickHouse's to<T>OrNull, bare or Nullable.
 _NUMERIC = r"U?Int(?:8|16|32|64|128|256)|Float32|Float64"
@@ -164,19 +167,21 @@ def _safe_type(ch_type: str) -> str:
 
 
 def _json_accessor(json_path: str) -> str:
-    """Dynamic-subcolumn accessor for a path inside ``_json``.
+    """Dynamic-subcolumn accessor for a path inside ``_json``, or one item of a list of text.
 
-    Matches the codebase idiom (json_promotion_service.json_subcolumn): the WHOLE
-    dotted path is ONE backtick-quoted identifier - that is how the ``JSON`` column
-    reports a nested path - and ``assumeNotNull`` unwraps a ``Nullable(JSON)`` column
-    (a no-op on a non-nullable one) so subcolumn access type-checks. Rejects a
-    backtick to keep it injection-safe.
+    The WHOLE dotted path is ONE backtick-quoted identifier, as in
+    json_promotion_service.json_subcolumn. Rejects a backtick to keep it injection-safe.
     """
     if "`" in json_path:
         raise RemapViewError(f"illegal json_path (backtick): {json_path!r}")
     if not json_path:
         raise RemapViewError("empty json_path")
-    return f"assumeNotNull({JSON_COLUMN}).{quote_identifier(json_path)}"
+    if item := LIST_ITEM.fullmatch(json_path):
+        items = f"{JSON_COLUMN}.{quote_identifier(item['name'])}"
+        found = f"dynamicElement({items}, 'Array(Nullable(String))')[{int(item['item']) + 1}]"
+        # Dynamic, as every other path is, because a NULL string fails a CAST to String.
+        return f"CAST({found} AS Dynamic)"
+    return f"{JSON_COLUMN}.{quote_identifier(json_path)}"
 
 
 def _json_typed(accessor: str, ch_type: str | None) -> str:
@@ -196,6 +201,30 @@ def _json_typed(accessor: str, ch_type: str | None) -> str:
     if _STRING_TYPE_RE.match(safe):
         return f"CAST({accessor} AS {safe})"
     return f"accurateCastOrNull(toString({accessor}), {quote_literal(safe)})"
+
+
+def json_text(json_path: str) -> str:
+    """SQL for a path inside ``_json`` as text, NULL where the event has none.
+
+    Raises:
+        RemapViewError: The path is empty or holds a backtick.
+    """
+    return _json_typed(_json_accessor(json_path), None)
+
+
+def json_missing(json_path: str) -> str:
+    """SQL for whether the event has nothing at a path inside ``_json``.
+
+    A path that holds an object has no value of its own, only paths below it.
+
+    Raises:
+        RemapViewError: The path is empty or holds a backtick.
+    """
+    text = json_text(json_path)
+    if LIST_ITEM.fullmatch(json_path):
+        return f"({text} IS NULL)"
+    below = f"{JSON_COLUMN}.^{quote_identifier(json_path)}"
+    return f"({text} IS NULL AND ifNull(toString({below}), '{{}}') = '{{}}')"
 
 
 def _column_select_expr(col: RemapColumn) -> str:

@@ -18,6 +18,7 @@ import itertools
 import json
 import re
 import subprocess
+from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -60,6 +61,10 @@ _JUDGE = MatchCompiler()
 
 type Leaf = tuple[Any, bool]
 """One test of a rule, and whether the event should pass it."""
+
+
+type Query = tuple[Sequence[int], str]
+"""The rules a query answers, and SQL giving (rule counted from 1, _rule, _case) a hit."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,9 +131,12 @@ def _regex_text(pattern: str) -> str:
         return NEUTRAL
 
 
-def _text(patterns: Sequence[SigmaString]) -> str:
-    """Return one text that fits every pattern, where their ends agree."""
-    head, middle, tail = "", [], ""
+def _text(patterns: Sequence[SigmaString], inside: Sequence[str] = ()) -> str:
+    """Return one text that fits every pattern, where their ends agree.
+
+    It also holds each text of *inside*, unless a pattern has no room for more.
+    """
+    head, middle, tail = "", list(inside), ""
     for pattern in patterns:
         if not pattern.contains_special():
             return pattern.to_plain_regex()
@@ -155,11 +163,22 @@ def _number(test: SigmaCompareExpression, *, passes: bool) -> int | float:
     return limit - 1 if below == passes else limit + 1
 
 
+def _whole_event(tests: Sequence[Any]) -> str:
+    """Return an event's text holding every keyword."""
+    found = (
+        _regex_text(str(t.regexp)) if isinstance(t, SigmaRegularExpression) else _text([t])
+        for t in tests
+        if isinstance(t, (SigmaRegularExpression, SigmaString))
+    )
+    return " ".join(found) or NEUTRAL
+
+
 def _value(tests: Sequence[Any]) -> Any:
     """Return a value that passes every test, or None to leave the field out."""
     strings = [t for t in tests if isinstance(t, SigmaString)]
     if strings:
-        return _text(strings)
+        found = [_regex_text(str(t.regexp)) for t in tests if isinstance(t, SigmaRegularExpression)]
+        return _text(strings, found)
     test = tests[0]
     if isinstance(test, SigmaNull):
         return None
@@ -192,10 +211,12 @@ def _event(leaves: Iterable[Leaf], *, untested: Any = NEUTRAL) -> dict[str, Any]
             passing[name].append(value)
         elif isinstance(value, SigmaCompareExpression) and untested is not None:
             failing[name] = _number(value, passes=False)
-    event = {
-        name: _value(tests) if tests else failing.get(name, untested)
-        for name, tests in passing.items()
-    }
+    event = {}
+    for name, tests in passing.items():
+        if tests:
+            event[name] = _whole_event(tests) if name == RAW else _value(tests)
+        else:
+            event[name] = failing.get(name, untested)
     for name, tests in passing.items():
         for test in tests:
             if isinstance(test, SigmaFieldReference):
@@ -284,17 +305,26 @@ def _load(judged: Sequence[Sequence[Case]], names: Sequence[str]) -> Iterator[st
     yield f"SELECT {_LOADED}, [toUInt32(count())] FROM events"
 
 
+def one_query_each(conditions: Sequence[str | None]) -> list[Query]:
+    """Return a query a rule from each rule's WHERE condition, None where none compiled."""
+    return [
+        ([r], f"SELECT 1 AS rule, _rule, _case FROM events WHERE _rule = {r} AND ({condition})")
+        for r, condition in enumerate(conditions)
+        if condition is not None
+    ]
+
+
 def score(
     judged: Sequence[Sequence[Case]],
-    conditions: Sequence[str | None],
+    queries: Sequence[Query],
     clickhouse: Sequence[str],
     store: Path,
 ) -> list[Score]:
-    """Run each rule's condition over its own cases and compare with the verdicts.
+    """Run the queries and compare what each rule finds in its own cases with the verdicts.
 
     Args:
         judged: The cases, one list a rule.
-        conditions: The compiled WHERE condition of each rule, None where none compiled.
+        queries: The compiled rules, a rule in at most one. They read the ``events`` view.
         clickhouse: The argv prefix that runs clickhouse-local.
         store: A folder for ClickHouse's files that no other run uses.
 
@@ -308,9 +338,10 @@ def score(
     script = [
         *_load(judged, names),
         *(
-            f"SELECT {r}, groupArray(_case) FROM events WHERE _rule = {r} AND ({condition})"
-            for r, condition in enumerate(conditions)
-            if condition is not None
+            # A number past the end of a ClickHouse array reads 0, which is a rule here.
+            f"SELECT {n}, groupArrayIf((_rule, _case), {list(rules)}[rule] = _rule),"
+            f" countIf(rule NOT BETWEEN 1 AND {len(rules)}) FROM ({sql})"
+            for n, (rules, sql) in enumerate(queries)
         ),
     ]
     done = subprocess.run(
@@ -321,16 +352,18 @@ def score(
         errors="replace",
         check=False,
     )
-    hits = {row[0]: set(row[1]) for row in map(json.loads, done.stdout.splitlines())}
-    if hits.pop(_LOADED, None) != {sum(map(len, judged))}:
+    lines = map(json.loads, done.stdout.splitlines())
+    answers = {n: found for n, found, *unknown in lines if not any(unknown)}
+    if answers.pop(_LOADED, None) != [sum(map(len, judged))]:
         raise RuntimeError(f"clickhouse-local didn't load the events: {done.stderr[:2000]}")
-    return [
-        _compare(rule, hits.get(r), compiled=conditions[r] is not None)
-        for r, rule in enumerate(judged)
-    ]
+    compiled = {r for rules, _ in queries for r in rules}
+    hits: dict[int, Counter[int]] = {r: Counter() for n in answers for r in queries[n][0]}
+    for rule, case in itertools.chain.from_iterable(answers.values()):
+        hits[rule][case] += 1
+    return [_compare(rule, hits.get(r), compiled=r in compiled) for r, rule in enumerate(judged)]
 
 
-def _compare(rule: Sequence[Case], hits: set[int] | None, *, compiled: bool) -> Score:
+def _compare(rule: Sequence[Case], hits: Counter[int] | None, *, compiled: bool) -> Score:
     result = Score(exercised=any(case.matches for case in rule))
     if hits is None:
         result.error = "the query failed" if compiled else "no SQL compiled"
@@ -338,6 +371,6 @@ def _compare(rule: Sequence[Case], hits: set[int] | None, *, compiled: bool) -> 
     for number, case in enumerate(rule):
         if case.matches and number not in hits:
             result.missed.append(case)
-        elif not case.matches and number in hits:
+        elif hits[number] > case.matches:
             result.false.append(case)
     return result

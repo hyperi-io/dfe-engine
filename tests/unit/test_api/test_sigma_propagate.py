@@ -9,7 +9,7 @@
 
 A local-files provider (no network) imports a rule into the real gitcrud
 catalogue. The rule is selected, then POST /sigma/propagate generates a DFE rule
-over the source's {source}_sigma view + a per-source hunt. No live ClickHouse.
+over the source's table + a per-source hunt. No live ClickHouse.
 """
 
 import pytest
@@ -22,6 +22,7 @@ from dfe_engine.hunts.deploy_repo import DeployRepoStore
 from dfe_engine.hunts.hunt_config_registry import HuntConfigRegistry
 from dfe_engine.hunts.rule_registry import RuleRegistry
 from tests.support.held_callers import caller_in_group, define_role
+from tests.support.meta_schemas import write_meta_schema
 from tests.support.results_tables import INSERT_COLUMNS
 
 pytestmark = pytest.mark.usefixtures("customer_orgs")
@@ -46,13 +47,20 @@ def _wire_gitcrud(app, tmp_path):
 
 
 def _add_windows_source(name: str = "windows-audit") -> None:
+    schema = write_meta_schema(schemas_dir=_registries["meta_schema"]._directory, name="windows")
     _registries["source"].save_source(
         {
             "source": name,
             "enabled": True,
             "match": {"field": "tags.collector.type", "value": name},
-            "schema": {"engine": "MergeTree"},
-            "views": [{"standard": "sigma", "taxonomy": "windows"}],
+            "schema": {"meta_schema": schema, "engine": "MergeTree"},
+            "views": [
+                {
+                    "standard": "sigma",
+                    "taxonomy": "windows",
+                    "custom_mappings": {"Image": {"json_path": "Image"}},
+                }
+            ],
         }
     )
 
@@ -133,8 +141,8 @@ def test_propagate_generates_binding_and_hunt(client, app, admin_headers, tmp_pa
 
     # the generated DFE rule targets the sigma view + carries the back-ref
     rule = client.get(f"/api/v1/rules/{_BINDING}", headers=admin_headers).json()
-    assert rule["source_table"] == "windows-audit_sigma"
-    assert "Image ILIKE" in rule["where_clause"]
+    assert rule["source_table"] == "windows-audit"
+    assert "CAST(_json.`Image` AS Nullable(String))) LIKE" in rule["where_clause"]
 
     # the per-source hunt includes the binding
     hunt = client.get("/api/v1/hunts/sigma_hunt_windows-audit", headers=admin_headers).json()

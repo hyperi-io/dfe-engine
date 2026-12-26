@@ -841,4 +841,4 @@ The conversion produces a Rule definition with:
 
 - SQL query generated from the Sigma detection logic
 - Source determined by the Sigma `logsource` -> Source mapping
-- Sigma view used for field name compatibility
+- Each field read from the source's own column or `_json` path
