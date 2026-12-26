@@ -19,7 +19,6 @@ from dfe_engine.sigma.naming import (
     Renames,
     UnknownMappingError,
     UnknownValueError,
-    drop_added_tests,
     log_sources_for,
     renaming_for,
     unmarked,
@@ -207,10 +206,51 @@ def test_a_values_step_leaves_the_rest_alone(steps, detection, kept):
         {"Initiated": {True: "egress"}},
         {"Initiated": {"true": ""}},
     ],
+    ids=["nothing", "no_values", "not_a_table", "a_bool", "no_value"],
 )
 def test_a_values_step_takes_text_for_text_alone(bad):
     with pytest.raises(ValidationError):
         Values(values=bad)
+
+
+REFUSED = {"*": [Values(refused={"Details": ["DWORD"], "User": ["\\", "authori"], "Gone": [""]})]}
+
+
+@pytest.mark.parametrize(
+    "detection",
+    [
+        {"Details": "dword (0x00000001)"},
+        {"Details|contains": ["x", "DWORD"]},
+        {"Details|re": "DWORD.*"},
+        {"User|contains": "AUTHORI"},
+        {"User|endswith": "\\SYSTEM"},
+        {"User|windash|contains": " -authori"},
+        {"Gone": "true"},
+        {"Gone": 3},
+        {"Gone": None},
+    ],
+)
+def test_a_text_the_events_never_hold_is_refused_by_name(detection):
+    rule = _rule("linux", detection, category="any")
+    field = next(iter(detection)).partition("|")[0]
+    with pytest.raises(UnknownValueError, match=f"ours's events don't hold {field}"):
+        rule_condition(rule, renaming_for(REFUSED, "linux", standard="ours"))
+
+
+@pytest.mark.parametrize(
+    "detection",
+    [
+        {"Details": "(Empty)"},
+        {"Details|contains": "powershell"},
+        {"User": "root"},
+        {"User": None},
+        {"Other": "DWORD"},
+    ],
+)
+def test_a_text_the_events_do_hold_is_left_as_written(detection):
+    rule = _rule("linux", detection, category="any")
+    renamed = rule_condition(rule, renaming_for(REFUSED, "linux", standard="ours"))
+    assert renamed == rule_condition(rule)
 
 
 @pytest.mark.parametrize(
@@ -220,9 +260,8 @@ def test_a_values_step_takes_text_for_text_alone(bad):
         (CIM, "registry_delete", "TargetObject", {"registry_key_name"}),
     ],
 )
-def test_the_log_source_tests_a_mapping_adds_can_be_taken_out(products, category, field, named):
+def test_a_renaming_adds_no_log_source_test_of_its_own(products, category, field, named):
     pipeline = renaming_for(products, "windows", standard="ours")
-    drop_added_tests(pipeline)
     rule = _rule("windows", {field: "x"}, category=category, service="sysmon")
     assert _fields(rule_condition(rule, pipeline)) == named
 
@@ -237,14 +276,6 @@ def test_the_log_source_tests_a_mapping_adds_can_be_taken_out(products, category
             {"category": "process_creation"},
             {("Image", True)},
             id="a_field_check_of_a_package",
-        ),
-        pytest.param(
-            ["splunk_windows"],
-            ["source"],
-            {"Image": "x"},
-            {"service": "security"},
-            {("source", True), ("Image", False)},
-            id="a_field_the_package_adds",
         ),
         pytest.param(
             [Renames(prefixes={"Proc": ""})],
@@ -290,7 +321,7 @@ def test_one_pipeline_leaves_nothing_behind_for_the_next_rule():
     for _ in range(2):
         rule = _rule("windows", {"Image": "x"}, service="sysmon")
         pipeline = renaming_for(STANDARD, "windows", standard="ours")
-        assert _fields(rule_condition(rule, pipeline)) == {"process.executable", "winlog.channel"}
+        assert _fields(rule_condition(rule, pipeline)) == {"process.executable"}
 
 
 @pytest.mark.parametrize(

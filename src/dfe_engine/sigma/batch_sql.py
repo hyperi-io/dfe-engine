@@ -235,7 +235,7 @@ def write_batches(
     for key, condition in conditions.items():
         if isinstance(condition, Constant):
             done.refused[key] = f"it matches {'every' if condition.value else 'no'} event"
-        elif bad := next(filter(None, map(_fault, _tests(condition))), None):
+        elif bad := next(filter(None, (_fault(t, columns) for t in _tests(condition))), None):
             done.refused[key] = bad
 
     def write(keys: tuple[str, ...]) -> bool:
@@ -285,8 +285,13 @@ def _tests(node: Node) -> Iterator[Test]:
             yield node
 
 
-def _fault(test: Test) -> str | None:
-    """Return why ClickHouse would fail on *test*, taking the whole batch with it."""
+def _fault(test: Test, columns: Columns) -> str | None:
+    """Return why *test* can't go in a query, which would fail the whole batch with it."""
+    for name in (test.field, test.other) if isinstance(test, SameAs) else (test.field,):
+        try:
+            columns[name]
+        except KeyError:
+            return f"no column holds {name or 'the text of a whole event'}"
     if isinstance(test, Regex):
         try:
             re2.compile(test.pattern, _QUIET)

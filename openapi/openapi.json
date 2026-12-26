@@ -62189,18 +62189,29 @@
               "$ref": "#/components/schemas/_Name"
             },
             "type": "object",
-            "minProperties": 1,
             "title": "Values",
             "description": "Sigma field -> the value a rule writes -> the events' value"
+          },
+          "refused": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "minItems": 1
+            },
+            "propertyNames": {
+              "$ref": "#/components/schemas/_Name"
+            },
+            "type": "object",
+            "title": "Refused",
+            "description": "Sigma field -> texts its values never hold. An empty text is every value"
           }
         },
         "additionalProperties": false,
         "type": "object",
-        "required": [
-          "values"
-        ],
         "title": "Values",
-        "description": "The values a Sigma rule writes and the ones the standard's events hold instead.\n\nA rule testing a field listed here for any other value is rejected. Values are\nlooked up whatever their case, and before any field is renamed."
+        "description": "Where the standard's events hold other values than a Sigma rule writes.\n\nA rule is rejected when it tests a field of ``values`` for a value not listed, or a\nfield of ``refused`` for a value holding one of its texts. Both ignore case, and\napply before any field is renamed."
       },
       "ValuesResponse": {
         "properties": {

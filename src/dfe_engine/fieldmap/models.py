@@ -55,10 +55,11 @@ class Renames(BaseModel):
 
 
 class Values(BaseModel):
-    """The values a Sigma rule writes and the ones the standard's events hold instead.
+    """Where the standard's events hold other values than a Sigma rule writes.
 
-    A rule testing a field listed here for any other value is rejected. Values are
-    looked up whatever their case, and before any field is renamed.
+    A rule is rejected when it tests a field of ``values`` for a value not listed, or a
+    field of ``refused`` for a value holding one of its texts. Both ignore case, and
+    apply before any field is renamed.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -66,8 +67,19 @@ class Values(BaseModel):
     category: str | None = Field(default=None, description="Only rules of this Sigma category")
     service: str | None = Field(default=None, description="Only rules of this Sigma service")
     values: Mapping[_Name, Annotated[Mapping[_Name, _Name], Field(min_length=1)]] = Field(
-        ..., min_length=1, description="Sigma field -> the value a rule writes -> the events' value"
+        default_factory=dict,
+        description="Sigma field -> the value a rule writes -> the events' value",
     )
+    refused: Mapping[_Name, Annotated[tuple[str, ...], Field(min_length=1)]] = Field(
+        default_factory=dict,
+        description="Sigma field -> texts its values never hold. An empty text is every value",
+    )
+
+    @model_validator(mode="after")
+    def _says_something(self) -> Self:
+        if not self.values and not self.refused:
+            raise ValueError("a step needs values or refused")
+        return self
 
 
 class LogSources(BaseModel):

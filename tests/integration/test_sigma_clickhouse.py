@@ -240,6 +240,54 @@ def test_a_linux_rule_reads_the_direction_an_event_holds(ch_client, dfe_db, stan
     assert {row[0] for row in result.result_rows} == {"to_callback_port"}, where
 
 
+def _signed(code: str, trusted: bool) -> dict:
+    """A driver or image load as the Windows parser writes it."""
+    event: dict = {"winlog": {"channel": SYSMON}, "event": {"code": code}}
+    event["file"] = {"code_signature": {"trusted": trusted}}
+    if code == "7":
+        event["dll"] = {"code_signature": {"trusted": trusted}}
+    return event
+
+
+SIGNED_ROWS = {
+    f"{kind}_{'signed' if trusted else 'unsigned'}": _signed(code, trusted)
+    for kind, code in (("driver", "6"), ("image", "7"))
+    for trusted in (True, False)
+}
+
+
+@pytest.mark.parametrize(
+    ("category", "signed", "found"),
+    [
+        ("image_load", "false", "image_unsigned"),
+        ("image_load", True, "image_signed"),
+        ("driver_load", "false", "driver_unsigned"),
+        ("driver_load", "true", "driver_signed"),
+    ],
+)
+def test_a_signed_rule_reads_the_flag_the_windows_parser_writes(
+    ch_client, dfe_db, category, signed, found
+):
+    for case, event in SIGNED_ROWS.items():
+        ch_client.insert(
+            f"{dfe_db}.main", [[case, json.dumps(event)]], column_names=["_org_id", "_json"]
+        )
+    names = FieldMapRegistry("").get_map("ecs")
+    fields = RuleFields(
+        {"_json": "JSON"}, standard="ecs", steps=names.sigma, mapped=names.mappings, own={}
+    )
+    rule = {
+        "title": "t",
+        "logsource": {"product": "windows", "category": category},
+        "detection": {"selection": {"Signed": signed}, "condition": "selection"},
+    }
+    where = convert_detection_to_where(rule, fields).where
+
+    result = ch_client.query(f"SELECT _org_id FROM `{dfe_db}`.main WHERE ({where})")
+
+    assert {row[0] for row in result.result_rows} == {found}, where
+
+
 def test_a_plain_value_matches_whatever_its_case(ch_client, dfe_db):
     """OriginalFileName is a plain value in certutil_decode.yml, so 'certutil.exe' must match."""
     row = {"Image": r"C:\temp\r.exe", "OriginalFileName": "certutil.exe", "CommandLine": DECODE}

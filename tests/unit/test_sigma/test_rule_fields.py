@@ -21,7 +21,7 @@ from dfe_engine.fieldmap.models import LogSources, Renames
 from dfe_engine.fieldmap.registry import FieldMapRegistry, known_standards
 from dfe_engine.sigma.condition import AllOf, AnyOf, Constant, Number, Text, Truth
 from dfe_engine.sigma.log_source import UnboundLogSourceError, log_source_test
-from dfe_engine.sigma.naming import UnknownMappingError
+from dfe_engine.sigma.naming import UnknownMappingError, UnknownValueError
 from dfe_engine.sigma.propagation import (
     Converted,
     NoReadableFieldError,
@@ -185,6 +185,16 @@ def test_a_value_is_translated_only_where_the_standards_field_is_read(standard, 
     fields = _fields(table, standard, own=own)
     source = {"product": "linux", "category": "network_connection"}
     assert read in _where(fields, {"Initiated": "true"}, **source).condition
+
+
+def test_a_field_the_source_maps_itself_is_not_refused():
+    table = JSON | dict.fromkeys(("Details", "winlog_channel", "event_code"), "String")
+    fields = _fields(table, own={"Details": "Details"})
+    source = {"product": "windows", "category": "registry_set"}
+    written = "DWORD (0x00000001)"
+    assert "`Details`" in _where(fields, {"Details": written}, **source).condition
+    with pytest.raises(UnknownValueError, match="Details"):
+        _where(_fields(JSON), {"Details": written}, **source)
 
 
 @pytest.mark.parametrize("name", ["x", "y"])

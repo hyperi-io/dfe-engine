@@ -32,7 +32,6 @@ import functools
 from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 
 from sigma.conditions import ConditionAND
-from sigma.correlations import SigmaCorrelationRule
 from sigma.plugins import InstalledSigmaPlugins
 from sigma.processing.conditions import LogsourceCondition, RuleProcessingCondition
 from sigma.processing.pipeline import ProcessingItem, ProcessingPipeline
@@ -46,10 +45,11 @@ from sigma.processing.transformations.base import (
     FieldMappingTransformationBase,
     PreprocessingTransformation,
 )
-from sigma.rule import SigmaDetection, SigmaDetectionItem, SigmaLogSource, SigmaRule
+from sigma.rule import SigmaDetection, SigmaDetectionItem, SigmaLogSource
 from sigma.types import (
     SigmaBool,
     SigmaExists,
+    SigmaExpansion,
     SigmaFieldReference,
     SigmaNull,
     SigmaNumber,
@@ -70,7 +70,7 @@ class UnknownMappingError(ValueError):
 
 
 class UnknownValueError(ValueError):
-    """A rule tests a value the standard has no word of its own for."""
+    """A rule tests a value the standard's events don't hold."""
 
 
 type Steps = Sequence[str | Renames | Values | LogSources]
@@ -91,33 +91,49 @@ def _named(name: str, standard: str) -> ProcessingPipeline:
     return copy.deepcopy(found) if isinstance(found, ProcessingPipeline) else found()
 
 
+def _scoped(
+    step: Renames | Values, product: str | None, applied: Iterable[PreprocessingTransformation]
+) -> ProcessingPipeline:
+    """Apply transformations to the rules of one step's log source."""
+    source: list[RuleProcessingCondition] = []
+    if product or step.category or step.service:
+        source.append(LogsourceCondition(step.category, product, step.service))
+    return ProcessingPipeline(
+        items=[ProcessingItem(each, rule_conditions=source) for each in applied]
+    )
+
+
 def _renaming(step: Renames, product: str | None) -> ProcessingPipeline:
     names: dict[str | None, str | list[str]] = {
         k: v if isinstance(v, str) else list(v) for k, v in step.fields.items()
     }
     prefixes: dict[str | None, str | list[str]] = dict(step.prefixes)
-    source: list[RuleProcessingCondition] = []
-    if product or step.category or step.service:
-        source.append(LogsourceCondition(step.category, product, step.service))
     renames = [FieldMappingTransformation(names), FieldPrefixMappingTransformation(prefixes)]
-    return ProcessingPipeline(
-        items=[
-            ProcessingItem(rename, rule_conditions=source) for rename in renames if rename.mapping
-        ]
-    )
+    return _scoped(step, product, [rename for rename in renames if rename.mapping])
 
 
 @dataclasses.dataclass
 class _StandardValues(DetectionItemTransformation):
-    """Write a rule's values as the standard's events hold them."""
+    """Write a rule's values as the standard's events hold them, or refuse them."""
 
     values: Mapping[str, Mapping[str, str]]
+    refused: Mapping[str, Sequence[str]]
     standard: str
     as_written: Container[str]
 
     def apply_detection_item(self, detection_item: SigmaDetectionItem) -> None:
         field = detection_item.field
-        if field is None or field not in self.values or field in self.as_written:
+        if field is None or field in self.as_written:
+            return
+        for value in detection_item.value:
+            parts = value.values if isinstance(value, SigmaExpansion) else [value]
+            written = " ".join(
+                "null" if isinstance(part, SigmaNull) else str(getattr(part, "regexp", part))
+                for part in parts
+            )
+            if any(t.casefold() in written.casefold() for t in self.refused.get(field, ())):
+                raise UnknownValueError(f"{self.standard}'s events don't hold {field} {written!r}")
+        if field not in self.values:
             return
         held = {written.lower(): value for written, value in self.values[field].items()}
         detection_item.value = [self._said(field, held, value) for value in detection_item.value]
@@ -141,16 +157,6 @@ class _StandardValues(DetectionItemTransformation):
                 f"only for {', '.join(sorted(held))}"
             )
         return SigmaString.from_str(held[written.lower()])
-
-
-def _values(
-    step: Values, product: str | None, standard: str, as_written: Container[str]
-) -> ProcessingPipeline:
-    source: list[RuleProcessingCondition] = []
-    if product or step.category or step.service:
-        source.append(LogsourceCondition(step.category, product, step.service))
-    said = _StandardValues(step.values, standard, as_written)
-    return ProcessingPipeline(items=[ProcessingItem(said, rule_conditions=source)])
 
 
 def marked(name: str) -> str:
@@ -189,11 +195,10 @@ def _tests_absence(value: SigmaType) -> bool:
     return isinstance(value, SigmaNull) or (isinstance(value, SigmaExists) and not value.exists)
 
 
-def _rename_under_names(item: ProcessingItem, spread: list[SigmaDetection]) -> None:
-    """Keep what a rename to several names says, which is one field under each of them.
+def _rename_under_names(item: ProcessingItem) -> None:
+    """Join a test for absence with AND where a rename gives a field several names.
 
-    A test for absence passes only where every name lacks the field, so those are joined
-    with AND and not with OR. Every set of names is added to *spread*.
+    pySigma joins the names with OR, and a field is absent only where every name is.
     """
     rename = item.transformation
     if not isinstance(rename, FieldMappingTransformationBase):
@@ -204,10 +209,8 @@ def _rename_under_names(item: ProcessingItem, spread: list[SigmaDetection]) -> N
         detection_item: SigmaDetectionItem, linking: type[ConditionAND] | None = None
     ) -> SigmaDetection | SigmaDetectionItem | None:
         done = rename_item(detection_item)
-        if isinstance(done, SigmaDetection):
-            if linking:
-                done = SigmaDetection(done.detection_items, item_linking=linking)
-            spread.append(done)
+        if linking and isinstance(done, SigmaDetection):
+            return SigmaDetection(done.detection_items, item_linking=linking)
         return done
 
     def apply_detection_item(
@@ -233,22 +236,11 @@ def _rename_under_names(item: ProcessingItem, spread: list[SigmaDetection]) -> N
     rename.apply_detection_item = apply_detection_item
 
 
-@dataclasses.dataclass
-class _HeldNames(PreprocessingTransformation):
-    """Test a field with several names under those the source has, where it has any."""
-
-    spread: list[SigmaDetection]
-    fields: Container[str]
-
-    def apply(self, rule: SigmaRule | SigmaCorrelationRule) -> None:
-        for detection in self.spread:
-            if held := [part for part in detection.detection_items if self._holds(part)]:
-                detection.detection_items = held
-
-    def _holds(self, part: SigmaDetection | SigmaDetectionItem) -> bool:
-        if isinstance(part, SigmaDetection):
-            return any(map(self._holds, part.detection_items))
-        return part.field is not None and part.field in self.fields
+def _held(names: str | list[str], fields: Container[str]) -> str | list[str]:
+    """Keep those of a field's several names the source has, or them all where it has none."""
+    if isinstance(names, str):
+        return names
+    return [name for name in names if name in fields] or names
 
 
 def lower_logsource(logsource: SigmaLogSource) -> SigmaLogSource:
@@ -302,24 +294,29 @@ def renaming_for(
     first = len(whole.items)
     for step in steps:
         if isinstance(step, Values):
-            whole += _values(step, listed, standard, as_written)
+            said = _StandardValues(step.values, step.refused, standard, as_written)
+            whole += _scoped(step, listed, [said])
     for step in steps:
         if isinstance(step, Renames):
             whole += _renaming(step, listed)
         elif isinstance(step, str):
             whole += _named(step, standard)
-    spread: list[SigmaDetection] = []
+    # A log source entry says what a mapping's added condition would.
+    whole.items = [
+        item
+        for item in whole.items
+        if not isinstance(item.transformation, AddConditionTransformation)
+    ]
     for number, item in enumerate(whole.items):
         if not isinstance(item, ProcessingItem):
             continue
-        _rename_under_names(item, spread)
-        if not held or number < first:
-            continue
-        _spare_own(item)
-        if isinstance(added := item.transformation, AddConditionTransformation):
-            added.conditions = {held.get(k, k): v for k, v in added.conditions.items()}
-    if fields is not None:
-        whole += ProcessingPipeline(items=[ProcessingItem(_HeldNames(spread, fields))])
+        if fields is not None and isinstance(
+            rename := item.transformation, FieldMappingTransformation
+        ):
+            rename.mapping = {name: _held(to, fields) for name, to in rename.mapping.items()}
+        _rename_under_names(item)
+        if held and number >= first:
+            _spare_own(item)
     return whole
 
 
@@ -335,12 +332,3 @@ def log_sources_for(products: Mapping[str, Steps], product: str | None) -> list[
     """Return the log source entries a standard holds for one product's rules."""
     steps = _steps_for(products, product)[1] or ()
     return [entry for step in steps if isinstance(step, LogSources) for entry in step.log_sources]
-
-
-def drop_added_tests(pipeline: ProcessingPipeline) -> None:
-    """Take out the log source tests a pipeline adds, which a log source entry replaces."""
-    pipeline.items = [
-        item
-        for item in pipeline.items
-        if not isinstance(item.transformation, AddConditionTransformation)
-    ]

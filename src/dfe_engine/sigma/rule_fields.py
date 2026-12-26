@@ -29,7 +29,6 @@ from dfe_engine.sigma.condition import Node
 from dfe_engine.sigma.log_source import log_source_test
 from dfe_engine.sigma.naming import (
     Steps,
-    drop_added_tests,
     log_sources_for,
     marked,
     renaming_for,
@@ -106,7 +105,7 @@ class RuleFields:
         Raises:
             UnknownMappingError: The standard doesn't cover the product.
         """
-        renaming = renaming_for(
+        return renaming_for(
             self._steps,
             logsource.product,
             standard=self._standard,
@@ -115,9 +114,6 @@ class RuleFields:
             # A standard's field the source lacks is read under the rule's own name.
             as_written={name for name, target in self._mapped.items() if not self._at(target)},
         )
-        if logsource.category or logsource.service:
-            drop_added_tests(renaming)
-        return renaming
 
     def log_source(self, logsource: SigmaLogSource) -> Node:
         """Return the test of which events *logsource* means on this source.
