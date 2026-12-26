@@ -241,8 +241,8 @@ def test_an_auditd_argument_is_read_from_the_record_or_its_list(ch_client, dfe_d
     ("test", "found"),
     [
         ({"parent|exists": True}, {"object", "text", "list"}),
-        ({"parent|exists": False}, {"absent"}),
-        ({"parent": None}, {"absent"}),
+        ({"parent|exists": False}, {"absent", "no_event"}),
+        ({"parent": None}, {"absent", "no_event"}),
     ],
 )
 def test_an_object_in_the_event_counts_as_there(ch_client, dfe_db, test, found, batched):
@@ -252,6 +252,7 @@ def test_an_object_in_the_event_counts_as_there(ch_client, dfe_db, test, found, 
         "list": {"parent": ["a"]},
         "absent": {"child": 1},
     }
+    ch_client.insert(f"{dfe_db}.main", [["no_event"]], column_names=["_org_id"])
     for case, event in events.items():
         ch_client.insert(
             f"{dfe_db}.main", [[case, json.dumps(event)]], column_names=["_org_id", "_json"]

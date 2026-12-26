@@ -209,7 +209,7 @@ flowchart LR
 
 *Figure 2. L4 Detail -- One source definition, compiled.* Up: [L3 Components -- API server](api-server.md).
 
-The `<table>_sigma` view projects the source's columns under Sigma field names for detection. Routing that disagrees with the sources is reported as drift and re-synced.
+The `<table>_sigma` view projects the source's columns under Sigma field names, for people who query by them. Hunts read the table. Routing that disagrees with the sources is reported as drift and re-synced.
 
 ## Interfaces
 

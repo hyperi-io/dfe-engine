@@ -4,6 +4,7 @@ import pytest
 
 from dfe_engine.fieldmap.models import FieldMap
 from dfe_engine.fieldmap.registry import (
+    FieldMapFileError,
     FieldMapNotFoundError,
     FieldMapReadOnlyError,
     FieldMapRegistry,
@@ -259,6 +260,22 @@ class TestShippedMaps:
         own = {"windows": [{"fields": {"Image": "exe"}}]}
         shipped.save_map({"standard": "ecs", "sigma": own})
         assert list(shipped.rule_steps("ecs")) == ["windows"]
+
+    def test_a_shipped_file_that_cant_be_read_is_named(self, tmp_path):
+        (tmp_path / "shipped" / "acme").mkdir(parents=True)
+        (tmp_path / "shipped" / "acme" / "_default.yaml").write_text(
+            "standard: acme\nsigma: {windows: 1}\n", encoding="utf-8"
+        )
+        registry = FieldMapRegistry(
+            tmp_path / "own",
+            refresh_interval=0,
+            writable=True,
+            shipped_directory=tmp_path / "shipped",
+        )
+        registry.save_map(_make_field_map(standard="acme", mappings={"who": "user_name"}))
+
+        with pytest.raises(FieldMapFileError, match=r"acme/_default\.yaml, key sigma\.windows"):
+            registry.rule_steps("acme")
 
     def test_deleting_the_operators_file_brings_the_shipped_one_back(self, shipped):
         shipped.save_map(_make_field_map(mappings={"Custom": "custom_col"}))

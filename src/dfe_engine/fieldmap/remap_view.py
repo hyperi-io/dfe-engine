@@ -224,7 +224,7 @@ def json_missing(json_path: str) -> str:
     if LIST_ITEM.fullmatch(json_path):
         return f"({text} IS NULL)"
     below = f"{JSON_COLUMN}.^{quote_identifier(json_path)}"
-    return f"({text} IS NULL AND toString({below}) = '{{}}')"
+    return f"({text} IS NULL AND ifNull(toString({below}), '{{}}') = '{{}}')"
 
 
 def _column_select_expr(col: RemapColumn) -> str:
