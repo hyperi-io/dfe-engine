@@ -1327,7 +1327,8 @@ class FieldTarget(BaseModel):
     column: str | None = Field(default=None, description="A column on the source's table")
     json_path: str | None = Field(
         default=None,
-        description="A dotted path inside _json (e.g. 'EventID', 'process.command_line')",
+        description="A dotted path inside _json (e.g. 'EventID', 'process.command_line'), or one "
+        "item of a list of text, counted from 0 ('process.args[1]')",
     )
     type: str | None = Field(
         default=None,

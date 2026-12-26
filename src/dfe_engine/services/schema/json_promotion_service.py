@@ -302,16 +302,16 @@ def list_promoted_json_fields(
 
 
 def json_subcolumn(path: str) -> str:
-    """SQL accessor for a discovered JSON path, e.g. ``assumeNotNull(_json).`user.email```.
+    """SQL accessor for a discovered JSON path, e.g. ``_json.`user.email```.
 
     The whole dotted path is one backtick-quoted identifier (that is how
-    JSONDynamicPathsWithTypes reports nested paths). ``assumeNotNull`` unwraps the
-    ``Nullable(JSON)`` column (a no-op on a non-nullable column) so subcolumn
-    access type-checks. Rejects backticks to keep the identifier injection-safe.
+    JSONDynamicPathsWithTypes reports nested paths). Any function around ``_json``
+    makes ClickHouse read the whole column, so the path is read directly. Rejects
+    backticks to keep the identifier injection-safe.
     """
     if "`" in path:
         raise JsonPromotionError(f"Illegal JSON path: {path!r}")
-    return f"assumeNotNull({JSON_COLUMN}).{quote_identifier(path)}"
+    return f"{JSON_COLUMN}.{quote_identifier(path)}"
 
 
 def _match_accessor(match_field: str) -> tuple[str, bool]:

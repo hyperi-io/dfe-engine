@@ -23,7 +23,7 @@ from collections.abc import Mapping
 from sigma.processing.pipeline import ProcessingPipeline
 
 from dfe_engine.clickhouse.quoting import quote_identifier
-from dfe_engine.fieldmap.remap_view import JSON_COLUMN, json_text
+from dfe_engine.fieldmap.remap_view import JSON_COLUMN, LIST_ITEM, json_text
 from dfe_engine.sigma.naming import Steps, leave_out_unreadable, renaming_for, unmarked
 from dfe_engine.sigma.plain_sql import Column
 from dfe_engine.source.models import FieldTarget
@@ -51,6 +51,13 @@ def text_column(name: str, ch_type: str) -> Column:
         return Column(printed.format(column))
     text = column if printed == "{0}" else f"arrayMap(v -> {printed.format('v')}, {column})"
     return Column(text, many=True)
+
+
+def _item(column: Column, position: int) -> Column | None:
+    """How a condition reads one item of a list column, or None where it isn't a list."""
+    if not column.many:
+        return None
+    return Column(f"arrayElementOrNull({column.text}, {position + 1})")
 
 
 class RuleFields:
@@ -106,9 +113,12 @@ class RuleFields:
             return self._at(self._own[sigma_name])
         if name in self._mapped and (found := self._at(self._mapped[name])):
             return found
-        for column in (name, name.replace(".", "_")):
+        item = LIST_ITEM.fullmatch(name)
+        plain = item["name"] if item else name
+        for column in (plain, plain.replace(".", "_")):
             if column in self._table:
-                return text_column(column, self._table[column])
+                found = text_column(column, self._table[column])
+                return found if item is None else _item(found, int(item["item"]))
         return self._inside(name)
 
     def _at(self, target: str | FieldTarget) -> Column | None:

@@ -90,6 +90,24 @@ def test_a_field_is_read_from_the_first_place_that_has_it(product, table, mapped
     assert missing == []
 
 
+@pytest.mark.parametrize(
+    ("table", "read"),
+    [
+        (JSON, "dynamicElement(_json.`process.args`, 'Array(Nullable(String))')[2]"),
+        ({"process_args": "Array(String)"} | JSON, "arrayElementOrNull(`process_args`, 2)"),
+        (
+            {"process_args": "Array(LowCardinality(String))"},
+            "arrayElementOrNull(`process_args`, 2)",
+        ),
+        ({"process_args": "String"}, None),
+    ],
+)
+def test_one_item_of_a_list_is_read_by_its_position(table, read):
+    fields = _fields(table | {"known": "String"}, "sigma")
+    where, missing = _where(fields, [{"process.args[1]": "x"}, {"known": "y"}], product="linux")
+    assert (read in where) if read else missing[0] == "process.args[1]"
+
+
 def test_a_field_on_neither_the_table_nor_json_is_named():
     table = {"process_command_line": "String"}
     detection = [{"CommandLine": "x"}, {"CurrentDirectory": "y"}, {"User": "z"}]
@@ -128,6 +146,7 @@ def test_the_channel_a_rule_names_is_tested_only_where_the_source_has_it():
         ("linux", "auditd", "type", "auditd.log.record_type"),
         ("linux", "auditd", "exe", "process.executable"),
         ("linux", "auditd", "a1", "auditd.log.a1"),
+        ("linux", "auditd", "SYSCALL", "auditd.log.SYSCALL"),
         ("windows", None, "TargetFilename", "file.path"),
         ("kubernetes", "audit", "verb", "kubernetes.audit.verb"),
     ],

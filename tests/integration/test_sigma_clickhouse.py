@@ -16,6 +16,7 @@ Rule License 1.1.
 """
 
 import json
+import re
 import time
 import uuid
 from datetime import UTC, datetime
@@ -198,6 +199,49 @@ def test_a_plain_value_matches_whatever_its_case(ch_client, dfe_db):
     )
 
     assert result.result_rows == [("lowercase_name",)]
+
+
+AUDITD_ROWS = {
+    # The transform moves an EXECVE record's arguments into process.args.
+    "execve": {"auditd": {"log": {"record_type": "EXECVE"}}, "process": {"args": ["chmod", "+x"]}},
+    "syscall": {"auditd": {"log": {"record_type": "SYSCALL", "a0": "chmod", "a1": "+x"}}},
+    "other_order": {"process": {"args": ["+x", "chmod"]}},
+    "one_argument": {"process": {"args": ["chmod"]}},
+    "not_a_list": {"process": {"args": "chmod +x"}},
+    "mixed_list": {"process": {"args": ["chmod", 1]}},
+}
+
+
+def test_an_auditd_argument_is_read_from_the_record_or_its_list(ch_client, dfe_db):
+    for case, event in AUDITD_ROWS.items():
+        ch_client.insert(
+            f"{dfe_db}.main", [[case, json.dumps(event)]], column_names=["_org_id", "_json"]
+        )
+    names = FieldMapRegistry("").get_map("ecs")
+    fields = RuleFields(
+        {"_json": "JSON"}, standard="ecs", steps=names.sigma, mapped=names.mappings, own={}
+    )
+    rule = {
+        "title": "t",
+        "logsource": {"product": "linux", "service": "auditd"},
+        "detection": {"selection": {"a0": "chmod", "a1": "+x"}, "condition": "selection"},
+    }
+    where, missing = convert_detection_to_where(rule, fields)
+
+    result = ch_client.query(f"SELECT _org_id FROM `{dfe_db}`.main WHERE ({where})")
+
+    assert ({row[0] for row in result.result_rows}, missing) == ({"execve", "syscall"}, [])
+
+
+def test_a_rule_reads_only_its_own_paths_of_the_event(ch_client, dfe_db):
+    plan = ch_client.query(
+        f"EXPLAIN header = 1 SELECT count() FROM `{dfe_db}`.main "
+        f"WHERE ({_where_for('certutil_decode.yml')})"
+    )
+    text = "\n".join(row[0] for row in plan.result_rows)
+
+    assert "_json.CommandLine" in text
+    assert not re.search(r"\b_json (JSON|Nullable\(JSON)", text), text
 
 
 @pytest.mark.parametrize(

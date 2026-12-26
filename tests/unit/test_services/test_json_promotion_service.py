@@ -222,10 +222,10 @@ class TestQualifiedTable:
 
 class TestJsonSubcolumn:
     def test_a_plain_path_is_one_quoted_identifier(self):
-        assert json_subcolumn("user.email") == "assumeNotNull(_json).`user.email`"
+        assert json_subcolumn("user.email") == "_json.`user.email`"
 
     def test_a_trailing_backslash_cannot_escape_the_closing_backtick(self):
-        assert json_subcolumn("a\\") == "assumeNotNull(_json).`a\\\\`"
+        assert json_subcolumn("a\\") == "_json.`a\\\\`"
 
     def test_a_backtick_is_refused(self):
         with pytest.raises(JsonPromotionError, match="Illegal JSON path"):
@@ -663,7 +663,7 @@ class TestDiscoverPaths:
         sql, params = client.calls[0]
         assert "FROM `dfe`.`main`" in sql
         assert (
-            "WHERE toString(assumeNotNull(_json).`tags.collector.type`) = {match_value:String}"
+            "WHERE toString(_json.`tags.collector.type`) = {match_value:String}"
             in sql
         )
         assert params == {"match_value": "syslog"}
@@ -697,7 +697,7 @@ class TestDiscoverPaths:
         )
         sql, params = client.calls[0]
         assert (
-            "WHERE toString(assumeNotNull(_json).`tags.collector.type`) = {match_value:String}"
+            "WHERE toString(_json.`tags.collector.type`) = {match_value:String}"
             in sql
         )
         assert params == {"match_value": "syslog"}
@@ -730,7 +730,7 @@ class TestDiscoverPaths:
             match_value="beats",
         )
         sql, _ = client.calls[0]
-        assert "WHERE toString(assumeNotNull(_json).`ingest_type`) = {match_value:String}" in sql
+        assert "WHERE toString(_json.`ingest_type`) = {match_value:String}" in sql
 
     def test_one_nested_match_field_works_for_routing_and_for_discovery(self):
         # The same string through both readers: the receiver rule the routing
@@ -758,7 +758,7 @@ class TestDiscoverPaths:
             match_value=rule.value,
         )
         sql, _ = client.calls[0]
-        assert "assumeNotNull(_json).`tags.collector.type`" in sql
+        assert "_json.`tags.collector.type`" in sql
 
     def test_paths_filter_adds_having(self):
         client = _RecordingClient(discover_rows=[("a", "String")])
@@ -780,7 +780,7 @@ class TestDiscoverPaths:
         )
         sample_sql, sample_params = client.calls[1]
         assert "ORDER BY rand()" in sample_sql
-        assert "AND toString(assumeNotNull(_json).`f`) = {match_value:String}" in sample_sql
+        assert "AND toString(_json.`f`) = {match_value:String}" in sample_sql
         assert sample_params == {"n": 2, "match_value": "v"}
         assert result[0].samples == ["x", "y"]
 
@@ -797,7 +797,7 @@ class TestDiscoverPaths:
         )
         stats_sql, stats_params = client.calls[1]
         assert "uniqHLL12" in stats_sql
-        assert "WHERE toString(assumeNotNull(_json).`f`) = {match_value:String}" in stats_sql
+        assert "WHERE toString(_json.`f`) = {match_value:String}" in stats_sql
         assert stats_params == {"match_value": "v"}
         assert result[0].coverage_pct == 42.5
         assert result[0].distinct_count == 7
@@ -858,7 +858,7 @@ class TestSampleRows:
         sql, params = client.calls[0]
         assert "FROM `dfe`.`main`" in sql
         assert (
-            "WHERE toString(assumeNotNull(_json).`tags.collector.type`) = {match_value:String}"
+            "WHERE toString(_json.`tags.collector.type`) = {match_value:String}"
             in sql
         )
         assert params == {"limit": 10, "match_value": "syslog"}
@@ -874,8 +874,8 @@ class TestSampleRows:
             limit=3,
         )
         sql, params = client.calls[0]
-        assert "isNotNull(assumeNotNull(_json).`tags.type`)" in sql
-        assert "notEmpty(toString(assumeNotNull(_json).`tags.type`))" in sql
+        assert "isNotNull(_json.`tags.type`)" in sql
+        assert "notEmpty(toString(_json.`tags.type`))" in sql
         assert params == {"limit": 3}
 
     def test_includes_match_operator(self):
@@ -891,7 +891,7 @@ class TestSampleRows:
         )
         sql, params = client.calls[0]
         # Case-sensitive, as the receiver's contains is.
-        assert "position(toString(assumeNotNull(_json).`message`), {match_value:String}) > 0" in sql
+        assert "position(toString(_json.`message`), {match_value:String}) > 0" in sql
         assert "positionCaseInsensitive" not in sql
         assert params == {"limit": 5, "match_value": "error"}
 

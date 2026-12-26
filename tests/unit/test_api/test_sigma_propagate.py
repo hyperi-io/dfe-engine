@@ -140,7 +140,7 @@ def test_propagate_generates_binding_and_hunt(client, app, admin_headers, tmp_pa
     # the generated DFE rule targets the sigma view + carries the back-ref
     rule = client.get(f"/api/v1/rules/{_BINDING}", headers=admin_headers).json()
     assert rule["source_table"] == "windows-audit"
-    assert "(_json).`Image` AS Nullable(String))) LIKE" in rule["where_clause"]
+    assert "CAST(_json.`Image` AS Nullable(String))) LIKE" in rule["where_clause"]
 
     # the per-source hunt includes the binding
     hunt = client.get("/api/v1/hunts/sigma_hunt_windows-audit", headers=admin_headers).json()

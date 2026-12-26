@@ -354,7 +354,7 @@ class TestDiscoverJsonPaths:
         sql, params = ch.calls[0]
         assert f"FROM `{db}`.`{landing}`" in sql
         assert (
-            "WHERE toString(assumeNotNull(_json).`tags.collector.type`) = {match_value:String}"
+            "WHERE toString(_json.`tags.collector.type`) = {match_value:String}"
             in sql
         )
         assert params["match_value"] == NOMETA_SOURCE
@@ -476,7 +476,7 @@ class TestSampleRows:
         sql, params = ch.calls[0]
         assert f"FROM `{db}`.`{landing}`" in sql
         assert (
-            "WHERE toString(assumeNotNull(_json).`tags.collector.type`) = {match_value:String}"
+            "WHERE toString(_json.`tags.collector.type`) = {match_value:String}"
             in sql
         )
         assert params["match_value"] == NOMETA_SOURCE
