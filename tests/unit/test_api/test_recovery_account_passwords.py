@@ -1003,7 +1003,8 @@ class TestARecoverySessionIsNarrow:
         recovered = [e for e in events if e["event"] == "auth.recovery.admin"]
         assert [(e["username"], e["action"]) for e in recovered] == [("ops", "created")]
         # A token session's end is committed. Break-glass has no file to hold one.
-        assert [e["end_published"] for e in recovered] == [kind == "recovery-token"]
+        ended = [e for e in events if e["event"] == "auth.recovery.session_end"]
+        assert [e["end_published"] for e in ended] == [kind == "recovery-token"]
 
     def test_it_resets_a_locked_out_local_admin(self, tmp_path):
         settings = _settings(tmp_path, gitops=True)
@@ -1752,9 +1753,9 @@ class TestARecoveryThatFailsPartWay:
             over = _make_admin(client, headers, "ops", password)
 
         assert made.json() == {"username": "ops", "action": "created"}
-        assert [e["end_published"] for e in events if e["event"] == "auth.recovery.admin"] == [
-            False
-        ]
+        assert [
+            e["end_published"] for e in events if e["event"] == "auth.recovery.session_end"
+        ] == [False]
         assert (other.status_code, other.json()["code"]) == (409, "session_bound")
         assert again.json() == {"username": "ops", "action": "reset"}
         assert (over.status_code, over.json()["code"]) == (401, "session_ended")
@@ -1777,9 +1778,9 @@ class TestARecoveryThatFailsPartWay:
             fresh = _make_admin(client, _breakglass_session(client), "ops2", password)
 
         assert made.json() == {"username": "ops", "action": "created"}
-        assert [e["end_published"] for e in events if e["event"] == "auth.recovery.admin"] == [
-            False
-        ]
+        assert [
+            e["end_published"] for e in events if e["event"] == "auth.recovery.session_end"
+        ] == [False]
         assert (other.status_code, other.json()["code"]) == (409, "session_bound")
         assert (signed_in_again.status_code, signed_in_again.json()["code"]) == (
             409,
@@ -1890,6 +1891,95 @@ class TestIssuingATokenSetWithItsAnswerLost:
         else:
             assert branches == []
             assert status["issued"] == 1
+
+
+class TestARecoveryIsRecordedAndCanBeSwitchedOff:
+    @pytest.mark.parametrize("kind", ["breakglass", "recovery-token"])
+    def test_the_admin_is_audited_though_ending_the_session_fails(
+        self, tmp_path, monkeypatch, kind
+    ):
+        async def _fail(*_args, **_kwargs):
+            raise RuntimeError("the index is locked")
+
+        settings = _settings(tmp_path, gitops=True)
+        with _booted(settings) as (app, client):
+            headers = _session_of(kind, app, client, settings)
+            monkeypatch.setattr(recovery, "end_caller_sessions", _fail)
+            with _audited() as events:
+                resp = _make_admin(client, headers, "ops", secrets.token_urlsafe(16))
+
+        assert resp.status_code == 500, resp.text
+        assert [e["username"] for e in events if e["event"] == "auth.recovery.admin"] == ["ops"]
+        assert [e["target_user"] for e in events if e["event"] == "auth.account.created"] == ["ops"]
+
+    @pytest.mark.parametrize(
+        ("kind", "status"),
+        [pytest.param("breakglass", 403), pytest.param("recovery-token", 200)],
+    )
+    def test_turning_break_glass_off_stops_its_open_session_alone(self, tmp_path, kind, status):
+        settings = _settings(tmp_path, gitops=True)
+        with _booted(settings) as (app, client):
+            headers = _session_of(kind, app, client, settings)
+            breakglass.set_enabled(app.state.gitcrud, False, "tester")
+            resp = _make_admin(client, headers, "ops", secrets.token_urlsafe(16))
+            made = app.state.account_store.get("ops")
+
+        assert resp.status_code == status, resp.text
+        assert (made is None) is (status == 403)
+        if status == 403:
+            assert resp.json()["code"] == "breakglass_disabled"
+
+
+@contextlib.contextmanager
+def _logged() -> Generator[list[str]]:
+    """Every line the block logs, as a sink writes it, with its fields."""
+    lines: list[str] = []
+    sink = logger.add(lambda m: lines.append(f"{m} {m.record['extra']}"), level="DEBUG")
+    try:
+        yield lines
+    finally:
+        logger.remove(sink)
+
+
+class TestADamagedAccountFile:
+    def test_none_of_its_text_is_logged(self, tmp_path):
+        settings = _settings(tmp_path, gitops=True)
+        with _booted(settings) as (app, client):
+            headers = _alice(app, settings)
+            store = app.state.account_store
+            store.create("ops", MINTED_USER, groups=["dfe-admins"])
+            digest = present(store.get("ops")).password_hash
+            path = store._dir / "ops.yaml"
+            line = f"password_hash: {digest}"
+            text = path.read_text(encoding="utf-8")
+            # A key held twice doesn't parse, and the parser's error quotes it.
+            path.write_text(text.replace(line, f"{line}\n{line}"), encoding="utf-8")
+            recovering = _breakglass_session(client)
+            with _logged() as lines:
+                answered = [
+                    _login(client, "ops", MINTED_USER),
+                    client.get(f"{_ACCOUNTS}/ops", headers=headers),
+                    client.get(_ACCOUNTS, headers=headers),
+                    _make_admin(client, recovering, "ops", secrets.token_urlsafe(16)),
+                ]
+
+        assert [resp.status_code for resp in answered] == [500, 500, 500, 409]
+        assert any("ops.yaml" in line for line in lines)
+        assert [line for line in lines if digest in line] == []
+
+    def test_any_other_fault_is_logged_with_its_traceback(self, tmp_path, monkeypatch):
+        def _fail(*_args, **_kwargs):
+            raise RuntimeError("the disk went away")
+
+        settings = _settings(tmp_path, gitops=True)
+        with _booted(settings) as (app, client):
+            headers = _alice(app, settings)
+            monkeypatch.setattr(app.state.account_store, "list", _fail)
+            with _logged() as lines:
+                resp = client.get(_ACCOUNTS, headers=headers)
+
+        assert resp.status_code == 500, resp.text
+        assert any("Traceback" in line and "the disk went away" in line for line in lines)
 
 
 class TestTheDeployRepoFailingARecovery:

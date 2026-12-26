@@ -8,7 +8,7 @@
 """Recovery router: what a break-glass or recovery-token session is for, and the tokens.
 
 POST /api/v1/auth/recovery/admin  -> Create or reset a local admin, then end the session
-POST /api/v1/auth/recovery/login  -> Burn a recovery token for a recovery session
+POST /api/v1/auth/recovery/login  -> Sign in with a recovery token
 GET  /api/v1/auth/recovery/tokens -> The current token set: when, by whom, how many left
 POST /api/v1/auth/recovery/tokens -> Issue a new set, revoking the old one (admin)
 
@@ -73,6 +73,7 @@ from dfe_engine.auth.admin_retirement import (
 from dfe_engine.auth.audit import (
     audit_account_change,
     audit_recovery_admin,
+    audit_recovery_session_end,
     audit_recovery_token_login,
     audit_recovery_tokens_issued,
 )
@@ -155,7 +156,11 @@ def _refuse_target(request: Request, username: str, bound: str) -> tuple[Account
     try:
         account = store.get(username)
     except Exception as exc:
-        logger.warning("Recovery named an account file that does not load", error=str(exc))
+        # The fault's type alone: its text can quote the file.
+        logger.warning(
+            "Recovery named an account file that does not load",
+            error=getattr(exc, "kind", type(exc).__name__),
+        )
         raise ProblemError(
             409,
             f"The account file for '{username}' doesn't load. Name a new account.",
@@ -295,8 +300,8 @@ async def _bound_name(request: Request, token_id: str) -> str:
 async def _end_after_admin(request: Request, user: CurrentUser) -> bool:
     """End the session the admin was made with. Returns whether the deploy repo has the end.
 
-    The admin is made by now, so a failure is logged and not raised. The session is
-    bound, so one left open can only set that admin again.
+    The admin is made and audited by now, so a failure is logged and not raised. The
+    session is bound, so one left open can only set that admin again.
     """
     try:
         return (await end_caller_sessions(request, user)).published
@@ -310,7 +315,10 @@ async def _end_after_admin(request: Request, user: CurrentUser) -> bool:
     response_model=RecoverAdminResponse,
     dependencies=[WRITE_TURN],
     responses={
-        403: {"description": "The caller is not a recovery session (recovery_session_required)"},
+        403: {
+            "description": "The caller is not a recovery session (recovery_session_required), "
+            "or the break-glass account is turned off (breakglass_disabled)"
+        },
         409: {
             "description": "The account is a recovery credential (protected_account), signs "
             "in through an identity provider (external_account), is not a local admin "
@@ -340,8 +348,8 @@ async def recover_admin(
 
     The session is bound to the username before the admin is written, so a write that
     fails can be sent again, for that name alone. The session ends once the admin is
-    made, and each admin is audited (``auth.recovery.admin``), with whether the end
-    reached the deploy repo. A session that couldn't be ended stays usable for that
+    made. Each admin is audited (``auth.recovery.admin``), and so is whether the end
+    reached the deploy repo (``auth.recovery.session_end``). A session that couldn't be ended stays usable for that
     name until it expires. A token session is bound in the deploy repo, a break-glass
     one in this replica's account store, so it works while the deploy repo is
     unreachable.
@@ -364,6 +372,10 @@ async def recover_admin(
         breakglass_account = bound_account(request, user.user_id)
         if breakglass_account is None or session_ended(breakglass_account, claims):
             raise _session_ended()
+        if not breakglass.is_enabled(getattr(request.app.state, "gitcrud", None)):
+            raise ProblemError(
+                403, "The break-glass account is turned off", code="breakglass_disabled"
+            )
         bound = breakglass_account.recovery_bound()
     existing, unfinished = _refuse_target(request, body.username, bound)
     # Both bindings check the session again. Signing out takes the write turn held here,
@@ -391,8 +403,8 @@ async def recover_admin(
     action = await run_blocking(
         _write_admin, request, existing, unfinished, body.username, body.password
     )
-    published = await _end_after_admin(request, user)
-    audit_recovery_admin(user.user_id, body.username, action, _get_client_ip(request), published)
+    # Audited before the session is ended, so no failure there loses the record.
+    audit_recovery_admin(user.user_id, body.username, action, _get_client_ip(request))
     admin = request.app.state.account_store.get(body.username)
     audit_account_change(
         user.user_id,
@@ -400,6 +412,8 @@ async def recover_admin(
         "created" if action == "created" else "password_reset",
         details={"groups": list(admin.groups) if admin else []},
     )
+    published = await _end_after_admin(request, user)
+    audit_recovery_session_end(user.user_id, body.username, published)
     return RecoverAdminResponse(username=body.username, action=action)
 
 

@@ -110,7 +110,6 @@ def audit_recovery_admin(
     username: str,
     action: str,
     client_ip: str | None,
-    end_published: bool,
 ) -> None:
     """Emit an audit event for the local admin a recovery session made or reset.
 
@@ -122,9 +121,6 @@ def audit_recovery_admin(
         username: The local admin it created or reset.
         action: ``created`` or ``reset``.
         client_ip: Client IP address, or None if unavailable.
-        end_published: Whether the deploy repo holds the session's end. False leaves a
-            token session open for this one username. A break-glass session then ended
-            on this replica's store alone, or is open for that username if it couldn't.
     """
     logger.warning(
         "auth.recovery.admin",
@@ -132,6 +128,23 @@ def audit_recovery_admin(
         username=username,
         action=action,
         client_ip=client_ip,
+    )
+
+
+def audit_recovery_session_end(actor: str, username: str, end_published: bool) -> None:
+    """Emit an audit event for the end of the recovery session that made *username*.
+
+    Args:
+        actor: The recovery session's subject.
+        username: The local admin it made.
+        end_published: Whether the deploy repo holds the session's end. False leaves a
+            token session open for this one username. A break-glass session then ended
+            on this replica's store alone, or is open for that username if it couldn't.
+    """
+    logger.warning(
+        "auth.recovery.session_end",
+        user_id=actor,
+        username=username,
         end_published=end_published,
     )
 
@@ -142,7 +155,7 @@ def audit_recovery_token_login(
     allowed: bool,
     remaining: int | None = None,
 ) -> None:
-    """Emit an audit event for every recovery-token sign-in, burnt or refused.
+    """Emit an audit event for every recovery-token sign-in, opened or refused.
 
     Logged at warning like the break-glass login, because a token is the same
     recovery credential.
@@ -150,8 +163,8 @@ def audit_recovery_token_login(
     Args:
         token_id: The id the token names, empty when it was not a token at all.
         client_ip: Client IP address, or None if unavailable.
-        allowed: Whether the token was burnt and a recovery session opened.
-        remaining: The unused tokens left after a burn.
+        allowed: Whether a recovery session was opened.
+        remaining: The other tokens not yet spent, when one was.
     """
     logger.warning(
         "auth.recovery_token.login",

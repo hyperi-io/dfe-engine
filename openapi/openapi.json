@@ -6266,7 +6266,7 @@
           "Recovery"
         ],
         "summary": "Recover Admin",
-        "description": "Create or reset a local admin with a recovery session, and end the session.\n\nA new name is created in the admin group. An existing local account holding the\nadmin role takes the new password and is enabled and unblocked. Neither recovery\ncredential, the bootstrap admin, an identity provider's account nor any other\naccount can be named. Everything is checked before anything is written, so a\nrefused name leaves the session as it was.\n\nThe session is bound to the username before the admin is written, so a write that\nfails can be sent again, for that name alone. The session ends once the admin is\nmade, and each admin is audited (``auth.recovery.admin``), with whether the end\nreached the deploy repo. A session that couldn't be ended stays usable for that\nname until it expires. A token session is bound in the deploy repo, a break-glass\none in this replica's account store, so it works while the deploy repo is\nunreachable.",
+        "description": "Create or reset a local admin with a recovery session, and end the session.\n\nA new name is created in the admin group. An existing local account holding the\nadmin role takes the new password and is enabled and unblocked. Neither recovery\ncredential, the bootstrap admin, an identity provider's account nor any other\naccount can be named. Everything is checked before anything is written, so a\nrefused name leaves the session as it was.\n\nThe session is bound to the username before the admin is written, so a write that\nfails can be sent again, for that name alone. The session ends once the admin is\nmade. Each admin is audited (``auth.recovery.admin``), and so is whether the end\nreached the deploy repo (``auth.recovery.session_end``). A session that couldn't be ended stays usable for that\nname until it expires. A token session is bound in the deploy repo, a break-glass\none in this replica's account store, so it works while the deploy repo is\nunreachable.",
         "operationId": "auth.recovery.admin",
         "requestBody": {
           "content": {
@@ -6300,7 +6300,7 @@
             }
           },
           "403": {
-            "description": "The caller is not a recovery session (recovery_session_required)",
+            "description": "The caller is not a recovery session (recovery_session_required), or the break-glass account is turned off (breakglass_disabled)",
             "content": {
               "application/problem+json": {
                 "schema": {

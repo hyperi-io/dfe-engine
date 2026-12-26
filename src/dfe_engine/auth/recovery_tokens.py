@@ -44,7 +44,7 @@ issue again if the printout is lost. The token format, hash and constant-time
 compare are the API keys' (:func:`~dfe_engine.auth.api_keys.mint_token`).
 
 While either file doesn't load, or the use file can't be written back, no token or
-token session works. An earlier version of one could bring a burnt token back, so
+token session works. An earlier version of one could bring a spent token back, so
 none is read. A token id is never used twice.
 """
 
@@ -101,7 +101,7 @@ class SetStatus:
 
 @dataclass(frozen=True, slots=True)
 class Redeemed:
-    """A burnt token: its id, the session marker it opened, and how many are left."""
+    """A signed-in token: its id, its session marker, and how many others are unspent."""
 
     token_id: str
     marker: str
@@ -317,7 +317,7 @@ def write_set(crud: GitCrud, issued: IssuedSet, actor: str, *, branch: str = "")
     """Commit *issued* in place of the current set, revoking it, to main or to a review *branch*.
 
     The commit is conditional on main or on a review branch, so it never carries an
-    auth.yaml older than a peer's change. A use file no token could be burnt in
+    auth.yaml older than a peer's change. A use file no token could be spent in
     refuses the set, which would revoke a working one.
 
     Raises:
@@ -389,10 +389,10 @@ def redeem(crud: GitCrud, token: str) -> Redeemed | None:
         return None
     token_id, secret = parsed
     marker = secrets.token_hex(16)
-    burnt: list[Redeemed] = []
+    opened: list[Redeemed] = []
 
-    def _burn(entries: dict[str, dict], use: dict) -> bool:
-        burnt.clear()
+    def _open(entries: dict[str, dict], use: dict) -> bool:
+        opened.clear()
         entry = entries.get(token_id)
         if entry is None or not token_matches(str(entry.get("hash", "")), secret):
             return False
@@ -400,13 +400,13 @@ def redeem(crud: GitCrud, token: str) -> Redeemed | None:
             return False
         use[token_id] = {"used_at": datetime.now(UTC).isoformat(), "session": marker}
         left = _remaining(entries, use) - 1
-        burnt.append(Redeemed(token_id=token_id, marker=marker, remaining=left))
+        opened.append(Redeemed(token_id=token_id, marker=marker, remaining=left))
         return True
 
     message = _message(f"sign in with recovery token {token_id}", subject(token_id))
-    if _update_use(crud, _burn, subject(token_id), message) is None:
+    if _update_use(crud, _open, subject(token_id), message) is None:
         return None
-    return burnt[0]
+    return opened[0]
 
 
 def session_live(crud: GitCrud, token_id: str, marker: str) -> bool:

@@ -24,6 +24,7 @@ from scalo.logger import logger
 from starlette.routing import BaseRoute
 
 from dfe_engine.api.middleware.access_log import route_template
+from dfe_engine.auth.accounts import AccountFileError
 from dfe_engine.http_errors import failure_reference, referenced
 from dfe_engine.log_limit import LineLimit
 from dfe_engine.source.registry import SourceUnreadableError
@@ -526,6 +527,20 @@ def install_exception_handlers(app: FastAPI) -> None:
         if is_scim(request):
             return scim_error(422, message)
         return _answer(422, ErrorCode.VALIDATION_ERROR, message)
+
+    # Its own handler, so neither this line nor the server's traceback can quote the file.
+    @app.exception_handler(AccountFileError)
+    async def account_file_unreadable(request: Request, exc: AccountFileError):
+        logger.error(
+            "Unhandled exception",
+            method=request.method,
+            route=route_template(request.scope),
+            error=str(exc),
+        )
+        message = "An unexpected error occurred"
+        if is_scim(request):
+            return scim_error(500, message)
+        return _answer(500, ErrorCode.INTERNAL_ERROR, message)
 
     # Registered here, not by scalo, so a SCIM client gets the RFC 7644 envelope.
     @app.exception_handler(Exception)
