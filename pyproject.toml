@@ -12,7 +12,7 @@ dependencies = [
     # [kafka] supplies genson to scalo.kafka.providers. Without [metrics], /metrics 404s.
     "scalo[api,cli,expression,http,kafka,metrics,secrets-kubernetes]>=2.32.55,<3",
     # Floor: min_bytes_for_wide_part in JSON_TABLE_SETTINGS, so JSON tables keep fresh parts Compact.
-    "dfe-schemas>=0.2.34,<1",
+    "dfe-schemas>=0.2.35,<1",
     "pandas>=3.0.3",
     "numpy>=2.5.4",
     "clickhouse-connect>=1.10.0",
