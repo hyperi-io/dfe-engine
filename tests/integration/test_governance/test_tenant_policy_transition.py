@@ -323,9 +323,13 @@ def test_a_renamed_tenant_setting_never_lets_an_org_user_name_its_own_orgs(
     org = SimpleNamespace(name="orga", org_ids=["orga"])
     user = org_user_name("orga")
 
-    def reconcile(client) -> list[str]:
+    leaving = SimpleNamespace(name="leaving", org_ids=["leaving"])
+
+    def reconcile(client, *others) -> list[str]:
         reconciler = ChRbacReconciler(client, secrets_store=store, database=db)
-        return reconciler.reconcile(tiers=[tier], service_roles=[], orgs=[org], bindings=[]).errors
+        return reconciler.reconcile(
+            tiers=[tier], service_roles=[], orgs=[org, *others], bindings=[]
+        ).errors
 
     def reads(table: str, chosen: str = "") -> int:
         password = store.get("ch/orgs/orga")
@@ -346,7 +350,7 @@ def test_a_renamed_tenant_setting_never_lets_an_org_user_name_its_own_orgs(
     tables = [TABLE]
     former = tenant_setting()
     try:
-        assert reconcile(ch_client) == []
+        assert reconcile(ch_client, leaving) == []
         rename_tenant("setting", new)
         ch_client.command(f"CREATE TABLE {db}.fresh AS {db}.{TABLE}")
         ch_client.command(f"INSERT INTO {db}.fresh {rows}")
@@ -356,6 +360,8 @@ def test_a_renamed_tenant_setting_never_lets_an_org_user_name_its_own_orgs(
         (refusal,) = reconcile(watched)
         assert former in refusal
         assert new in refusal
+        users = {r[0] for r in ch_client.query("SELECT name FROM system.users").result_rows}
+        assert users & {user, org_user_name("leaving")} == {user}
         assert [reads(TABLE), reads("fresh"), reads(TABLE, new)] == [2, 0, 2]
 
         rename_tenant("setting", former)
@@ -368,7 +374,7 @@ def test_a_renamed_tenant_setting_never_lets_an_org_user_name_its_own_orgs(
         assert [reads(TABLE), reads("fresh"), reads(TABLE, new)] == [2, 2, 0]
         assert seen == []
     finally:
-        ch_client.command(f"DROP USER IF EXISTS `{user}`")
+        ch_client.command(f"DROP USER IF EXISTS `{user}`, `{org_user_name('leaving')}`")
 
 
 def test_the_fence_covers_every_shipped_object_that_holds_rows(ch_client):

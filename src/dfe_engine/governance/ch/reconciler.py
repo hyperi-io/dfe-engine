@@ -699,6 +699,25 @@ class ChRbacReconciler:
             stmts += pinned(b.user(), group_hashes[b.group], tier_role, org_ids, extra)
         return stmts
 
+    def _drop_offboarded(
+        self, orgs: list[Any], bindings: list[Any], result: ReconcileResult
+    ) -> None:
+        """Drop the users of orgs and groups that are gone, on a run that changes nothing else."""
+        group_users = self._existing_group_users()
+        result.dropped = compute_drops(
+            set(),
+            [],
+            self._existing_org_users(),
+            orgs,
+            [],
+            existing_group_users=group_users,
+            bindings=bindings,
+        )
+        failed = self._apply(result.dropped, result)
+        self._forget_dropped_groups(
+            _stale_group_users(group_users, bindings), bindings, failed, result
+        )
+
     # ---- reconcile -------------------------------------------------------
 
     def reconcile(
@@ -732,6 +751,7 @@ class ChRbacReconciler:
 
         refusal = self.refuse_renamed_setting([*org_tables, *deny_tables])
         if refusal:
+            self._drop_offboarded(orgs, bindings, result)
             result.errors.append(refusal)
             return result
 

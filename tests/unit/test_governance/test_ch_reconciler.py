@@ -129,6 +129,8 @@ class _DiscoveringAdminClient(_FakeAdminClient):
         if "FROM system.settings_profile_elements" in sql:
             pinned = self._setting in (parameters or {})["names"]
             return SimpleNamespace(result_rows=[(user,) for user in self._pinned if pinned])
+        if "FROM system.users" in sql and "LIKE 'dfe_org_%'" in sql:
+            return SimpleNamespace(result_rows=[(user,) for user in self._pinned])
         return super().query(sql=sql, parameters=parameters)
 
 
@@ -610,7 +612,10 @@ def _fence_run(client: _FakeAdminClient) -> list[str]:
 @pytest.mark.parametrize("run", [_full_run, _service_run, _fence_run])
 @pytest.mark.parametrize("pinned", [("dfe_org_acme",), ()], ids=["pinned users", "none pinned"])
 def test_a_renamed_tenant_setting_waits_for_the_users_pinned_to_the_old_one(run, pinned):
-    """``zeek`` has no policy yet, so it is denied rather than left open while the run is refused."""
+    """``zeek`` has no policy yet, so it is denied rather than left open while the run is refused.
+
+    No org is registered, so the full run still drops the pinned user as an offboarded one.
+    """
     held = [(tenant_policy_name(db, t), db, t) for db, t in ORG_TABLES if t != "zeek"]
     client = _DiscoveringAdminClient(held=held, setting="SQL_former", pinned=pinned)
 
@@ -621,7 +626,9 @@ def test_a_renamed_tenant_setting_waits_for_the_users_pinned_to_the_old_one(run,
         assert errors == []
         assert any("SQL_current_tenant_id" in stmt and "`main`" in stmt for stmt in altered)
         return
-    assert not [stmt for stmt in client.executed if "getSetting" in stmt or "USER" in stmt]
+    assert not [stmt for stmt in client.executed if "getSetting" in stmt]
+    drops = ["DROP USER IF EXISTS `dfe_org_acme`"] if run is _full_run else []
+    assert [stmt for stmt in client.executed if "USER" in stmt] == drops
     assert [stmt for stmt in altered if "`zeek`" in stmt and "USING 0" in stmt]
     assert not [stmt for stmt in altered if any(f"`{t}`" in stmt for _, _, t in held)]
     if run is not _fence_run:

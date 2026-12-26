@@ -14,11 +14,14 @@ the build and deploy functions the source deploy endpoint runs, with the maps th
 installed dfe-schemas seeds, and then ask the server what it created.
 """
 
+import hashlib
 import json
 import threading
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
+import clickhouse_connect
 import dfe_schemas
 import pytest
 from dfe_schemas.clickhouse import PlatformProbe
@@ -33,6 +36,9 @@ from dfe_engine.fieldmap.remap_view import (
     build_remap_view_ddl,
 )
 from dfe_engine.governance.ch import reconciler
+from dfe_engine.governance.ch.models import ChTier, tenant_policy_name
+from dfe_engine.governance.ch.reconciler import fence_tables
+from dfe_engine.governance.ch.render import render_pinned_user, render_tier
 from dfe_engine.schema.schema_builder_v2 import SchemaBuilderV2
 from dfe_engine.schema.schema_loader import resolve_registry_path
 from dfe_engine.settings import (
@@ -538,3 +544,83 @@ def test_a_schema_file_moving_on_since_the_deploy_changes_no_view_and_a_new_view
     _converge(manager_client, settings, [source], seeded_maps)
 
     assert fenced == [["people"]]
+
+
+@pytest.mark.own_clickhouse
+def test_an_org_reads_its_own_rows_alone_while_a_converge_makes_each_view(
+    tmp_path, ch_client, manager_client, ch_params, source_database, seeded_maps, monkeypatch
+):
+    """Read as the org after every statement: a view made first, one made again, one replaced."""
+    db, user, password = source_database, "dfe_test_view_reader", uuid.uuid4().hex
+    names = {standard: f"people_{standard}" for standard in ("ecs", "cim", "sigma")}
+    views = [{"standard": standard} for standard in names]
+    source = _deployed_source(manager_client, db, tmp_path, seeded_maps, "people", views)
+    settings = _settings(tmp_path, db, "ecs")
+    ch_client.insert(
+        f"{db}.people",
+        [["ann", "orga"], ["bob", "orgb"]],
+        column_names=["user_name", "_org_id"],
+    )
+    fence_tables(ch_client, database=db, tables=["people"], with_unfenced=True)
+    tier = ChTier(name="viewreader", kind="analyst", grants=[f"SELECT ON {db}.*"])
+    pw_hash = hashlib.sha256(password.encode()).hexdigest()
+    pinned = render_pinned_user(user, pw_hash, tier_role=tier.role(), org_ids=["orga"])
+    for statement in [*render_tier(tier), *pinned]:
+        ch_client.command(statement)
+    reader = clickhouse_connect.get_client(
+        host=ch_params["host"],
+        port=ch_params["port"],
+        username=user,
+        password=password,
+        secure=ch_params["secure"],
+    )
+
+    def orgs_read(view: str) -> list[str]:
+        """Each org the org user's own SQL finds in the view, or none while it isn't there."""
+        if view not in _tables(ch_client, db):
+            return []
+        sql = f"SELECT DISTINCT _org_id FROM `{db}`.`{view}` WHERE _org_id != '' ORDER BY _org_id"
+        return [row[0] for row in reader.query(sql).result_rows]
+
+    def fenced() -> set[str]:
+        rows = ch_client.query(
+            "SELECT table FROM system.row_policies "
+            "WHERE database = {db:String} AND select_filter LIKE '%_org_id%'",
+            parameters={"db": db},
+        ).result_rows
+        return {row[0] for row in rows} & set(names.values())
+
+    seen: list[tuple[str, list[str]]] = []
+    raw = manager_client._client
+    run = raw.command
+
+    def checked(statement, *args, **kwargs):
+        done = run(statement, *args, **kwargs)
+        seen.extend((str(statement), orgs_read(view)) for view in names.values())
+        return done
+
+    try:
+        assert fenced() == set(names.values())
+        assert [orgs_read(view) for view in names.values()] == [["orga"]] * len(names)
+        ecs = tenant_policy_name(db, names["ecs"])
+        ch_client.command(f"DROP VIEW `{db}`.`{names['ecs']}`")
+        ch_client.command(f"DROP ROW POLICY `{ecs}` ON `{db}`.`{names['ecs']}`")
+        ch_client.command(f"DROP VIEW `{db}`.`{names['cim']}`")
+        assert fenced() == {names["cim"], names["sigma"]}
+        seeded_maps.save_map(FieldMap(standard="sigma", mappings={"Who": "user_name"}))
+        monkeypatch.setattr(raw, "command", checked)
+
+        outcome = _converge(manager_client, settings, [source], seeded_maps)
+
+        assert outcome.errors == []
+        assert sorted(outcome.rebuilt) == sorted(f"{db}.{view}" for view in names.values())
+        assert any("CREATE OR REPLACE VIEW" in statement for statement, _ in seen)
+        assert [step for step in seen if step[1] not in ([], ["orga"])] == []
+        assert fenced() == set(names.values())
+        assert [orgs_read(view) for view in names.values()] == [["orga"]] * len(names)
+        assert reader.query(f"SELECT Who FROM `{db}`.`people_sigma`").result_rows == [("ann",)]
+        owned = f"SELECT count() FROM `{db}`.`people_ecs` WHERE _org_id = 'orgb'"
+        assert reader.query(owned).result_rows == [(0,)]
+        assert ch_client.query(owned).result_rows == [(1,)]
+    finally:
+        reader.close()
