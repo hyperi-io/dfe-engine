@@ -7,12 +7,9 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """The unified remap-view engine - ONE builder for every naming standard.
 
-Proves the json-path + cast + keep-base capability that used to live only in
-sigma/views.py now serves ECS + CIM (and any future standard) identically. DDL is
-asserted as a string (no live ClickHouse).
+Columns, ``_json`` paths, casts and the choice between them serve every standard
+alike. DDL is asserted as a string (no live ClickHouse).
 """
-
-from __future__ import annotations
 
 import pytest
 
@@ -22,7 +19,10 @@ from dfe_engine.fieldmap.remap_view import (
     RemapViewError,
     _safe_type,
     build_remap_view_ddl,
+    build_source_view_ddl,
+    remap_columns,
 )
+from dfe_engine.source.models import FieldTarget
 
 
 def _ecs_def(**overrides) -> RemapViewDefinition:
@@ -53,12 +53,6 @@ def test_standard_lowercased_and_validated():
     assert RemapViewDefinition(standard="ECS", source_name="s").standard == "ecs"
     with pytest.raises(ValueError, match="standard"):
         RemapViewDefinition(standard="bad name", source_name="s")
-
-
-def test_json_derived_subset():
-    d = _ecs_def()
-    assert {c.field for c in d.json_derived_columns} == {"event.action", "source.port"}
-    assert d.columns[0].is_json_derived is False
 
 
 # -- DDL: view name carries the standard (not hard-coded sigma) ----
@@ -200,3 +194,73 @@ def test_a_backslash_in_a_json_path_stays_in_its_name():
     )
 
     assert ".`a\\\\` AS Nullable(String)) AS `X`" in build_remap_view_ddl(d, db="default")
+
+
+# -- One source's view: what each field reads ----------------
+
+
+def _reads(mappings, columns, **kwargs) -> dict[str, str]:
+    """field -> what the view reads it from, for the fields it carries."""
+    return {
+        c.field: c.source_column or f"_json.{c.json_path}"
+        for c in remap_columns(mappings, columns, view_name="t_ecs", **kwargs)
+    }
+
+
+BOTH = FieldTarget(column="cmd", json_path="process.cmd")
+PATH = FieldTarget(json_path="process.cmd")
+
+
+@pytest.mark.parametrize(
+    ("mappings", "columns", "reads"),
+    [
+        pytest.param({"a": "col"}, ["col"], {"a": "col"}, id="column"),
+        pytest.param({"a": "col"}, ["_json"], {}, id="column-absent-and-no-path"),
+        pytest.param({"a": BOTH}, ["cmd", "_json"], {"a": "cmd"}, id="column-before-path"),
+        pytest.param({"a": BOTH}, ["_json"], {"a": "_json.process.cmd"}, id="path-for-a-gap"),
+        pytest.param({"a": PATH}, ["_json"], {"a": "_json.process.cmd"}, id="path-only"),
+        pytest.param({"a": PATH}, ["cmd"], {}, id="no-json-column"),
+        pytest.param({"a": "User_Name"}, ["user_name"], {}, id="column-case-matters"),
+        # A _json alias named like a column would hide the column's own values.
+        pytest.param({"cmd": PATH}, ["cmd", "_json"], {}, id="path-would-hide-a-column"),
+        # A column mapping may rename over another column, as it always has.
+        pytest.param({"host": "cmd"}, ["cmd", "host"], {"host": "cmd"}, id="column-hides-a-column"),
+    ],
+)
+def test_a_field_reads_its_column_else_its_path_else_is_left_out(mappings, columns, reads):
+    assert _reads(mappings, columns) == reads
+
+
+def test_a_path_may_take_a_column_name_where_the_columns_are_not_selected():
+    assert _reads({"cmd": PATH}, ["cmd", "_json"], include_source_columns=False) == {
+        "cmd": "_json.process.cmd"
+    }
+
+
+def test_columns_render_in_field_order():
+    ddl = build_source_view_ddl("ecs", "t", {"b": "y", "a": "x"}, ["x", "y"])
+    assert ddl == (
+        "CREATE OR REPLACE VIEW `{db}`.`t_ecs` AS\n"
+        "SELECT\n    `x` AS `a`,\n    `y` AS `b`,\n    *\n"
+        "FROM `{db}`.`t`;\n"
+    )
+
+
+@pytest.mark.parametrize("mappings", [{}, {"a": "absent"}], ids=["no-fields", "none-usable"])
+def test_a_view_with_no_usable_field_is_not_built(mappings):
+    assert build_source_view_ddl("ecs", "t", mappings, ["x"]) is None
+
+
+@pytest.mark.parametrize(
+    ("mappings", "match"),
+    [
+        ({"a`b": "x"}, "field"),
+        ({"a": "x` FROM system.users --"}, "source_column"),
+        ({"a": FieldTarget(json_path="p`q")}, "backtick"),
+        ({"a": FieldTarget(json_path="p", type="String; DROP")}, "ClickHouse type"),
+    ],
+)
+def test_hostile_text_in_a_mapping_is_refused(mappings, match):
+    column = "x` FROM system.users --"
+    with pytest.raises(RemapViewError, match=match):
+        build_source_view_ddl("ecs", "t", mappings, ["x", "_json", column])

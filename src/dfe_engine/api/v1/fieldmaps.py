@@ -5,12 +5,11 @@ POST   /api/v1/field-maps                  -> Create field map
 GET    /api/v1/field-maps/{standard}       -> Default map for standard
 GET    /api/v1/field-maps/{standard}/{source} -> Source-specific map
 DELETE /api/v1/field-maps/{standard}/{source} -> Delete source-specific map
-POST   /api/v1/field-maps/seed             -> Seed built-in defaults
 """
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel
 from scalo.api import (
     ListQuery,
@@ -28,6 +27,7 @@ from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.fieldmap.models import FieldMap
+from dfe_engine.source.view_converge import request_view_converge
 
 router = APIRouter(prefix="/field-maps", tags=["Field Maps"], dependencies=[WRITE_TURN])
 
@@ -44,12 +44,6 @@ class FieldMapSummary(BaseModel):
     version: str | None = None
     mapping_count: int = 0
     updated_at: str | None = None
-
-
-class SeedResponse(BaseModel):
-    """How many default field maps were seeded."""
-
-    seeded: int
 
 
 # -- Endpoints ------------------------------------------------
@@ -107,6 +101,7 @@ def list_field_maps(
 )
 def create_field_map(
     body: FieldMap,
+    request: Request,
     user: CurrentUser,
     registry: FieldMapReg,
 ):
@@ -118,6 +113,7 @@ def create_field_map(
     except FieldMapValidationError as e:
         raise ProblemError(422, str(e), code="validation_error")
     audit_resource_change(user.user_id, "field_map", f"{fm.standard}", "created")
+    request_view_converge(request.app.state)
     return fm
 
 
@@ -160,21 +156,12 @@ def get_source_field_map(standard: str, source: str, user: CurrentUser, registry
     status_code=204,
     dependencies=[Depends(require_action(scopes_dict["fieldmap_delete"]))],
 )
-def delete_source_field_map(standard: str, source: str, user: CurrentUser, registry: FieldMapReg):
+def delete_source_field_map(
+    standard: str, source: str, request: Request, user: CurrentUser, registry: FieldMapReg
+):
     """Delete a source-specific field map override."""
-    if not registry.map_exists(standard, source=source):
+    if not registry.operator_map_exists(standard, source=source):
         raise ProblemError(404, f"Field map for '{standard}/{source}' not found", code="not_found")
     registry.delete_map(standard, source=source)
     audit_resource_change(user.user_id, "field_map", f"{standard}/{source}", "deleted")
-
-
-@router.post(
-    "/seed",
-    response_model=SeedResponse,
-    dependencies=[Depends(require_action(scopes_dict["fieldmap_write"]))],
-)
-def seed_field_maps(user: CurrentUser, registry: FieldMapReg):
-    """Seed built-in default field maps. Non-destructive."""
-    count = registry.seed_defaults(overwrite=False)
-    audit_resource_change(user.user_id, "field_map", "all", "seeded")
-    return SeedResponse(seeded=count)
+    request_view_converge(request.app.state)

@@ -564,6 +564,7 @@ def fm_registry(field_maps_dir):
         field_maps_directory=field_maps_dir,
         writable=True,
         refresh_interval=0,
+        shipped_directory=field_maps_dir.parent / "no-shipped-maps",
     )
     yield reg
     reg.close()
@@ -592,7 +593,7 @@ class TestViewDDLIntegration:
         assert result.view_ddls == {}
 
     def test_generates_views_for_declared_standards(self, registry, schemas_dir, fm_registry):
-        """LANDMINE 6 guard: views still drives ViewGenerator standard-by-standard."""
+        """LANDMINE 6 guard: each declared standard renders."""
         fm_registry.save_map(
             FieldMap(
                 standard="sigma",
@@ -874,6 +875,59 @@ class TestViewDDLIntegration:
 
         assert "`_timestamp` AS `@timestamp`" in ddl
         assert "nope" not in ddl
+
+
+class TestDefaultStandard:
+    """A view that names no standard is built through the deployment's setting."""
+
+    @pytest.fixture
+    def two_standards(self, fm_registry):
+        fm_registry.save_map(FieldMap(standard="ecs", mappings={"user.name": "user_name"}))
+        fm_registry.save_map(FieldMap(standard="acme", mappings={"who": "user_name"}))
+        return fm_registry
+
+    @pytest.mark.parametrize(
+        ("setting", "alias"), [("ecs", "user.name"), ("acme", "who")], ids=["ecs", "swapped"]
+    )
+    def test_the_setting_alone_moves_the_view(
+        self, registry, schemas_dir, two_standards, setting, alias
+    ):
+        builder = SchemaBuilderV2(
+            registry=registry,
+            schemas_base_dir=schemas_dir,
+            field_map_registry=two_standards,
+            default_standard=setting,
+        )
+        source = _make_source(meta_schema="view_meta.yaml", views=[{}])
+
+        views = builder.build(source).view_ddls
+
+        assert list(views) == [setting]
+        assert f"`user_name` AS `{alias}`" in views[setting]
+        assert f"`test-source_{setting}`" in views[setting]
+
+    def test_the_builder_takes_the_setting_from_the_deployment(self):
+        from dfe_engine.schema.schema_builder_v2 import inherited_builder_kwargs
+        from dfe_engine.settings import DFESettings, FieldMapSettings
+
+        settings = DFESettings(env="dev", fieldmap=FieldMapSettings(default_standard="acme"))
+
+        assert inherited_builder_kwargs(settings)["default_standard"] == "acme"
+        assert FieldMapSettings().default_standard == "ecs"
+
+    def test_two_views_resolving_to_one_standard_are_refused(
+        self, registry, schemas_dir, two_standards
+    ):
+        builder = SchemaBuilderV2(
+            registry=registry,
+            schemas_base_dir=schemas_dir,
+            field_map_registry=two_standards,
+            default_standard="ecs",
+        )
+        source = _make_source(meta_schema="view_meta.yaml", views=[{}, {"standard": "ecs"}])
+
+        with pytest.raises(SchemaBuildError, match="two views"):
+            builder.build(source)
 
 
 class TestLoadColumnsForSourceVersion:

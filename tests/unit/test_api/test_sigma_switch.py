@@ -83,7 +83,7 @@ def test_enabling_sigma_mounts_every_sigma_route(app, client):
 
     assert {path for path in mounted if path.startswith(SIGMA_PREFIX)} == SIGMA_PATHS
     # Mounted behind the same auth as every other route, so an anonymous caller is refused.
-    assert client.get(f"{SIGMA_PREFIX}/views").status_code == 401
+    assert client.get(f"{SIGMA_PREFIX}/logsource").status_code == 401
 
 
 @pytest.mark.parametrize(("value", "mounted"), [("true", True), ("false", False)])

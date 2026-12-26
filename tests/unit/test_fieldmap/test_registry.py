@@ -1,4 +1,4 @@
-"""Tests for FieldMapRegistry -- CRUD, seed, and listing."""
+"""Tests for FieldMapRegistry -- CRUD, listing, and the shipped base."""
 
 import pytest
 
@@ -46,6 +46,7 @@ def registry(field_maps_dir):
         field_maps_directory=field_maps_dir,
         writable=True,
         refresh_interval=0,
+        shipped_directory=field_maps_dir.parent / "no-shipped-maps",
     )
     yield reg
     reg.close()
@@ -118,10 +119,10 @@ class TestCRUD:
             mappings={"User": "user_name"},
         )
         registry.save_map(fm)
-        assert registry.map_exists("sigma", "windows-audit")
+        assert registry.operator_map_exists("sigma", "windows-audit")
 
         registry.delete_map("sigma", "windows-audit")
-        assert not registry.map_exists("sigma", "windows-audit")
+        assert not registry.operator_map_exists("sigma", "windows-audit")
 
     def test_delete_nonexistent_is_noop(self, registry):
         registry.delete_map("sigma", "nonexistent")
@@ -131,7 +132,7 @@ class TestCRUD:
         registry.save_map(fm)
 
         registry.delete_map("sigma")
-        assert not registry.map_exists("sigma")
+        assert not registry.operator_map_exists("sigma")
 
 
 # ---------------------------------------------------------------
@@ -188,108 +189,87 @@ class TestList:
 # ---------------------------------------------------------------
 
 
-class TestMapExists:
+class TestOperatorMapExists:
     def test_exists(self, registry):
         registry.save_map(_make_field_map(mappings={"A": "a"}))
-        assert registry.map_exists("sigma") is True
+        assert registry.operator_map_exists("sigma") is True
 
     def test_not_exists(self, registry):
-        assert registry.map_exists("sigma") is False
+        assert registry.operator_map_exists("sigma") is False
 
     def test_exists_source_specific(self, registry):
         registry.save_map(_make_field_map(source="windows-audit", mappings={"A": "a"}))
-        assert registry.map_exists("sigma", "windows-audit") is True
-        assert registry.map_exists("sigma", "linux-syslog") is False
+        assert registry.operator_map_exists("sigma", "windows-audit") is True
+        assert registry.operator_map_exists("sigma", "linux-syslog") is False
 
 
 # ---------------------------------------------------------------
-# Seed Defaults
+# The shipped maps under the operator's
 # ---------------------------------------------------------------
 
 
-class TestSeedDefaults:
-    def test_seeds_all_standards(self, registry):
-        count = registry.seed_defaults()
-        assert count == 4  # sigma, ecs, cim, ocsf
+@pytest.fixture
+def shipped(field_maps_dir):
+    """A registry over the maps the installed dfe-schemas ships."""
+    reg = FieldMapRegistry(field_maps_directory=field_maps_dir, writable=True, refresh_interval=0)
+    yield reg
+    reg.close()
 
-        # Verify each standard has a non-empty default map
-        sigma = registry.get_map("sigma")
-        assert sigma.standard == "sigma"
-        assert len(sigma.mappings) > 0
 
-        ecs = registry.get_map("ecs")
-        assert ecs.standard == "ecs"
-        assert len(ecs.mappings) > 0
+class TestShippedMaps:
+    @pytest.mark.parametrize(
+        ("standard", "field", "column"),
+        [
+            ("sigma", "EventID", "event_code"),
+            ("sigma", "ParentImage", "process_parent_executable"),
+            ("ecs", "source.ip", "source_ip"),
+            ("cim", "user", "user_name"),
+            ("ocsf", "actor.user.name", "user_name"),
+        ],
+    )
+    def test_a_shipped_map_applies_with_nothing_copied(
+        self, shipped, field_maps_dir, standard, field, column
+    ):
+        assert shipped.get_map(standard).mappings[field] == column
+        assert list(field_maps_dir.iterdir()) == []
 
-        cim = registry.get_map("cim")
-        assert cim.standard == "cim"
-        assert len(cim.mappings) > 0
+    def test_logsource_dependent_sigma_fields_have_no_default(self, shipped):
+        mappings = shipped.get_map("sigma").mappings
+        assert "CommandLine" not in mappings
+        assert "User" not in mappings
 
-        ocsf = registry.get_map("ocsf")
-        assert ocsf.standard == "ocsf"
-        assert len(ocsf.mappings) > 0
+    def test_every_shipped_standard_is_listed(self, shipped):
+        listed = {entry["standard"] for entry in shipped.list_maps()}
+        assert {"sigma", "ecs", "cim", "ocsf"} <= listed
 
-    def test_non_destructive(self, registry):
-        # Seed once
-        registry.seed_defaults()
+    def test_the_operators_file_replaces_the_shipped_one(self, shipped):
+        shipped.save_map(_make_field_map(mappings={"Custom": "custom_col"}))
 
-        # Modify sigma default
-        custom = _make_field_map(mappings={"Custom": "custom_col"})
-        registry.save_map(custom)
+        assert shipped.get_map("sigma").mappings == {"Custom": "custom_col"}
+        assert shipped.operator_map_exists("sigma") is True
 
-        # Seed again -- should NOT overwrite
-        count = registry.seed_defaults()
-        assert count == 0
+    def test_deleting_the_operators_file_brings_the_shipped_one_back(self, shipped):
+        shipped.save_map(_make_field_map(mappings={"Custom": "custom_col"}))
+        shipped.delete_map("sigma")
 
-        loaded = registry.get_map("sigma")
-        assert loaded.mappings == {"Custom": "custom_col"}
+        assert shipped.operator_map_exists("sigma") is False
+        assert shipped.get_map("sigma").mappings["EventID"] == "event_code"
 
-    def test_overwrite_mode(self, registry):
-        # Seed once
-        registry.seed_defaults()
-
-        # Modify sigma default
-        custom = _make_field_map(mappings={"Custom": "custom_col"})
-        registry.save_map(custom)
-
-        # Seed with overwrite -- should replace
-        count = registry.seed_defaults(overwrite=True)
-        assert count == 4  # sigma, ecs, cim, ocsf
-
-        loaded = registry.get_map("sigma")
-        assert "Custom" not in loaded.mappings
-        assert "EventID" in loaded.mappings  # original default field
-
-    def test_seeded_sigma_has_expected_fields(self, registry):
-        registry.seed_defaults()
-        sigma = registry.get_map("sigma")
-        assert sigma.mappings["EventID"] == "event_code"
-        assert sigma.mappings["Image"] == "process_executable"
-        assert sigma.mappings["ParentImage"] == "process_parent_executable"
-        assert sigma.mappings["TargetFilename"] == "file_path"
-        assert sigma.mappings["ImageLoaded"] == "file_path"
-        # Their ECS target depends on the rule's logsource, so only a source map sets them.
-        assert "CommandLine" not in sigma.mappings
-        assert "User" not in sigma.mappings
-
-    def test_seeded_ecs_has_expected_fields(self, registry):
-        registry.seed_defaults()
-        ecs = registry.get_map("ecs")
-        assert ecs.mappings["source.ip"] == "source_ip"
-        assert ecs.mappings["user.name"] == "user_name"
-        assert ecs.mappings["host.name"] == "host_name"
-        assert ecs.mappings["process.command_line"] == "process_command_line"
-        assert ecs.mappings["process.pid"] == "process_pid"
-        assert ecs.version == "8.11"
-
-    def test_seeded_cim_has_expected_fields(self, registry):
-        registry.seed_defaults()
-        cim = registry.get_map("cim")
-        assert cim.mappings["src_ip"] == "source_ip"
-        assert cim.mappings["user"] == "user_name"
-        assert cim.mappings["dest"] == "destination_domain"
-        assert cim.mappings["src"] == "source_domain"
-        assert cim.mappings["process"] == "process_command_line"
+    def test_a_standard_is_whatever_has_a_map(self, tmp_path):
+        (tmp_path / "shipped" / "acme").mkdir(parents=True)
+        (tmp_path / "shipped" / "acme" / "_default.yaml").write_text(
+            "standard: acme\nmappings:\n  who: user_name\n", encoding="utf-8"
+        )
+        reg = FieldMapRegistry(
+            tmp_path / "operator",
+            refresh_interval=0,
+            shipped_directory=tmp_path / "shipped",
+        )
+        try:
+            assert [entry["standard"] for entry in reg.list_maps()] == ["acme"]
+            assert reg.get_map("acme").mappings == {"who": "user_name"}
+        finally:
+            reg.close()
 
 
 # ---------------------------------------------------------------

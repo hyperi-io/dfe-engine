@@ -1,6 +1,6 @@
 #  Project:      dfe-engine
 #  File:         tests/integration/test_schema/test_source_views_ch.py
-#  Purpose:      A source deploy's naming-standard views are applied to a real ClickHouse
+#  Purpose:      Naming-standard views built, rebuilt and read on a real ClickHouse
 #  Language:     Python
 #
 #  License:      BUSL-1.1
@@ -14,20 +14,38 @@ the build and deploy functions the source deploy endpoint runs, with the maps th
 installed dfe-schemas seeds, and then ask the server what it created.
 """
 
+import json
 from pathlib import Path
 
 import dfe_schemas
 import pytest
 from dfe_schemas.clickhouse import PlatformProbe
 
+from dfe_engine.fieldmap.models import FieldMap
 from dfe_engine.fieldmap.registry import FieldMapRegistry
+from dfe_engine.fieldmap.remap_view import (
+    RemapColumn,
+    RemapViewDefinition,
+    build_remap_view_ddl,
+)
 from dfe_engine.schema.schema_builder_v2 import SchemaBuilderV2
-from dfe_engine.schema.schema_ddl import DDLConfig, DDLGenerator
 from dfe_engine.schema.schema_loader import resolve_registry_path
-from dfe_engine.settings import DFESettings
-from dfe_engine.source.deployment import execute_ddl, plan_deploy_statements, run_source_build
+from dfe_engine.settings import (
+    ClickHouseSettings,
+    DFESettings,
+    FieldMapSettings,
+    SchemasSettings,
+    SourceSettings,
+)
+from dfe_engine.source.deployment import (
+    SchemaDeployResult,
+    SourceDeploymentStore,
+    execute_ddl,
+    plan_deploy_statements,
+    run_source_build,
+)
 from dfe_engine.source.models import Source
-from dfe_engine.source.type_registry import TypeRegistry
+from dfe_engine.source.view_converge import converge_source_views
 from dfe_engine.yaml_utils import yaml_dump, yaml_load
 
 pytestmark = pytest.mark.integration
@@ -56,9 +74,8 @@ def source_database(clickhouse_test_database):
 
 @pytest.fixture
 def seeded_maps(tmp_path):
-    """A field-map registry holding exactly what the installed dfe-schemas seeds."""
+    """A field-map registry over the maps the installed dfe-schemas ships."""
     registry = FieldMapRegistry(tmp_path / "field-maps", writable=True, refresh_interval=0)
-    assert registry.seed_defaults() > 0, "the installed dfe-schemas seeds no field maps"
     try:
         yield registry
     finally:
@@ -69,7 +86,9 @@ def _shipped_map(standard: str) -> dict[str, str]:
     return yaml_load(resolve_registry_path("field-maps") / standard / "_default.yaml")["mappings"]
 
 
-def _deploy(manager_client, db: str, source: Source, schemas_dir: Path, maps) -> dict[str, str]:
+def _deploy(
+    manager_client, db: str, source: Source, schemas_dir: Path, maps, settings=None
+) -> dict[str, str]:
     """Build and apply *source* the way the deploy endpoint does. Return the view DDLs."""
     platform = PlatformProbe(manager_client).platform
     result = run_source_build(
@@ -77,7 +96,7 @@ def _deploy(manager_client, db: str, source: Source, schemas_dir: Path, maps) ->
         version_id=source.runtime_version_id(),
         schemas_base_dir=schemas_dir,
         platform=platform,
-        settings=DFESettings(env="dev"),
+        settings=settings or DFESettings(env="dev"),
         field_map_registry=maps,
     )
     assert not result.validation_errors, result.validation_errors
@@ -188,8 +207,140 @@ def test_dfe_alerts_sigma_view_is_skipped_and_its_deploy_applies(
 
     # Without the filter the same deploy carries the whole default map, which the
     # server refuses: this is the statement the filter keeps out.
-    unfiltered = DDLGenerator(TypeRegistry.default()).generate_view(
-        "dfe-alerts", _shipped_map("sigma"), "sigma", DDLConfig(db=source_database)
+    every_field = [
+        RemapColumn(field=name, source_column=column)
+        for name, column in _shipped_map("sigma").items()
+    ]
+    unfiltered = build_remap_view_ddl(
+        RemapViewDefinition(standard="sigma", source_name="dfe-alerts", columns=every_field),
+        db=source_database,
     )
     with pytest.raises(Exception, match=r"(?s)UNKNOWN_IDENTIFIER|Code: 47"):
         ch_client.command(unfiltered)
+
+
+# -- Views follow the field maps and the default standard without a deploy ----
+
+
+def _settings(tmp_path: Path, db: str, default_standard: str) -> DFESettings:
+    return DFESettings(
+        env="dev",
+        clickhouse=ClickHouseSettings(data_database=db),
+        schemas=SchemasSettings(schemas_dir=str(tmp_path)),
+        fieldmap=FieldMapSettings(default_standard=default_standard),
+        source=SourceSettings(
+            builds_dir=str(tmp_path / "source-builds"),
+            plans_dir=str(tmp_path / "source-plans"),
+            deploys_dir=str(tmp_path / "source-deploys"),
+        ),
+    )
+
+
+def _deployed_source(
+    manager_client, db: str, tmp_path: Path, maps, name: str, views: list[dict]
+) -> Source:
+    """A source whose table and views are applied and recorded, as a deploy leaves them."""
+    yaml_dump(
+        {"columns": [{"name": "user_name", "type": "string"}]},
+        tmp_path / "people.yaml",
+    )
+    source = Source.model_validate(
+        {
+            "source": name,
+            "match": {"field": "tags.collector.type", "value": name},
+            "header": {"type": "timeseries", "version": "1.0.0"},
+            "schema": {"ttl_days": 30, "meta_schema": "people.yaml"},
+            "views": views,
+        }
+    )
+    settings = _settings(tmp_path, db, "ecs")
+    view_ddls = _deploy(manager_client, db, source, tmp_path, maps, settings)
+    version = source.runtime_version_id()
+    SourceDeploymentStore.from_settings(settings).save_deploy(
+        SchemaDeployResult(
+            source_name=name,
+            version=version,
+            dry_run=False,
+            applied=True,
+            create_table="",
+            views=view_ddls,
+        ),
+        source,
+    )
+    return source.model_copy(update={"deployed_version": version})
+
+
+def _converge(manager_client, settings: DFESettings, sources: list[Source], maps):
+    return converge_source_views(
+        manager_client, settings=settings, load_sources=lambda: sources, field_maps=maps
+    )
+
+
+def test_a_new_standard_and_a_new_default_rebuild_the_views(
+    tmp_path, ch_client, manager_client, source_database, seeded_maps
+):
+    """A standard added as a map alone gets its view, and only the changed views move."""
+    db = source_database
+    source = _deployed_source(
+        manager_client, db, tmp_path, seeded_maps, "people", [{}, {"standard": "cim"}]
+    )
+    ch_client.insert(
+        f"{db}.people",
+        [["ann", json.dumps({"act": {"name": "login"}})]],
+        column_names=["user_name", "_json"],
+    )
+    assert ch_client.query(f"SELECT `user.name` FROM `{db}`.`people_ecs`").result_rows == [("ann",)]
+    # Nothing differs from what was deployed.
+    unchanged = _converge(manager_client, _settings(tmp_path, db, "ecs"), [source], seeded_maps)
+    assert (unchanged.rebuilt, unchanged.errors) == ([], [])
+
+    # A standard no code names, then the deployment's default moves to it.
+    seeded_maps.save_map(
+        FieldMap(standard="acme", mappings={"who": "user_name", "act": {"json_path": "act.name"}})
+    )
+    swapped = _settings(tmp_path, db, "acme")
+    outcome = _converge(manager_client, swapped, [source], seeded_maps)
+
+    assert (outcome.rebuilt, outcome.errors) == ([f"{db}.people_acme"], [])
+    assert ch_client.query(f"SELECT who, act FROM `{db}`.`people_acme`").result_rows == [
+        ("ann", "login")
+    ]
+
+    # A changed map rebuilds its own view and leaves the cim one.
+    seeded_maps.save_map(FieldMap(standard="acme", mappings={"actor": "user_name"}))
+    outcome = _converge(manager_client, swapped, [source], seeded_maps)
+    assert outcome.rebuilt == [f"{db}.people_acme"]
+    assert "actor" in _columns(ch_client, db, "people_acme")
+
+    # A view the server lost comes back.
+    ch_client.command(f"DROP VIEW `{db}`.`people_cim`")
+    outcome = _converge(manager_client, swapped, [source], seeded_maps)
+    assert outcome.rebuilt == [f"{db}.people_cim"]
+
+
+def test_a_view_that_fails_or_would_replace_a_table_leaves_the_rest(
+    tmp_path, ch_client, manager_client, source_database, seeded_maps
+):
+    db = source_database
+    broken = _deployed_source(
+        manager_client, db, tmp_path, seeded_maps, "broken", [{"standard": "cim"}]
+    )
+    fine = _deployed_source(manager_client, db, tmp_path, seeded_maps, "fine", [{}])
+    seeded_maps.save_map(
+        FieldMap(standard="cim", mappings={"x": {"json_path": "a", "type": "NoSuchType"}})
+    )
+    seeded_maps.save_map(FieldMap(standard="acme", mappings={"who": "user_name"}))
+    ch_client.command(
+        f"CREATE TABLE `{db}`.`taken_acme` (kept UInt8) ENGINE = ReplicatedMergeTree ORDER BY kept"
+    )
+    ch_client.command(f"INSERT INTO `{db}`.`taken_acme` VALUES (7)")
+    taken = _deployed_source(manager_client, db, tmp_path, seeded_maps, "taken", [{}])
+
+    outcome = _converge(
+        manager_client, _settings(tmp_path, db, "acme"), [broken, taken, fine], seeded_maps
+    )
+
+    assert outcome.rebuilt == [f"{db}.fine_acme"]
+    assert [error.split(":")[0] for error in outcome.errors] == ["broken cim"]
+    assert _tables(ch_client, db)["taken_acme"] == "ReplicatedMergeTree"
+    assert ch_client.query(f"SELECT kept FROM `{db}`.`taken_acme`").result_rows == [(7,)]

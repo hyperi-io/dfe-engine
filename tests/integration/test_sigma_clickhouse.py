@@ -26,6 +26,7 @@ import pytest
 from common.hunt_files import write_hunt
 from sigma.collection import SigmaCollection
 
+from dfe_engine.fieldmap.remap_view import build_source_view_ddl
 from dfe_engine.hunts.ch_coordinator import ChCoordinator
 from dfe_engine.hunts.rule_registry import RuleRegistry
 from dfe_engine.hunts.runner import HuntRunner
@@ -33,7 +34,7 @@ from dfe_engine.hunts.schedule import current_fire
 from dfe_engine.hunts.spec_loader import load_specs
 from dfe_engine.hunts.worker import HuntWorker
 from dfe_engine.sigma.propagation import build_binding_rule, convert_detection_to_where
-from dfe_engine.sigma.views import SigmaViewColumn, SigmaViewDefinition, build_sigma_view_ddl
+from dfe_engine.source.models import FieldTarget
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "sigma"
 VIEW = "main_sigma"
@@ -148,11 +149,8 @@ EXPECTED: dict[str, set[str]] = {
 @pytest.fixture
 def sigma_view(ch_client, dfe_db) -> str:
     """The landing table's Sigma view, which pulls the Sigma fields out of ``_json``."""
-    definition = SigmaViewDefinition(
-        source_name="main",
-        columns=[SigmaViewColumn(sigma_field=name, json_path=name) for name in JSON_FIELDS],
-    )
-    ch_client.command(build_sigma_view_ddl(definition, db=dfe_db, table_name="main"))
+    mappings = {name: FieldTarget(json_path=name) for name in JSON_FIELDS}
+    ch_client.command(build_source_view_ddl("sigma", "main", mappings, ["_json"], db=dfe_db))
     return f"`{dfe_db}`.`{VIEW}`"
 
 
@@ -208,11 +206,8 @@ def test_a_plain_value_matches_whatever_its_case(ch_client, dfe_db, sigma_view):
 def test_a_typed_column_reads_null_where_a_value_does_not_convert(
     ch_client, dfe_db, where, expected
 ):
-    definition = SigmaViewDefinition(
-        source_name="main",
-        columns=[SigmaViewColumn(sigma_field="EventID", json_path="EventID", type="UInt32")],
-    )
-    ch_client.command(build_sigma_view_ddl(definition, db=dfe_db, table_name="main"))
+    mappings = {"EventID": FieldTarget(json_path="EventID", type="UInt32")}
+    ch_client.command(build_source_view_ddl("sigma", "main", mappings, ["_json"], db=dfe_db))
     payloads = {
         "number": {"EventID": 4649},
         "text": {"EventID": "4649"},

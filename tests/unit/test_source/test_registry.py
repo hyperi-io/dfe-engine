@@ -916,3 +916,38 @@ class TestRoundTrip:
             deployment_store=store,
         )
         assert store.load_build("pre-deploy", "1.0.0") is None
+
+
+class TestViewStandards:
+    """A source takes any standard a field map exists for, and no other."""
+
+    @pytest.fixture
+    def operator_maps(self, tmp_path, monkeypatch) -> None:
+        from dfe_engine.settings import DFESettings, FieldMapSettings
+
+        (tmp_path / "maps" / "acme").mkdir(parents=True)
+        (tmp_path / "maps" / "acme" / "_default.yaml").write_text(
+            "standard: acme\nmappings:\n  who: user_name\n", encoding="utf-8"
+        )
+        settings = DFESettings(
+            env="dev", fieldmap=FieldMapSettings(fieldmaps_dir=str(tmp_path / "maps"))
+        )
+        monkeypatch.setattr("dfe_engine.settings.get_settings", lambda: settings)
+
+    @pytest.mark.parametrize("view", [{"standard": "acme"}, {"standard": "cim"}, {}])
+    def test_a_standard_with_a_map_saves(self, registry, operator_maps, view):
+        source = _make_source("viewed", "viewed", views=[view])
+
+        assert registry.save_source(source).source == "viewed"
+
+    def test_an_unknown_standard_is_refused_with_the_known_names(self, registry, operator_maps):
+        source = _make_source("viewed", "viewed", views=[{"standard": "nosuch"}])
+
+        with pytest.raises(SourceValidationError, match="Known: acme, cim, ecs, ocsf, sigma"):
+            registry.save_source(source)
+
+    def test_the_default_and_its_own_name_are_one_view(self, registry, operator_maps):
+        source = _make_source("viewed", "viewed", views=[{}, {"standard": "ecs"}])
+
+        with pytest.raises(SourceValidationError, match="two views"):
+            registry.save_source(source)

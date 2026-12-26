@@ -1,8 +1,11 @@
 """Field Map Registry -- CRUD management for field map definitions.
 
-Backed by DirectoryConfigStore (YAML directory as SSoT).
+Two layers. The maps dfe-schemas ships are the base, read where the installed
+package holds them, so a new wheel's maps apply with nothing to copy. The
+operator's directory sits over them: its file for a standard and source replaces
+the shipped one. Writes go to the operator's directory only.
 
-Directory layout::
+Directory layout, the same in both layers::
 
     <field_maps_directory>/
         sigma/
@@ -32,7 +35,8 @@ from scalo.config import DirectoryConfigStore
 from scalo.logger import logger
 
 from dfe_engine.fieldmap.models import DEFAULT_MAP_NAME, FieldMap
-from dfe_engine.yaml_utils import yaml_dump
+from dfe_engine.source.models import STANDARD_NAME_PATTERN
+from dfe_engine.yaml_utils import yaml_dump, yaml_load
 
 
 class FieldMapError(Exception):
@@ -47,6 +51,36 @@ class FieldMapValidationError(FieldMapError):
     """Field map definition failed validation."""
 
 
+def shipped_maps_directory() -> Path | None:
+    """The field maps the installed dfe-schemas ships, or None when no tree holds any."""
+    from dfe_engine.schema.schema_loader import SchemaLoadError, resolve_registry_path
+
+    try:
+        return resolve_registry_path("field-maps")
+    except SchemaLoadError as e:
+        logger.warning(f"Failed to locate the shipped field maps: {e}")
+        return None
+
+
+def _map_files(directory: Path | None) -> dict[str, Path]:
+    """``{standard}/{name}`` -> file, for the maps under *directory*."""
+    if directory is None:
+        return {}
+    return {
+        f"{path.parent.name}/{path.stem}": path
+        for path in sorted(directory.glob("*/*.yaml"))
+        if STANDARD_NAME_PATTERN.match(path.parent.name)
+    }
+
+
+def known_standards(field_maps_directory: str | Path = "") -> set[str]:
+    """Every standard a map file exists for, shipped or in *field_maps_directory*."""
+    tables = set(_map_files(shipped_maps_directory()))
+    if field_maps_directory:
+        tables |= set(_map_files(Path(field_maps_directory)))
+    return {table.split("/", 1)[0] for table in tables}
+
+
 class FieldMapRegistry:
     """Registry for managing field map definitions.
 
@@ -59,7 +93,19 @@ class FieldMapRegistry:
         field_maps_directory: str | Path,
         writable: bool | None = None,
         refresh_interval: int = 30,
+        shipped_directory: str | Path | None = None,
     ) -> None:
+        """Open the operator's directory over the shipped maps.
+
+        Args:
+            field_maps_directory: The operator's maps, created when absent.
+            writable: Passed to the config store.
+            refresh_interval: Seconds between reads of the operator's directory.
+            shipped_directory: The base maps. None takes the installed dfe-schemas ones.
+        """
+        self._shipped = (
+            Path(shipped_directory) if shipped_directory is not None else shipped_maps_directory()
+        )
         self._directory = Path(field_maps_directory)
         self._directory.mkdir(parents=True, exist_ok=True)
 
@@ -97,6 +143,15 @@ class FieldMapRegistry:
     # CRUD
     # -----------------------------------------------------------------
 
+    def document(self, standard: str, source: str | None = None) -> dict[str, Any] | None:
+        """The map document in force: the operator's, else the shipped one, else None."""
+        table = self._table_name(standard, source)
+        config_data = self._store.get(table)
+        if config_data is not None:
+            return config_data
+        shipped = _map_files(self._shipped).get(table)
+        return yaml_load(shipped) if shipped is not None else None
+
     def get_map(self, standard: str, source: str | None = None) -> FieldMap:
         """Get a field map.
 
@@ -110,8 +165,7 @@ class FieldMapRegistry:
         Raises:
             FieldMapNotFoundError: Map not found.
         """
-        table = self._table_name(standard, source)
-        config_data = self._store.get(table)
+        config_data = self.document(standard, source)
         if config_data is None:
             desc = f"{standard}/{source}" if source else f"{standard}/_default"
             raise FieldMapNotFoundError(f"Field map not found: '{desc}'")
@@ -155,7 +209,7 @@ class FieldMapRegistry:
         return field_map
 
     def delete_map(self, standard: str, source: str | None = None) -> None:
-        """Delete a field map.
+        """Delete an operator's field map. A shipped map for the same key applies again.
 
         Args:
             standard: Standard name.
@@ -186,12 +240,13 @@ class FieldMapRegistry:
             List of field map metadata dicts.
         """
         results = []
-        for table in self._store.list_tables():
+        tables = set(self._store.list_tables()) | set(_map_files(self._shipped))
+        for table in sorted(tables):
             parsed_std, parsed_src = self._parse_table_name(table)
             if standard and parsed_std != standard:
                 continue
 
-            config_data = self._store.get(table)
+            config_data = self.document(parsed_std, parsed_src)
             if config_data is None:
                 continue
 
@@ -223,61 +278,9 @@ class FieldMapRegistry:
 
         return results
 
-    def map_exists(self, standard: str, source: str | None = None) -> bool:
-        """Check if a field map exists."""
-        table = self._table_name(standard, source)
-        return self._store.get(table) is not None
-
-    # -----------------------------------------------------------------
-    # Seed Defaults
-    # -----------------------------------------------------------------
-
-    def seed_defaults(self, overwrite: bool = False) -> int:
-        """Seed the field maps directory with the default maps dfe-schemas ships.
-
-        Copies ``registries/field-maps/<standard>/*.yaml``. Non-destructive by
-        default: skips files that already exist.
-
-        Args:
-            overwrite: If True, overwrite existing maps.
-
-        Returns:
-            Number of maps seeded.
-        """
-        from dfe_engine.schema.schema_loader import SchemaLoadError, resolve_registry_path
-
-        try:
-            defaults_dir = resolve_registry_path("field-maps")
-        except SchemaLoadError as e:
-            logger.warning(f"Failed to locate default field maps: {e}")
-            return 0
-
-        count = 0
-        for standard_dir in defaults_dir.iterdir():
-            if not standard_dir.is_dir() or standard_dir.name.startswith("_"):
-                continue
-
-            target_subdir = self._directory / standard_dir.name
-            target_subdir.mkdir(parents=True, exist_ok=True)
-
-            for item in standard_dir.iterdir():
-                if not item.name.endswith(".yaml"):
-                    continue
-
-                target = target_subdir / item.name
-                if target.exists() and not overwrite:
-                    logger.debug(f"Skipping existing field map: {standard_dir.name}/{item.name}")
-                    continue
-
-                content = item.read_text(encoding="utf-8")
-                target.write_text(content, encoding="utf-8")
-                count += 1
-                logger.info(f"Seeded default field map: {standard_dir.name}/{item.name}")
-
-        if count > 0:
-            self._store._refresh_all()
-
-        return count
+    def operator_map_exists(self, standard: str, source: str | None = None) -> bool:
+        """Whether the operator's directory holds a map for the key."""
+        return self._store.get(self._table_name(standard, source)) is not None
 
     # -----------------------------------------------------------------
     # Lifecycle

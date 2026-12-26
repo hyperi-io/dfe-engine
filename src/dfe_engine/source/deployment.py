@@ -6,11 +6,13 @@ from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 from dfe_schemas.clickhouse import Platform
 from pydantic import BaseModel, Field, model_validator
+from scalo.logger import logger
 
 from dfe_engine.clickhouse.statements import ddl_settings
 from dfe_engine.schema.applier import (
     LiveTtl,
     live_columns,
+    live_tables,
     plan_source_table,
     read_table,
     settings_move_for,
@@ -436,6 +438,33 @@ def columns_added_for_table(
     return tuple(name for name in read_table(result.create_table_ddl).columns if name not in live)
 
 
+def view_names_held_by_tables(
+    ch_client: Any | None,
+    db: str,
+    table_name: str,
+    view_ddls: dict[str, str],
+) -> set[str]:
+    """The standards whose ``{table}_{standard}`` name a table holds, so no view may take it.
+
+    ``CREATE OR REPLACE VIEW`` replaces whatever has the name, a table and its rows
+    included, and a standard's name is the operator's to choose.
+
+    Raises:
+        SchemaApplyError: ClickHouse could not be read.
+    """
+    if ch_client is None or not view_ddls:
+        return set()
+    present = live_tables(ch_client, db)
+    taken = {
+        standard
+        for standard in view_ddls
+        if (held := present.get(f"{table_name}_{standard}")) is not None and held.engine != "View"
+    }
+    for standard in sorted(taken):
+        logger.error(f"view {db}.{table_name}_{standard} not created: a table has that name")
+    return taken
+
+
 def plan_deploy_statements(
     builder: SchemaBuilderV2,
     source: Source,
@@ -474,7 +503,10 @@ def plan_deploy_statements(
                 expires_rows=planned.ttl.expires_rows,
                 statement=planned.ttl.statement,
             )
-    statements += [view_ddl.strip() for view_ddl in (result.view_ddls or {}).values()]
+    taken = view_names_held_by_tables(ch_client, db, source.table_name, result.view_ddls)
+    statements += [
+        view_ddl.strip() for name, view_ddl in (result.view_ddls or {}).items() if name not in taken
+    ]
     return DeployStatements(
         qualify_ddl_statements(statements, db), table_exists, ttl_change, columns_added
     )

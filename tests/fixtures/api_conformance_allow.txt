@@ -33,7 +33,6 @@ dry-run DELETE /api/v1/services/{service}/{instance}
 dry-run DELETE /api/v1/sigma/bindings/{rule_id}
 dry-run DELETE /api/v1/sigma/catalogue/{rule_id}
 dry-run DELETE /api/v1/sigma/providers/{name}
-dry-run DELETE /api/v1/sigma/views/{source_name}
 dry-run DELETE /api/v1/sources/{name}
 dry-run PATCH /api/v1/library/{artifact}
 dry-run PATCH /api/v1/repository/preferences
@@ -66,7 +65,6 @@ dry-run POST /api/v1/authoring/scaffold
 dry-run POST /api/v1/cel/check
 dry-run POST /api/v1/cel/check-batch
 dry-run POST /api/v1/field-maps
-dry-run POST /api/v1/field-maps/seed
 dry-run POST /api/v1/governance/admin/actions
 dry-run POST /api/v1/governance/admin/actions/validate
 dry-run POST /api/v1/governance/admin/policies
@@ -110,8 +108,6 @@ dry-run POST /api/v1/sigma/providers
 dry-run POST /api/v1/sigma/providers/{name}/disable
 dry-run POST /api/v1/sigma/providers/{name}/enable
 dry-run POST /api/v1/sigma/providers/{name}/sync
-dry-run POST /api/v1/sigma/views
-dry-run POST /api/v1/sigma/views/{source_name}
 dry-run POST /api/v1/sources
 dry-run POST /api/v1/sources/bulk
 dry-run POST /api/v1/sources/from-catalogue
@@ -155,7 +151,6 @@ dry-run PUT /api/v1/schemas/definitions/derived/{schema_path}
 dry-run PUT /api/v1/services/{service}/{instance}
 dry-run PUT /api/v1/sigma/catalogue/{rule_id}
 dry-run PUT /api/v1/sigma/providers/{name}
-dry-run PUT /api/v1/sigma/views/{source_name}
 dry-run PUT /api/v1/sources/{name}
 dry-run PUT /api/v1/system/retention
 hierarchy DELETE /api/v1/alerts/destinations/{name}
@@ -187,7 +182,6 @@ hierarchy DELETE /api/v1/services/{service}/{instance}
 hierarchy DELETE /api/v1/sigma/bindings/{rule_id}
 hierarchy DELETE /api/v1/sigma/catalogue/{rule_id}
 hierarchy DELETE /api/v1/sigma/providers/{name}
-hierarchy DELETE /api/v1/sigma/views/{source_name}
 hierarchy GET /api/v1/alerts/destinations
 hierarchy GET /api/v1/alerts/destinations/{name}
 hierarchy GET /api/v1/app-contracts/{service}
@@ -286,8 +280,6 @@ hierarchy GET /api/v1/sigma/providers
 hierarchy GET /api/v1/sigma/providers/{name}
 hierarchy GET /api/v1/sigma/selected
 hierarchy GET /api/v1/sigma/syncs/{task_id}
-hierarchy GET /api/v1/sigma/views
-hierarchy GET /api/v1/sigma/views/{source_name}
 hierarchy GET /api/v1/synthetic-data/packs
 hierarchy GET /api/v1/synthetic-data/streams
 hierarchy GET /api/v1/synthetic-data/streams/{operation}
@@ -323,7 +315,6 @@ hierarchy POST /api/v1/authoring/scaffold
 hierarchy POST /api/v1/cel/check
 hierarchy POST /api/v1/cel/check-batch
 hierarchy POST /api/v1/field-maps
-hierarchy POST /api/v1/field-maps/seed
 hierarchy POST /api/v1/governance/admin/actions
 hierarchy POST /api/v1/governance/admin/actions/validate
 hierarchy POST /api/v1/governance/admin/policies
@@ -364,8 +355,6 @@ hierarchy POST /api/v1/sigma/providers
 hierarchy POST /api/v1/sigma/providers/{name}/disable
 hierarchy POST /api/v1/sigma/providers/{name}/enable
 hierarchy POST /api/v1/sigma/providers/{name}/sync
-hierarchy POST /api/v1/sigma/views
-hierarchy POST /api/v1/sigma/views/{source_name}
 hierarchy POST /api/v1/synthetic-data/generate
 hierarchy POST /api/v1/synthetic-data/lookalike
 hierarchy POST /api/v1/synthetic-data/stream
@@ -398,7 +387,6 @@ hierarchy PUT /api/v1/schemas/definitions/derived/{schema_path}
 hierarchy PUT /api/v1/services/{service}/{instance}
 hierarchy PUT /api/v1/sigma/catalogue/{rule_id}
 hierarchy PUT /api/v1/sigma/providers/{name}
-hierarchy PUT /api/v1/sigma/views/{source_name}
 if-match DELETE /api/v1/alerts/destinations/{name}
 if-match DELETE /api/v1/auth/accounts/{username}
 if-match DELETE /api/v1/auth/accounts/{username}/identities/{key}
@@ -426,7 +414,6 @@ if-match DELETE /api/v1/services/{service}/{instance}
 if-match DELETE /api/v1/sigma/bindings/{rule_id}
 if-match DELETE /api/v1/sigma/catalogue/{rule_id}
 if-match DELETE /api/v1/sigma/providers/{name}
-if-match DELETE /api/v1/sigma/views/{source_name}
 if-match DELETE /api/v1/sources/{name}
 if-match PATCH /api/v1/schemas/definitions/{schema_path}
 if-match PATCH /api/v1/sources/{name}
@@ -452,7 +439,6 @@ if-match PUT /api/v1/schemas/definitions/derived/{schema_path}
 if-match PUT /api/v1/services/{service}/{instance}
 if-match PUT /api/v1/sigma/catalogue/{rule_id}
 if-match PUT /api/v1/sigma/providers/{name}
-if-match PUT /api/v1/sigma/views/{source_name}
 if-match PUT /api/v1/sources/{name}
 if-match PUT /api/v1/system/retention
 list-parameter GET /api/v1/apps

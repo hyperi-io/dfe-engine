@@ -63,34 +63,50 @@ def fm_admin_headers(app_with_fieldmaps, fm_client):
     return {"Authorization": f"Bearer {token}"}
 
 
-@pytest.fixture
-def sample_fieldmap():
-    return {
-        "standard": "sigma",
-        "source": None,
-        "version": "1.0.0",
-        "mappings": {
-            "Image": "_json.process.executable",
-            "EventID": "_json.event.code",
-        },
-    }
-
-
 class TestFieldMapsList:
-    def test_list_empty(self, fm_client, fm_admin_headers):
+    def test_a_fresh_deployment_lists_the_shipped_maps(self, fm_client, fm_admin_headers):
         resp = fm_client.get("/api/v1/field-maps", headers=fm_admin_headers)
         assert resp.status_code == 200
-        data = resp.json()
-        assert data["items"] == []
+        listed = {item["standard"] for item in resp.json()["items"]}
+        assert {"sigma", "ecs", "cim", "ocsf"} <= listed
 
     def test_list_requires_auth(self, fm_client):
         resp = fm_client.get("/api/v1/field-maps")
         assert resp.status_code == 401
 
 
+class TestFieldMapsWrite:
+    def test_an_added_standard_is_stored_and_read_back(self, fm_client, fm_admin_headers):
+        body = {
+            "standard": "acme",
+            "mappings": {"who": "user_name", "what": {"json_path": "act.name"}},
+        }
+
+        created = fm_client.post("/api/v1/field-maps", json=body, headers=fm_admin_headers)
+
+        assert created.status_code == 201, created.text
+        stored = fm_client.get("/api/v1/field-maps/acme", headers=fm_admin_headers).json()
+        assert stored["mappings"]["who"] == "user_name"
+        assert stored["mappings"]["what"]["json_path"] == "act.name"
+
+    def test_a_target_that_reads_nothing_is_refused(self, fm_client, fm_admin_headers):
+        body = {"standard": "acme", "mappings": {"who": {"type": "String"}}}
+
+        resp = fm_client.post("/api/v1/field-maps", json=body, headers=fm_admin_headers)
+
+        assert resp.status_code == 422
+
+    def test_a_shipped_default_is_not_written_over(self, fm_client, fm_admin_headers):
+        body = {"standard": "ecs", "mappings": {"user.name": "who"}}
+
+        resp = fm_client.post("/api/v1/field-maps", json=body, headers=fm_admin_headers)
+
+        assert resp.status_code == 409
+
+
 class TestFieldMapsNotFound:
     def test_get_missing_standard(self, fm_client, fm_admin_headers):
-        resp = fm_client.get("/api/v1/field-maps/ecs", headers=fm_admin_headers)
+        resp = fm_client.get("/api/v1/field-maps/nosuch", headers=fm_admin_headers)
         assert resp.status_code == 404
         assert resp.json()["code"] == "not_found"
 
@@ -101,10 +117,3 @@ class TestFieldMapsNotFound:
     def test_delete_missing(self, fm_client, fm_admin_headers):
         resp = fm_client.delete("/api/v1/field-maps/sigma/myhost", headers=fm_admin_headers)
         assert resp.status_code == 404
-
-
-class TestFieldMapsSeed:
-    def test_seed(self, fm_client, fm_admin_headers):
-        resp = fm_client.post("/api/v1/field-maps/seed", headers=fm_admin_headers)
-        assert resp.status_code == 200
-        assert "seeded" in resp.json()

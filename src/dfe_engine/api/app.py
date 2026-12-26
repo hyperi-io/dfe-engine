@@ -493,6 +493,27 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     if tables_bootstrapped:
         request_converge(app.state)
 
+    from dfe_engine.api.deps import get_field_map_registry_optional
+    from dfe_engine.source.view_converge import (
+        CONVERGE_ATTRIBUTE as VIEW_CONVERGE,
+    )
+    from dfe_engine.source.view_converge import converge_source_views, request_view_converge
+
+    def converge_views_now():
+        registry = get_source_registry_optional()
+        return converge_source_views(
+            get_clickhouse_client(settings),
+            settings=current_settings(),
+            load_sources=registry.get_all_sources if registry is not None else tuple,
+            field_maps=get_field_map_registry_optional(),
+        )
+
+    setattr(
+        app.state,
+        VIEW_CONVERGE,
+        ReconcileTrigger(converge_views_now, reconcile="source_views"),
+    )
+
     # After the bootstrap, which is what makes the landing table exist: the seed records the source as deployed, and that must not be claimed before it is true.
     from dfe_engine.source.core_sources import seed_core_sources
 
@@ -515,6 +536,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         def schema_converged() -> None:
             seed_core(tables_bootstrapped=True)
             request_converge(app.state)
+            request_view_converge(app.state)
             # The pass re-applied the dfe-schemas roles over the engine's budgets, and a
             # reconcile that got through before it found no projection tables to fill.
             for name in TRIGGER_ATTRIBUTES:
@@ -619,6 +641,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         source_registry=source_registry,
     )
     stored = start_from_stored_content(cloned, tables_converged=tables_bootstrapped)
+    # In the background, after the sources and their deploy records can be read.
+    if tables_bootstrapped:
+        request_view_converge(app.state)
     await ensure_topics()
     if stored.reconciled:
         sweep_topics(stored.transforms)
@@ -989,6 +1014,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                 await asyncio.to_thread(earlier.close, 10.0)
             retry_schema_pass()
         request_converge(app.state)
+        request_view_converge(app.state)
         for name in TRIGGER_ATTRIBUTES:
             trigger = getattr(app.state, name, None)
             if trigger is not None:
@@ -1076,6 +1102,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     if retention_converge is not None:
         # A pass reads the registry and the deploy repo, so it ends before they close.
         await asyncio.to_thread(retention_converge.close, 10.0)
+    view_converge = getattr(app.state, VIEW_CONVERGE, None)
+    if view_converge is not None:
+        await asyncio.to_thread(view_converge.close, 10.0)
     autostart_tasks = getattr(app.state, "synthetic_autostart", [])
     for task in autostart_tasks:
         task.cancel()

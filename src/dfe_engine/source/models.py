@@ -69,6 +69,11 @@ _SOURCE_PATTERN = re.compile(r"^[a-z]([a-z0-9-]*[a-z0-9])?\Z")
 _SOURCE_MAX_LENGTH = 40
 
 
+# A naming standard names a field-map directory and the suffix of a view.
+# ``\Z``, not ``$``: ``$`` also matches before a trailing newline.
+STANDARD_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]*\Z")
+
+
 def validate_source_name(name: str) -> str:
     """Return *name* if it is a legal ``_source`` label, else raise.
 
@@ -1310,6 +1315,33 @@ class SourceExternal(ExternalPipeline):
     """
 
 
+class FieldTarget(BaseModel):
+    """What a standard field reads, where a column name alone can't say it.
+
+    A view takes ``column`` when its table has it, else the ``json_path`` inside
+    ``_json``, else leaves the field out.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    column: str | None = Field(default=None, description="A column on the source's table")
+    json_path: str | None = Field(
+        default=None,
+        description="A dotted path inside _json (e.g. 'EventID', 'process.command_line')",
+    )
+    type: str | None = Field(
+        default=None,
+        max_length=MAX_COLUMN_TEXT_LENGTH,
+        description="ClickHouse type the value is read as",
+    )
+
+    @model_validator(mode="after")
+    def _reads_something(self) -> FieldTarget:
+        if not (self.column or self.json_path):
+            raise ValueError("a field target needs 'column', 'json_path' or both")
+        return self
+
+
 class SourceView(BaseModel):
     """A naming-standard view this source exposes (sigma, ecs, cim, ocsf).
 
@@ -1318,17 +1350,26 @@ class SourceView(BaseModel):
     over the registry ``field_map`` when both are present.
     """
 
-    standard: str = Field(..., description="Naming standard (sigma, ecs, cim, ocsf)")
+    standard: str | None = Field(
+        default=None,
+        description=(
+            "Naming standard: one the field-map registry holds a map for. Unset follows "
+            "the deployment's fieldmap.default_standard"
+        ),
+    )
     field_map: str | None = Field(
         default=None,
         description="FieldMap registry path for this view (optional)",
     )
-    custom_mappings: dict[str, str] = Field(
+    custom_mappings: dict[str, str | FieldTarget] = Field(
         default_factory=dict,
         description=(
-            "Inline per-source field overrides (standard_field: column_name); "
+            "Inline per-source field overrides, each a column name or a field target; "
             "wins over the registry field_map"
         ),
+    )
+    include_source_columns: bool = Field(
+        default=True, description="Also SELECT * (keep the table's own columns in the view)"
     )
     # Sigma-only logsource binding for rule->source propagation. When set,
     # propagation only binds a rule to this source if the rule's category/service
@@ -1346,17 +1387,20 @@ class SourceView(BaseModel):
 
     @field_validator("standard")
     @classmethod
-    def _validate_standard(cls, v: str) -> str:
-        # Lazy import: the fieldmap package __init__ pulls schema_ddl which
-        # imports this module (circular at import time, fine at validation time).
-        from dfe_engine.fieldmap.models import KNOWN_STANDARDS
-
+    def _validate_standard(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
         normalized = v.lower()
-        if normalized not in KNOWN_STANDARDS:
-            raise ValueError(
-                f"Unknown view standard {v!r}. Valid: {', '.join(sorted(KNOWN_STANDARDS))}"
-            )
+        if not STANDARD_NAME_PATTERN.match(normalized):
+            raise ValueError(f"View standard {v!r} must match [a-z][a-z0-9_]*")
         return normalized
+
+    @model_validator(mode="after")
+    def _overrides_name_their_standard(self) -> SourceView:
+        # Both are written in one standard's field names, which a change of default would not move.
+        if self.standard is None and (self.field_map or self.custom_mappings):
+            raise ValueError("a view with field_map or custom_mappings must name its standard")
+        return self
 
 
 _DEFAULT_SOURCE_VERSION = "1.0.0"
@@ -1481,7 +1525,7 @@ class SourceVersion(BaseModel):
     def _views_one_per_standard(cls, v: list[SourceView]) -> list[SourceView]:
         # Duplicate standards would let view_for() (first wins) and the DDL
         # overlay (last wins) silently disagree - refuse them outright.
-        seen: set[str] = set()
+        seen: set[str | None] = set()
         for view in v:
             if view.standard in seen:
                 raise ValueError(f"duplicate view for standard {view.standard!r}")
@@ -1559,6 +1603,9 @@ class SourceVersion(BaseModel):
         # origin is derived for the API. Writing it back would duplicate match/fetcher.
         raw = self.model_dump(mode="json", by_alias=True, exclude_none=True, exclude={"origin"})
         # Prune empty per-view containers (e.g. custom_mappings: {}) for clean YAML.
+        for view in raw.get("views") or []:
+            if view.get("include_source_columns"):
+                del view["include_source_columns"]
         for entry in [*(raw.get("views") or []), *(raw.get("compat_profiles") or [])]:
             for key in list(entry.keys()):
                 if isinstance(entry[key], (dict, list)) and not entry[key]:

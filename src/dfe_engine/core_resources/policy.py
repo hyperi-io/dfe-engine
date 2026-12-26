@@ -63,10 +63,7 @@ def fieldmap_target_is_core(
     if registry is None or not standard:
         return False
     src = source if source not in (None, "", DEFAULT_MAP_NAME) else None
-    if not registry.map_exists(standard, source=src):
-        return False
-    table = registry._table_name(standard, src)
-    config = registry._store.get(table)
+    config = registry.document(standard, src)
     if not isinstance(config, dict):
         return False
     return config_is_core(config)
@@ -121,9 +118,6 @@ def _fieldmap_mutation_conflict(
     prefix = "/api/v1/field-maps"
     if not path.startswith(prefix):
         return None
-    if path == f"{prefix}/seed":
-        return None
-
     if path == prefix and method == "POST":
         standard, source = parse_fieldmap_post_body(body)
         if fieldmap_target_is_core(standard, source, fieldmap_registry):
