@@ -55,6 +55,7 @@ from .render import (
     render_service_role,
     render_service_user,
     render_tenant_axis,
+    render_tenant_policies,
     render_tier,
 )
 
@@ -258,19 +259,20 @@ class ChRbacReconciler:
     def discover_tenant_reachable_tables(self, dbs: list[str]) -> list[tuple[str, str]]:
         """(db, table) for policy-applicable tables in the tenant-granted dbs.
 
-        Excludes plain views, which read as the caller, dictionaries, temporaries and
-        the inner tables of materialized views. A materialized view stays in, because it
-        reads its table as the view's definer and so past that table's policy. The caller
-        deny-policies whichever of these carry no ``_org_id``.
+        Excludes dictionaries, temporaries and each plain view that reads as its caller. A
+        view that reads as its definer, or with no check, reads past its table's policy, so
+        it needs one of its own, as a materialized view does. The inner table a materialized
+        view stores in is a table like any other. The caller deny-policies whichever of
+        these carry no ``_org_id``.
         """
         if not dbs:
             return []
         rows = self._client.query(
             "SELECT database, name FROM system.tables "
             "WHERE database IN {dbs:Array(String)} "
-            "AND (engine = 'MaterializedView' OR engine NOT LIKE '%View%') "
-            "AND engine != 'Dictionary' "
-            "AND is_temporary = 0 AND name NOT LIKE '.inner%' "
+            "AND (engine != 'View' "
+            "OR match(create_table_query, 'SQL SECURITY (DEFINER|NONE)')) "
+            "AND engine != 'Dictionary' AND is_temporary = 0 "
             "ORDER BY database, name",
             parameters={"dbs": dbs},
         ).result_rows
@@ -287,12 +289,17 @@ class ChRbacReconciler:
         return [t for t in org_tables if t in readable]
 
     def _fenced_tables(self) -> set[tuple[str, str]]:
-        """(db, table) for every table already holding its tenant policy."""
+        """(db, table) for every table whose tenant policy names the current tenant role."""
         return {
             (db, table)
-            for name, db, table in self._existing_row_policies()
-            if name == tenant_policy_name(db, table)
+            for name, db, table, roles in self._policy_roles()
+            if name == tenant_policy_name(db, table) and tenant_role() in roles
         }
+
+    def _former_tenant_roles(self) -> list[str]:
+        """The roles a tenant policy names other than the current one, which a rename leaves."""
+        named = {role for *_, roles in self._policy_roles() for role in roles}
+        return sorted(named - {tenant_role()})
 
     def _existing_roles(self) -> set[str]:
         rows = self._client.query("SELECT name FROM system.roles").result_rows
@@ -317,12 +324,16 @@ class ChRbacReconciler:
         ).result_rows
         return {r[0] for r in rows}
 
-    def _existing_row_policies(self) -> list[tuple[str, str, str]]:
+    def _policy_roles(self) -> list[tuple[str, str, str, list[str]]]:
+        """(short_name, database, table, roles named) of every tenant policy."""
         rows = self._client.query(
-            "SELECT short_name, database, table FROM system.row_policies "
+            "SELECT short_name, database, table, apply_to_list FROM system.row_policies "
             "WHERE short_name LIKE 'dfe_rowpol_%'"
         ).result_rows
-        return [(r[0], r[1], r[2]) for r in rows]
+        return [(r[0], r[1], r[2], list(r[3])) for r in rows]
+
+    def _existing_row_policies(self) -> list[tuple[str, str, str]]:
+        return [(name, db, table) for name, db, table, _roles in self._policy_roles()]
 
     # ---- secret mint-or-reuse -------------------------------------------
 
@@ -477,9 +488,47 @@ class ChRbacReconciler:
         late = [t for t in self.discover_org_id_tables(dbs) if t not in known]
         if not late:
             return []
-        stmts = render_tenant_axis(late) + render_rule_reads(self._rule_tables(late))
+        former = self._former_tenant_roles()
+        stmts = render_tenant_axis(late, former=former)
+        stmts += render_rule_reads(self._rule_tables(late), former=former)
         self._apply(stmts, result)
         return stmts
+
+    def _retire_tenant_roles(
+        self,
+        former: list[str],
+        org_tables: list[tuple[str, str]],
+        deny_tables: list[tuple[str, str]],
+        result: ReconcileResult,
+    ) -> list[str]:
+        """Drop each ``former`` tenant role once each of its holders has the current one.
+
+        A role somebody holds without it, or a policy still names, is left for the next
+        run, since dropping it would leave that holder unfiltered.
+
+        Returns:
+            The statements run.
+        """
+        if not former:
+            return []
+        rows = self._client.query(
+            "SELECT granted_role_name, user_name, role_name FROM system.role_grants"
+        ).result_rows
+        holders: dict[str, set[tuple[str | None, str | None]]] = {}
+        for granted, user, role in rows:
+            holders.setdefault(granted, set()).add((user, role))
+        current = holders.get(tenant_role(), set())
+        held = [role for role in former if not holders.get(role, set()) <= current]
+        if held:
+            logger.warning("former tenant role kept: a holder lacks the current one", roles=held)
+        policies = render_tenant_policies(org_tables, deny_tables, former=held)
+        self._apply(policies, result)
+        named = self._former_tenant_roles()
+        drops = [
+            f"DROP ROLE IF EXISTS {quote_identifier(role)}" for role in former if role not in named
+        ]
+        self._apply(drops, result)
+        return policies + drops
 
     # ---- pure render -----------------------------------------------------
 
@@ -501,12 +550,15 @@ class ChRbacReconciler:
         service_hashes: dict[str, str],
         rule_tables: Collection[tuple[str, str]],
         fenced: Collection[tuple[str, str]],
+        former: Collection[str],
     ) -> list[str]:
         """The role a hunt rule runs under, or none while the runner has no minted user."""
         runner = next((r for r in service_roles if r.name == HUNT_RUNNER), None)
         if runner is None or not runner.mint_user or runner.name not in service_hashes:
             return []
-        return render_rule_role(runner, database=self._database, tables=rule_tables, fenced=fenced)
+        return render_rule_role(
+            runner, database=self._database, tables=rule_tables, fenced=fenced, former=former
+        )
 
     def render_all(
         self,
@@ -524,6 +576,7 @@ class ChRbacReconciler:
         fenced: Collection[tuple[str, str]] = (),
         existing_roles: Collection[str] | None = None,
         missing_roles: list[str] | None = None,
+        former: Collection[str] = (),
     ) -> list[str]:
         """Full ordered DDL (spec 7), pure given ``org_tables`` and the minted ``*_hashes``.
 
@@ -539,6 +592,9 @@ class ChRbacReconciler:
         replacing GRANT cannot fail whole and leave a demoted user its old roles. A
         user whose tier role is missing is dropped. Each role left out is appended
         to ``missing_roles`` as ``<role> for <user>``. None grants every role named.
+
+        ``former`` are the names the tenant role had before a rename. Every policy names
+        them beside the current one, and each user keeps its roles until all of them do.
         """
         tiers = resolve_grant_databases(tiers, self._database)
         service_roles = resolve_grant_databases(service_roles, self._database)
@@ -548,8 +604,9 @@ class ChRbacReconciler:
         stmts += self._render_service_identities(service_roles, service_hashes)
         default_analyst = _default_tier_name(tiers, "analyst")
         default_tier_role = role_name(default_analyst)
-        stmts += render_tenant_axis(org_tables, deny_tables)
-        stmts += self._render_rule_role(service_roles, service_hashes, rule_tables, fenced)
+        stmts += render_tenant_axis(org_tables, deny_tables, former=former)
+        policies = render_tenant_policies(org_tables, deny_tables or (), former=former)
+        stmts += self._render_rule_role(service_roles, service_hashes, rule_tables, fenced, former)
         available = (
             None
             if existing_roles is None
@@ -572,6 +629,7 @@ class ChRbacReconciler:
                 tier_role=tier_role,
                 org_ids=org_ids,
                 extra_roles=[r for r in extra if r not in absent],
+                after=policies if former else (),
             )
 
         # The org's pinned user: the identity its hyperdx team connects as.
@@ -636,6 +694,7 @@ class ChRbacReconciler:
 
         missing_roles: list[str] = []
         existing_roles = self._existing_roles()
+        former = self._former_tenant_roles()
         stmts = self.render_all(
             tiers=tiers,
             service_roles=service_roles,
@@ -650,6 +709,7 @@ class ChRbacReconciler:
             fenced=self._fenced_tables(),
             existing_roles=existing_roles,
             missing_roles=missing_roles,
+            former=former,
         )
         for entry in missing_roles:
             logger.warning("CH RBAC role not granted: it does not exist", role=entry)
@@ -672,8 +732,9 @@ class ChRbacReconciler:
         self._forget_dropped_groups(
             _stale_group_users(existing_group_users, bindings), bindings, failed, result
         )
+        retired = self._retire_tenant_roles(former, org_tables, deny_tables, result)
         late = self._open_late_tables(org_set, result)
-        result.statements = stmts + materialise + late
+        result.statements = stmts + materialise + retired + late
         result.dropped = drops
 
         if result.errors:
@@ -704,11 +765,12 @@ class ChRbacReconciler:
         hashes = self._service_hashes(service_roles, result)
         stmts = self._render_service_identities(service_roles, hashes)
         org_tables = self.discover_org_id_tables([self._database])
+        former = self._former_tenant_roles()
         rule_role = self._render_rule_role(
-            service_roles, hashes, self._rule_tables(org_tables), self._fenced_tables()
+            service_roles, hashes, self._rule_tables(org_tables), self._fenced_tables(), former
         )
         if rule_role:
-            stmts += render_tenant_axis(org_tables) + rule_role
+            stmts += render_tenant_axis(org_tables, former=former) + rule_role
         self._apply(stmts, result)
         if rule_role:
             stmts += self._open_late_tables(org_tables, result, [self._database])
@@ -771,8 +833,9 @@ def fence_tables(
 
     applied = 0
     failed: set[str] = set()
-    pending = render_tenant_axis(org_tables, deny_tables)
-    pending += render_rule_reads(reconciler._rule_tables(org_tables))
+    former = reconciler._former_tenant_roles()
+    pending = render_tenant_axis(org_tables, deny_tables, former=former)
+    pending += render_rule_reads(reconciler._rule_tables(org_tables), former=former)
     while pending:
         stmt = pending.pop(0)
         if not failed.isdisjoint(getattr(stmt, "after", ())):

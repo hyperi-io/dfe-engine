@@ -13,6 +13,7 @@ diff, both of which are pure functions.
 """
 
 import hashlib
+import re
 from collections.abc import Generator
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -27,6 +28,7 @@ from dfe_engine.governance.ch.models import (
     ChTier,
     GroupChBinding,
     tenant_policy_name,
+    tenant_role,
 )
 from dfe_engine.governance.ch.reconciler import (
     ChRbacReconciler,
@@ -116,7 +118,7 @@ class _DiscoveringAdminClient(_FakeAdminClient):
         if "FROM system.tables" in sql:
             return SimpleNamespace(result_rows=REACHABLE_TABLES + self._extra)
         if "FROM system.row_policies" in sql:
-            return SimpleNamespace(result_rows=self._held)
+            return SimpleNamespace(result_rows=[(*held, [tenant_role()]) for held in self._held])
         return super().query(sql=sql, parameters=parameters)
 
 
@@ -479,6 +481,99 @@ class TestReconcileKeepsRulesFenced:
         policy = tenant_policy_name("dfe", "gone")
         both = ["REVOKE SELECT", f"DROP ROW POLICY IF EXISTS `{policy}`"]
         assert about == ([] if refused else both)
+
+
+class _RenamedAdminClient(_DiscoveringAdminClient):
+    """A server whose tenant policies and one org user still name the role ``was_tenant``.
+
+    ``outsider`` adds a user no reconcile renders, who holds only that role. Each policy
+    follows the last statement that wrote it, and a statement holding ``refused`` fails.
+    """
+
+    def __init__(self, *, outsider: bool = False, refused: str = "") -> None:
+        super().__init__()
+        self._refused = refused
+        self.steps: list[tuple[str, list[tuple[str, str]]]] = []
+        self.policies = {
+            tenant_policy_name(db, table): (db, table, ["was_tenant"])
+            for db, table in REACHABLE_TABLES
+        }
+        self.holders = {"dfe_org_acme": ["was_tenant"]}
+        if outsider:
+            self.holders["by_hand"] = ["was_tenant"]
+
+    def query(self, sql: str, parameters: dict | None = None) -> SimpleNamespace:
+        if "FROM system.row_policies" in sql:
+            return SimpleNamespace(result_rows=[(n, *held) for n, held in self.policies.items()])
+        if "FROM system.role_grants" in sql:
+            rows = [(role, user, None) for user, held in self.holders.items() for role in held]
+            return SimpleNamespace(result_rows=rows)
+        return super().query(sql, parameters)
+
+    def command(self, stmt: str) -> None:
+        if self._refused and self._refused in stmt:
+            raise RuntimeError("Code: 497. DB::Exception: refused")
+        super().command(stmt)
+        names = re.findall(r"`([^`]+)`", stmt)
+        if stmt.startswith("ALTER ROW POLICY"):
+            policy, db, table, *roles = names
+            self.policies[policy] = (db, table, roles)
+        elif stmt.startswith("GRANT `") and "WITH REPLACE" in stmt:
+            *roles, user = names
+            self.holders[user] = roles
+        self.steps.append((stmt, self.unfiltered()))
+
+    def unfiltered(self) -> list[tuple[str, str]]:
+        """Each (user, table) where the user holds no role the table's policy names."""
+        return [
+            (user, table)
+            for user, held in self.holders.items()
+            for _db, table, named in self.policies.values()
+            if not set(held) & set(named)
+        ]
+
+
+class TestTenantRoleRename:
+    """A renamed tenant role takes over with no org user left unfiltered on the way."""
+
+    @pytest.mark.parametrize(
+        ("outsider", "refused", "moved", "retired"),
+        [
+            pytest.param(False, "", True, True, id="moved"),
+            pytest.param(True, "", True, False, id="still-held"),
+            pytest.param(False, "ON `dfe`.`main` AS", False, False, id="policy-refused"),
+        ],
+    )
+    def test_no_step_leaves_a_holder_unfiltered(self, tmp_path, outsider, refused, moved, retired):
+        client = _RenamedAdminClient(outsider=outsider, refused=refused)
+
+        ChRbacReconciler(
+            client,
+            secrets_store=build_secrets(SecretsSettings(provider="file", path=str(tmp_path))),
+            database="dfe",
+        ).reconcile(
+            tiers=[ChTier(name="t", kind="analyst", default=True, grants=["SELECT ON {db}.*"])],
+            service_roles=[],
+            orgs=[_org("acme", ["acme"])],
+            bindings=[],
+        )
+
+        assert [step for step in client.steps if step[1]] == []
+        granted = ["dfe_t_role", "dfe_tenant_role"] if moved else ["was_tenant"]
+        assert client.holders["dfe_org_acme"] == granted
+        assert ("DROP ROLE IF EXISTS `was_tenant`" in client.executed) is retired
+        named = ["dfe_tenant_role"] if retired else ["dfe_tenant_role", "was_tenant"]
+        for _db, table, roles in client.policies.values():
+            assert roles == (["was_tenant"] if f"`{table}`" in refused else named), table
+
+    def test_a_deploys_fence_keeps_naming_the_former_role(self):
+        client = _RenamedAdminClient()
+
+        fence_tables(client, database="dfe")
+
+        named = [roles for _db, _table, roles in client.policies.values()]
+        assert named == [["dfe_tenant_role", "was_tenant"]] * len(REACHABLE_TABLES)
+        assert not [stmt for stmt in client.executed if "DROP ROLE" in stmt]
 
 
 class TestReconcileServiceRoles:

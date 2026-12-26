@@ -44,6 +44,7 @@ from dfe_engine.clickhouse.quoting import plain_table_name
 from dfe_engine.fieldmap.registry import FieldMapError
 from dfe_engine.gitcrud import GitCrud, ResourceNotFoundError
 from dfe_engine.gitcrud.routing import WritePosture
+from dfe_engine.hunts.hunt_target_check import DETECTION_TABLE
 from dfe_engine.hunts.rule_creation_service import service_from_settings
 from dfe_engine.outbound_tls import OutboundTls
 from dfe_engine.outbound_url import confine_outbound_url
@@ -1021,16 +1022,24 @@ def _propagator(
     )
 
 
-def _hold_results_table(name: str, settings: Any) -> None:
-    """Refuse a results table the runner can't write to, and give any other its row policy.
+def _hold_results_tables(requested: str, propagator: SigmaPropagator, settings: Any) -> None:
+    """Refuse a run writing to a results table the runner can't, and give each other its row policy.
 
-    An unqualified name is in the data database, where the ``{source}_sigma`` views are.
+    A new hunt writes to ``requested`` and a stored one to the table it names. An
+    unqualified name is in the data database, where the ``{source}_sigma`` views are.
 
     Raises:
         ProblemError: 422 ``invalid_target``.
     """
-    database, table = plain_table_name(name)
-    targets = [(database or settings.clickhouse.effective_data_database, table)]
+    targets: dict[tuple[str, str], None] = {}
+    for name in (requested, *propagator.stored_hunt_targets()):
+        try:
+            database, table = plain_table_name(name or DETECTION_TABLE)
+        except ValueError as exc:
+            raise ProblemError(
+                422, f"Nothing propagated: {exc}", code=ErrorCode.INVALID_TARGET
+            ) from exc
+        targets[(database or settings.clickhouse.effective_data_database, table)] = None
     service = service_from_settings(settings)
     refusal = service.targets_error(targets)
     if refusal:
@@ -1104,7 +1113,8 @@ async def propagate(
     A production+team run commits each generated rule and hunt to its own review
     branch rather than the branch the hunt runner syncs. The report carries every
     branch and PR, and ``X-DFE-Review-Required`` says so on a run that completed
-    inline. 422 ``invalid_target`` when the runner can't write to ``hunt_target_table``.
+    inline. 422 ``invalid_target`` when the runner can't write to ``hunt_target_table``, or
+    to the results table of a stored hunt the run binds rules into.
     422 ``unknown_org`` when ``hunt_customers`` names no registered org, and 403
     ``org_not_granted`` when it names one the caller may not read.
     """
@@ -1113,7 +1123,9 @@ async def propagate(
     refuse_unknown_orgs(request, options.hunt_customers)
     propagator = _propagator(request, rules, hunts, user.user_id)
     if options.create_hunts:
-        await asyncio.to_thread(_hold_results_table, options.hunt_target_table, settings)
+        await asyncio.to_thread(
+            _hold_results_tables, options.hunt_target_table, propagator, settings
+        )
     manager = _task_manager(request)
     info = manager.submit("sigma:propagate", _run_propagate, propagator, options)
     audit_resource_change(user.user_id, "sigma_propagation", "selection", "propagated")

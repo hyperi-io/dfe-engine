@@ -331,17 +331,17 @@ def invoke_action(
             if target not in unreadable or exc.problem.code != SCALE_DOWN_REFUSAL:
                 raise
             raise ProblemError(
-                400, f"{target}:{change.path}: {_UNREAD_REFUSAL}", code=SCALE_DOWN_REFUSAL
+                403, f"{target}:{change.path}: {_UNREAD_REFUSAL}", code="action_forbidden"
             ) from exc
 
     for (cls, resource), document in preview.documents.items():
         refusal = _target_refusal(request, cls, resource, document)
-        if refusal is not None:
-            raise ProblemError(
-                422,
-                f"{cls}/{resource}: {told(cls, resource, refusal)}",
-                code=ErrorCode.INVALID_TARGET,
-            )
+        if refusal is None:
+            continue
+        target = f"{cls}/{resource}"
+        if target in unreadable:
+            raise ProblemError(403, f"{target}: {_UNREAD_REFUSAL}", code="action_forbidden")
+        raise ProblemError(422, f"{target}: {refusal}", code=ErrorCode.INVALID_TARGET)
 
     diff = _shown_diff(preview.diff, unreadable)
     if dry_run:

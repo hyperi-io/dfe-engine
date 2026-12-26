@@ -264,11 +264,17 @@ _REFUSED = {
         {("helmvars", "dfe-fetcher-acme-values", "keda.maxReplicas"): 3},
         "does not exist",
     ),
+    "invalid_target": ({("hunts", "beacon", "enabled"): True}, "dfe.gone"),
 }
-_HIDDEN_CODES = {
-    "policy_violation": "action_forbidden",
-    "credential_reentry_required": "action_forbidden",
-}
+_HIDDEN_CODES = dict.fromkeys(
+    (
+        "credential_reentry_required",
+        "invalid_target",
+        "policy_violation",
+        "scale_down_refused",
+    ),
+    "action_forbidden",
+)
 """The refusals whose own code would give the reason, and the code a caller kept from it reads."""
 
 
@@ -276,13 +282,15 @@ _HIDDEN_CODES = {
 @pytest.mark.parametrize("code", list(_REFUSED))
 @pytest.mark.parametrize("reads", [True, False], ids=["reader", "no-reads"])
 def test_an_action_refusal_quotes_only_what_the_caller_may_read(
-    dialled, caller, route, code, reads
+    dialled, caller, results_tables, route, code, reads
 ):
+    paused = {"enabled": False, "global_target_table_name": "dfe.gone"}
+    dialled.put("hunts", "beacon", dialled.get("hunts", "beacon") | paused, actor="a")
     changes, quoted = _REFUSED[code]
     ((cls, name, path),) = changes
     action = _dial(changes)
     dialled.put("actions", "dial", action, actor="a")
-    grants = ["helmvars:read", "rule:read"] if reads else []
+    grants = ["helmvars:read", "hunt:read", "rule:read"] if reads else []
     author = caller([*_AUTHOR, "action:invoke:dial", *grants], scoped=False)
 
     if route == "validate":
@@ -292,11 +300,14 @@ def test_an_action_refusal_quotes_only_what_the_caller_may_read(
     else:
         resp = author.post(f"{_ACTIONS}/actions/dial/invoke")
         assert resp.json()["code"] == (code if reads else _HIDDEN_CODES.get(code, code))
+        if resp.json()["code"] == "action_forbidden":
+            assert resp.status_code == 403
         told = resp.json()["detail"]
 
     assert (quoted in told) is reads, told
     if not reads:
         whole = code in ("invalid_document", "policy_violation")
+        whole |= (code, route) == ("invalid_target", "invoke")
         where = f"{cls}/{name}" + ("" if whole else f":{path}")
         assert told == f"{where}: refused, and the reason is not shown because you may not read it"
 

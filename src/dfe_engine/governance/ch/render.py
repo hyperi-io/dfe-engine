@@ -184,9 +184,27 @@ def _tenant_predicate() -> str:
     return f"has(splitByChar(',', getSetting('{tenant_setting()}')), _org_id)"
 
 
+def render_tenant_policies(
+    tables: Collection[tuple[str, str]],
+    deny_tables: Collection[tuple[str, str]] = (),
+    *,
+    former: Collection[str] = (),
+) -> list[str]:
+    """The policies of :func:`render_tenant_axis`, on their own."""
+    role = ", ".join(quote_identifier(name) for name in (tenant_role(), *former))
+    stmts: list[str] = []
+    for db, table in tables:
+        stmts += _tenant_policy(db, table, using=_tenant_predicate(), role=role)
+    for db, table in deny_tables:
+        stmts += _tenant_policy(db, table, using="0", role=role)
+    return stmts
+
+
 def render_tenant_axis(
     tables: list[tuple[str, str]],
     deny_tables: list[tuple[str, str]] | None = None,
+    *,
+    former: Collection[str] = (),
 ) -> list[str]:
     """DDL for the SHARED tenant axis: one role, its system grants, a policy per table.
 
@@ -201,6 +219,9 @@ def render_tenant_axis(
     by every org (the hunt orchestration tables are this class). Each gets a
     RESTRICTIVE ``USING 0`` policy so a tenant reads nothing from it.
 
+    ``former`` are the names the tenant role had before a rename. Every policy keeps naming
+    them, so a user not yet granted the current role stays filtered.
+
     RESTRICTIVE-only is required (spec 5.2): a user not holding
     ``dfe_tenant_role`` is targeted by no policy and reads ALL rows. A holder reads
     only its pinned ids. NEVER emit a PERMISSIVE policy here - it would flip the
@@ -214,11 +235,7 @@ def render_tenant_axis(
     # these four. The server config alone would leave a tenant staring at an
     # empty source.
     stmts.append(ReplacingGrant(role, list(tenant_system_grants())))
-    for db, table in tables:
-        stmts += _tenant_policy(db, table, using=_tenant_predicate(), role=role)
-    for db, table in deny_tables or []:
-        stmts += _tenant_policy(db, table, using="0", role=role)
-    return stmts
+    return stmts + render_tenant_policies(tables, deny_tables or (), former=former)
 
 
 def _tenant_policy(db: str, table: str, *, using: str, role: str) -> list[str]:
@@ -260,10 +277,13 @@ def render_policy_drop(policy: str, db: str, table: str, *, closes_rule_read: bo
     return [revoke, FencedGrant(drop, after=(revoke,))]
 
 
-def render_rule_reads(tables: Collection[tuple[str, str]]) -> list[str]:
+def render_rule_reads(
+    tables: Collection[tuple[str, str]], *, former: Collection[str] = ()
+) -> list[str]:
     """DDL letting a hunt rule read ``tables``, each only once its tenant policy is in place.
 
-    Runs after :func:`render_tenant_axis` has rendered the same tables' policies.
+    Runs after :func:`render_tenant_axis` has rendered the same tables' policies with the
+    same ``former``.
     """
     role = quote_identifier(hunt_rule_role())
     base = _rule_role_base()
@@ -272,12 +292,7 @@ def render_rule_reads(tables: Collection[tuple[str, str]]) -> list[str]:
         *(
             FencedGrant(
                 f"GRANT {_select_on(db, table)} TO {role}",
-                after=(
-                    *base,
-                    *_tenant_policy(
-                        db, table, using=_tenant_predicate(), role=quote_identifier(tenant_role())
-                    ),
-                ),
+                after=(*base, *render_tenant_policies([(db, table)], former=former)),
             )
             for db, table in tables
         ),
@@ -299,6 +314,7 @@ def render_rule_role(
     database: str,
     tables: Collection[tuple[str, str]],
     fenced: Collection[tuple[str, str]],
+    former: Collection[str] = (),
 ) -> list[str]:
     """DDL for the role a hunt rule's statement runs under, and its grant to the runner's user.
 
@@ -315,6 +331,7 @@ def render_rule_role(
         tables: The ``_org_id`` tables a rule may read, whose policies are rendered before this.
         fenced: Those holding a tenant policy before this run. They stay readable
             throughout. The rest open once their policy is in place.
+        former: The former tenant roles those policies were rendered with.
     """
     role = quote_identifier(hunt_rule_role())
     user = quote_identifier(runner.user())
@@ -325,7 +342,7 @@ def render_rule_role(
     return [
         *base,
         ReplacingGrant(role, kept, after=base),
-        *render_rule_reads([t for t in tables if t not in fenced])[len(base) :],
+        *render_rule_reads([t for t in tables if t not in fenced], former=former)[len(base) :],
         own_reads,
         FencedGrant(f"GRANT {role} TO {user}", after=(*base, own_reads)),
     ]
@@ -338,6 +355,7 @@ def render_pinned_user(
     tier_role: str,
     org_ids: list[str],
     extra_roles: list[str] | None = None,
+    after: Collection[str] = (),
 ) -> list[str]:
     """DDL for a tenant-scoped (or unrestricted) CH user.
 
@@ -365,7 +383,8 @@ def render_pinned_user(
 
     The role GRANT replaces the user's whole role set in one statement, so a
     demoted tier, a dropped ``extra_roles`` entry or a lifted tenant pin is
-    revoked rather than left granted beside the new set.
+    revoked rather than left granted beside the new set. ``after`` holds it back as it does
+    a :class:`FencedGrant`.
     """
     qu = quote_identifier(user)
     roles = [tier_role, *(extra_roles or [])]
@@ -376,7 +395,7 @@ def render_pinned_user(
     stmts = [
         f"CREATE USER IF NOT EXISTS {qu} IDENTIFIED WITH sha256_hash BY {quote_literal(pw_hash)}",
         f"ALTER USER {qu} IDENTIFIED WITH sha256_hash BY {quote_literal(pw_hash)}",
-        f"GRANT {granted} TO {qu} WITH REPLACE OPTION",
+        FencedGrant(f"GRANT {granted} TO {qu} WITH REPLACE OPTION", after=after),
     ]
     if pin:
         stmts.append(f"ALTER USER {qu} SETTINGS {tenant_setting()} = {quote_literal(pin)} READONLY")

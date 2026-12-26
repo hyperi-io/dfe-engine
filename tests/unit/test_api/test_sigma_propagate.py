@@ -22,6 +22,7 @@ from dfe_engine.hunts.deploy_repo import DeployRepoStore
 from dfe_engine.hunts.hunt_config_registry import HuntConfigRegistry
 from dfe_engine.hunts.rule_registry import RuleRegistry
 from tests.support.held_callers import caller_in_group, define_role
+from tests.support.results_tables import INSERT_COLUMNS
 
 pytestmark = pytest.mark.usefixtures("customer_orgs")
 
@@ -188,6 +189,36 @@ def test_a_results_table_the_runner_cannot_write_to_stops_the_run(
     assert "dfe.alerts lacks the columns" in resp.json()["detail"]
     assert results_tables.fenced == []
     assert client.get("/api/v1/sigma/bindings", headers=admin_headers).json()["items"] == []
+
+
+@pytest.mark.parametrize(
+    ("columns", "enabled", "status", "fenced"),
+    [
+        pytest.param(INSERT_COLUMNS, True, 200, [("dfe", "alerts")], id="fits"),
+        pytest.param(["rule_id"], True, 422, [], id="lacks-columns"),
+        pytest.param(["rule_id"], False, 200, [], id="disabled"),
+    ],
+)
+def test_an_existing_hunts_own_results_table_is_checked(
+    client, app, admin_headers, tmp_path, results_tables, columns, enabled, status, fenced
+):
+    _wire_gitcrud(app, tmp_path)
+    _add_windows_source()
+    _seed_selected(client, admin_headers, tmp_path)
+    assert client.post("/api/v1/sigma/propagate", headers=admin_headers).status_code == 200
+    hunts = _registries["hunt_configs"]
+    stored = hunts.get("sigma_hunt_windows-audit")
+    stored |= {"global_target_table_name": "alerts", "enabled": enabled}
+    hunts.save("sigma_hunt_windows-audit", stored, created_by="a")
+    results_tables.hold("alerts", columns=columns)
+
+    resp = client.post("/api/v1/sigma/propagate", headers=admin_headers)
+
+    assert resp.status_code == status, resp.text
+    if status == 422:
+        assert resp.json()["code"] == "invalid_target"
+        assert "dfe.alerts lacks the columns" in resp.json()["detail"]
+    assert results_tables.fenced == fenced
 
 
 def test_a_run_that_binds_no_hunt_leaves_the_results_table_alone(
