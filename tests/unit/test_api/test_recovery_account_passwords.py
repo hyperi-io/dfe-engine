@@ -23,6 +23,7 @@ whoever copies the fixture next.
 import contextlib
 import re
 import secrets
+import subprocess
 import time
 from collections.abc import Generator
 from pathlib import Path
@@ -30,6 +31,7 @@ from typing import Literal
 
 import jwt
 import pytest
+from dulwich import porcelain
 from dulwich.objects import Blob, Commit, Tree
 from dulwich.refs import Ref
 from dulwich.repo import Repo
@@ -44,8 +46,8 @@ from dfe_engine.auth import account_durability, admin_retirement, breakglass, re
 from dfe_engine.auth.accounts import hash_password, matches_digest
 from dfe_engine.auth.auth_settings import AuthSettingsError
 from dfe_engine.auth.reauth import REAUTH_HEADER
-from dfe_engine.gitcrud.forge import PullRequest
-from dfe_engine.gitops.repo import GitopsRemoteError, GitopsRepo
+from dfe_engine.gitcrud.forge import ForgeError, PullRequest
+from dfe_engine.gitops.repo import GitopsRefusedError, GitopsRemoteError, GitopsRepo
 from dfe_engine.secrets import build_secrets
 from dfe_engine.settings import (
     APISettings,
@@ -63,6 +65,7 @@ from dfe_engine.settings import (
     SourceSettings,
 )
 from tests.support.accounts import session_token
+from tests.support.deploy_remote import seeded_remote
 from tests.support.merge_commits import make_head_a_merge
 from tests.support.orgs import name_your_org
 from tests.support.present import present
@@ -1344,3 +1347,195 @@ class TestTokensBesideSettingsThatDoNotLoad:
             "Recovery tokens don't work until the deploy repo's auth settings are fixed"
         )
         assert held == content
+
+
+def _pushing(tmp_path: Path, settings: DFESettings) -> Path:
+    """Give *settings* a deploy remote to push to, and return it."""
+    remote, branch = seeded_remote(tmp_path)
+    settings.gitops = GitopsSettings(
+        enabled=True,
+        repo_url=str(remote),
+        branch=branch,
+        local_path=str(tmp_path / "deploy"),
+        push=True,
+        mode=settings.gitops.mode,
+    )
+    return remote
+
+
+def _refuse_push(refspec: bytes) -> None:
+    raise GitopsRefusedError("the remote refused the push -- protected branch")
+
+
+def _merge(clone: Path, branch: str) -> subprocess.CompletedProcess[str]:
+    """``git merge`` of the review *branch* into the clone's main, as the operator runs it."""
+    identity = ["-c", "user.name=op", "-c", "user.email=op@example.com"]
+    return subprocess.run(
+        ["git", "-C", str(clone), *identity, "merge", "--no-ff", "-m", "review", branch],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+
+
+class TestATokenUsedWhileANewSetWaits:
+    """Rotating after a leak must not be blocked by whoever holds an old token."""
+
+    @pytest.mark.parametrize("sign_out", [False, True], ids=["signed-in", "signed-out"])
+    def test_the_review_still_merges(self, tmp_path, sign_out):
+        settings = _settings(tmp_path, gitops=True, env=PROD)
+        with _booted(settings) as (app, client):
+            app.state.forge = None
+            headers = _alice(app, settings)
+            clone = app.state.gitcrud.repo_path
+
+            def _set() -> tuple[list[str], str]:
+                resp = client.post(f"{_RECOVERY}/tokens", json={"count": 2}, headers=headers)
+                assert resp.status_code == 201, resp.text
+                return resp.json()["tokens"], resp.json()["git"]["pending"]["branch"]
+
+            old, first_review = _set()
+            assert _merge(clone, first_review).returncode == 0
+            new, second_review = _set()
+            session = _token_session(client, old[0])
+            if sign_out:
+                assert client.post("/api/v1/auth/logout", headers=session).status_code < 300
+            merged = _merge(clone, second_review)
+            fresh = _redeem(client, new[0])
+            revoked = _redeem(client, old[1])
+
+        assert merged.returncode == 0, merged.stdout + merged.stderr
+        assert fresh.status_code == 200, fresh.text
+        assert revoked.status_code == 401, revoked.text
+
+
+class TestARefusedPush:
+    """A deploy repo that won't take the engine's push, as a protected branch won't."""
+
+    def test_a_sign_in_answers_503_and_leaves_the_token_unused(self, tmp_path, monkeypatch):
+        settings = _settings(tmp_path, gitops=True)
+        _pushing(tmp_path, settings)
+        with _booted(settings) as (app, client):
+            token = _issue(client, _alice(app, settings), count=1)[0]
+            with monkeypatch.context() as patched, _audited() as events:
+                patched.setattr(app.state.gitcrud.repo, "_push_refspec", _refuse_push)
+                refused = _redeem(client, token)
+            later = _redeem(client, token)
+
+        assert (refused.status_code, refused.json()["code"]) == (503, "service_unavailable")
+        assert "git identity can push" in refused.json()["detail"]
+        logins = [e["allowed"] for e in events if e["event"] == "auth.recovery_token.login"]
+        assert logins == [False]
+        assert later.status_code == 200, later.text
+
+    def test_a_sign_in_the_remote_fails_otherwise_answers_503(self, tmp_path, monkeypatch):
+        def _fail(refspec: bytes) -> None:
+            raise GitopsRemoteError("authentication failed for the deploy repo")
+
+        settings = _settings(tmp_path, gitops=True)
+        _pushing(tmp_path, settings)
+        with _booted(settings) as (app, client):
+            token = _issue(client, _alice(app, settings), count=1)[0]
+            monkeypatch.setattr(app.state.gitcrud.repo, "_push_refspec", _fail)
+            refused = _redeem(client, token)
+
+        assert (refused.status_code, refused.json()["code"]) == (503, "service_unavailable")
+        assert "authentication" not in refused.json()["detail"]
+
+    def test_a_session_that_cannot_be_ended_makes_no_admin(self, tmp_path, monkeypatch):
+        settings = _settings(tmp_path, gitops=True)
+        _pushing(tmp_path, settings)
+        password = secrets.token_urlsafe(16)
+        with _booted(settings) as (app, client):
+            token = _issue(client, _alice(app, settings), count=1)[0]
+            session = _token_session(client, token)
+            with monkeypatch.context() as patched:
+                patched.setattr(app.state.gitcrud.repo, "_push_refspec", _refuse_push)
+                refused = _make_admin(client, session, "ops", password)
+            made = app.state.account_store.get("ops")
+            later = _make_admin(client, session, "ops", password)
+
+        assert refused.status_code == 503, refused.text
+        assert made is None
+        assert later.status_code == 200, later.text
+
+
+class TestEveryTokenAttemptIsAudited:
+    """A refused attempt is logged whether it was throttled or the settings didn't load."""
+
+    def test_a_throttled_attempt(self, tmp_path):
+        settings = _settings(tmp_path, gitops=True)
+        with _booted(settings) as (_, client), _audited() as events:
+            statuses = [_redeem(client, _NO_SUCH_TOKEN).status_code]
+            while statuses[-1] != 429 and len(statuses) < 50:
+                statuses.append(_redeem(client, _NO_SUCH_TOKEN).status_code)
+
+        logins = [e for e in events if e["event"] == "auth.recovery_token.login"]
+        assert statuses[-1] == 429
+        assert len(logins) == len(statuses)
+
+    def test_an_attempt_against_settings_that_do_not_load(self, tmp_path):
+        settings = _settings(tmp_path, gitops=True)
+        with _booted(settings) as (app, client):
+            token = _issue(client, _alice(app, settings), count=1)[0]
+            app.state.gitcrud.repo.publish({_AUTH_YAML: "recovery_tokens: [unclosed\n"}, "x")
+            with _audited() as events:
+                refused = _redeem(client, token)
+
+        assert refused.status_code == 503, refused.text
+        logins = [e["allowed"] for e in events if e["event"] == "auth.recovery_token.login"]
+        assert logins == [False]
+
+
+class TestWhoIssuedAndWhatWasMade:
+    def test_an_api_key_cannot_issue_a_set(self, tmp_path):
+        settings = _settings(tmp_path, gitops=True)
+        with _booted(settings) as (app, client):
+            _alice(app, settings)
+            _, key = app.state.api_key_store.create("ci", groups=["dfe-admins"])
+            resp = client.post(f"{_RECOVERY}/tokens", json={"count": 1}, headers={"X-API-Key": key})
+            issued = recovery_tokens.status(app.state.gitcrud).issued
+
+        assert (resp.status_code, resp.json()["code"]) == (403, "reauth_required")
+        assert issued == 0
+
+    @pytest.mark.parametrize(
+        ("username", "change"),
+        [("ops", "created"), ("alice", "password_reset")],
+        ids=["created", "reset"],
+    )
+    def test_the_audit_names_the_admins_groups(self, tmp_path, username, change):
+        settings = _settings(tmp_path, gitops=True)
+        with _booted(settings) as (app, client):
+            headers = _alice(app, settings)
+            session = _token_session(client, _issue(client, headers, count=1)[0])
+            with _audited() as events:
+                made = _make_admin(client, session, username, secrets.token_urlsafe(16))
+
+        assert made.status_code == 200, made.text
+        (event,) = [e for e in events if e["event"] == f"auth.account.{change}"]
+        assert event["details"] == {"groups": ["dfe-admins"]}
+
+
+class _RefusingForge:
+    def open_pull_request(self, *, head: str, base: str, title: str, body: str) -> PullRequest:
+        raise ForgeError("the forge refused to open the pull request", status=403)
+
+
+class TestAReviewThatCannotBeOpened:
+    def test_leaves_no_branch_holding_tokens_nobody_saw(self, tmp_path):
+        settings = _settings(tmp_path, gitops=True, env=PROD)
+        remote = _pushing(tmp_path, settings)
+        with _booted(settings) as (app, client):
+            app.state.forge = _RefusingForge()
+            headers = _alice(app, settings)
+            before = set(porcelain.ls_remote(str(remote)).refs)
+            resp = client.post(f"{_RECOVERY}/tokens", json={"count": 1}, headers=headers)
+            after = set(porcelain.ls_remote(str(remote)).refs)
+            status = client.get(f"{_RECOVERY}/tokens", headers=headers)
+
+        assert resp.status_code >= 500, resp.text
+        assert after == before
+        assert status.json()["pending"] is None

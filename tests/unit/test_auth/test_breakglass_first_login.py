@@ -19,6 +19,9 @@ from pathlib import Path
 
 import pytest
 from dulwich import porcelain
+from dulwich.objects import Blob, Commit, Tree
+from dulwich.refs import Ref
+from dulwich.repo import Repo
 
 from dfe_engine.auth import (
     account_durability,
@@ -48,7 +51,7 @@ from dfe_engine.gitcrud import GitCrud
 from dfe_engine.gitcrud.registry import default_registry
 from dfe_engine.gitops.repo import GitopsRepo, read_scope
 from dfe_engine.settings import LocalAuthSettings, SeedAccount, _get_env_overrides
-from dfe_engine.yaml_utils import yaml_load
+from dfe_engine.yaml_utils import yaml_load, yaml_load_string
 from tests.support.merge_commits import make_head_a_merge
 from tests.support.present import present
 
@@ -762,6 +765,19 @@ def _issue(crud: GitCrud, count: int, actor: str) -> recovery_tokens.IssuedSet:
     return issued
 
 
+def _on_review(tmp_path: Path, branch: str) -> dict:
+    """The auth settings the review *branch* on the shared remote carries."""
+    with Repo(str(tmp_path / "remote.git")) as repo:
+        head = repo[repo.refs[Ref(f"refs/heads/{branch}".encode())]]
+        assert isinstance(head, Commit)
+        tree = repo[head.tree]
+        assert isinstance(tree, Tree)
+        _, sha = tree.lookup_path(repo.__getitem__, b"governance/settings/auth.yaml")
+        blob = repo[sha]
+        assert isinstance(blob, Blob)
+        return yaml_load_string(blob.data.decode())
+
+
 class TestRecoveryTokens:
     """Single-use tokens whose hashes sit beside the break-glass hash (#347)."""
 
@@ -852,6 +868,69 @@ class TestRecoveryTokenWritesOnAStaleView:
         assert recovery_tokens.redeem(first, old.tokens[1]) is None
         assert recovery_tokens.redeem(first, new.tokens[0]) is not None
 
+    def test_a_set_sent_to_review_does_not_undo_a_peers_change(self, tmp_path: Path):
+        first, second = self._replicas(tmp_path)
+        _issue(first, 1, "alice")
+        with read_scope():
+            assert recovery_tokens.status(second).issued == 1
+            minted = breakglass.mint_hash(first, MINTED_BREAKGLASS)
+            issued = recovery_tokens.new_set(1, "alice")
+            recovery_tokens.write_set(second, issued, "alice", branch="review/tokens")
+
+        assert _on_review(tmp_path, "review/tokens")["breakglass"]["password_hash"] == minted
+
+    def test_a_hash_sent_to_review_does_not_undo_a_peers_change(self, tmp_path: Path):
+        first, second = self._replicas(tmp_path)
+        _issue(first, 1, "alice")
+        with read_scope():
+            assert recovery_tokens.status(second).issued == 1
+            admin_retirement.set_retired(first, "kaz")
+            account_durability.publish_breakglass_hash(
+                second,
+                None,
+                environment="production",
+                mode="team",
+                digest=hash_password(MINTED_BREAKGLASS),
+                summary="reset password",
+                actor="kaz",
+            )
+
+        heads = porcelain.ls_remote(str(tmp_path / "remote.git")).refs
+        (branch,) = [
+            ref.decode().removeprefix("refs/heads/")
+            for ref in heads
+            if ref.startswith(b"refs/heads/dfe/")
+        ]
+        assert _on_review(tmp_path, branch)["admin_retired"] is True
+
+    def test_a_peers_mint_between_the_read_and_the_write_is_adopted(self, tmp_path: Path):
+        first, second = self._replicas(tmp_path)
+        peers: list[str] = []
+
+        class _PeerMintsAfterTheRead(GitCrud):
+            def get_remote(self, cls_name: str, name: str) -> dict:
+                found = super().get_remote(cls_name, name)
+                if not peers:
+                    peers.append(breakglass.mint_hash(first, MINTED_BREAKGLASS))
+                return found
+
+        raced = _PeerMintsAfterTheRead(second.repo, default_registry())
+
+        adopted = breakglass.mint_hash(raced, MINTED_BREAKGLASS)
+
+        assert adopted == peers[0]
+
+    def test_only_one_caller_ends_a_session(self, tmp_path: Path):
+        first, second = self._replicas(tmp_path)
+        opened = recovery_tokens.redeem(first, _issue(first, 1, "alice").tokens[0])
+        assert opened is not None
+
+        ended = [
+            recovery_tokens.end_session(crud, opened.token_id, "tester") for crud in (first, second)
+        ]
+
+        assert ended == [True, False]
+
     def test_issuing_cannot_drop_a_peers_change_to_the_file(self, tmp_path: Path):
         first, second = self._replicas(tmp_path)
         _issue(first, 1, "alice")
@@ -907,11 +986,12 @@ class TestRecoveryTokenWritesOnAStaleView:
 
 
 class _StaleOnce(GitCrud):
-    """A replica whose first read of the auth settings is the one it took before a peer's write."""
+    """A replica whose first reads are the ones it took before a peer's write."""
 
     def __init__(self, crud: GitCrud) -> None:
         super().__init__(crud.repo, default_registry())
         self._snapshot = crud.get_with_revision(breakglass.CLASS, breakglass.NAME)
+        self._use_read = False
         self.stale_reads = 0
 
     def get_with_revision(self, cls_name: str, name: str) -> tuple[dict, str | None]:
@@ -919,6 +999,13 @@ class _StaleOnce(GitCrud):
             self.stale_reads += 1
             return self._snapshot
         return super().get_with_revision(cls_name, name)
+
+    def get(self, cls_name: str, name: str) -> dict:
+        # No token had been used when the snapshot was taken.
+        if name == recovery_tokens.USE_NAME and not self._use_read:
+            self._use_read = True
+            return {}
+        return super().get(cls_name, name)
 
 
 # -- Retiring the bootstrap admin -----------------------------

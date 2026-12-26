@@ -326,7 +326,7 @@ def install_exception_handlers(app: FastAPI) -> None:
     from dfe_engine.auth.models import AuthenticationError, AuthorizationError
     from dfe_engine.auth.protected_accounts import ProtectedAccountError
     from dfe_engine.gitcrud.engine import DeployRepoBusyError, ResourceNotFoundError
-    from dfe_engine.gitops.repo import GitopsUnavailableError
+    from dfe_engine.gitops.repo import GitopsRefusedError, GitopsUnavailableError
     from dfe_engine.names import InvalidNameError
     from dfe_engine.orgs.token_listeners import (
         ListenersNotStoredError,
@@ -395,6 +395,18 @@ def install_exception_handlers(app: FastAPI) -> None:
                 route=route_template(request.scope),
             )
         return _answer(503, ErrorCode.SERVICE_UNAVAILABLE, message, waking=waking)
+
+    # A protected branch or a missing permission, which sending the request again won't fix.
+    @app.exception_handler(GitopsRefusedError)
+    async def gitops_refused(request: Request, exc: GitopsRefusedError):
+        message = hide_backend_text(
+            "The deploy repo refused the engine's push. Check that the engine's git "
+            "identity can push to it. The engine log says why.",
+            exc,
+            event="deploy repo refused a push",
+            route=route_template(request.scope),
+        )
+        return _answer(503, ErrorCode.SERVICE_UNAVAILABLE, message, service="gitops")
 
     # Starlette matches the most derived handler, so this wins over ServiceUnavailable.
     @app.exception_handler(GitopsUnavailableError)

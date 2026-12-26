@@ -2223,6 +2223,18 @@ class GitopsRepo:
         porcelain.update_ref(repo_path, tracked_ref, base_head.encode())
         porcelain.reset(repo_path, "hard", base_head.encode())
 
+    def delete_review_branch(self, branch: str) -> None:
+        """Delete review *branch*, on the remote for a pushing clone and then here.
+
+        Raises:
+            GitopsRemoteError: The remote didn't take the delete.
+        """
+        with self._write_lock:
+            if self.pushes():
+                self._push_refspec(f":refs/heads/{branch}".encode())
+            with self._lock:
+                porcelain.branch_delete(str(self._path), branch)
+
     def _push_new_review_branch(
         self, sha_str: str, branch: str, written: list[str]
     ) -> PublishResult:

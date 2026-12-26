@@ -281,23 +281,27 @@ def recovery_token_data(sub: str, role_config: RoleConfig) -> dict:
     }
 
 
-async def end_caller_sessions(request: Request, user: AuthContext) -> None:
+async def end_caller_sessions(request: Request, user: AuthContext) -> bool:
     """End every session of the caller's account, and say so in the audit trail and the deploy repo.
 
     A recovery-token session has no account, so its token's session is cleared in the deploy repo instead.
+
+    Returns:
+        Whether this call ended one. A token session is ended by one caller alone.
     """
     if user.user_id.startswith(recovery_tokens.SUBJECT_PREFIX):
         gc = getattr(request.app.state, "gitcrud", None)
-        if gc is not None:
-            token_id = user.user_id.removeprefix(recovery_tokens.SUBJECT_PREFIX)
-            await run_blocking(recovery_tokens.end_session, gc, token_id, user.user_id)
-        return
+        if gc is None:
+            return False
+        token_id = user.user_id.removeprefix(recovery_tokens.SUBJECT_PREFIX)
+        return await run_blocking(recovery_tokens.end_session, gc, token_id, user.user_id)
     account = bound_account(request, user.user_id)
     if account is None:
-        return
+        return False
     ended = request.app.state.account_store.end_sessions(account.username)
     audit_account_change(user.user_id, account.username, "sessions_ended")
     await persist_session_end(request, ended, actor=user.user_id)
+    return True
 
 
 async def persist_session_end(request: Request, account: Account, *, actor: str) -> None:

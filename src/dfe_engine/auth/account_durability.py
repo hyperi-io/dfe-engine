@@ -56,6 +56,7 @@ from dfe_engine.auth.password_reviews import (
 from dfe_engine.gitcrud.auto_merge import resolve_state
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
 from dfe_engine.gitcrud.engine import ConcurrencyConflictError, ResourceNotFoundError
+from dfe_engine.gitcrud.forge import ForgeError
 from dfe_engine.gitcrud.routing import (
     ReviewRequiredError,
     WriteOutcome,
@@ -261,7 +262,7 @@ def publish_breakglass_hash(
     message = _commit_message(breakglass.USERNAME, summary, actor, request_id)
 
     def _write(branch: str) -> PublishResult:
-        # A review branch leaves conflicts to the merge. Main never takes an older auth.yaml.
+        # Neither main nor a review branch takes an auth.yaml older than a peer's change.
         return gc.retry_on_conflict(
             lambda: gc.set_key(
                 breakglass.CLASS,
@@ -270,7 +271,7 @@ def publish_breakglass_hash(
                 digest,
                 actor,
                 message=message,
-                base_revision=None if branch else gc.head_revision(),
+                base_revision=gc.head_revision(),
                 branch=branch,
             )
         )
@@ -305,19 +306,43 @@ def publish_recovery_tokens(
     Direct to main in dev/solo, a review PR in production+team, a review branch and
     the merge command when that posture has no forge. So a stolen admin session on a
     reviewed deployment mints no live token until someone merges the review.
+
+    Raises:
+        ForgeError: The pull request can't be opened. The review branch is deleted
+            first, since nobody was handed its tokens.
     """
-    return _route(
-        gc,
-        forge,
-        environment=environment,
-        mode=mode,
-        username="recovery-tokens",
-        summary=summary,
-        what="a new recovery token set",
-        actor=actor,
-        request_id=request_id,
-        write=write,
-    )
+    pushed: list[str] = []
+
+    def _write(branch: str) -> PublishResult:
+        res = write(branch)
+        if branch and res.changed:
+            pushed.append(landed_on(res, branch))
+        return res
+
+    try:
+        return _route(
+            gc,
+            forge,
+            environment=environment,
+            mode=mode,
+            username="recovery-tokens",
+            summary=summary,
+            what="a new recovery token set",
+            actor=actor,
+            request_id=request_id,
+            write=_write,
+        )
+    except ForgeError:
+        for branch in pushed:
+            try:
+                gc.repo.delete_review_branch(branch)
+            except GitopsRemoteError as exc:
+                logger.warning(
+                    "Review branch left behind for a token set nobody was handed",
+                    branch=branch,
+                    error=str(exc),
+                )
+        raise
 
 
 def _route(

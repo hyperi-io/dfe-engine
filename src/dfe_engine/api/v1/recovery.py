@@ -7,16 +7,16 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """Recovery router: what a break-glass or recovery-token session is for, and the tokens.
 
-POST /api/v1/auth/recovery/admin  -> Create or reset a local admin, then end the session
+POST /api/v1/auth/recovery/admin  -> End the session, then create or reset a local admin
 POST /api/v1/auth/recovery/login  -> Burn a recovery token for a recovery session
 GET  /api/v1/auth/recovery/tokens -> The current token set: when, by whom, how many left
 POST /api/v1/auth/recovery/tokens -> Issue a new set, revoking the old one (admin)
 
 Signing in as ``breakglass`` or with a recovery token opens a recovery session,
 which holds no roles and reaches the admin route and sign-out alone
-(:mod:`dfe_engine.api.recovery_session`). The admin route makes one local admin and
-ends the session that made it, so a leaked credential buys one audited event and
-has to be used again for a second.
+(:mod:`dfe_engine.api.recovery_session`). The admin route ends the session and then
+makes one local admin, so a leaked credential buys one audited event and has to be
+used again for a second.
 """
 
 import functools
@@ -31,6 +31,7 @@ from scalo.concurrency import run_blocking
 from scalo.logger import logger
 
 from dfe_engine.api.deps import (
+    API_KEY_SUBJECT_PREFIX,
     CurrentUser,
     Settings,
     _get_client_ip,
@@ -64,7 +65,12 @@ from dfe_engine.auth.bootstrap import MIN_ADMIN_PASSWORD_LENGTH
 from dfe_engine.auth.models import Scope
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.auth.sessions import AUTH_TIME_CLAIM, SESSION_CLAIM, token_lifetime
-from dfe_engine.gitops.repo import PublishResult
+from dfe_engine.gitops.repo import (
+    GitopsRefusedError,
+    GitopsRemoteError,
+    GitopsUnavailableError,
+    PublishResult,
+)
 from dfe_engine.names import InvalidNameError, StoreName
 
 router = APIRouter(prefix="/recovery", tags=["Recovery"])
@@ -157,19 +163,21 @@ def _reset_admin(request: Request, account: Account, password: str) -> None:
             "in through an identity provider (external_account), or is not a local admin "
             "(not_a_local_admin)",
         },
+        503: {"description": "The session couldn't be ended, so no admin was made"},
     },
 )
 async def recover_admin(
     body: RecoverAdminRequest, user: CurrentUser, request: Request
 ) -> RecoverAdminResponse:
-    """Create a local admin, or reset one, from a recovery session, which then ends.
+    """End a recovery session, and create or reset a local admin with it.
 
     A new name is created in the admin group. An existing local account holding the
     admin role takes the new password and is enabled and unblocked. Neither recovery
     credential, the bootstrap admin, an identity provider's account nor any other
-    account can be named. Every session the recovery credential holds ends once the
+    account can be named. Every session the recovery credential holds ends before the
     admin is made, so a second change needs a second sign-in, and the audit trail
-    records each one (``auth.recovery.admin``).
+    records each one (``auth.recovery.admin``). A session that can't be ended makes
+    no admin.
     """
     if not user.recovery_session:
         raise ProblemError(
@@ -180,6 +188,14 @@ async def recover_admin(
         )
     existing = request.app.state.account_store.get(body.username)
     _refuse_target(request, existing, body.username)
+    # Ended first, so one sign-in makes one admin though the end fails or two requests race.
+    if not await end_caller_sessions(request, user):
+        raise ProblemError(
+            401,
+            "This session has ended; sign in again",
+            code="session_ended",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     if existing is None:
         await run_blocking(functools.partial(_create_admin, request, body.username, body.password))
         action: Literal["created", "reset"] = "created"
@@ -187,10 +203,13 @@ async def recover_admin(
         await run_blocking(functools.partial(_reset_admin, request, existing, body.password))
         action = "reset"
     audit_recovery_admin(user.user_id, body.username, action, _get_client_ip(request))
+    admin = request.app.state.account_store.get(body.username)
     audit_account_change(
-        user.user_id, body.username, "created" if existing is None else "password_reset"
+        user.user_id,
+        body.username,
+        "created" if existing is None else "password_reset",
+        details={"groups": list(admin.groups) if admin else []},
     )
-    await end_caller_sessions(request, user)
     return RecoverAdminResponse(username=body.username, action=action)
 
 
@@ -258,6 +277,13 @@ async def require_admin_issuer(request: Request, user: CurrentUser) -> None:
     ``account:write`` alone is not enough: a custom role holding it would otherwise
     issue a set and make itself admin with one of the tokens.
     """
+    if user.user_id.startswith(API_KEY_SUBJECT_PREFIX):
+        # A key has no password to re-enter, so it can't pass the route's re-auth.
+        raise ProblemError(
+            403,
+            "An API key can't issue recovery tokens: sign in as an admin",
+            code="reauth_required",
+        )
     floor = request.app.state.account_store.protected
     check_role_assignment(request, user, [floor.role], Scope())
 
@@ -282,6 +308,17 @@ async def _redeem(request: Request, token: str) -> recovery_tokens.Redeemed | No
         return None
     try:
         return await run_blocking(recovery_tokens.redeem, crud, token)
+    except GitopsUnavailableError, GitopsRefusedError:
+        # Each has its own 503 handler.
+        raise
+    except GitopsRemoteError as exc:
+        logger.warning("Recovery token not checked", error=str(exc))
+        raise ProblemError(
+            503,
+            "Recovery tokens don't work until the engine can use the deploy repo. "
+            "The engine log says why.",
+            code="service_unavailable",
+        ) from None
     except AuthSettingsError as exc:
         logger.warning("Recovery token not checked", error=str(exc))
         # The caller is anonymous, so the file's fault stays in the log.
@@ -303,8 +340,8 @@ async def _redeem(request: Request, token: str) -> recovery_tokens.Redeemed | No
             "the seconds to wait",
         },
         503: {
-            "description": "The deploy repo kept changing, so try the token again, or its "
-            "auth settings can't be used until they are fixed",
+            "description": "The deploy repo kept changing, so try the token again. Or its "
+            "auth settings can't be used until fixed, or it refused the engine's push",
         },
     },
 )
@@ -316,7 +353,7 @@ async def recovery_login(
     The session is the one break-glass opens: no roles, and only
     ``POST /api/v1/auth/recovery/admin`` and sign-out answer it. The token is burnt by
     a conditional commit to the deploy repo, so it works once across every replica,
-    and every attempt is audited (``auth.recovery_token.login``). A malformed,
+    and every attempt it reads is audited (``auth.recovery_token.login``). A malformed,
     unknown, wrong, used or revoked token is refused alike and counted against the
     address.
     """
@@ -326,8 +363,13 @@ async def recovery_login(
     throttle_name = f"{_THROTTLE_PREFIX}{token_id or 'malformed'}"
     wait = throttle.retry_after(throttle_name, client_ip)
     if wait:
+        audit_recovery_token_login(token_id, client_ip, False)
         raise throttled(request, wait)
-    redeemed = await _redeem(request, body.token)
+    try:
+        redeemed = await _redeem(request, body.token)
+    except Exception:
+        audit_recovery_token_login(token_id, client_ip, False)
+        raise
     if redeemed is None:
         throttle.failed(throttle_name, client_ip)
         audit_recovery_token_login(token_id, client_ip, False)
@@ -421,7 +463,7 @@ async def issue_recovery_tokens(
 
     The setup wizard's last step calls this, and an admin calls it again to rotate.
     A token makes an admin, so the caller must hold the admin role and a re-auth grant
-    for the setting ``recovery-tokens``. The tokens are in this response only: the
+    for the setting ``recovery-tokens``, which an API key can't have. The tokens are in this response only: the
     deploy repo keeps their SHA-384 hashes at ``governance/settings/auth.yaml``,
     beside the break-glass hash. The set is routed as a break-glass hash change is:
     live at once on a direct-commit deployment, live once the review merges in

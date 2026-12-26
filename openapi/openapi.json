@@ -6256,7 +6256,7 @@
           "Recovery"
         ],
         "summary": "Recover Admin",
-        "description": "Create a local admin, or reset one, from a recovery session, which then ends.\n\nA new name is created in the admin group. An existing local account holding the\nadmin role takes the new password and is enabled and unblocked. Neither recovery\ncredential, the bootstrap admin, an identity provider's account nor any other\naccount can be named. Every session the recovery credential holds ends once the\nadmin is made, so a second change needs a second sign-in, and the audit trail\nrecords each one (``auth.recovery.admin``).",
+        "description": "End a recovery session, and create or reset a local admin with it.\n\nA new name is created in the admin group. An existing local account holding the\nadmin role takes the new password and is enabled and unblocked. Neither recovery\ncredential, the bootstrap admin, an identity provider's account nor any other\naccount can be named. Every session the recovery credential holds ends before the\nadmin is made, so a second change needs a second sign-in, and the audit trail\nrecords each one (``auth.recovery.admin``). A session that can't be ended makes\nno admin.",
         "operationId": "auth.recovery.admin",
         "requestBody": {
           "content": {
@@ -6319,6 +6319,16 @@
               }
             }
           },
+          "503": {
+            "description": "The session couldn't be ended, so no admin was made",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "default": {
             "description": "Problem details (RFC 9457)",
             "content": {
@@ -6358,7 +6368,7 @@
           "Recovery"
         ],
         "summary": "Recovery Login",
-        "description": "Burn a recovery token and open a recovery session with it.\n\nThe session is the one break-glass opens: no roles, and only\n``POST /api/v1/auth/recovery/admin`` and sign-out answer it. The token is burnt by\na conditional commit to the deploy repo, so it works once across every replica,\nand every attempt is audited (``auth.recovery_token.login``). A malformed,\nunknown, wrong, used or revoked token is refused alike and counted against the\naddress.",
+        "description": "Burn a recovery token and open a recovery session with it.\n\nThe session is the one break-glass opens: no roles, and only\n``POST /api/v1/auth/recovery/admin`` and sign-out answer it. The token is burnt by\na conditional commit to the deploy repo, so it works once across every replica,\nand every attempt it reads is audited (``auth.recovery_token.login``). A malformed,\nunknown, wrong, used or revoked token is refused alike and counted against the\naddress.",
         "operationId": "auth.recovery.login",
         "requestBody": {
           "content": {
@@ -6402,7 +6412,7 @@
             }
           },
           "503": {
-            "description": "The deploy repo kept changing, so try the token again, or its auth settings can't be used until they are fixed",
+            "description": "The deploy repo kept changing, so try the token again. Or its auth settings can't be used until fixed, or it refused the engine's push",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -6526,7 +6536,7 @@
           "Recovery"
         ],
         "summary": "Issue Recovery Tokens",
-        "description": "Issue a new recovery token set, revoking the old set and every session it opened.\n\nThe setup wizard's last step calls this, and an admin calls it again to rotate.\nA token makes an admin, so the caller must hold the admin role and a re-auth grant\nfor the setting ``recovery-tokens``. The tokens are in this response only: the\ndeploy repo keeps their SHA-384 hashes at ``governance/settings/auth.yaml``,\nbeside the break-glass hash. The set is routed as a break-glass hash change is:\nlive at once on a direct-commit deployment, live once the review merges in\nproduction+team (``live`` false, ``git.pending`` naming the review). A recovery\nsession cannot call it, so a leaked token cannot replace the set.",
+        "description": "Issue a new recovery token set, revoking the old set and every session it opened.\n\nThe setup wizard's last step calls this, and an admin calls it again to rotate.\nA token makes an admin, so the caller must hold the admin role and a re-auth grant\nfor the setting ``recovery-tokens``, which an API key can't have. The tokens are in this response only: the\ndeploy repo keeps their SHA-384 hashes at ``governance/settings/auth.yaml``,\nbeside the break-glass hash. The set is routed as a break-glass hash change is:\nlive at once on a direct-commit deployment, live once the review merges in\nproduction+team (``live`` false, ``git.pending`` naming the review). A recovery\nsession cannot call it, so a leaked token cannot replace the set.",
         "operationId": "auth.recovery.issue-tokens",
         "parameters": [
           {

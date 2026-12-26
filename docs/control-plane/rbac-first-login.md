@@ -26,9 +26,9 @@ breakglass:
 
 `enabled` and `admin_retired` take `true`, `yes`, `on` or `1`, and `false`, `no`, `off` or `0`. With any other value there, `breakglass` is off or `admin` is retired and the log names the setting. A blank `admin_retired` counts as left out. The engine ignores a key it doesn't know and names it in the log.
 
-When `governance/settings/auth.yaml` doesn't load, the engine takes these settings and the retirement of `admin` from the last version before it that does. A merge can leave several such versions, and the strictest setting wins: off or retired if one says so, and a hash only if they all have it. When no version loads, the engine stops at its start and names the file. A `breakglass` password change answers `503 service_unavailable` until the file is fixed. So do recovery-token sign-in, token sessions and the token routes, because an earlier version could bring a used token back.
+When `governance/settings/auth.yaml` doesn't load, the engine takes these settings and the retirement of `admin` from the last version before it that does. A merge can leave several such versions, and the strictest setting wins: off or retired if one says so, and a hash only if they all have it. When no version loads, the engine stops at its start and names the file. A `breakglass` password change answers `503 service_unavailable` until the file is fixed. So do recovery-token sign-in, token sessions and the token routes, because an earlier version could bring a used token back. A `governance/settings/recovery_token_use.yaml` that doesn't load stops them the same way.
 
-On the deploy repo's forge, turn on merge commits or squash merges and turn off every other merge method. Require a reviewer for every change to `governance/settings/auth.yaml`.
+On the deploy repo's forge, turn on merge commits or squash merges and turn off every other merge method. Require a reviewer from people for every change to `governance/settings/auth.yaml`. Exempt the engine's git identity: it must be able to push `auth.yaml` and `recovery_token_use.yaml` to main, and a refused push answers `503`.
 
 ## The recovery session
 
@@ -39,7 +39,7 @@ Signing in as `breakglass` opens a recovery session, never an admin one. The log
 
 Every other authenticated route answers `403 recovery_session`, and an ordinary session on the recovery route answers `403 recovery_session_required`. The gate is in `get_current_user` (`api/recovery_session.py`), which every authenticated route depends on, and it keys on the account rather than the token, so a break-glass token minted before it holds no more. A recovery session therefore can't change its own password or the recovery tokens.
 
-Making the admin ends every break-glass session, so each admin is one sign-in and one `auth.recovery.admin` audit event (warning). A leaked password buys that event, not standing access.
+The route ends every session of the credential and then makes the admin, so each admin is one sign-in and one `auth.recovery.admin` audit event (warning). A token session that can't be ended makes no admin. A leaked password buys that event, not standing access.
 
 ## Recovery tokens
 
@@ -52,15 +52,23 @@ recovery_tokens:
   tokens:
     3f9a1c2e:            # the token's id, the dfe_rt_<id>_ part of it
       hash: sha384:...   # never the token
-      used_at: ""        # set when it is burnt
-      session: ""        # the session it opened, cleared when that ends
 ```
 
-`POST /api/v1/auth/recovery/login` with `token` burns it and opens the same recovery session break-glass opens, answering `remaining`, the unused tokens left. The burn is a commit conditional on the revision the token was read at, so a token works once across every replica. A malformed, unknown, wrong, used or revoked token answers `401 invalid_recovery_token`, counted against the caller's address by the sign-in throttle. Every attempt logs `auth.recovery_token.login` (warning) with the token's id. With gitops off there are no tokens: issuing answers `409 recovery_tokens_unavailable`.
+What each token has been used for is in `governance/settings/recovery_token_use.yaml`:
 
-Issuing a new set revokes the old one, unused tokens and open sessions alike. The admin who issues it is signed in and can issue again if the printout is lost. A token makes an admin, so issuing needs the `admin` role itself (`account:write` alone answers 403) and a re-auth grant for the setting `recovery-tokens` (`POST /api/v1/auth/reauth`, else `403 reauth_required`). `GET /api/v1/auth/recovery/tokens` (`account:read`) reports `issued_at`, `issued_by`, `issued` and `remaining`. A recovery session can do neither, so a leaked token can't replace the set.
+```yaml
+3f9a1c2e:
+  used_at: "2026-12-20T08:15:00+00:00"
+  session: ""            # the session it opened, cleared when that ends
+```
 
-The set is routed as a break-glass hash change is: on main at once in dev, solo and auto-merge, a review in production with `DFE_ENGINE_GITOPS_MODE=team`. The response says which: `live: true` when the tokens work now, `live: false` with `git.pending` naming the review, and the old set working until it merges. While it waits, `GET /api/v1/auth/recovery/tokens` names it in `pending`. Every write to `auth.yaml` on main (tokens, the break-glass hash and switch, retirement) is a commit conditional on the revision it read, retried up to three times on a moved head (`GitCrud.retry_on_conflict`), so no writer puts an older file back over another's. A write that loses every attempt answers `503 deploy_repo_busy`.
+Signing in or out writes that file alone, so neither can put a waiting set's review into conflict.
+
+`POST /api/v1/auth/recovery/login` with `token` burns it and opens the same recovery session break-glass opens, answering `remaining`, the unused tokens left. The burn is a commit conditional on the revision the token was read at, so a token works once across every replica. A malformed, unknown, wrong, used or revoked token answers `401 invalid_recovery_token`, counted against the caller's address by the sign-in throttle. Every attempt logs `auth.recovery_token.login` (warning) with the token's id, throttled and failed ones too. A token over 128 characters answers 422 and isn't logged. With gitops off there are no tokens: issuing answers `409 recovery_tokens_unavailable`.
+
+Issuing a new set revokes the old one, unused tokens and open sessions alike. The admin who issues it is signed in and can issue again if the printout is lost. A token makes an admin, so issuing needs the `admin` role itself (`account:write` alone answers 403) and a re-auth grant for the setting `recovery-tokens` (`POST /api/v1/auth/reauth`, else `403 reauth_required`). An API key can't issue a set. `GET /api/v1/auth/recovery/tokens` (`account:read`) reports `issued_at`, `issued_by`, `issued` and `remaining`. A recovery session can do neither, so a leaked token can't replace the set.
+
+The set is routed as a break-glass hash change is: on main at once in dev, solo and auto-merge, a review in production with `DFE_ENGINE_GITOPS_MODE=team`. The response says which: `live: true` when the tokens work now, `live: false` with `git.pending` naming the review, and the old set working until it merges. While it waits, `GET /api/v1/auth/recovery/tokens` names it in `pending`. A forge that won't open the pull request fails the issue, and the engine deletes the branch. Every write of tokens, the break-glass hash and switch, or retirement is a commit conditional on the revision it read, retried up to three times on a moved head (`GitCrud.retry_on_conflict`), so no writer puts an older file back over another's. A write that loses every attempt answers `503 deploy_repo_busy`.
 
 `breakglass.enabled: false` turns off the break-glass password, not the tokens. To revoke every token, issue a new set and discard it.
 

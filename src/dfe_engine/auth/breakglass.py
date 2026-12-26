@@ -161,10 +161,11 @@ def mint_hash(crud: GitCrud, password: str, actor: str = "dfe-engine") -> str:
 
     def _mint() -> str:
         # Read again on each attempt: the write that moved the head may be a peer's mint.
+        # The revision comes first, so a mint landing after the read is a conflict.
+        revision = crud.head_revision()
         committed = _remote_hash(crud)
         if committed:
             return committed
-        revision = crud.head_revision()
         crud.set_key(CLASS, NAME, KEY_HASH, digest, actor, message=message, base_revision=revision)
         return _remote_hash(crud) or digest
 
