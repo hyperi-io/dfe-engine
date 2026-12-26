@@ -26,23 +26,30 @@ the account store and the UI it exists to recover::
     3f9a1c2e:
       used_at: "2026-12-20T08:15:00+00:00"
       session: ""                 # the session it opened, cleared when that ends
+      admin: ops                  # the one admin that session may make
+      admin_at: "2026-12-20T08:16:00+00:00"
 
 Use is kept in a file of its own, which a set waiting on review never changes, so
 signing in with an old token can't put that review into conflict.
+
+A session is bound to a username before it writes that admin
+(:func:`bind_session`) and ends after, so a write that fails leaves the session
+to try again, and one session still makes one admin.
 
 A new set replaces the old one in one commit, so every old token and every session
 one opened stops working at once. The admin who issues it is signed in and can
 issue again if the printout is lost. The token format, hash and constant-time
 compare are the API keys' (:func:`~dfe_engine.auth.api_keys.mint_token`).
 
-While either file doesn't load, no token or token session works. An earlier version
-of one could bring a burnt token back, so none is read.
+While either file doesn't load, or the use file can't be written back, no token or
+token session works. An earlier version of one could bring a burnt token back, so
+none is read. A token id is never used twice.
 """
 
 import hmac
 import re
 import secrets
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -51,9 +58,13 @@ from dfe_engine.auth.api_keys import mint_token, parse_token, token_matches
 from dfe_engine.auth.auth_settings import CLASS, NAME, AuthSettingsError
 from dfe_engine.auth.password_reviews import PasswordFile
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
-from dfe_engine.gitcrud.engine import GitCrud, ResourceNotFoundError
+from dfe_engine.gitcrud.engine import (
+    DeployRepoBusyError,
+    GitCrud,
+    ResourceNotFoundError,
+)
 from dfe_engine.gitops.repo import GitopsUnavailableError, PublishResult
-from dfe_engine.yaml_utils import yaml_load_string
+from dfe_engine.yaml_utils import yaml_keeps, yaml_load_string
 
 KEY = "recovery_tokens"
 USE_NAME = "recovery_token_use"
@@ -124,9 +135,16 @@ def _entries(doc: dict) -> dict[str, dict]:
 
 
 def _used(use: dict, token_id: str) -> dict:
-    """What the use file holds for *token_id*, empty for a token never signed in with."""
-    entry = use.get(token_id)
-    return entry if isinstance(entry, dict) else {}
+    """What the use file holds for *token_id*, empty for a token never signed in with.
+
+    An entry that can't be read counts as used, with no session.
+    """
+    if token_id not in use:
+        return {}
+    entry = use[token_id]
+    if isinstance(entry, dict) and entry.get("used_at"):
+        return entry
+    return {"used_at": "unreadable"}
 
 
 def _remaining(entries: dict[str, dict], use: dict) -> int:
@@ -155,6 +173,23 @@ def _read(crud: GitCrud, name: str = NAME) -> dict:
             f"{cls.directory}/{name}{cls.suffix} in the deploy repo does not load"
         )
     return doc
+
+
+def _read_use(crud: GitCrud) -> dict:
+    """The use file, refused unless every entry can be matched to a token and written back.
+
+    Raises:
+        AuthSettingsError: The file doesn't load or can't be written back.
+    """
+    use = _read(crud, USE_NAME)
+    # A token id YAML reads as a number matches no token, so its use would be lost.
+    if not all(isinstance(key, str) for key in use) or not yaml_keeps(use):
+        cls = crud.resource_class(CLASS)
+        raise AuthSettingsError(
+            f"{cls.directory}/{USE_NAME}{cls.suffix} in the deploy repo can't be changed: "
+            "quote each token id, or fix the entry that can't be written back"
+        )
+    return use
 
 
 def _message(summary: str, actor: str) -> str:
@@ -186,10 +221,12 @@ def _update(
 
     def _attempt() -> PublishResult | None:
         auth_settings.check_writable(crud)
+        # Taken first, so a file a peer adds after the read finds no file is a conflict.
+        revision = crud.head_revision()
         try:
             doc, revision = crud.get_with_revision(CLASS, NAME)
         except ResourceNotFoundError:
-            doc, revision = {}, crud.head_revision()
+            doc = {}
         if not change(doc):
             return None
         return crud.put(CLASS, NAME, doc, actor, message, base_revision=revision, branch=branch)
@@ -225,7 +262,7 @@ def _update_use(
         if not isinstance(doc, dict):
             # The parser's own error can quote the file, hashes included, so it isn't chained.
             raise AuthSettingsError(f"{auth_settings.path(crud)} in the deploy repo does not load")
-        use = _read(crud, USE_NAME)
+        use = _read_use(crud)
         if not change(_entries(doc), use):
             return None
         return crud.put(CLASS, USE_NAME, use, actor, message, base_revision=revision)
@@ -233,8 +270,19 @@ def _update_use(
     return crud.retry_on_conflict(_attempt)
 
 
-def new_set(count: int, actor: str) -> IssuedSet:
+def taken_ids(crud: GitCrud) -> set[str]:
+    """Every token id the deploy repo has used: the current set's and each one signed in with.
+
+    Raises:
+        AuthSettingsError: Either file doesn't load.
+    """
+    return set(_entries(_read(crud))) | set(_read_use(crud))
+
+
+def new_set(count: int, actor: str, *, taken: Collection[str] = ()) -> IssuedSet:
     """Mint *count* tokens and the section that holds their hashes, committing nothing.
+
+    No token gets an id in *taken* (:func:`taken_ids`).
 
     Raises:
         ValueError: *count* is out of range.
@@ -245,7 +293,7 @@ def new_set(count: int, actor: str) -> IssuedSet:
     tokens: list[str] = []
     while len(tokens) < count:
         token_id, token, token_hash = mint_token(KIND)
-        if token_id in entries:
+        if token_id in entries or token_id in taken:
             continue
         entries[token_id] = {"hash": token_hash}
         tokens.append(token)
@@ -258,15 +306,20 @@ def write_set(crud: GitCrud, issued: IssuedSet, actor: str, *, branch: str = "")
     """Commit *issued* in place of the current set, revoking it, to main or to a review *branch*.
 
     The commit is conditional on main or on a review branch, so it never carries an
-    auth.yaml older than a peer's change.
+    auth.yaml older than a peer's change. A use file no token could be burnt in
+    refuses the set, which would revoke a working one.
 
     Raises:
-        AuthSettingsError: The file doesn't load or can't be written back.
-        DeployRepoBusyError: Other writes moved main on every attempt.
+        AuthSettingsError: Either file doesn't load or can't be written back.
+        DeployRepoBusyError: Other writes moved main on every attempt, or one of the
+            set's ids is taken.
     """
     message = _message(f"issue {len(issued.tokens)} recovery tokens", actor)
 
     def _replace(doc: dict) -> bool:
+        taken = set(_entries(doc)) | set(_read_use(crud))
+        if taken & set(issued.section["tokens"]):
+            raise DeployRepoBusyError("A new token's id was taken: issue the set again")
         doc[KEY] = issued.section
         return True
 
@@ -289,7 +342,7 @@ def status(crud: GitCrud) -> SetStatus:
         issued_at=str(section.get("issued_at", "")),
         issued_by=str(section.get("issued_by", "")),
         issued=len(entries),
-        remaining=_remaining(entries, _read(crud, USE_NAME)),
+        remaining=_remaining(entries, _read_use(crud)),
     )
 
 
@@ -355,8 +408,57 @@ def session_live(crud: GitCrud, token_id: str, marker: str) -> bool:
     """
     if not marker or token_id not in _entries(_read(crud)):
         return False
-    held = str(_used(_read(crud, USE_NAME), token_id).get("session", ""))
-    return hmac.compare_digest(held, marker)
+    return _holds(_used(_read_use(crud), token_id), marker)
+
+
+def _holds(entry: dict, marker: str) -> bool:
+    """Whether *entry*'s open session is the one *marker* names."""
+    held = str(entry.get("session", ""))
+    return bool(held) and hmac.compare_digest(held.encode(), marker.encode())
+
+
+def bound_admin(crud: GitCrud, token_id: str) -> str:
+    """The username *token_id*'s session is bound to, empty when it is bound to none.
+
+    Raises:
+        AuthSettingsError: The use file doesn't load.
+    """
+    return str(_used(_read_use(crud), token_id).get("admin", ""))
+
+
+def bind_session(
+    crud: GitCrud, token_id: str, marker: str, username: str, actor: str
+) -> str | None:
+    """Bind the session to the one admin it may make, in a commit made before that admin is.
+
+    A call for the name already bound commits again, so a replica that can't push
+    makes no admin, and two replicas can't bind one session to two names.
+
+    Returns:
+        The name the session is bound to: *username*, or the one an earlier call bound.
+        None when the session has ended.
+
+    Raises:
+        AuthSettingsError: Either file doesn't load.
+        DeployRepoBusyError: Other writes moved the deploy repo on every attempt.
+    """
+    bound: list[str] = []
+
+    def _bind(entries: dict[str, dict], use: dict) -> bool:
+        bound.clear()
+        entry = _used(use, token_id)
+        if token_id not in entries or not _holds(entry, marker):
+            return False
+        name = str(entry.get("admin") or username)
+        bound.append(name)
+        if name != username:
+            return False
+        use[token_id] = {**entry, "admin": name, "admin_at": datetime.now(UTC).isoformat()}
+        return True
+
+    message = _message(f"bind recovery token {token_id}", actor)
+    _update_use(crud, _bind, actor, message)
+    return bound[0] if bound else None
 
 
 def end_session(crud: GitCrud, token_id: str, actor: str) -> bool:
@@ -375,7 +477,8 @@ def end_session(crud: GitCrud, token_id: str, actor: str) -> bool:
         entry = _used(use, token_id)
         if token_id not in entries or not entry.get("session"):
             return False
-        use[token_id] = {**entry, "session": ""}
+        # Stamped, or two replicas make the same commit and both read it as their own.
+        use[token_id] = {**entry, "session": "", "ended_at": datetime.now(UTC).isoformat()}
         return True
 
     message = _message(f"end recovery token {token_id}'s session", actor)

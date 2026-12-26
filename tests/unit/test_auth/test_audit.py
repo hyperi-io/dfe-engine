@@ -566,7 +566,7 @@ audit_breakglass_login(client_ip=None, allowed=True)
 audit_api_key_change("admin", "ci-pipeline", "ab12cd34", "created")
 audit_recovery_token_login("3f9a1c2e", None, True, 4)
 audit_recovery_tokens_issued("alice", 5)
-audit_recovery_admin("breakglass", "ops", "created", None)
+audit_recovery_admin("breakglass", "ops", "created", None, False)
 """
 
 

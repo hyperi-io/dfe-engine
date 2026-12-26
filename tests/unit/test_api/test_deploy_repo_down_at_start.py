@@ -239,7 +239,17 @@ def test_what_needs_the_repo_answers_503_and_changes_nothing(tmp_path: Path):
         can_retire = SetupContext.from_app_state(cast("FastAPI", client.app).state).gitops_enabled
         me = client.get("/api/v1/auth/accounts/me", headers=headers)
         admin = _sign_in(client, "admin")
-        _sign_in_as(client, "breakglass", _BREAKGLASS_PASSWORD)
+        token = client.post(
+            "/api/v1/auth/recovery/login", json={"token": f"dfe_rt_00000000_{'0' * 64}"}
+        )
+        recovery = _sign_in(client, "breakglass", _BREAKGLASS_PASSWORD)
+        assert recovery.status_code == 200, recovery.text
+        # Break-glass needs no deploy repo to make an admin.
+        made = client.post(
+            "/api/v1/auth/recovery/admin",
+            json={"username": "ops", "password": _BREAKGLASS_PASSWORD},
+            headers={"Authorization": f"Bearer {recovery.json()['access_token']}"},
+        )
         for ask in (
             auth_settings.current,
             auth_settings.check_writable,
@@ -259,6 +269,9 @@ def test_what_needs_the_repo_answers_503_and_changes_nothing(tmp_path: Path):
     # Anyone may ask, so the answer has nothing about the deploy repo.
     assert not {"service", "remote"} & admin.json().keys()
     assert "forge" not in admin.text
+    assert (token.status_code, "Retry-After" in token.headers) == (503, True), token.text
+    assert not {"service", "remote"} & token.json().keys()
+    assert made.status_code == 200, made.text
     assert me.json()["name"] != "Changed In The Outage"
 
 

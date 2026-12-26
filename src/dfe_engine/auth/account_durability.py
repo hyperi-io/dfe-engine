@@ -290,6 +290,19 @@ def publish_breakglass_hash(
     )
 
 
+class ReviewNotOpenedError(ForgeError):
+    """The forge wouldn't open the review for a new token set, so no token was handed out.
+
+    Attributes:
+        leftover: The review branches that couldn't be deleted, each holding a set nobody
+            was shown.
+    """
+
+    def __init__(self, message: str, *, leftover: list[str]) -> None:
+        super().__init__(message)
+        self.leftover = leftover
+
+
 def publish_recovery_tokens(
     gc: GitCrud,
     forge: ForgeProvider | None,
@@ -308,8 +321,8 @@ def publish_recovery_tokens(
     reviewed deployment mints no live token until someone merges the review.
 
     Raises:
-        ForgeError: The pull request can't be opened. The review branch is deleted
-            first, since nobody was handed its tokens.
+        ReviewNotOpenedError: The pull request can't be opened. The review branch is
+            deleted first, since nobody was handed its tokens.
     """
     pushed: list[str] = []
 
@@ -332,17 +345,19 @@ def publish_recovery_tokens(
             request_id=request_id,
             write=_write,
         )
-    except ForgeError:
+    except ForgeError as refused:
+        leftover = []
         for branch in pushed:
             try:
                 gc.repo.delete_review_branch(branch)
             except GitopsRemoteError as exc:
+                leftover.append(branch)
                 logger.warning(
                     "Review branch left behind for a token set nobody was handed",
                     branch=branch,
                     error=str(exc),
                 )
-        raise
+        raise ReviewNotOpenedError(str(refused), leftover=leftover) from refused
 
 
 def _route(
@@ -715,7 +730,7 @@ def _settle_password(
     )
 
 
-def publish_session_end(gc: GitCrud | None, account: Account, *, actor: str) -> None:
+def publish_session_end(gc: GitCrud | None, account: Account, *, actor: str) -> bool:
     """Commit *account*'s ended sessions onto the deploy repo's copy (best-effort).
 
     The boot hydrate puts that copy back over the live store, so a session end that
@@ -723,13 +738,16 @@ def publish_session_end(gc: GitCrud | None, account: Account, *, actor: str) -> 
     written, straight to main on every posture: it only takes access away, and a
     password change still under review stays on its review branch. An account the
     deploy repo does not carry is never restored, so nothing is written for it.
+
+    Returns:
+        Whether the deploy repo's copy of the account carries the end.
     """
     if gc is None:
-        return
+        return False
     # The clone's own tree answers for the account cheaply, so another account's
     # session end never waits on the forge.
     if not (gc.repo_path / _account_rel(gc, account.username)).is_file():
-        return
+        return False
     try:
         _commit_session_state(gc, account, actor)
     except Exception as exc:  # durability is best-effort, never fail the caller
@@ -738,6 +756,8 @@ def publish_session_end(gc: GitCrud | None, account: Account, *, actor: str) -> 
             account=account.username,
             error=str(exc),
         )
+        return False
+    return True
 
 
 def _commit_session_state(gc: GitCrud, account: Account, actor: str) -> None:

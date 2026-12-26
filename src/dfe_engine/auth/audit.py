@@ -110,6 +110,7 @@ def audit_recovery_admin(
     username: str,
     action: str,
     client_ip: str | None,
+    end_published: bool,
 ) -> None:
     """Emit an audit event for the local admin a recovery session made or reset.
 
@@ -121,6 +122,9 @@ def audit_recovery_admin(
         username: The local admin it created or reset.
         action: ``created`` or ``reset``.
         client_ip: Client IP address, or None if unavailable.
+        end_published: Whether the deploy repo holds the session's end. False leaves a
+            token session open for this one username, and an account session ended on
+            this replica's store alone.
     """
     logger.warning(
         "auth.recovery.admin",
@@ -128,6 +132,7 @@ def audit_recovery_admin(
         username=username,
         action=action,
         client_ip=client_ip,
+        end_published=end_published,
     )
 
 

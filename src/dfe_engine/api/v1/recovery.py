@@ -7,16 +7,21 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """Recovery router: what a break-glass or recovery-token session is for, and the tokens.
 
-POST /api/v1/auth/recovery/admin  -> End the session, then create or reset a local admin
+POST /api/v1/auth/recovery/admin  -> Create or reset a local admin, then end the session
 POST /api/v1/auth/recovery/login  -> Burn a recovery token for a recovery session
 GET  /api/v1/auth/recovery/tokens -> The current token set: when, by whom, how many left
 POST /api/v1/auth/recovery/tokens -> Issue a new set, revoking the old one (admin)
 
 Signing in as ``breakglass`` or with a recovery token opens a recovery session,
 which holds no roles and reaches the admin route and sign-out alone
-(:mod:`dfe_engine.api.recovery_session`). The admin route ends the session and then
-makes one local admin, so a leaked credential buys one audited event and has to be
-used again for a second.
+(:mod:`dfe_engine.api.recovery_session`). The admin route checks everything, makes
+one local admin and then ends the session, so a leaked credential buys one audited
+event and has to be used again for a second.
+
+A token session is first bound to the username in the deploy repo, so one that
+can't be ended afterwards can only set that account again. A break-glass session
+takes no binding: it must work while the forge is down, so its admin and its end
+are this replica's own.
 """
 
 import functools
@@ -35,8 +40,10 @@ from dfe_engine.api.deps import (
     CurrentUser,
     Settings,
     _get_client_ip,
+    bound_account,
     create_access_token,
     get_role_config,
+    org_session_denied,
     provider_bindings,
     require_platform_action,
     require_recovery_tokens_reauth,
@@ -46,14 +53,21 @@ from dfe_engine.api.v1.account_groups import check_role_assignment
 from dfe_engine.api.v1.auth import TokenResponse, end_caller_sessions, recovery_token_data
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth import account_durability, breakglass, recovery_tokens
-from dfe_engine.auth.account_durability import AccountGitPending, AccountGitState
+from dfe_engine.auth.account_durability import (
+    AccountGitPending,
+    AccountGitState,
+    ReviewNotOpenedError,
+)
 from dfe_engine.auth.accounts import (
     BCRYPT_MAX_PASSWORD_BYTES,
     Account,
     AccountExistsError,
     refuse_unhashable_password,
 )
-from dfe_engine.auth.admin_retirement import account_holds_system_admin
+from dfe_engine.auth.admin_retirement import (
+    account_holds_system_admin,
+    is_system_admin_group,
+)
 from dfe_engine.auth.audit import (
     audit_account_change,
     audit_recovery_admin,
@@ -64,7 +78,13 @@ from dfe_engine.auth.auth_settings import AuthSettingsError
 from dfe_engine.auth.bootstrap import MIN_ADMIN_PASSWORD_LENGTH
 from dfe_engine.auth.models import Scope
 from dfe_engine.auth.rbac_scopes import scopes_dict
-from dfe_engine.auth.sessions import AUTH_TIME_CLAIM, SESSION_CLAIM, token_lifetime
+from dfe_engine.auth.sessions import (
+    AUTH_TIME_CLAIM,
+    SESSION_CLAIM,
+    session_ended,
+    token_lifetime,
+)
+from dfe_engine.gitcrud.engine import DeployRepoBusyError
 from dfe_engine.gitops.repo import (
     GitopsRefusedError,
     GitopsRemoteError,
@@ -105,17 +125,42 @@ class RecoverAdminResponse(BaseModel):
     )
 
 
-def _refuse_target(request: Request, account: Account | None, username: str) -> None:
-    """Refuse every account but a new name or an existing local system admin."""
+def _refuse_target(request: Request, username: str, bound: str) -> tuple[Account | None, bool]:
+    """Refuse, before anything is spent or written, any account the recovery can't finish.
+
+    Args:
+        request: The recovery request.
+        username: The admin asked for.
+        bound: The name a token session is bound to, empty for any other.
+
+    Returns:
+        The stored account, or None for a new one, and whether this session began
+        making it and stopped before it held the role.
+
+    Raises:
+        ProblemError: 409 for an account that isn't the recovery's to change, 422 for a
+            name no account can sign in under, 503 when the admin group can't give the role.
+    """
     store = request.app.state.account_store
-    if store.protected.is_protected(username):
+    if bound and bound != username:
+        raise _bound_elsewhere(bound)
+    if store.protected.matching(username) is not None:
         raise ProblemError(
             409,
             f"'{username}' is a recovery credential, so a recovery session cannot change it",
             code="protected_account",
         )
+    account = store.get(username)
     if account is None:
-        return
+        if store.taken_name(username) is not None:
+            raise ProblemError(
+                409, f"An account has the name '{username}' in another case", code="conflict"
+            )
+        # Such a name reads as a deleted account, which can't sign in.
+        if username.endswith("-deleted"):
+            raise ProblemError(422, "A name can't end in -deleted", code="validation_error")
+        _refuse_dead_group(request)
+        return None, False
     if account.external:
         raise ProblemError(
             409,
@@ -124,13 +169,55 @@ def _refuse_target(request: Request, account: Account | None, username: str) -> 
         )
     groups = request.app.state.group_store.list()
     holds_admin = account_holds_system_admin(account, groups, bindings=provider_bindings(request))
-    if account.is_link_record or account.is_soft_deleted or not holds_admin:
+    # A create that stopped part way leaves the account in the group by its own record alone.
+    unfinished = bound == username and breakglass.GROUP in account.groups
+    if account.is_link_record or account.is_soft_deleted or not (holds_admin or unfinished):
         raise ProblemError(
             409,
             f"'{username}' is not a local admin. Name a new account, or an existing "
             "local account holding the admin role.",
             code="not_a_local_admin",
         )
+    denied = org_session_denied(org=account.org, request=request)
+    if denied is not None:
+        raise ProblemError(
+            409,
+            f"'{username}' belongs to a disabled organisation, so it couldn't sign in. "
+            "Name a new account.",
+            code=denied[0],
+        )
+    if not holds_admin:
+        _refuse_dead_group(request)
+    return account, not holds_admin
+
+
+def _refuse_dead_group(request: Request) -> None:
+    """Refuse while the admin group can't give a member the admin role."""
+    groups = request.app.state.group_store.list()
+    if not is_system_admin_group(breakglass.GROUP, groups):
+        raise ProblemError(
+            503,
+            f"The {breakglass.GROUP} group doesn't load with the admin role, so no admin "
+            "can be made. Fix its group file.",
+            code="service_unavailable",
+        )
+
+
+def _bound_elsewhere(name: str) -> ProblemError:
+    return ProblemError(
+        409,
+        f"This session can only finish the admin '{name}'. Sign in again for another name.",
+        code="session_bound",
+    )
+
+
+def _session_ended() -> ProblemError:
+    return ProblemError(
+        401,
+        "This session has ended; sign in again",
+        code="session_ended",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 
 def _create_admin(request: Request, username: str, password: str) -> None:
@@ -152,6 +239,41 @@ def _reset_admin(request: Request, account: Account, password: str) -> None:
         store.update(account.username, enabled=True, blocked=False)
 
 
+def _write_admin(
+    request: Request, account: Account | None, unfinished: bool, username: str, password: str
+) -> Literal["created", "reset"]:
+    """Make the admin :func:`_refuse_target` passed. Blocking: it hashes the password."""
+    if account is None:
+        _create_admin(request, username, password)
+        return "created"
+    _reset_admin(request, account, password)
+    if not unfinished:
+        return "reset"
+    request.app.state.group_store.add_member(breakglass.GROUP, username)
+    return "created"
+
+
+async def _bound_name(request: Request, token_id: str) -> str:
+    """The name the token session is bound to, after refusing one with no deploy repo."""
+    crud = getattr(request.app.state, "gitcrud", None)
+    if crud is None:
+        raise _session_ended()
+    return await run_blocking(recovery_tokens.bound_admin, crud, token_id)
+
+
+async def _end_after_admin(request: Request, user: CurrentUser) -> bool:
+    """End the session the admin was made with. Returns whether the deploy repo has the end.
+
+    The admin is made by now, so a failure is logged and not raised. A token session
+    left open can only set that admin again (:func:`~dfe_engine.auth.recovery_tokens.bind_session`).
+    """
+    try:
+        return (await end_caller_sessions(request, user)).published
+    except (GitopsRemoteError, DeployRepoBusyError, AuthSettingsError, OSError) as exc:
+        logger.warning("Recovery session not ended after its admin was made", error=str(exc))
+        return False
+
+
 @router.post(
     "/admin",
     response_model=RecoverAdminResponse,
@@ -160,24 +282,36 @@ def _reset_admin(request: Request, account: Account, password: str) -> None:
         403: {"description": "The caller is not a recovery session (recovery_session_required)"},
         409: {
             "description": "The account is a recovery credential (protected_account), signs "
-            "in through an identity provider (external_account), or is not a local admin "
-            "(not_a_local_admin)",
+            "in through an identity provider (external_account), is not a local admin "
+            "(not_a_local_admin), has the name in another case (conflict) or belongs to a "
+            "disabled organisation (org_disabled). Or the token session can only finish "
+            "another name (session_bound)",
         },
-        503: {"description": "The session couldn't be ended, so no admin was made"},
+        422: {
+            "description": "The body is invalid, or the name ends in -deleted (validation_error)"
+        },
+        503: {
+            "description": "No admin was made: the token session couldn't be bound in the "
+            "deploy repo, or the admin group can't give the role",
+        },
     },
 )
 async def recover_admin(
     body: RecoverAdminRequest, user: CurrentUser, request: Request
 ) -> RecoverAdminResponse:
-    """End a recovery session, and create or reset a local admin with it.
+    """Create or reset a local admin with a recovery session, and end the session.
 
     A new name is created in the admin group. An existing local account holding the
     admin role takes the new password and is enabled and unblocked. Neither recovery
     credential, the bootstrap admin, an identity provider's account nor any other
-    account can be named. Every session the recovery credential holds ends before the
-    admin is made, so a second change needs a second sign-in, and the audit trail
-    records each one (``auth.recovery.admin``). A session that can't be ended makes
-    no admin.
+    account can be named. Everything is checked before anything is written, so a
+    refused name leaves the session as it was.
+
+    A token session is bound to the username in the deploy repo before the admin is
+    written, so a write that fails can be sent again, for that name alone. The session
+    ends once the admin is made, and each admin is audited (``auth.recovery.admin``),
+    with whether the end reached the deploy repo. A break-glass session is not bound
+    and works while the deploy repo is unreachable.
     """
     if not user.recovery_session:
         raise ProblemError(
@@ -186,28 +320,38 @@ async def recover_admin(
             "An admin manages accounts through /api/v1/auth/accounts.",
             code="recovery_session_required",
         )
-    existing = request.app.state.account_store.get(body.username)
-    _refuse_target(request, existing, body.username)
-    # Ended first, so one sign-in makes one admin though the end fails or two requests race.
-    if not await end_caller_sessions(request, user):
-        raise ProblemError(
-            401,
-            "This session has ended; sign in again",
-            code="session_ended",
-            headers={"WWW-Authenticate": "Bearer"},
+    token_id = ""
+    if user.user_id.startswith(recovery_tokens.SUBJECT_PREFIX):
+        token_id = user.user_id.removeprefix(recovery_tokens.SUBJECT_PREFIX)
+    bound = await _bound_name(request, token_id) if token_id else ""
+    existing, unfinished = _refuse_target(request, body.username, bound)
+    claims = request.state.token_claims
+    if token_id:
+        name = await run_blocking(
+            recovery_tokens.bind_session,
+            request.app.state.gitcrud,
+            token_id,
+            claims.get(SESSION_CLAIM, ""),
+            body.username,
+            user.user_id,
         )
-    if existing is None:
-        await run_blocking(functools.partial(_create_admin, request, body.username, body.password))
-        action: Literal["created", "reset"] = "created"
-    else:
-        await run_blocking(functools.partial(_reset_admin, request, existing, body.password))
-        action = "reset"
-    audit_recovery_admin(user.user_id, body.username, action, _get_client_ip(request))
+        if name is None:
+            raise _session_ended()
+        if name != body.username:
+            raise _bound_elsewhere(name)
+    # Read again in the write turn: a request before this one may have ended the session.
+    elif session_ended(bound_account(request, user.user_id), claims):
+        raise _session_ended()
+    action = await run_blocking(
+        _write_admin, request, existing, unfinished, body.username, body.password
+    )
+    published = await _end_after_admin(request, user)
+    audit_recovery_admin(user.user_id, body.username, action, _get_client_ip(request), published)
     admin = request.app.state.account_store.get(body.username)
     audit_account_change(
         user.user_id,
         body.username,
-        "created" if existing is None else "password_reset",
+        "created" if action == "created" else "password_reset",
         details={"groups": list(admin.groups) if admin else []},
     )
     return RecoverAdminResponse(username=body.username, action=action)
@@ -308,8 +452,18 @@ async def _redeem(request: Request, token: str) -> recovery_tokens.Redeemed | No
         return None
     try:
         return await run_blocking(recovery_tokens.redeem, crud, token)
-    except GitopsUnavailableError, GitopsRefusedError:
-        # Each has its own 503 handler.
+    except GitopsUnavailableError as exc:
+        logger.warning("Recovery token not checked", error=str(exc))
+        # The caller is anonymous, so the answer leaves out the deploy repo's address.
+        raise ProblemError(
+            503,
+            "Recovery tokens don't work until the engine can use the deploy repo. "
+            "Try again shortly.",
+            code="service_unavailable",
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        ) from None
+    except GitopsRefusedError:
+        # Its own 503 handler, which names no address.
         raise
     except GitopsRemoteError as exc:
         logger.warning("Recovery token not checked", error=str(exc))
@@ -454,6 +608,10 @@ async def get_recovery_tokens(request: Request) -> RecoveryTokenSet:
             "re-auth grant for recovery-tokens (reauth_required)",
         },
         409: {"description": "Gitops is off, so there is nowhere to keep the hashes"},
+        503: {
+            "description": "No tokens were issued: the deploy repo or a settings file can't "
+            "be used, or the forge didn't open the review",
+        },
     },
 )
 async def issue_recovery_tokens(
@@ -471,24 +629,37 @@ async def issue_recovery_tokens(
     session cannot call it, so a leaked token cannot replace the set.
     """
     crud = _require_deploy_repo(request)
-    issued = recovery_tokens.new_set(body.count, user.user_id)
+    taken = await run_blocking(recovery_tokens.taken_ids, crud)
+    issued = recovery_tokens.new_set(body.count, user.user_id, taken=taken)
 
     def _write(branch: str) -> PublishResult:
         return recovery_tokens.write_set(crud, issued, user.user_id, branch=branch)
 
-    outcome = await run_blocking(
-        functools.partial(
-            account_durability.publish_recovery_tokens,
-            crud,
-            getattr(request.app.state, "forge", None),
-            environment=settings.env,
-            mode=settings.gitops.mode,
-            write=_write,
-            summary=f"issue {body.count} recovery tokens",
-            actor=user.user_id,
-            request_id=request.headers.get("X-Request-ID", ""),
-        )
+    publish = functools.partial(
+        account_durability.publish_recovery_tokens,
+        crud,
+        getattr(request.app.state, "forge", None),
+        environment=settings.env,
+        mode=settings.gitops.mode,
+        write=_write,
+        summary=f"issue {body.count} recovery tokens",
+        actor=user.user_id,
+        request_id=request.headers.get("X-Request-ID", ""),
     )
+    try:
+        outcome = await run_blocking(publish)
+    except ReviewNotOpenedError as exc:
+        logger.warning("Review not opened for a new recovery token set", error=str(exc))
+        left = "".join(
+            f" Delete the branch {branch}: it holds a set nobody was shown."
+            for branch in exc.leftover
+        )
+        raise ProblemError(
+            503,
+            "The forge didn't open the review, so no tokens were issued. The engine log "
+            f"says why.{left}",
+            code="service_unavailable",
+        ) from None
     git = account_durability.state_from_outcome(crud, outcome)
     audit_recovery_tokens_issued(user.user_id, body.count)
     return IssuedRecoveryTokens(

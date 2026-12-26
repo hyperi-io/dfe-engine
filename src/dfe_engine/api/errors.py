@@ -330,7 +330,11 @@ def install_exception_handlers(app: FastAPI) -> None:
     from dfe_engine.auth.models import AuthenticationError, AuthorizationError
     from dfe_engine.auth.protected_accounts import ProtectedAccountError
     from dfe_engine.gitcrud.engine import DeployRepoBusyError, ResourceNotFoundError
-    from dfe_engine.gitops.repo import GitopsRefusedError, GitopsUnavailableError
+    from dfe_engine.gitops.repo import (
+        GitopsRefusedError,
+        GitopsRemoteError,
+        GitopsUnavailableError,
+    )
     from dfe_engine.names import InvalidNameError
     from dfe_engine.orgs.token_listeners import (
         ListenersNotStoredError,
@@ -408,6 +412,17 @@ def install_exception_handlers(app: FastAPI) -> None:
             "identity can push to it. The engine log says why.",
             exc,
             event="deploy repo refused a push",
+            route=route_template(request.scope),
+        )
+        return _answer(503, ErrorCode.SERVICE_UNAVAILABLE, message, service="gitops")
+
+    # Any other failure to use the remote: rejected credentials, a missing repo, a diverged clone.
+    @app.exception_handler(GitopsRemoteError)
+    async def gitops_remote_failed(request: Request, exc: GitopsRemoteError):
+        message = hide_backend_text(
+            "The engine can't use the deploy repo. The engine log says why.",
+            exc,
+            event="deploy repo operation failed",
             route=route_template(request.scope),
         )
         return _answer(503, ErrorCode.SERVICE_UNAVAILABLE, message, service="gitops")

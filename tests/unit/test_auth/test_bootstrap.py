@@ -185,6 +185,16 @@ def test_a_seed_with_a_recovery_name_in_other_case_stops_the_start(
         bootstrap_auth(tmp_path / "auth", seed_accounts=seeds)
 
 
+def test_a_seed_naming_the_break_glass_account_stops_the_start(tmp_path: Path):
+    seeds = [
+        SeedAccount(username="breakglass", password="case-seed-password", groups=["dfe-viewers"])
+    ]
+
+    with pytest.raises(ValueError, match="names 'breakglass', the break-glass account"):
+        bootstrap_auth(tmp_path / "auth", seed_accounts=seeds)
+    assert AccountStore(tmp_path / "auth" / "accounts").get("breakglass") is None
+
+
 def test_seed_account_unknown_group_is_skipped_not_fatal(tmp_path: Path, monkeypatch):
     seeds = [SeedAccount(username="kay", password="kay-password-long", groups=["no-such-group"])]
 

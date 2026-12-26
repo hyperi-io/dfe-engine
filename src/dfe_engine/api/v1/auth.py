@@ -12,7 +12,7 @@ POST /api/v1/auth/setup/retire-admin -> Retire the bootstrap admin (admin, or it
 import math
 import time
 from datetime import timedelta
-from typing import Annotated
+from typing import Annotated, NamedTuple
 
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, Field
@@ -284,36 +284,53 @@ def recovery_token_data(sub: str, role_config: RoleConfig) -> dict:
     }
 
 
-async def end_caller_sessions(request: Request, user: AuthContext) -> bool:
+class SessionEnd(NamedTuple):
+    """What ending the caller's sessions did.
+
+    Attributes:
+        ended: Whether this call ended one. A token session is ended by one caller alone.
+        published: Whether the deploy repo holds the end, so a replica that reads it
+            refuses the session too.
+    """
+
+    ended: bool
+    published: bool
+
+
+async def end_caller_sessions(request: Request, user: AuthContext) -> SessionEnd:
     """End every session of the caller's account, and say so in the audit trail and the deploy repo.
 
     A recovery-token session has no account, so its token's session is cleared in the deploy repo instead.
 
     Returns:
-        Whether this call ended one. A token session is ended by one caller alone.
+        What ended, and whether the deploy repo has it.
     """
     if user.user_id.startswith(recovery_tokens.SUBJECT_PREFIX):
         gc = getattr(request.app.state, "gitcrud", None)
         if gc is None:
-            return False
+            return SessionEnd(ended=False, published=False)
         token_id = user.user_id.removeprefix(recovery_tokens.SUBJECT_PREFIX)
-        return await run_blocking(recovery_tokens.end_session, gc, token_id, user.user_id)
+        ended = await run_blocking(recovery_tokens.end_session, gc, token_id, user.user_id)
+        return SessionEnd(ended=ended, published=True)
     account = bound_account(request, user.user_id)
     if account is None:
-        return False
-    ended = request.app.state.account_store.end_sessions(account.username)
+        return SessionEnd(ended=False, published=False)
+    stored = request.app.state.account_store.end_sessions(account.username)
     audit_account_change(user.user_id, account.username, "sessions_ended")
-    await persist_session_end(request, ended, actor=user.user_id)
-    return True
+    published = await persist_session_end(request, stored, actor=user.user_id)
+    return SessionEnd(ended=True, published=published)
 
 
-async def persist_session_end(request: Request, account: Account, *, actor: str) -> None:
+async def persist_session_end(request: Request, account: Account, *, actor: str) -> bool:
     """Commit *account*'s ended sessions to the deploy repo, which the next boot restores from.
 
     A commit and a push, so it runs on a worker thread.
+
+    Returns:
+        Whether the deploy repo's copy of the account carries the end.
     """
     gc = getattr(request.app.state, "gitcrud", None)
-    await run_blocking(account_durability.publish_session_end, gc, account, actor=actor)
+    return await run_blocking(account_durability.publish_session_end, gc, account, actor=actor)
 
 
 def _mint(

@@ -15,10 +15,14 @@ whoever copies the fixture next.
 """
 
 import secrets
+import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 from dulwich import porcelain
+from dulwich.client import SendPackResult
 from dulwich.objects import Blob, Commit, Tree
 from dulwich.refs import Ref
 from dulwich.repo import Repo
@@ -48,7 +52,9 @@ from dfe_engine.auth.deployment_hints import (
     rotation_store_command,
 )
 from dfe_engine.gitcrud import GitCrud
+from dfe_engine.gitcrud.engine import DeployRepoBusyError, ResourceNotFoundError
 from dfe_engine.gitcrud.registry import default_registry
+from dfe_engine.gitops.dulwich_auth import RedactingErrStream
 from dfe_engine.gitops.repo import GitopsRepo, read_scope
 from dfe_engine.settings import LocalAuthSettings, SeedAccount, _get_env_overrides
 from dfe_engine.yaml_utils import yaml_load, yaml_load_string
@@ -709,6 +715,9 @@ class TestBreakGlassHash:
 # -- Two replicas, one deploy repo ----------------------------
 
 
+_USE_YAML = "governance/settings/recovery_token_use.yaml"
+
+
 def _shared_deploy_repo(tmp_path: Path) -> tuple[str, str]:
     """A bare deploy repo with one commit, and the branch it lives on."""
     remote = tmp_path / "remote.git"
@@ -922,16 +931,125 @@ class TestRecoveryTokenWritesOnAStaleView:
 
         assert adopted == peers[0]
 
-    def test_only_one_caller_ends_a_session(self, tmp_path: Path):
+    @staticmethod
+    def _at_once[T](monkeypatch, *calls: Callable[[], T]) -> list[T]:
+        """Run *calls* together, each having read the use file before any of them writes.
+
+        Their pushes go one at a time, as a forge applies them: dulwich's local transport
+        fails a push that meets another's ref lock.
+        """
+        read = recovery_tokens._read_use
+        send = GitopsRepo._send_pack
+        forge = threading.Lock()
+
+        def _one_push_at_a_time(
+            repo: GitopsRepo, refspec: bytes, errstream: RedactingErrStream, *, timeout: float
+        ) -> SendPackResult:
+            with forge:
+                return send(repo, refspec, errstream, timeout=timeout)
+
+        all_read = threading.Barrier(len(calls), timeout=30)
+        waited = threading.local()
+
+        def _read_then_wait(crud: GitCrud) -> dict:
+            use = read(crud)
+            if not getattr(waited, "done", False):
+                waited.done = True
+                all_read.wait()
+            return use
+
+        with monkeypatch.context() as patched, ThreadPoolExecutor(len(calls)) as pool:
+            patched.setattr(recovery_tokens, "_read_use", _read_then_wait)
+            patched.setattr(GitopsRepo, "_send_pack", _one_push_at_a_time)
+            return [future.result(timeout=60) for future in [pool.submit(c) for c in calls]]
+
+    def test_two_replicas_racing_bind_one_session_to_one_name(self, tmp_path, monkeypatch):
         first, second = self._replicas(tmp_path)
         opened = recovery_tokens.redeem(first, _issue(first, 1, "alice").tokens[0])
         assert opened is not None
 
-        ended = [
-            recovery_tokens.end_session(crud, opened.token_id, "tester") for crud in (first, second)
-        ]
+        def _bind(crud: GitCrud, name: str) -> Callable[[], object]:
+            return lambda: recovery_tokens.bind_session(
+                crud, opened.token_id, opened.marker, name, "tester"
+            )
 
-        assert ended == [True, False]
+        bound = self._at_once(monkeypatch, _bind(first, "ops"), _bind(second, "eve"))
+
+        assert bound[0] == bound[1]
+        assert bound[0] in {"ops", "eve"}
+
+    def test_two_replicas_racing_end_a_session_once(self, tmp_path, monkeypatch):
+        first, second = self._replicas(tmp_path)
+        opened = recovery_tokens.redeem(first, _issue(first, 1, "alice").tokens[0])
+        assert opened is not None
+
+        def _end(crud: GitCrud) -> Callable[[], bool]:
+            return lambda: recovery_tokens.end_session(crud, opened.token_id, "tester")
+
+        ended = self._at_once(monkeypatch, _end(first), _end(second))
+
+        assert sorted(ended) == [False, True]
+
+    def test_two_replicas_racing_burn_a_token_once(self, tmp_path, monkeypatch):
+        first, second = self._replicas(tmp_path)
+        token = _issue(first, 1, "alice").tokens[0]
+
+        def _burn(crud: GitCrud) -> Callable[[], object]:
+            return lambda: recovery_tokens.redeem(crud, token)
+
+        opened = self._at_once(monkeypatch, _burn(first), _burn(second))
+
+        assert sorted(session is None for session in opened) == [False, True]
+
+    @pytest.mark.parametrize("entry", ['"used"', "{session: x}", "[]", "null"])
+    def test_an_entry_that_cannot_be_read_counts_as_used(self, crud, entry):
+        issued = _issue(crud, 1, "alice")
+        token_id = recovery_tokens.token_id_of(issued.tokens[0])
+        crud.repo.publish({_USE_YAML: f"'{token_id}': {entry}\n"}, "edit")
+
+        assert recovery_tokens.redeem(crud, issued.tokens[0]) is None
+        assert recovery_tokens.status(crud).remaining == 0
+
+    def test_a_set_cannot_reuse_an_id(self, crud):
+        first = _issue(crud, 1, "alice")
+        assert recovery_tokens.redeem(crud, first.tokens[0]) is not None
+        _issue(crud, 1, "alice")
+
+        with pytest.raises(DeployRepoBusyError, match="id was taken"):
+            recovery_tokens.write_set(crud, first, "alice")
+
+    def test_a_new_set_skips_every_id_already_used(self, crud, monkeypatch):
+        spent = recovery_tokens.token_id_of(_issue(crud, 1, "alice").tokens[0])
+        mint = recovery_tokens.mint_token
+        drawn: list[str] = []
+
+        def _spent_id_first(kind: str) -> tuple[str, str, str]:
+            token_id, token, digest = mint(kind)
+            drawn.append(token_id)
+            return (spent, token, digest) if len(drawn) == 1 else (token_id, token, digest)
+
+        monkeypatch.setattr(recovery_tokens, "mint_token", _spent_id_first)
+        issued = recovery_tokens.new_set(1, "alice", taken=recovery_tokens.taken_ids(crud))
+
+        assert list(issued.section["tokens"]) == drawn[1:]
+
+    def test_the_first_set_cannot_drop_a_hash_a_peer_commits_meanwhile(self, tmp_path):
+        first, second = self._replicas(tmp_path)
+        read = second.get_with_revision
+        minted: list[str] = []
+
+        def _peer_mints_after_the_read(cls_name: str, name: str) -> tuple[dict, str | None]:
+            try:
+                return read(cls_name, name)
+            except ResourceNotFoundError:
+                if not minted:
+                    minted.append(breakglass.mint_hash(first, MINTED_BREAKGLASS))
+                raise
+
+        second.get_with_revision = _peer_mints_after_the_read
+        _issue(second, 1, "alice")
+
+        assert breakglass.published_hash(first) == minted[0]
 
     def test_issuing_cannot_drop_a_peers_change_to_the_file(self, tmp_path: Path):
         first, second = self._replicas(tmp_path)

@@ -6266,7 +6266,7 @@
           "Recovery"
         ],
         "summary": "Recover Admin",
-        "description": "End a recovery session, and create or reset a local admin with it.\n\nA new name is created in the admin group. An existing local account holding the\nadmin role takes the new password and is enabled and unblocked. Neither recovery\ncredential, the bootstrap admin, an identity provider's account nor any other\naccount can be named. Every session the recovery credential holds ends before the\nadmin is made, so a second change needs a second sign-in, and the audit trail\nrecords each one (``auth.recovery.admin``). A session that can't be ended makes\nno admin.",
+        "description": "Create or reset a local admin with a recovery session, and end the session.\n\nA new name is created in the admin group. An existing local account holding the\nadmin role takes the new password and is enabled and unblocked. Neither recovery\ncredential, the bootstrap admin, an identity provider's account nor any other\naccount can be named. Everything is checked before anything is written, so a\nrefused name leaves the session as it was.\n\nA token session is bound to the username in the deploy repo before the admin is\nwritten, so a write that fails can be sent again, for that name alone. The session\nends once the admin is made, and each admin is audited (``auth.recovery.admin``),\nwith whether the end reached the deploy repo. A break-glass session is not bound\nand works while the deploy repo is unreachable.",
         "operationId": "auth.recovery.admin",
         "requestBody": {
           "content": {
@@ -6310,7 +6310,7 @@
             }
           },
           "409": {
-            "description": "The account is a recovery credential (protected_account), signs in through an identity provider (external_account), or is not a local admin (not_a_local_admin)",
+            "description": "The account is a recovery credential (protected_account), signs in through an identity provider (external_account), is not a local admin (not_a_local_admin), has the name in another case (conflict) or belongs to a disabled organisation (org_disabled). Or the token session can only finish another name (session_bound)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -6320,7 +6320,7 @@
             }
           },
           "422": {
-            "description": "Validation Error",
+            "description": "The body is invalid, or the name ends in -deleted (validation_error)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -6330,7 +6330,7 @@
             }
           },
           "503": {
-            "description": "The session couldn't be ended, so no admin was made",
+            "description": "No admin was made: the token session couldn't be bound in the deploy repo, or the admin group can't give the role",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -6615,6 +6615,16 @@
           },
           "422": {
             "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No tokens were issued: the deploy repo or a settings file can't be used, or the forge didn't open the review",
             "content": {
               "application/problem+json": {
                 "schema": {

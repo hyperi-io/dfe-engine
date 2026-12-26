@@ -20,6 +20,7 @@ from dfe_engine.gitops.repo import (
     GitopsRefusedError,
     GitopsRemoteError,
     GitopsRepo,
+    GitopsUnavailableError,
     PublishResult,
 )
 from dfe_engine.settings import GitopsReadSettings, GitopsWriteSettings
@@ -157,17 +158,66 @@ def test_a_rejected_push_with_a_quiet_remote_stays_an_error(tmp_path: Path, monk
     remote, branch = _seeded_remote(tmp_path)
     repo = GitopsRepo(local_path=str(tmp_path / "a"), repo_url=remote, branch=branch, push=True)
     repo.ensure()
+    head = repo.head_revision()
+    pushes: list[bytes] = []
 
     def refuse(refspec: bytes) -> None:
+        pushes.append(refspec)
         raise GitopsRemoteError("remote said no")
 
     monkeypatch.setattr(repo, "_push_refspec", refuse)
-    try:
+    with pytest.raises(GitopsRemoteError, match="remote said no"):
         repo.publish({"a.yaml": "a: 1\n"}, message="from a")
-    except GitopsRemoteError as exc:
-        assert "remote said no" in str(exc)
+
+    assert len(pushes) == 2
+    assert repo.head_revision() == head
+    assert not (tmp_path / "a" / "a.yaml").exists()
+
+
+@pytest.mark.parametrize("branch_write", [False, True], ids=["main", "review"])
+@pytest.mark.parametrize(
+    ("lands", "asked"),
+    [(True, True), (False, True), (False, False)],
+    ids=["landed", "never-landed", "remote-silent"],
+)
+def test_an_unanswered_push_is_settled_by_asking_the_remote(
+    tmp_path: Path, monkeypatch, lands: bool, asked: bool, branch_write: bool
+) -> None:
+    remote, branch = _seeded_remote(tmp_path)
+    repo = GitopsRepo(local_path=str(tmp_path / "a"), repo_url=remote, branch=branch, push=True)
+    repo.ensure()
+    head = repo.head_revision()
+    push, fetch = repo._push_refspec, repo._fetch_refs
+
+    def unanswered(refspec: bytes) -> None:
+        if lands:
+            push(refspec)
+        if not asked:
+            monkeypatch.setattr(repo, "_fetch_refs", _silent)
+        raise GitopsUnavailableError("gitops deploy repo unreachable")
+
+    def _silent(*, write: bool) -> dict[bytes, bytes]:
+        raise GitopsUnavailableError("gitops deploy repo unreachable")
+
+    monkeypatch.setattr(repo, "_push_refspec", unanswered)
+
+    def _publish() -> PublishResult:
+        target = "review/a" if branch_write else None
+        return repo.publish({"a.yaml": "a: 1\n"}, message="from a", branch=target)
+
+    if lands:
+        assert _publish().pushed is True
     else:
-        raise AssertionError("a rejected push on a quiet remote must raise")
+        with pytest.raises(GitopsUnavailableError):
+            _publish()
+    monkeypatch.setattr(repo, "_fetch_refs", fetch)
+
+    # Main holds the commit only when it landed there, and a branch only when it was pushed.
+    on_main = lands and not branch_write
+    assert (repo.head_revision() != head) is on_main
+    assert (tmp_path / "a" / "a.yaml").exists() is on_main
+    local_branches = porcelain.branch_list(str(tmp_path / "a"))
+    assert (b"review/a" in local_branches) is (branch_write and lands)
 
 
 def _local_commit(work: Path, rel: str, content: str, message: bytes) -> None:

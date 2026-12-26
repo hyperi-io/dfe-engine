@@ -99,6 +99,11 @@ def _system_admin_group_names(groups: list[Group]) -> set[str]:
     return {g.name for g in groups if ADMIN_ROLE in g.roles and g.scope == GROUP_SCOPE_SYSTEM}
 
 
+def is_system_admin_group(name: str, groups: list[Group]) -> bool:
+    """True when *name* is a system-scope group in *groups* that carries the admin role."""
+    return name in _system_admin_group_names(groups)
+
+
 def account_holds_system_admin(
     account: Account,
     groups: list[Group],

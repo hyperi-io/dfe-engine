@@ -43,13 +43,19 @@ from scalo.logger import logger
 
 from dfe_engine.api.app import create_app
 from dfe_engine.api.deps import _registries, requires_session
+from dfe_engine.api.v1 import recovery
 from dfe_engine.auth import account_durability, admin_retirement, breakglass, recovery_tokens
 from dfe_engine.auth.accounts import hash_password, matches_digest
 from dfe_engine.auth.auth_settings import AuthSettingsError
 from dfe_engine.auth.reauth import REAUTH_HEADER
 from dfe_engine.gitcrud.engine import GitCrud
 from dfe_engine.gitcrud.forge import ForgeError, PullRequest
-from dfe_engine.gitops.repo import GitopsRefusedError, GitopsRemoteError, GitopsRepo
+from dfe_engine.gitops.repo import (
+    GitopsRefusedError,
+    GitopsRemoteError,
+    GitopsRepo,
+    GitopsUnavailableError,
+)
 from dfe_engine.secrets import build_secrets
 from dfe_engine.settings import (
     APISettings,
@@ -995,6 +1001,8 @@ class TestARecoverySessionIsNarrow:
         assert "admin" in me.json()["roles"]
         recovered = [e for e in events if e["event"] == "auth.recovery.admin"]
         assert [(e["username"], e["action"]) for e in recovered] == [("ops", "created")]
+        # A token session's end is committed. Break-glass has no file to hold one.
+        assert [e["end_published"] for e in recovered] == [kind == "recovery-token"]
 
     def test_it_resets_a_locked_out_local_admin(self, tmp_path):
         settings = _settings(tmp_path, gitops=True)
@@ -1276,6 +1284,7 @@ class TestIssuingATokenSet:
 
 
 _AUTH_YAML = "governance/settings/auth.yaml"
+_USE_YAML = "governance/settings/recovery_token_use.yaml"
 
 
 def _on_branch(app: FastAPI, branch: str) -> str:
@@ -1359,14 +1368,24 @@ class TestTheSetWaitingOnReview:
 class TestTokensBesideSettingsThatDoNotLoad:
     """An earlier version of the file could bring a used token back, so none is read."""
 
-    @pytest.mark.parametrize("content", [_BAD_DATE, "- a\n"], ids=["bad-date", "list"])
-    def test_no_token_or_token_session_works(self, tmp_path, content):
+    @pytest.mark.parametrize(
+        ("file", "content"),
+        [
+            pytest.param(_AUTH_YAML, _BAD_DATE, id="settings-bad-date"),
+            pytest.param(_AUTH_YAML, "- a\n", id="settings-list"),
+            pytest.param(_USE_YAML, _BAD_DATE, id="use-bad-date"),
+            pytest.param(_USE_YAML, "- a\n", id="use-list"),
+            pytest.param(_USE_YAML, 'note: "a\\x85b"\n', id="use-not-writable"),
+            pytest.param(_USE_YAML, "12345678:\n  used_at: x\n", id="use-number-id"),
+        ],
+    )
+    def test_no_token_or_token_session_works(self, tmp_path, file, content):
         settings = _settings(tmp_path, gitops=True)
         with _booted(settings) as (app, client):
             headers = _alice(app, settings)
             tokens = _issue(client, headers, count=2)
             session = _token_session(client, tokens[0])
-            app.state.gitcrud.repo.publish({_AUTH_YAML: content}, "edit")
+            app.state.gitcrud.repo.publish({file: content}, "edit")
 
             redeemed = _redeem(client, tokens[1])
             answers = [
@@ -1377,7 +1396,7 @@ class TestTokensBesideSettingsThatDoNotLoad:
             ]
 
             assert app.state.account_store.get("bob") is None
-            held = (app.state.gitcrud.repo_path / _AUTH_YAML).read_text(encoding="utf-8")
+            held = (app.state.gitcrud.repo_path / file).read_text(encoding="utf-8")
 
         assert [resp.status_code for resp in (redeemed, *answers)] == [503] * 5
         # The sign-in is anonymous, so what is wrong with the file is not in the answer.
@@ -1482,7 +1501,7 @@ class TestARefusedPush:
         assert (refused.status_code, refused.json()["code"]) == (503, "service_unavailable")
         assert "authentication" not in refused.json()["detail"]
 
-    def test_a_session_that_cannot_be_ended_makes_no_admin(self, tmp_path, monkeypatch):
+    def test_a_session_that_cannot_be_bound_makes_no_admin(self, tmp_path, monkeypatch):
         settings = _settings(tmp_path, gitops=True)
         _pushing(tmp_path, settings)
         password = secrets.token_urlsafe(16)
@@ -1558,22 +1577,264 @@ class TestWhoIssuedAndWhatWasMade:
 
 
 class _RefusingForge:
+    """Refuses every pull request, noting each branch the remote held when asked."""
+
+    def __init__(self, remote: Path) -> None:
+        self._remote = remote
+        self.pushed: list[str] = []
+
     def open_pull_request(self, *, head: str, base: str, title: str, body: str) -> PullRequest:
+        if f"refs/heads/{head}".encode() in porcelain.ls_remote(str(self._remote)).refs:
+            self.pushed.append(head)
         raise ForgeError("the forge refused to open the pull request", status=403)
 
 
 class TestAReviewThatCannotBeOpened:
-    def test_leaves_no_branch_holding_tokens_nobody_saw(self, tmp_path):
+    @pytest.mark.parametrize("deletable", [True, False], ids=["deleted", "left-behind"])
+    def test_hands_out_no_token_and_says_what_is_left(self, tmp_path, monkeypatch, deletable):
         settings = _settings(tmp_path, gitops=True, env=PROD)
         remote = _pushing(tmp_path, settings)
+
+        def _kept(branch: str) -> None:
+            raise GitopsRemoteError("the forge is down")
+
         with _booted(settings) as (app, client):
-            app.state.forge = _RefusingForge()
+            forge = _RefusingForge(remote)
+            app.state.forge = forge
             headers = _alice(app, settings)
             before = set(porcelain.ls_remote(str(remote)).refs)
+            if not deletable:
+                monkeypatch.setattr(app.state.gitcrud.repo, "delete_review_branch", _kept)
             resp = client.post(f"{_RECOVERY}/tokens", json={"count": 1}, headers=headers)
             after = set(porcelain.ls_remote(str(remote)).refs)
-            status = client.get(f"{_RECOVERY}/tokens", headers=headers)
 
-        assert resp.status_code >= 500, resp.text
-        assert after == before
-        assert status.json()["pending"] is None
+        assert (resp.status_code, resp.json()["code"]) == (503, "service_unavailable")
+        assert "tokens" not in resp.json()
+        (head,) = forge.pushed
+        left = after - before
+        assert left == (set() if deletable else {f"refs/heads/{head}".encode()})
+        assert (head in resp.json()["detail"]) is not deletable
+
+
+def _not_an_admin_group(app: FastAPI) -> None:
+    (app.state.group_store._dir / "dfe-admins.yaml").write_text("roles: [", encoding="utf-8")
+
+
+class TestARefusedRecoverySpendsNothing:
+    """Everything is checked before the session is bound or ended."""
+
+    @pytest.mark.parametrize("kind", ["breakglass", "recovery-token"])
+    @pytest.mark.parametrize(
+        ("username", "status", "code"),
+        [
+            pytest.param("Admin", 409, "protected_account", id="admin-other-case"),
+            pytest.param("BreakGlass", 409, "protected_account", id="breakglass-other-case"),
+            pytest.param("Alice", 409, "conflict", id="account-other-case"),
+            pytest.param("ops-deleted", 422, "validation_error", id="deleted-suffix"),
+            pytest.param("dora", 409, "org_disabled", id="disabled-org"),
+        ],
+    )
+    def test_the_session_still_makes_an_admin(self, tmp_path, kind, username, status, code):
+        settings = _settings(tmp_path, gitops=True)
+        with _booted(settings) as (app, client):
+            _alice(app, settings)
+            app.state.org_registry.create("closed")
+            app.state.org_registry.update("closed", enabled=False)
+            app.state.account_store.create("dora", MINTED_USER, groups=["dfe-admins"], org="closed")
+            app.state.group_store.add_member("dfe-admins", "dora")
+            headers = _session_of(kind, app, client, settings)
+
+            refused = _make_admin(client, headers, username, secrets.token_urlsafe(16))
+            made = _make_admin(client, headers, "ops", secrets.token_urlsafe(16))
+
+        assert (refused.status_code, refused.json()["code"]) == (status, code), refused.text
+        assert made.status_code == 200, made.text
+
+    @pytest.mark.parametrize("kind", ["breakglass", "recovery-token"])
+    def test_an_admin_group_that_does_not_load_makes_no_account(self, tmp_path, kind):
+        settings = _settings(tmp_path, gitops=True)
+        with _booted(settings) as (app, client):
+            headers = _session_of(kind, app, client, settings)
+            group_file = app.state.group_store._dir / "dfe-admins.yaml"
+            held = group_file.read_text(encoding="utf-8")
+            _not_an_admin_group(app)
+
+            refused = _make_admin(client, headers, "ops", secrets.token_urlsafe(16))
+            made = app.state.account_store.get("ops")
+            group_file.write_text(held, encoding="utf-8")
+            later = _make_admin(client, headers, "ops", secrets.token_urlsafe(16))
+
+        assert (refused.status_code, refused.json()["code"]) == (503, "service_unavailable")
+        assert made is None
+        assert later.status_code == 200, later.text
+
+
+class TestARecoveryThatFailsPartWay:
+    """A token session is bound to its name, and ends once that admin is made."""
+
+    def test_a_failed_write_is_sent_again_for_that_name_alone(self, tmp_path):
+        settings = _settings(tmp_path, gitops=True)
+        password = secrets.token_urlsafe(16)
+        with _booted(settings) as (app, client):
+            headers = _session_of("recovery-token", app, client, settings)
+            groups_dir = app.state.group_store._dir
+            # The account is written, then the group file can't be.
+            groups_dir.chmod(0o500)
+            try:
+                failed = _make_admin(client, headers, "ops", password)
+            finally:
+                groups_dir.chmod(0o700)
+            other = _make_admin(client, headers, "ops2", password)
+            finished = _make_admin(client, headers, "ops", password)
+            signed_in = _login(client, "ops", password)
+            me = client.get("/api/v1/auth/me", headers=_bearer(signed_in.json()["access_token"]))
+
+        assert failed.status_code == 500, failed.text
+        assert (other.status_code, other.json()["code"]) == (409, "session_bound")
+        assert finished.json() == {"username": "ops", "action": "created"}
+        assert "admin" in me.json()["roles"]
+
+    def test_a_session_that_cannot_be_ended_sets_that_admin_again_and_no_other(
+        self, tmp_path, monkeypatch
+    ):
+        settings = _settings(tmp_path, gitops=True)
+        _pushing(tmp_path, settings)
+        password = secrets.token_urlsafe(16)
+        with _booted(settings) as (app, client):
+            headers = _session_of("recovery-token", app, client, settings)
+            repo = app.state.gitcrud.repo
+            push, pushes = repo._push_refspec, []
+
+            def _bind_then_refuse(refspec: bytes) -> None:
+                pushes.append(refspec)
+                if len(pushes) > 1:
+                    _refuse_push(refspec)
+                push(refspec)
+
+            with monkeypatch.context() as patched, _audited() as events:
+                patched.setattr(repo, "_push_refspec", _bind_then_refuse)
+                made = _make_admin(client, headers, "ops", password)
+            other = _make_admin(client, headers, "ops2", password)
+            again = _make_admin(client, headers, "ops", secrets.token_urlsafe(16))
+            over = _make_admin(client, headers, "ops", password)
+
+        assert made.json() == {"username": "ops", "action": "created"}
+        assert [e["end_published"] for e in events if e["event"] == "auth.recovery.admin"] == [
+            False
+        ]
+        assert (other.status_code, other.json()["code"]) == (409, "session_bound")
+        assert again.json() == {"username": "ops", "action": "reset"}
+        assert (over.status_code, over.json()["code"]) == (401, "session_ended")
+
+    @pytest.mark.parametrize("kind", ["breakglass", "recovery-token"])
+    def test_a_session_ended_after_it_was_let_in_makes_no_admin(self, tmp_path, monkeypatch, kind):
+        settings = _settings(tmp_path, gitops=True)
+        with _booted(settings) as (app, client):
+            headers = _session_of(kind, app, client, settings)
+            checked = recovery._refuse_target
+
+            def _ended_meanwhile(request, username, bound):
+                found = checked(request, username, bound)
+                if kind == "breakglass":
+                    app.state.account_store.end_sessions(breakglass.USERNAME)
+                else:
+                    claims = jwt.decode(
+                        headers["Authorization"].removeprefix("Bearer "),
+                        options={"verify_signature": False},
+                    )
+                    token_id = claims["sub"].removeprefix(recovery_tokens.SUBJECT_PREFIX)
+                    recovery_tokens.end_session(app.state.gitcrud, token_id, "peer")
+                return found
+
+            monkeypatch.setattr(recovery, "_refuse_target", _ended_meanwhile)
+            resp = _make_admin(client, headers, "ops", secrets.token_urlsafe(16))
+            made = app.state.account_store.get("ops")
+
+        assert (resp.status_code, resp.json()["code"]) == (401, "session_ended")
+        assert made is None
+
+
+class TestTheDeployRepoFailingARecovery:
+    @pytest.mark.parametrize("route", ["admin", "logout"])
+    def test_a_failure_the_engine_cannot_retry_answers_503(self, tmp_path, monkeypatch, route):
+        def _fail(refspec: bytes) -> None:
+            raise GitopsRemoteError("authentication failed for the deploy repo")
+
+        settings = _settings(tmp_path, gitops=True)
+        _pushing(tmp_path, settings)
+        with _booted(settings) as (app, client):
+            headers = _session_of("recovery-token", app, client, settings)
+            monkeypatch.setattr(app.state.gitcrud.repo, "_push_refspec", _fail)
+            if route == "admin":
+                resp = _make_admin(client, headers, "ops", secrets.token_urlsafe(16))
+            else:
+                resp = client.post("/api/v1/auth/logout", headers=headers)
+
+        assert (resp.status_code, resp.json()["code"]) == (503, "service_unavailable")
+        assert "authentication" not in resp.json()["detail"]
+
+    def test_an_anonymous_sign_in_is_not_told_the_repo_address(self, tmp_path, monkeypatch):
+        settings = _settings(tmp_path, gitops=True)
+        remote = _pushing(tmp_path, settings)
+
+        def _unreachable(refspec: bytes) -> None:
+            exc = GitopsUnavailableError("gitops deploy repo unreachable")
+            exc.remote = str(remote)
+            raise exc
+
+        with _booted(settings) as (app, client):
+            token = _issue(client, _alice(app, settings), count=1)[0]
+            with monkeypatch.context() as patched:
+                patched.setattr(app.state.gitcrud.repo, "_push_refspec", _unreachable)
+                refused = _redeem(client, token)
+            later = _redeem(client, token)
+
+        assert refused.status_code == 503, refused.text
+        assert "remote" not in refused.json()
+        assert str(remote) not in refused.text
+        assert refused.headers["Retry-After"]
+        # Never pushed, so never spent.
+        assert later.status_code == 200, later.text
+
+    def test_a_sign_in_whose_push_answer_is_lost_still_opens(self, tmp_path, monkeypatch):
+        settings = _settings(tmp_path, gitops=True)
+        _pushing(tmp_path, settings)
+        with _booted(settings) as (app, client):
+            token = _issue(client, _alice(app, settings), count=1)[0]
+            repo = app.state.gitcrud.repo
+            push = repo._push_refspec
+
+            def _answer_lost(refspec: bytes) -> None:
+                push(refspec)
+                raise GitopsUnavailableError("gitops deploy repo unreachable")
+
+            monkeypatch.setattr(repo, "_push_refspec", _answer_lost)
+            opened = _redeem(client, token)
+
+        assert opened.status_code == 200, opened.text
+
+    def test_break_glass_makes_an_admin_while_the_forge_is_down(self, tmp_path):
+        settings = _settings(tmp_path, gitops=True)
+        remote = _pushing(tmp_path, settings)
+        password = secrets.token_urlsafe(16)
+        with _booted(settings) as (_app, client):
+            headers = _breakglass_session(client)
+            remote.rename(tmp_path / "gone.git")
+            made = _make_admin(client, headers, "ops", password)
+            signed_in = _logs_in(client, "ops", password)
+
+        assert made.status_code == 200, made.text
+        assert signed_in
+
+    def test_another_replica_refuses_a_break_glass_session(self, tmp_path):
+        first = _settings(tmp_path, gitops=True)
+        remote = _pushing(tmp_path, first)
+        second = _settings(tmp_path, gitops=True, auth_sub="auth-b")
+        second.gitops = first.gitops.model_copy(update={"local_path": str(tmp_path / "deploy-b")})
+        assert remote.exists()
+        with _booted(first) as (_app, client):
+            headers = _breakglass_session(client)
+        with _booted(second) as (_app, client):
+            resp = _make_admin(client, headers, "ops", secrets.token_urlsafe(16))
+
+        assert (resp.status_code, resp.json()["code"]) == (401, "session_ended")
