@@ -23,32 +23,18 @@ import copy
 import functools
 from collections.abc import Callable, Container, Mapping, Sequence
 
-from pydantic import BaseModel, ConfigDict, Field
 from sigma.plugins import InstalledSigmaPlugins
 from sigma.processing.conditions import LogsourceCondition, RuleProcessingCondition
 from sigma.processing.pipeline import ProcessingItem, ProcessingPipeline
 from sigma.processing.transformations import AddConditionTransformation, FieldMappingTransformation
+
+from dfe_engine.fieldmap.models import Renames
 
 ANY_PRODUCT = "*"
 
 
 class UnknownMappingError(ValueError):
     """A standard has no mapping for a product, or names one that isn't installed."""
-
-
-class Renames(BaseModel):
-    """Sigma field names and the standard's, for the rules of one log source.
-
-    A field with several names is tested under each of them.
-    """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    category: str | None = Field(default=None, description="Only rules of this Sigma category")
-    service: str | None = Field(default=None, description="Only rules of this Sigma service")
-    fields: Mapping[str, str | tuple[str, ...]] = Field(
-        min_length=1, description="Sigma field -> the standard's field, or several"
-    )
 
 
 type Steps = Sequence[str | Renames]

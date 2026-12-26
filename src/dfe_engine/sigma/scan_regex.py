@@ -14,11 +14,14 @@ a pattern holding anything not listed here gets no scan.
 """
 
 import re
+from typing import NamedTuple
 
 import re2
 
 _MOST_STATES = 500
 """Vectorscan refuses a pattern past its state limit, which would fail the whole query."""
+_WIDE = 7
+"""The states of a set that takes a character outside ASCII, which are counted by byte."""
 _MOST_REPEATS = 50
 """ClickHouse refuses a longer counted repeat in a scan."""
 _MOST_COPIED = 60
@@ -44,21 +47,30 @@ _TOKEN = re.compile(
     """,
     re.VERBOSE | re.ASCII,
 )
+_NEGATED = re.compile(r"\[\^|\\[DWS]")
+"""A set by what it leaves out, which ClickHouse before 26.12 matches too freely."""
 _NO_SPACE = r"[^\t\n\f\r ]"
 _FOLDS_TO_ASCII = "\u017f\u212a"
 """The long s and the Kelvin sign, which RE2 takes for s and k when case is ignored."""
 
 
-def scan_pattern(pattern: str) -> str | None:
+class Scan(NamedTuple):
+    """A pattern for the scan, and whether it finds just what ``match()`` does."""
+
+    pattern: str
+    exact: bool
+
+
+def scan_pattern(pattern: str) -> Scan | None:
     r"""Return a pattern for the scan that finds *pattern* wherever ``match()`` does.
 
     Args:
         pattern: A valid RE2 pattern.
 
     Returns:
-        The pattern to scan for, or None when there is none or it would find every event.
+        What to scan for, or None when there is none or it would find every event.
         ``\s`` is spelled out because Vectorscan counts a vertical tab as a space and RE2
-        doesn't.
+        doesn't. An exact scan is exact on valid UTF-8.
     """
     flags = _FLAGS.match(pattern)
     at = flags.end() if flags else 0
@@ -66,6 +78,8 @@ def scan_pattern(pattern: str) -> str | None:
     caseless = "i" in pattern[:at]
     outer: list[int] = []
     size = last = 0
+    single = False
+    exact = True
     while at < len(pattern):
         token = _TOKEN.match(pattern, at)
         if token is None:
@@ -77,20 +91,24 @@ def scan_pattern(pattern: str) -> str | None:
         elif token["close"]:
             if not outer:
                 return None
-            last, size = size, size + outer.pop()
+            last, size, single = size, size + outer.pop(), False
         elif token["repeat"]:
             if not last:
                 return None
-            text, count = _repeat(token, last)
+            text, count = _repeat(token, None if single else last)
+            exact &= text == token[0]
             size += last * (count - 1)
             last = 0
         elif token["edge"]:
             last = 0
+            # Vectorscan's \z misses hits, and its $ also stops before a last newline.
             text = "$" if text == "$" and token.end() == len(pattern) else ""
+            exact = False
         elif token["atom"]:
-            last = 1
-            size += 1
+            exact &= not (_NEGATED.match(text) or (caseless and text.startswith("[")))
             text = _spelled_out(text, caseless=caseless)
+            last, single = _states(text), True
+            size += last
         else:
             last = 0
         if size > _MOST_STATES:
@@ -100,18 +118,32 @@ def scan_pattern(pattern: str) -> str | None:
     scan = "".join(written)
     # ClickHouse reads a count in a set, where it is plain text, as a repeat too.
     counts = (int(n) for pair in _COUNTED.findall(scan) for n in pair if n)
-    return None if re2.search(scan, "") or max(counts, default=0) > _MOST_REPEATS else scan
+    if re2.search(scan, "") or max(counts, default=0) > _MOST_REPEATS:
+        return None
+    return Scan(scan, exact)
 
 
-def _repeat(token: re.Match[str], copied: int) -> tuple[str, int]:
-    """Return a repeat of *copied* states ClickHouse takes, and how many copies it makes."""
+def _states(atom: str) -> int:
+    """Return how many states Vectorscan takes at most for *atom*."""
+    if atom == "." or _NEGATED.match(atom) or (atom.startswith("[") and not atom.isascii()):
+        return _WIDE
+    return 1
+
+
+def _repeat(token: re.Match[str], group: int | None) -> tuple[str, int]:
+    """Return a repeat ClickHouse takes, and how many copies it makes.
+
+    Args:
+        token: The repeat.
+        group: How many states the repeated group holds, or None for a single character.
+    """
     if token["low"] is None:
         return token[0], 1
     low = int(token["low"])
     most = max(low, int(token["high"] or 0))
-    if most <= _MOST_REPEATS and most * copied <= _MOST_COPIED:
+    if most <= _MOST_REPEATS and most * (group or 1) <= _MOST_COPIED:
         return token[0], max(most, 1)
-    if copied == 1:
+    if group is None:
         return f"{{{min(low, _MOST_REPEATS)},}}", max(min(low, _MOST_REPEATS), 1)
     return "+" if low else "*", 1
 

@@ -1,0 +1,163 @@
+#  Project:      dfe-engine
+#  File:         tests/unit/test_sigma/test_batch_sql.py
+#  Purpose:      Many rules in one query find what each finds by itself
+#  Language:     Python
+#
+#  License:      BUSL-1.1
+#  Copyright:    (c) 2026 HYPERI PTY LIMITED
+"""Batches of made-up rules against the plain form of each, on a real ClickHouse."""
+
+import json
+import re
+import subprocess
+from random import Random
+
+import pytest
+from sigma.types import SpecialChars
+
+from dfe_engine.clickhouse.quoting import quote_literal
+from dfe_engine.sigma.batch_sql import write_batches
+from dfe_engine.sigma.condition import AllOf, AnyOf, Not, Number, Regex, SameAs, Text
+from dfe_engine.sigma.plain_sql import Column, write_condition
+from tests.support.clickhouse_local import clickhouse_local
+
+ANY, ONE = SpecialChars.WILDCARD_MULTI, SpecialChars.WILDCARD_SINGLE
+FIELDS = ("a", "b", "c")
+COLUMNS: dict[str | None, Column] = {name: Column(name) for name in FIELDS}
+WORDS = [
+    *("a", "s", "k", "ask", "x.exe", "\\ask.exe", "\\S", "$", "\\", "é", "É-", "7", "443"),
+    *("\n", "a\n", "%_", "' ", "sk\\", "ß", "\u01c5"),
+]
+FILL = ["", "", "", "\n", "\n\n", "x" * 20, "\\", "\u017f", "\u212a", "\U0001f600", "/dir\\", "a"]
+REGEXES = [r"s\w+\.exe$", r"^\S+$", r"k{2,}|\d$", r"(?i)ASK", r"[a-k]$", r"a.{0,40}\\", r"\bask\b"]
+
+
+def _test(random: Random):
+    name, word = random.choice(FIELDS), random.choice(WORDS)
+    roll = random.random()
+    if roll < 0.1:
+        return Regex(name, f"(?-s){random.choice(REGEXES)}")
+    if roll < 0.15:
+        return Number(name, "=", random.choice([7, 443]))
+    if roll < 0.2:
+        return SameAs(name, random.choice(FIELDS), "end")
+    ends = [(word,), (ANY, word), (word, ANY), (ANY, word, ANY), (ANY, word, ONE), (word, ANY, "e")]
+    return Text(name, random.choice(ends), cased=random.random() < 0.2)
+
+
+def _tree(random: Random, depth: int = 3):
+    roll = random.random()
+    if not depth or roll < 0.35:
+        return _test(random)
+    if roll < 0.45:
+        return Not(_tree(random, depth - 1))
+    children = tuple(_tree(random, depth - 1) for _ in range(random.randint(2, 4)))
+    return AllOf(children) if roll < 0.75 else AnyOf(children)
+
+
+def _event(random: Random) -> str:
+    text = "".join(
+        random.choice(FILL) + random.choice((str, str.upper, str.lower))(random.choice(WORDS))
+        for _ in range(random.randint(0, 3))
+    )
+    return "NULL" if random.random() < 0.1 else quote_literal(text + random.choice(FILL))
+
+
+def _run(query: str) -> list[list]:
+    done = subprocess.run(
+        [*clickhouse_local(), "--multiquery", "--output-format=JSONCompactEachRow"],
+        input=query,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr[:2000]
+    return [json.loads(line) for line in done.stdout.splitlines()]
+
+
+def _differences(batches: list[dict], events: list[str]) -> list[list]:
+    """Return each rule and event the batches and the plain form disagree on, then totals."""
+    rules = {key: rule for batch in batches for key, rule in batch.items()}
+    queries = []
+    for batch in batches:
+        done = write_batches(batch, COLUMNS, events="events", keep=("id",), most_bytes=2**18)
+        assert (done.refused, len(done.queries) <= 2) == ({}, True)
+        queries += done.queries
+    assert sorted(key for batch in queries for key in batch.rules) == sorted(rules)
+    declared = ", ".join(f"{name} Nullable(String)" for name in FIELDS)
+    statements = [
+        f"CREATE TABLE events (id UInt32, {declared}) ENGINE = Memory",
+        f"INSERT INTO events VALUES {', '.join(events)}",
+        "CREATE TABLE hits (key String, id UInt32, plain Bool) ENGINE = Memory",
+    ]
+    statements += [
+        f"INSERT INTO hits SELECT {list(batch.rules)}[rule], id, 0 FROM ({batch.sql})"
+        for batch in queries
+    ]
+    statements += [
+        f"INSERT INTO hits SELECT {quote_literal(key)}, id, 1 FROM events"
+        f" WHERE {write_condition(rule, COLUMNS)}"
+        for key, rule in rules.items()
+    ]
+    statements.append(
+        "SELECT key, id, countIf(plain), countIf(NOT plain) FROM hits"
+        " GROUP BY key, id HAVING countIf(plain) != countIf(NOT plain) ORDER BY key, id LIMIT 20"
+    )
+    statements.append("SELECT uniqExact(key), count() FROM hits WHERE plain")
+    return _run(";\n".join(statements))
+
+
+@pytest.mark.parametrize(("depth", "size"), [(3, 300), (1, 3)])
+def test_a_batch_finds_what_each_rule_finds_by_itself(depth, size):
+    """Vectorscan runs a small set of short patterns on other code than a large one."""
+    random = Random(11)
+    batches = [
+        {f"r{first + n}": _tree(random, depth) for n in range(size)}
+        for first in range(0, 300, size)
+    ]
+    events = [f"({n}, {', '.join(_event(random) for _ in FIELDS)})" for n in range(3000)]
+    *wrong, [fired, hits] = _differences(batches, events)
+    rules = {key: rule for batch in batches for key, rule in batch.items()}
+    assert [(rules[key], events[n], plain, batch) for key, n, plain, batch in wrong] == []
+    assert fired > 200
+    assert hits > 100_000
+
+
+def test_rules_too_many_for_one_query_split_on_whether_they_name_a_program():
+    named = {
+        f"named{n}": AllOf((Text("a", (ANY, f"\\p{n}.exe")), Text("b", (ANY, "x", ANY))))
+        for n in range(3)
+    }
+    loose = {f"loose{n}": Text("b", (ANY, f"{n}" * 90, ANY)) for n in range(3)}
+    rules = loose | named
+    [whole] = write_batches(
+        rules, COLUMNS, events="events", keep=("id",), most_bytes=48 * 1024
+    ).queries
+    assert whole.rules == tuple(rules)
+    split = write_batches(
+        rules, COLUMNS, events="events", keep=("id",), most_bytes=len(whole.sql) - 1
+    )
+    where = {batch.rules: re.findall(r"events WHERE (.*?)\)", batch.sql) for batch in split.queries}
+    assert set(where) == {tuple(named), tuple(loose)}
+    assert where[tuple(loose)] == []
+    assert where[tuple(named)] != []
+
+
+def test_a_field_is_scanned_once_a_batch():
+    rules = {
+        "folded": Text("a", (ANY, "one", ANY)),
+        "cased": Text("a", (ANY, "Two", ANY), cased=True),
+        "ends": Text("a", (ANY, "ee", ONE, "x")),
+        "regex": Regex("a", "f[ou]+r"),
+    }
+    done = write_batches(rules, COLUMNS, events="events", keep=("id",), most_bytes=48 * 1024)
+    assert [batch.sql.count("multiMatchAllIndices(") for batch in done.queries] == [2]
+
+
+@pytest.mark.parametrize("pattern", ["(", "a{2000}"])
+def test_a_regex_clickhouse_would_reject_leaves_the_batch(pattern):
+    rules = {"bad": Regex("a", pattern), "good": Text("a", ("x",))}
+    done = write_batches(rules, COLUMNS, events="events", keep=("id",), most_bytes=48 * 1024)
+    assert set(done.refused) == {"bad"}
+    assert [batch.rules for batch in done.queries] == [("good",)]

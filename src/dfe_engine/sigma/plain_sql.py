@@ -37,6 +37,8 @@ from dfe_engine.sigma.condition import (
 _ELEMENT = "x"
 _LIKE_SPECIAL = str.maketrans({"\\": "\\\\", "%": "\\%", "_": "\\_"})
 _LIKE_WILDCARD = {SpecialChars.WILDCARD_MULTI: "%", SpecialChars.WILDCARD_SINGLE: "_"}
+_LOWER_LEAVES = ("\u017f\u212a", "sk")
+"""The long s and the Kelvin sign, which a match that ignores case takes for s and k."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +90,20 @@ def folds_ascii(value: str) -> bool:
     return value.isascii() or not any(c.lower() != c.upper() for c in value if not c.isascii())
 
 
+def file_name(test: Text) -> tuple[str, str] | None:
+    r"""Return the separator and name of a test for one file name, such as ``*\cmd.exe``.
+
+    A whole value or a whole file name folds case as Windows does when it compares names.
+    Text inside a field also takes a long s for an s and a Kelvin sign for a k.
+    """
+    if len(test.parts) != 2 or test.parts[0] != SpecialChars.WILDCARD_MULTI:
+        return None
+    tail = test.parts[1]
+    if not isinstance(tail, str) or tail[0] not in "\\/" or not tail[1:] or tail[0] in tail[1:]:
+        return None
+    return tail[0], tail[1:]
+
+
 def _folded(text: str, *, cased: bool, ascii_only: bool) -> str:
     if cased:
         return text
@@ -118,8 +134,14 @@ def _as_v6(address: IPv4Address | IPv6Address) -> str:
 
 def _text(node: Text, text: str) -> str:
     plain = [part for part in node.parts if isinstance(part, str)]
+    whole = len(plain) == len(node.parts)
+    fold: dict[int, int] = {}
+    if not (whole or node.cased or file_name(node)):
+        odd, letters = _LOWER_LEAVES
+        fold = str.maketrans(odd, letters)
+        text = f"translateUTF8({text}, {quote_literal(odd)}, {quote_literal(letters)})"
     subject = _folded(text, cased=node.cased, ascii_only=folds_ascii("".join(plain)))
-    if len(plain) == len(node.parts):
+    if whole:
         operator, value = "=", "".join(plain)
     else:
         operator = "LIKE"
@@ -127,7 +149,7 @@ def _text(node: Text, text: str) -> str:
             part.translate(_LIKE_SPECIAL) if isinstance(part, str) else _LIKE_WILDCARD[part]
             for part in node.parts
         )
-    return f"{subject} {operator} {quote_literal(value if node.cased else value.lower())}"
+    return f"{subject} {operator} {quote_literal(value if node.cased else value.lower().translate(fold))}"
 
 
 def _same(node: SameAs, columns: Mapping[str | None, Column]) -> str:

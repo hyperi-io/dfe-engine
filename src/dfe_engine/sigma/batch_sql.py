@@ -8,8 +8,9 @@
 """Answer many rules in one read of the events.
 
 A query a rule reads every event once a rule. Here one scan a field finds every text any
-rule looks for, so an event becomes a list of the tests it passes. The rules are then
-lists of test numbers, worked through one step at a time:
+rule looks for, and a lookup finds a whole value or a file name, so an event becomes a list
+of the tests it passes. The rules are then lists of test numbers, worked through one step
+at a time:
 
 1. ``maybe`` holds the rules with a hit in both of their two rarest groups.
 2. ``held`` keeps those with a hit in every group.
@@ -17,6 +18,14 @@ lists of test numbers, worked through one step at a time:
 
 :mod:`dfe_engine.sigma.plain_sql` writes the reference form, and both forms give the same
 answer on every event.
+
+Rules that fit one query are read once. Past that, most rules name a program, and those go
+in batches of their own, which drop every other event before they read the longer fields.
+Rules with a regular expression go last, because one slows the scan it is in.
+
+A field gets one scan at most. ClickHouse keeps 500 compiled scans a server, each in the
+one slot its patterns hash to, and two in use that share a slot are compiled again on every
+block.
 """
 
 import itertools
@@ -42,11 +51,14 @@ from dfe_engine.sigma.condition import (
     Test,
     Text,
 )
-from dfe_engine.sigma.plain_sql import Column, folds_ascii, write_condition
+from dfe_engine.sigma.plain_sql import Column, file_name, folds_ascii, write_condition
 from dfe_engine.sigma.scan_regex import scan_pattern
 
 _MOST_WAYS = 64
 """Past this many groups an OR of ANDs is tested as it is written, not multiplied out."""
+
+_MOST_BRANCHES = 64
+"""Past this many branches a rule's ORs are tested as they are written."""
 
 _QUIET = re2.Options()
 _QUIET.log_errors = False
@@ -56,10 +68,21 @@ _WILDCARD = {SpecialChars.WILDCARD_MULTI: r"[\s\S]*", SpecialChars.WILDCARD_SING
 
 @dataclass(frozen=True, slots=True)
 class _Scan:
-    """A pattern looked for in one text, along with every other pattern for it."""
+    """A pattern looked for in one field, along with every other pattern for it."""
 
     subject: str
     pattern: str
+    folded: bool = False
+    ends: bool = False
+    confirm: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _Value:
+    """A value an expression may give, looked up along with every other."""
+
+    subject: str
+    value: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,7 +99,7 @@ class _Derived:
     node: Node
 
 
-type _Key = _Scan | _Check | _Derived
+type _Key = _Scan | _Value | _Check | _Derived
 type _Group = frozenset[_Key]
 """Tests of which any one is enough."""
 type _Term = frozenset[_Group]
@@ -85,8 +108,18 @@ type _Term = frozenset[_Group]
 
 @dataclass(frozen=True, slots=True)
 class _Rule:
+    """One way a rule can match. A rule with an OR of whole branches has several."""
+
     needs: _Term
     unless: tuple[_Term, ...]
+
+    def and_(self, other: _Rule) -> _Rule:
+        return _Rule(self.needs | other.needs, self.unless + other.unless)
+
+    def named(self) -> _Group | None:
+        """Return a group found by lookups alone, the rarest of them, or None."""
+        groups = [g for g in self.needs if all(isinstance(key, _Value) for key in g)]
+        return min(groups, key=_rarity, default=None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,7 +161,7 @@ def write_batches(
     Args:
         conditions: Each rule's condition, bound to the fields in *columns*.
         columns: Where each field is, with the whole event's text under None.
-        events: The FROM clause's table or subquery, its own WHERE included.
+        events: The table to read, or a subquery in its brackets.
         keep: The columns to return beside the rule. None may be named ``rule``.
         most_bytes: The longest query to write.
 
@@ -142,19 +175,36 @@ def write_batches(
         elif bad := next(filter(None, map(_fault, _tests(condition))), None):
             done.refused[key] = bad
 
-    def write(keys: tuple[str, ...]) -> None:
+    def write(keys: tuple[str, ...]) -> bool:
+        """Add the query for *keys* when it is short enough."""
         sql = _Query(columns, [conditions[key] for key in keys]).write(events, keep)
-        if len(sql.encode()) <= most_bytes:
+        fits = len(sql.encode()) <= most_bytes
+        if fits:
             done.queries.append(Batch(keys, sql))
-        elif len(keys) == 1:
+        return fits
+
+    def split(keys: tuple[str, ...]) -> None:
+        if write(keys):
+            return
+        if len(keys) == 1:
             done.refused[keys[0]] = f"its query is longer than {most_bytes} bytes"
         else:
             middle = len(keys) // 2
-            write(keys[:middle])
-            write(keys[middle:])
+            split(keys[:middle])
+            split(keys[middle:])
 
-    if keys := tuple(key for key in conditions if key not in done.refused):
-        write(keys)
+    left = tuple(key for key in conditions if key not in done.refused)
+    if not left or write(left):
+        return done
+
+    fields = _Fields(columns)
+    kinds: dict[bool, list[tuple[bool, str]]] = defaultdict(list)
+    for key in left:
+        named = all(way.named() for way in fields.plan(conditions[key]))
+        has_regex = any(isinstance(test, Regex) for test in _tests(conditions[key]))
+        kinds[named].append((has_regex, key))
+    for rules in kinds.values():
+        split(tuple(key for _, key in sorted(rules, key=lambda rule: rule[0])))
     return done
 
 
@@ -191,6 +241,15 @@ def _ways(node: Node) -> int:
     return 1
 
 
+def _has_not(node: Node) -> bool:
+    match node:
+        case Not():
+            return True
+        case AllOf(children) | AnyOf(children):
+            return any(map(_has_not, children))
+    return False
+
+
 class _Fields:
     """The fields one query uses, each read once under a short name."""
 
@@ -215,18 +274,27 @@ class _Fields:
                 used[test.other] = self[test.other]
         return write_condition(node, used)
 
-    def plan(self, node: Node) -> _Rule:
-        """Split a rule into the groups it needs and the terms that rule it out."""
-        parts = node.children if isinstance(node, AllOf) else (node,)
-        needs = [self._term(part) for part in parts if not isinstance(part, Not)]
-        if not needs:
-            return _Rule(frozenset({frozenset({_Derived(node)})}), ())
-        unless: list[Node] = []
-        for part in parts:
+    def plan(self, node: Node) -> list[_Rule]:
+        """Return each way *node* can match: the groups it needs and what rules it out."""
+        ways = [_Rule(frozenset(), ())]
+        for part in node.children if isinstance(node, AllOf) else (node,):
             if isinstance(part, Not):
                 inner = part.child
-                unless.extend(inner.children if isinstance(inner, AnyOf) else (inner,))
-        return _Rule(frozenset().union(*needs), tuple(map(self._term, unless)))
+                unless = inner.children if isinstance(inner, AnyOf) else (inner,)
+                more = [_Rule(frozenset(), tuple(map(self._term, unless)))]
+            elif isinstance(part, AllOf):
+                more = self.plan(part)
+            elif isinstance(part, AnyOf) and (_ways(part) > _MOST_WAYS or _has_not(part)):
+                more = [way for child in part.children for way in self.plan(child)]
+            else:
+                more = [_Rule(self._term(part), ())]
+            if len(ways) * len(more) > _MOST_BRANCHES:
+                more = [_Rule(self._whole(part), ())]
+            ways = [way.and_(other) for way in ways for other in more]
+        return ways
+
+    def _whole(self, node: Node) -> _Term:
+        return frozenset({frozenset({_Derived(node)})})
 
     def _term(self, node: Node) -> _Term:
         if isinstance(node, AllOf):
@@ -234,27 +302,38 @@ class _Fields:
         if isinstance(node, AnyOf) and _ways(node) <= _MOST_WAYS:
             picks = itertools.product(*map(self._term, node.children))
             return frozenset(frozenset().union(*pick) for pick in picks)
-        if isinstance(node, (AnyOf, Not, Regex, Constant)):
-            return frozenset({frozenset({_Derived(node)})})
-        return frozenset({frozenset({self.find(node)})})
+        if isinstance(node, (AnyOf, Not, Constant)):
+            return self._whole(node)
+        key = self.find(node)
+        if isinstance(key, _Scan) and key.confirm:
+            return self._whole(node)
+        return frozenset({frozenset({key})})
 
-    def find(self, test: Test) -> _Scan | _Check:
-        """Return how *test* is found in an event.
-
-        A regular expression's scan can hit too often, so ``match()`` still has to agree.
-        """
+    def find(self, test: Test) -> _Scan | _Value | _Check:
+        """Return how *test* is found in an event."""
         column = self[test.field]
         if not column.many:
             present = f"ifNull({column.text}, '')"
             match test:
                 case Text():
+                    if value := _whole(present, test):
+                        return value
                     if pattern := _text_pattern(test):
-                        return _Scan(_folded(present, test), pattern)
+                        last = [part for part in test.parts if part][-1]
+                        ends = last != SpecialChars.WILDCARD_MULTI
+                        plain = isinstance(last, str) and not last.endswith("\n")
+                        return _Scan(
+                            present,
+                            pattern,
+                            folded=not test.cased,
+                            ends=ends and plain,
+                            confirm=ends and not plain,
+                        )
                 case Number(_, "=", int(limit)):
-                    return _Scan(present, rf"^{re.escape(str(limit))}\z")
+                    return _Value(present, str(limit))
                 case Regex(_, pattern):
                     if scan := scan_pattern(pattern):
-                        return _Scan(present, scan)
+                        return _Scan(present, scan.pattern, confirm=not scan.exact)
         return _Check(self.sql(test))
 
 
@@ -268,13 +347,26 @@ def _folded(present: str, test: Text) -> str:
     return f"lower({present})" if folds_ascii(_literal(test)) else f"lowerUTF8({present})"
 
 
+def _whole(present: str, test: Text) -> _Value | None:
+    """Return *test* as a lookup when it names a whole value or a whole file name."""
+    if name := file_name(test):
+        between, value = quote_literal(name[0]), name[1]
+        last = f"substringIndex({_folded(present, test)}, {between}, -1)"
+        subject = f"if(position({present}, {between}) > 0, {last}, '')"
+    elif len(test.parts) == 1 and isinstance(test.parts[0], str) and test.parts[0]:
+        subject, value = _folded(present, test), test.parts[0]
+    else:
+        return None
+    return _Value(subject, value if test.cased else value.lower())
+
+
 def _text_pattern(test: Text) -> str | None:
     """Return *test* as a scan pattern, or None where it holds no text to look for."""
     literal = _literal(test)
     if not literal or "\0" in literal:
         return None
     parts = [
-        re.escape(part if test.cased else part.lower())
+        "".join(map(_escaped if test.cased else _either_case, part))
         if isinstance(part, str)
         else _WILDCARD[part]
         for part in test.parts
@@ -283,14 +375,37 @@ def _text_pattern(test: Text) -> str | None:
     anything = _WILDCARD[SpecialChars.WILDCARD_MULTI]
     head, tail = parts[0] != anything, parts[-1] != anything
     body = "".join(parts[not head : len(parts) - (not tail)])
-    return "^" * head + body + r"\z" * tail
+    # Vectorscan's \z misses hits. Its $ finds them all, and stops before a last newline too.
+    return "^" * head + body + "$" * tail
+
+
+def _escaped(char: str) -> str:
+    return f"\\{char}" if char in r"\.^$*+?()[]{}|" else char
+
+
+def _either_case(char: str) -> str:
+    """Return *char*, in each of its cases when the scan's own table may lack one."""
+    if char.isascii():
+        return _escaped(char.lower())
+    cases = {case for case in (char, char.lower(), char.upper(), char.title()) if len(case) == 1}
+    return char if len(cases) == 1 else f"[{''.join(sorted(cases))}]"
 
 
 def _commonness(key: _Key) -> float:
     """Return a rough share of events *key* hits, so the rarest groups are tried first."""
+    if isinstance(key, _Value):
+        return 2.0 ** -len(key.value)
     if not isinstance(key, _Scan):
         return 1.0
     return 2.0 ** -len(re.sub(r"\[.*?\]|\\", "", key.pattern))
+
+
+def _rarity(group: _Group) -> tuple[float, list[str]]:
+    return sum(map(_commonness, group)), sorted(map(str, group))
+
+
+def _texts(texts: Iterable[str]) -> str:
+    return f"[{','.join(map(quote_literal, texts))}]::Array(String)"
 
 
 def _array(rows: Iterable[Iterable[int]]) -> str:
@@ -303,7 +418,9 @@ class _Query:
 
     def __init__(self, columns: Mapping[str | None, Column], conditions: Iterable[Node]) -> None:
         self._fields = fields = _Fields(columns)
-        self._rules = rules = list(map(fields.plan, conditions))
+        planned = list(map(fields.plan, conditions))
+        self._rules = rules = list(itertools.chain(*planned))
+        self._owner = [number for number, ways in enumerate(planned, 1) for _ in ways]
         self._tests: dict[_Key, int] = {}
         self._groups: dict[tuple[int, ...], int] = {}
         self._terms: dict[tuple[int, ...], int] = {}
@@ -319,14 +436,20 @@ class _Query:
         found = {key for key in used if not isinstance(key, _Derived)}
         for key in self._derived:
             found.update(fields.find(test) for test in _tests(key.node))
-        self._scans: dict[str, list[str]] = defaultdict(list)
-        for key in sorted((k for k in found if isinstance(k, _Scan)), key=str):
-            self._scans[key.subject].append(key.pattern)
+        self._scans: dict[str, list[_Scan]] = defaultdict(list)
+        scans = (key for key in found if isinstance(key, _Scan))
+        # The patterns for how a value ends sit side by side, for _hits to drop as one range.
+        for key in sorted(
+            scans, key=lambda k: (k.subject, not k.folded, k.ends == k.folded, k.pattern)
+        ):
+            self._scans[key.subject].append(key)
+        self._values: dict[str, list[_Value]] = defaultdict(list)
+        values = (key for key in found if isinstance(key, _Value))
+        for key in sorted(values, key=lambda k: (k.subject, k.value)):
+            self._values[key.subject].append(key)
         self._checks = sorted((k for k in found if isinstance(k, _Check)), key=str)
-        for subject, patterns in self._scans.items():
-            for pattern in patterns:
-                self._number(_Scan(subject, pattern))
-        for key in (*self._checks, *self._derived):
+        looked_up = itertools.chain(*self._scans.values(), *self._values.values())
+        for key in (*looked_up, *self._checks, *self._derived):
             self._number(key)
 
     def _number(self, key: _Key) -> int:
@@ -352,17 +475,33 @@ class _Query:
                 return str(int(value))
         key = self._fields.find(node)
         seen = f"has(hits, {self._tests[key]})"
-        if isinstance(node, Regex) and isinstance(key, _Scan):
+        if isinstance(key, _Scan) and key.confirm:
             return f"if({seen}, {self._fields.sql(node)}, 0)"
         return seen
 
     def _hits(self) -> str:
-        """Return the array of the tests an event passes, the derived ones left out."""
+        """Return the array of the tests an event passes, the derived ones left out.
+
+        A lookup that finds nothing leaves a 0, which is no test's number.
+        """
         lists, first = [], 0
-        for subject, patterns in self._scans.items():
-            found = f"multiMatchAllIndices({subject}, [{','.join(map(quote_literal, patterns))}])"
+        for subject, keys in self._scans.items():
+            folded = _texts(key.pattern for key in keys if key.folded)
+            written = _texts(key.pattern for key in keys if not key.folded)
+            patterns = f"arrayConcat(arrayMap(p -> concat('(?i)', p), {folded}), {written})"
+            found = f"multiMatchAllIndices({subject}, {patterns})"
+            if ends := [number for number, key in enumerate(keys, 1) if key.ends]:
+                others = f"arrayFilter(i -> i < {ends[0]} OR i > {ends[-1]}, {found})"
+                found = f"if(endsWith({subject}, '\\n'), {others}, {found})"
             lists.append(f"arrayMap(i -> toUInt16(i + {first}), {found})")
-            first += len(patterns)
+            first += len(keys)
+        if self._values:
+            lookups = []
+            for subject, keys in self._values.items():
+                values = _texts(key.value for key in keys)
+                numbers = f"[{','.join(str(self._tests[key]) for key in keys)}]::Array(UInt16)"
+                lookups.append(f"transform({subject}, {values}, {numbers}, 0::UInt16)")
+            lists.append(f"[{', '.join(lookups)}]")
         if self._checks:
             lists.append(_passed((key.sql, self._tests[key]) for key in self._checks))
         return f"arrayConcat({', '.join(lists)})"
@@ -372,13 +511,28 @@ class _Query:
         first: dict[int, list[int]] = defaultdict(list)
         second: dict[int, list[int]] = defaultdict(list)
         for number, rule in enumerate(self._rules, 1):
-            groups = sorted(
-                rule.needs, key=lambda g: (sum(map(_commonness, g)), sorted(map(str, g)))
-            )
+            groups = sorted(rule.needs, key=_rarity)
+            if not groups:
+                continue
             for gate, group in ((first, groups[0]), (second, groups[1 % len(groups)])):
                 for key in group:
                     gate[self._tests[key]].append(number)
         return first, second
+
+    def _names(self) -> str:
+        """Return a test that drops the events no rule can match by name, or nothing."""
+        wanted: dict[str, set[str]] = defaultdict(set)
+        for rule in self._rules:
+            named = rule.named()
+            if named is None:
+                return ""
+            for key in named:
+                if isinstance(key, _Value):
+                    wanted[key.subject].add(key.value)
+        return " OR ".join(
+            f"{subject} IN ({', '.join(map(quote_literal, sorted(values)))})"
+            for subject, values in wanted.items()
+        )
 
     def write(self, events: str, keep: Sequence[str]) -> str:
         """Return the query over *events*."""
@@ -399,13 +553,16 @@ class _Query:
             self._fields.names[test.field]
             for key in self._derived
             for test in _tests(key.node)
-            if isinstance(test, Regex)
+            if isinstance(scan := self._fields.find(test), _Scan) and scan.confirm
         }
         maybe = f"arrayIntersect({', '.join(map(by_test, self._gates()))})"
+        if always := [number for number, rule in enumerate(self._rules, 1) if not rule.needs]:
+            maybe = f"arrayConcat({maybe}, {always}::Array(UInt16))"
         groups = f"arrayDistinct({by_test(groups_of, 'if(empty(maybe), [], hits)')})"
         ruled_out = f"arrayDistinct(arrayFlatten(arrayMap(r -> {unless}[r], held)))"
 
-        sql = _select((*keep, *self._fields.read()), events)
+        names = self._names()
+        sql = _select((*keep, *self._fields.read()), f"{events} WHERE {names}" if names else events)
         sql = _select((*keep, *sorted(confirmed), f"{self._hits()} AS hits"), f"({sql})")
         if self._derived:
             sql = _select((*keep, f"arrayConcat(hits, {derived}) AS hits"), f"({sql})")
@@ -416,6 +573,8 @@ class _Query:
         cut = f"arrayFilter(x -> hasAll(groups, {terms}[x]), {ruled_out})"
         sql = _select((*keep, "held", f"{cut} AS cut"), f"({sql})")
         fired = f"arrayFilter(r -> NOT hasAny(cut, {unless}[r]), held)"
+        if len(set(self._owner)) < len(self._owner):
+            fired = f"arrayDistinct(arrayMap(r -> {self._owner}::Array(UInt16)[r], {fired}))"
         return _select((f"arrayJoin({fired}) AS rule", *keep), f"({sql})")
 
 

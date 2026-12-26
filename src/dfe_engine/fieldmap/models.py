@@ -11,13 +11,29 @@ Usage:
     fm_dict = fm.to_yaml_dict()
 """
 
+from collections.abc import Mapping
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from dfe_engine.source.models import STANDARD_NAME_PATTERN, FieldTarget, validate_source_name
 
 DEFAULT_MAP_NAME = "_default"
+
+
+class Renames(BaseModel):
+    """Sigma field names and the standard's, for the rules of one log source.
+
+    A field with several names is tested under each of them.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    category: str | None = Field(default=None, description="Only rules of this Sigma category")
+    service: str | None = Field(default=None, description="Only rules of this Sigma service")
+    fields: Mapping[str, str | tuple[str, ...]] = Field(
+        min_length=1, description="Sigma field -> the standard's field, or several"
+    )
 
 
 class FieldMap(BaseModel):
@@ -34,6 +50,8 @@ class FieldMap(BaseModel):
         inherits: Reference to base map (e.g. "_default"). Declarative
             -- the resolver does not auto-fetch, caller is responsible.
         mappings: Dict of standard_field -> column name, or a FieldTarget.
+        sigma: How a Sigma rule's fields are renamed to this standard's, by the rule's
+            product. Only the default map of a standard is read for it.
     """
 
     standard: str = Field(..., description="Standard identifier (sigma, ecs, cim, ...)")
@@ -53,6 +71,13 @@ class FieldMap(BaseModel):
     mappings: dict[str, str | FieldTarget] = Field(
         default_factory=dict,
         description="standard_field -> column name, or {column, json_path, type}",
+    )
+    sigma: dict[str, list[str | Renames]] = Field(
+        default_factory=dict,
+        description=(
+            "Sigma product ('*' for the rest) -> the steps that rename a rule's fields to this "
+            "standard's, each a mapping an installed pySigma package holds or the renames"
+        ),
     )
 
     @field_validator("standard")

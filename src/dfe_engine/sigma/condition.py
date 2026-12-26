@@ -13,7 +13,7 @@ Every test is either true or false on every event: a missing field fails its tes
 so passes one under ``not``.
 """
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Container, Mapping
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address, IPv6Address
 from typing import Any, ClassVar, Literal
@@ -312,7 +312,7 @@ class Bound:
     missing: set[str] = field(default_factory=set)
 
 
-def bind(condition: Node, fields: Iterable[str | None]) -> Bound:
+def bind(condition: Node, fields: Container[str | None]) -> Bound:
     """Settle every test on a field the source doesn't have.
 
     Args:
@@ -324,11 +324,11 @@ def bind(condition: Node, fields: Iterable[str | None]) -> Bound:
         The condition that is left, and the fields that were missing.
     """
     bound = Bound(condition)
-    bound.condition = _bind(condition, frozenset(fields), bound.missing)
+    bound.condition = _bind(condition, fields, bound.missing)
     return bound
 
 
-def _bind(node: Node, fields: frozenset[str | None], missing: set[str]) -> Node:
+def _bind(node: Node, fields: Container[str | None], missing: set[str]) -> Node:
     match node:
         case Constant():
             return node
@@ -338,7 +338,7 @@ def _bind(node: Node, fields: frozenset[str | None], missing: set[str]) -> Node:
         case AllOf(children) | AnyOf(children):
             return _bind_group(node, [_bind(child, fields, missing) for child in children])
     tested = {node.field, node.other} if isinstance(node, SameAs) else {node.field}
-    absent = tested - fields
+    absent = [name for name in tested if name not in fields]
     if not absent:
         return node
     missing.update(name or "the event's text" for name in absent)

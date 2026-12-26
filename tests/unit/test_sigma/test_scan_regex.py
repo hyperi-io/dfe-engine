@@ -59,20 +59,24 @@ def _valid(pattern: str) -> bool:
     return True
 
 
-def test_the_scan_finds_all_that_match_does():
+def test_the_scan_finds_all_that_match_does_and_an_exact_one_nothing_more():
     random = Random(7)
     made = [f"(?-s){p}" for p in WRITTEN] + [_pattern(random) for _ in range(600)]
     scans = {p: scan for p in made if _valid(p) and (scan := scan_pattern(p))}
     texts = ["".join(random.choices(TEXT, k=random.randint(1, 80))) for _ in range(400)]
     texts += [f"a{odd}b" for odd in TEXT] + ["aaaa", "b" * 8, "x{", "x" * 70, "keys", "km "]
     raw = "".join(f"\\x{byte:02x}" for byte in b"a\xffb \xc3 keys")
-    subjects = [*map(quote_literal, texts), f"'{raw}'"]
-    wanted = ", ".join(
-        f"arrayExists(x -> match(x, {quote_literal(p)}) AND NOT"
-        f" has(multiMatchAllIndices(x, [{quote_literal(scan)}, 'never']), 1), t)"
+    wrong = [
+        f"[arrayExists(x -> {found} > {scanned}, arrayPushBack(t, '{raw}')),"
+        f" arrayExists(x -> {found} < {scanned}, t)]"
         for p, scan in scans.items()
-    )
-    query = f"SELECT [{wanted}] FROM (SELECT materialize([{', '.join(subjects)}]) AS t)"
+        for found in [f"match(x, {quote_literal(p)})"]
+        for scanned in [
+            f"has(multiMatchAllIndices(x, [{quote_literal(scan.pattern)}, 'never']), 1)"
+        ]
+    ]
+    held = f"SELECT materialize([{', '.join(map(quote_literal, texts))}]) AS t"
+    query = f"SELECT [{', '.join(wrong)}] FROM ({held})"
     done = subprocess.run(
         [*clickhouse_local(), "--format=JSONCompactEachRow"],
         input=query,
@@ -82,9 +86,11 @@ def test_the_scan_finds_all_that_match_does():
         check=False,
     )
     assert done.returncode == 0, done.stderr[:2000]
-    missed = [p for p, miss in zip(scans, json.loads(done.stdout)[0], strict=True) if miss]
-    assert missed == []
+    answers = list(zip(scans, json.loads(done.stdout)[0], strict=True))
+    assert [p for p, (missed, _) in answers if missed] == []
+    assert [p for p, (_, extra) in answers if extra and scans[p].exact] == []
     assert len(scans) > 300
+    assert sum(scan.exact for scan in scans.values()) > 60
 
 
 @pytest.mark.parametrize(
