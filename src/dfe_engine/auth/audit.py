@@ -251,14 +251,14 @@ def audit_api_key_change(
     change: str,
     details: dict | None = None,
 ) -> None:
-    """Emit an audit event for an API key create/revoke.
+    """Emit an audit event for an API key create, update or revoke.
 
     Args:
         admin_id: Identity of the admin performing the change.
         key_name: Human-readable name of the API key.
         short_token: The key's public lookup token, never the secret half of the key,
             logged as ``short_id``.
-        change: One of ``"created"``, ``"revoked"``.
+        change: One of ``"created"``, ``"updated"``, ``"revoked"``.
         details: Optional structured details. Never the full key or its hash.
     """
     logger.info(

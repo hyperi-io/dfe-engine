@@ -6,10 +6,14 @@
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
+import threading
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from dfe_engine.api.v1 import orgs as orgs_routes
+from dfe_engine.auth.api_keys import APIKeyStore
 from dfe_engine.auth.oidc.models import OIDCProvider
 from tests.support.present import present
 
@@ -52,6 +56,101 @@ def two_orgs(admin_headers: dict[str, str], app: FastAPI, client: TestClient) ->
 
 
 class TestOrgDelete:
+    def test_takes_its_groups_off_every_key(
+        self,
+        admin_headers: dict[str, str],
+        app: FastAPI,
+        client: TestClient,
+        two_orgs: None,
+        audit_events: list[dict],
+    ):
+        store = app.state.api_key_store
+        _, only = store.create("only", groups=["globex-admins"])
+        store.create("both", groups=["dfe-viewers", "globex-viewers"])
+        store.create("bare")
+
+        assert client.delete(f"{ORGS}/globex", headers=admin_headers).status_code == 204
+        assert client.post(ORGS, headers=admin_headers, json={"name": "globex"}).status_code == 201
+
+        assert {key.name: key.groups for key in store.list()} == {
+            "bare": [],
+            "both": ["dfe-viewers"],
+            "initech-key": ["initech-viewers"],
+        }
+        read = client.get("/api/v1/auth/accounts", headers={"X-API-Key": only})
+        assert read.status_code == 401
+        (updated,) = [e for e in audit_events if e["event"] == "auth.api_key.updated"]
+        assert updated["details"] == {"groups": ["dfe-viewers"], "removed": ["globex-viewers"]}
+
+    def test_a_new_org_takes_no_key_left_from_an_earlier_one(
+        self, admin_headers: dict[str, str], app: FastAPI, client: TestClient, two_orgs: None
+    ):
+        store = app.state.api_key_store
+        assert client.delete(f"{ORGS}/globex", headers=admin_headers).status_code == 204
+        # Keys written after the delete swept them, as one minted during it is.
+        store.create("late", groups=["globex-admins"])
+        store.create("both", groups=["dfe-viewers", "globex-viewers"])
+        store.create("bound", org="globex")
+
+        assert client.post(ORGS, headers=admin_headers, json={"name": "globex"}).status_code == 201
+
+        assert {key.name: key.groups for key in store.list()} == {
+            "both": ["dfe-viewers"],
+            "initech-key": ["initech-viewers"],
+        }
+
+    def test_a_key_revoked_while_its_groups_are_taken_off_stays_revoked(
+        self,
+        admin_headers: dict[str, str],
+        app: FastAPI,
+        client: TestClient,
+        two_orgs: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        store = app.state.api_key_store
+        key, _ = store.create("both", groups=["dfe-viewers", "globex-viewers"])
+        real = APIKeyStore._write
+        revoker = threading.Thread(target=store.revoke, args=(key.short_token,))
+
+        def write(self, meta):
+            if meta.name == "both" and revoker.ident is None:
+                revoker.start()
+                # A revoke that has to wait is still waiting when this gives up.
+                revoker.join(1)
+            return real(self, meta)
+
+        monkeypatch.setattr(APIKeyStore, "_write", write)
+        assert client.delete(f"{ORGS}/globex", headers=admin_headers).status_code == 204
+        revoker.join(5)
+
+        assert (revoker.ident is not None, store.get("both")) == (True, None)
+
+    def test_keeps_a_key_naming_a_group_whose_file_does_not_load(
+        self,
+        admin_headers: dict[str, str],
+        app: FastAPI,
+        client: TestClient,
+        two_orgs: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        groups = app.state.group_store
+        groups.delete("globex-viewers")
+        groups.create("globex-viewers", ["data_viewer"])
+        app.state.api_key_store.create("system", groups=["globex-viewers"])
+        real = orgs_routes.delete_org_accounts
+
+        def damage(**kwargs):
+            # After the delete has checked the file, so only the key sweep meets it.
+            groups._path("globex-viewers").write_text("members: [", encoding="utf-8")
+            return real(**kwargs)
+
+        monkeypatch.setattr(orgs_routes, "delete_org_accounts", damage)
+        client.delete(f"{ORGS}/globex", headers=admin_headers)
+
+        kept = app.state.api_key_store.get("system")
+        assert kept is not None
+        assert kept.groups == ["globex-viewers"]
+
     def test_takes_what_is_bound_to_it(
         self, admin_headers: dict[str, str], app: FastAPI, client: TestClient, two_orgs: None
     ):

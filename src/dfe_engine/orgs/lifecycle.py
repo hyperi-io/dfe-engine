@@ -28,7 +28,11 @@ Usage::
     org = await manager.create_org("acme", org_ids=["acme"], admin_id="admin")
 """
 
+import functools
+import threading
 from typing import TYPE_CHECKING
+
+from scalo.concurrency import run_blocking
 
 from dfe_engine.auth.audit import (
     audit_org_change,
@@ -38,9 +42,14 @@ from dfe_engine.auth.audit import (
 from dfe_engine.orgs.ingest_credentials import IngestListener
 from dfe_engine.orgs.models import Org
 from dfe_engine.orgs.registry import OrgRegistry
-from dfe_engine.orgs.role_groups import drop_org_role_groups, ensure_org_role_groups
+from dfe_engine.orgs.role_groups import (
+    clear_earlier_org,
+    drop_org_role_groups,
+    ensure_org_role_groups,
+)
 
 if TYPE_CHECKING:
+    from dfe_engine.auth.api_keys import APIKeyStore
     from dfe_engine.auth.groups import GroupStore
     from dfe_engine.hyperdx.client import HyperDXClient
 
@@ -59,10 +68,14 @@ class OrgLifecycleManager:
         registry: OrgRegistry,
         hyperdx_client: HyperDXClient | None = None,
         group_store: GroupStore | None = None,
+        key_store: APIKeyStore | None = None,
     ) -> None:
         self._registry = registry
         self._hdx = hyperdx_client
         self._groups = group_store
+        self._keys = key_store
+        # Creates and deletes take turns, so neither removes the other's groups.
+        self._lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Public API
@@ -93,10 +106,15 @@ class OrgLifecycleManager:
 
         Raises:
             ValueError: If an org with this name already exists.
+            RoleGroupsLeftError: If groups an earlier org of this name left, or keys
+                naming them, are still there, so nothing is created.
         """
-        org = self._registry.create(name, org_ids=org_ids, display_name=display_name)
-        if self._groups is not None:
-            ensure_org_role_groups(group_store=self._groups, org=name)
+        # Off the event loop, since the write waits for any bearer secret sync under way.
+        org = await run_blocking(
+            functools.partial(
+                self._create, name, actor=admin_id, org_ids=org_ids, display_name=display_name
+            )
+        )
         await self._provision_hyperdx(org)
         audit_org_change(admin_id=admin_id, org_name=name, change="created")
         return org
@@ -118,20 +136,46 @@ class OrgLifecycleManager:
         Raises:
             KeyError: If no org with *name* exists.
             ListenersNotStoredError: If a listener added since could not be closed.
+            SecretsError: If its tokens could not be taken off the receiver.
+            RecordNotChangedError: If the disk kept the org or one of its credentials.
+            RoleGroupsLeftError: If the org is gone and its groups are not.
         """
         org = self._registry.get(name)
         if org is None:
             raise KeyError(name)
 
-        # The org's groups go first, so a failed drop leaves the org to retry rather than orphaned groups.
-        if self._groups is not None:
-            drop_org_role_groups(group_store=self._groups, org=name)
-        self._registry.delete(name, held=held)
-        audit_org_change(admin_id=admin_id, org_name=name, change="deleted")
+        # Off the event loop, since a delete waits for any bearer secret sync under way.
+        await run_blocking(functools.partial(self._delete, name, admin_id=admin_id, held=held))
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def _create(
+        self, name: str, *, actor: str, org_ids: list[str] | None, display_name: str
+    ) -> Org:
+        with self._lock:
+            if self._registry.get(name) is None and self._groups is not None:
+                # An earlier org of this name may have left members in them, or keys naming them.
+                clear_earlier_org(
+                    actor=actor, group_store=self._groups, key_store=self._keys, org=name
+                )
+            # Ahead of the record, so a create that fails here can be sent again.
+            if self._groups is not None:
+                ensure_org_role_groups(group_store=self._groups, org=name)
+            return self._registry.create(name, org_ids=org_ids, display_name=display_name)
+
+    def _delete(self, name: str, *, admin_id: str, held: frozenset[IngestListener]) -> None:
+        with self._lock:
+            self._registry.delete(name, held=held)
+            audit_org_change(admin_id=admin_id, org_name=name, change="deleted")
+            # The groups go once the org has, so a refused delete leaves them and their members.
+            self._drop_groups(name)
+
+    def _drop_groups(self, name: str) -> None:
+        """Raises: RoleGroupsLeftError: One of *name*'s two groups could not be removed."""
+        if self._groups is not None:
+            drop_org_role_groups(group_store=self._groups, org=name)
 
     async def _provision_hyperdx(self, org: Org) -> None:
         """Make sure the deployment's HyperDX team exists before the org is used.

@@ -13,6 +13,7 @@ on (:func:`~dfe_engine.orgs.ingest_tokens.compile_listener_auth`), so a stream n
 another sender present a token.
 """
 
+import functools
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -78,13 +79,19 @@ def _held_or_minted(
         return _held(org=org, registry=registry, secrets=secrets)
 
 
+def _revoke(*, credential: IngestCredential, registry: OrgRegistry, secrets: DfeSecrets) -> None:
+    """Drop *credential*'s token, then rewrite the bearer secrets without it."""
+    drop_token(credential=credential, secrets=secrets)
+    registry.revoke_dropped()
+
+
 def _mint(*, org: str, registry: OrgRegistry, secrets: DfeSecrets) -> StreamCredential:
     """Mint the credential for *org* in place of any stored one, storing the token before the record that names it."""
     stored = registry.ingest_credentials.get(SYNTHETIC_DATA_CREDENTIAL)
     if (stored is not None) and (stored.org != org):
         # A put refuses to change a credential's owner, so the old one goes first.
-        registry.ingest_credentials.delete(SYNTHETIC_DATA_CREDENTIAL, current=stored)
-        drop_token(credential=stored, secrets=secrets)
+        revoke = functools.partial(_revoke, credential=stored, registry=registry, secrets=secrets)
+        registry.ingest_credentials.delete(SYNTHETIC_DATA_CREDENTIAL, current=stored, revoke=revoke)
         stored = None
     now = datetime.now(tz=UTC).isoformat()
     credential = _wanted(org=org).model_copy(

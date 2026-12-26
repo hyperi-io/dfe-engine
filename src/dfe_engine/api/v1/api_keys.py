@@ -24,12 +24,14 @@ from now, and none only when that setting is 0. Once it passes, the key stops
 authenticating but stays listed (``expired: true``) until it is revoked.
 """
 
+import functools
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Annotated
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 from scalo.api import ListQuery, Page, ProblemError, list_query, paginate, sort_by_order
+from scalo.concurrency import run_blocking
 
 from dfe_engine.api.conventions import apply_search
 from dfe_engine.api.deps import (
@@ -131,7 +133,13 @@ async def refuse_new_api_key(
     if store.get(body.name) is not None:
         raise ProblemError(409, f"API key '{body.name}' already exists", code="conflict")
     # The key's session takes every role its groups carry, so minting it hands them out.
-    named = groups_named(body.groups, request.app.state.group_store.list())
+    groups = request.app.state.group_store.list()
+    # A key naming a group not stored would take the roles of one made under the name later.
+    unknown = [name for name in body.groups if not groups_named([name], groups)]
+    if unknown:
+        listed = ", ".join(f"'{name}'" for name in dict.fromkeys(unknown))
+        raise ProblemError(422, f"Not a stored group: {listed}", code="unknown_group")
+    named = groups_named(body.groups, groups)
     for group in named:
         check_role_assignment(request, user, group.roles, scope_of(group))
     refuse_unknown_orgs(request, [body.org])
@@ -172,7 +180,7 @@ async def create_api_key(
 ):
     """Create a new API key. Returns the full key exactly once.
 
-    422 ``unknown_org`` when ``org`` names no registered org, ``org_role_only`` when a key bound to an org other than yours names a group outside that org's admin and viewer roles.
+    422 ``unknown_group`` when a group is neither a stored group's name nor its provider id, ``unknown_org`` when ``org`` names no registered org, ``org_role_only`` when a key bound to an org other than yours names a group outside that org's admin and viewer roles.
     """
     store: APIKeyStore = request.app.state.api_key_store
     expires_at = body.expires_at
@@ -252,17 +260,8 @@ async def revoke_api_key(
     # Read the name first: the revoke deletes the only record that carries it.
     key_name = next((k.name for k in store.list() if k.short_token == short_token), "")
     try:
-        store.revoke(short_token)
+        # Off the loop, since the store's lock may be held by an org delete's key sweep.
+        await run_blocking(functools.partial(store.revoke, short_token))
     except KeyError:
         raise ProblemError(404, f"No API key with short_token '{short_token}'", code="not_found")
     audit_api_key_change(user.user_id, key_name, short_token, "revoked")
-
-
-def revoke_org_keys(*, actor: str, org: str, request: Request) -> list[str]:
-    """Revoke every API key bound to *org*, once the org itself goes."""
-    store = request.app.state.api_key_store
-    bound = [key for key in store.list() if key.org == org]
-    for key in bound:
-        store.revoke(key.short_token)
-        audit_api_key_change(actor, key.name, key.short_token, "revoked")
-    return [key.name for key in bound]

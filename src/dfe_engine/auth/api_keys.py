@@ -33,6 +33,8 @@ import builtins
 import hashlib
 import hmac
 import secrets
+import threading
+from collections.abc import Collection
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -155,6 +157,9 @@ class APIKeyStore:
     The directory is created at init time if it does not exist.
     """
 
+    # One for the process, so no write puts back a key another call has just revoked.
+    _lock = threading.Lock()
+
     def __init__(self, keys_dir: Path) -> None:
         self._keys_dir = Path(keys_dir)
         self._keys_dir.mkdir(parents=True, exist_ok=True)
@@ -216,12 +221,32 @@ class APIKeyStore:
             expires_at=expiry,
         )
 
-        # Write to disk -- name is the filename stem, not in the YAML body
-        data = key_meta.model_dump()
-        data.pop("name")  # name is the filename stem
-        yaml_dump(data, key_file)
-
+        self._write(key_meta)
         return key_meta, full_key
+
+    def remove_groups(
+        self, name: str, groups: Collection[str]
+    ) -> tuple[builtins.list[str], builtins.list[str]]:
+        """Take *groups* off the named key, revoking it when it names no other.
+
+        Args:
+            name: The key.
+            groups: The group names to take off.
+
+        Returns:
+            The names taken off and the names the key keeps. Both are empty where no key has this name.
+        """
+        with self._lock:
+            key_meta = self.get(name)
+            if key_meta is None:
+                return [], []
+            removed = [group for group in key_meta.groups if group in groups]
+            kept = [group for group in key_meta.groups if group not in groups]
+            if removed and kept:
+                self._write(key_meta.model_copy(update={"groups": kept}))
+            elif removed:
+                (self._keys_dir / f"{key_meta.name}.yaml").unlink(missing_ok=True)
+            return removed, kept
 
     def get(self, name: str) -> APIKey | None:
         """Read key metadata by name.
@@ -301,16 +326,22 @@ class APIKeyStore:
         Raises:
             KeyError: If no key with this short_token exists.
         """
-        key_meta = self._find_by_short_token(short_token)
-        if key_meta is None:
-            raise KeyError(f"No API key with short_token '{short_token}'")
+        with self._lock:
+            key_meta = self._find_by_short_token(short_token)
+            if key_meta is None:
+                raise KeyError(f"No API key with short_token '{short_token}'")
 
-        key_file = self._keys_dir / f"{key_meta.name}.yaml"
-        key_file.unlink(missing_ok=True)
+            key_file = self._keys_dir / f"{key_meta.name}.yaml"
+            key_file.unlink(missing_ok=True)
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def _write(self, key_meta: APIKey) -> None:
+        # The name is the filename stem, so it stays out of the YAML body.
+        data = key_meta.model_dump(exclude={"name"})
+        yaml_dump(data, self._keys_dir / f"{key_meta.name}.yaml")
 
     def _load_key(self, path: Path) -> APIKey:
         """Load an APIKey from a YAML file.

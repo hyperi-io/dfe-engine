@@ -412,6 +412,23 @@ class GroupStore:
         """Return the named group, or None if it does not exist."""
         return self._read(name)
 
+    def holds(self, name: str) -> bool:
+        """Whether a file is there for the named group, loadable or not.
+
+        Raises:
+            OSError: The groups directory can't be read, so neither answer is known.
+        """
+        try:
+            # Not exists(), which answers False for a directory it may not search.
+            self._path(name).lstat()
+        except KeyError, FileNotFoundError:
+            return False
+        return True
+
+    def twin(self, name: str) -> str | None:
+        """The stored group whose name differs from *name* only in case, or None."""
+        return case_twin(self._dir, name)
+
     def list(self) -> builtins.list[Group]:
         """Return all groups sorted by name."""
         groups = []
