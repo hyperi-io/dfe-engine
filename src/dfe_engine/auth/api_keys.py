@@ -172,12 +172,19 @@ class APIKeyStore:
             expires_at=expiry,
         )
 
-        # Write to disk -- name is the filename stem, not in the YAML body
-        data = key_meta.model_dump()
-        data.pop("name")  # name is the filename stem
-        yaml_dump(data, key_file)
-
+        self._write(key_meta)
         return key_meta, full_key
+
+    def set_groups(self, name: str, groups: builtins.list[str]) -> None:
+        """Replace the groups the named key carries.
+
+        Raises:
+            KeyError: If no key has this name.
+        """
+        key_meta = self.get(name)
+        if key_meta is None:
+            raise KeyError(f"No API key named '{name}'")
+        self._write(key_meta.model_copy(update={"groups": groups}))
 
     def get(self, name: str) -> APIKey | None:
         """Read key metadata by name.
@@ -273,6 +280,11 @@ class APIKeyStore:
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def _write(self, key_meta: APIKey) -> None:
+        # The name is the filename stem, so it stays out of the YAML body.
+        data = key_meta.model_dump(exclude={"name"})
+        yaml_dump(data, self._keys_dir / f"{key_meta.name}.yaml")
 
     def _load_key(self, path: Path) -> APIKey:
         """Load an APIKey from a YAML file.

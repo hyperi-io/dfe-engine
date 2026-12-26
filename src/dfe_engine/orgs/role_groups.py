@@ -19,6 +19,10 @@ ORG_ROLES = frozenset({ORG_ADMIN_ROLE, ORG_VIEWER_ROLE})
 """The roles an org account may hold, each only through a group tied to its own org."""
 
 
+class RoleGroupsLeftError(RuntimeError):
+    """An org's admin and viewer groups could not be removed, so they may keep their members."""
+
+
 def _group_name(group: Group) -> str:
     """The name groups are sorted by."""
     return group.name
@@ -107,12 +111,30 @@ def ensure_org_role_groups(*, group_store: GroupStore, org: str) -> None:
             )
 
 
+def _drop_group(*, group_store: GroupStore, name: str, org: str) -> None:
+    """Delete the group *name* where it is tied to *org*, raising where its file does not load."""
+    group = group_store.get(name)
+    if group is None:
+        # A file that does not load gives its members their roles back once it does.
+        if group_store.holds(name):
+            raise ValueError(f"Group file of '{name}' does not load")
+    elif group.scope_org == org:
+        # A group with members cannot be deleted, so its members are let go first.
+        if group.members:
+            group_store.update(name, members=[])
+        group_store.delete(name)
+
+
 def drop_org_role_groups(*, group_store: GroupStore, org: str) -> None:
-    """Delete *org*'s two groups, leaving a same-named group tied to another org or none."""
-    for name in org_role_groups(org=org):
-        group = group_store.get(name)
-        if (group is not None) and (group.scope_org == org):
-            # A group with members cannot be deleted, so its members are let go first.
-            if group.members:
-                group_store.update(name, members=[])
-            group_store.delete(name)
+    """Delete *org*'s two groups, leaving a same-named group tied to another org or none.
+
+    Whatever makes an org under a name an earlier one held calls this first.
+
+    Raises:
+        RoleGroupsLeftError: A group may still be there with its members.
+    """
+    try:
+        for name in org_role_groups(org=org):
+            _drop_group(group_store=group_store, name=name, org=org)
+    except Exception as exc:  # whatever stops it, members may be left in the groups
+        raise RoleGroupsLeftError(f"Role groups of org '{org}' not removed") from exc

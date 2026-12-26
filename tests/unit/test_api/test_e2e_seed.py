@@ -21,6 +21,7 @@ from dfe_engine.gitcrud.registry import default_registry
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.orgs.ingest_credentials import IngestCredential
 from dfe_engine.orgs.registry import OrgRegistry
+from dfe_engine.orgs.role_groups import ensure_org_role_groups
 from dfe_engine.settings import DFESettings
 from tests.support.present import present
 
@@ -255,6 +256,16 @@ class TestTheOrganisationSeedMovesTheHuntsNamingIt:
 
         assert orgs.list() == []
         assert hunts.get("windows_hunt")["customer_tenant_ids"] == {}
+
+    def test_a_seeded_org_takes_no_member_an_earlier_org_left(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("DFE_ENGINE_ENV", "test")
+        seeder, _orgs = _organisations(tmp_path, _hunts(tmp_path, ["organisation"]))
+        ensure_org_role_groups(group_store=seeder._group_store, org="organisation")
+        seeder._group_store.add_member("organisation-admins", "kim")
+
+        assert seeder.seed_organisation() is True
+
+        assert seeder._group_store.get("organisation-admins") is None
 
     def test_a_token_that_cannot_be_taken_back_keeps_its_credential(self, tmp_path, monkeypatch):
         monkeypatch.setenv("DFE_ENGINE_ENV", "test")

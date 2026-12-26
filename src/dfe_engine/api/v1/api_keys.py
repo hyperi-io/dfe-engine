@@ -47,7 +47,7 @@ from dfe_engine.auth.membership import groups_named
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.auth.reauth import grant_target
 from dfe_engine.names import StoreName
-from dfe_engine.orgs.role_groups import org_role_breach
+from dfe_engine.orgs.role_groups import org_role_breach, org_role_groups
 
 if TYPE_CHECKING:
     from dfe_engine.auth.api_keys import APIKey, APIKeyStore
@@ -259,10 +259,25 @@ async def revoke_api_key(
 
 
 def revoke_org_keys(*, actor: str, org: str, request: Request) -> list[str]:
-    """Revoke every API key bound to *org*, once the org itself goes."""
+    """Revoke every API key bound to *org* and take its groups off every other key, once the org goes.
+
+    A later org of this name has groups of the same names. A key that named no other group is revoked, and one that did keeps those.
+
+    Returns:
+        The names of the keys revoked.
+    """
     store = request.app.state.api_key_store
-    bound = [key for key in store.list() if key.org == org]
-    for key in bound:
-        store.revoke(key.short_token)
-        audit_api_key_change(actor, key.name, key.short_token, "revoked")
-    return [key.name for key in bound]
+    # A same-named group tied to another org or none stays, and so do the keys naming it.
+    stays = {group.name for group in request.app.state.group_store.list() if group.scope_org != org}
+    gone = set(org_role_groups(org=org)) - stays
+    revoked = []
+    for key in store.list():
+        kept = [name for name in key.groups if name not in gone]
+        if key.org == org or (key.groups and not kept):
+            store.revoke(key.short_token)
+            audit_api_key_change(actor, key.name, key.short_token, "revoked")
+            revoked.append(key.name)
+        elif kept != key.groups:
+            store.set_groups(key.name, kept)
+            audit_api_key_change(actor, key.name, key.short_token, "updated", {"groups": kept})
+    return revoked

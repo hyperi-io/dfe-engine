@@ -52,6 +52,25 @@ def two_orgs(admin_headers: dict[str, str], app: FastAPI, client: TestClient) ->
 
 
 class TestOrgDelete:
+    def test_takes_its_groups_off_every_key(
+        self, admin_headers: dict[str, str], app: FastAPI, client: TestClient, two_orgs: None
+    ):
+        store = app.state.api_key_store
+        _, only = store.create("only", groups=["globex-admins"])
+        store.create("both", groups=["dfe-viewers", "globex-viewers"])
+        store.create("bare")
+
+        assert client.delete(f"{ORGS}/globex", headers=admin_headers).status_code == 204
+        assert client.post(ORGS, headers=admin_headers, json={"name": "globex"}).status_code == 201
+
+        assert {key.name: key.groups for key in store.list()} == {
+            "bare": [],
+            "both": ["dfe-viewers"],
+            "initech-key": ["initech-viewers"],
+        }
+        read = client.get("/api/v1/auth/accounts", headers={"X-API-Key": only})
+        assert read.status_code == 401
+
     def test_takes_what_is_bound_to_it(
         self, admin_headers: dict[str, str], app: FastAPI, client: TestClient, two_orgs: None
     ):

@@ -76,7 +76,7 @@ from dfe_engine.gitcrud.routing import WriteOutcome
 from dfe_engine.orgs.available_ids import OrgIdDiscoveryError
 from dfe_engine.orgs.available_ids import available_org_ids as discover_available_org_ids
 from dfe_engine.orgs.ingest_credentials import IngestListener, RecordNotChangedError
-from dfe_engine.orgs.lifecycle import OrgLifecycleManager, RoleGroupsLeftError
+from dfe_engine.orgs.lifecycle import OrgLifecycleManager
 from dfe_engine.orgs.models import (
     MAX_ORG_DISPLAY_NAME_LENGTH,
     MAX_ORG_NAME_LENGTH,
@@ -93,6 +93,7 @@ from dfe_engine.orgs.registry import (
     OrgRegistry,
     refuse_bound_delete,
 )
+from dfe_engine.orgs.role_groups import RoleGroupsLeftError
 from dfe_engine.orgs.tenant_scope import colliding_org, collision_refusal, org_tenant_ids
 from dfe_engine.orgs.token_listeners import ListenersNotStoredError
 
@@ -238,8 +239,8 @@ async def create_org(
             503,
             ErrorCode.SERVICE_UNAVAILABLE,
             "The org was not created, because the groups an earlier org of this name left "
-            "could not be removed. Any hunt naming it was already updated. Send the request "
-            "again.",
+            "could not be removed. Any hunt naming it was already updated. Fix what the "
+            "server log names, then send the request again.",
             exc.__cause__ or exc,
             event="org role groups not removed",
             route="/api/v1/orgs",
@@ -547,6 +548,9 @@ async def delete_org(
 
     The org's tokens come off the receiver before anything is deleted, and a delete that
     cannot do that answers 503 with the org kept. Send it again to finish.
+
+    Its API keys are revoked, and its admin and viewer groups come off every other key.
+    A key that named no other group is revoked too.
 
     The org's admin and viewer groups go last. When they cannot be removed the delete
     answers 500, saying the org is gone and the groups are left.

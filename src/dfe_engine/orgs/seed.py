@@ -9,7 +9,8 @@
 """Organisation seeding from settings.
 
 A seeded org is created only when the registry does not hold it, so an org edited
-in the console keeps its edits across restarts, and nothing is ever deleted. The seed
+in the console keeps its edits across restarts, and no org is ever deleted. The admin
+and viewer groups an earlier org of a seeded name left are removed first. The seed
 rewrites no hunt, so a hunt naming a seeded org keeps what it stored: one whose org
 was deleted holds no ids for it and stays refused until it is edited.
 """
@@ -20,9 +21,11 @@ from scalo.logger import logger
 
 from dfe_engine.auth.audit import audit_org_change
 from dfe_engine.gitops.repo import GitopsRemoteError
+from dfe_engine.orgs.role_groups import RoleGroupsLeftError, drop_org_role_groups
 from dfe_engine.orgs.tenant_scope import org_tenant_ids
 
 if TYPE_CHECKING:
+    from dfe_engine.auth.groups import GroupStore
     from dfe_engine.orgs.registry import OrgRegistry
     from dfe_engine.settings import SeedOrg
 
@@ -30,15 +33,22 @@ SEED_ACTOR = "engine"
 
 
 def seed_orgs(
-    *, registry: OrgRegistry, seeds: list[SeedOrg], hunts: Any | None = None
+    *,
+    group_store: GroupStore,
+    registry: OrgRegistry,
+    seeds: list[SeedOrg],
+    hunts: Any | None = None,
 ) -> list[str]:
     """Create each seed the registry lacks, unless a hunt reads one of its ids for another org.
+
+    A seed whose earlier groups cannot be removed is skipped with a warning.
 
     A hunt counts on main or on a review branch not yet merged, as on the org routes. A
     seed the forge cannot check within ``gitops.read`` is skipped with a warning, so a
     down forge never holds up startup, and the next boot seeds it.
 
     Args:
+        group_store: Where the admin and viewer groups of each org are.
         registry: The org registry.
         seeds: ``orgs.seed_orgs``.
         hunts: The hunt registry, or None where the deployment carries none.
@@ -69,6 +79,16 @@ def seed_orgs(
                 "organisation not seeded: a hunt still reads one of its tenant ids for another org",
                 org=seed.name,
                 hunts=sorted({h.hunt for h in held}),
+            )
+            continue
+        try:
+            drop_org_role_groups(group_store=group_store, org=seed.name)
+        except RoleGroupsLeftError as exc:
+            logger.warning(
+                "organisation not seeded: the groups an earlier org of this name left could "
+                "not be removed, so the next boot seeds it",
+                org=seed.name,
+                error=str(exc.__cause__ or exc),
             )
             continue
         registry.create(display_name=seed.display_name, name=seed.name, org_ids=seed.org_ids)

@@ -148,9 +148,10 @@ def _build_org_registry(app: FastAPI, settings: DFESettings) -> None:
     )
 
 
-def _seed_orgs(app: FastAPI, settings: DFESettings) -> None:
+def _seed_orgs(app: FastAPI, settings: DFESettings, *, groups_dir: Path) -> None:
     """Read where your org is named, then seed the orgs the settings name."""
     from dfe_engine.api.deps import get_hunt_config_registry_optional
+    from dfe_engine.auth.groups import GroupStore
     from dfe_engine.gitops.repo import GitopsRemoteError
     from dfe_engine.orgs.seed import seed_orgs
 
@@ -162,6 +163,7 @@ def _seed_orgs(app: FastAPI, settings: DFESettings) -> None:
 
     try:
         seed_orgs(
+            group_store=GroupStore(groups_dir, admin_name=settings.auth.local.admin_name),
             registry=app.state.org_registry,
             seeds=settings.orgs.seed_orgs,
             hunts=get_hunt_config_registry_optional(),
@@ -285,7 +287,7 @@ def _start_from_stored_content(
     crud: Any,
     *,
     accounts: Callable[..., tuple[Any, ...]],
-    accounts_dir: Path,
+    auth_dir: Path,
     seed_core: Callable[..., None],
     tables_converged: bool,
     source_registry: Any,
@@ -299,7 +301,8 @@ def _start_from_stored_content(
 
     awaiting_repo = crud is None and app.state.gitcrud is not None
     with _named_step("local admin"):
-        _check_local_admin(crud, settings, accounts_dir=accounts_dir if awaiting_repo else None)
+        live = auth_dir / "accounts" if awaiting_repo else None
+        _check_local_admin(crud, settings, accounts_dir=live)
     if awaiting_repo:
         logger.warning("The local admin can't sign in until the deploy repo is cloned")
     if crud is not None:
@@ -323,7 +326,7 @@ def _start_from_stored_content(
     # Ahead of the reconcile below, which compiles the orgs into the apps' tenancy,
     # and of the CH RBAC reconcile, so a seeded org is fenced on this boot.
     with _named_step("organisations"):
-        _seed_orgs(app, settings)
+        _seed_orgs(app, settings, groups_dir=auth_dir / "groups")
     _log_rules_without_sources(source_registry)
 
     # The deploy repo's derived app state follows the sources, and a fresh deploy
@@ -621,7 +624,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         app,
         settings,
         accounts=accounts,
-        accounts_dir=auth_dir / "accounts",
+        auth_dir=auth_dir,
         seed_core=seed_core,
         source_registry=source_registry,
     )

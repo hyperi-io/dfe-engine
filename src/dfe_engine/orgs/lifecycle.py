@@ -49,10 +49,6 @@ if TYPE_CHECKING:
     from dfe_engine.hyperdx.client import HyperDXClient
 
 
-class RoleGroupsLeftError(RuntimeError):
-    """An org's admin and viewer groups could not be removed, so they may keep their members."""
-
-
 class OrgLifecycleManager:
     """Orchestrates org lifecycle across OrgRegistry and HyperDXClient.
 
@@ -151,10 +147,10 @@ class OrgLifecycleManager:
             if self._registry.get(name) is None:
                 # A delete that could not remove them left the old org's members in them.
                 self._drop_groups(name)
-            org = self._registry.create(name, org_ids=org_ids, display_name=display_name)
+            # Ahead of the record, so a create that fails here can be sent again.
             if self._groups is not None:
                 ensure_org_role_groups(group_store=self._groups, org=name)
-        return org
+            return self._registry.create(name, org_ids=org_ids, display_name=display_name)
 
     def _delete(self, name: str, *, admin_id: str, held: frozenset[IngestListener]) -> None:
         with self._lock:
@@ -165,12 +161,8 @@ class OrgLifecycleManager:
 
     def _drop_groups(self, name: str) -> None:
         """Raises: RoleGroupsLeftError: One of *name*'s two groups could not be removed."""
-        if self._groups is None:
-            return
-        try:
+        if self._groups is not None:
             drop_org_role_groups(group_store=self._groups, org=name)
-        except Exception as exc:  # whatever stops it, members may be left in the groups
-            raise RoleGroupsLeftError(f"Role groups of org '{name}' not removed") from exc
 
     async def _provision_hyperdx(self, org: Org) -> None:
         """Make sure the deployment's HyperDX team exists before the org is used.

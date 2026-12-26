@@ -11,16 +11,19 @@
 Uses the shared conftest fixtures (client, admin_headers, viewer_headers).
 """
 
-from __future__ import annotations
-
 import errno
+from contextlib import contextmanager
 
 import pytest
+from fastapi.testclient import TestClient
 
+from dfe_engine.api.deps import _registries
 from dfe_engine.auth.groups import GroupStore
 from dfe_engine.auth.membership import sync_account_groups_for_membership_change
+from dfe_engine.settings import SeedOrg
 from tests.support.accounts import session_token
 from tests.support.present import present
+from tests.support.reauth import create_app_without_reauth
 
 # ---------------------------------------------------------------------------
 # POST /api/v1/orgs
@@ -445,8 +448,9 @@ class TestDeleteOrg:
         resp = client.delete("/api/v1/orgs/acme", headers=viewer_headers)
         assert resp.status_code == 403
 
+    @pytest.mark.parametrize("how", ["write fails", "file does not load"])
     def test_a_recreated_org_takes_no_admin_its_delete_could_not_remove(
-        self, client, app, admin_headers, api_settings, monkeypatch
+        self, client, app, admin_headers, api_settings, monkeypatch, how
     ):
         client.post("/api/v1/orgs", json={"name": "acme"}, headers=admin_headers)
         app.state.account_store.create("kim", "pw-kim-2026-long")
@@ -458,8 +462,7 @@ class TestDeleteOrg:
         kim = {"Authorization": f"Bearer {token}"}
         assert client.get("/api/v1/auth/accounts", headers=kim).status_code == 200
 
-        with monkeypatch.context() as patched:
-            _group_writes_fail(patched, "acme-admins")
+        with _group_stuck(app, monkeypatch, "acme-admins", how=how):
             gone = client.delete("/api/v1/orgs/acme", headers=admin_headers)
             stuck = client.post("/api/v1/orgs", json={"name": "acme"}, headers=admin_headers)
             absent = client.get("/api/v1/orgs/acme", headers=admin_headers)
@@ -474,6 +477,40 @@ class TestDeleteOrg:
         assert stuck.status_code == 503, stuck.text
         assert "not created" in stuck.json()["detail"]
         assert absent.status_code == 404
+
+
+def test_a_seeded_org_takes_no_admin_left_from_before(api_settings):
+    api_settings.orgs.seed_orgs = [SeedOrg(name="acme")]
+    app = create_app_without_reauth(settings=api_settings)
+    with TestClient(app):
+        app.state.account_store.create("kim", "pw-kim-2026-long")
+        app.state.group_store.add_member("acme-admins", "kim")
+        # A delete that stopped after the record went.
+        app.state.org_registry.delete("acme")
+    _registries.clear()
+
+    app = create_app_without_reauth(settings=api_settings)
+    with TestClient(app):
+        seeded = app.state.org_registry.get("acme")
+        members = present(app.state.group_store.get("acme-admins")).members
+    _registries.clear()
+
+    assert (seeded is not None, members) == (True, [])
+
+
+@contextmanager
+def _group_stuck(app, monkeypatch, name: str, *, how: str):
+    """Keep group *name* from being removed, as a full disk or a damaged file would."""
+    if how == "write fails":
+        with monkeypatch.context() as patched:
+            _group_writes_fail(patched, name)
+            yield
+        return
+    path = app.state.group_store._path(name)
+    kept = path.read_text(encoding="utf-8")
+    path.write_text("members: [", encoding="utf-8")
+    yield
+    path.write_text(kept, encoding="utf-8", newline="\n")
 
 
 def _group_writes_fail(monkeypatch, name: str) -> None:

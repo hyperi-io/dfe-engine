@@ -26,7 +26,7 @@ Logins, denied authorisation decisions and admin changes are logged for complian
 
 - Account `{change}`: `created`, `updated`, `deleted`, `password_reset`, `password_changed` (by the account's owner), `attributes_updated`, `sensitive_attributes_updated`, a password rotation, ending sessions, retiring the bootstrap admin.
 - Group `{change}`: `created`, `updated`, `deleted`, `member_added`, `member_removed`, `attributes_updated`, `sensitive_attributes_updated`.
-- API key `{change}`: `created`, `revoked`.
+- API key `{change}`: `created`, `updated` (an org delete took its groups off the key), `revoked`.
 - Role `{change}`: `created`, `updated`, `deleted`.
 - JIT `{event}`: account created, groups updated, login refused, team assigned, dfe-hyperdx invite, failure.
 - Resource `{type}`: OIDC providers, sources, fieldmaps and other config resources.

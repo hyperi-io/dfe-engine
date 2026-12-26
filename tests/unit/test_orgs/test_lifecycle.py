@@ -15,6 +15,7 @@ policies on _org_id), so the lifecycle manager no longer touches ClickHouse.
 """
 
 import asyncio
+import errno
 import json
 import threading
 
@@ -22,6 +23,7 @@ import httpx
 import pytest
 from scalo.secrets import SecretsError
 
+from dfe_engine.auth.groups import GroupStore
 from dfe_engine.orgs.lifecycle import OrgLifecycleManager
 from dfe_engine.orgs.registry import OrgRegistry
 from tests.support.present import present
@@ -180,6 +182,27 @@ async def test_create_org_makes_its_admin_and_viewer_groups(registry, tmp_path):
         "acme-admins": (["org_admin"], "org:acme"),
         "acme-viewers": (["org_viewer"], "org:acme"),
     }
+
+
+@pytest.mark.asyncio
+async def test_a_create_whose_groups_fail_can_be_sent_again(registry, tmp_path, monkeypatch):
+    groups = make_group_store(directory=tmp_path / "groups")
+    manager = OrgLifecycleManager(registry, group_store=groups, hyperdx_client=None)
+    real = GroupStore.create
+
+    def full(self, name, *args, **kwargs):
+        if name == "acme-viewers":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(self, name, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(GroupStore, "create", full)
+        with pytest.raises(OSError, match="No space left"):
+            await manager.create_org("acme", admin_id="admin")
+
+    await manager.create_org("acme", admin_id="admin")
+
+    assert sorted(_group_shapes(store=groups)) == ["acme-admins", "acme-viewers"]
 
 
 @pytest.mark.asyncio
