@@ -47004,6 +47004,14 @@
             "title": "Credential Count",
             "description": "Accepted ingest credentials that list it, the engine's own not counted"
           },
+          "credentials": {
+            "items": {
+              "$ref": "#/components/schemas/ListenerCredential"
+            },
+            "type": "array",
+            "title": "Credentials",
+            "description": "Those credentials, one for each counted"
+          },
           "closed_reason": {
             "anyOf": [
               {
@@ -47057,6 +47065,14 @@
             "type": "integer",
             "title": "Credential Count",
             "description": "Accepted ingest credentials that list it, the engine's own not counted"
+          },
+          "credentials": {
+            "items": {
+              "$ref": "#/components/schemas/ListenerCredential"
+            },
+            "type": "array",
+            "title": "Credentials",
+            "description": "Those credentials, one for each counted"
           },
           "closed_reason": {
             "anyOf": [
@@ -47883,6 +47899,43 @@
         ],
         "title": "LinkedIdentityResponse",
         "description": "An IdP sign-in linked to an account, which reaches it without a password."
+      },
+      "ListenerCredential": {
+        "properties": {
+          "org": {
+            "type": "string",
+            "title": "Org",
+            "description": "The org that owns it"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "description": "The credential id"
+          },
+          "listeners": {
+            "items": {
+              "type": "string",
+              "enum": [
+                "http",
+                "grpc",
+                "otlp",
+                "splunk_hec",
+                "prometheus_rw"
+              ]
+            },
+            "type": "array",
+            "title": "Listeners",
+            "description": "Every listener it covers"
+          }
+        },
+        "type": "object",
+        "required": [
+          "org",
+          "name",
+          "listeners"
+        ],
+        "title": "ListenerCredential",
+        "description": "An accepted ingest credential that covers a listener."
       },
       "LogEntryModel": {
         "properties": {

@@ -123,8 +123,8 @@ per-source container this render has only just declared, which a plain
 chains.
 """
 
-RESTART_HINT = "restart required: {command}"
-"""What an operator runs to apply a write the running app cannot take in place."""
+RESTART_HINT = "{command}"
+"""The command alone: what an operator runs to apply a write the app cannot take in place."""
 
 RECREATE_HINT = "recreate required: {command}"
 """Compose reads env_file at up time, so a restart keeps the old environment."""

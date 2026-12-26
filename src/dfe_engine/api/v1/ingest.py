@@ -64,7 +64,8 @@ from dfe_engine.api.deps import (
     require_ingest_listeners_reauth,
     require_own_org_action,
 )
-from dfe_engine.api.errors import ErrorCode, listener_list_failure
+from dfe_engine.api.errors import ErrorCode, hide_backend_text, listener_list_failure
+from dfe_engine.api.middleware.access_log import route_template
 from dfe_engine.api.review import ReviewFields, apply_routing_headers, review_fields
 from dfe_engine.api.v1.ingest_credentials import unreadable_listeners
 from dfe_engine.api.v1.orgs import reconcile_tenancy
@@ -80,6 +81,11 @@ from dfe_engine.appmgmt.operations import OperationalReader
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud import ConcurrencyConflictError
+from dfe_engine.gitops.repo import (
+    GitopsRefusedError,
+    GitopsRemoteError,
+    GitopsUnavailableError,
+)
 from dfe_engine.ingest.models import (
     CompatCover,
     CompatProfile,
@@ -95,7 +101,11 @@ from dfe_engine.ingest.store import (
     order_etag,
     profile_etag,
 )
-from dfe_engine.orgs.ingest_credentials import BEARER_LISTENERS, IngestListener
+from dfe_engine.orgs.ingest_credentials import (
+    BEARER_LISTENERS,
+    IngestCredential,
+    IngestListener,
+)
 from dfe_engine.orgs.ingest_tokens import (
     listeners_needing_token,
     listing_credentials,
@@ -103,7 +113,11 @@ from dfe_engine.orgs.ingest_tokens import (
 )
 from dfe_engine.orgs.registry import OrgRegistry, UnreadableOrgError
 from dfe_engine.orgs.tenancy import Tenancy
-from dfe_engine.orgs.token_listeners import UnreadableListenersError
+from dfe_engine.orgs.token_listeners import (
+    ListNotReadError,
+    ListWriteRefusedError,
+    UnreadableListenersError,
+)
 from dfe_engine.services.source_routing import (
     BlockKind,
     CompiledRules,
@@ -605,6 +619,14 @@ def get_compat_profile(profile: str, registry: SourceReg, response: Response) ->
 # -- Listeners ---------------------------------------------------------------
 
 
+class ListenerCredential(BaseModel):
+    """An accepted ingest credential that covers a listener."""
+
+    org: str = Field(description="The org that owns it")
+    name: str = Field(description="The credential id")
+    listeners: list[IngestListener] = Field(description="Every listener it covers")
+
+
 class IngestListenerResponse(BaseModel):
     """A receiver listener that authenticates a bearer token."""
 
@@ -616,6 +638,9 @@ class IngestListenerResponse(BaseModel):
     )
     credential_count: int = Field(
         description="Accepted ingest credentials that list it, the engine's own not counted"
+    )
+    credentials: list[ListenerCredential] = Field(
+        default_factory=list, description="Those credentials, one for each counted"
     )
     closed_reason: str | None = Field(
         default=None,
@@ -649,8 +674,55 @@ def _unread(registry: OrgRegistry) -> str | None:
     try:
         registry.token_listeners.get()
     except Exception as exc:  # the same catch that closes every listener in Tenancy.read
-        return listener_list_failure(exc)[0]
+        return _list_trouble(exc)[0]
     return None
+
+
+def _list_trouble(exc: BaseException) -> tuple[str, int | None]:
+    """Why the closed list could not be read or saved, and the ``Retry-After`` seconds.
+
+    The sentence is shown to a person as it stands, so it says why and leaves what to
+    do next to the caller.
+    """
+    if isinstance(exc, ListWriteRefusedError) and exc.__cause__ is not None:
+        exc = exc.__cause__
+    if isinstance(exc, GitopsRefusedError):
+        return "The git server refused the engine's change. The engine log says why.", None
+    if isinstance(exc, GitopsUnavailableError) and exc.cloned:
+        return "The engine hasn't finished loading its settings.", exc.retry_after_seconds
+    if isinstance(exc, GitopsRemoteError):
+        after = getattr(exc, "retry_after_seconds", 1)
+        if exc.unconfirmed:
+            return "The change was sent, and the git server didn't confirm it.", after
+        if exc.transient:
+            return "The engine can't reach the git server that stores its settings.", after
+        return (
+            "The engine can't use the git server that stores its settings. "
+            "The engine log says why.",
+            None,
+        )
+    if isinstance(exc, ListNotReadError):
+        return "The engine couldn't read the list of closed listeners.", 1
+    if isinstance(exc, OSError):
+        return "The engine couldn't write to its settings. The engine log says why.", None
+    return listener_list_failure(exc)
+
+
+def _not_saved(request: Request, exc: BaseException) -> ProblemError:
+    """503 for a listener write the closed list did not take, its own text logged."""
+    why, retry_after = _list_trouble(exc)
+    return ProblemError(
+        503,
+        hide_backend_text(
+            why,
+            exc,
+            event="closed ingest listeners not saved",
+            route=route_template(request.scope),
+        ),
+        code=ErrorCode.SERVICE_UNAVAILABLE,
+        headers={} if retry_after is None else {"Retry-After": str(retry_after)},
+        service="gitops",
+    )
 
 
 def _started(settings: Any, telemetry_name: str) -> float | None:
@@ -692,13 +764,19 @@ def _listener(
     closed_reason: str | None = None,
     restart_required: list[str] | None = None,
 ) -> IngestListenerResponse:
+    holders = _covering(listing_credentials(tenancy, listener))
     return IngestListenerResponse(
         closed_reason=closed_reason,
         restart_required=restart_required or [],
         name=listener,
         token_required=listener in listeners_needing_token(tenancy),
-        credential_count=len(listing_credentials(tenancy, listener)),
+        credential_count=len(holders),
+        credentials=holders,
     )
+
+
+def _covering(credentials: list[IngestCredential]) -> list[ListenerCredential]:
+    return [ListenerCredential(org=c.org, name=c.name, listeners=c.listeners) for c in credentials]
 
 
 @router.get(
@@ -727,27 +805,31 @@ def _write_listener(
     Raises:
         ProblemError: 409 ``listener_in_use`` while an accepted credential lists it,
             ``ingest_listeners_unreadable`` while the stored list cannot be read, or
-            ``conflict`` when the deploy repo kept moving under the write.
+            ``conflict`` when another write moved the list first, or 503 when the list
+            could not be read or saved.
     """
     registry = request.app.state.org_registry
-    tenancy = Tenancy.read(registry)
-    holders = listing_credentials(tenancy, listener)
-    if not close and listener in unreadable_listed(tenancy):
-        raise UnreadableOrgError(sorted(tenancy.unreadable))
-    if holders and not close:
-        named = ", ".join(f"'{c.name}' of org '{c.org}'" for c in holders)
-        raise ProblemError(
-            409,
-            f"Listener '{listener}' is listed by ingest credential {named}. Delete it or take "
-            "the listener out of its listeners first",
-            code="listener_in_use",
-        )
     try:
+        tenancy = Tenancy.read(registry)
+        holders = listing_credentials(tenancy, listener)
+        if not close and listener in unreadable_listed(tenancy):
+            raise UnreadableOrgError(sorted(tenancy.unreadable))
+        if holders and not close:
+            named = ", ".join(f"'{c.name}' of org '{c.org}'" for c in holders)
+            raise ProblemError(
+                409,
+                f"Listener '{listener}' is covered by ingest credential {named}. Delete the "
+                "credential, or remove the listener from it, first",
+                code="listener_in_use",
+            )
         # Read first, so a dry run answers as the write would.
         registry.token_listeners.get()
         if dry_run:
             return IngestListenerResponse(
-                name=listener, token_required=close, credential_count=len(holders)
+                name=listener,
+                token_required=close,
+                credential_count=len(holders),
+                credentials=_covering(holders),
             )
         write = registry.token_listeners.require if close else registry.token_listeners.release
         write([listener], actor=actor)
@@ -756,9 +838,11 @@ def _write_listener(
     except ConcurrencyConflictError as exc:
         raise ProblemError(
             409,
-            "The deploy repo changed while the closed listeners were being stored, retry",
+            "Someone else saved a change at the same moment, so this one wasn't stored",
             code=ErrorCode.CONFLICT,
         ) from exc
+    except (ListNotReadError, ListWriteRefusedError, GitopsRemoteError, OSError) as exc:
+        raise _not_saved(request, exc) from exc
     return _listener(Tenancy.read(registry), listener)
 
 

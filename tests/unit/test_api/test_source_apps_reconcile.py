@@ -1276,9 +1276,7 @@ class TestTheReconcileReportsTheRestartsItsOwnWritesNeed:
         )
 
         assert resp.status_code == 200, resp.text
-        assert resp.json()["restart_required"] == [
-            f"restart required: make apply SERVICES={self.TRANSFORM}-elreg"
-        ]
+        assert resp.json()["restart_required"] == [f"make apply SERVICES={self.TRANSFORM}-elreg"]
         doc = gc.get("helmvars", f"{self.TRANSFORM}-elreg-values")
         assert doc["config"]["source"]["name"] == "filebeat.cisco_ios.default"
 

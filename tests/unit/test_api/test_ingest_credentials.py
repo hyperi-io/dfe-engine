@@ -37,7 +37,7 @@ from dfe_engine.api.v1 import ingest_credentials as credentials_api
 from dfe_engine.api.v1 import orgs as orgs_api
 from dfe_engine.api.v1 import sources as sources_api
 from dfe_engine.appmgmt import appconfig
-from dfe_engine.gitcrud import GitCrud, default_registry
+from dfe_engine.gitcrud import ConcurrencyConflictError, GitCrud, default_registry
 from dfe_engine.gitops.repo import (
     GitopsRefusedError,
     GitopsRemoteError,
@@ -772,6 +772,7 @@ REFUSALS = pytest.mark.parametrize(
 
 UNREADABLE = "fix governance/settings/ingest_listeners.yaml"
 UNREACHABLE = "deploy repo is unreachable"
+CANNOT_REACH = "can't reach the git server"
 NO_RETRY = "a retry will not fix it"
 NOT_DELETED = (
     "The org was not deleted, but its accounts, keys, providers and hunts were already changed."
@@ -983,10 +984,11 @@ class TestAListenerStaysClosed:
 
         for resp in (deleted, created, opened):
             assert resp.status_code == 503, resp.text
-            assert UNREACHABLE in resp.json()["detail"]
             assert "Retry-After" in resp.headers
+        assert all(UNREACHABLE in resp.json()["detail"] for resp in (deleted, created))
+        assert CANNOT_REACH in opened.json()["detail"]
         assert all(item["token_required"] for item in listed)
-        assert all(UNREACHABLE in item["closed_reason"].lower() for item in listed)
+        assert all(CANNOT_REACH in item["closed_reason"] for item in listed)
         assert not (Path(app.state.settings.config_dir) / LISTENERS_FILE).exists()
         assert client.get(f"{BASE}/agents", headers=admin_headers).status_code == 200
 
@@ -1291,8 +1293,75 @@ class TestAListenerStaysClosed:
 
         assert resp.status_code == 409, resp.text
         assert resp.json()["code"] == "listener_in_use"
-        assert "agents" in resp.json()["detail"]
+        assert "is covered by ingest credential 'agents' of org 'acme'" in resp.json()["detail"]
         assert _listeners(client, admin_headers)["http"] == (True, 1)
+
+    def test_the_list_names_the_credentials_that_cover_each_listener(
+        self, client, admin_headers, orgs
+    ):
+        _create(client, admin_headers, listeners=["http", "otlp"])
+
+        listed = client.get(LISTENERS, headers=admin_headers).json()["items"]
+        covering = {item["name"]: item["credentials"] for item in listed}
+
+        held = {"org": "acme", "name": "agents", "listeners": ["http", "otlp"]}
+        expected = {name: [] for name in BEARER_LISTENERS} | {"http": [held], "otlp": [held]}
+        assert covering == expected
+
+    @pytest.mark.parametrize(
+        ("failure", "status", "said", "retry_after"),
+        [
+            (GitopsUnavailableError("forge down"), 503, "can't reach the git server", "1"),
+            (GitopsRefusedError("protected branch"), 503, "refused the engine's change", None),
+            (GitopsRemoteError("http resp 401"), 503, "can't use the git server", None),
+            (OSError("no space left"), 503, "couldn't write to its settings", None),
+            (
+                ConcurrencyConflictError("gov_settings", "ingest_listeners", {}, "abc"),
+                409,
+                "Someone else saved a change",
+                None,
+            ),
+        ],
+        ids=["forge-down", "push-refused", "credential-rejected", "disk", "conflict"],
+    )
+    def test_a_close_that_is_not_saved_says_why_in_plain_words(
+        self,
+        client,
+        app,
+        admin_headers,
+        orgs,
+        tmp_path,
+        monkeypatch,
+        failure,
+        status,
+        said,
+        retry_after,
+    ):
+        gc = _wire(app, tmp_path)
+        monkeypatch.setattr(gc, "put", _raising(failure))
+
+        resp = client.post(f"{LISTENERS}/http/close", headers=admin_headers)
+
+        assert resp.status_code == status, resp.text
+        assert said in resp.json()["detail"]
+        assert str(failure) not in resp.json()["detail"]
+        assert "deploy" not in resp.json()["detail"]
+        assert resp.headers.get("Retry-After") == retry_after
+
+    def test_closing_again_writes_the_settings_a_first_close_did_not(
+        self, client, app, admin_headers, orgs, tmp_path, monkeypatch
+    ):
+        gc = _wire(app, tmp_path)
+        with monkeypatch.context() as patched:
+            patched.setattr(sources_api.derived, "plan", _raising(RuntimeError("repo locked")))
+            first = client.post(f"{LISTENERS}/http/close", headers=admin_headers).json()
+
+        assert first["apps_sync_error"]
+
+        again = client.post(f"{LISTENERS}/http/close", headers=admin_headers).json()
+
+        assert again["apps_sync_error"] is None
+        assert _mode(gc, "server") == "bearer"
 
     def test_disabling_the_org_keeps_it_closed_and_lets_it_be_opened(
         self, client, app, admin_headers, orgs, tmp_path
