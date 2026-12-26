@@ -38,6 +38,9 @@ on a slow reminder, and when the hunt runs again. A hunt over a table that does 
 exist yet is the common case: it cannot run until the table is created, and then it
 resumes on its own within one capped wait. An operator's run-now goes through the
 wait once.
+
+The runner asks ``leveller`` each tick which offsets apply, so switching the schedule
+mode needs no restart.
 """
 
 import time
@@ -282,16 +285,16 @@ class HuntRunner:
         metrics: HuntRunnerMetrics | None = None,
         failures: HuntFailures | None = None,
         phase_fraction: float = PHASE_SPREAD_FRACTION,
-        smoother: PhaseSmoother | None = None,
+        leveller: Callable[[], PhaseSmoother | None] = lambda: None,
     ) -> None:
         self._coord = coordinator
         # Hunts this runner stopped, kept so a failed hunt_state read still skips them.
         self._stopped: dict[str, str] = {}
         # hunts.phase_spread_fraction: the same value publish_schedule writes for KEDA.
         self._phase_fraction = phase_fraction
-        # With smoothing on, every tick reads the offsets KEDA scales on and the smoother
-        # runs its cycle after the fires. None is smoothing off: hash offsets, no reads.
-        self._smoother = smoother
+        # Asked once a tick. A smoother means the auto leveller is on: read the offsets KEDA
+        # scales on, and run its cycle after the fires. None means hash offsets, no reads.
+        self._leveller = leveller
         self._worker = worker
         self._specs = specs
         self._cap = cap
@@ -330,14 +333,14 @@ class HuntRunner:
             return fire
         return requested.get(spec.hunt_id)
 
-    def _learned_offsets(self) -> dict[str, int]:
-        """The offsets ``hunt_schedule`` holds for these specs, or none with smoothing off.
+    def _learned_offsets(self, smoother: PhaseSmoother | None) -> dict[str, int]:
+        """The offsets ``hunt_schedule`` holds for these specs, or none on the simple schedule.
 
         A failed read costs this tick the learned offsets, not its runs: the hunts
         fire on their hash offsets, which is what KEDA counts them against until the
         table is readable again.
         """
-        if self._smoother is None:
+        if smoother is None:
             return {}
         try:
             return learned_offsets(self._coord.schedule_offsets(), self._specs)
@@ -423,12 +426,12 @@ class HuntRunner:
         except Exception as exc:
             logger.warning("auto-disable alert not sent", hunt_id=spec.hunt_id, error=str(exc))
 
-    def _smooth(self, now: int) -> None:
+    def _smooth(self, smoother: PhaseSmoother | None, now: int) -> None:
         """Run the smoother's cycle if one is due. A failed cycle costs nothing but the cycle."""
-        if self._smoother is None:
+        if smoother is None:
             return
         try:
-            self._smoother.maybe_cycle(now, self._specs)
+            smoother.maybe_cycle(now, self._specs)
         except Exception as exc:
             logger.warning("hunt smoothing cycle failed; offsets left as they are", error=str(exc))
 
@@ -468,7 +471,8 @@ class HuntRunner:
         running = self._coord.active_count(now)
         # Read every outstanding run-now once per tick, not once per hunt.
         requested = self._coord.pending_runs(now)
-        offsets = self._learned_offsets()
+        smoother = self._leveller()
+        offsets = self._learned_offsets(smoother)
         disabled = self._auto_disabled()
         executed = 0
         started = 0
@@ -536,6 +540,6 @@ class HuntRunner:
                 reason = self._failures.limit_tripped(spec.hunt_id, now, exc)
                 if reason is not None:
                     self._auto_disable(spec, reason, now)
-        self._smooth(now)
+        self._smooth(smoother, now)
         self._metrics.tick_completed(time.monotonic() - tick_began)
         return executed

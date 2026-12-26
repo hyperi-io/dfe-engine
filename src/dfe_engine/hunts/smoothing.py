@@ -5,7 +5,7 @@
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
-"""The controller behind ``hunts.smoothing.enabled``.
+"""The auto leveller, which runs while the schedule mode names it (hunts/schedule_mode.py).
 
 One runner leads each cycle, through a named lease in the schema lock table rather
 than a ``hunt_lease`` row, which would take a slot of the concurrency cap. The leader
@@ -24,9 +24,10 @@ memory, so an operator can see the model and the server agree.
 """
 
 import socket
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+import numpy as np
 from scalo.logger import logger
 
 from dfe_engine.clickhouse.attribution import DfeQueryTags
@@ -163,6 +164,73 @@ def server_memory_cap(ch: Any) -> float | None:
     return cap if cap > 0 else None
 
 
+def composite_pressure(
+    hunts: Sequence[RateHunt], settings: HuntSmoothingSettings
+) -> tuple[np.ndarray, int, bool]:
+    """The load curve *hunts* make at their offsets, the horizon it spans and whether it was cut."""
+    horizon, capped = hyperperiod((h.interval for h in hunts), settings.horizon_max_seconds)
+    curves = load_curves(hunts, bucket=settings.bucket_seconds, horizon=horizon)
+    return pressure(curves, settings.weight_memory), horizon, capped
+
+
+def rate_hunt(
+    hunt_id: str,
+    interval: int,
+    offset: int,
+    cost: Cost,
+    *,
+    fraction: float,
+    moved_at: int | None = None,
+) -> RateHunt:
+    """One hunt as the model sees it, its offset held to the window the hash offset uses."""
+    bound = max(1, int(interval * fraction))
+    return RateHunt(
+        hunt_id=hunt_id,
+        interval=interval,
+        offset=offset,
+        bound=bound,
+        cost=cost,
+        moved_at=moved_at,
+    )
+
+
+def load_flatness(
+    ch: Any,
+    database: str,
+    schedule: Mapping[str, tuple[int, int]],
+    *,
+    settings: HuntSmoothingSettings,
+    fraction: float,
+) -> tuple[float | None, int]:
+    """Peak over mean of the load *schedule* makes, and how many hunts have a measured cost.
+
+    Args:
+        ch: A clickhouse-connect client.
+        database: The data database.
+        schedule: ``hunt_id -> (interval_seconds, offset)`` as the hunts fire.
+        settings: ``hunts.smoothing``.
+        fraction: ``hunts.phase_spread_fraction``.
+
+    Returns:
+        The flatness, 1.0 when flat, and None where no hunt has a cost yet.
+    """
+    costs = read_costs(
+        ch,
+        database,
+        window_days=settings.window_days,
+        quantile=settings.cost_quantile,
+        with_cpu=archive_has_cpu(ch, database),
+    )
+    hunts = [
+        rate_hunt(hunt_id, interval, offset, costs[hunt_id], fraction=fraction)
+        for hunt_id, (interval, offset) in schedule.items()
+        if hunt_id in costs and interval > 0
+    ]
+    if not hunts:
+        return None, 0
+    return flatness(composite_pressure(hunts, settings)[0]), len(hunts)
+
+
 class PhaseSmoother:
     """Leads a cycle every ``cycle_seconds`` and moves at most one hunt per cycle.
 
@@ -175,6 +243,7 @@ class PhaseSmoother:
             bound a learned offset keeps to.
         metrics: The runner's instrument set.
         holder: The lease holder name, the pod's hostname by default.
+        levelling: Whether the leveller is still chosen, asked before a move is written.
     """
 
     def __init__(
@@ -187,7 +256,9 @@ class PhaseSmoother:
         fraction: float,
         metrics: HuntRunnerMetrics | None = None,
         holder: str | None = None,
+        levelling: Callable[[], bool] = lambda: True,
     ) -> None:
+        self._levelling = levelling
         self._ch = ch
         self._db = database
         self._settings = settings
@@ -299,12 +370,12 @@ class PhaseSmoother:
                 else phase_offset(spec.hunt_id, spec.interval_seconds, self._fraction)
             )
             hunts.append(
-                RateHunt(
-                    hunt_id=spec.hunt_id,
-                    interval=spec.interval_seconds,
-                    offset=offset,
-                    bound=max(1, int(spec.interval_seconds * self._fraction)),
-                    cost=cost,
+                rate_hunt(
+                    spec.hunt_id,
+                    spec.interval_seconds,
+                    offset,
+                    cost,
+                    fraction=self._fraction,
                     moved_at=row.updated if learned and row is not None else None,
                 )
             )
@@ -351,9 +422,7 @@ class PhaseSmoother:
         if not hunts:
             logger.info("hunt smoothing cycle", hunts=0, costed=len(costs), observed=observed)
             return None
-        horizon, capped = hyperperiod(
-            (h.interval for h in hunts), self._settings.horizon_max_seconds
-        )
+        p, horizon, capped = composite_pressure(hunts, self._settings)
         if capped:
             self._warn_once(
                 "horizon",
@@ -361,9 +430,6 @@ class PhaseSmoother:
                 horizon_seconds=horizon,
             )
         bucket = self._settings.bucket_seconds
-        p = pressure(
-            load_curves(hunts, bucket=bucket, horizon=horizon), self._settings.weight_memory
-        )
         self._metrics.smoothing_cycle(flatness=flatness(p), objective=objective(p))
         logger.info(
             "hunt smoothing cycle",
@@ -388,7 +454,8 @@ class PhaseSmoother:
             now=now,
             cooldown_seconds=self.cooldown_seconds,
         )
-        if move is None:
+        # The mode can change during a cycle, and a move written then would stand under simple.
+        if move is None or not self._levelling():
             return None
         write_offsets(
             self._ch,

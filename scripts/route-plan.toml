@@ -136,6 +136,8 @@ routes = [
   { old = "POST /api/v1/governance/admin/policies", new = "PUT /api/v1/governance/policies/{policy}", status = "moved", note = "apply-creates" },
   { old = "DELETE /api/v1/governance/admin/policies/{name}", new = "DELETE /api/v1/governance/policies/{policy}", status = "moved" },
   { old = "POST /api/v1/governance/ch-rbac/reconcile", status = "unchanged" },
+  { old = "GET /api/v1/governance/hunt-schedule", status = "unchanged" },
+  { old = "PUT /api/v1/governance/hunt-schedule", status = "unchanged" },
   { old = "GET /api/v1/governance/policies", status = "unchanged" },
   { old = "GET /api/v1/governance/policies/{name}", new = "GET /api/v1/governance/policies/{policy}", status = "moved" },
   { old = "GET /api/v1/helm/files", status = "decide", note = "helm-vars" },

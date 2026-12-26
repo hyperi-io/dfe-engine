@@ -210,7 +210,7 @@ def test_the_tree_is_held_for_the_hunt_files_and_never_for_clickhouse(tmp_path, 
         held["columns"].append(tree.locked())
         return {"_json"}
 
-    def write(_client, _db, specs, _settings):
+    def write(_client, _db, specs, _settings, **_mode):
         held["write"].append(tree.locked())
         published.update(specs)
 
@@ -238,7 +238,9 @@ def test_an_outage_is_logged_when_it_starts_and_when_it_ends(tmp_path, monkeypat
                 raise ConnectionError("down")
 
     schedule = StoredHuntSchedule(DFESettings(env="test"), client=Client, rules_dir=tmp_path)
-    monkeypatch.setattr("dfe_engine.hunts.schedule_publish.publish_hunt_schedule", lambda *_args: 0)
+    monkeypatch.setattr(
+        "dfe_engine.hunts.schedule_publish.publish_hunt_schedule", lambda *_a, **_kw: 0
+    )
     for _ in range(3):
         schedule._run(hunts)
     down.clear()

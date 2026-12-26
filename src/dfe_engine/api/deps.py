@@ -185,6 +185,7 @@ def bootstrap_registries(
     hunt_dir = settings.hunts.hunt_dir
     if gitcrud is not None or hunt_dir:
         from dfe_engine.hunts.hunt_config_registry import HuntConfigRegistry
+        from dfe_engine.hunts.schedule_mode import stored_mode
         from dfe_engine.hunts.schedule_publish import StoredHuntSchedule
 
         # A runner scaled to zero publishes nothing, so the engine keeps the schedule KEDA reads.
@@ -194,6 +195,7 @@ def bootstrap_registries(
             client=lambda: get_interactive_clickhouse_client(settings),
             rules_dir=rules.directory if rules is not None else settings.hunts.rules_dir,
             reading=gitcrud.reading if gitcrud is not None else nullcontext,
+            mode=lambda: stored_mode(gitcrud).mode,
         )
         _registries["hunt_schedule"] = schedule
         _registries["hunt_configs"] = HuntConfigRegistry(

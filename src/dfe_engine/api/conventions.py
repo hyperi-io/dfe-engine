@@ -52,6 +52,7 @@ SINGLETONS = frozenset(
         "deployment",
         "governance",
         "health",
+        "hunt-schedule",
         "identity",
         "ingest",
         "organisation",

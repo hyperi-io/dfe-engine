@@ -61,7 +61,7 @@ Once deployed, the running system needs only ClickHouse:
 
 - Workers read hunt definitions from the gitops config, coordinate through the coordination tables and run queries against ClickHouse.
 - The shim reads `hunt_schedule` and the coordination tables from ClickHouse. It is a separate, distinctly labelled pod on the engine container image with its own entrypoint (`dfe-keda-shim`), not the live engine API.
-- `hunt_schedule` is written only through `publish_schedule`: by the engine API after every hunt change, by each running hunt runner at start and after every spec reload, by the phase smoother when smoothing is on, and by `dfe-hunt-runner materialise`. `materialise` is a one-shot, idempotent command that brings the table to the hunt config, for a change the engine did not make. The charts do not run it.
+- `hunt_schedule` is written only through `publish_schedule`: by the engine API after every hunt change, by each running hunt runner at start and after every spec reload, by the phase smoother while the auto leveller is chosen, and by `dfe-hunt-runner materialise`. `materialise` is a one-shot, idempotent command that brings the table to the hunt config, for a change the engine did not make. The charts do not run it.
 
 If the engine pod is down, running hunt-runner pods keep firing hunts. What you lose is the ability to change configs, which needs the engine anyway. A pod that is starting is the exception: the runner and the shim each have a `wait-for-engine` init container (dfe-infra `helm/library/dfe-common/templates/_waitfor.tpl`) that holds the pod until the engine reports ready, because the engine applies the ClickHouse schema at its own start. A scale-out or a restart while the engine is down waits for it. ClickHouse is DFE's single operational store and the runner holds to that, which is also why the same runner works on a non-k8s single deploy (dfe-docker), where only ClickHouse is guaranteed present.
 
@@ -72,7 +72,7 @@ Every worker and the shim must see the same coordination tables. On the scale ti
 `schedule.publish_schedule(ch, db, specs)` is the only function that writes `hunt_schedule`. Its callers are the engine API (`StoredHuntSchedule` in `schedule_publish.py`), the runner (`runner_cli.py`), `dfe-hunt-runner materialise` and the phase smoother (`smoothing.py`).
 
 - It is idempotent and diff-aware: it writes only the rows that differ from the table, so a hunt whose row is already right keeps its `updated` time and the smoother's cool-down, and it tombstones hunts that vanished from config.
-- With smoothing on, an offset the smoother learned for a hunt whose interval is unchanged is kept.
+- With the [auto leveller chosen](hunt-schedule-smoothing.md#choosing-the-schedule), an offset it learned for a hunt whose interval is unchanged is kept. On the simple schedule every offset goes back to the hash.
 - A ClickHouse the runner cannot reach leaves the publish owed, logged once and retried on each tick and the runner keeps firing its hunts.
 - A publish the engine cannot complete is logged once and retried every `hunts.runner_poll_seconds` until it lands and the hunt change stands either way.
 - A retry does not survive an engine restart so a runner start repairs the table then.

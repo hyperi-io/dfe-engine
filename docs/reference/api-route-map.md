@@ -6,17 +6,17 @@ One row per operation in the app's spec, which holds every operation a deploymen
 
 ## Summary
 
-The 341 operations, by what happens to each:
+The 343 operations, by what happens to each:
 
 | Status | Operations | Meaning |
 | --- | ---: | --- |
 | moved | 88 | A new path, method or both |
 | merged into | 10 | Folded into the operation **New** names |
-| unchanged | 47 | Same method and path |
+| unchanged | 49 | Same method and path |
 | frozen | 55 | Kept as it is |
 | decide | 141 | Not placed yet: see its question |
 | removed | 0 | Gone, with nothing in its place |
-| total | 341 | - |
+| total | 343 | - |
 
 ## Questions
 
@@ -97,7 +97,7 @@ The operation id and CLI command of each new path under deployment:
 <details>
 <summary>Routing under governance</summary>
 
-28 operations under governance, where each goes and how many consumer files name its old path:
+30 operations under governance, where each goes and how many consumer files name its old path:
 
 | Old | New | Status | Consumers |
 | --- | --- | --- | --- |
@@ -113,6 +113,8 @@ The operation id and CLI command of each new path under deployment:
 | `POST /governance/admin/policies` | `PUT /governance/policies/{policy}` | moved [4] | ui 2 |
 | `DELETE /governance/admin/policies/{name}` | `DELETE /governance/policies/{policy}` | moved | ui 2 |
 | `POST /governance/ch-rbac/reconcile` | `POST /governance/ch-rbac/reconcile` | unchanged | ui 2 |
+| `GET /governance/hunt-schedule` | `GET /governance/hunt-schedule` | unchanged | 0 |
+| `PUT /governance/hunt-schedule` | `PUT /governance/hunt-schedule` | unchanged | 0 |
 | `GET /governance/policies` | `GET /governance/policies` | unchanged | ui 2 |
 | `GET /governance/policies/{name}` | `GET /governance/policies/{policy}` | moved [3] | ui 2 |
 | `GET /library` | `GET /governance/library` | moved | ui 3, infra 1 |
@@ -155,6 +157,8 @@ The operation id and CLI command of each new path under governance:
 | `POST /governance/actions/{action}/invoke` | `governance.actions.invoke` | `dfe governance actions invoke` |
 | `POST /governance/ch-rbac/reconcile` | `governance.ch-rbac.reconcile` | `dfe governance ch-rbac reconcile` |
 | `GET /governance/changes` | `governance.changes.list` | `dfe governance changes list` |
+| `GET /governance/hunt-schedule` | `governance.hunt-schedule.get` | `dfe governance hunt-schedule get` |
+| `PUT /governance/hunt-schedule` | `governance.hunt-schedule.apply` | `dfe governance hunt-schedule apply` |
 | `GET /governance/library` | `governance.library.list` | `dfe governance library list` |
 | `GET /governance/library/kinds` | `governance.library.kinds` | `dfe governance library kinds` |
 | `GET /governance/library/{item}` | `governance.library.get` | `dfe governance library get` |

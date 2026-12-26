@@ -30,13 +30,13 @@ from dfe_engine.hunts.schedule import (
     publish_schedule,
     read_schedule,
     read_schedule_rows,
-    restore_hash_offsets,
     write_offsets,
 )
 from dfe_engine.hunts.smoothing import (
     LEADER_LOCK_NAME,
     PhaseSmoother,
     archive_has_cpu,
+    load_flatness,
     read_costs,
     read_observed,
 )
@@ -65,7 +65,6 @@ def smoothing_db(ch_client, dfe_db):
 
 def _settings(**overrides) -> HuntSmoothingSettings:
     base = {
-        "enabled": True,
         "cycle_seconds": 300.0,
         "cooldown_cycles": 0,
         "window_days": 1,
@@ -75,7 +74,7 @@ def _settings(**overrides) -> HuntSmoothingSettings:
     return HuntSmoothingSettings(**base)
 
 
-def _smoother(ch, db, *, holder: str, **overrides) -> PhaseSmoother:
+def _smoother(ch, db, *, holder: str, levelling=lambda: True, **overrides) -> PhaseSmoother:
     return PhaseSmoother(
         ch,
         db,
@@ -83,6 +82,7 @@ def _smoother(ch, db, *, holder: str, **overrides) -> PhaseSmoother:
         settings=_settings(**overrides),
         fraction=0.8,
         holder=holder,
+        levelling=levelling,
     )
 
 
@@ -90,7 +90,7 @@ def _specs(*hunt_ids: str, interval: int = 600) -> dict[str, HuntSpec]:
     return {h: HuntSpec(hunt_id=h, interval_seconds=interval) for h in hunt_ids}
 
 
-def test_with_smoothing_off_the_table_holds_exactly_the_hash_offsets_and_a_restore_returns_to_them(
+def test_the_simple_schedule_holds_the_hash_offsets_and_a_publish_returns_to_them(
     ch_client, smoothing_db
 ):
     specs = _specs("off_a", "off_b")
@@ -98,12 +98,11 @@ def test_with_smoothing_off_the_table_holds_exactly_the_hash_offsets_and_a_resto
     hashed = {h: (600, phase_offset(h, 600)) for h in specs}
     assert read_schedule(ch_client, smoothing_db) == hashed
 
-    # A past run learned an offset. Off restores the hash, and only that row is written.
+    # The leveller learned an offset. A simple-schedule publish restores the hash.
     write_offsets(ch_client, smoothing_db, {"off_a": (600, phase_offset("off_a", 600) + 11)})
     assert read_schedule(ch_client, smoothing_db)["off_a"] != hashed["off_a"]
-    assert restore_hash_offsets(ch_client, smoothing_db) == 1
+    publish_schedule(ch_client, smoothing_db, specs)
     assert read_schedule(ch_client, smoothing_db) == hashed
-    assert restore_hash_offsets(ch_client, smoothing_db) == 0
 
 
 @pytest.mark.parametrize(
@@ -180,8 +179,9 @@ def test_real_fires_leave_archive_rows_the_cost_model_groups_per_fire(ch_client,
     assert wait >= 0.0
 
 
+@pytest.mark.parametrize("chosen", [True, False], ids=["chosen", "switched_off_mid_cycle"])
 def test_a_cycle_moves_one_colliding_hunt_and_leaves_a_hunt_with_no_cost_alone(
-    ch_client, smoothing_db
+    ch_client, smoothing_db, chosen
 ):
     db = smoothing_db
     tag = uuid.uuid4().hex[:6]
@@ -205,8 +205,13 @@ def test_a_cycle_moves_one_colliding_hunt_and_leaves_a_hunt_with_no_cost_alone(
     ch_client.command("SYSTEM FLUSH LOGS")
 
     before = read_schedule_rows(ch_client, db)
-    move = _smoother(ch_client, db, holder="one").cycle(1_800_000_000, specs)
+    smoother = _smoother(ch_client, db, holder="one", levelling=lambda: chosen)
+    move = smoother.cycle(1_800_000_000, specs)
 
+    if not chosen:
+        assert move is None
+        assert read_schedule_rows(ch_client, db) == before
+        return
     assert move is not None
     assert move.hunt_id in {a, b}
     assert move.old_offset == 60
@@ -218,6 +223,40 @@ def test_a_cycle_moves_one_colliding_hunt_and_leaves_a_hunt_with_no_cost_alone(
     assert after[other].phase_offset == 60
     assert after[quiet] == before[quiet]
     assert after[other].updated == before[other].updated
+
+
+def test_load_flatness_covers_the_costed_hunts_and_is_worse_when_they_collide(
+    ch_client, smoothing_db
+):
+    """The figure the API reports: peak over mean, from the same archive costs the leveller reads."""
+    db = smoothing_db
+    tag = uuid.uuid4().hex[:6]
+    a, b, quiet = f"flat_a_{tag}", f"flat_b_{tag}", f"flat_quiet_{tag}"
+    coord = ChCoordinator(ch_client, database=db, sleep=lambda _s: None, monotonic=lambda: 0.0)
+    coord.ensure_schema()
+    worker = HuntWorker(ch_client, coord)
+    for hunt in (a, b):
+        spec = HuntSpec(
+            hunt_id=hunt,
+            interval_seconds=600,
+            queries=["SELECT count() FROM numbers(1000) WHERE 1"],
+        )
+        coord.set_watermark(hunt, 0)
+        worker.run(spec, scheduled_start=600)
+    ch_client.command("SYSTEM FLUSH LOGS")
+
+    def flat(offsets: dict[str, int]) -> tuple[float | None, int]:
+        schedule = {hunt: (600, offset) for hunt, offset in offsets.items()}
+        return load_flatness(ch_client, db, schedule, settings=_settings(), fraction=0.8)
+
+    together, costed = flat({a: 60, b: 60, quiet: 60})
+    apart, _ = flat({a: 60, b: 360, quiet: 60})
+
+    assert costed == 2
+    assert together is not None
+    assert apart is not None
+    assert 1.0 <= apart < together
+    assert flat({quiet: 60}) == (None, 0)
 
 
 def test_a_cycle_tombstones_a_hunt_removed_from_the_specs(ch_client, smoothing_db):

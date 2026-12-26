@@ -193,6 +193,10 @@ class HuntConfigRegistry:
             return
         self._on_change(self._hunts_directory)
 
+    def republish(self) -> None:
+        """Report the hunts to ``on_change`` again, as after a change that moves when they fire."""
+        self._changed(None)
+
     def _require_store(self) -> DirectoryConfigStore:
         """Narrow the Optional store once: the directory backend always builds one."""
         if self._store is None:

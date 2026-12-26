@@ -13,10 +13,11 @@ so an irregular cron (business hours only) fires more often than its sparse wind
 imply. Either way the runner only sees ``interval_seconds``.
 
 Each hunt gets a deterministic offset below its interval, derived from its id, so hunts
-on one interval start at different points in it. With ``hunts.smoothing.enabled`` the
-phase smoother learns better offsets and writes them to ``hunt_schedule``, and the
-runner, the API and KEDA all read that one table, so every fire-time function here
-takes an explicit ``offset`` that wins over the hash.
+on one interval start at different points in it. With the auto leveller chosen
+(:mod:`dfe_engine.hunts.schedule_mode`) the phase smoother learns better offsets and
+writes them to ``hunt_schedule``, and the runner, the API and KEDA all read that one
+table, so every fire-time function here takes an explicit ``offset`` that wins over the
+hash.
 
 KEDA can only wake the FIRST worker if "is any hunt due?" is answerable with NO
 worker running, i.e. as a ClickHouse query KEDA runs itself. The per-hunt schedule
@@ -382,27 +383,6 @@ def publish_schedule(
             tombstoned=len(gone),
         )
     return len(live_ids)
-
-
-def restore_hash_offsets(ch: Any, database: str, *, fraction: float = PHASE_SPREAD_FRACTION) -> int:
-    """Rewrite every enabled row whose offset is not the hash offset. Returns the rows rewritten.
-
-    What turning smoothing off does to the table. A table with no rows stays empty,
-    and a table already on the hash offsets is not written to at all.
-    """
-    rows: list[list[Any]] = []
-    for hunt_id, (interval, offset) in read_schedule(ch, database).items():
-        if interval > 0 and offset != phase_offset(hunt_id, interval, fraction):
-            rows.append([hunt_id, interval, phase_offset(hunt_id, interval, fraction), 1])
-    if rows:
-        ch.insert(
-            "hunt_schedule",
-            rows,
-            column_names=_COLUMNS,
-            database=database,
-            settings=keep_identical_rows(ch),
-        )
-    return len(rows)
 
 
 def due_query(database: str) -> str:

@@ -26,6 +26,7 @@ from dfe_engine.hunts.hunt_target_check import DETECTION_TABLE
 from dfe_engine.hunts.rule_compiler import detection_cap
 from dfe_engine.hunts.rule_model import ColumnLookup
 from dfe_engine.hunts.schedule import publish_schedule
+from dfe_engine.hunts.schedule_mode import ScheduleMode
 from dfe_engine.hunts.spec_loader import load_specs
 from dfe_engine.schema.applier import SchemaApplyError, live_columns
 from dfe_engine.settings import DFESettings
@@ -83,19 +84,25 @@ def _column_reader(client: Any) -> ColumnLookup:
 
 
 def publish_hunt_schedule(
-    ch: Any, db: str, specs: Mapping[str, HuntSpec], settings: DFESettings
+    ch: Any,
+    db: str,
+    specs: Mapping[str, HuntSpec],
+    settings: DFESettings,
+    *,
+    mode: ScheduleMode,
 ) -> int:
-    """Bring ``hunt_schedule`` to *specs*, keeping an offset the smoother learned.
+    """Bring ``hunt_schedule`` to *specs* as *mode* has it.
 
-    With smoothing on, an offset learned for a hunt whose interval is unchanged is kept
-    rather than reset to the hash. Returns the live hunt count.
+    With the auto leveller, an offset learned for a hunt whose interval is unchanged is
+    kept. On the simple schedule every hunt goes back to its hash offset. Returns the live
+    hunt count.
     """
     return publish_schedule(
         ch,
         db,
         specs,
         fraction=settings.hunts.phase_spread_fraction,
-        keep_learned=settings.hunts.smoothing.enabled,
+        keep_learned=mode is ScheduleMode.AUTO_LEVEL,
     )
 
 
@@ -114,6 +121,7 @@ class StoredHuntSchedule:
         client: Returns the ClickHouse client a publish runs on, called once per publish.
         rules_dir: The directory the hunts' rule files are read from.
         reading: Holds the deploy repo's tree still while the hunt files load.
+        mode: The schedule mode now, read by each publish.
     """
 
     def __init__(
@@ -123,7 +131,9 @@ class StoredHuntSchedule:
         client: Callable[[], Any],
         rules_dir: str | Path,
         reading: Callable[[], AbstractContextManager[object]] = nullcontext,
+        mode: Callable[[], ScheduleMode] = lambda: ScheduleMode.SIMPLE,
     ) -> None:
+        self._mode = mode
         self._settings = settings
         self._client = client
         self._rules_dir = rules_dir
@@ -169,7 +179,7 @@ class StoredHuntSchedule:
             # Loading asks ClickHouse again for each CEL rule, so a down server ends the try here.
             client.query("SELECT 1")
             specs = self._load(hunt_dir, spec_sources(self._settings, db, self._rules_dir, client))
-            publish_hunt_schedule(client, db, specs, self._settings)
+            publish_hunt_schedule(client, db, specs, self._settings, mode=self._mode())
         except Exception as exc:  # the hunt change has already been saved, so this cannot fail it
             if not self._failing:
                 logger.warning(
