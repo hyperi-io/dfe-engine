@@ -26,6 +26,7 @@ from dfe_engine.auth.audit import audit_org_change
 from dfe_engine.delete_marks import SavedObjectsLeftError
 from dfe_engine.gitops.repo import GitopsRemoteError
 from dfe_engine.orgs.bound_records import finish_claimed_deletes, key_identifiers
+from dfe_engine.orgs.credential_lock import CredentialLockError
 from dfe_engine.orgs.role_groups import OrgRecordsLeftError, org_group_twin, org_role_groups
 from dfe_engine.orgs.tenant_scope import org_tenant_ids
 
@@ -162,7 +163,12 @@ def seed_orgs(
                 org=seed.name,
                 **kept,
             )
-        registry.create(display_name=seed.display_name, name=seed.name, org_ids=seed.org_ids)
+        try:
+            registry.create(display_name=seed.display_name, name=seed.name, org_ids=seed.org_ids)
+        # Another engine wrote it or one of its ids first, or holds the write lock.
+        except (CredentialLockError, ValueError) as exc:
+            logger.warning("organisation not seeded", org=seed.name, error=str(exc))
+            continue
         audit_org_change(admin_id=SEED_ACTOR, change="created", org_name=seed.name)
         logger.info(f"Seeded organisation {seed.name!r}")
         created.append(seed.name)

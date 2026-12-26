@@ -559,9 +559,7 @@ class GroupStore:
 
     def forget_delete(self, name: str) -> None:
         """Forget the delete of *name*, whose saved objects the caller has cleared."""
-        with self.deletes.held(name) as marked:
-            if marked is not None:
-                self.deletes.remove(name)
+        self.deletes.forget(name)
 
     def add_member(self, group_name: str, username: str) -> None:
         """Add a username to the group's member list (idempotent).

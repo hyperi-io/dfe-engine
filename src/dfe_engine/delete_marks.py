@@ -10,20 +10,22 @@
 
 A mark is a file in ``.deleting`` beside the records of an org, group or account, named
 after it. It goes once what the delete left has gone, so a delete made while ClickHouse is
-down is finished later, and nothing takes the name before then. Anything else in that
-folder is skipped with one warning.
+down is finished later, and nothing takes the name before then. A mark that can't be
+read holds the name its file has, and nothing else it noted. Any other entry in that folder
+is skipped with one warning.
 """
 
 import fcntl
 import os
 import stat
 from collections.abc import Callable, Generator, Iterable
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TextIO
 
 from scalo.logger import logger
 
+from dfe_engine.file_lock import still_linked
 from dfe_engine.names import VALID_NAME
 
 type ClearSaved = Callable[[str, str], None]
@@ -37,8 +39,18 @@ class MarkNotStoredError(OSError):
 class SavedObjectsLeftError(RuntimeError):
     """What a delete or a dropped id left is still stored, so nothing may take it."""
 
-    def __init__(self, what: str) -> None:
+    def __init__(
+        self, what: str, *, advice: str = "Send the request again once ClickHouse answers."
+    ) -> None:
         super().__init__(f"Saved objects left by {what} are still stored")
+        self.advice = advice
+
+
+def _unreadable(name: str) -> SavedObjectsLeftError:
+    return SavedObjectsLeftError(
+        f"'{name}', whose delete mark can't be read,",
+        advice="Fix or remove the file the server log names, then send the request again.",
+    )
 
 
 def clear_saved_scopes(
@@ -67,12 +79,12 @@ class DeleteMarks:
 
     def __init__(self, records_dir: Path) -> None:
         self._dir = Path(records_dir) / ".deleting"
-        # The entries already warned of.
-        self._skipped: set[str] = set()
+        # The entries already logged.
+        self._logged: set[str] = set()
 
     def names(self) -> list[str]:
-        """Every name marked."""
-        return [name for name in self._entries() if self._lines(name) is not None]
+        """Every name marked whose mark can be read."""
+        return [name for name in self._entries() if self._read(name)[1] is not None]
 
     def _entries(self) -> list[str]:
         """Everything in the folder, marks or not."""
@@ -81,25 +93,37 @@ class DeleteMarks:
         except FileNotFoundError, NotADirectoryError:
             return []
 
-    def _lines(self, name: str) -> list[str] | None:
-        """The lines of *name*'s mark, read without the lock, or None where there is no mark."""
+    def _read(self, name: str) -> tuple[bool, list[str] | None]:
+        """Whether *name* is marked, and its lines, None where they can't be read. No lock."""
         path = self._dir / name
+        if not VALID_NAME.match(name):  # a filesystem's own file, such as .nfs*
+            if self._first(name):
+                logger.warning("not a delete's mark, so skipped", path=str(path))
+            return False, None
         try:
-            # A mark is a file named after a record, never a folder or a filesystem's own.
-            if VALID_NAME.match(name) and stat.S_ISREG(path.stat().st_mode):
-                return path.read_text(encoding="utf-8").splitlines()
+            if stat.S_ISREG(path.stat().st_mode):
+                return True, path.read_text(encoding="utf-8").splitlines()
         except FileNotFoundError:
             if not path.is_symlink():
-                return None  # gone since it was listed
+                return False, None  # gone since it was listed
         except OSError, UnicodeDecodeError:
             pass
-        self._skip(name)
-        return None
+        self._report(name)
+        return True, None
 
-    def _skip(self, name: str) -> None:
-        if name not in self._skipped:
-            self._skipped.add(name)
-            logger.warning("not a delete's mark, so skipped", path=str(self._dir / name))
+    def _report(self, name: str) -> None:
+        if self._first(name):
+            logger.error(
+                "a delete mark can't be read, so its name is held until the file is fixed or "
+                "removed",
+                path=str(self._dir / name),
+            )
+
+    def _first(self, name: str) -> bool:
+        """Whether *name* has not been logged yet."""
+        first = name not in self._logged
+        self._logged.add(name)
+        return first
 
     def holds(self, name: str) -> bool:
         """Whether *name* is marked."""
@@ -113,8 +137,8 @@ class DeleteMarks:
         """
         found = []
         for name in self._entries():
-            lines = self._lines(name)
-            if lines is not None and not markers.isdisjoint([name, *lines]):
+            marked, lines = self._read(name)
+            if marked and not markers.isdisjoint([name, *(lines or [])]):
                 found.append(name)
         return found
 
@@ -147,7 +171,7 @@ class DeleteMarks:
             try:
                 fcntl.flock(f, fcntl.LOCK_EX)
                 # Removed while this waited for the lock, so make another.
-                if os.fstat(f.fileno()).st_nlink:
+                if still_linked(f.fileno()):
                     f.seek(0)
                     kept = f.read().splitlines()
                     f.writelines(f"{line}\n" for line in lines if line not in kept)
@@ -163,27 +187,50 @@ class DeleteMarks:
 
     @contextmanager
     def held(self, name: str) -> Generator[list[str] | None]:
-        """The lines of *name*'s mark, held for the block, or None where it is not marked."""
+        """The lines of *name*'s mark, held for the block, or None where it is not marked.
+
+        Raises:
+            SavedObjectsLeftError: The mark can't be read.
+        """
+        if not VALID_NAME.match(name):
+            yield None
+            return
+        path = self._dir / name
         while True:
             try:
-                f = open(self._dir / name, "r+", encoding="utf-8")
+                f = open(path, "r+", encoding="utf-8")
             except FileNotFoundError:
-                yield None
-                return
+                if not path.is_symlink():
+                    yield None
+                    return
+                self._report(name)
+                raise _unreadable(name) from None
             except OSError:
-                self._skip(name)
-                yield None
-                return
+                self._report(name)
+                raise _unreadable(name) from None
             with f:
                 fcntl.flock(f, fcntl.LOCK_EX)
-                if os.fstat(f.fileno()).st_nlink:
-                    try:
+                if not still_linked(f.fileno()):
+                    continue
+                lines = None
+                if stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                    with suppress(UnicodeDecodeError):
                         lines = f.read().splitlines()
-                    except UnicodeDecodeError:
-                        self._skip(name)
-                        lines = None
-                    yield lines
-                    return
+                if lines is None:
+                    self._report(name)
+                    raise _unreadable(name)
+                yield lines
+                return
+
+    def forget(self, name: str) -> None:
+        """Drop *name*'s mark, read or not, under which nothing is left."""
+        try:
+            with self.held(name) as lines:
+                if lines is not None:
+                    self.remove(name)
+        except SavedObjectsLeftError:
+            with suppress(IsADirectoryError):
+                self.remove(name)
 
     def remove(self, name: str) -> None:
         """Forget *name*'s mark."""

@@ -491,3 +491,27 @@ def test_no_create_clears_on_the_event_loop(app, client, admin_headers, server, 
 
     assert [resp.status_code for resp in made] == [201, 201, 201], [r.text for r in made]
     assert on_loop == []
+
+
+@pytest.mark.parametrize("what", ["acme", "carol"])
+def test_a_mark_that_cannot_be_read_holds_the_name_its_file_has(
+    what, app, client, admin_headers, server
+):
+    if what == "acme":
+        assert _create(client, admin_headers, "acme").status_code == 201
+        records, url = app.state.org_registry._dir, f"{ORGS}/acme"
+        make = lambda name: _create(client, admin_headers, name)  # noqa: E731
+    else:
+        assert _account(client, admin_headers, "carol").status_code == 201
+        records, url = app.state.account_store._dir, f"{ACCOUNTS}/carol"
+        make = lambda name: _account(client, admin_headers, name)  # noqa: E731
+    server.down = True
+    assert client.delete(url, headers=admin_headers).status_code == 204
+    (records / ".deleting" / what).write_bytes(b"\xff\xfe")
+    server.down = False
+    _reconcile(app)
+
+    refused = make(what)
+
+    assert (refused.status_code, refused.json()["code"]) == (503, "service_unavailable")
+    assert make("gamma").status_code == 201

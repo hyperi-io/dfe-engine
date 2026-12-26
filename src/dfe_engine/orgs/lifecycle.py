@@ -268,18 +268,21 @@ class OrgLifecycleManager:
                     removed_providers=removed,
                     stores=self._stores,
                 )
-                # An earlier org of this name may have left records the new one would take.
-                clear_earlier_org(
-                    actor=actor, org=name, removed_providers=removed, stores=self._stores
-                )
-            try:
-                # Ahead of the record, so a create that fails here can be sent again.
-                if self._stores is not None:
-                    ensure_org_role_groups(group_store=self._stores.groups, org=name)
-                return self._registry.create(name, org_ids=org_ids, display_name=display_name)
-            except Exception:
-                self._drop_groups_with_no_record(name)
-                raise
+            # Held from the look to the write, or another engine's new org of the name is cleared.
+            with self._registry.bearer_lock:
+                if self._stores is not None and self._registry.get(name) is None:
+                    # An earlier org of this name may have left records the new one would take.
+                    clear_earlier_org(
+                        actor=actor, org=name, removed_providers=removed, stores=self._stores
+                    )
+                try:
+                    # Ahead of the record, so a create that fails here can be sent again.
+                    if self._stores is not None:
+                        ensure_org_role_groups(group_store=self._stores.groups, org=name)
+                    return self._registry.create(name, org_ids=org_ids, display_name=display_name)
+                except Exception:
+                    self._drop_groups_with_no_record(name)
+                    raise
 
     def _delete(
         self,

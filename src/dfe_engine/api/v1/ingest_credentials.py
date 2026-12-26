@@ -75,6 +75,7 @@ from dfe_engine.auth import Scope
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud import ConcurrencyConflictError
+from dfe_engine.orgs.credential_lock import CredentialLockError
 from dfe_engine.orgs.ingest_credentials import (
     BEARER_LISTENERS,
     CREDENTIAL_ID_PATTERN,
@@ -657,6 +658,14 @@ def _mint(
         except Exception as exc:
             try:
                 _put_back_record(request, credential)
+            except CredentialLockError:
+                # Nobody was given the token, so it goes now and no sync can make it live.
+                _drop_quietly(secrets, credential)
+                _registry(request).leave(
+                    f"put-back:{credential.token_id}",
+                    functools.partial(_put_back_record, request, credential),
+                )
+                raise
             finally:
                 _drop_unless_named(request, credential)
             if closed:

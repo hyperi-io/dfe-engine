@@ -865,3 +865,22 @@ class TestDeleteAndUnlinkTakeTheAccountLock:
 
         assert unlink_provider(provider="old", store=store) == ["kim"]
         assert present(store.get("kim")).identities == [added]
+
+
+@pytest.mark.parametrize(
+    "damage", ["\nenabled: [", "\nenabled: sometimes"], ids=["does not parse", "no account"]
+)
+def test_an_account_file_that_does_not_load_keeps_its_subject(tmp_path, damage):
+    cleared: list[tuple[str, str]] = []
+    store = AccountStore(tmp_path / "accounts")
+    store.clear_saved = lambda scope, scope_id: cleared.append((scope, scope_id))
+    store.create("kim", "a-long-passphrase")
+    store.update("kim", subject="sub-7@corp")
+    path = tmp_path / "accounts" / "kim.yaml"
+    text = path.read_text(encoding="utf-8").replace("enabled: true", "enabled_was: true")
+    path.write_text(text + damage, encoding="utf-8")
+
+    store.delete("kim")
+    store.finish_delete("kim")
+
+    assert cleared == [("user", "kim"), ("user", "sub-7@corp")]

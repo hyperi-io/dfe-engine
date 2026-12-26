@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from dfe_engine import delete_marks as delete_marks_module
-from dfe_engine.delete_marks import DeleteMarks, MarkNotStoredError
+from dfe_engine.delete_marks import DeleteMarks, MarkNotStoredError, SavedObjectsLeftError
 
 
 def _junk(records: Path) -> None:
@@ -39,22 +39,30 @@ def marks(tmp_path: Path):
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file of any mode")
-def test_only_a_mark_is_listed_and_each_other_entry_is_warned_of_once(marks, monkeypatch):
+def test_only_a_mark_is_listed_and_each_other_entry_is_logged_once(marks, monkeypatch):
     warned: list[str] = []
-    monkeypatch.setattr(
-        delete_marks_module.logger,
-        "warning",
-        lambda _message, **fields: warned.append(Path(fields["path"]).name),
-    )
+    errors: list[str] = []
+    for level, seen in (("warning", warned), ("error", errors)):
+        monkeypatch.setattr(
+            delete_marks_module.logger,
+            level,
+            lambda _message, seen=seen, **fields: seen.append(Path(fields["path"]).name),
+        )
 
     for _ in range(2):
         assert marks.names() == ["acme"]
-        assert marks.claimed({"t-acme", "Bad", "Sealed", "Folder"}) == ["acme"]
+        # A record's name holds that record, whatever became of the file.
+        assert marks.claimed({"t-acme"}) == ["acme"]
+        assert marks.claimed({"Bad"}) == ["Bad"]
+        assert marks.claimed({"Sealed", "Folder", "Link", "gamma"}) == ["Folder", "Link", "Sealed"]
 
-    assert sorted(warned) == [".nfs0001", "Bad", "Folder", "Link", "Sealed"]
+    assert warned == [".nfs0001"]
+    assert sorted(errors) == ["Bad", "Folder", "Link", "Sealed"]
     for name in ("Folder", "Bad", "Sealed", "Link"):
-        with marks.held(name) as lines:
-            assert lines is None
+        with pytest.raises(SavedObjectsLeftError), marks.held(name):
+            pass
+    with marks.held(".nfs0001") as lines:
+        assert lines is None
 
 
 def test_a_mark_and_its_folder_are_synced(tmp_path: Path, monkeypatch):

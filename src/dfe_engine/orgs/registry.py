@@ -108,6 +108,9 @@ class OrgRegistry:
         # The deletes whose leftovers are not all gone.
         self.deletes = DeleteMarks(self._dir)
         self._listeners: list[Callable[[], None]] = []
+        # What a lock timeout left undone, and who to ask to run it. The app sets the second.
+        self._left: dict[str, Callable[[], object]] = {}
+        self.on_left: Callable[[], None] | None = None
         self._removal_listeners: list[Callable[[IngestCredential], None]] = []
         self._revoker: Callable[[Callable[[Any], Any]], object] | None = None
         # Held by every bearer secret sync and credential write, one at a time across every
@@ -253,6 +256,43 @@ class OrgRegistry:
         self.token_listeners.hold(listed - held)
         return held | listed
 
+    def leave(self, key: str, work: Callable[[], object]) -> None:
+        """Keep *work*, which the lock stopped, to be run again. One *key* is kept once."""
+        self._left[key] = work
+        if self.on_left is not None:
+            self.on_left()
+
+    @property
+    def has_left(self) -> bool:
+        """Whether anything a lock timeout stopped is still to be run."""
+        return bool(self._left)
+
+    def finish_left(self) -> None:
+        """Run what a lock timeout stopped.
+
+        What raises is kept for the next run, and the first error is raised once the rest
+        have run.
+        """
+        errors: builtins.list[Exception] = []
+        for key in list(self._left):
+            # Taken out first, so a timeout during the run is kept for the next.
+            work = self._left.pop(key)
+            try:
+                work()
+            except Exception as exc:  # raised below
+                self._left.setdefault(key, work)
+                errors.append(exc)
+        if errors:
+            raise errors[0]
+
+    def _require_free_ids(self, name: str, org_ids: builtins.list[str]) -> None:
+        """Raise ``ValueError`` where another org holds *name* or one of *org_ids*."""
+        # The ids are checked against every org's.
+        self.require_readable()
+        other = colliding_org(name, org_ids, self.list())
+        if other is not None:
+            raise ValueError(collision_refusal(name=name, org_ids=org_ids, other=other)[0])
+
     def create(
         self,
         name: str,
@@ -278,27 +318,25 @@ class OrgRegistry:
         if re.fullmatch(ORG_NAME_PATTERN, name) is None:
             raise ValueError(f"Invalid org name: {name!r}")
         path = self._path(name)
-        if self.get(name) is not None:
-            raise OrgExistsError(f"Org already exists: {name}")
-        # Its tenant ids are checked against every org's.
-        self.require_readable()
-        if UNASSIGNED_ORG_ID in (name, *(org_ids or [])):
-            raise ValueError(UNASSIGNED_REFUSAL)
-        other = colliding_org(name, org_ids or [], self.list())
-        if other is not None:
-            raise ValueError(collision_refusal(name=name, org_ids=org_ids or [], other=other)[0])
+        # Checked and written under the lock every engine takes to write an org.
+        with self.bearer_lock:
+            if self.get(name) is not None:
+                raise OrgExistsError(f"Org already exists: {name}")
+            if UNASSIGNED_ORG_ID in (name, *(org_ids or [])):
+                raise ValueError(UNASSIGNED_REFUSAL)
+            self._require_free_ids(name, org_ids or [])
 
-        now = _now()
-        org = Org(
-            name=name,
-            display_name=display_name,
-            # An org always carries an ID: with none given, its name.
-            org_ids=org_ids or [name],
-            enabled=True,
-            created_at=now,
-            updated_at=now,
-        )
-        self._write(path, org)
+            now = _now()
+            org = Org(
+                name=name,
+                display_name=display_name,
+                # An org always carries an ID: with none given, its name.
+                org_ids=org_ids or [name],
+                enabled=True,
+                created_at=now,
+                updated_at=now,
+            )
+            self._write(path, org)
         self._changed(name)
         return org
 
@@ -418,10 +456,7 @@ class OrgRegistry:
         if isinstance(new_org_ids, list) and UNASSIGNED_ORG_ID in new_org_ids:
             raise ValueError(UNASSIGNED_REFUSAL)
         if isinstance(new_org_ids, list):
-            self.require_readable()
-            other = colliding_org(name, new_org_ids, self.list())
-            if other is not None:
-                raise ValueError(collision_refusal(name=name, org_ids=new_org_ids, other=other)[0])
+            self._require_free_ids(name, new_org_ids)
 
         update_dict: dict[str, object] = {}
         if "display_name" in fields:
@@ -438,6 +473,9 @@ class OrgRegistry:
             self._require_unmoved(name, before)
         disabling = fields.get("enabled") is False
         with self.bearer_lock:
+            if isinstance(new_org_ids, list):
+                # Again under the lock, or another engine's write gives one id to two orgs.
+                self._require_free_ids(name, new_org_ids)
             if disabling:
                 self.revoke_org(name)
                 try:
@@ -514,14 +552,16 @@ class OrgRegistry:
         Raises:
             SecretsError: The secrets backend or mirror Secret refused, so nothing is removed.
         """
-        left = [c.name for c in self.ingest_credentials.readable() if c.org == name]
-        if not left:
-            return []
         with self.bearer_lock:
-            # With no record for the org, the secrets as compiled now leave its tokens out.
-            self.revoke_dropped()
-            for credential in left:
-                self.ingest_credentials.delete(credential, hold=False, notify=False)
+            # Looked at under the lock, or an org another engine has just made loses its own.
+            if self.holds(name):
+                return []
+            left = [c.name for c in self.ingest_credentials.readable() if c.org == name]
+            if left:
+                # With no record for the org, the secrets as compiled now leave its tokens out.
+                self.revoke_dropped()
+                for credential in left:
+                    self.ingest_credentials.delete(credential, hold=False, notify=False)
         return left
 
     def home_name(self) -> str | None:

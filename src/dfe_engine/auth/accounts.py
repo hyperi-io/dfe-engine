@@ -28,6 +28,7 @@ import builtins
 import fcntl
 import hashlib
 import os
+import re
 import secrets
 import tempfile
 import threading
@@ -47,6 +48,7 @@ from scalo.logger import logger
 from dfe_engine.auth.protected_accounts import resolve_floor
 from dfe_engine.auth.store_names import case_twin, store_key
 from dfe_engine.delete_marks import ClearSaved, DeleteMarks, clear_saved_scopes
+from dfe_engine.file_lock import still_linked
 from dfe_engine.names import VALID_NAME, InvalidNameError
 from dfe_engine.yaml_utils import yaml_dump, yaml_dump_string, yaml_load_cached
 
@@ -397,7 +399,7 @@ class AccountStore:
             try:
                 with open(path, encoding="utf-8") as f:
                     fcntl.flock(f, fcntl.LOCK_SH)
-                    if os.fstat(f.fileno()).st_nlink and not _holds_account(path):
+                    if still_linked(f.fileno()) and not _holds_account(path):
                         return True
             except FileNotFoundError, NotADirectoryError:
                 continue
@@ -704,9 +706,7 @@ class AccountStore:
 
     def forget_delete(self, username: str) -> None:
         """Forget the delete of *username*, under which nothing was saved."""
-        with self.deletes.held(username) as marked:
-            if marked is not None:
-                self.deletes.remove(username)
+        self.deletes.forget(username)
 
     def delete(self, username: str, *, allow_protected: bool = False) -> None:
         """Remove an account.
@@ -735,7 +735,8 @@ class AccountStore:
         if account is not None and account.is_link_record:
             self._unlink(username, path)  # nothing is saved under a link record
             return
-        with self.deletes.marking(username, [account.session_subject] if account else []):
+        subjects = [account.session_subject] if account else _subjects_left_in(path)
+        with self.deletes.marking(username, subjects):
             self._unlink(username, path)
         if self.on_delete_marked is not None:
             self.on_delete_marked()
@@ -945,6 +946,8 @@ _UPDATABLE_FIELDS = (
 
 type _Stamp = tuple[int, int, int, int]
 
+_SUBJECT_LINE = re.compile(r"""^subject:[ \t]*['"]?([^'"\r\n]+?)['"]?[ \t]*$""", re.MULTILINE)
+
 _SETTLED_NS = 2_000_000_000
 """How old a file's last change must be before its stamp is trusted, since two changes in one clock tick share a stamp."""
 
@@ -979,6 +982,15 @@ def _holds_account(path: Path) -> bool:
         return True
 
 
+def _subjects_left_in(path: Path) -> builtins.list[str]:
+    """The sign-in subject in an account file that doesn't load, where a line still has it."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return _SUBJECT_LINE.findall(text)
+
+
 def _email_left_in(path: Path) -> str:
     """The email in an account file that parses but is no valid account, else empty."""
     try:
@@ -995,7 +1007,7 @@ def _locked(path: Path, mode: Literal["a", "r"] = "a") -> Generator[TextIO]:
         with open(path, mode, encoding="utf-8", newline="\n") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             # The file may have been deleted or replaced while this waited for the lock.
-            if os.fstat(f.fileno()).st_nlink:
+            if still_linked(f.fileno()):
                 yield f
                 return
 

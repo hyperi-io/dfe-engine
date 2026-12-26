@@ -98,6 +98,7 @@ from dfe_engine.orgs.models import (
 from dfe_engine.orgs.registry import (
     OrgBoundError,
     OrgChangedError,
+    OrgExistsError,
     OrgRegistry,
     refuse_bound_delete,
 )
@@ -258,6 +259,14 @@ async def create_org(
             "was already updated."
         )
         raise _not_created(exc.__cause__ or exc, told) from exc
+    # Another engine wrote the name or one of the ids since the checks above.
+    except OrgExistsError as exc:
+        raise ProblemError(409, f"Org '{body.name}' already exists", code="conflict") from exc
+    except ValueError as exc:
+        other = colliding_org(body.name, body.org_ids, registry.list())
+        if other is None:
+            raise
+        raise _collision(name=body.name, org_ids=body.org_ids, other=other) from exc
     apply_review_headers(response, outcome)
     return _org_response(org)
 
@@ -579,6 +588,11 @@ def _update_org(
         raise listeners_problem(
             exc, route="/api/v1/orgs/{name}", told=_NOT_DISABLED, again=_DISABLE_AGAIN
         ) from exc
+    except ValueError as exc:  # another engine took one of the ids since the check above
+        other = colliding_org(name, body.org_ids or [], registry.list())
+        if other is None:
+            raise
+        raise _collision(name=name, org_ids=body.org_ids or [], other=other) from exc
     # An org ID change moves which rows the org's users read, so every change is on record.
     changes = {
         field: {"after": value, "before": getattr(existing, field)}

@@ -35,6 +35,7 @@ No token is ever logged, and none is read back out of the API after the request
 that mints it.
 """
 
+import functools
 import secrets as random_tokens
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any, assert_never
@@ -43,6 +44,7 @@ from scalo.logger import logger
 from scalo.secrets import SecretsManager
 
 from dfe_engine.kube_health import kube_health
+from dfe_engine.orgs.credential_lock import CredentialLockError
 from dfe_engine.orgs.ingest_credentials import (
     BEARER_LISTENERS,
     SYNTHETIC_DATA_CREDENTIAL,
@@ -343,19 +345,26 @@ def sync_bearer_tokens(
             the next sync retries the mirror.
     """
     rewritten: set[str] = set()
-    with registry.bearer_lock:
-        tenancy = _record_listed(registry)
-        if change is not None:
-            tenancy = change(tenancy)
-        entries = bearer_entries(accepted_credentials(tenancy), secrets)
-        for listener, content in entries.items():
-            path = bearer_secret_path(listener)
-            if secrets.get_or_none(path) == content:
-                continue
-            secrets.put(path, content)
-            rewritten.add(listener)
-        if mirror is not None:
-            rewritten.update(mirror_bearer_tokens(entries, mirror))
+    try:
+        with registry.bearer_lock:
+            tenancy = _record_listed(registry)
+            if change is not None:
+                tenancy = change(tenancy)
+            entries = bearer_entries(accepted_credentials(tenancy), secrets)
+            for listener, content in entries.items():
+                path = bearer_secret_path(listener)
+                if secrets.get_or_none(path) == content:
+                    continue
+                secrets.put(path, content)
+                rewritten.add(listener)
+            if mirror is not None:
+                rewritten.update(mirror_bearer_tokens(entries, mirror))
+    except CredentialLockError:
+        # Nothing was synced, so a token replaced since may still be accepted.
+        registry.leave(
+            "bearer-sync", functools.partial(sync_bearer_tokens, registry, secrets, mirror)
+        )
+        raise
     return [listener for listener in BEARER_LISTENERS if listener in rewritten]
 
 

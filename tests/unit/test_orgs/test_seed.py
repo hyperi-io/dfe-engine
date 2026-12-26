@@ -16,7 +16,8 @@ from dfe_engine.auth.api_keys import APIKeyStore
 from dfe_engine.auth.groups import GroupStore
 from dfe_engine.orgs import seed as seed_module
 from dfe_engine.orgs.bound_records import OrgStores
-from dfe_engine.orgs.registry import OrgRegistry
+from dfe_engine.orgs.credential_lock import CredentialLockError
+from dfe_engine.orgs.registry import OrgExistsError, OrgRegistry
 from dfe_engine.orgs.role_groups import ensure_org_role_groups
 from dfe_engine.orgs.seed import seed_orgs
 from dfe_engine.settings import SeedOrg
@@ -36,6 +37,32 @@ def keys(tmp_path):
 @pytest.fixture
 def groups(tmp_path):
     return GroupStore(tmp_path / "groups")
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [OrgExistsError("made by another engine"), CredentialLockError("held elsewhere")],
+    ids=["made since the look", "the lock is held"],
+)
+def test_one_seed_refused_at_the_write_leaves_the_rest(
+    groups, keys, registry, monkeypatch, refusal
+):
+    real = registry.create
+
+    def create(name: str, **kwargs):
+        if name == "acme":
+            raise refusal
+        return real(name, **kwargs)
+
+    monkeypatch.setattr(registry, "create", create)
+
+    created = seed_orgs(
+        stores=OrgStores(groups=groups, keys=keys),
+        registry=registry,
+        seeds=[SeedOrg(name="acme"), SeedOrg(name="globex")],
+    )
+
+    assert created == ["globex"]
 
 
 class TestSeedOrgs:

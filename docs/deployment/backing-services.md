@@ -358,7 +358,7 @@ The engine's OpenBao policy needs create, read, update, delete and list on `<mou
 
 More than one engine needs `openbao` or `aws`. Both store a secret only when the name is free (KV v2 `cas=0`, `CreateSecret`), so replicas minting the same secret keep one value.
 
-They also need one `DFE_CONFIG_DIR` between them, which holds the orgs and the ingest credentials. Credential writes take turns on a file lock there, so its filesystem has to carry `flock` between hosts. A write that waits longer than `DFE_ENGINE_ORGS_CREDENTIAL_LOCK_TIMEOUT_SECONDS` (default 30) gets a 503.
+They also need one `DFE_CONFIG_DIR` between them, which holds the orgs and the ingest credentials. Credential writes take turns on a file lock there, so its filesystem has to carry `flock` between hosts. A write that waits longer than `DFE_ENGINE_ORGS_CREDENTIAL_LOCK_TIMEOUT_SECONDS` (default 30) gets a 503. A rewrite of the receiver's token list that times out this way is retried in the background.
 
 `gcp` and `azure` are refused: their secret names allow no `/`, and every engine path has one.
 

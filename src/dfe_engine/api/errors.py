@@ -493,8 +493,7 @@ def install_exception_handlers(app: FastAPI) -> None:
         error = backend_failure(
             503,
             ErrorCode.SERVICE_UNAVAILABLE,
-            f"{exc}, so nothing may take its name or ids yet. Send the request again once "
-            "ClickHouse answers.",
+            f"{exc} so nothing may take its name or ids yet. {exc.advice}",
             exc.__cause__ or exc,
             event="saved objects of a delete not cleared",
             route=route_template(request.scope),

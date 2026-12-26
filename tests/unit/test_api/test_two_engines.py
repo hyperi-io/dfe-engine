@@ -15,13 +15,21 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Generator
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
-from dfe_engine.orgs.ingest_tokens import bearer_secret_path, resync_bearer_tokens
+from dfe_engine.orgs import lifecycle as lifecycle_module
+from dfe_engine.orgs.credential_lock import CredentialLock, CredentialLockError
+from dfe_engine.orgs.ingest_credentials import IngestCredential
+from dfe_engine.orgs.ingest_tokens import (
+    bearer_secret_path,
+    credential_secret_path,
+    resync_bearer_tokens,
+)
 from dfe_engine.orgs.registry import OrgBoundError, OrgChangedError
 from tests.support.reauth import create_app_without_reauth
 
@@ -337,3 +345,279 @@ def test_a_lock_file_that_cannot_be_opened_refuses_the_write(client, admin_heade
 
     assert refused.status_code == 503, refused.text
     assert agents in _bearer(client)
+
+
+class _Held:
+    """The lock taken as another engine takes it, on a thread of its own."""
+
+    def __init__(self, path: Path) -> None:
+        self._lock = CredentialLock(path)
+        self._go, self.taken = threading.Event(), threading.Event()
+        self._thread = threading.Thread(target=self._hold)
+
+    def _hold(self) -> None:
+        with self._lock:
+            self.taken.set()
+            self._go.wait(timeout=_JOIN_SECONDS)
+
+    def take(self) -> None:
+        self._thread.start()
+        assert self.taken.wait(timeout=_JOIN_SECONDS)
+
+    def release(self) -> None:
+        self._go.set()
+        self._thread.join(timeout=_JOIN_SECONDS)
+
+
+def _taken_once_stored(client, monkeypatch) -> _Held:
+    """Another engine takes the lock as soon as this one has stored a credential record."""
+    registry = client.app.state.org_registry
+    monkeypatch.setattr(registry.bearer_lock, "_timeout", 0.3)
+    held = _Held(registry.bearer_lock._path)
+    real = registry.ingest_credentials._changed
+
+    def changed(name: str) -> None:
+        if not held.taken.is_set():
+            held.take()
+        real(name)
+
+    monkeypatch.setattr(registry.ingest_credentials, "_changed", changed)
+    return held
+
+
+def _quick_retries(client) -> None:
+    client.app.state.mirror_retry._retry_initial = 0.05
+    client.app.state.mirror_retry._retry_max = 0.05
+
+
+def _before_the_lock(monkeypatch, registry, first: Callable[[], object]) -> None:
+    """Run *first*, once, as *registry* goes to take the lock."""
+    real = registry.bearer_lock._take
+
+    def take(*args):
+        monkeypatch.setattr(registry.bearer_lock, "_take", real)
+        first()
+        return real(*args)
+
+    monkeypatch.setattr(registry.bearer_lock, "_take", take)
+
+
+def test_a_create_that_stalls_cannot_bring_back_a_disabled_org(client, other, monkeypatch):
+    ra, rb = client.app.state.org_registry, other.app.state.org_registry
+    real = rb._write
+    stalled, go_on = threading.Event(), threading.Event()
+    made: list[str] = []
+
+    def late(path, org):
+        monkeypatch.setattr(rb, "_write", real)
+        stalled.set()
+        assert go_on.wait(timeout=_JOIN_SECONDS)
+        real(path, org)
+
+    def create(registry, engine: str) -> None:
+        try:
+            registry.create("gamma")
+        except ValueError:
+            return
+        made.append(engine)
+
+    def create_and_disable() -> None:
+        create(ra, "a")
+        if "a" in made:
+            ra.update("gamma", enabled=False)
+
+    monkeypatch.setattr(rb, "_write", late)
+    stalling = threading.Thread(target=create, args=(rb, "b"))
+    stalling.start()
+    assert stalled.wait(timeout=_JOIN_SECONDS)
+    beside = _Beside(create_and_disable)
+    beside.start()
+    go_on.set()
+    beside.finish()
+    stalling.join(timeout=_JOIN_SECONDS)
+
+    assert len(made) == 1
+    assert ra.get("gamma").enabled is (made == ["b"])
+
+
+@pytest.mark.parametrize("write", ["create", "update"])
+def test_two_engines_cannot_give_two_orgs_one_tenant_id(client, other, monkeypatch, write):
+    ra, rb = client.app.state.org_registry, other.app.state.org_registry
+    if write == "update":
+        ra.create("one")
+        ra.create("two")
+        first = lambda: ra.update("one", org_ids=["one", "shared"])  # noqa: E731
+        second = lambda: rb.update("two", org_ids=["two", "shared"])  # noqa: E731
+    else:
+        first = lambda: ra.create("one", org_ids=["shared"])  # noqa: E731
+        second = lambda: rb.create("two", org_ids=["shared"])  # noqa: E731
+    _before_the_lock(monkeypatch, rb, first)
+
+    with pytest.raises(ValueError, match="shared"):
+        second()
+
+    assert ra.unreadable() == frozenset()
+
+
+def test_an_update_that_loses_a_tenant_id_to_another_engine_is_409(
+    client, other, admin_headers, agents, monkeypatch
+):
+    theirs = other.app.state.org_registry
+    _before_the_lock(
+        monkeypatch,
+        client.app.state.org_registry,
+        lambda: theirs.update("beta", org_ids=["beta", "shared"]),
+    )
+
+    refused = client.put(ORG, json={"org_ids": ["acme", "shared"]}, headers=admin_headers)
+
+    assert refused.status_code == 409, refused.text
+
+
+def test_a_create_does_not_clear_what_another_engine_just_made(
+    client, other, admin_headers, monkeypatch
+):
+    real = lifecycle_module.clear_earlier_org
+    theirs: list[int] = []
+
+    def make() -> None:
+        made = client.post("/api/v1/orgs", json={"name": "gamma"}, headers=admin_headers)
+        theirs.append(made.status_code)
+        if made.status_code == 201:
+            client.app.state.account_store.create("ann", "A-long-passphrase-1", org="gamma")
+
+    beside = _Beside(make)
+
+    def late(**kwargs):
+        monkeypatch.setattr(lifecycle_module, "clear_earlier_org", real)
+        beside.start()
+        return real(**kwargs)
+
+    monkeypatch.setattr(lifecycle_module, "clear_earlier_org", late)
+    ours = other.post("/api/v1/orgs", json={"name": "gamma"}, headers=admin_headers)
+    beside.finish()
+
+    assert sorted([ours.status_code, *theirs]) == [201, 409], ours.text
+    if theirs == [201]:
+        assert client.app.state.account_store.get("ann") is not None
+
+
+def test_left_credentials_stay_once_another_engine_has_made_the_org(client, other, monkeypatch):
+    ra, rb = client.app.state.org_registry, other.app.state.org_registry
+    credential = IngestCredential(
+        name="left", org="gamma", orgs=["gamma"], default_org="gamma", listeners=["http"]
+    )
+    rb.ingest_credentials.put(credential, new=True)
+    _before_the_lock(monkeypatch, rb, lambda: ra.create("gamma"))
+
+    assert rb.remove_left_credentials("gamma") == []
+    assert rb.ingest_credentials.get("left") is not None
+
+
+def test_a_rotate_whose_syncs_time_out_is_synced_once_the_lock_is_free(
+    client, admin_headers, agents, monkeypatch
+):
+    _quick_retries(client)
+    held = _taken_once_stored(client, monkeypatch)
+
+    rotated = _rotate(client, admin_headers)
+    held.release()
+
+    assert rotated.status_code == 200, rotated.text
+    assert client.app.state.mirror_retry.wait_idle(30)
+    assert agents not in _bearer(client)
+    assert rotated.json()["token"] in _bearer(client)
+
+
+def test_a_create_whose_put_back_times_out_leaves_no_live_token(
+    client, admin_headers, agents, monkeypatch
+):
+    registry, secrets = client.app.state.org_registry, client.app.state.dfe_secrets
+    client.app.state.mirror_retry._retry_initial = 30
+    held = _taken_once_stored(client, monkeypatch)
+
+    refused = _create_second(client, admin_headers)
+    held.release()
+
+    assert refused.status_code == 503, refused.text
+    record = registry.ingest_credentials.get("second")
+    assert secrets.get_or_none(credential_secret_path(record)) is None
+    resync_bearer_tokens(registry, secrets, None)
+    assert "second:" not in _bearer(client)
+
+    _quick_retries(client)
+    client.app.state.mirror_retry.retry()
+    client.app.state.mirror_retry.request()
+    assert client.app.state.mirror_retry.wait_idle(30)
+
+    assert registry.ingest_credentials.get("second") is None
+    assert _create_second(client, admin_headers).status_code == 201
+
+
+def test_a_lock_taken_on_a_replaced_file_is_taken_again(tmp_path):
+    path = tmp_path / ".lock"
+    first = _Held(path)
+    first.take()
+    ours = CredentialLock(path, timeout_seconds=10)
+    inside, leave = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with ours:
+            inside.set()
+            leave.wait(timeout=_JOIN_SECONDS)
+
+    waiter = threading.Thread(target=hold)
+    waiter.start()
+    time.sleep(0.3)
+    path.unlink()
+    path.touch()
+    first.release()
+    assert inside.wait(timeout=_JOIN_SECONDS)
+    try:
+        with pytest.raises(CredentialLockError), CredentialLock(path, timeout_seconds=0.3):
+            pass
+    finally:
+        leave.set()
+        waiter.join(timeout=_JOIN_SECONDS)
+
+
+def test_one_deadline_covers_the_wait_for_this_engine_and_the_other(tmp_path):
+    path = tmp_path / ".lock"
+    held = _Held(path)
+    held.take()
+    ours = CredentialLock(path, timeout_seconds=1)
+    refused: list[float] = []
+
+    def wait() -> None:
+        began = time.monotonic()
+        with pytest.raises(CredentialLockError), ours:
+            pass
+        refused.append(time.monotonic() - began)
+
+    threads = [threading.Thread(target=wait) for _ in range(5)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=_JOIN_SECONDS)
+    held.release()
+
+    assert len(refused) == 5
+    assert max(refused) < 3
+
+
+def test_left_work_that_raises_does_not_stop_the_rest(client):
+    registry = client.app.state.org_registry
+    registry.on_left = None
+    ran: list[str] = []
+
+    def refused() -> None:
+        raise OSError("the file is read-only")
+
+    registry.leave("first", refused)
+    registry.leave("second", lambda: ran.append("second"))
+
+    with pytest.raises(OSError, match="read-only"):
+        registry.finish_left()
+
+    assert ran == ["second"]
+    assert registry.has_left

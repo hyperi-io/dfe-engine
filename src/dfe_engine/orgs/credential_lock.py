@@ -19,6 +19,8 @@ from pathlib import Path
 
 from scalo.secrets import SecretsError
 
+from dfe_engine.file_lock import still_linked
+
 DEFAULT_TIMEOUT_SECONDS = 30
 """How long a write waits for another engine's. ``orgs.credential_lock_timeout_seconds`` defaults to it."""
 
@@ -37,7 +39,8 @@ class CredentialLock:
 
         Args:
             path: The lock file, on the filesystem that holds the records.
-            timeout_seconds: How long to wait for another engine to release it.
+            timeout_seconds: How long one enter waits, for this engine's threads and every
+                other engine together.
         """
         self._path = path
         self._timeout = timeout_seconds
@@ -49,13 +52,15 @@ class CredentialLock:
         """Take the lock.
 
         Raises:
-            CredentialLockError: Another engine kept it past the timeout, or the file
+            CredentialLockError: Another holder kept it past the timeout, or the file
                 cannot be locked.
         """
-        self._thread.acquire()
+        deadline = time.monotonic() + self._timeout
+        if not self._thread.acquire(timeout=self._timeout):
+            raise CredentialLockError(f"the credential lock was not free in {self._timeout:g}s")
         try:
             if self._depth == 0:
-                self._fd = self._take()
+                self._fd = self._take(deadline)
             self._depth += 1
         except BaseException:
             self._thread.release()
@@ -70,9 +75,16 @@ class CredentialLock:
         finally:
             self._thread.release()
 
-    def _take(self) -> int:
-        """The descriptor of the lock file, locked."""
-        deadline = time.monotonic() + self._timeout
+    def _take(self, deadline: float) -> int:
+        """The descriptor of the lock file the path names, locked by *deadline*."""
+        while True:
+            fd = self._take_open(deadline)
+            if still_linked(fd):
+                return fd
+            os.close(fd)  # removed or replaced while this waited
+
+    def _take_open(self, deadline: float) -> int:
+        """The descriptor of the lock file as opened, locked."""
         try:
             fd = os.open(self._path, os.O_RDWR | os.O_CREAT, 0o600)
         except OSError as exc:
