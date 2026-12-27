@@ -182,6 +182,29 @@ def test_a_token_github_turns_away_is_dropped_for_one_more_read(
     assert seen == sent
 
 
+@pytest.mark.parametrize(
+    ("raw_status", "asks_api"),
+    [pytest.param(503, True, id="raw-is-down"), pytest.param(404, False, id="no-such-file")],
+)
+def test_the_api_serves_a_file_while_the_raw_server_is_down(
+    monkeypatch, local_server, raw_status, asks_api
+):
+    raw, _ = local_server(raw_status)
+    api, asked = local_server(200, b"served")
+    monkeypatch.setattr(producer_contract, "RAW_BASE", raw)
+    monkeypatch.setattr(producer_contract, "API_BASE", api)
+    monkeypatch.setattr(producer_contract, "_ATTEMPTS", 1)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    ref = f"v0.0.0-raw-{raw_status}"
+    if asks_api:
+        assert fetch_at("scalo-rs", ref, _CEL, raw) == b"served"
+    else:
+        with pytest.raises(producer_contract.ContractUnreadableError):
+            fetch_at("scalo-rs", ref, _CEL, raw)
+    assert asked == [None] * asks_api
+
+
 def test_a_file_the_producer_does_not_declare_is_refused():
     with pytest.raises(ValueError, match=r"does not declare 'src/lib\.rs'"):
         producer_file(SCALO_RS, "src/lib.rs")

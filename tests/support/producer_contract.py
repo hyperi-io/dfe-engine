@@ -211,10 +211,21 @@ def _get(url: str, *, accept: str | None = None) -> bytes:
 def fetch_at(repo: str, ref: str, relative: str, base_url: str = RAW_BASE) -> bytes:
     """A producer file as committed at ``ref``.
 
+    GitHub's API is asked when the raw file server is down, as the two fail apart.
+
     Raises:
         ContractUnreadableError: GitHub did not return the file.
     """
-    return _get(f"{base_url}/{OWNER}/{repo}/{ref}/{relative}")
+    try:
+        return _get(f"{base_url}/{OWNER}/{repo}/{ref}/{relative}")
+    except ContractUnreadableError as exc:
+        is_down = exc.status is None or exc.status >= 500
+        if base_url != RAW_BASE or not is_down:
+            raise
+    return _get(
+        f"{API_BASE}/repos/{OWNER}/{repo}/contents/{relative}?ref={ref}",
+        accept="application/vnd.github.raw+json",
+    )
 
 
 def latest_release(producer: Producer, *, api_base: str = API_BASE) -> str:
