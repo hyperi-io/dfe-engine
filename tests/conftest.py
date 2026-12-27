@@ -244,7 +244,7 @@ REAL_INFRA_MARKERS = ("integration", "live")
 
 
 @pytest.fixture(autouse=True)
-def _no_clickhouse_bootstrap_hang(request):
+def _no_clickhouse_bootstrap_hang(request, monkeypatch):
     """Test-session guard 2/2: stop the app lifespan blocking on ClickHouse.
 
     ``create_app()``'s lifespan runs ``bootstrap_clickhouse()``, which opens a
@@ -263,26 +263,20 @@ def _no_clickhouse_bootstrap_hang(request):
     and must exercise the true startup path.
     """
     if any(request.node.get_closest_marker(m) for m in REAL_INFRA_MARKERS):
-        yield
         return
 
     import dfe_engine.clickhouse.bootstrap as _chb
     from dfe_engine.schema.phase import SchemaBootstrapState
 
-    original = _chb.bootstrap_clickhouse
     # lifespan does `from ...bootstrap import bootstrap_clickhouse` at call time,
     # so patching the module attribute is picked up when the app starts up. The
     # stand-in returns the phase's own state shape, unknown, which is what a
     # deployment with the bootstrap switched off reports.
-    _chb.bootstrap_clickhouse = lambda *a, **k: SchemaBootstrapState()  # ty: ignore[invalid-assignment]  # the guard swaps in a stand-in for the session
-    try:
-        yield
-    finally:
-        _chb.bootstrap_clickhouse = original
+    monkeypatch.setattr(_chb, "bootstrap_clickhouse", lambda *a, **k: SchemaBootstrapState())
 
 
 @pytest.fixture(autouse=True)
-def _no_kafka_broker_calls(request):
+def _no_kafka_broker_calls(request, monkeypatch):
     """Test-session guard 3/3: no unit test reaches a real Kafka broker.
 
     A source deploy creates that source's topics, and the default deployment has
@@ -297,7 +291,6 @@ def _no_kafka_broker_calls(request):
     test wanting a specific outcome injects its own ``admin=``.
     """
     if any(request.node.get_closest_marker(m) for m in REAL_INFRA_MARKERS):
-        yield
         return
 
     import dfe_engine.kafka.topics as _kt
@@ -305,16 +298,11 @@ def _no_kafka_broker_calls(request):
     def _refuse(*_args, **_kwargs):
         raise RuntimeError("unit tests do not talk to a Kafka broker (conftest guard)")
 
-    original = _kt.AdminClient
-    _kt.AdminClient = _refuse  # ty: ignore[invalid-assignment]  # the guard swaps in a stand-in for the session
-    try:
-        yield
-    finally:
-        _kt.AdminClient = original
+    monkeypatch.setattr(_kt, "AdminClient", _refuse)
 
 
 @pytest.fixture(autouse=True)
-def _no_ch_rbac_reconcile_against_a_real_clickhouse(request):
+def _no_ch_rbac_reconcile_against_a_real_clickhouse(request, monkeypatch):
     """Test-session guard: no unit test reconciles CH RBAC against a real ClickHouse.
 
     The app reconciles at startup and after every org or group write, against
@@ -329,7 +317,6 @@ def _no_ch_rbac_reconcile_against_a_real_clickhouse(request):
     get.
     """
     if any(request.node.get_closest_marker(m) for m in REAL_INFRA_MARKERS):
-        yield
         return
 
     import dfe_engine.governance.ch as _ch_rbac
@@ -339,17 +326,10 @@ def _no_ch_rbac_reconcile_against_a_real_clickhouse(request):
     def _refuse(*_args, **_kwargs):
         raise RuntimeError("unit tests do not reconcile against a ClickHouse (conftest guard)")
 
-    originals = (_ch_rbac.ch_admin_client, _ch_rbac_bootstrap.ch_admin_client)
     # The view converge asks the server its platform before any DDL, so it stops there too.
-    probe = _view_converge.platform_probe
-    _view_converge.platform_probe = _refuse  # ty: ignore[invalid-assignment]  # the guard swaps in a stand-in for the session
-    _ch_rbac.ch_admin_client = _refuse  # ty: ignore[invalid-assignment]  # the guard swaps in a stand-in for the session
-    _ch_rbac_bootstrap.ch_admin_client = _refuse  # ty: ignore[invalid-assignment]  # the guard swaps in a stand-in for the session
-    try:
-        yield
-    finally:
-        _ch_rbac.ch_admin_client, _ch_rbac_bootstrap.ch_admin_client = originals
-        _view_converge.platform_probe = probe
+    monkeypatch.setattr(_view_converge, "platform_probe", _refuse)
+    monkeypatch.setattr(_ch_rbac, "ch_admin_client", _refuse)
+    monkeypatch.setattr(_ch_rbac_bootstrap, "ch_admin_client", _refuse)
 
 
 @pytest.fixture(autouse=True)
@@ -372,7 +352,7 @@ def _no_saved_objects_cleared_in_a_real_clickhouse(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _no_tenant_fence_against_a_real_clickhouse(request):
+def _no_tenant_fence_against_a_real_clickhouse(request, monkeypatch):
     """Test-session guard: no unit test fences tables on a real ClickHouse client.
 
     ``fence_tables`` takes the client its caller built, so the source deploy route
@@ -382,7 +362,6 @@ def _no_tenant_fence_against_a_real_clickhouse(request):
     refused. A test's own stand-in still runs the fence.
     """
     if any(request.node.get_closest_marker(m) for m in REAL_INFRA_MARKERS):
-        yield
         return
 
     from clickhouse_connect.driver.client import Client
@@ -396,8 +375,5 @@ def _no_tenant_fence_against_a_real_clickhouse(request):
             raise RuntimeError("unit tests do not fence tables on a ClickHouse (conftest guard)")
         return real_fence(admin_client, **kwargs)
 
-    _reconciler.fence_tables = _guarded  # ty: ignore[invalid-assignment]  # the guard swaps in a stand-in for the session
-    try:
-        yield
-    finally:
-        _reconciler.fence_tables = real_fence
+    # Restored by hand, the guard would come back when a test's own patch of this name is undone.
+    monkeypatch.setattr(_reconciler, "fence_tables", _guarded)
