@@ -16,15 +16,19 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import dfe_schemas
 import pytest
 
+import dfe_engine
 from dfe_engine.api.v1.packs import shipped_packs_directory
 from dfe_engine.appmgmt import catalogue
 from dfe_engine.governance.ch.bootstrap import TENANT_ISOLATION_ENV
 from dfe_engine.governance.ch.models import hunt_rule_role, tenant_policy_name
 from dfe_engine.governance.ch.render import render_pinned_user
 from dfe_engine.hunts.hunt_target_check import DETECTION_TABLE
+from dfe_engine.schema.schema_builder_v2 import SchemaBuilderV2
 from dfe_engine.source.deployment import SourceDeploymentStore
+from dfe_engine.source.models import Source, landing_topic
 from dfe_engine.yaml_utils import yaml_dump, yaml_load
 from tests.integration.conftest import _resolve_tier
 from tests.integration.test_governance.conftest import count_as
@@ -35,6 +39,7 @@ pytestmark = pytest.mark.own_clickhouse
 
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "packs"
 PACK = "demo-telco"
+SHIPPED = Path(dfe_engine.__file__).parent / "packs"
 OBJECTS = {
     kind: sorted(path.stem for path in (FIXTURES / PACK / kind).glob("*.yaml"))
     for kind in ("sources", "rules", "hunts")
@@ -327,3 +332,64 @@ def test_a_source_with_its_own_schema_and_transform_builds_its_table(
     for key in path.split("."):
         held = held[key]
     assert held == "oven_log"
+
+
+def test_the_xdr_pack_installs_on_an_empty_deployment(
+    stack: SimpleNamespace, ch_client: Any
+) -> None:
+    """The API alone makes each table, topic and route, and a remove keeps the tables."""
+    shutil.copytree(SHIPPED / "xdr", stack.packs / "xdr")
+    names = ["linux", "macos", "windows"]
+    crud = stack.app.state.gitcrud
+    body = {"orgs": ["acme"]}
+
+    def send(change: str, sent: dict[str, Any]) -> dict[str, Any]:
+        reply = stack.client.post(f"/api/v1/packs/xdr/{change}", json=sent, headers=stack.headers)
+        assert reply.status_code == 200, reply.text
+        return reply.json()
+
+    def head() -> dict[str, str]:
+        return remote_blobs(stack.remote, ("",))
+
+    before = head()
+    planned = send("plan", body)
+    assert head() == before
+    assert not _tables(ch_client, stack.database) & set(names)
+
+    installed = send("install", body)
+
+    assert installed["sources_pending"] == names
+    assert installed["warnings"] == planned["warnings"]
+    order = crud.get("gov_settings", "ingest-order")
+    assert {f"source.{name}" for name in names} <= set(order["_source"])
+
+    def applied() -> set[bool | None]:
+        pack = stack.client.get("/api/v1/packs/xdr", headers=stack.headers).json()
+        return {o["applied"] for o in pack["objects"] if o["kind"] == "sources"}
+
+    _wait(lambda: applied() == {True}, "tables")
+    builder = SchemaBuilderV2(schemas_base_dir=dfe_schemas.schemas_root())
+    for name in names:
+        columns = _names(
+            ch_client,
+            "SELECT name FROM system.columns WHERE database = {db:String} AND table = {t:String}",
+            db=stack.database,
+            t=name,
+        )
+        source = Source.model_validate(crud.get("sources", name))
+        wanted = {(c.name,) for c in builder.load_columns_for_source_version(source)}
+        assert wanted <= columns, f"{name}: {sorted(wanted - columns)}"
+        overlay = f"dfe-transform-elastic-{name}-values"
+        _wait(lambda overlay=overlay: overlay in crud.list("helmvars"), overlay)
+        assert landing_topic(name) in str(crud.get("helmvars", overlay))
+    _settled(stack)
+
+    settled = head()
+    send("update", {})
+    _settled(stack)
+    assert head() == settled
+
+    send("remove", {})
+    _settled(stack)
+    assert not [name for name in names if name in crud.list("sources")]
+    assert set(names) <= _tables(ch_client, stack.database)

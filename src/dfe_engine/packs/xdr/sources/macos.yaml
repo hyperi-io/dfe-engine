@@ -1,0 +1,54 @@
+# Source macos: the POST /sources body that creates it.
+
+source: macos
+display_name: macOS
+description: Endpoint Security events and unified log lines, sent by the Mac or by an endpoint agent.
+# The one place that names the shipper.
+match:
+  any:
+    # hyperi-agent. Over syslog the message id has the name and the tag is absent.
+    - { field: _tags.hyperi.dataset, operator: equals, value: macos.audit }
+    - all:
+        - { field: msgid, operator: equals, value: macos.audit }
+        - { field: _tags.hyperi.dataset, operator: exists, negate: true }
+    - { field: _tags.hyperi.dataset, operator: equals, value: macos.log }
+    - all:
+        - { field: msgid, operator: equals, value: macos.log }
+        - { field: _tags.hyperi.dataset, operator: exists, negate: true }
+    # hyperi-agent over OTLP.
+    - { field: attributes.hyperi_dataset, operator: equals, value: macos.audit }
+    - { field: LogAttributes.hyperi_dataset, operator: equals, value: macos.audit }
+    - { field: attributes.hyperi_dataset, operator: equals, value: macos.log }
+    - { field: LogAttributes.hyperi_dataset, operator: equals, value: macos.log }
+    # edge-integration-macos over syslog: audit events, then the unified log.
+    - all:
+        - { field: appname, operator: equals, value: hyperi-audit }
+        - { field: facility, operator: equals, value: local6 }
+    - all:
+        - { field: appname, operator: equals, value: hyperi-audit }
+        - { field: facility, operator: equals, value: local5 }
+    # The same over HTTPS, which has no header: an event, its stream's own records, then a log line.
+    - all:
+        - { field: Image, operator: starts_with, value: / }
+        - { field: event, operator: exists }
+        - { field: seq, operator: exists }
+        - { field: schema_version, operator: exists }
+    - { field: key, operator: equals, value: hyperi_audit_gap }
+    - { field: key, operator: equals, value: hyperi_audit_restart }
+    - { field: key, operator: equals, value: hyperi_audit_status }
+    - all:
+        - { field: key, operator: equals, value: syslog }
+        - { field: pid, operator: exists }
+        - { field: uid, operator: exists }
+    - { field: key, operator: equals, value: hyperi_syslog_loss }
+schema:
+  meta_schema: meta/elastic/ecs
+  derived_schema: derived/endpoint/macos
+  additional_fields: additional/endpoint/macos
+transform:
+  engine: elastic
+  # Reads both streams.
+  variant: filebeat.macos_audit.default
+views:
+  - standard: sigma
+    taxonomy: macos
