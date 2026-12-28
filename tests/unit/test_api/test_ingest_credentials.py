@@ -46,6 +46,7 @@ from dfe_engine.gitops.repo import (
     GitopsUnavailableError,
 )
 from dfe_engine.governance import PolicyStore
+from dfe_engine.kafka.topics import TopicEnsureResult
 from dfe_engine.kube_health import KubeMetrics, kube_health
 from dfe_engine.orgs import ingest_tokens
 from dfe_engine.orgs import token_listeners as listener_store
@@ -69,7 +70,7 @@ from dfe_engine.orgs.registry import OrgRegistry
 from dfe_engine.orgs.token_listeners import PLAIN_FILE as LISTENERS_FILE
 from dfe_engine.orgs.token_listeners import TokenListenerStore, UnreadableListenersError
 from dfe_engine.secrets import SecretNameHeldError
-from dfe_engine.settings import IngestSettings
+from dfe_engine.settings import IngestSettings, WecSettings
 from dfe_engine.yaml_utils import yaml_load_string
 from tests.support.accounts import session_token
 from tests.support.deploy_remote import seeded_remote
@@ -3192,3 +3193,207 @@ def test_a_closed_list_that_cannot_be_read_stops_the_write(
     assert (resp.status_code, resp.json()["code"]) == (503, "service_unavailable")
     assert client.get(f"{BASE}/agents", headers=admin_headers).status_code == 404
     assert "http" not in app.state.org_registry.token_listeners.get()
+
+
+BETA = "/api/v1/orgs/beta/ingest-credentials"
+WINDOWS_CA = "/etc/dfe-receiver/wec/acme-issuing-ca.pem"
+
+
+def _kerberos(realm: str = "CORP.ACME.EXAMPLE", **fields: str) -> dict:
+    row = {"realm": realm, "account": "svc-dfe-wec", "passwords_secret": "vault:secret/wec:pw"}
+    return {"kerberos": {**row, **fields}, "names": [f"*.{realm.lower()}"]}
+
+
+def _certificate(*names: str) -> dict:
+    return {"ca_files": [WINDOWS_CA], "names": list(names or ["*.acme.example"])}
+
+
+def _windows(client, headers, wec: dict, name="hosts", base=BASE, **body):
+    return client.put(
+        f"{base}/{name}", json={"wec": wec, **body}, headers={**headers, "If-None-Match": "*"}
+    )
+
+
+@pytest.fixture
+def named(app, orgs, monkeypatch) -> None:
+    """A deployment whose operator has named the listeners' server certificate, and whose broker answers."""
+    monkeypatch.setattr(credentials_api, "ensure_wec_bookmarks", lambda *_: TopicEnsureResult())
+    app.state.settings.ingest.wec = WecSettings(cert_file="/wec/tls.crt", key_file="/wec/tls.key")
+
+
+class TestACredentialForWindowsHosts:
+    """It mints no token, binds one org, and every write of one is an operator's."""
+
+    def test_it_reaches_the_receiver_with_a_listener_for_each_method(
+        self, client, app, admin_headers, named, tmp_path
+    ):
+        gc = _wire(app, tmp_path)
+        app.state.settings.deployment.namespace = "acme-prod-dfe"
+
+        certificate = _windows(client, admin_headers, _certificate(), name="certs")
+        created = _windows(client, admin_headers, _kerberos())
+
+        assert (certificate.status_code, created.status_code) == (201, 201), created.text
+        assert created.json()["token"] is None
+        assert created.json()["rotated_at"] is None
+        assert created.json()["listeners"] == []
+        assert _stored_tokens(app, "hosts") == []
+        assert "hosts" not in _bearer(app, "http")
+        config = gc.get("helmvars", RECEIVER_OVERLAY)["config"]
+        one_org = {"orgs": ["acme-prod"], "default_org": "acme-prod"}
+        assert config["ingest_bindings"]["credentials"] == {"certs": one_org, "hosts": one_org}
+        assert config["wec"]["enabled"] is True
+        assert config["wec"]["bookmarks"] == {"deployment": "acme-prod-dfe", "store": "kafka"}
+        kerberos, certs = config["wec"]["listeners"]
+        assert kerberos["bind_address"] == "0.0.0.0:5986"
+        assert kerberos["identities"] == [{"credential": "hosts", **_kerberos()}]
+        assert "signatures" not in kerberos["tls"]["exception"]
+        assert certs["bind_address"] == "0.0.0.0:5987"
+        assert certs["identities"] == [{"credential": "certs", **_certificate()}]
+        assert certs["tls"]["exception"]["signatures"] == "public_pki"
+
+        etag = client.get(f"{BASE}/hosts", headers=admin_headers).headers["ETag"]
+        for name, left in (("hosts", ["0.0.0.0:5987"]), ("certs", [])):
+            tag = etag if name == "hosts" else certificate.headers["ETag"]
+            gone = _delete(client, admin_headers, name=name, etag=tag)
+            assert gone.status_code == 200, gone.text
+            wec = gc.get("helmvars", RECEIVER_OVERLAY)["config"].get("wec") or {}
+            assert [entry["bind_address"] for entry in wec.get("listeners", [])] == left
+        assert "enabled" not in wec
+
+    def test_a_disabled_org_s_row_stays_with_no_binding(
+        self, client, app, admin_headers, named, tmp_path
+    ):
+        gc = _wire(app, tmp_path)
+        _windows(client, admin_headers, _kerberos())
+
+        _disable(client, admin_headers)
+
+        config = gc.get("helmvars", RECEIVER_OVERLAY)["config"]
+        assert config["ingest_bindings"] == {"credentials": {}}
+        assert config["wec"]["listeners"][0]["identities"][0]["credential"] == "hosts"
+
+    def test_an_org_admin_reads_its_own_and_writes_none(
+        self, client, app, admin_headers, acme_admin, named
+    ):
+        created = _windows(client, admin_headers, _kerberos())
+        fresh = {**acme_admin, "If-Match": created.headers["ETag"]}
+        denying = {"wec": {**_kerberos(), "denied": ["old.corp.acme.example"]}}
+
+        refused = [
+            _windows(client, acme_admin, _certificate(), name="certs"),
+            client.put(
+                f"{BASE}/certs?dry_run=true", json={"wec": _certificate()}, headers=acme_admin
+            ),
+            client.put(f"{BASE}/hosts", json=denying, headers=fresh),
+            client.put(f"{BASE}/hosts", json={}, headers=fresh),
+            _delete(client, acme_admin, name="hosts", etag=created.headers["ETag"]),
+        ]
+
+        assert [(r.status_code, r.json()["code"]) for r in refused] == [(403, "forbidden")] * 5
+        own = client.get(f"{BASE}/hosts", headers=acme_admin)
+        assert (own.status_code, own.json()["wec"]["denied"]) == (200, [])
+        assert app.state.org_registry.ingest_credentials.get("certs") is None
+
+    def test_no_row_is_taken_until_the_server_certificate_is_named(
+        self, client, app, admin_headers, orgs
+    ):
+        refused = _windows(client, admin_headers, _kerberos())
+
+        assert refused.status_code == 409
+        assert refused.json()["code"] == "wec_certificate_unset"
+        assert "DFE_ENGINE_INGEST_WEC_CERT_FILE" in refused.json()["detail"]
+        assert app.state.org_registry.ingest_credentials.get("hosts") is None
+
+    @pytest.mark.parametrize(
+        ("held", "wanted", "field"),
+        [
+            (_kerberos(), _kerberos("corp.acme.example"), "wec.kerberos.account"),
+            (_certificate(), _certificate("srv1.acme.example"), "wec.names"),
+        ],
+    )
+    def test_hosts_another_org_s_row_takes_are_refused_and_the_operator_told_whose(
+        self, client, admin_headers, acme_admin, named, held, wanted, field
+    ):
+        assert _windows(client, admin_headers, held, "their-row", BETA).status_code == 201
+
+        refused = _windows(client, admin_headers, wanted)
+
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["code"] == "wec_hosts_taken"
+        assert refused.json()["errors"][0]["field"] == field
+        assert "'their-row' in org 'beta'" in refused.json()["detail"]
+        assert "their-row" not in _windows(client, acme_admin, wanted).text
+
+    @pytest.mark.parametrize(
+        ("wec", "body", "field"),
+        [
+            (_kerberos(), {"orgs": ["acme", "beta"]}, "orgs"),
+            (_kerberos(), {"listeners": ["http"]}, "listeners"),
+            (_kerberos(passwords_secret="hunter2-Tr0ub4dor"), {}, "passwords_secret"),
+            ({**_kerberos(), "ca_files": [WINDOWS_CA]}, {}, "wec"),
+            (_kerberos(account="svc\x07wec"), {}, "account"),
+            ({**_certificate(), "ca_files": [f"/etc/../{WINDOWS_CA}"]}, {}, "ca_files"),
+        ],
+    )
+    def test_a_row_the_receiver_would_not_load_is_422_and_repeats_no_password(
+        self, client, app, admin_headers, named, wec, body, field
+    ):
+        refused = _windows(client, admin_headers, wec, **body)
+
+        assert refused.status_code == 422, refused.text
+        assert field in [part for e in refused.json()["errors"] for part in e["field"].split(".")]
+        assert "hunter2" not in refused.text
+        assert app.state.org_registry.ingest_credentials.get("hosts") is None
+
+    def test_an_edit_keeps_it_and_neither_a_rotate_nor_a_token_is_possible(
+        self, client, admin_headers, named
+    ):
+        created = _windows(client, admin_headers, _kerberos())
+        fresh = {**admin_headers, "If-Match": created.headers["ETag"]}
+        denying = {**_kerberos(), "denied": ["old.corp.acme.example"]}
+
+        to_token = client.put(f"{BASE}/hosts", json={}, headers=fresh)
+        rotated = client.post(f"{BASE}/hosts/rotate", headers=admin_headers)
+        edited = client.put(f"{BASE}/hosts", json={"wec": denying}, headers=fresh)
+
+        assert to_token.status_code == 409
+        assert (rotated.status_code, rotated.json()["code"]) == (409, "no_token")
+        assert edited.status_code == 200, edited.text
+        assert edited.json()["wec"]["denied"] == ["old.corp.acme.example"]
+
+    def test_a_failed_delete_says_its_hosts_are_still_accepted(
+        self, client, app, admin_headers, named, monkeypatch
+    ):
+        created = _windows(client, admin_headers, _kerberos())
+
+        def gone(*_, **__):
+            raise credentials_api.RecordNotChangedError("the credential store went away")
+
+        monkeypatch.setattr(app.state.org_registry.ingest_credentials, "delete", gone)
+        failed = _delete(client, admin_headers, name="hosts", etag=created.headers["ETag"])
+
+        assert failed.status_code == 503, failed.text
+        assert "still accepted" in failed.json()["detail"]
+        assert "token" not in failed.json()["detail"]
+
+    def test_a_topic_the_broker_refuses_stores_nothing(
+        self, client, app, admin_headers, named, monkeypatch
+    ):
+        refused = TopicEnsureResult(failed=[("dfe_receiver_wec_bookmarks", "no broker")])
+        monkeypatch.setattr(credentials_api, "ensure_wec_bookmarks", lambda *_: refused)
+
+        assert _windows(client, admin_headers, _kerberos()).status_code == 503
+        assert app.state.org_registry.ingest_credentials.get("hosts") is None
+
+        monkeypatch.setattr(credentials_api, "ensure_wec_bookmarks", lambda *_: TopicEnsureResult())
+        created = _windows(client, admin_headers, _kerberos())
+        monkeypatch.setattr(credentials_api, "ensure_wec_bookmarks", lambda *_: refused)
+        denying = {**_kerberos(), "denied": ["old.corp.acme.example"]}
+        edited = client.put(
+            f"{BASE}/hosts",
+            json={"wec": denying},
+            headers={**admin_headers, "If-Match": created.headers["ETag"]},
+        )
+        assert edited.status_code == 503
+        assert app.state.org_registry.ingest_credentials.get("hosts").wec.denied == []

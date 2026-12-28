@@ -7618,7 +7618,7 @@
           "Ingest credentials"
         ],
         "summary": "Apply Ingest Credential",
-        "description": "Create an ingest credential and mint its token, or change what it binds.\n\n``If-None-Match: *`` creates it and answers 201 with the token, once.\n``If-Match: <etag>`` updates its orgs, default org and listeners and keeps its\ntoken, and answers 503, changing nothing, when it drops a listener the closed\nlist cannot record or the token cannot be taken off. Once the edit is stored it\nanswers 200, and ``apps_sync_error`` says so where the bearer secrets were not\nrewritten. A credential id is unique across every org, so creating one another org\nholds answers 409 ``credential_id_taken``, as does the engine's own\n``dfe-engine-synthetic-data``. Below system scope, listing a listener that needs no\ntoken yet answers 409 ``listener_open``. A binding the receiver could not\nhold answers 422 ``invalid_binding`` with a field error for each problem. A write\nanother one got to first answers 412 where its precondition no longer holds, else\n409 ``conflict``, and changes nothing.",
+        "description": "Create an ingest credential and mint its token, or change what it binds.\n\n``If-None-Match: *`` creates it and answers 201 with the token, once.\n``If-Match: <etag>`` updates its orgs, default org and listeners and keeps its\ntoken, and answers 503, changing nothing, when it drops a listener the closed\nlist cannot record or the token cannot be taken off. Once the edit is stored it\nanswers 200, and ``apps_sync_error`` says so where the bearer secrets were not\nrewritten. A credential id is unique across every org, so creating one another org\nholds answers 409 ``credential_id_taken``, as does the engine's own\n``dfe-engine-synthetic-data``. Below system scope, listing a listener that needs no\ntoken yet answers 409 ``listener_open``. A binding the receiver could not\nhold answers 422 ``invalid_binding`` with a field error for each problem. A write\nanother one got to first answers 412 where its precondition no longer holds, else\n409 ``conflict``, and changes nothing.\n\nOne with ``wec`` signs Windows hosts in and mints no token. Writing one needs\n``org:ingest_credentials:write`` at system scope. Until the deployer names a server\ncertificate it answers 409 ``wec_certificate_unset``. Hosts the receiver could not tell\nfrom another credential's answer 409 ``wec_hosts_taken``, naming that credential. A\nbookmark topic the broker does not hold answers 503 and stores nothing.",
         "operationId": "orgs.ingest-credentials.apply",
         "parameters": [
           {
@@ -7789,7 +7789,7 @@
           "Ingest credentials"
         ],
         "summary": "Delete Ingest Credential",
-        "description": "Delete an ingest credential. Its token stops working once the receiver rereads its secret.\n\nIts listeners stay closed. ``closed_listeners`` names those no credential lists now,\nand ``dry_run`` answers it without deleting. When the closed list cannot record them\nthe delete answers 503 and the token stays live. The token is revoked before the\ncredential goes, so any other 503 leaves the credential there to delete again. One\nanother write got to first answers 412 where its ``If-Match`` no longer holds, else\n409 ``conflict``, and changes nothing. One changed after its token is off is kept and\nanswers 409, and a rotate gives it a new token. One removed by then answers 404.",
+        "description": "Delete an ingest credential. Its token stops working once the receiver rereads its secret.\n\nIts listeners stay closed. ``closed_listeners`` names those no credential lists now,\nand ``dry_run`` answers it without deleting. When the closed list cannot record them\nthe delete answers 503 and the token stays live. The token is revoked before the\ncredential goes, so any other 503 leaves the credential there to delete again. One\nanother write got to first answers 412 where its ``If-Match`` no longer holds, else\n409 ``conflict``, and changes nothing. One changed after its token is off is kept and\nanswers 409, and a rotate gives it a new token. One removed by then answers 404.\n\nOne with ``wec`` needs ``org:ingest_credentials:write`` at system scope. Deleting the last\nthat signs hosts in by one method closes that method's port on dfe-receiver.",
         "operationId": "orgs.ingest-credentials.delete",
         "parameters": [
           {
@@ -7952,7 +7952,7 @@
           "Ingest credentials"
         ],
         "summary": "Rotate Ingest Credential",
-        "description": "Mint a new token for an ingest credential. The old one stops working and the binding stays.\n\nThe new token comes back in this response and never again. ``If-Match`` is\nhonoured when sent. A rotate the secrets backend refuses before the record holds the\nnew token answers 503 and leaves the old token working. One another write got to\nfirst answers 412 where its ``If-Match`` no longer holds, else 409 ``conflict``, and\nchanges nothing. Once the record holds the new token the rotate answers 200 with it,\nand ``apps_sync_error`` says so where the bearer secrets were not rewritten.",
+        "description": "Mint a new token for an ingest credential. The old one stops working and the binding stays.\n\nThe new token comes back in this response and never again. ``If-Match`` is\nhonoured when sent. A rotate the secrets backend refuses before the record holds the\nnew token answers 503 and leaves the old token working. One another write got to\nfirst answers 412 where its ``If-Match`` no longer holds, else 409 ``conflict``, and\nchanges nothing. Once the record holds the new token the rotate answers 200 with it,\nand ``apps_sync_error`` says so where the bearer secrets were not rewritten. One that\nsigns Windows hosts in has no token to rotate and answers 409 ``no_token``.",
         "operationId": "orgs.ingest-credentials.rotate",
         "parameters": [
           {
@@ -48267,12 +48267,30 @@
           "created_at": {
             "type": "string",
             "title": "Created At",
-            "description": "When its first token was minted (ISO 8601)"
+            "description": "When it was created (ISO 8601)"
           },
           "rotated_at": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Rotated At",
-            "description": "When its current token was minted (ISO 8601)"
+            "description": "When its current token was minted (ISO 8601), null on one with wec"
+          },
+          "wec": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WecIdentity"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The Windows hosts it signs in. One with these has no token"
           }
         },
         "type": "object",
@@ -48332,6 +48350,17 @@
             "minItems": 1,
             "title": "Listeners",
             "description": "The receiver listeners that accept its token. Unset is every one"
+          },
+          "wec": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WecIdentity"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The Windows hosts it signs in, in place of a token. Such a credential binds the owning org alone and takes no listeners"
           }
         },
         "additionalProperties": false,
@@ -48382,12 +48411,30 @@
           "created_at": {
             "type": "string",
             "title": "Created At",
-            "description": "When its first token was minted (ISO 8601)"
+            "description": "When it was created (ISO 8601)"
           },
           "rotated_at": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Rotated At",
-            "description": "When its current token was minted (ISO 8601)"
+            "description": "When its current token was minted (ISO 8601), null on one with wec"
+          },
+          "wec": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WecIdentity"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The Windows hosts it signs in. One with these has no token"
           },
           "token": {
             "anyOf": [
@@ -66037,6 +66084,106 @@
         ],
         "title": "VrlRequest",
         "description": "Body for AI VRL drafted from raw log samples."
+      },
+      "WecIdentity": {
+        "properties": {
+          "kerberos": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WecKerberosRow"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Sign hosts in with Kerberos. Set this or ca_files"
+          },
+          "ca_files": {
+            "items": {
+              "type": "string",
+              "maxLength": 1024
+            },
+            "type": "array",
+            "maxItems": 1000,
+            "title": "Ca Files",
+            "description": "Sign hosts in with a certificate from one of these CAs: absolute paths of PEM files in dfe-receiver's container"
+          },
+          "names": {
+            "items": {
+              "type": "string",
+              "maxLength": 253
+            },
+            "type": "array",
+            "maxItems": 1000,
+            "minItems": 1,
+            "title": "Names",
+            "description": "The hosts it takes, by full name in lower case with one `*` at most. `*.corp.acme.example` is every host in that domain"
+          },
+          "denied": {
+            "items": {
+              "type": "string",
+              "maxLength": 253
+            },
+            "type": "array",
+            "maxItems": 1000,
+            "title": "Denied",
+            "description": "The hosts it refuses all the same, by name or by the SHA-256 of a certificate in hex"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "names"
+        ],
+        "title": "WecIdentity",
+        "description": "The Windows hosts a credential signs in: one domain's, or those one site's CAs sign for."
+      },
+      "WecKerberosRow": {
+        "properties": {
+          "realm": {
+            "type": "string",
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Realm",
+            "description": "The domain's DNS name, such as `CORP.ACME.EXAMPLE`"
+          },
+          "account": {
+            "type": "string",
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Account",
+            "description": "The service account's name, as Active Directory spells it"
+          },
+          "passwords_secret": {
+            "type": "string",
+            "maxLength": 1024,
+            "title": "Passwords Secret",
+            "description": "Where dfe-receiver reads the account's passwords, such as `vault:secret/wec:passwords`. A reference, never the password. The secret holds one password a line, the current one first"
+          },
+          "salt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 512,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Salt",
+            "description": "The account's salt, only where it isn't the realm in upper case followed by the account"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "realm",
+          "account",
+          "passwords_secret"
+        ],
+        "title": "WecKerberosRow",
+        "description": "The service account of one Active Directory domain."
       },
       "YourOrganisation": {
         "properties": {

@@ -1282,6 +1282,10 @@ class TestRouting:
             "otlp_auth": "config.otlp.auth",
             "splunk_hec_auth": "config.splunk_hec.auth",
             "prometheus_rw_auth": "config.prometheus_rw.auth",
+            "wec_enabled": "config.wec.enabled",
+            "wec_listeners": "config.wec.listeners",
+            "wec_store": "config.wec.bookmarks.store",
+            "wec_deployment": "config.wec.bookmarks.deployment",
         }
 
     def test_sync_writes_the_block_and_commits(self, client, app, admin_headers, tmp_path):

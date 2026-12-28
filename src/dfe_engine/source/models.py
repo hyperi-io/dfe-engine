@@ -1133,6 +1133,12 @@ def manifest_replication_factor() -> int:
     return int(_topic_policy().defaults["landing"]["replication_factor"])
 
 
+def manifest_state_topic(name: str, *, brokers: int) -> tuple[int, int, dict[str, str]]:
+    """The partitions, replication factor and configs the manifest declares for state topic *name*."""
+    declared = _topic_policy().spec("state", name, broker_count=brokers)
+    return declared.partitions, declared.replication_factor, dict(declared.config)
+
+
 def manifest_topic_shape(name: str, *, tiered_storage: bool) -> tuple[int, dict[str, str]] | None:
     """The partitions and configs the manifest declares for topic *name*, or None for any other."""
     for declared in _topic_policy().bootstrap_specs(kafka_tiered_storage=tiered_storage):

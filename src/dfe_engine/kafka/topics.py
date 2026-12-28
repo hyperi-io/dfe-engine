@@ -50,6 +50,7 @@ judged on every group that reads it, so that read is here as well, beside the
 consumer-group describe that says whether its transform still runs.
 """
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
@@ -63,19 +64,23 @@ from confluent_kafka.admin import (
     NewTopic,
     OffsetSpec,
 )
+from dfe_schemas.loader import SchemaError
 from scalo.kafka.config import merge_config
 from scalo.kafka.openssl_floor import build_client
 from scalo.logger import logger
 
 from dfe_engine.kafka.client_config import kafka_client_config
+from dfe_engine.orgs.wec import WEC_BOOKMARK_TOPIC, wec_rows, wec_store
 from dfe_engine.source.models import (
     manifest_max_message_bytes,
     manifest_replication_factor,
+    manifest_state_topic,
     manifest_topic_shape,
     transformed_topic,
 )
 
 if TYPE_CHECKING:
+    from dfe_engine.orgs.ingest_credentials import IngestCredential
     from dfe_engine.settings import DFESettings
     from dfe_engine.source.models import Source
 
@@ -143,15 +148,6 @@ class TopicSpec:
     # the broker default alone", which is what every topic created before these
     # dials existed already carries.
     config: dict[str, str] = field(default_factory=dict)
-
-    def to_dict(self) -> dict[str, Any]:
-        """The topic spec as a plain dict."""
-        return {
-            "name": self.name,
-            "partitions": self.partitions,
-            "replication_factor": self.replication_factor,
-            "config": dict(self.config),
-        }
 
 
 @dataclass
@@ -629,6 +625,45 @@ def deployment_topic_specs(
             )
         shaped.append(spec)
     return shaped
+
+
+def ensure_wec_bookmarks(
+    credentials: Iterable[IngestCredential],
+    settings: DFESettings,
+    *,
+    admin: TopicAdmin | None = None,
+) -> TopicEnsureResult:
+    """Create the topic dfe-receiver keeps Windows hosts' positions in, once one may sign in.
+
+    Nothing deletes it. A host whose position is gone sends its whole log again, so a broker
+    count that can't be read is a failure here, never one replica.
+    """
+    store = wec_store(settings.ingest.wec, bus=settings.transport.bus_present)
+    if store != "kafka" or not wec_rows(credentials):
+        return TopicEnsureResult()
+    if not topics_managed(settings):
+        logger.warning(
+            "the engine manages no topics here, so create the Windows event bookmark topic by hand",
+            topic=WEC_BOOKMARK_TOPIC,
+            cleanup_policy="compact",
+        )
+        return TopicEnsureResult()
+    configured = settings.kafka.topic_replication_factor
+    brokers = configured or read_broker_count(settings=settings, admin=admin)
+    if brokers is None:
+        reason = "the broker count could not be read, so its replicas can't be chosen"
+        return TopicEnsureResult(failed=[(WEC_BOOKMARK_TOPIC, reason)])
+    try:
+        partitions, factor, config = manifest_state_topic(WEC_BOOKMARK_TOPIC, brokers=brokers)
+    except SchemaError as exc:
+        return TopicEnsureResult(failed=[(WEC_BOOKMARK_TOPIC, f"dfe-schemas: {exc}")])
+    spec = TopicSpec(
+        name=WEC_BOOKMARK_TOPIC,
+        partitions=partitions,
+        replication_factor=configured or factor,
+        config={**config, "max.message.bytes": str(topic_max_message_bytes(settings))},
+    )
+    return ensure_topics([spec], admin=admin, settings=settings)
 
 
 def specs_for_sources(

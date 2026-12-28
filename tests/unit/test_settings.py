@@ -12,6 +12,7 @@ from dfe_engine.settings import (
     AuthSettings,
     DFESettings,
     HuntsSettings,
+    WecSettings,
     load_settings,
     parse_hosted_instances,
     reset_settings,
@@ -1570,6 +1571,27 @@ class TestSourceProviderBindings:
         assert AuthSettings(source_provider_bindings=bindings).source_provider_bindings == bindings
 
 
+class TestWindowsListeners:
+    def test_each_variable_lands_and_unset_keeps_the_default(self, monkeypatch):
+        assert load_settings().ingest.wec == WecSettings()
+        wanted = {
+            "cert_file": "/c.pem",
+            "key_file": "/k.pem",
+            "kerberos_port": 6986,
+            "certificate_port": 6987,
+            "store": "file",
+        }
+        for name, value in wanted.items():
+            monkeypatch.setenv(f"DFE_ENGINE_INGEST_WEC_{name.upper()}", str(value))
+        reset_settings()
+
+        assert load_settings().ingest.wec.model_dump() == wanted
+
+    def test_one_port_for_both_methods_is_refused(self):
+        with pytest.raises(ValidationError, match="the same port"):
+            WecSettings(certificate_port=5986)
+
+
 class TestFeatureFlags:
     """DFE_ENGINE_FEATURE_FLAGS is a JSON object of boolean flags."""
 
@@ -1639,7 +1661,6 @@ class TestEverySettingIsRead:
         ("DFESettings", "tls_exceptions"),
         # TlsExceptionSettings.to_scalo, inside settings.py, reads each axis.
         ("TlsExceptionSettings", "ciphers"),
-        ("TlsExceptionSettings", "signatures"),
     }
 
     # Names a ClickHouse SERVER setting also carries, where SQL naming the

@@ -16,7 +16,7 @@ is [source-flow.md](source-flow.md). The fields are
 
 ## The receiver
 
-The engine emits four receiver blocks, plus an `auth` block per bearer listener, each the exact serde the receiver deserialises (`src/config/mod.rs`, and scalo-rs `rules::RuleSetConfig` for `rules`):
+The engine emits four receiver blocks, plus an `auth` block per bearer listener and the `wec` ones where a credential signs [Windows hosts](windows-hosts.md) in, each the exact serde the receiver deserialises (`src/config/mod.rs`, and scalo-rs `rules::RuleSetConfig` for `rules`):
 
 1. Iterate ACTIVE sources -- dormant and disabled are excluded
 2. Each source's `match` or `when` becomes one block of `rules` rows, and each bound compatibility profile one block per field it sets. Blocks run in the deployment's rule order, first match per field wins
@@ -107,7 +107,7 @@ A compatibility profile is versioned data in the dfe-schemas wheel, copied into 
 
 ## Ingest credentials and bearer listeners
 
-`ingest_bindings` holds each ingest credential's orgs as the tenant ids they own, and its default as its default org's first tenant id. Every record's `_org_id` is held to the binding of the credential that sent it, and a credential with no entry may land records under `default_org_id` alone. A credential naming an org that is no longer registered is left out for that reason.
+`ingest_bindings` holds each ingest credential's orgs as the tenant ids they own, and its default as its default org's first tenant id. Every record's `_org_id` is held to the binding of the credential that sent it, and a bearer credential with no entry may land records under `default_org_id` alone. One with `wec` and no entry lands none. A credential naming an org that is no longer registered is left out for that reason.
 
 Each bearer listener runs `mode: none` until it is closed, and every record it takes then lands under `default_org_id`. An operator closes it with `POST /api/v1/ingest/listeners/<listener>/close`, or by adding an ingest credential that lists it, and an org's admin adds one only once it is closed. From then it runs `mode: bearer`, reading the `<id>:<token>` lines the engine writes to `ingest/bearer-tokens/<listener>`. It stays that way after the last credential goes, until an operator calls `POST /api/v1/ingest/listeners/<listener>/open`. A request then gets 401 unless it presents the engine's own synthetic-data token on `http`. A write that would take a credential off a listener answers 503 while the closed list can't be stored in the deploy repo. The engine's own `dfe-engine-synthetic-data` closes no listener (see `docs/control-plane/synthetic-data.md`), and the closed ones are listed in the deploy repo's `governance/settings/ingest_listeners.yaml`.
 

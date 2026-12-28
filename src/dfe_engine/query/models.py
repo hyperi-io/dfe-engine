@@ -155,10 +155,6 @@ class ExplainPlan(BaseModel):
         description="Original EXPLAIN output from datasource",
     )
 
-    def to_dict(self) -> dict[str, Any]:
-        """Serialise to dict for JSON responses."""
-        return self.model_dump(mode="json")
-
 
 # =============================================================================
 # Auth Context Models

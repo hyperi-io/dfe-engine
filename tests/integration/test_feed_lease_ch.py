@@ -14,7 +14,9 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
+import clickhouse_connect
 import pytest
 
 from dfe_engine.feeds.lease import clickhouse_lease
@@ -35,6 +37,13 @@ def lease_database(ch_client, clickhouse_test_database) -> str:
     for statement in render_one(LOCK_ID, data_database=clickhouse_test_database).statements:
         ch_client.command(statement)
     return clickhouse_test_database
+
+
+@pytest.fixture
+def ch_client(ch_params):
+    """A client with no session, as the engine's is: the renewal queries beside its holder."""
+    params: dict[str, Any] = {**ch_params, "autogenerate_session_id": False}
+    return clickhouse_connect.get_client(**params)
 
 
 def _lease(client, database: str, name: str, seconds: int):
