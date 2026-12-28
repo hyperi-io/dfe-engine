@@ -59,6 +59,7 @@ from sigma.types import (
 )
 
 from dfe_engine.fieldmap.models import LogSources, Renames, Values
+from dfe_engine.sigma.condition import is_empty_value
 from dfe_engine.source.models import LogSource
 
 ANY_PRODUCT = "*"
@@ -121,10 +122,12 @@ class _StandardValues(DetectionItemTransformation):
     refused: Mapping[str, Sequence[str]]
     standard: str
     as_written: Container[str]
+    holds: Container[str]
 
     def apply_detection_item(self, detection_item: SigmaDetectionItem) -> None:
         field = detection_item.field
-        if field is None:
+        # A field the source holds in a place of its own keeps the values a rule writes.
+        if field is None or field in self.holds:
             return
         if lost := self.refused.get(field):
             self._refuse(field, lost, detection_item.value)
@@ -150,7 +153,7 @@ class _StandardValues(DetectionItemTransformation):
 
     def _said(self, field: str, held: Mapping[str, str], value: SigmaType) -> SigmaType:
         match value:
-            case SigmaNull() | SigmaExists():
+            case _ if _tests_absence(value) or isinstance(value, SigmaExists):
                 return value
             case SigmaBool():
                 written = str(value.boolean)
@@ -208,14 +211,20 @@ def _spare_own(item: ProcessingItem) -> None:
 
 
 def _tests_absence(value: SigmaType) -> bool:
-    return isinstance(value, SigmaNull) or (isinstance(value, SigmaExists) and not value.exists)
+    """Return whether a field the event lacks passes a test for *value*."""
+    if isinstance(value, SigmaExists):
+        return not value.exists
+    if isinstance(value, SigmaExpansion):
+        return all(map(_tests_absence, value.values))
+    return isinstance(value, SigmaNull) or is_empty_value(value)
 
 
 def _rename_under_names(item: ProcessingItem) -> None:
     """Join a test for absence, or a negated test, with AND where a field has several names.
 
-    pySigma joins the names with OR. A field is absent only where every name is, and
-    ``|neq`` holds only where no name has the value.
+    pySigma joins the names with OR. A field is absent, or empty, only where every name
+    is, and ``|neq`` holds only where no name has the value. ``|neq: ''`` is the
+    exception, which holds where any name has a value.
     """
     rename = item.transformation
     if not isinstance(rename, FieldMappingTransformationBase):
@@ -307,6 +316,7 @@ def renaming_for(
     own: Iterable[str] = (),
     fields: Container[str] | None = None,
     as_written: Container[str] = (),
+    holds: Container[str] = (),
 ) -> ProcessingPipeline:
     """Return the renaming of one product's rules to a standard.
 
@@ -319,6 +329,8 @@ def renaming_for(
             those of them it has, or under them all where it has none. None tests them all.
         as_written: The Sigma fields the source holds as a rule writes them, whose values
             aren't rewritten.
+        holds: The Sigma fields the source holds in a place of its own, whose values are
+            neither refused nor rewritten.
 
     Returns:
         A new pipeline, because applying one leaves its state behind.
@@ -337,7 +349,7 @@ def renaming_for(
     first = len(whole.items)
     for step in steps:
         if isinstance(step, Values):
-            said = _StandardValues(step.values, step.refused, standard, as_written)
+            said = _StandardValues(step.values, step.refused, standard, as_written, holds)
             whole += _scoped(step, listed, [said])
     for step in steps:
         if isinstance(step, Renames):

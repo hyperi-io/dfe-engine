@@ -241,6 +241,7 @@ Propagation runs through the API only. There is no console flow for it.
 
 pySigma parses the rule, and `condition.py` takes each test while its value is still typed. `plain_sql.py` writes the ClickHouse condition. Each test is true or false on every event, never NULL.
 
+- A test for an empty value (`field: ''`) also matches an event without the field, because ingest may drop an empty value. Where the source has no such field at all, the test matches nothing. Under `not` it matches only an event that holds a value.
 - Text matches whatever its case, as Sigma says, unless the rule uses `|cased`. `|re` keeps the pattern's own case rules.
 - A column of any type is compared as text, so `EventID: 4688` finds a number or a string. `|gt` and `|lt` read the text as a number, and one that isn't a number matches nothing.
 - A list column passes a test when any one of its values does.

@@ -383,6 +383,10 @@ HELD = {"in_the_list", "in_the_record"}
         ({"a0|exists": True}, "not selection", {"in_neither"}),
         ({"a0": [None, "chmod"]}, "selection", HELD | {"in_neither"}),
         ({"a0|neq": "chmod"}, "selection", {"in_neither"}),
+        ({"a0": ""}, "selection", {"in_neither"}),
+        ({"a0": ""}, "not selection", HELD),
+        ({"a0|neq": ""}, "selection", HELD),
+        ({"a0": ["", "chmod"]}, "selection", HELD | {"in_neither"}),
     ],
 )
 def test_an_argument_is_absent_only_where_neither_place_has_it(
@@ -425,9 +429,11 @@ def test_an_argument_is_absent_only_where_neither_place_has_it(
 @pytest.mark.parametrize(
     ("test", "found"),
     [
-        ({"parent|exists": True}, {"object", "text", "list"}),
+        ({"parent|exists": True}, {"object", "text", "list", "blank"}),
         ({"parent|exists": False}, {"absent", "no_event"}),
         ({"parent": None}, {"absent", "no_event"}),
+        ({"parent": ""}, {"absent", "no_event", "blank"}),
+        ({"parent|neq": ""}, {"object", "text", "list"}),
     ],
 )
 def test_an_object_in_the_event_counts_as_there(ch_client, dfe_db, test, found, batched):
@@ -435,6 +441,7 @@ def test_an_object_in_the_event_counts_as_there(ch_client, dfe_db, test, found, 
         "object": {"parent": {"pid": 1}},
         "text": {"parent": "init"},
         "list": {"parent": ["a"]},
+        "blank": {"parent": ""},
         "absent": {"child": 1},
     }
     ch_client.insert(f"{dfe_db}.main", [["no_event"]], column_names=["_org_id"])

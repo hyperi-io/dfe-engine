@@ -16,6 +16,9 @@ that has the name is read:
 4. the same path inside ``_json``
 
 Only a table without ``_json`` can say that a field is missing.
+
+A standard refuses a value its events lose. A field the source maps itself is still tested
+for one, unless its column is where the standard's field map puts the field.
 """
 
 from collections.abc import Mapping, Sequence
@@ -127,6 +130,7 @@ class RuleFields:
             own=self._moved(logsource),
             fields=self,
             as_written=as_written,
+            holds=self._holds(logsource),
         )
 
     def log_source(self, logsource: SigmaLogSource) -> tuple[Node, set[str]]:
@@ -171,6 +175,16 @@ class RuleFields:
             for field, target in self._own.items()
             if self._at(target) not in [self._read(name, self._places) for name in names[field]]
         ]
+
+    def _holds(self, logsource: SigmaLogSource) -> set[str]:
+        """Return the fields the source says it has somewhere the standard's map doesn't."""
+        names = self._renamed(logsource)
+        return {
+            field
+            for field, target in self._own.items()
+            if self._at(target)
+            not in [self._at(self._places[name]) for name in names[field] if name in self._places]
+        }
 
     def __contains__(self, name: object) -> bool:
         """Whether the source has the field. No table holds the whole event's text (None)."""

@@ -23,6 +23,7 @@ from dfe_engine.sigma.condition import (
     AllOf,
     AnyOf,
     Constant,
+    Empty,
     Missing,
     Network,
     Node,
@@ -89,10 +90,9 @@ def write_condition(condition: Node, columns: Columns) -> str:
             joint = " AND " if isinstance(condition, AllOf) else " OR "
             return f"({joint.join(write_condition(child, columns) for child in children)})"
         case Missing(name):
-            column = columns[name]
-            if column.missing:
-                return column.missing
-            return f"empty({column.text})" if column.many else f"({column.text} IS NULL)"
+            return _absent(columns[name])
+        case Empty(name):
+            return _empty(columns[name])
         case SameAs():
             return _same(condition, columns)
     column = columns[condition.field]
@@ -100,6 +100,22 @@ def write_condition(condition: Node, columns: Columns) -> str:
         test = _test(condition, _ELEMENT)
         return f"arrayExists({_ELEMENT} -> ifNull({test}, 0), {column.text})"
     return f"ifNull({_test(condition, column.text)}, 0)"
+
+
+def _absent(column: Column) -> str:
+    """Return SQL for whether the event has no such field."""
+    if column.missing:
+        return column.missing
+    return f"empty({column.text})" if column.many else f"({column.text} IS NULL)"
+
+
+def _empty(column: Column) -> str:
+    """Return SQL for whether the field is absent or holds the empty string."""
+    if column.many:
+        blank = f"arrayExists({_ELEMENT} -> ifNull({_ELEMENT} = '', 0), {column.text})"
+    else:
+        blank = f"ifNull({column.text} = '', 0)"
+    return f"({_absent(column)} OR {blank})"
 
 
 def folds_ascii(value: str) -> bool:

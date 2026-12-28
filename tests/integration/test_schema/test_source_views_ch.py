@@ -34,6 +34,7 @@ from dfe_engine.fieldmap.remap_view import (
     build_remap_view_ddl,
 )
 from dfe_engine.governance.ch import reconciler
+from dfe_engine.governance.ch.bootstrap import TENANT_ISOLATION_ENV
 from dfe_engine.governance.ch.models import ChTier, org_user_name, tenant_policy_name
 from dfe_engine.schema.schema_builder_v2 import SchemaBuilderV2
 from dfe_engine.schema.schema_loader import resolve_registry_path
@@ -541,16 +542,20 @@ def test_a_schema_file_moving_on_since_the_deploy_changes_no_view_and_a_new_view
     ch_client.command(f"DROP VIEW `{db}`.`people_ecs`")
     _converge(manager_client, settings, [source], seeded_maps)
 
-    assert fenced == [["people"]]
+    assert fenced == [["people", "people_ecs"]]
 
 
+@pytest.mark.parametrize("made_for", ["a_new_map", "a_lost_view"])
 def test_a_view_whose_fence_failed_is_made_and_fenced_by_the_next_pass(
-    tmp_path, ch_client, manager_client, source_database, seeded_maps, monkeypatch
+    tmp_path, ch_client, manager_client, source_database, seeded_maps, monkeypatch, made_for
 ):
     db = source_database
     source = _deployed_source(manager_client, db, tmp_path, seeded_maps, "people", [{}])
     settings = _settings(tmp_path, db, "ecs")
-    seeded_maps.save_map(FieldMap(standard="ecs", mappings={"person": "user_name"}))
+    if made_for == "a_new_map":
+        seeded_maps.save_map(FieldMap(standard="ecs", mappings={"person": "user_name"}))
+    else:
+        ch_client.command(f"DROP VIEW {db}.people_ecs")
     answers = [reconciler.TenantFenceError("refused"), 1]
 
     def fence(_client, **_kwargs):
@@ -564,6 +569,27 @@ def test_a_view_whose_fence_failed_is_made_and_fenced_by_the_next_pass(
 
     assert [bool(done.errors) for done in passes] == [True, False, False]
     assert [done.rebuilt for done in passes] == [[f"{db}.people_ecs"]] * 2 + [[]]
+
+
+def test_a_refused_fence_leaves_a_view_made_where_orgs_are_not_isolated(
+    tmp_path, ch_client, manager_client, source_database, seeded_maps, monkeypatch
+):
+    db = source_database
+    source = _deployed_source(manager_client, db, tmp_path, seeded_maps, "people", [{}])
+    seeded_maps.save_map(FieldMap(standard="ecs", mappings={"person": "user_name"}))
+
+    def fence(_client, **_kwargs):
+        raise reconciler.TenantFenceError("refused")
+
+    monkeypatch.setattr(reconciler, "fence_tables", fence)
+    monkeypatch.setenv(TENANT_ISOLATION_ENV, "false")
+    settings = _settings(tmp_path, db, "ecs")
+    passes = [_converge(manager_client, settings, [source], seeded_maps) for _ in range(2)]
+
+    assert [(done.errors, done.rebuilt) for done in passes] == [
+        ([], [f"{db}.people_ecs"]),
+        ([], []),
+    ]
 
 
 @pytest.mark.own_clickhouse

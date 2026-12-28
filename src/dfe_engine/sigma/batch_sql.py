@@ -46,6 +46,7 @@ from dfe_engine.sigma.condition import (
     AllOf,
     AnyOf,
     Constant,
+    Empty,
     Missing,
     Node,
     Not,
@@ -342,7 +343,7 @@ class _Fields:
         used: dict[str | None, Column] = {}
         for test in _tests(node):
             used[test.field] = self[test.field]
-            if isinstance(test, Missing) and (sql := self._from[test.field].missing):
+            if isinstance(test, (Missing, Empty)) and (sql := self._from[test.field].missing):
                 alias = self._missing.setdefault(sql, f"__m{len(self._missing)}")
                 used[test.field] = replace(used[test.field], missing=alias)
             if isinstance(test, SameAs):

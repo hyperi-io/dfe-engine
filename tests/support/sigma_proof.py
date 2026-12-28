@@ -10,9 +10,11 @@
 Each way a rule can match gives an event, and each test in it is then broken by itself,
 which gives the near misses. A field tested under ``not`` is also left out and left
 empty. The events need no care to be right: pySigma's matcher decides what every one
-of them should do.
+of them should do. The one difference is ours: a test for an empty value also matches a
+missing field, so the matcher judges a copy of the rule that says so.
 """
 
+import copy
 import functools
 import itertools
 import json
@@ -32,7 +34,7 @@ from hypothesis.errors import HypothesisException
 from sigma.conditions import ConditionAND, ConditionNOT, ConditionOR
 from sigma.matching import Event, EventLogSource, SigmaRuleMatcher
 from sigma.matching.compiler import MatchCompiler
-from sigma.rule import SigmaRule
+from sigma.rule import SigmaDetection, SigmaRule
 from sigma.types import (
     CompareOperators,
     SigmaBool,
@@ -49,6 +51,7 @@ from sigma.types import (
 )
 
 from dfe_engine.clickhouse.quoting import quote_identifier, quote_literal
+from dfe_engine.sigma.condition import is_empty_value
 
 NEUTRAL = "zzz"
 RAW = "_raw"
@@ -253,6 +256,19 @@ def _made(rule: SigmaRule) -> Iterator[tuple[str, dict[str, Any]]]:
                 yield from _variants(event)
 
 
+def _ruled(rule: SigmaRule) -> SigmaRule:
+    """Return a copy of the rule in which an empty value also matches a missing field."""
+    ruled = copy.deepcopy(rule)
+    pending: list[Any] = list(ruled.detection.detections.values())
+    while pending:
+        item = pending.pop()
+        if isinstance(item, SigmaDetection):
+            pending.extend(item.detection_items)
+        elif item.field is not None and any(map(is_empty_value, item.value)):
+            item.value = [*item.value, SigmaNull()]
+    return ruled
+
+
 def cases(rule: SigmaRule) -> list[Case]:
     """Make the rule's events and have pySigma judge each one.
 
@@ -262,7 +278,7 @@ def cases(rule: SigmaRule) -> list[Case]:
     Returns:
         The distinct events, each with its verdict.
     """
-    matcher = SigmaRuleMatcher(rule, _JUDGE)
+    matcher = SigmaRuleMatcher(_ruled(rule), _JUDGE)
     seen: set[str] = set()
     found = []
     for kind, event in _made(rule):

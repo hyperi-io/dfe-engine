@@ -1,6 +1,6 @@
 """Source ClickHouse plan/deploy -- build artifacts, dry-run plans, and deploy execution."""
 
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
@@ -928,6 +928,18 @@ class SourceDeploymentStore:
         doc.live_views = live
         if columns is not None:
             doc.view_columns = list(columns)
+        yaml_dump(doc.model_dump(mode="json"), self._source_file(self.deploys_dir, source.source))
+
+    def mark_views_unfenced(self, source: Source, standards: Iterable[str]) -> None:
+        """Have the next view converge make or drop each view again, under the lease its DDL ran under.
+
+        A source no deploy is recorded for has nothing for a converge to read.
+        """
+        doc = self.load_deploy_document(source.source)
+        if doc is None:
+            return
+        # No view renders as empty SQL, so none is taken for the one on the server.
+        doc.live_views = {**doc.live_views, **dict.fromkeys(standards, "")}
         yaml_dump(doc.model_dump(mode="json"), self._source_file(self.deploys_dir, source.source))
 
     def load_deploy_document(self, source_name: str) -> SourceDeployDocument | None:

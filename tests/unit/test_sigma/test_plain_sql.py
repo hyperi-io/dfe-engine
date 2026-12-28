@@ -31,6 +31,7 @@ SELECTIONS = {
     "wildcards inside": {"Path": "C:\\*\\x?.exe"},
     "anything": {"Path": "*"},
     "empty": {"Path": ""},
+    "not empty": {"Path|neq": ""},
     "one of a list": {"Image|endswith": ["\\a_b.exe", "\\c.exe"]},
     "all of a list": {"Command|contains|all": ["-enc", "-nop"]},
     "case kept": {"Command|cased": "Whoami"},
@@ -133,11 +134,13 @@ def test_a_list_passes_on_any_one_value():
         {"Args": "-e"},
         {"Args": None},
         {"Args|cidr": "10.0.0.0/8"},
+        {"Args": ""},
     ]
     asked = [write_condition(rule_condition(_rule(d)), columns) for d in detections]
     declared = "a Array(Nullable(String))"
-    assert _ask(asked, declared, "['cmd', '-enc', NULL, '10.1.2.3']") == [1, 0, 0, 1]
-    assert _ask(asked, declared, "[]") == [0, 0, 1, 0]
+    assert _ask(asked, declared, "['cmd', '-enc', NULL, '10.1.2.3']") == [1, 0, 0, 1, 0]
+    assert _ask(asked, declared, "['cmd', '']") == [0, 0, 0, 0, 1]
+    assert _ask(asked, declared, "[]") == [0, 0, 1, 0, 1]
 
 
 @pytest.mark.parametrize(
@@ -199,6 +202,13 @@ def test_a_field_the_source_lacks_is_settled(condition, fields, left, missing, w
 def test_a_null_test_on_a_field_the_source_lacks_widens_a_rule(condition, widened):
     bound = bind(rule_condition(_rule({"A": None}, condition)), {"B"})
     assert (bound.missing, bound.widened) == ({"A"}, widened)
+
+
+@pytest.mark.parametrize("condition", ["selection", "not selection"])
+def test_a_field_the_source_lacks_is_not_taken_for_empty(condition):
+    bound = bind(rule_condition(_rule({"A": ""}, condition)), {"B"})
+    assert bound.condition == Constant(condition != "selection")
+    assert bound.missing == {"A"}
 
 
 @pytest.mark.parametrize(

@@ -954,6 +954,10 @@ class TenantFenceError(RuntimeError):
     """ClickHouse refused the tenant policy of a table the fence was asked for."""
 
 
+class TenantSettingRenamedError(TenantFenceError):
+    """The tenant setting was renamed under pinned users, which the message says how to mend."""
+
+
 def fence_tables(
     admin_client: Any,
     *,
@@ -985,7 +989,7 @@ def fence_tables(
     A tree that renames the tenant setting under pinned users runs none of this (:meth:`ChRbacReconciler.refuse_renamed_setting`).
 
     Raises:
-        TenantFenceError: ClickHouse refused a policy of ``tables``, or of any table where that is None or the tenant setting was renamed. Every other statement has run by then.
+        TenantFenceError: ClickHouse refused a policy of ``tables``, or of any table where that is None, or the tenant setting was renamed under pinned users. Every other statement has run by then.
     """
     reconciler = ChRbacReconciler(admin_client, database=database or None)
     resolved = resolve_grant_databases(list(tiers or default_tiers()), reconciler._database)
@@ -1000,9 +1004,8 @@ def fence_tables(
             (org_tables if has_org_id else deny_tables).append(table)
     denied = ReconcileResult()
     if refusal := reconciler.refuse_renamed_setting([*org_tables, *deny_tables], denied, granted):
-        if denied.errors:
-            raise TenantFenceError(refusal)
-        return 0
+        # A deny policy that landed still leaves tenants unable to read the table.
+        raise TenantSettingRenamedError(refusal)
     asked = {*org_tables, *deny_tables}
     if tables is not None:
         asked = {(reconciler._database, name) for name in tables}

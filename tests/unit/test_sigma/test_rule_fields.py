@@ -17,7 +17,7 @@ from sigma.rule import SigmaLogSource
 
 import dfe_engine.sigma
 from dfe_engine.clickhouse.quoting import quote_literal
-from dfe_engine.fieldmap.models import LogSources, Renames
+from dfe_engine.fieldmap.models import LogSources, Renames, Values
 from dfe_engine.fieldmap.registry import FieldMapRegistry, known_standards
 from dfe_engine.sigma.condition import AllOf, AnyOf, Constant, Number, Text, Truth
 from dfe_engine.sigma.log_source import UnboundLogSourceError, log_source_test
@@ -187,6 +187,26 @@ def test_a_value_is_translated_only_where_the_standards_field_is_read(standard, 
     fields = _fields(table, standard, own=own)
     source = {"product": "linux", "category": "network_connection"}
     assert read in _where(fields, {"Initiated": "true"}, **source).condition
+
+
+@pytest.mark.parametrize(
+    ("own", "compared"),
+    [({}, "'normalized'"), ({"F": "canonical"}, "'raw'")],
+    ids=["the_standards_field", "the_sources_own"],
+)
+def test_a_value_is_left_alone_where_the_source_maps_the_field_itself(own, compared):
+    values = Values(values={"F": {"raw": "normalized"}})
+    steps = {"*": [values, Renames(fields={"F": "canonical"})]}
+    fields = RuleFields({"canonical": "String"}, standard="ours", steps=steps, mapped={}, own=own)
+    rule = {
+        "title": "t",
+        "logsource": {"product": "linux"},
+        "detection": {"selection": {"F": "raw"}, "condition": "selection"},
+    }
+
+    where = convert_detection_to_where(rule, fields).where
+
+    assert f"`canonical`) = {compared}" in where
 
 
 def test_a_field_the_source_maps_itself_is_not_refused():
@@ -525,6 +545,16 @@ def test_a_lost_value_is_refused_unless_the_source_holds_the_field_elsewhere(own
             _where(fields, detection, **PROCESS_RULE)
     else:
         assert "`account`" in _where(fields, detection, **PROCESS_RULE).condition
+
+
+def test_a_field_mapped_to_the_column_its_name_would_find_is_not_refused():
+    column = "winlog_event_data_SourceIsIpv6"
+    table = dict.fromkeys((column, "winlog_channel", "event_code"), "String")
+    source = {"product": "windows", "category": "network_connection"}
+    mapped = _fields(table, own={"SourceIsIpv6": column})
+    assert f"`{column}`" in _where(mapped, {"SourceIsIpv6": "false"}, **source).condition
+    with pytest.raises(UnknownValueError, match="SourceIsIpv6"):
+        _where(_fields(table), {"SourceIsIpv6": "false"}, **source)
 
 
 @pytest.mark.parametrize("name", ["tags.sigma:id", "sigma:id"])

@@ -9,6 +9,7 @@ from dfe_engine.fieldmap.registry import FieldMapRegistry
 from dfe_engine.sigma.condition import (
     AllOf,
     AnyOf,
+    Empty,
     Missing,
     Not,
     Number,
@@ -98,6 +99,7 @@ def _value(name: str, value: str) -> Text:
 
 
 NEITHER = AllOf((Missing("x"), Missing("y")))
+BOTH_EMPTY = AllOf((Empty("x"), Empty("y")))
 EITHER_HOLDS = AnyOf((Not(Missing("x")), Not(Missing("y"))))
 EITHER_IS_V = AnyOf((_value("x", "v"), _value("y", "v")))
 
@@ -112,6 +114,10 @@ EITHER_IS_V = AnyOf((_value("x", "v"), _value("y", "v")))
         ({"a0": [None, "v"]}, AnyOf((NEITHER, EITHER_IS_V))),
         ([{"a0": None}, {"c": None}], AnyOf((NEITHER, Missing("c")))),
         ({"a0|neq": "v"}, AllOf((Not(_value("x", "v")), Not(_value("y", "v"))))),
+        ({"a0": ""}, BOTH_EMPTY),
+        ({"a0": ["", "v"]}, AnyOf((BOTH_EMPTY, EITHER_IS_V))),
+        ({"a0|windash": ""}, AllOf((AnyOf((Empty("x"),)), AnyOf((Empty("y"),))))),
+        ({"a0|neq": ""}, AnyOf((Not(Empty("x")), Not(Empty("y"))))),
     ],
 )
 def test_a_field_of_two_names_is_absent_only_where_both_are(detection, tree):
@@ -202,6 +208,8 @@ def test_a_value_the_standard_has_no_word_for_is_refused_by_name(detection):
     [
         (DIRECTION, {"Initiated": None}, Missing("way")),
         (DIRECTION, {"Initiated|exists": True}, Not(Missing("way"))),
+        (DIRECTION, {"Initiated": ""}, Empty("way")),
+        (DIRECTION, {"Initiated|neq": ""}, Not(Empty("way"))),
         (DIRECTION, {"Other": "true"}, Text("Other", ("true",))),
         (
             {"*": [Values(category="other", values={"Initiated": {"true": "egress"}})]},
@@ -209,7 +217,7 @@ def test_a_value_the_standard_has_no_word_for_is_refused_by_name(detection):
             Text("Initiated", ("true",)),
         ),
     ],
-    ids=["null", "exists", "another_field", "another_category"],
+    ids=["null", "exists", "empty", "not_empty", "another_field", "another_category"],
 )
 def test_a_values_step_leaves_the_rest_alone(steps, detection, kept):
     rule = _rule("linux", detection, category="any")
