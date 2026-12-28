@@ -80,7 +80,12 @@ class TestCreate:
         created = client.post(
             URL,
             headers=admin_headers,
-            json=_body([{"name": "timestamp"}, {"name": "host_name", "index": "exact_match"}]),
+            json=_body(
+                [
+                    {"name": "timestamp"},
+                    {"name": "host_name", "index": "exact_match", "cardinality": "low"},
+                ]
+            ),
         )
         assert created.status_code == 201, created.text
         assert created.json()["path"] == f"derived/{DERIVED}"
@@ -90,8 +95,8 @@ class TestCreate:
         body = read.json()
         assert body["base"] == BASE
         assert body["versions"]["1.0.0"]["select"] == [
-            {"name": "timestamp", "index": None},
-            {"name": "host_name", "index": "exact_match"},
+            {"name": "timestamp", "index": None, "cardinality": None},
+            {"name": "host_name", "index": "exact_match", "cardinality": "low"},
         ]
 
     def test_the_catch_all_switches_default_on(self, base_schema, client, admin_headers):
@@ -174,6 +179,17 @@ class TestValidationFailures:
         assert response.status_code == 422
         body = response.json()
         assert body["code"] == "incompatible_index"
+        assert "integer" in body["detail"]
+
+    def test_low_cardinality_on_a_number(self, base_schema, client, admin_headers):
+        response = client.post(
+            URL,
+            headers=admin_headers,
+            json=_body([{"name": "log_offset", "cardinality": "low"}]),
+        )
+        assert response.status_code == 422
+        body = response.json()
+        assert body["code"] == "incompatible_cardinality"
         assert "integer" in body["detail"]
 
     def test_an_unknown_base(self, base_schema, client, admin_headers):

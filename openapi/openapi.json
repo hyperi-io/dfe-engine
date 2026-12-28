@@ -44221,7 +44221,7 @@
               }
             ],
             "title": "Cardinality",
-            "description": "How many distinct values this source puts in the column: low, high or unknown. A shared base can't know. Omitting the key keeps the base column's"
+            "description": "How many distinct values this source puts in the column: low, high or unknown. A shared base can't know. Omitting the key keeps the base column's. A table that exists keeps the type it was created with"
           }
         },
         "additionalProperties": false,
@@ -59779,7 +59779,7 @@
               }
             ],
             "title": "Derived Schema",
-            "description": "Derived-schema registry path (e.g. derived/beats/filebeat_auth). It SELECTS from the meta schema: the table's columns become the names it lists, in its order, after the common header, then any column promoted out of _json since. It is not an override layer -- everything but the column's index resolves from the base -- and it also carries the _json/_raw capture switches for this table"
+            "description": "Derived-schema registry path (e.g. derived/beats/filebeat_auth). It SELECTS from the meta schema: the table's columns become the names it lists, in its order, after the common header, then any column promoted out of _json since. It is not an override layer -- everything but the column's index and cardinality resolves from the base -- and it also carries the _json/_raw capture switches for this table"
           },
           "derived_schema_version": {
             "anyOf": [

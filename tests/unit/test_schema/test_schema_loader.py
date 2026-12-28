@@ -1,5 +1,7 @@
 """Tests for the Schema Loader v2 (schema_loader.py)."""
 
+import contextlib
+
 import pytest
 
 from dfe_engine.schema.schema_loader import (
@@ -376,6 +378,27 @@ class TestApplyDerived:
         path = _derived(tmp_versioned_schema, [{"name": "a", "cardinality": declared}])
         (column,) = SchemaLoader.apply_derived_schema([base], path)
         assert (column.declared_cardinality, column.use_case) == (declared, "dimension")
+
+    @pytest.mark.parametrize("blank", [None, ""])
+    def test_a_blank_cardinality_keeps_the_base_columns(self, tmp_versioned_schema, blank):
+        base = SchemaColumn(name="a", type="string", cardinality="high")
+        path = _derived(tmp_versioned_schema, [{"name": "a", "cardinality": blank}])
+        (column,) = SchemaLoader.apply_derived_schema([base], path)
+        assert column.declared_cardinality == "high"
+
+    @pytest.mark.parametrize(
+        ("base", "taken"),
+        [
+            ({"type": "integer"}, False),
+            ({"type": "string", "ch_override": "Array(String)"}, False),
+            ({"type": "string", "ch_override": "Nullable(FixedString(16))"}, True),
+            ({"type": "uuid"}, True),
+        ],
+    )
+    def test_low_goes_only_where_clickhouse_takes_it(self, tmp_versioned_schema, base, taken):
+        path = _derived(tmp_versioned_schema, [{"name": "a", "cardinality": "low"}])
+        with contextlib.nullcontext() if taken else pytest.raises(SchemaLoadError, match="a UUID"):
+            SchemaLoader.apply_derived_schema([SchemaColumn(name="a", **base)], path)
 
     def test_an_unknown_cardinality_is_refused(self, tmp_versioned_schema):
         path = _derived(tmp_versioned_schema, [{"name": "a", "cardinality": "few"}])

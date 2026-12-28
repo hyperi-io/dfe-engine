@@ -48,13 +48,11 @@ from dfe_engine.source.type_registry import (
     Cardinality,
     TypeRegistry,
     TypeRegistryError,
+    takes_low_cardinality,
 )
 
 DERIVED_PREFIX = "derived"
 """Top-level registry segment every derived schema is filed under."""
-
-LOW_CARDINALITY_PRIMITIVES = ("string", "text", "uuid")
-"""The primitives a default ClickHouse creates LowCardinality over."""
 
 NO_INDEX = "none"
 """The declared value that keeps a column and drops its index."""
@@ -121,7 +119,7 @@ class IncompatibleCardinalityError(DerivedSchemaError):
         self.primitive = primitive
         super().__init__(
             f"column {column!r}: cardinality 'low' is not valid for {primitive!r}. "
-            f"ClickHouse takes LowCardinality over {', '.join(LOW_CARDINALITY_PRIMITIVES)}"
+            "Only a string or a UUID takes it"
         )
 
 
@@ -143,7 +141,8 @@ class DerivedSelectEntry(BaseModel):
         default=None,
         description=(
             "How many distinct values this source puts in the column: low, high or "
-            "unknown. A shared base can't know. Omitting the key keeps the base column's"
+            "unknown. A shared base can't know. Omitting the key keeps the base column's. "
+            "A table that exists keeps the type it was created with"
         ),
     )
 
@@ -285,8 +284,8 @@ def validate_against_base(
             raise UnknownSelectionError(
                 column=entry.name, base=schema.base, base_version=schema.base_version
             )
-        if entry.cardinality == LOW_CARDINALITY and (
-            base_column.ch_override or base_column.type not in LOW_CARDINALITY_PRIMITIVES
+        if entry.cardinality == LOW_CARDINALITY and not takes_low_cardinality(
+            base_column.type, base_column.ch_override
         ):
             raise IncompatibleCardinalityError(
                 column=entry.name, primitive=base_column.ch_override or base_column.type

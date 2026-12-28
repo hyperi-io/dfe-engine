@@ -629,7 +629,7 @@ class SourceSchema(BaseModel):
             "SELECTS from the meta schema: the table's columns become the names it "
             "lists, in its order, after the common header, then any column promoted "
             "out of _json since. It is not an override layer -- everything but the "
-            "column's index resolves from the base -- and it also carries the "
+            "column's index and cardinality resolves from the base -- and it also carries the "
             "_json/_raw capture switches for this table"
         ),
     )

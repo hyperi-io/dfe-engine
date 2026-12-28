@@ -37,8 +37,10 @@ from dfe_engine.source.models import PROMOTED_FIELD_TYPE, SchemaColumn
 from dfe_engine.source.type_registry import (
     CARDINALITIES,
     DEFAULT_CARDINALITY,
+    LOW_CARDINALITY,
     LOWCARDINALITY_ATTRIBUTE,
     current_use_case,
+    takes_low_cardinality,
 )
 from dfe_engine.yaml_utils import yaml_load_scoped
 
@@ -686,7 +688,7 @@ class SchemaLoader:
                     f"A derived schema selects columns and may override 'index' and 'cardinality'; "
                     f"every other field, 'expr' included, resolves from the base."
                 )
-            cardinality = entry.get("cardinality", DEFAULT_CARDINALITY)
+            cardinality = entry.get("cardinality") or DEFAULT_CARDINALITY
             if cardinality not in CARDINALITIES:
                 raise SchemaLoadError(
                     f"Derived schema {path} sets cardinality {cardinality!r} on "
@@ -737,8 +739,15 @@ class SchemaLoader:
             if "index" in entry:
                 index = entry["index"]
                 override["use_case"] = None if index == "none" else current_use_case(index)
-            if "cardinality" in entry:
-                override["cardinality"] = entry["cardinality"]
+            if cardinality := entry.get("cardinality"):
+                if cardinality == LOW_CARDINALITY and not takes_low_cardinality(
+                    base.type, base.ch_override
+                ):
+                    raise SchemaLoadError(
+                        f"Derived schema {path} sets cardinality 'low' on {name!r}, which is "
+                        f"{base.ch_override or base.type!r}. Only a string or a UUID takes it."
+                    )
+                override["cardinality"] = cardinality
                 override["attribute"] = [a for a in base.attribute if a != LOWCARDINALITY_ATTRIBUTE]
             selected.append(base.model_copy(update=override) if override else base)
 
