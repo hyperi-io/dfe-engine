@@ -1,0 +1,20 @@
+# Project:   dfe-engine
+# File:      tests/fixtures/packs/bakery/sources/deliveries.yaml
+# Purpose:   The bakery pack's flour deliveries, which none of its rules read
+# Language:  YAML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+source: deliveries
+display_name: Flour deliveries
+header:
+  type: common-header/timeseries
+  version: 1.0.4
+match:
+  field: kind
+  operator: equals
+  value: delivery
+schema:
+  meta_schema: meta/syslog
+  meta_schema_version: 1.0.0

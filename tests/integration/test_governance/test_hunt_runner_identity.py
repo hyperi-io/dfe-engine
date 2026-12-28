@@ -34,7 +34,7 @@ from common.hunt_files import write_hunt, write_rule
 from dfe_engine.api.v1 import rulesV2
 from dfe_engine.clickhouse.all_sources import ALL_SOURCES, merge_columns, merge_table_ddl
 from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
-from dfe_engine.governance.ch.models import default_service_roles, default_tiers
+from dfe_engine.governance.ch.models import default_service_roles, default_tiers, tenant_policy_name
 from dfe_engine.governance.ch.reconciler import ChRbacReconciler, fence_tables
 from dfe_engine.hunts import hunt_output, rule_compiler, rule_guard, rule_json_paths
 from dfe_engine.hunts.ch_coordinator import ChCoordinator
@@ -374,6 +374,19 @@ def test_a_hunt_writes_to_a_results_table_its_save_fenced(
 
     assert HuntRunner(coord, HuntWorker(client, coord), specs, cap=2).tick(fire + 1) == 1
     assert _orgs(ch_client, f"SELECT _org_id FROM `{db}`.my_results") == [OWN] * 3
+
+
+def test_a_results_table_has_its_policy_before_it_is_made(runner_world, ch_client, rule_checks):
+    db = runner_world.db
+
+    assert rule_checks.fence_targets([(db, "later_results")])
+    ch_client.command(f"CREATE TABLE `{db}`.later_results AS `{db}`.detection")
+
+    held = ch_client.query(
+        "SELECT short_name FROM system.row_policies"
+        f" WHERE database = '{db}' AND table = 'later_results'"
+    ).result_rows
+    assert held == [(tenant_policy_name(db, "later_results"),)]
 
 
 def _plan(service: RuleCreationService, table: str, where: str, tenant_ids) -> list[str]:

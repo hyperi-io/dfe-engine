@@ -35,7 +35,7 @@ from dfe_engine.hunts.alert import AlertDestination, AlertDestinationRegistry
 from dfe_engine.hunts.deploy_repo import DeployRepoStore
 from dfe_engine.hunts.hunt_config_registry import HuntConfigRegistry
 from dfe_engine.hunts.rule_model import Rule
-from dfe_engine.hunts.rule_registry import RuleRegistry, _rule_to_yaml_dict
+from dfe_engine.hunts.rule_registry import RuleRegistry, rule_to_yaml_dict
 from tests.support.accounts import session_token
 from tests.support.held_callers import caller_in_group, define_role
 from tests.support.unreadable_yaml import UNREADABLE
@@ -973,7 +973,7 @@ class TestARepeatedCreateFromSearchUnderReview:
         deploy_repo.put(
             "rules",
             name,
-            _rule_to_yaml_dict(_stored(name)),
+            rule_to_yaml_dict(_stored(name)),
             "by hand",
             branch="dfe/rule/rules-slow-search/1",
         )

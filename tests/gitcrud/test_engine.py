@@ -20,6 +20,7 @@ from dfe_engine.gitcrud import (
     flatten,
 )
 from dfe_engine.gitcrud.commit_policy import CommitPolicyError
+from dfe_engine.gitcrud.engine import UnreadableResourceError
 from dfe_engine.gitops.repo import GitopsPathEscapeError, GitopsRepo
 
 
@@ -140,10 +141,33 @@ def linked(crud, tmp_path):
 def test_a_resource_linked_outside_the_checkout_is_never_read(linked):
     crud, _ = linked
 
-    assert crud.list("helmvars") == ["alias", "real"]
+    assert crud.list("helmvars") == ["alias", "leak", "real"]
     assert crud.get("helmvars", "alias") == {"a": 1}
-    with pytest.raises(ResourceNotFoundError):
+    with pytest.raises(UnreadableResourceError):
         crud.get("helmvars", "leak")
+
+
+@pytest.mark.parametrize("fault", ["a-list", "no-target", "not-readable"])
+def test_a_resource_that_is_there_and_cant_be_read_is_never_missing(crud, monkeypatch, fault):
+    path = crud.repo_path / "values" / "torn.yaml"
+    crud.put("helmvars", "torn", {"a": 1}, actor="x")
+    if fault == "a-list":
+        path.write_text("- a\n", encoding="utf-8")
+    elif fault == "no-target":
+        path.unlink()
+        path.symlink_to("nowhere")
+    else:
+
+        def refused(_path):
+            raise PermissionError("not yours")
+
+        monkeypatch.setattr("dfe_engine.gitcrud.engine.yaml_load_scoped", refused)
+
+    assert crud.list("helmvars") == ["torn"]
+    with pytest.raises(UnreadableResourceError):
+        crud.get("helmvars", "torn")
+    assert crud.delete("helmvars", "torn", actor="x").changed
+    assert crud.list("helmvars") == []
 
 
 @pytest.mark.parametrize(

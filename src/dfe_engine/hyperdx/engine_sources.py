@@ -14,7 +14,7 @@ A deploy made while HyperDX was away wrote no HyperDX source for its table. Each
 """
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -27,13 +27,19 @@ from dfe_engine.clickhouse.all_sources import (
 )
 from dfe_engine.http_errors import describe_http_error
 from dfe_engine.hyperdx.client import RETRY_AFTER_SECONDS
-from dfe_engine.hyperdx.sources import DfeSourcesClient, ensure_dfe_source, ensure_source
+from dfe_engine.hyperdx.sources import (
+    DfeSourcesClient,
+    ensure_dfe_source,
+    ensure_source,
+    remove_source,
+)
 from dfe_engine.schema.plan import object_names
 
 if TYPE_CHECKING:
     from dfe_engine.source.models import Source
 
 __all__ = [
+    "CONSOLE_SOURCES",
     "DLQ_TABLE_ID",
     "DLQ_TIMESTAMP",
     "MAX_RETRY_SECONDS",
@@ -49,6 +55,9 @@ MAX_RETRY_SECONDS = 900.0
 
 # The manifest id of the dead-letter table, whose name the HyperDX source also takes.
 DLQ_TABLE_ID = "data.dlq"
+
+# What every team can read besides the DFE sources: the two dfe-hyperdx seeds, and the engine's own.
+CONSOLE_SOURCES = ("main", "hunts", ALL_SOURCES, "dlq")
 
 # When the entry was dead-lettered, which every entry carries.
 DLQ_TIMESTAMP = "_timestamp"
@@ -121,7 +130,7 @@ def _no_deployed_sources() -> Sequence[DeployedSource]:
 class EngineSourcesRegistration:
     """Register the engine's HyperDX sources and every deployed DFE source, trying again until HyperDX takes every one.
 
-    The wait starts at *first_retry_seconds* and doubles after each failed attempt up to *max_retry_seconds*, so a HyperDX that is down, or refuses a source for good, costs one attempt every few minutes rather than one a minute. *deployed_sources* is a blocking callable returning the DFE sources to send each attempt, read afresh so a source deployed or removed between attempts is judged as it stands.
+    The wait starts at *first_retry_seconds* and doubles after each failed attempt up to *max_retry_seconds*, so a HyperDX that is down, or refuses a source for good, costs one attempt every few minutes rather than one a minute. *deployed_sources* is a blocking callable returning the DFE sources to send each attempt, read afresh so a source deployed or removed between attempts is judged as it stands. *stored_names* is a blocking callable returning the name of every source main stores, readable or not.
     """
 
     def __init__(
@@ -130,6 +139,7 @@ class EngineSourcesRegistration:
         client: DfeSourcesClient,
         database: str,
         deployed_sources: Callable[[], Sequence[DeployedSource]] = _no_deployed_sources,
+        stored_names: Callable[[], Collection[str]] = tuple,
         first_retry_seconds: float = RETRY_AFTER_SECONDS,
         max_retry_seconds: float = MAX_RETRY_SECONDS,
         sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
@@ -139,6 +149,7 @@ class EngineSourcesRegistration:
         self._client = client
         self._database = database
         self._deployed_sources = deployed_sources
+        self._stored_names = stored_names
         self._failing = False
         self._stopped = False
         self._task: asyncio.Task[None] | None = None
@@ -163,7 +174,8 @@ class EngineSourcesRegistration:
         try:
             for register in _REGISTRATIONS:
                 teams.append(await register(client=self._client, database=self._database))
-            for deployed in await asyncio.to_thread(self._deployed_sources):
+            sent = await asyncio.to_thread(self._deployed_sources)
+            for deployed in sent:
                 teams.append(
                     await ensure_dfe_source(
                         self._client,
@@ -172,6 +184,12 @@ class EngineSourcesRegistration:
                         columns=deployed.columns,
                     )
                 )
+            # A source deleted meanwhile had its entry removed before this put it back.
+            left = set(await asyncio.to_thread(self._stored_names))
+            # Main always stores the core sources, so an empty listing is a main not read.
+            for name in sorted({d.source.source for d in sent} - left) if left else ():
+                if not await remove_source(self._client, name=name):
+                    teams.append(None)
         except Exception as exc:  # the retry outlives any one failure
             self._failed(fields=describe_http_error(exc=exc))
             return False

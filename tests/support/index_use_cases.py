@@ -207,6 +207,7 @@ RG_UNSORTED = Column(
 )
 WS_TEXT = Column("ws_text", {"type": "text", "use_case": "word_search"}, *_TEXT)
 SS_TEXT = Column("ss_text", {"type": "text", "use_case": "substring_search"}, *_TEXT)
+CS_TEXT = Column("cs_text", {"type": "text", "use_case": "caseless_search"}, *_TEXT)
 KS_MAP = Column(
     "ks_map",
     {"type": "map", "use_case": "key_search"},
@@ -309,6 +310,7 @@ CASES: tuple[Case, ...] = (
         NEEDLE_ROWS,
     ),
     Case("substring_search_like", SS_TEXT, "ss_text LIKE '%efuse%'", NEEDLE_ROWS),
+    Case("caseless_search_like", CS_TEXT, "lower(cs_text) LIKE '%efuse%'", NEEDLE_ROWS),
     Case("key_search_key", KS_MAP, "mapContainsKey(ks_map, 'needle_key')", NEEDLE_ROWS),
     Case("key_search_value", KS_MAP, "has(mapValues(ks_map), 'needle_val')", NEEDLE_ROWS),
     Case(

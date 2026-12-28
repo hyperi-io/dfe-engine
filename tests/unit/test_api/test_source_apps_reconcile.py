@@ -14,6 +14,7 @@ overlay Argo applies.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import threading
 import time
@@ -31,6 +32,7 @@ from dfe_engine.gitcrud.routing import MergedReview, ReviewRouting
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.governance import PolicyStore
 from dfe_engine.yaml_utils import yaml_load
+from tests.support.deployed_source import mark_deployed
 from tests.unit.test_hyperdx.fake_hyperdx import FakeHyperDX
 
 RECEIVER_OVERLAY = "dfe-receiver-main-values"
@@ -89,7 +91,6 @@ class TestACreateReusesWhatItHasRead:
     ):
         from ruamel.yaml import YAML
 
-        from dfe_engine.api.deps import _registries
         from dfe_engine.schema.schema_builder_v2 import SchemaBuilderV2
 
         meta = Path(app.state.settings.schemas.schemas_dir) / "meta"
@@ -117,7 +118,7 @@ class TestACreateReusesWhatItHasRead:
         for index in range(deployed):
             name = f"held{index}"
             create(name)
-            _registries["source"].set_deployed_version(name, "1.0.0", created_by="test")
+            mark_deployed(client.app.state.settings, name)
             # A deploy ends in this reconcile, which lists its table.
             client.post("/api/v1/sources/reconcile-apps", headers=admin_headers)
 
@@ -329,13 +330,12 @@ class TestFetcherInstancesFollowTheSources:
     def test_a_deployed_fetcher_source_gets_its_instance(
         self, client, app, admin_headers, tmp_path
     ):
-        from dfe_engine.api.deps import _registries
 
         gc = _wire(app, tmp_path)
         client.post("/api/v1/sources", json=_fetcher_body("crates"), headers=admin_headers)
         # The deploy endpoint needs ClickHouse. Marking the version deployed is
         # the part of it the reconcile reads.
-        _registries["source"].set_deployed_version("crates", "1.0.0")
+        mark_deployed(client.app.state.settings, "crates")
 
         resp = client.post("/api/v1/sources/reconcile-apps", headers=admin_headers)
 
@@ -345,11 +345,10 @@ class TestFetcherInstancesFollowTheSources:
         assert doc["config"]["sources"]["crates_io"]["topic"] == "crates"
 
     def test_disabling_removes_a_deployed_instance(self, client, app, admin_headers, tmp_path):
-        from dfe_engine.api.deps import _registries
 
         gc = _wire(app, tmp_path)
         client.post("/api/v1/sources", json=_fetcher_body("crates"), headers=admin_headers)
-        _registries["source"].set_deployed_version("crates", "1.0.0")
+        mark_deployed(client.app.state.settings, "crates")
         assert (
             client.post("/api/v1/sources/reconcile-apps", headers=admin_headers).status_code == 200
         )
@@ -451,7 +450,7 @@ class TestAMergedReviewsOverlaysCommitToMain:
             "test",
             message="test: stale instance",
         )
-        _registries["source"].set_deployed_version("crates", "1.0.0")
+        mark_deployed(client.app.state.settings, "crates")
         app.state.settings.env = "production"
         app.state.settings.gitops.mode = "team"
         forge = _RecordingForge()
@@ -495,20 +494,16 @@ class TestAMergedReviewsOverlaysCommitToMain:
     ):
         # An overlay out of step with main and no merged deploy pending: a home-org
         # recompile in production+team leaves exactly this behind.
-        import asyncio
-
         from dfe_engine.api.v1 import sources as sources_module
 
         gc, forge, _registry = self._held_deploy_merged(client, app, admin_headers, tmp_path)
         before = gc.head_revision()
 
-        outcome = asyncio.run(
-            sources_module._converge_derived_drift(
-                app, Request({"type": "http", "app": app, "headers": []}), _registry
-            )
-        )
+        request = Request({"type": "http", "app": app, "headers": []})
+        outcome = sources_module.MergedDeploysPass()
+        client.portal.call(sources_module._converge_derived_drift, app, request, _registry, outcome)
 
-        assert "dfe-receiver/main: sync routing" in outcome
+        assert "dfe-receiver/main: sync routing" in outcome.drift
         assert forge.heads == []
         assert _rules(gc) == ["crates"]
         commits = _commits_since(gc, before)
@@ -588,13 +583,16 @@ class TestAMergedReviewsOverlaysCommitToMain:
 
 
 class TestAMergedDeleteFinishesTheDelete:
-    """A held delete leaves the deploy records until its review merges, and the converge takes the rest down."""
+    """A held delete leaves the deploy records until its review merges, and the converge drops them.
+
+    Each pass runs on the app's loop, as in the engine. The write turn is a lock of that loop,
+    so a waiter on another one never wakes.
+    """
 
     def _deployed_then_merged_away(self, client, app, admin_headers, tmp_path):
-        """crates deployed with its own topics and the shared one, then gone from main by a merge."""
+        """crates deployed, then gone from main by a merge."""
         from dfe_engine.api.deps import _registries
         from dfe_engine.source.deployment import SchemaDeployResult, SourceDeploymentStore
-        from dfe_engine.source.models import landing_topic, transformed_topic
 
         _wire(app, tmp_path)
         assert (
@@ -609,7 +607,6 @@ class TestAMergedDeleteFinishesTheDelete:
             plans_dir=tmp_path / "plans",
             deploys_dir=tmp_path / "deploys",
         )
-        own = sorted({landing_topic("crates"), transformed_topic("crates")})
         store.save_deploy(
             SchemaDeployResult(
                 source_name="crates",
@@ -617,54 +614,53 @@ class TestAMergedDeleteFinishesTheDelete:
                 dry_run=False,
                 applied=True,
                 create_table="",
-                topics_ensured=[*own, landing_topic("main")],
             ),
             registry.get_source("crates"),
         )
         # The merge takes the definition off main and leaves this store's records.
-        registry.delete_source(
-            "crates",
-            created_by="test",
-            deployment_store=SourceDeploymentStore(
-                builds_dir=tmp_path / "x", plans_dir=tmp_path / "y", deploys_dir=tmp_path / "z"
-            ),
-        )
-        return registry, store, own
+        registry.delete_source("crates", created_by="test")
+        return registry, store
 
-    def test_only_a_source_gone_from_main_is_found_with_its_own_topics(
+    def test_only_a_source_gone_from_main_is_found(self, client, app, admin_headers, tmp_path):
+        from dfe_engine.api.v1.sources import source_work
+
+        registry, store = self._deployed_then_merged_away(client, app, admin_headers, tmp_path)
+
+        assert source_work(registry, store).deletes == ["crates"]
+
+    def test_a_record_that_cant_be_read_is_named_and_stops_nothing(
         self, client, app, admin_headers, tmp_path
     ):
-        from dfe_engine.api.v1.sources import merged_deletes
-        from dfe_engine.source.models import landing_topic
+        from dfe_engine.api.v1.sources import source_work
 
-        registry, store, own = self._deployed_then_merged_away(client, app, admin_headers, tmp_path)
+        registry, store = self._deployed_then_merged_away(client, app, admin_headers, tmp_path)
+        (store.deploys_dir / "torn.yaml").write_text("a: [", encoding="utf-8")
+        (store.deploys_dir / "older.yaml").write_text("versions: 3", encoding="utf-8")
 
-        assert merged_deletes(registry, store) == [("crates", own)]
-        # The shared landing topic its deploy also ensured is never one it deletes.
-        assert landing_topic("main") not in own
+        work = source_work(registry, store)
+
+        assert work.damaged == ["older", "torn"]
+        # Main has neither, so their records go too.
+        assert work.deletes == ["crates", "older", "torn"]
 
     def test_a_main_that_lists_no_source_deletes_nothing(
         self, client, app, admin_headers, tmp_path, monkeypatch
     ):
         # An unread main lists no source at all, core ones included.
-        from dfe_engine.api.v1.sources import merged_deletes
+        from dfe_engine.api.v1.sources import source_work
 
-        registry, store, _own = self._deployed_then_merged_away(
-            client, app, admin_headers, tmp_path
-        )
+        registry, store = self._deployed_then_merged_away(client, app, admin_headers, tmp_path)
         monkeypatch.setattr(registry, "stored_names", list)
 
-        assert merged_deletes(registry, store) == []
+        assert source_work(registry, store).deletes == []
 
     @pytest.mark.parametrize("search_down", [False, True], ids=["search up", "search down once"])
-    def test_the_converge_takes_down_topics_search_view_and_records(
+    def test_the_converge_takes_down_search_view_and_records_and_no_topic(
         self, client, app, admin_headers, tmp_path, monkeypatch, search_down
     ):
-        import asyncio
-
         from dfe_engine.api.v1 import sources as sources_module
 
-        registry, store, own = self._deployed_then_merged_away(client, app, admin_headers, tmp_path)
+        registry, store = self._deployed_then_merged_away(client, app, admin_headers, tmp_path)
         search = FakeHyperDX(reachable=not search_down)
         search.sources["crates"] = {}
         monkeypatch.setattr(app.state, "hyperdx_client", search, raising=False)
@@ -683,39 +679,35 @@ class TestAMergedDeleteFinishesTheDelete:
             )[1],
         )
 
-        async def _rebuild(*, registry, settings, sources):
+        async def _rebuild(*, registry, settings, sources, state):
             calls.append(("all_sources", tuple(sources)))
 
         monkeypatch.setattr(sources_module, "_rebuild_all_sources", _rebuild)
 
-        outcome = asyncio.run(sources_module.converge_merged_deploys(app))
+        outcome = client.portal.call(sources_module.converge_merged_deploys, app)
 
-        assert calls == [("topics", ("crates", own)), ("all_sources", ("crates",))]
+        assert calls == [("all_sources", ("crates",))]
         if search_down:
             # No error, so the trigger does not back off, and the record keeps the delete due.
             assert outcome.deleted == []
             assert outcome.errors == []
             assert list(search.sources) == ["crates"]
-            assert sources_module.merged_deletes(registry, store) == [("crates", [])]
+            assert sources_module.source_work(registry, store).deletes == ["crates"]
             search.reachable = True
-            outcome = asyncio.run(sources_module.converge_merged_deploys(app))
+            outcome = client.portal.call(sources_module.converge_merged_deploys, app)
 
         assert outcome.deleted == ["crates"]
         assert outcome.errors == []
         assert search.sources == {}
         assert store.load_deploy_document("crates") is None
-        assert sources_module.merged_deletes(registry, store) == []
+        assert sources_module.source_work(registry, store).deletes == []
 
     def test_a_source_taking_the_name_before_search_answers_is_still_deployed(
         self, client, app, admin_headers, tmp_path, monkeypatch
     ):
-        import asyncio
-
         from dfe_engine.api.v1 import sources as sources_module
 
-        registry, store, _own = self._deployed_then_merged_away(
-            client, app, admin_headers, tmp_path
-        )
+        registry, store = self._deployed_then_merged_away(client, app, admin_headers, tmp_path)
         monkeypatch.setattr(
             app.state, "hyperdx_client", FakeHyperDX(reachable=False), raising=False
         )
@@ -724,7 +716,7 @@ class TestAMergedDeleteFinishesTheDelete:
             "from_settings",
             classmethod(lambda _cls, _s: store),
         )
-        asyncio.run(sources_module.converge_merged_deploys(app))
+        client.portal.call(sources_module.converge_merged_deploys, app)
 
         created = client.post(
             "/api/v1/sources", json=_fetcher_body("crates"), headers=admin_headers
@@ -732,7 +724,7 @@ class TestAMergedDeleteFinishesTheDelete:
         assert created.status_code == 201, created.text
         registry.set_deployed_version("crates", "1.0.0", created_by="test")
 
-        assert ("crates", "1.0.0") in sources_module.merged_deploys(registry, store)
+        assert ("crates", "1.0.0") in sources_module.source_work(registry, store).deploys
 
 
 def _commits_since(gc, revision: str | None) -> list[str]:
@@ -742,136 +734,167 @@ def _commits_since(gc, revision: str | None) -> list[str]:
         return [entry.commit.message.decode() for entry in repo.get_walker(exclude=exclude)]
 
 
-class TestAnUnheldDeleteSearchMissedIsRetried:
-    """Where no write is held, the retry pass finishes a delete's Search removal and nothing else."""
+class TestADirectDeleteIsFinishedByAPass:
+    """What a delete can't take down at once stays on its record, which the next pass reads."""
 
-    def _deleted_with_search_down(self, client, app, admin_headers, monkeypatch, how: str):
-        """Create crates, give it a Search source, and delete it while HyperDX is down."""
+    @pytest.fixture
+    def kafka(self, monkeypatch) -> list[str]:
+        """The topics deleted."""
         from dfe_engine.kafka import topics
-        from dfe_engine.source.deployment import SourceDeploymentStore
 
-        search = FakeHyperDX(reachable=False)
-        search.sources["crates"] = {}
-        monkeypatch.setattr(app.state, "hyperdx_client", search, raising=False)
-        dropped: list[list[str]] = []
-        monkeypatch.setattr(
-            topics,
-            "remove_topics",
-            lambda names, **_: dropped.append(names) or topics.TopicRemoveResult(),
-        )
-        resp = client.post("/api/v1/sources", json=_receiver_body("crates"), headers=admin_headers)
-        assert resp.status_code == 201, resp.text
+        gone: list[str] = []
 
-        # This delete keeps its topics, as a deployment that does not manage them does.
-        with monkeypatch.context() as kept:
-            kept.setattr(topics, "topics_managed", lambda _settings: False)
-            if how == "delete":
-                resp = client.delete("/api/v1/sources/crates", headers=admin_headers)
-                assert resp.json()["message"] == "deleted", resp.text
-            else:
-                resp = client.post(
-                    "/api/v1/sources/bulk",
-                    json={"action": "delete", "sources": ["crates"]},
-                    headers=admin_headers,
-                )
-                assert resp.json()["succeeded"] == ["crates"], resp.text
-        # From here the deployment does manage them, so a pass that dropped topics would show.
+        def remove(names, **_kwargs):
+            gone.extend(names)
+            return topics.TopicRemoveResult(removed=list(names))
+
         monkeypatch.setattr(topics, "topics_managed", lambda _settings: True)
-        return search, dropped, SourceDeploymentStore.from_settings(app.state.settings)
+        monkeypatch.setattr(topics, "remove_topics", remove)
+        return gone
 
-    @pytest.mark.parametrize("how", ["delete", "bulk"])
-    def test_the_search_source_goes_once_hyperdx_is_back_and_the_topics_stay(
-        self, client, app, admin_headers, tmp_path, monkeypatch, how
+    def _delete(self, client, admin_headers, how: str) -> None:
+        if how == "delete":
+            resp = client.delete("/api/v1/sources/crates", headers=admin_headers)
+            assert resp.json()["message"] == "deleted", resp.text
+            return
+        resp = client.post(
+            "/api/v1/sources/bulk",
+            json={"action": "delete", "sources": ["crates"]},
+            headers=admin_headers,
+        )
+        assert resp.json()["succeeded"] == ["crates"], resp.text
+
+    def test_a_delete_that_finds_no_source_leaves_the_topics_of_that_name(
+        self, client, app, admin_headers, tmp_path, kafka
     ):
-        import asyncio
-
-        from dfe_engine.api.v1.sources import retry_search_removals
+        from dfe_engine.api.v1 import sources as sources_module
 
         _wire(app, tmp_path)
-        search, dropped, store = self._deleted_with_search_down(
-            client, app, admin_headers, monkeypatch, how
-        )
+        body = {"action": "delete", "sources": ["crates"]}
 
-        still_down = asyncio.run(retry_search_removals(app))
+        resp = client.post("/api/v1/sources/bulk", json=body, headers=admin_headers)
+        client.post("/api/v1/sources", json=_receiver_body("other"), headers=admin_headers)
+        client.portal.call(sources_module.converge_merged_deploys, app)
 
-        assert (still_down.removed, still_down.errors) == ([], [])
-        assert store.pending_search_removals() == ["crates"]
+        assert (resp.status_code, kafka) == (200, [])
 
-        search.reachable = True
-        done = asyncio.run(retry_search_removals(app))
-
-        assert done.removed == ["crates"]
-        assert search.sources == {}
-        assert store.pending_search_removals() == []
-        assert dropped == []
-
-    @pytest.mark.parametrize("when", ["before the pass", "while a write is in flight"])
-    def test_a_source_that_took_the_name_keeps_its_search_source(
-        self, client, app, admin_headers, tmp_path, monkeypatch, when
+    @pytest.mark.parametrize("how", ["delete", "bulk"])
+    @pytest.mark.parametrize("fault", ["search", "all_sources", "stopped"])
+    def test_the_rest_goes_once_what_failed_is_back(
+        self, client, app, admin_headers, tmp_path, monkeypatch, kafka, how, fault
     ):
-        import asyncio
+        from dfe_engine.api.v1 import sources as sources_module
+        from dfe_engine.source.deployment import SourceDeploymentStore
 
+        _wire(app, tmp_path)
+        search = FakeHyperDX(reachable=fault != "search")
+        search.sources["crates"] = {}
+        monkeypatch.setattr(app.state, "hyperdx_client", search, raising=False)
+        rebuilds: list[list[str]] = []
+        works = [fault != "all_sources"]
+
+        def rebuild(*, changed, **_kwargs) -> int | None:
+            rebuilds.append(list(changed))
+            return 1 if works[0] else None
+
+        monkeypatch.setattr("dfe_engine.clickhouse.all_sources.try_rebuild_all_sources", rebuild)
+        body = _receiver_body("crates")
+        assert client.post("/api/v1/sources", json=body, headers=admin_headers).status_code == 201
+        mark_deployed(app.state.settings, "crates")
+        store = SourceDeploymentStore.from_settings(app.state.settings)
+
+        if fault == "stopped":
+            # The engine ends between the commit and the clean-up.
+            async def never(*_args, **_kwargs) -> list[str]:
+                return []
+
+            with monkeypatch.context() as stopped:
+                stopped.setattr(sources_module, "_finish_deletes", never)
+                self._delete(client, admin_headers, how)
+        else:
+            self._delete(client, admin_headers, how)
+        assert (store.load_deploy_document("crates") is None) is (fault == "all_sources")
+
+        search.reachable, works[0] = True, True
+        before = len(rebuilds)
+        outcome = client.portal.call(sources_module.converge_merged_deploys, app)
+
+        assert (outcome.deleted, outcome.waiting) == (
+            [] if fault == "all_sources" else ["crates"],
+            [],
+        )
+        # The direct delete takes the topic, and a pass takes none.
+        assert kafka == ["crates_land"]
+        assert len(rebuilds) == before + 1
+        assert search.sources == {}
+        assert store.load_deploy_document("crates") is None
+
+    def test_a_delete_that_takes_everything_down_leaves_no_record(
+        self, client, app, admin_headers, tmp_path, monkeypatch, kafka
+    ):
+        from dfe_engine.api.v1 import sources as sources_module
+        from dfe_engine.source.deployment import SourceDeploymentStore
+
+        async def rebuilt(**_kwargs) -> None:
+            return None
+
+        monkeypatch.setattr(sources_module, "_rebuild_all_sources", rebuilt)
+        _wire(app, tmp_path)
+        body = _receiver_body("crates")
+        assert client.post("/api/v1/sources", json=body, headers=admin_headers).status_code == 201
+
+        self._delete(client, admin_headers, "delete")
+
+        store = SourceDeploymentStore.from_settings(app.state.settings)
+        assert store.load_deploy_document("crates") is None
+
+    def test_a_source_that_took_the_name_keeps_its_search_source(
+        self, client, app, admin_headers, tmp_path, monkeypatch, kafka
+    ):
         from dfe_engine.api.deps import _registries
-        from dfe_engine.api.v1.sources import retry_search_removals
+        from dfe_engine.api.v1 import sources as sources_module
         from dfe_engine.api.write_turn import write_turn
 
         _wire(app, tmp_path)
-        search, _dropped, store = self._deleted_with_search_down(
-            client, app, admin_headers, monkeypatch, "delete"
-        )
+        search = FakeHyperDX(reachable=False)
+        search.sources["crates"] = {}
+        monkeypatch.setattr(app.state, "hyperdx_client", search, raising=False)
+        body = _receiver_body("crates")
+        assert client.post("/api/v1/sources", json=body, headers=admin_headers).status_code == 201
+        mark_deployed(app.state.settings, "crates")
+        self._delete(client, admin_headers, "delete")
+        kafka.clear()
         search.reachable = True
         # What the new source's deploy writes under the same name.
         search.sources["crates"] = {"from": "the new source"}
 
-        def take_the_name() -> None:
-            _registries["source"].create_source_from_write(_receiver_body("crates"))
-
         async def scenario():
-            if when == "before the pass":
-                take_the_name()
-                return await retry_search_removals(app)
             request = Request({"type": "http", "method": "PUT", "app": app, "headers": []})
             async with write_turn(request):
-                waiting = asyncio.create_task(retry_search_removals(app))
+                waiting = asyncio.create_task(sources_module.converge_merged_deploys(app))
                 # Long enough for a pass that did not wait its turn to have removed it.
                 await asyncio.wait([waiting], timeout=0.5)
-                take_the_name()
+                _registries["source"].create_source_from_write(_receiver_body("crates"))
             return await waiting
 
-        done = asyncio.run(scenario())
+        outcome = client.portal.call(scenario)
 
-        assert done.removed == []
+        assert (outcome.deleted, kafka) == ([], [])
         assert search.sources == {"crates": {"from": "the new source"}}
-        assert store.pending_search_removals() == []
-
-    @pytest.mark.parametrize("case", ["search up", "no deploy repo"])
-    def test_nothing_is_marked(self, client, app, admin_headers, tmp_path, monkeypatch, case):
-        from dfe_engine.source.deployment import SourceDeploymentStore
-
-        if case == "search up":
-            _wire(app, tmp_path)
-        search = FakeHyperDX(reachable=case == "search up")
-        monkeypatch.setattr(app.state, "hyperdx_client", search, raising=False)
-        resp = client.post("/api/v1/sources", json=_receiver_body("crates"), headers=admin_headers)
-        assert resp.status_code == 201, resp.text
-
-        resp = client.delete("/api/v1/sources/crates", headers=admin_headers)
-
-        assert resp.status_code == 200, resp.text
-        store = SourceDeploymentStore.from_settings(app.state.settings)
-        assert store.pending_search_removals() == []
 
 
 @pytest.mark.parametrize(
-    ("env", "mode", "repo", "started"),
+    ("env", "mode", "repo"),
     [
-        ("dev", "team", True, "search_removal_retry"),
-        ("production", "solo", True, "search_removal_retry"),
-        ("production", "team", True, "merged_deploy_converge"),
-        ("production", "solo", False, None),
+        ("dev", "team", True),
+        ("production", "solo", True),
+        ("production", "team", True),
+        ("production", "solo", False),
     ],
 )
-def test_the_timed_pass_a_deployment_starts(api_settings, tmp_path, env, mode, repo, started):
+def test_every_engine_with_a_deploy_repo_runs_its_pass_on_a_timer(
+    api_settings, tmp_path, env, mode, repo
+):
     from fastapi.testclient import TestClient
 
     from dfe_engine.api.app import create_app
@@ -880,28 +903,30 @@ def test_the_timed_pass_a_deployment_starts(api_settings, tmp_path, env, mode, r
 
     api_settings.env = env
     api_settings.gitops = GitopsSettings(
-        enabled=repo, mode=mode, local_path=str(tmp_path / "deploy"), push=False
+        enabled=repo,
+        mode=mode,
+        local_path=str(tmp_path / "deploy"),
+        push=False,
+        converge_interval_seconds=0.2,
     )
     application = create_app(settings=api_settings)
 
     with TestClient(application):
         state = application.state
-        both = ("merged_deploy_converge", "search_removal_retry")
-        assert [name for name in both if getattr(state, name, None)] == (
-            [started] if started else []
-        )
-        if started != "search_removal_retry":
+        assert (getattr(state, "merged_deploy_converge", None) is not None) is repo
+        if not repo:
             return
         search = FakeHyperDX()
-        search.sources["crates"] = {}
         state.hyperdx_client = search
-        store = SourceDeploymentStore.from_settings(state.settings)
-        store.mark_search_removal("crates")
-
-        state.search_removal_retry.request()
-
-        assert state.search_removal_retry.wait_idle(30)
-        assert (search.sources, store.pending_search_removals()) == ({}, [])
+        records = SourceDeploymentStore.from_settings(state.settings)
+        # Twice, because the pass the engine starts with can take the first.
+        for _ in range(2):
+            search.packs["gone"] = {"digest": "", "applied": True, "objects": [], "teams": []}
+            records.retire_source_records("gone")
+            deadline = time.monotonic() + 30
+            while search.packs or "gone" in records.recorded_names():
+                assert time.monotonic() < deadline, "no pass ran by itself"
+                time.sleep(0.05)
 
 
 class TestOneFetcherRunsEveryFetchedSourceOnCompose:
@@ -920,12 +945,11 @@ class TestOneFetcherRunsEveryFetchedSourceOnCompose:
             monkeypatch.setattr(deployment, "hosted_instances", hosted)
 
     def _running(self, client, admin_headers, name: str, **fetcher) -> None:
-        from dfe_engine.api.deps import _registries
 
         body = _fetcher_body(name, **{k: v for k, v in fetcher.items() if v is not None})
         created = client.post("/api/v1/sources", json=body, headers=admin_headers)
         assert created.status_code == 201, created.text
-        _registries["source"].set_deployed_version(name, "1.0.0")
+        mark_deployed(client.app.state.settings, name)
         assert (
             client.post("/api/v1/sources/reconcile-apps", headers=admin_headers).status_code == 200
         )
@@ -1182,7 +1206,6 @@ class TestOneFetcherRunsEveryFetchedSourceOnCompose:
     def test_a_hand_made_instance_outside_the_hosted_set_is_refused(
         self, client, app, admin_headers, tmp_path, monkeypatch
     ):
-        from dfe_engine.api.deps import _registries
 
         _wire(app, tmp_path)
         # Saved before the move, so the route's own check is what answers.
@@ -1191,7 +1214,7 @@ class TestOneFetcherRunsEveryFetchedSourceOnCompose:
             assert (
                 client.post("/api/v1/sources", json=body, headers=admin_headers).status_code == 201
             )
-            _registries["source"].set_deployed_version(name, "1.0.0")
+            mark_deployed(client.app.state.settings, name)
         self._published(app, tmp_path, monkeypatch, hosted="dfe-transform-vrl=edge")
 
         other = client.post(
@@ -1227,7 +1250,6 @@ class TestTheReconcileReportsTheRestartsItsOwnWritesNeed:
         return gc
 
     def _deployed_transform_source(self, client, admin_headers, name: str) -> None:
-        from dfe_engine.api.deps import _registries
 
         body = {
             "source": name,
@@ -1235,7 +1257,7 @@ class TestTheReconcileReportsTheRestartsItsOwnWritesNeed:
             "transform": {"engine": "elastic"},
         }
         assert client.post("/api/v1/sources", json=body, headers=admin_headers).status_code == 201
-        _registries["source"].set_deployed_version(name, "1.0.0")
+        mark_deployed(client.app.state.settings, name)
 
     def test_a_new_transform_instance_names_the_container_to_bring_up(
         self, client, app, admin_headers, tmp_path
@@ -1411,7 +1433,7 @@ class TestAWriteNobodyWaitsOnTakesTheWriteTurn:
             return SimpleNamespace(ensured=[], failed=[], removed=[], pending=[])
 
         async def nothing(**_kwargs):
-            return None
+            return True
 
         async def search(request, source, database, columns):
             return None, None
@@ -1427,16 +1449,16 @@ class TestAWriteNobodyWaitsOnTakesTheWriteTurn:
             "source": name,
             "match": {"field": "_source", "value": name},
             "transform": {"engine": "elastic"},
+            "schema": {"meta_schema": "meta/syslog"},
         }
         return client.post("/api/v1/sources", json=body, headers=admin_headers).status_code
 
     def _write(self, client, admin_headers, statuses, threads) -> threading.Thread:
         """A request that adds the `late` source's instance, on its own thread."""
-        from dfe_engine.api.deps import _registries
 
         def write() -> None:
             statuses.append(self._created(client, admin_headers, "late"))
-            _registries["source"].set_deployed_version("late", "1.0.0")
+            mark_deployed(client.app.state.settings, "late")
             synced = client.post("/api/v1/sources/reconcile-apps", headers=admin_headers)
             statuses.append(synced.status_code)
 
@@ -1499,7 +1521,7 @@ class TestAWriteNobodyWaitsOnTakesTheWriteTurn:
     def test_a_write_during_it_keeps_every_instance(
         self, client, app, admin_headers, tmp_path, monkeypatch, gate, threads, path, instances
     ):
-        from dfe_engine.api.deps import _registries
+        from dfe_engine.api import deps
         from dfe_engine.api.v1 import sources as sources_module
         from dfe_engine.appmgmt import appconfig
 
@@ -1507,7 +1529,7 @@ class TestAWriteNobodyWaitsOnTakesTheWriteTurn:
         self._fake_backends(monkeypatch)
         assert self._created(client, admin_headers, "early") == 201
         if path == "merged-deploy":
-            _registries["source"].set_deployed_version("early", "1.0.0")
+            deps._registries["source"].set_deployed_version("early", "1.0.0")
 
             # The drift pass that follows would render again and hide what the deploy lost.
             async def no_drift(*_args):

@@ -6,10 +6,13 @@
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-"""Stand-ins for the fork's ``/dfe/sources`` surface: one in memory, one that raises."""
+"""Stand-ins for the fork's ``/dfe`` surface: one in memory, one that raises."""
 
 from collections.abc import Collection
 from typing import Any
+
+from dfe_engine.hyperdx.engine_sources import CONSOLE_SOURCES
+from dfe_engine.packs.console import sources_read
 
 # Two human teams plus the engine's own service team, which has no connection.
 HUMAN_TEAMS = ["dfe-admins", "customer-acme"]
@@ -33,7 +36,7 @@ class Exploding:
 
 
 class FakeHyperDX:
-    """The fork's ``/dfe/sources`` surface in memory, with the client's failure contract.
+    """The fork's ``/dfe/sources`` and ``/dfe/packs`` in memory, with the client's failure contract.
 
     The real client is non-fatal: every call returns None rather than raising, so
     ``reachable=False`` is what an unreachable HyperDX looks like to a caller.
@@ -52,6 +55,12 @@ class FakeHyperDX:
         # Names whose first PUT gets None, as one made while the circuit breaker is open does.
         self.refusing_first_put = set(refusing_first_put)
         self.sources: dict[str, dict[str, Any]] = {}
+        # Each pack with the objects its teams took, the objects no team takes or lets go,
+        # and the packs whose changes get a 5xx.
+        self.packs: dict[str, dict[str, Any]] = {}
+        self.refused_objects: set[str] = set()
+        self.failing_packs: set[str] = set()
+        self.pack_changes: list[str] = []
         self.puts = 0
         self.deletes = 0
 
@@ -88,3 +97,48 @@ class FakeHyperDX:
                 for team in HUMAN_TEAMS
             ]
         }
+
+    async def list_packs(self) -> list[dict[str, Any]] | None:
+        if not self.reachable:
+            return None
+        return [
+            {"name": name, "digest": body["digest"], "applied": body["applied"]}
+            for name, body in self.packs.items()
+        ]
+
+    async def put_pack(self, name: str, body: dict[str, Any]) -> list[dict[str, Any]] | None:
+        if not self.reachable or name in self.failing_packs:
+            return None
+        self.pack_changes.append(f"put {name}")
+        # The console finds a source by its name in any case.
+        known = {name.casefold() for name in (*self.sources, *CONSOLE_SOURCES)}
+        taken = [
+            o
+            for o in body["objects"]
+            if o["name"] not in self.refused_objects
+            and {name.casefold() for name in sources_read(o["spec"])} <= known
+        ]
+        failed = self._refusals(body["teams"], [o for o in body["objects"] if o not in taken])
+        self.packs[name] = {**body, "objects": taken, "applied": not failed}
+        return failed
+
+    async def delete_pack(self, name: str) -> list[dict[str, Any]] | None:
+        if not self.reachable or name in self.failing_packs:
+            return None
+        self.pack_changes.append(f"delete {name}")
+        if name not in self.packs:
+            return []
+        held = self.packs[name]
+        held["objects"] = [o for o in held["objects"] if o["name"] in self.refused_objects]
+        held["applied"] = False
+        if not held["objects"]:
+            del self.packs[name]
+        return self._refusals(held["teams"], held["objects"])
+
+    @staticmethod
+    def _refusals(teams: list[str], objects: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            {"team": team, "kind": o["kind"], "name": o["name"], "reason": "refused"}
+            for o in objects
+            for team in teams
+        ]

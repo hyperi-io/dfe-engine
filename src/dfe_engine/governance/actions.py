@@ -42,6 +42,7 @@ from dfe_engine.hunts.checkpoint import TIMESTAMP_FIELD
 from dfe_engine.hunts.customers import CUSTOMER_TENANT_IDS
 from dfe_engine.hunts.rule_guard import refuse_rule_condition
 from dfe_engine.hunts.validator import HuntValidator
+from dfe_engine.packs.record import RECORD_CLASS
 
 from .models import UNSET, ActionDef, VarChange, is_unset, param_ref
 from .policies import PolicyStore, ProtectedVarError
@@ -496,6 +497,11 @@ class ActionStore:
                 if self._crud.resource_class(ch.cls).rbac_prefix == "governance":
                     raise ActionForbiddenError(
                         f"action '{action.name}' may not change the governance class ({ch.cls})"
+                    )
+                if ch.cls == RECORD_CLASS:
+                    raise ActionForbiddenError(
+                        f"action '{action.name}' may not change an install record: "
+                        "update the pack instead"
                     )
                 read_scope = _read_scope_refusal(ch)
                 if read_scope is not None:

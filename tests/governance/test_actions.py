@@ -43,6 +43,7 @@ def crud(tmp_path):
     registry = ResourceClassRegistry(
         [
             ResourceClass("helmvars", "values", rbac_prefix="helmvars"),
+            ResourceClass("packs", "packs", rbac_prefix="packs"),
             ResourceClass("actions", "governance/actions", rbac_prefix="governance"),
             ResourceClass("policies", "governance/policies", rbac_prefix="governance"),
             ResourceClass("roles", "governance/rbac/roles", rbac_prefix="governance"),
@@ -142,6 +143,22 @@ def test_action_cannot_change_governance_class(store, crud):
 
     with pytest.raises(ResourceNotFoundError):
         crud.get("roles", "admin")
+
+
+def test_an_action_cannot_change_an_install_record(store, crud):
+    crud.put("packs", "bakery", {"name": "bakery", "orgs": ["org_a"]}, actor="admin")
+    widen = ActionDef(
+        name="widen",
+        description="x",
+        required_action="action:invoke:widen",
+        changes=[VarChange(cls="packs", name="bakery", path="orgs", value=["org_a", "org_b"])],
+    )
+    store.save(widen, actor="admin")
+
+    with pytest.raises(ActionForbiddenError, match="update the pack instead"):
+        store.invoke("widen", actor="bob")
+
+    assert crud.get("packs", "bakery")["orgs"] == ["org_a"]
 
 
 ENGINE_OVERLAY = "dfe-engine-default-values"

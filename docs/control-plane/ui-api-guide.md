@@ -281,8 +281,8 @@ There is no progress stream: poll the operation, and read `metadata` for progres
 - A listener stays closed after its last credential goes. A delete answers `closed_listeners`, and `dry_run` returns them without deleting. On `http` the engine's own synthetic-data token still gets in.
 - A credential delete, an edit that drops a listener, and an org disable or delete answer `503 service_unavailable` when the closed list can't be stored in the deploy repo. The `detail` says what to do, and `Retry-After` is sent only where a retry can work. A rotate, or an edit that keeps its listeners, never needs the list.
 - An org disable or delete stopped after its first check says what had already changed. Send it again once the cause in the `detail` is cleared.
-- An org delete whose admin and viewer groups cannot be removed answers `500` and says the org is gone. A create under that name removes them first, and answers `503` when it cannot.
-- An org delete where a file of those groups, or an API key, account or sign-in provider file, does not load answers `503` and changes nothing.
+- An org delete that can't finish removing what is bound to the org, such as its groups or its place in a pack, answers `500` and says the org is gone. A create under that name removes them first, and answers `503` when it cannot.
+- An org delete where a file of those groups, or an API key, account, sign-in provider or pack record file, does not load answers `503` and changes nothing.
 - `GET /orgs` leaves out an org whose file does not load, and a write that needs the file answers `503` naming it.
 - Until the deploy repo is cloned, a write that needs the list answers `503` with `Retry-After`.
 - `GET /ingest/listeners` sets `closed_reason` on each listener when the list can't be read, which reads every one as closed.

@@ -34,6 +34,7 @@ ROOTS = frozenset(
         "ingest",
         "operations",
         "orgs",
+        "packs",
         "pipelines",
         "schemas",
         "sources",

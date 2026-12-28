@@ -51,6 +51,16 @@ def test_put_many_is_one_commit(crud):
     assert len(res.files) == 2
 
 
+def test_put_many_leaves_a_bundle_to_its_own_delete(crud):
+    crud.put_bundle("blobs", "logo", {"name": "logo"}, actor="alice")
+    before = crud.head_revision()
+
+    with pytest.raises(ValueError, match="blobs/logo"):
+        crud.put_many([], "alice", "chore(x): tidy", deletions=[("blobs", "logo")])
+
+    assert crud.head_revision() == before
+
+
 def test_head_revision_advances_on_write(crud):
     assert crud.head_revision() is None  # empty repo
     crud.put("helmvars", "a", {"x": 1}, actor="x")

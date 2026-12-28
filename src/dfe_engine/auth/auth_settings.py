@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 from scalo.logger import logger
 
 from dfe_engine.auth.password_reviews import PASSWORD_STATE, note_unreadable
-from dfe_engine.gitcrud.engine import ResourceNotFoundError
+from dfe_engine.gitcrud.engine import ResourceNotFoundError, UnreadableResourceError
 from dfe_engine.gitops.repo import GitopsRemoteError, GitopsUnavailableError
 from dfe_engine.yaml_utils import yaml_fault, yaml_keeps, yaml_load_string
 
@@ -172,15 +172,14 @@ def check_writable(crud: GitCrud) -> None:
         except OSError:
             text = ""
         fault = yaml_fault(text)
+        if text and not fault and isinstance(exc, UnreadableResourceError):
+            fault = "it is not a mapping"
         if not fault:
             raise AuthSettingsError(
                 f"{path(crud)} in the deploy repo can't be read right now: {_unread_because(exc)}"
             ) from None
     else:
-        doc = {} if doc is None else doc
-        if not isinstance(doc, dict):
-            fault = "it is not a mapping"
-        elif not isinstance(doc.get("breakglass"), dict | None):
+        if not isinstance(doc.get("breakglass"), dict | None):
             fault = "the value of breakglass is not a mapping"
         elif not yaml_keeps(doc):
             lost = [key for key, value in doc.items() if not yaml_keeps({key: value})]

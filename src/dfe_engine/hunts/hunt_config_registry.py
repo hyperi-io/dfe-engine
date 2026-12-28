@@ -188,6 +188,10 @@ class HuntConfigRegistry:
         """Where each hunt is stored as ``{name}.yaml``, the directory the hunt runner reads."""
         return self._hunts_directory
 
+    def committed_elsewhere(self) -> None:
+        """Report hunts that another writer committed to main, as a save here reports its own."""
+        self._changed(None)
+
     def _changed(self, outcome: WriteOutcome | None) -> None:
         """Report a write to ``on_change``, unless it went to a review branch the runner does not read."""
         if self._on_change is None or (outcome is not None and outcome.review_required):

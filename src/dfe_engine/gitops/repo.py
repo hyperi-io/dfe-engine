@@ -33,7 +33,7 @@ import sys
 import threading
 import time
 import zlib
-from collections.abc import Callable, Generator, Iterable, Mapping
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -1343,6 +1343,24 @@ class GitopsRepo:
         with self._write_lock, self._lock:
             return self._take_head(pending)
 
+    def follow_remote(self) -> bool:
+        """Take the remote's head, and return whether the remote answered this call.
+
+        It asks again inside a :func:`read_scope`. True for a clone that follows no remote,
+        which holds the only copy there is.
+        """
+        self.require_attached()
+        if not self.pushes():
+            return True
+        try:
+            pending = self._head_ahead()
+        except GitopsRemoteError:
+            return False
+        if pending is None:
+            return True
+        with self._write_lock, self._lock:
+            return self._take_head(pending) or self.head_revision() == pending
+
     @contextmanager
     def read_locked(self) -> Generator[None]:
         """Hold the working tree still while the caller reads it.
@@ -1389,10 +1407,21 @@ class GitopsRepo:
                 return None
             scope.add(self)
         try:
+            return self._head_ahead()
+        except GitopsRemoteError:
+            return None
+
+    def _head_ahead(self) -> str | None:
+        """The remote's head where this clone, or a push in flight, doesn't have it, else None.
+
+        Raises:
+            GitopsRemoteError: The remote didn't answer.
+        """
+        try:
             remote = self.remote_head()
         except GitopsRemoteError as exc:
             self._note_unreachable(exc)
-            return None
+            raise
         if remote is None or remote == self.head_revision() or self._pushing_past(remote):
             self._note_reachable()
             return None
@@ -1684,7 +1713,8 @@ class GitopsRepo:
             data = content if isinstance(content, bytes) else content.encode("utf-8")
             if not target.is_file() or target.read_bytes() != data:
                 return True
-        return any((self._path / rel).exists() for rel in deletions or [])
+        gone = [self._path / rel for rel in deletions or []]
+        return any(path.exists(follow_symlinks=False) for path in gone)
 
     def publish(
         self,
@@ -1695,6 +1725,7 @@ class GitopsRepo:
         expected_head: str | None = None,
         *,
         create_only: bool = False,
+        edits: Collection[str] = (),
     ) -> PublishResult:
         """Write artifacts, optionally remove files, commit-if-changed, push-if-set.
 
@@ -1720,7 +1751,7 @@ class GitopsRepo:
         name. It is checked after each fetch, so a create another replica pushed first
         is never written over. On a review branch the file may also wait on another
         branch for the resource. The push settles two that race, so both must name the
-        same ``branch``.
+        same ``branch``. ``edits`` names the files such a write may find there.
 
         Raises:
             GitopsHeadMovedError: The head moved off ``expected_head``.
@@ -1729,6 +1760,7 @@ class GitopsRepo:
         from ..gitcrud.commit_policy import review_message
 
         self.require_attached()
+        created = [path for path in artifacts if path not in edits] if create_only else []
         if branch:
             message = review_message(message)
         # The tree lock is taken inside for the local work only, so a read waits for
@@ -1736,7 +1768,7 @@ class GitopsRepo:
         with self._write_outcome():
             try:
                 return self._publish_locked(
-                    artifacts, message, deletions, branch, expected_head, create_only=create_only
+                    artifacts, message, deletions, branch, expected_head, created=created
                 )
             finally:
                 # This clone just wrote, so the next read in this scope asks the
@@ -1787,11 +1819,11 @@ class GitopsRepo:
         branch: str | None,
         expected_head: str | None,
         *,
-        create_only: bool,
+        created: Collection[str],
     ) -> PublishResult:
         """The publish body. Caller holds the writer lock."""
         if self._batch is not None:
-            if create_only:
+            if created:
                 raise ValueError("a create-only write commits on its own, never in a batch")
             if not branch:
                 with self._lock:
@@ -1804,8 +1836,7 @@ class GitopsRepo:
         with self._lock:
             self._settle_onto(tracked)
             self._require_head(expected_head)
-            if create_only:
-                self._require_absent(artifacts)
+            self._require_absent(created)
 
             # Capture the base BEFORE staging so PR mode can restore the tracked
             # branch to it after committing. An empty repo has no base to branch from.
@@ -1823,9 +1854,7 @@ class GitopsRepo:
                 # under the tree lock, so no read sees the review commit on main.
                 base = cast("str", base_head)
                 try:
-                    review = self._open_review(
-                        sha_str, branch, base, refs, artifacts if create_only else ()
-                    )
+                    review = self._open_review(sha_str, branch, base, refs, created)
                 finally:
                     self._take_off_tracked_branch(base)
                 if review is not None:
@@ -1836,7 +1865,7 @@ class GitopsRepo:
                 self._pushing = self.pushes()
 
         if branch:
-            if create_only:
+            if created:
                 return self._push_new_review_branch(sha_str, branch, written)
             return self._push_review_branch(sha_str, branch, written)
         return self._push_tracked(
@@ -1846,7 +1875,7 @@ class GitopsRepo:
             deletions,
             message,
             expected_head=expected_head,
-            create_only=create_only,
+            created=created,
         )
 
     def _require_absent(self, paths: Iterable[str]) -> None:
@@ -1933,7 +1962,7 @@ class GitopsRepo:
         message: str,
         *,
         expected_head: str | None = None,
-        create_only: bool = False,
+        created: Collection[str] = (),
     ) -> PublishResult:
         """Push a tracked-branch commit, re-applying the write once if the remote moved.
 
@@ -1950,7 +1979,7 @@ class GitopsRepo:
         Raises:
             GitopsHeadMovedError: The push was refused and the write is conditional.
             GitopsFileExistsError: The push was refused, and the commit that beat it holds
-                the file a ``create_only`` write was to make.
+                one of *created*.
             GitopsRemoteError: The push failed and the remote doesn't show the commit.
         """
         if not self.pushes():
@@ -1966,8 +1995,7 @@ class GitopsRepo:
                     # A conditional write is a conflict once the remote has moved. Any
                     # other, or one rejected over a ref another push held, is made again.
                     self._require_head(expected_head)
-                    if create_only:
-                        self._require_absent(artifacts)
+                    self._require_absent(created)
                     logger.warning(
                         "Gitops push rejected; re-applying the write on the remote head",
                         error=str(beaten),
@@ -2109,7 +2137,7 @@ class GitopsRepo:
 
         for rel in sorted(deletions or []):
             target = self._path / rel
-            if target.exists():
+            if target.exists(follow_symlinks=False):
                 # Unstaged by hand: porcelain.remove refuses a file whose staged content
                 # differs from HEAD, which is what an earlier write in a batch leaves.
                 porcelain.remove(str(self._path), paths=[str(target)], cached=True)

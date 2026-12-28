@@ -8,8 +8,12 @@
 """A bare remote a test owns, standing in for the forge that hosts the deploy repo."""
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from dulwich import porcelain
+from dulwich.objects import Commit
+from dulwich.refs import Ref
+from dulwich.repo import Repo
 
 
 def seeded_remote(tmp_path: Path) -> tuple[Path, str]:
@@ -24,3 +28,40 @@ def seeded_remote(tmp_path: Path) -> tuple[Path, str]:
     branch = porcelain.active_branch(str(seed)).decode()
     porcelain.push(str(seed), str(remote), f"refs/heads/{branch}".encode())
     return remote, branch
+
+
+def remote_files(remote: Path, prefixes: tuple[str, ...], branch: str = "") -> set[str]:
+    """Every file whose path starts with one of *prefixes*, on *branch* or the default one."""
+    return set(remote_blobs(remote, prefixes, branch))
+
+
+def remote_blobs(remote: Path, prefixes: tuple[str, ...], branch: str = "") -> dict[str, str]:
+    """The git hash of what each of :func:`remote_files` holds, by path."""
+    with Repo(str(remote)) as repo:
+        head = repo[repo.refs[Ref(f"refs/heads/{branch}".encode())] if branch else repo.head()]
+        assert isinstance(head, Commit)
+        entries = list(repo.object_store.iter_tree_contents(head.tree))
+    held = {entry.path.decode(): entry.sha.decode() for entry in entries}
+    return {path: sha for path, sha in held.items() if path.startswith(prefixes)}
+
+
+def merge_branch(remote: Path, branch: str) -> None:
+    """Merge *branch* into the remote's default branch, with that branch as the first parent.
+
+    A branch merged before changes nothing, as on a forge.
+    """
+    who = b"forge <f@f>"
+    with TemporaryDirectory() as scratch:
+        porcelain.clone(str(remote), scratch).close()
+        with Repo(scratch) as repo:
+            theirs = repo.refs[Ref(f"refs/remotes/origin/{branch}".encode())]
+        merged, conflicts = porcelain.merge(
+            scratch, theirs, no_ff=True, message=b"Merge", author=who, committer=who
+        )
+        assert not conflicts
+        if merged is None:
+            return
+        head = porcelain.active_branch(scratch)
+        porcelain.push(scratch, str(remote), b"refs/heads/" + head)
+    with Repo(str(remote)) as repo:
+        assert repo.head() == merged

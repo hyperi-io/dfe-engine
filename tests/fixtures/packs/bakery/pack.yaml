@@ -1,0 +1,21 @@
+# Project:   dfe-engine
+# File:      tests/fixtures/packs/bakery/pack.yaml
+# Purpose:   A made-up pack about ovens, so nothing in the pack code can lean on one use case
+# Language:  YAML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+name: bakery
+title: Bakery ovens
+version: 1.0.0
+summary: Oven temperatures and deliveries, with a rule and a hunt for a cold oven.
+licence: BUSL-1.1
+parameters:
+  min_celsius:
+    type: integer
+    description: An oven below this is cold.
+  schedule:
+    type: string
+    description: When the hunt runs, as a cron expression.
+    default: "*/10 * * * *"

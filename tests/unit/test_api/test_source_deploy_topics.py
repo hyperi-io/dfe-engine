@@ -20,9 +20,11 @@ from dfe_engine.api.v1.sources import (
     _TopicsNotCreatedError,
     sweep_stranded_topics,
 )
+from dfe_engine.appmgmt.catalogue import transform_engines
 from dfe_engine.appmgmt.instances import instance_of
 from dfe_engine.kafka.topics import TopicEnsureResult, TopicRemoveResult
 from dfe_engine.settings import KafkaSettings, TransportSettings
+from dfe_engine.source.deployment import SchemaDeployResult, SourceDeploymentStore
 from dfe_engine.source.models import (
     Source,
     SourceFetcher,
@@ -365,15 +367,25 @@ class TestAStrandedLoadTopic:
 
         assert (topics.removed, topics.pending, bus.deleted) == ([], ["syslog_load"], [])
 
-    def test_a_topic_whose_writer_has_no_group_to_name_is_kept(self, monkeypatch):
-        # No version names a transform, so nothing says which group wrote the topic.
-        bus = _StrandedBus("syslog_load", unread=0)
+    @pytest.mark.parametrize(
+        ("writer", "removed"), [(("empty", 0), ["syslog_load"]), (("stable", 1), [])]
+    )
+    def test_with_no_version_to_name_the_writer_every_transform_must_be_idle(
+        self, monkeypatch, writer, removed
+    ):
+        # A pack update rewrites the definition, so an earlier version's transform is gone from it.
+        bus = _StrandedBus("syslog_load", unread=0, writer=writer)
 
         topics = self._deploy(
             monkeypatch, bus, gc=_DeployRepo(), source=_source("syslog", transform=False)
         )
 
-        assert (topics.removed, topics.pending, bus.described) == ([], ["syslog_load"], [])
+        assert topics.removed == bus.deleted == removed
+        if removed:
+            assert set(bus.described) == {
+                "dfe-external-syslog",
+                *(f"dfe-transform-{engine}-syslog" for engine in transform_engines()),
+            }
 
     def test_a_topic_with_unread_records_is_pending_and_the_deploy_goes_ahead(self, monkeypatch):
         bus = _StrandedBus("syslog_load", unread=3)
@@ -440,6 +452,37 @@ class TestAStrandedLoadTopic:
 
 class TestTheLaterPass:
     """The apps reconcile deletes a pending topic once the instance left before it ran."""
+
+    @pytest.fixture(autouse=True)
+    def store(self, tmp_path, monkeypatch) -> SourceDeploymentStore:
+        store = SourceDeploymentStore(
+            builds_dir=tmp_path / "builds",
+            plans_dir=tmp_path / "plans",
+            deploys_dir=tmp_path / "deploys",
+        )
+        monkeypatch.setattr(SourceDeploymentStore, "from_settings", lambda _settings: store)
+        return store
+
+    @pytest.mark.parametrize("pending", [["syslog_load"], []])
+    def test_a_topic_the_deploy_left_waiting_goes_though_no_version_names_its_transform(
+        self, monkeypatch, store, pending
+    ):
+        bus = _StrandedBus("syslog_load", unread=0)
+        source = _source("syslog", transform=False)
+        source.deployed_version = source.current
+        done = SchemaDeployResult(
+            source_name="syslog",
+            version=source.current,
+            dry_run=False,
+            applied=True,
+            create_table="",
+            topics_pending_removal=pending,
+        )
+        store.save_deploy(done, source)
+
+        removed, _ = self._sweep(monkeypatch, bus, _Sources(source), transforms=set())
+
+        assert removed == bus.deleted == pending
 
     def _sweep(self, monkeypatch, bus, registry, transforms: set[str]):
         monkeypatch.setattr("dfe_engine.kafka.topics.build_admin", lambda **_kw: bus)

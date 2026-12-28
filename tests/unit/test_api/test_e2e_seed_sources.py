@@ -115,6 +115,29 @@ def test_searchable_system_defaults_avoid_the_deployment_ttl(registry):
     assert source.version().effective_schema().ttl_days == 0
 
 
+def test_a_reset_leaves_no_build_for_the_next_source_of_that_name(registry, tmp_path):
+    from dfe_engine.api.e2e.seed.sources import SEARCHABLE_COLUMNS_SOURCE, Sources
+    from dfe_engine.source.deployment import SourceDeploymentStore
+
+    settings = DFESettings(env="test", source={"sources_dir": str(tmp_path / "sources")})
+    seeder = Sources(
+        account_store=Mock(),
+        group_store=Mock(),
+        org_registry=Mock(),
+        env="test",
+        source_registry=registry,
+        settings=settings,
+    )
+    seeder.seed_searchable_source_columns()
+    store = SourceDeploymentStore.from_settings(settings)
+    build = store.builds_dir / f"{SEARCHABLE_COLUMNS_SOURCE}.yaml"
+    build.write_text(f"source: {SEARCHABLE_COLUMNS_SOURCE}\n", encoding="utf-8")
+
+    seeder.delete_all()
+
+    assert not build.exists()
+
+
 def test_seed_source_is_create_once(seeder, registry):
     assert seeder.seed_source("firstrun") is True
     assert seeder.seed_source("firstrun") is False

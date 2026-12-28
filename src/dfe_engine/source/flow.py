@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 ARCHIVER_SERVICE = "dfe-archiver"
 FETCHER_SERVICE = "dfe-fetcher"
 LOADER_SERVICE = "dfe-loader"
+RECEIVER_SERVICE = "dfe-receiver"
 
 
 class FlowError(ValueError):

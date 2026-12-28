@@ -696,6 +696,8 @@ def k8s_client(tmp_path):
     )
     try:
         with TestClient(app, raise_server_exceptions=False) as client:
+            # Its pass over main commits the routing a seed left out of step.
+            assert app.state.merged_deploy_converge.close(30)
             yield client
     finally:
         _registries.clear()

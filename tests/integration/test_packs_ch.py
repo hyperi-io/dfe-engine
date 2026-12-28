@@ -1,0 +1,329 @@
+#  Project:      dfe-engine
+#  File:         tests/integration/test_packs_ch.py
+#  Purpose:      A pack installed and removed over a real ClickHouse and a real git remote
+#  Language:     Python
+#
+#  License:      BUSL-1.1
+#  Copyright:    (c) 2026 HYPERI PTY LIMITED
+"""Installing a pack creates its sources' tables, and removing it leaves them and their rows."""
+
+import hashlib
+import json
+import shutil
+import time
+from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from dfe_engine.api.v1.packs import shipped_packs_directory
+from dfe_engine.appmgmt import catalogue
+from dfe_engine.governance.ch.bootstrap import TENANT_ISOLATION_ENV
+from dfe_engine.governance.ch.models import hunt_rule_role, tenant_policy_name
+from dfe_engine.governance.ch.render import render_pinned_user
+from dfe_engine.hunts.hunt_target_check import DETECTION_TABLE
+from dfe_engine.source.deployment import SourceDeploymentStore
+from dfe_engine.yaml_utils import yaml_dump, yaml_load
+from tests.integration.conftest import _resolve_tier
+from tests.integration.test_governance.conftest import count_as
+from tests.support.deploy_remote import remote_blobs, remote_files
+
+# The engine's startup reconcile sweeps server-wide roles and policies.
+pytestmark = pytest.mark.own_clickhouse
+
+FIXTURES = Path(__file__).parents[1] / "fixtures" / "packs"
+PACK = "demo-telco"
+OBJECTS = {
+    kind: sorted(path.stem for path in (FIXTURES / PACK / kind).glob("*.yaml"))
+    for kind in ("sources", "rules", "hunts")
+}
+FILES = {f"packs/{PACK}.yaml"} | {
+    f"config/{kind}/{name}.yaml" for kind, names in OBJECTS.items() for name in names
+}
+HUNT = OBJECTS["hunts"][0]
+# A results table of the pack's own, which only the engine's detection table has the columns of.
+RESULTS = "pack_hits"
+
+
+def _pushed(stack: SimpleNamespace) -> set[str]:
+    """The pack's own files on the remote's branch."""
+    return remote_files(stack.remote, ("packs/", *(f"config/{kind}/" for kind in OBJECTS)))
+
+
+def _instances(stack: SimpleNamespace) -> set[str]:
+    """The overlay of each fetcher the remote's branch deploys."""
+    return remote_files(stack.remote, ("values/dfe-fetcher-",))
+
+
+def _body(stack: SimpleNamespace) -> dict[str, Any]:
+    return {"orgs": ["acme"], "parameters": {"bgp_org": "acme"}}
+
+
+def _send(stack: SimpleNamespace, change: str, body: dict[str, Any], **query: Any) -> Any:
+    return stack.client.post(
+        f"/api/v1/packs/{PACK}/{change}", json=body, params=query, headers=stack.headers
+    )
+
+
+def _act(
+    stack: SimpleNamespace, change: str, body: dict[str, Any] | None = None, **query: Any
+) -> dict[str, Any]:
+    reply = _send(stack, change, body or {}, **query)
+    assert reply.status_code == 200, reply.text
+    return reply.json()
+
+
+@pytest.fixture
+def fenced(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tenant isolation on, over a ClickHouse no one else's users are on."""
+    if _resolve_tier() == "cluster":
+        pytest.skip("the engine's startup reconcile would drop the cluster's other org users")
+    monkeypatch.setenv(TENANT_ISOLATION_ENV, "true")
+
+
+@pytest.fixture
+def stack(fenced: None, remote_stack: SimpleNamespace, tmp_path: Path) -> SimpleNamespace:
+    """The engine over a real git remote with one org, shipping packs a test can change."""
+    remote_stack.packs = tmp_path / "shipped"
+    shutil.copytree(FIXTURES, remote_stack.packs)
+    remote_stack.app.dependency_overrides[shipped_packs_directory] = lambda: remote_stack.packs
+    remote_stack.app.state.org_registry.create("acme")
+    return remote_stack
+
+
+def _edit(stack: SimpleNamespace, relative: str, **changes: Any) -> None:
+    path = stack.packs / PACK / relative
+    yaml_dump({**yaml_load(path), **changes}, path)
+
+
+def _wait(done: Callable[[], Any], what: str) -> None:
+    deadline = time.monotonic() + 60
+    while not done():
+        assert time.monotonic() < deadline, f"{what} not done after 60 s"
+        time.sleep(0.5)
+
+
+def _applied(stack: SimpleNamespace) -> dict[str, bool | None]:
+    pack = stack.client.get(f"/api/v1/packs/{PACK}", headers=stack.headers).json()
+    return {o["name"]: o["applied"] for o in pack["objects"] if o["kind"] == "sources"}
+
+
+def _wait_for_tables(stack: SimpleNamespace) -> None:
+    _wait(lambda: set(_applied(stack).values()) == {True}, "tables")
+
+
+def _names(ch_client: Any, statement: str, **parameters: str) -> set[tuple[Any, ...]]:
+    return set(ch_client.query(statement, parameters).result_rows)
+
+
+def _tables(ch_client: Any, database: str) -> set[str]:
+    found = _names(
+        ch_client, "SELECT name FROM system.tables WHERE database = {db:String}", db=database
+    )
+    return {name for (name,) in found}
+
+
+def _access(ch_client: Any) -> set[tuple[Any, ...]]:
+    """Every row policy and grant the server has: ``(kind, name, database, table, rest)``."""
+    policies = _names(
+        ch_client,
+        "SELECT 'policy', short_name, database, table, "
+        "toString((select_filter, is_restrictive, apply_to_list)) FROM system.row_policies",
+    )
+    return policies | _names(
+        ch_client,
+        "SELECT 'grant', ifNull(role_name, user_name), ifNull(database, ''), ifNull(table, ''), "
+        "toString((access_type, column, is_partial_revoke)) FROM system.grants",
+    )
+
+
+def _settled(stack: SimpleNamespace) -> None:
+    """Wait for the engine's own passes to have nothing left to do."""
+    assert stack.app.state.merged_deploy_converge.wait_idle(60)
+    assert stack.app.state.ch_rbac_reconcile.wait_idle(60)
+
+
+def test_an_install_makes_the_tables_and_a_remove_leaves_them(
+    stack: SimpleNamespace, ch_client: Any
+) -> None:
+    before = _pushed(stack)
+    assert not _tables(ch_client, stack.database) & set(OBJECTS["sources"])
+
+    installed = _act(stack, "install", _body(stack))
+
+    assert _pushed(stack) - before == FILES
+    assert installed["sources_pending"] == OBJECTS["sources"]
+    for shown in stack.app.state.gitcrud.get("packs", PACK)["console"]:
+        for tile in shown["doc"].get("tiles", []):
+            assert f"FROM `{stack.database}`.`" in tile["config"]["sqlTemplate"]
+    _wait_for_tables(stack)
+    assert set(OBJECTS["sources"]) <= _tables(ch_client, stack.database)
+    _wait(lambda: _instances(stack) == {"values/dfe-fetcher-bgp-updates-values.yaml"}, "fetcher")
+
+    table = f"`{stack.database}`.`ran-kpis`"
+    ch_client.insert(table, [["acme", json.dumps({"rsrp_dbm": -110})]], ["_org_id", "_json"])
+
+    removed = _act(stack, "remove")
+
+    assert {o["action"] for o in removed["objects"]} == {"delete"}
+    assert removed["sources_removing"] == OBJECTS["sources"]
+    assert _pushed(stack) == before
+    gone = stack.client.get(f"/api/v1/packs/{PACK}", headers=stack.headers).json()
+    assert gone["installed_version"] is None
+    _settled(stack)
+    store = SourceDeploymentStore.from_settings(stack.app.state.settings)
+    assert not any(map(store.load_deploy_document, OBJECTS["sources"]))
+    assert not _instances(stack)
+    assert set(OBJECTS["sources"]) <= _tables(ch_client, stack.database)
+    assert ch_client.query(f"SELECT count() FROM {table}").result_rows == [(1,)]
+
+
+def test_only_a_change_that_lands_fences_a_packs_results_table(
+    stack: SimpleNamespace, ch_client: Any, ch_params: dict[str, Any]
+) -> None:
+    database = stack.database
+    # A source's deploy and the engine's own reconcile fence every table, so both are over
+    # before there is one, and the update after it changes no source's table.
+    _act(stack, "install", _body(stack))
+    _wait_for_tables(stack)
+    _settled(stack)
+    ch_client.command(f"CREATE TABLE `{database}`.{RESULTS} AS `{database}`.`{DETECTION_TABLE}`")
+    _edit(stack, f"hunts/{HUNT}.yaml", global_target_table_name=f"{database}.{RESULTS}")
+    _edit(stack, "pack.yaml", version="1.1.0")
+
+    before = _access(ch_client)
+
+    _act(stack, "plan")
+    _act(stack, "update", dry_run=True)
+    # The last hunt is refused once the first, on the results table, has been checked.
+    last = f"hunts/{OBJECTS['hunts'][-1]}.yaml"
+    rules = yaml_load(stack.packs / PACK / last)["rules"]
+    _edit(stack, last, rules=["no-such"])
+    refused = _send(stack, "update", {})
+    _edit(stack, last, rules=rules)
+
+    assert (refused.status_code, refused.json()["code"]) == (422, "pack_content_refused")
+    assert "no-such" in refused.json()["detail"]
+    _settled(stack)
+    assert _access(ch_client) == before
+
+    _act(stack, "update")
+    _settled(stack)
+
+    made = {entry[:4] for entry in _access(ch_client) - before}
+    assert made == {
+        ("policy", tenant_policy_name(database, RESULTS), database, RESULTS),
+        ("grant", hunt_rule_role(), database, RESULTS),
+    }
+    results = f"`{database}`.{RESULTS}"
+    ch_client.insert(results, [["acme"], ["another"]], ["_org_id"])
+    # Another test's tables have another database, and its users and roles share the server.
+    user, role = f"ada_{database}", f"reader_{database}"
+    password = "Pack_Test_Pw_5c1e8a"  # nosec - a throwaway user on this test's own server
+    hashed = hashlib.sha256(password.encode()).hexdigest()
+    try:
+        ch_client.command(f"CREATE ROLE `{role}`")
+        ch_client.command(f"GRANT SELECT ON {results} TO `{role}`")
+        for statement in render_pinned_user(user, hashed, tier_role=role, org_ids=["acme"]):
+            ch_client.command(statement)
+        assert count_as(ch_params, user, password, results) == 1
+    finally:
+        ch_client.command(f"DROP USER IF EXISTS `{user}`")
+        ch_client.command(f"DROP ROLE IF EXISTS `{role}`")
+
+
+def test_a_rule_clickhouse_cannot_plan_stops_an_update(
+    stack: SimpleNamespace, ch_client: Any
+) -> None:
+    _act(stack, "install", _body(stack))
+    _wait_for_tables(stack)
+    rule = OBJECTS["rules"][0]
+    _edit(stack, f"rules/{rule}.yaml", where_clause="noSuchFunction(_json) = 1")
+    _edit(stack, "pack.yaml", version="1.1.0")
+
+    refused = _send(stack, "update", {})
+
+    assert (refused.status_code, refused.json()["code"]) == (422, "pack_content_refused")
+    assert f"rules/{rule}" in refused.json()["detail"]
+    assert "noSuchFunction" in refused.json()["detail"]
+
+
+@pytest.mark.parametrize("change", ["install", "update"])
+def test_a_hunt_the_runner_could_not_run_stops_the_change(
+    stack: SimpleNamespace, ch_client: Any, change: str
+) -> None:
+    ch_client.command(
+        f"CREATE TABLE `{stack.database}`.narrow (`n` UInt8) ENGINE = MergeTree ORDER BY n"
+    )
+    if change == "update":
+        _act(stack, "install", _body(stack))
+        # Its source changes shape too, so ClickHouse can't plan the rule yet.
+        for source in OBJECTS["sources"]:
+            schema = yaml_load(stack.packs / PACK / "sources" / f"{source}.yaml")["schema"]
+            _edit(stack, f"sources/{source}.yaml", schema={**schema, "ttl_days": 7})
+        _edit(stack, "pack.yaml", version="1.1.0")
+    _edit(stack, f"hunts/{HUNT}.yaml", global_target_table_name=f"{stack.database}.narrow")
+    kinds = ("packs/", *(f"config/{kind}/" for kind in OBJECTS))
+    before = remote_blobs(stack.remote, kinds)
+
+    refused = _send(stack, change, _body(stack))
+
+    assert (refused.status_code, refused.json()["code"]) == (422, "pack_content_refused")
+    assert f"hunts/{HUNT}" in refused.json()["detail"]
+    assert "narrow lacks the columns" in refused.json()["detail"]
+    assert remote_blobs(stack.remote, kinds) == before
+
+
+def test_a_source_with_its_own_schema_and_transform_builds_its_table(
+    stack: SimpleNamespace, ch_client: Any
+) -> None:
+    """A pack's source on a meta schema the engine already has, as those in dfe-schemas are."""
+    schemas = Path(stack.app.state.settings.schemas.schemas_dir)
+    (schemas / "meta" / "oven_log.yaml").write_text(
+        'current: "1.0.0"\nresource_type: core\nversions:\n  "1.0.0":\n    date: "2026-01-01"\n'
+        "    type: model\n    summary: An oven's log\n    columns:\n"
+        "      - { name: oven_id, type: string }\n"
+        "      - { name: door_open, type: boolean }\n",
+        encoding="utf-8",
+    )
+    name = "oven-log"
+    yaml_dump(
+        {
+            "source": name,
+            "display_name": "Oven controller log",
+            "header": {"type": "common-header/timeseries", "version": "1.0.4"},
+            "match": {"field": "event.dataset", "operator": "equals", "value": "oven.log"},
+            "schema": {"meta_schema": "meta/oven_log", "meta_schema_version": "1.0.0"},
+            "transform": {"engine": "elastic", "variant": "oven_log"},
+        },
+        stack.packs / PACK / "sources" / f"{name}.yaml",
+    )
+    _edit(
+        stack,
+        "pack.yaml",
+        needs={"apps": [{"app": "dfe-transform-elastic", "source": name}]},
+    )
+
+    _act(stack, "install", _body(stack))
+    _wait_for_tables(stack)
+
+    columns = _names(
+        ch_client,
+        "SELECT name FROM system.columns WHERE database = {db:String} AND table = {t:String}",
+        db=stack.database,
+        t=name,
+    )
+    assert {("oven_id",), ("door_open",), ("_org_id",)} <= columns
+    source = stack.client.get(f"/api/v1/sources/{name}", headers=stack.headers).json()
+    assert source["deployed_version"] == "1.0.0"
+
+    overlay = f"dfe-transform-elastic-{name}-values"
+    crud = stack.app.state.gitcrud
+    _wait(lambda: overlay in crud.list("helmvars"), "the transform")
+    held: Any = crud.get("helmvars", overlay)
+    path = catalogue.descriptor("dfe-transform-elastic").variant_path
+    for key in path.split("."):
+        held = held[key]
+    assert held == "oven_log"

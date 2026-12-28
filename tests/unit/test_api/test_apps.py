@@ -21,6 +21,7 @@ from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.governance import PolicyStore
 from dfe_engine.sampling.models import SampleResult
 from tests.support.accounts import session_token
+from tests.support.deployed_source import mark_deployed
 
 VRL = "dfe-transform-vrl"
 BASE = f"/api/v1/apps/{VRL}/edge"
@@ -74,11 +75,10 @@ def _live_source(client, headers, name: str, transform: dict | None = None) -> b
     is active, deployed, and names that app. Returns whether the source is there,
     so a test using an illegal name still exercises the route it meant to.
     """
-    from dfe_engine.api.deps import _registries
 
     if _define_source(client, headers, name, transform).status_code != 201:
         return False
-    _registries["source"].set_deployed_version(name, "1.0.0")
+    mark_deployed(client.app.state.settings, name)
     return True
 
 
@@ -1170,11 +1170,10 @@ class TestAdversarialRegressions:
     def test_a_fetcher_instance_carries_its_deployed_source_stanza(
         self, client, app, admin_headers, tmp_path
     ):
-        from dfe_engine.api.deps import _registries
 
         gc = _wire(app, tmp_path)
         assert _define_fetcher_source(client, admin_headers, "alpha").status_code == 201
-        _registries["source"].set_deployed_version("alpha", "1.0.0")
+        mark_deployed(client.app.state.settings, "alpha")
 
         resp = client.post(
             "/api/v1/apps/dfe-fetcher/instances",
@@ -1214,11 +1213,10 @@ class TestAdversarialRegressions:
     def test_a_fetcher_instance_for_a_receiver_source_is_refused(
         self, client, app, admin_headers, tmp_path
     ):
-        from dfe_engine.api.deps import _registries
 
         _wire(app, tmp_path)
         _define_source(client, admin_headers, "pushed")
-        _registries["source"].set_deployed_version("pushed", "1.0.0")
+        mark_deployed(client.app.state.settings, "pushed")
         resp = client.post(
             "/api/v1/apps/dfe-fetcher/instances",
             json={"instance": "pushed"},

@@ -10153,7 +10153,7 @@
           "Sources"
         ],
         "summary": "Delete Source",
-        "description": "Delete a source by name. Its fetcher instance, receiver rule and topics go with it.\n\nEvents still on those topics, sent but not loaded yet, are lost. The ClickHouse\ntable and its rows stay. The all-sources dashboards stop counting them when the\nsource had its own table, and still count its rows in a shared one.\n\nAn engine-owned source -- the landing table's own -- is refused with 409\n``conflict``, the same answer PUT and PATCH give.\n\nThe answer reports the reconcile as a create or an update does: on a\ndeployment that renders the app config itself, ``restart_required`` names the\ncommand that takes away the containers the source's instances ran in.\n\nA delete production+team sends to review answers ``review_required`` and\ntouches nothing else: main still carries the source, so its topics, records and\nSearch source stay until the branch is merged.\n\nA stored source with a definition that no longer validates is deleted too. Its\ntopics stay, because only the definition says which are its own, and ``message``\nsays so. A file that is not a YAML mapping answers 409, because it could be an\nengine-owned source.",
+        "description": "Delete a source by name. Its fetcher instance, receiver rule and topics go with it.\n\nEvents still on those topics, sent but not loaded yet, are lost. The ClickHouse\ntable and its rows stay. The all-sources dashboards stop counting them when the\nsource had its own table, and still count its rows in a shared one.\n\nAn engine-owned source -- the landing table's own -- is refused with 409\n``conflict``, the same answer PUT and PATCH give.\n\nThe answer reports the reconcile as a create or an update does: on a\ndeployment that renders the app config itself, ``restart_required`` names the\ncommand that takes away the containers the source's instances ran in.\n\nA delete production+team sends to review answers ``review_required`` and\ntouches nothing else: main still carries the source, so its records and Search\nsource stay until the branch is merged. Its topics stay after that too.\n\nA stored source with a definition that no longer validates is deleted too. Its\ntopics stay, because only the definition says which are its own, and ``message``\nsays so. A file that is not a YAML mapping answers 409, because it could be an\nengine-owned source.",
         "operationId": "sources.delete",
         "parameters": [
           {
@@ -37485,6 +37485,810 @@
         }
       }
     },
+    "/api/v1/packs": {
+      "get": {
+        "tags": [
+          "Packs"
+        ],
+        "summary": "List Packs",
+        "description": "List the packs this engine ships and the packs installed.\n\nA caller held to its orgs sees the packs installed for them, and nothing else.",
+        "operationId": "packs.list",
+        "parameters": [
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Items per page: 0 means 50, above 1000 is cut to it",
+              "default": 0,
+              "title": "Page Size"
+            },
+            "description": "Items per page: 0 means 50, above 1000 is cut to it"
+          },
+          {
+            "name": "page_token",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The next_page_token of the previous page",
+              "title": "Page Token"
+            },
+            "description": "The next_page_token of the previous page"
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Items to skip, after page_token",
+              "default": 0,
+              "title": "Skip"
+            },
+            "description": "Items to skip, after page_token"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_PackSummary_"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "packs",
+          "resource": "packs",
+          "hierarchy": [
+            "packs"
+          ],
+          "verb": "list",
+          "read_only": true,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "packs:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
+        }
+      }
+    },
+    "/api/v1/packs/{name}": {
+      "get": {
+        "tags": [
+          "Packs"
+        ],
+        "summary": "Get Pack",
+        "description": "Get one pack: its settings, and the state of each object it owns.\n\nA pack not installed for any org the caller holds answers 404, as one that isn't there.",
+        "operationId": "packs.get",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+              "title": "Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PackDetail"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-scalo": {
+          "group": "packs",
+          "resource": "packs",
+          "hierarchy": [
+            "packs"
+          ],
+          "verb": "get",
+          "read_only": true,
+          "cli": {
+            "hidden": false,
+            "aliases": [
+              "show"
+            ],
+            "positional": []
+          },
+          "action": "packs:read"
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/packs/{name}/plan": {
+      "post": {
+        "tags": [
+          "Packs"
+        ],
+        "summary": "Plan Pack",
+        "description": "Work out what a change to a pack would do on main, with every check the change runs.\n\nA pack that isn't installed needs ``orgs``, as its install does.",
+        "operationId": "packs.plan",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+              "title": "Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PackPlanRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PackChangeResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The engine ships no such pack, or it is not installed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Refused whole, nothing written: an object is already there (code pack_object_taken), something still reads an object that would go, needs the pack or is bound to an org it drops (code pack_in_use), a need isn't met (code pack_needs_unmet), the pack is installed with other settings (code pack_installed), it holds content this version doesn't install (code pack_unsupported), or an install record in the deploy repo doesn't parse (code pack_record_unreadable). ``objects`` names what stands in the way for pack_object_taken, pack_in_use and pack_needs_unmet, where that is an object or a pack",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The parameters don't fit or the folder is broken (code invalid_pack), an org isn't registered (code unknown_org), an install names no org (code validation_error), or the engine would refuse an object if it were saved by itself (code pack_content_refused)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-scalo": {
+          "group": "packs",
+          "resource": "packs",
+          "hierarchy": [
+            "packs"
+          ],
+          "verb": "plan",
+          "read_only": true,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "packs:write"
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/packs/{name}/install": {
+      "post": {
+        "tags": [
+          "Packs"
+        ],
+        "summary": "Install Pack",
+        "description": "Install a pack for the orgs named, as one commit.\n\nNothing is taken over: an object that is already there fails the whole install. The\nsame install again writes nothing.",
+        "operationId": "packs.install",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+              "title": "Name"
+            }
+          },
+          {
+            "name": "dry_run",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Validate and report the change without committing it",
+              "default": false,
+              "title": "Dry Run"
+            },
+            "description": "Validate and report the change without committing it"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PackInstallRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PackChangeResponse"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Production+team sent the change to review (``review_required``)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PackChangeResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The engine ships no such pack, or it is not installed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Refused whole, nothing written: an object is already there (code pack_object_taken), something still reads an object that would go, needs the pack or is bound to an org it drops (code pack_in_use), a need isn't met (code pack_needs_unmet), the pack is installed with other settings (code pack_installed), it holds content this version doesn't install (code pack_unsupported), a review branch already installs it (code pack_in_review), the deploy repo moved (code conflict, which alone is worth sending again), or an install record in the deploy repo doesn't parse (code pack_record_unreadable). ``objects`` names what stands in the way for pack_object_taken, pack_in_use and pack_needs_unmet, where that is an object or a pack",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The parameters don't fit or the folder is broken (code invalid_pack), an org isn't registered (code unknown_org), an install names no org (code validation_error), or the engine would refuse an object if it were saved by itself (code pack_content_refused)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "packs",
+          "resource": "packs",
+          "hierarchy": [
+            "packs"
+          ],
+          "verb": "install",
+          "read_only": false,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "packs:write"
+        }
+      }
+    },
+    "/api/v1/packs/{name}/update": {
+      "post": {
+        "tags": [
+          "Packs"
+        ],
+        "summary": "Update Pack",
+        "description": "Move an installed pack to the version the engine ships, as one commit.\n\nAn object an operator edited keeps the edits, and ``differs`` says where it is not what\nthe pack holds. A hunt still loses an org the install dropped and gains one it added.",
+        "operationId": "packs.update",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+              "title": "Name"
+            }
+          },
+          {
+            "name": "dry_run",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Validate and report the change without committing it",
+              "default": false,
+              "title": "Dry Run"
+            },
+            "description": "Validate and report the change without committing it"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PackUpdateRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PackChangeResponse"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Production+team sent the change to review (``review_required``)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PackChangeResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The engine ships no such pack, or it is not installed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Refused whole, nothing written: an object is already there (code pack_object_taken), something still reads an object that would go, needs the pack or is bound to an org it drops (code pack_in_use), a need isn't met (code pack_needs_unmet), the pack is installed with other settings (code pack_installed), it holds content this version doesn't install (code pack_unsupported), a review branch already installs it (code pack_in_review), the deploy repo moved (code conflict, which alone is worth sending again), or an install record in the deploy repo doesn't parse (code pack_record_unreadable). ``objects`` names what stands in the way for pack_object_taken, pack_in_use and pack_needs_unmet, where that is an object or a pack",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The parameters don't fit or the folder is broken (code invalid_pack), an org isn't registered (code unknown_org), an install names no org (code validation_error), or the engine would refuse an object if it were saved by itself (code pack_content_refused)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "packs",
+          "resource": "packs",
+          "hierarchy": [
+            "packs"
+          ],
+          "verb": "update",
+          "read_only": false,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "packs:write"
+        }
+      }
+    },
+    "/api/v1/packs/{name}/remove": {
+      "post": {
+        "tags": [
+          "Packs"
+        ],
+        "summary": "Remove Pack",
+        "description": "Remove a pack as one commit, leaving its tables and their rows.\n\nAn object an operator edited stays and becomes the operator's. Records still on a\nremoved source's topics, sent and not loaded yet, are lost.",
+        "operationId": "packs.remove",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+              "title": "Name"
+            }
+          },
+          {
+            "name": "dry_run",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Validate and report the change without committing it",
+              "default": false,
+              "title": "Dry Run"
+            },
+            "description": "Validate and report the change without committing it"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PackChangeResponse"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Production+team sent the change to review (``review_required``)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PackChangeResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The engine ships no such pack, or it is not installed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Refused whole, nothing written: an object is already there (code pack_object_taken), something still reads an object that would go, needs the pack or is bound to an org it drops (code pack_in_use), a need isn't met (code pack_needs_unmet), the pack is installed with other settings (code pack_installed), it holds content this version doesn't install (code pack_unsupported), a review branch already installs it (code pack_in_review), the deploy repo moved (code conflict, which alone is worth sending again), or an install record in the deploy repo doesn't parse (code pack_record_unreadable). ``objects`` names what stands in the way for pack_object_taken, pack_in_use and pack_needs_unmet, where that is an object or a pack",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The parameters don't fit or the folder is broken (code invalid_pack), an org isn't registered (code unknown_org), an install names no org (code validation_error), or the engine would refuse an object if it were saved by itself (code pack_content_refused)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "packs",
+          "resource": "packs",
+          "hierarchy": [
+            "packs"
+          ],
+          "verb": "remove",
+          "read_only": false,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "packs:write"
+        }
+      }
+    },
     "/api/v1/lifecycle": {
       "get": {
         "tags": [
@@ -39804,6 +40608,20 @@
         ],
         "title": "AccountResponse",
         "description": "Account detail -- password_hash is NEVER included."
+      },
+      "Action": {
+        "type": "string",
+        "enum": [
+          "create",
+          "update",
+          "unchanged",
+          "delete",
+          "keep",
+          "release",
+          "missing"
+        ],
+        "title": "Action",
+        "description": "What a change does to one object."
       },
       "ActionDef": {
         "properties": {
@@ -42256,6 +43074,14 @@
         ],
         "title": "CelCheckResponse",
         "description": "Result of a single CEL expression check."
+      },
+      "ChangeName": {
+        "type": "string",
+        "enum": [
+          "install",
+          "update",
+          "remove"
+        ]
       },
       "ChangeOwnPasswordRequest": {
         "properties": {
@@ -50080,6 +50906,329 @@
         "title": "OrphanedGroupInfo",
         "description": "A group its provider no longer backs."
       },
+      "PackApp": {
+        "properties": {
+          "app": {
+            "type": "string",
+            "title": "App"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source",
+            "description": "The source it runs for, null for a stack-wide app"
+          }
+        },
+        "type": "object",
+        "required": [
+          "app"
+        ],
+        "title": "PackApp",
+        "description": "An app a pack needs."
+      },
+      "PackChangeResponse": {
+        "properties": {
+          "review_required": {
+            "type": "boolean",
+            "title": "Review Required",
+            "description": "True when production+team sent the write to a review branch: main is unchanged and the apps follow once the branch is merged",
+            "default": false
+          },
+          "pr_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pr Url",
+            "description": "The review PR, where a forge is configured to open one"
+          },
+          "review_branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review Branch",
+            "description": "The branch carrying the write, while it awaits review"
+          },
+          "pack": {
+            "type": "string",
+            "title": "Pack"
+          },
+          "change": {
+            "$ref": "#/components/schemas/ChangeName"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "title": "Dry Run",
+            "description": "Whether this only says what the change would do"
+          },
+          "changed": {
+            "type": "boolean",
+            "title": "Changed",
+            "description": "Whether there is anything to write"
+          },
+          "from_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "From Version"
+          },
+          "to_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "To Version"
+          },
+          "objects": {
+            "items": {
+              "$ref": "#/components/schemas/PackObjectChange"
+            },
+            "type": "array",
+            "title": "Objects"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Warnings"
+          },
+          "commit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Commit",
+            "description": "The one commit with the pack's objects and its install record"
+          },
+          "sources_pending": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Sources Pending",
+            "description": "Sources with a table the engine creates next, or once the review merges. GET the pack to see them land"
+          },
+          "sources_removing": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Sources Removing",
+            "description": "Deleted sources whose apps and Search entry the engine takes down next"
+          },
+          "topics_left": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Topics Left",
+            "description": "Kafka topics of the sources the change deletes. They stay, as the tables do, and the operator deletes them on the broker"
+          }
+        },
+        "type": "object",
+        "required": [
+          "pack",
+          "change",
+          "dry_run",
+          "changed"
+        ],
+        "title": "PackChangeResponse",
+        "description": "What a change did, or would do."
+      },
+      "PackDetail": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title",
+            "default": ""
+          },
+          "summary": {
+            "type": "string",
+            "title": "Summary",
+            "default": ""
+          },
+          "licence": {
+            "type": "string",
+            "title": "Licence",
+            "default": ""
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version",
+            "description": "The version shipped, null once the engine no longer ships it"
+          },
+          "installed_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Installed Version",
+            "description": "Null where not installed"
+          },
+          "update_available": {
+            "type": "boolean",
+            "title": "Update Available",
+            "default": false
+          },
+          "orgs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Orgs",
+            "description": "The orgs it is installed for"
+          },
+          "problem": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Problem",
+            "description": "Why the shipped folder or the install record can't be used"
+          },
+          "needs_dfe": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Needs Dfe",
+            "description": "The DFE versions. Null for a caller who doesn't read every org"
+          },
+          "needs_packs": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Needs Packs",
+            "description": "Null for a caller who doesn't read every org"
+          },
+          "needs_apps": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/PackApp"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Needs Apps",
+            "description": "Null for a caller who doesn't read every org"
+          },
+          "parameters": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/PackParameter"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parameters",
+            "description": "Null for a caller who doesn't read every org"
+          },
+          "objects": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/PackObject"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Objects",
+            "description": "Null for a caller who doesn't read every org"
+          },
+          "unfinished": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unfinished",
+            "description": "What the engine's last background pass could not do for any pack or source, each with its reason. The next pass tries it again. Null before the engine's first pass, and for a caller who doesn't read every org"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "title": "PackDetail",
+        "description": "One pack in full."
+      },
       "PackInfo": {
         "properties": {
           "ref": {
@@ -50118,6 +51267,295 @@
         ],
         "title": "PackInfo",
         "description": "A generatable schema pack (a meta schema under the schemas root)."
+      },
+      "PackInstallRequest": {
+        "properties": {
+          "parameters": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Parameters",
+            "description": "Values for the pack's parameters, by name. Null takes the pack's default"
+          },
+          "orgs": {
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Orgs",
+            "description": "The registered orgs that see the pack and that its hunts read"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "orgs"
+        ],
+        "title": "PackInstallRequest",
+        "description": "The orgs a pack is for, and its parameters."
+      },
+      "PackObject": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "installed",
+              "edited",
+              "missing"
+            ],
+            "title": "State",
+            "description": "edited and missing are an operator's doing, which an update leaves alone"
+          },
+          "applied": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Applied",
+            "description": "For a source with a table of its own: whether that is deployed. For a dashboard or search: whether the console held the pack when last asked. Null for the rest"
+          }
+        },
+        "type": "object",
+        "required": [
+          "kind",
+          "name",
+          "state"
+        ],
+        "title": "PackObject",
+        "description": "One object an installed pack owns."
+      },
+      "PackObjectChange": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "title": "Kind",
+            "description": "sources, rules, hunts, console/dashboards, console/searches, or helmvars for the values overlay of an app"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "action": {
+            "$ref": "#/components/schemas/Action",
+            "description": "create, update, unchanged or delete. keep: an operator edited it, so the edits stay, and a hunt loses an org the install dropped and gains one it added. release: edited or used elsewhere, so it stays and is no longer the pack's. missing: an operator deleted it, so it stays deleted. The console keeps a dashboard or search edited there, whatever the action says"
+          },
+          "differs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Differs",
+            "description": "For a kept object, each path where it differs from the pack's"
+          }
+        },
+        "type": "object",
+        "required": [
+          "kind",
+          "name",
+          "action"
+        ],
+        "title": "PackObjectChange",
+        "description": "What a change does to one object."
+      },
+      "PackParameter": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "type": {
+            "$ref": "#/components/schemas/ParameterType"
+          },
+          "description": {
+            "type": "string",
+            "title": "Description"
+          },
+          "default": {
+            "title": "Default"
+          },
+          "secret": {
+            "type": "boolean",
+            "title": "Secret",
+            "description": "It takes a reference to a secret, never the secret itself",
+            "default": false
+          },
+          "value": {
+            "title": "Value",
+            "description": "The value set at install, null for the default"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "type",
+          "description"
+        ],
+        "title": "PackParameter",
+        "description": "One value a pack asks for."
+      },
+      "PackPlanRequest": {
+        "properties": {
+          "parameters": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Parameters",
+            "description": "Values for the pack's parameters, by name. Null takes the pack's default"
+          },
+          "orgs": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+                },
+                "type": "array",
+                "minItems": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Orgs",
+            "description": "The registered orgs, in place of the current ones"
+          },
+          "change": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChangeName"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The change to plan: an update where the pack is installed, else an install"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "PackPlanRequest",
+        "description": "The change to plan."
+      },
+      "PackSummary": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title",
+            "default": ""
+          },
+          "summary": {
+            "type": "string",
+            "title": "Summary",
+            "default": ""
+          },
+          "licence": {
+            "type": "string",
+            "title": "Licence",
+            "default": ""
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version",
+            "description": "The version shipped, null once the engine no longer ships it"
+          },
+          "installed_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Installed Version",
+            "description": "Null where not installed"
+          },
+          "update_available": {
+            "type": "boolean",
+            "title": "Update Available",
+            "default": false
+          },
+          "orgs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Orgs",
+            "description": "The orgs it is installed for"
+          },
+          "problem": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Problem",
+            "description": "Why the shipped folder or the install record can't be used"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "title": "PackSummary",
+        "description": "One pack, shipped or installed."
+      },
+      "PackUpdateRequest": {
+        "properties": {
+          "parameters": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Parameters",
+            "description": "Values for the pack's parameters, by name. Null takes the pack's default"
+          },
+          "orgs": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+                },
+                "type": "array",
+                "minItems": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Orgs",
+            "description": "The registered orgs, in place of the current ones"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "PackUpdateRequest",
+        "description": "New settings for an installed pack. What is left out stays as installed."
       },
       "Page_APIKeyResponse_": {
         "properties": {
@@ -51259,6 +52697,44 @@
         ],
         "title": "Page[PackInfo]"
       },
+      "Page_PackSummary_": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/PackSummary"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "next_page_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Page Token"
+          },
+          "total_size": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Size"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "title": "Page[PackSummary]"
+      },
       "Page_PipelineTemplate_": {
         "properties": {
           "items": {
@@ -52096,6 +53572,19 @@
         ],
         "title": "ParamSpec",
         "description": "A constrained invoke-time parameter.\n\nEvery param carries a CLOSED constraint - an enum carries its full value\nlist, a numeric carries both bounds. There is deliberately NO free-string\ntype: an unconstrained param would reopen the hole curation closed."
+      },
+      "ParameterType": {
+        "type": "string",
+        "enum": [
+          "string",
+          "integer",
+          "number",
+          "boolean",
+          "list",
+          "org"
+        ],
+        "title": "ParameterType",
+        "description": "What a parameter's value may be."
       },
       "PatchArtifactRequest": {
         "properties": {
@@ -53333,6 +54822,8 @@
           "org:write",
           "org:delete",
           "org:ingest_credentials:write",
+          "packs:read",
+          "packs:write",
           "pipeline:read",
           "pipeline:write",
           "query:read",
@@ -53429,6 +54920,8 @@
           "org_write",
           "org_delete",
           "org_ingest_credentials_write",
+          "packs_read",
+          "packs_write",
           "pipeline_read",
           "pipeline_write",
           "query_read",

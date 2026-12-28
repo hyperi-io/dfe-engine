@@ -214,6 +214,20 @@ def test_a_fire_waits_for_the_safe_horizon_then_the_cap_and_the_overlap_finish_t
     assert skipped == [0, 30, 30]
 
 
+def test_renewing_or_releasing_a_lease_never_fails_on_its_own_quorum(cluster):
+    """A release that failed after its row landed made a finished fire count as a failed one.
+
+    With a sink per thread about 1 write in 25 failed, so 200 pass by luck 3 times in 10,000.
+    """
+    db, _writer, reader = cluster
+    coord = ChCoordinator(reader, database=db, sleep=lambda _s: None, monotonic=lambda: 0.0)
+
+    for fire in range(100):
+        assert coord.try_claim("lease", fire)
+        assert coord.renew("lease", fire)
+        coord.release("lease", fire)
+
+
 def _sleep_until(epoch: int) -> None:
     """Wait for the real clock, which both the runner and the server's horizon read."""
     remaining = epoch - time.time()

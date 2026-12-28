@@ -55,6 +55,7 @@ from dfe_engine.hunts.hunt_config_registry import default_display_name
 from dfe_engine.hunts.rule_condition import RuleCondition
 from dfe_engine.hunts.rule_creation_service import (
     CostEstimate,
+    RuleCreateResult,
     RuleReading,
     service_from_settings,
 )
@@ -494,34 +495,11 @@ def create_rule(
     A production+team write is routed to a review branch instead of the branch the
     runner git-syncs, and the ``X-DFE-Review-Required`` header says so.
     """
-    from dfe_engine.hunts.rule_creation_service import RuleCreateRequest as SvcRequest
-
     if registry.name_exists(body.name):
         raise ProblemError(409, f"Rule '{body.name}' already exists", code="conflict")
 
-    service = _rule_service(settings, sources)
-    display = (
-        body.display_name if body.display_name is not None else default_display_name(body.name)
-    )
-
-    svc_request = SvcRequest(
-        name=display,
-        severity=body.severity,
-        source_type=body.source_type,
-        user_sql=body.user_sql,
-        where_clause=body.where_clause,
-        condition=body.condition,
-        cel_filter=body.cel_filter,
-        hunt_name=body.hunt_name,
-        source=body.source,
-        estimate_cost=body.estimate_cost,
-        cost_window_minutes=body.cost_window_minutes,
-    )
-
     fence = preview_tenant_ids(request, user, hunts, body.name, body.hunt_name)
-    result = service.create_rule(svc_request, body.name, tenant_ids=fence)
-    _refuse_uncompilable(result)
-    _refuse_matches_everything(result)
+    result = checked_new_rule(body, settings, sources, tenant_ids=fence)
     outcome = save_new_rule(registry, result.rule, request=request, user=user)
     apply_review_headers(response, outcome)
     audit_resource_change(user.user_id, "rule", body.name, "created", review_audit_detail(outcome))
@@ -966,6 +944,54 @@ def _rule_service(settings: Settings, sources: Any = None):
     return service_from_settings(
         settings, is_source=source_check(sources) if sources is not None else None
     )
+
+
+def checked_new_rule(
+    body: RuleCreateRequest,
+    settings: Settings,
+    sources: Any,
+    *,
+    tenant_ids: list[str] | None = None,
+    plan: bool = True,
+    measure_volume: bool = True,
+) -> RuleCreateResult:
+    """Read a new rule and run every check its save runs, writing nothing.
+
+    Args:
+        body: The rule.
+        settings: The engine settings.
+        sources: The source registry that has to carry the source it names.
+        tenant_ids: The orgs the volume preview counts, None for every org.
+        plan: Whether ClickHouse resolves the condition against the source's table.
+        measure_volume: Whether to run the volume preview.
+
+    Raises:
+        ProblemError: 422, as :func:`create_rule` answers.
+    """
+    from dfe_engine.hunts.rule_creation_service import RuleCreateRequest as SvcRequest
+
+    display = (
+        body.display_name if body.display_name is not None else default_display_name(body.name)
+    )
+    request = SvcRequest(
+        name=display,
+        severity=body.severity,
+        source_type=body.source_type,
+        user_sql=body.user_sql,
+        where_clause=body.where_clause,
+        condition=body.condition,
+        cel_filter=body.cel_filter,
+        hunt_name=body.hunt_name,
+        source=body.source,
+        estimate_cost=body.estimate_cost,
+        measure_volume=measure_volume,
+        cost_window_minutes=body.cost_window_minutes,
+    )
+    service = _rule_service(settings, sources)
+    result = service.create_rule(request, body.name, tenant_ids=tenant_ids, plan=plan)
+    _refuse_uncompilable(result)
+    _refuse_matches_everything(result)
+    return result
 
 
 def _resolved(source: str | None, source_table: str | None, sources: Any) -> str | None:

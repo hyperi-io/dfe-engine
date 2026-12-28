@@ -22,6 +22,7 @@ from dfe_engine.gitops.repo import (
     GitopsRepo,
     GitopsUnavailableError,
     PublishResult,
+    read_scope,
 )
 from dfe_engine.settings import GitopsReadSettings, GitopsWriteSettings
 from tests.support.present import present
@@ -369,6 +370,28 @@ def test_refresh_serves_this_clone_when_the_deploy_repo_is_unreachable(tmp_path:
     assert repo.refresh() is False
     assert repo.head_revision() == head
     assert (tmp_path / "a" / "README").read_text() == "seed\n"
+
+
+def test_following_the_remote_says_whether_it_answered_this_call(tmp_path: Path) -> None:
+    remote, branch = _seeded_remote(tmp_path)
+    repo = GitopsRepo(local_path=str(tmp_path / "a"), repo_url=remote, branch=branch, push=True)
+    other = GitopsRepo(local_path=str(tmp_path / "b"), repo_url=remote, branch=branch, push=True)
+    repo.ensure()
+    other.ensure()
+    assert repo.follow_remote() is True
+
+    with read_scope():
+        repo.refresh()
+        other.publish({"b.yaml": "b: 1\n"}, message="from b")
+        # A read reuses the head of its scope, and this doesn't.
+        assert (repo.refresh(), repo.follow_remote()) == (False, True)
+        assert repo.head_revision() == other.head_revision()
+
+        shutil.move(remote, f"{remote}-away")
+        assert repo.follow_remote() is False
+        # Another thread's read, answered just before the remote went.
+        repo._note_reachable()
+        assert repo.follow_remote() is False
 
 
 class _RecordingLogger:

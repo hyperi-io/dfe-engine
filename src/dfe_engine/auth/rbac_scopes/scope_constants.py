@@ -96,6 +96,11 @@ org_scopes = {
     "org_ingest_credentials_write": "org:ingest_credentials:write",
 }
 
+packs_scopes = {
+    "packs_read": "packs:read",
+    "packs_write": "packs:write",
+}
+
 pipeline_scopes = {
     "pipeline_read": "pipeline:read",
     "pipeline_write": "pipeline:write",

@@ -31,6 +31,7 @@ from dfe_engine.api.v1.oidc_login import router as oidc_login_router
 from dfe_engine.api.v1.oidc_providers import router as oidc_providers_router
 from dfe_engine.api.v1.operations import router as operations_router
 from dfe_engine.api.v1.orgs import router as orgs_router
+from dfe_engine.api.v1.packs import router as packs_router
 from dfe_engine.api.v1.pipeline import router as pipeline_router
 from dfe_engine.api.v1.queries import router as queries_router
 from dfe_engine.api.v1.recovery import router as recovery_router
@@ -154,6 +155,8 @@ def build_v1_router(settings: DFESettings) -> APIRouter:
     v1_router.include_router(library_router)
     v1_router.include_router(governance_router)
     v1_router.include_router(gitops_router)
+    # Versioned folders of content, each installed into the deploy repo as one commit
+    v1_router.include_router(packs_router)
     v1_router.include_router(lifecycle_router)
     v1_router.include_router(authoring_router)
     # Runtime client-config bootstrap for the UI (public, no secrets)

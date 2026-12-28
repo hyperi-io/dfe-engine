@@ -203,7 +203,13 @@ def _pod(driver: _Driver, owner: str) -> ChCoordinator:
     )
 
 
-_QUORUM = {"insert_quorum_parallel": 0, "insert_quorum_timeout": 10_000, "async_insert": 0}
+_QUORUM = {
+    "insert_quorum_parallel": 0,
+    "insert_quorum_timeout": 10_000,
+    "async_insert": 0,
+    "max_threads": 1,
+    "max_insert_threads": 1,
+}
 
 
 @pytest.mark.parametrize(

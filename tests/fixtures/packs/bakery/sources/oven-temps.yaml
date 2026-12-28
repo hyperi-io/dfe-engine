@@ -1,0 +1,21 @@
+# Project:   dfe-engine
+# File:      tests/fixtures/packs/bakery/sources/oven-temps.yaml
+# Purpose:   The bakery pack's oven readings
+# Language:  YAML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+source: oven-temps
+display_name: Oven temperatures
+description: One row a reading, cold below ${min_celsius} degrees.
+header:
+  type: common-header/timeseries
+  version: 1.0.4
+match:
+  field: kind
+  operator: equals
+  value: oven
+schema:
+  meta_schema: meta/syslog
+  meta_schema_version: 1.0.0

@@ -21,7 +21,7 @@ from dfe_engine.source.deployment import (
 )
 from dfe_engine.source.models import SchemaColumn, Source
 from dfe_engine.source.type_registry import TypeRegistry
-from dfe_engine.yaml_utils import yaml_dump, yaml_load
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS, yaml_dump, yaml_load
 
 
 class TestQualifyDdl:
@@ -189,43 +189,24 @@ class TestSourceDeploymentStore:
         assert doc["versions"]["1.0.0"]["create_table"].startswith("CREATE TABLE")
         assert doc["versions"]["1.0.0"]["applied"] is True
 
-    def test_migrates_legacy_per_version_files(self, tmp_path: Path):
+    @pytest.mark.parametrize("stored", ["- a", "source: other", "versions: {}", "a: ["])
+    def test_a_file_that_is_no_record_of_the_source_is_never_read_as_none(
+        self, tmp_path: Path, stored: str
+    ):
         store = SourceDeploymentStore(
             builds_dir=tmp_path / "builds",
             plans_dir=tmp_path / "plans",
             deploys_dir=tmp_path / "deploys",
         )
-        legacy = tmp_path / "plans" / "evt"
-        legacy.mkdir(parents=True)
-        yaml_dump(
-            {
-                "source_name": "evt",
-                "version": "1.0.0",
-                "planned_at": "2026-01-01T00:00:00+00:00",
-                "ready": True,
-                "statements": ["SELECT 1"],
-            },
-            legacy / "1.0.0.yaml",
-        )
-        loaded = store.load_plan("evt", "1.0.0")
-        assert loaded is not None
-        assert loaded.statements == ["SELECT 1"]
-        assert (tmp_path / "plans" / "evt.yaml").is_file()
+        for root in (store.builds_dir, store.plans_dir, store.deploys_dir):
+            root.mkdir(exist_ok=True)
+        (store.deploys_dir / "evt.yaml").write_text(stored, encoding="utf-8")
+        (store.builds_dir / "built.yaml").write_text("source: built", encoding="utf-8")
 
-    def test_legacy_files_pick_the_highest_version_not_the_last_string(self, tmp_path: Path):
-        store = SourceDeploymentStore(
-            builds_dir=tmp_path / "builds",
-            plans_dir=tmp_path / "plans",
-            deploys_dir=tmp_path / "deploys",
-        )
-        legacy = tmp_path / "plans" / "evt"
-        legacy.mkdir(parents=True)
-        for vid in ("1.9.0", "1.10.0"):
-            plan = {"version": vid, "planned_at": "2026-01-01T00:00:00+00:00", "ready": True}
-            yaml_dump(plan, legacy / f"{vid}.yaml")
+        with pytest.raises(STORED_YAML_ERRORS):
+            store.load_deploy_document("evt")
 
-        assert store.load_plan("evt", "1.9.0") is not None
-        assert yaml_load(tmp_path / "plans" / "evt.yaml")["current"] == "1.10.0"
+        assert store.recorded_names() == ["built", "evt"]
 
     @pytest.mark.parametrize("name", ["../outside", "nested/outside", "/outside", ""])
     def test_a_name_that_is_not_a_source_label_reads_and_removes_nothing(

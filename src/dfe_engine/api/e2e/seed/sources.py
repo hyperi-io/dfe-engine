@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from scalo.logger import logger
 
 from dfe_engine.api.e2e.seed.base import Seed
+from dfe_engine.source.deployment import SourceDeploymentStore
 from dfe_engine.source.models import (
     SourceFetcher,
     SourceHeader,
@@ -197,6 +198,9 @@ class Sources(Seed):
             if entry.get("resource_type") == "core":
                 continue
             registry.delete_source(str(entry["source"]), created_by=SEED_ACTOR)
+            if self._settings is not None:
+                store = SourceDeploymentStore.from_settings(self._settings)
+                store.delete_source_records(str(entry["source"]))
 
     def seed_undeployed_source(self) -> bool:
         """Seed a source that is not deployed.

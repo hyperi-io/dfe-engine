@@ -1437,6 +1437,16 @@ class DeploymentSettings(BaseModel):
             "DFE_ENGINE_DEPLOYMENT_HOSTED_INSTANCES."
         ),
     )
+    pinned_charts: str = Field(
+        default="",
+        description=(
+            "The apps this deployment pins a chart digest for, separated by commas. "
+            "Injected by a deployer that renders one Argo CD application a values "
+            "overlay, where an app with no pin never deploys. A pack that needs an app "
+            "outside it is refused. Empty means not known, which leaves a warning. "
+            "DFE_ENGINE_DEPLOYMENT_PINNED_CHARTS."
+        ),
+    )
     apply_command: str = Field(
         default="",
         description=(
@@ -2086,8 +2096,8 @@ class GitopsSettings(BaseModel):
         default=60.0,
         gt=0.0,
         description=(
-            "How often a production+team engine reads main for a source deploy whose "
-            "review has merged and applies it, seconds."
+            "How often the engine brings its tables, apps and dashboards into step with "
+            "the sources and packs on the deploy repo's main, seconds."
         ),
     )
     read: GitopsReadSettings = Field(default_factory=GitopsReadSettings)
@@ -3100,6 +3110,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_DEPLOYMENT_APP_CONFIG_MOUNT": "deployment.app_config_mount",
             "DFE_ENGINE_DEPLOYMENT_APP_ENV_DIR": "deployment.app_env_dir",
             "DFE_ENGINE_DEPLOYMENT_HOSTED_INSTANCES": "deployment.hosted_instances",
+            "DFE_ENGINE_DEPLOYMENT_PINNED_CHARTS": "deployment.pinned_charts",
             "DFE_ENGINE_DEPLOYMENT_CREDENTIAL_COMMAND": "deployment.credential_command",
             "DFE_ENGINE_DEPLOYMENT_ROTATION_COMMAND": "deployment.rotation_command",
             "DFE_ENGINE_DEPLOYMENT_APPLY_COMMAND": "deployment.apply_command",

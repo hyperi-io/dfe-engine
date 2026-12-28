@@ -1,0 +1,79 @@
+{
+  "name": "demo-telco-bgp-peers",
+  "tags": [
+    "demo"
+  ],
+  "tiles": [
+    {
+      "config": {
+        "configType": "sql",
+        "displayType": "table",
+        "name": "Peers by flaps, flapping first (24 hours behind real time)",
+        "source": "bgp-updates",
+        "sqlTemplate": "SELECT splitByChar('-', toString(_json.attrs.source_id))[2] AS \"Peer\",\n       concat('rrc', splitByChar('-', toString(_json.attrs.source_id))[1]) AS \"Collector\",\n       anyIf(JSONExtract(toString(_json.attrs.path), 'Array(Nullable(Int64))')[1], toString(_json.type) = 'A') AS \"Peer AS\",\n       countIf(toString(_json.type) = 'W') AS \"Withdrawals\",\n       countIf(toString(_json.type) = 'A') AS \"Announcements\",\n       least(\"Withdrawals\", \"Announcements\") AS \"Flaps\",\n       uniqExact(toString(_json.attrs.target_prefix)) AS \"Prefixes\"\nFROM `${data_database}`.`bgp-updates`\nWHERE $__timeFilter(_timestamp + INTERVAL 24 HOUR)\nGROUP BY 1, 2\nORDER BY \"Flaps\" DESC, \"Withdrawals\" DESC\nLIMIT 15"
+      },
+      "h": 8,
+      "id": "peers",
+      "w": 24,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "config": {
+        "configType": "sql",
+        "displayType": "stacked_bar",
+        "name": "Announcements and withdrawals per minute",
+        "source": "bgp-updates",
+        "sqlTemplate": "SELECT $__timeInterval(_timestamp + INTERVAL 24 HOUR) AS ts,\n       if(toString(_json.type) = 'W', 'withdrawal', 'announcement') AS kind,\n       count() * 60 / $__interval_s AS \"updates/min\"\nFROM `${data_database}`.`bgp-updates`\nWHERE $__timeFilter(_timestamp + INTERVAL 24 HOUR)\nGROUP BY ts, kind\nORDER BY ts"
+      },
+      "h": 7,
+      "id": "updates",
+      "w": 12,
+      "x": 0,
+      "y": 8
+    },
+    {
+      "config": {
+        "configType": "sql",
+        "displayType": "line",
+        "name": "Withdrawals per minute, the five busiest peers",
+        "source": "bgp-updates",
+        "sqlTemplate": "SELECT $__timeInterval(_timestamp + INTERVAL 24 HOUR) AS ts,\n       concat(splitByChar('-', toString(_json.attrs.source_id))[2], ' (rrc', splitByChar('-', toString(_json.attrs.source_id))[1], ')') AS peer,\n       count() * 60 / $__interval_s AS \"withdrawals/min\"\nFROM `${data_database}`.`bgp-updates`\nWHERE $__timeFilter(_timestamp + INTERVAL 24 HOUR) AND toString(_json.type) = 'W' AND toString(_json.attrs.source_id) IN (\n  SELECT toString(_json.attrs.source_id) FROM `${data_database}`.`bgp-updates`\n  WHERE $__timeFilter(_timestamp + INTERVAL 24 HOUR) AND toString(_json.type) = 'W'\n  GROUP BY 1 ORDER BY count() DESC LIMIT 5)\nGROUP BY ts, peer\nORDER BY ts",
+        "fillNulls": false
+      },
+      "h": 7,
+      "id": "flappers",
+      "w": 12,
+      "x": 12,
+      "y": 8
+    },
+    {
+      "config": {
+        "configType": "sql",
+        "displayType": "table",
+        "name": "Peers over 20 withdrawals a minute",
+        "source": "bgp-updates",
+        "sqlTemplate": "SELECT formatDateTime(toStartOfMinute(_timestamp), '%H:%i') AS \"RIS minute (UTC)\",\n       concat(splitByChar('-', toString(_json.attrs.source_id))[2], ' (rrc', splitByChar('-', toString(_json.attrs.source_id))[1], ')') AS \"Peer\",\n       count() AS \"Withdrawals\"\nFROM `${data_database}`.`bgp-updates`\nWHERE toString(_json.type) = 'W' AND $__timeFilter(_timestamp + INTERVAL 24 HOUR)\nGROUP BY toStartOfMinute(_timestamp), 1, 2\nHAVING \"Withdrawals\" > 20\nORDER BY toStartOfMinute(_timestamp) DESC, 3 DESC\nLIMIT 20"
+      },
+      "h": 6,
+      "id": "bursts",
+      "w": 12,
+      "x": 0,
+      "y": 15
+    },
+    {
+      "config": {
+        "configType": "sql",
+        "displayType": "table",
+        "name": "Prefixes watched",
+        "source": "bgp-updates",
+        "sqlTemplate": "SELECT toString(_json.attrs.target_prefix) AS \"Prefix\",\n       anyIf(JSONExtract(toString(_json.attrs.path), 'Array(Nullable(Int64))')[-1], toString(_json.type) = 'A') AS \"Origin AS\",\n       countIf(toString(_json.type) = 'A') AS \"Announcements\",\n       countIf(toString(_json.type) = 'W') AS \"Withdrawals\",\n       uniqExact(toString(_json.attrs.source_id)) AS \"Peers\"\nFROM `${data_database}`.`bgp-updates`\nWHERE $__timeFilter(_timestamp + INTERVAL 24 HOUR)\nGROUP BY 1\nORDER BY \"Announcements\" + \"Withdrawals\" DESC"
+      },
+      "h": 6,
+      "id": "prefixes",
+      "w": 12,
+      "x": 12,
+      "y": 15
+    }
+  ]
+}

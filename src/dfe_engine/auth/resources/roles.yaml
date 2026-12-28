@@ -115,6 +115,7 @@ roles:
       - "oidc:read"
       - "oidc:write"
       - "oidc:delete"
+      - "packs:read"
   org_viewer:
     description: "Org-restricted data viewer"
     resource_type: core

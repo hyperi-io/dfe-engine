@@ -6,7 +6,7 @@ whole life, so nothing here depends on the broker's `auto.create.topics.enable` 
 which creates a mis-partitioned, unmanaged topic on first produce, and is
 unavailable on Confluent Cloud's non-Dedicated tiers anyway.
 
-The deploy creates a source's topics and the delete removes them. The old `_load` topic of a version that dropped its transform goes once its transform instance has left the deploy repo, the transform's consumer group has no live member, and no consumer group has records left to read on it. The apps reconcile after a later source write, `POST /api/v1/sources/reconcile-apps`, or the engine's next start deletes it. A transform with no consumer group the engine can name keeps the topic. Everything else
+The deploy creates a source's topics and an operator's delete of the source removes them. Removing a [pack](../control-plane/packs.md), or merging a source's delete, leaves them, as it leaves the table. The old `_load` topic of a version that dropped its transform goes once its transform instance has left the deploy repo, the transform's consumer group has no live member, and no consumer group has records left to read on it. The apps reconcile after a later source write, `POST /api/v1/sources/reconcile-apps`, or the engine's next start deletes it. A transform with no consumer group the engine can name keeps the topic. Everything else
 is `/api/v1/kafka/topics`.
 
 A pipeline you run yourself writes these same topics, as a source's origin or its transform, and [external-pipelines.md](external-pipelines.md) says which and in which consumer group.

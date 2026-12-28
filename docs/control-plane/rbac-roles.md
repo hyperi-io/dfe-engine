@@ -159,6 +159,7 @@ The routes enforce more domains than this table lists (accounts, groups, API key
 | `deployment` | `read`, `write`, `*` |
 | `org` | `read`, `write`, `*` |
 | `usage` | `read` |
+| `packs` | `read`, `write`, `*` |
 | `argo` | `{resource}:{action}` (open-ended) |
 
 `query:write` saves searches and dashboards in Observe ([section 7.2](rbac-orgs.md#72-teams-and-connections)). The per-service actions of `service` are `config:read`, `config:write`, `metrics:read` and `*`. Only `service` is scoped by service: its `config` and `metrics` actions take the form `service:{name}:{action}`.
@@ -168,6 +169,10 @@ The usage scope:
 `usage:read` opens `GET /api/v1/usage` and `GET /api/v1/usage/overview` ([ui-api-guide.md](ui-api-guide.md#usage-apiv1usage)). Five built-in roles hold it: `infra_admin`, `infra_viewer`, `dfe_operator`, `org_admin` and `org_viewer`. `admin` holds it through `*`. A changed built-in grant reaches an existing deployment at its next restart, see [2.2](#22-role-definitions).
 
 A grant at system scope or at an org's scope opens both routes. A holder with a grant that reads every org sees the whole deployment and may name any org. Any other holder is held to the orgs it holds that grant `usage:read`. `org_viewer` is scoped, so it is always held. The reads are described in [rbac-engine-reads.md](rbac-engine-reads.md#usage-reads).
+
+The packs scopes:
+
+`packs:read` lists the [packs](packs.md) and `packs:write` plans, installs, updates and removes them. `packs:write` works at system scope alone. `org_admin` has `packs:read`, which shows it the packs installed for its orgs and nothing else. `admin` holds both through `*`.
 
 ## 2.4 Wildcard Permission Matching
 

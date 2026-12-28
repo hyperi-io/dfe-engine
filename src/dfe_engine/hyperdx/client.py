@@ -23,8 +23,8 @@ against that user's own token, and an engine-written connection would hand every
 team the same credential and stop the fork provisioning the per-org one
 (dfe-engine#124).
 
-The one exception to session scope is the fork's ``/dfe/sources`` routes, which
-act on every team rather than the caller's: the engine's own team has no
+The exceptions to session scope are the fork's ``/dfe/sources`` and ``/dfe/packs``
+routes, which act on other teams than the caller's: the engine's own team has no
 connection and no humans, so a DFE source written there reaches nobody.
 
 All operations are **non-fatal**: if HyperDX is unreachable, failures are
@@ -61,6 +61,8 @@ from dfe_engine.outbound_tls import OutboundTls
 # AsyncHttpClient default of 30s x 3 retries.
 _TIMEOUT_SECONDS = 5.0
 _RETRIES = 0
+# A pack write touches every object on every team, and only a background pass makes one.
+_BACKGROUND_TIMEOUT_SECONDS = 60.0
 # After the fork proves unreachable the breaker re-probes once this window elapses,
 # so a fork that boots after the engine recovers without an engine restart.
 RETRY_AFTER_SECONDS = 60.0
@@ -74,6 +76,11 @@ def _is_unreachable(exc: BaseException) -> bool:
     if isinstance(exc, httpx.HTTPStatusError):
         return exc.response.status_code >= 500
     return isinstance(exc, httpx.TransportError)
+
+
+def _refuses_connections(exc: BaseException) -> bool:
+    """Whether nothing took the connection. One big write that fails says no more than that."""
+    return isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
 
 
 class HyperDXClient:
@@ -188,6 +195,55 @@ class HyperDXClient:
         return data if isinstance(data, dict) else None
 
     # ------------------------------------------------------------------
+    # Packs (the dashboards and saved searches of each, on the teams it is for)
+    # ------------------------------------------------------------------
+
+    async def list_packs(self) -> list[dict[str, Any]] | None:
+        """List each pack HyperDX holds content of, or None on failure.
+
+        A list with an entry that names no pack is a failure, since what it holds isn't known.
+        """
+        data = await self._request("get", "/dfe/packs", op="list_packs")
+        packs = data.get("packs") if isinstance(data, dict) else None
+        if not isinstance(packs, list):
+            return None
+        whole = all(isinstance(p, dict) and isinstance(p.get("name"), str) for p in packs)
+        return packs if whole else None
+
+    async def put_pack(self, name: str, body: dict[str, Any]) -> list[dict[str, Any]] | None:
+        """Bring the teams *body* names to its set, and take the pack off any other.
+
+        Returns:
+            Each object that could not be written, or None on failure.
+        """
+        return await self._change_pack("put", name, body)
+
+    async def delete_pack(self, name: str) -> list[dict[str, Any]] | None:
+        """Take a pack off every team, leaving each object a user edited.
+
+        Returns:
+            Each object that could not be removed, or None on failure.
+        """
+        return await self._change_pack("delete", name)
+
+    async def _change_pack(
+        self, method: str, name: str, body: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]] | None:
+        data = await self._request(
+            method,
+            f"/dfe/packs/{name}",
+            json_body=body,
+            op=f"{method}_pack",
+            timeout=_BACKGROUND_TIMEOUT_SECONDS,
+            is_down=_refuses_connections,
+            pack=name,
+        )
+        failed = data.get("failed") if isinstance(data, dict) else None
+        if not isinstance(failed, list) or not all(isinstance(entry, dict) for entry in failed):
+            return None
+        return failed
+
+    # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
@@ -199,12 +255,14 @@ class HyperDXClient:
         json_body: dict[str, Any] | None = None,
         op: str,
         nothing_held_on: tuple[int, ...] = (),
+        timeout: float | None = None,
+        is_down: Callable[[BaseException], bool] = _is_unreachable,
         **log_fields: object,
     ) -> Any | None:
         """One non-fatal HTTP round trip, or None when it fails.
 
-        Only a failure that says HyperDX is unreachable (see ``_is_unreachable``) counts
-        against the breaker. A 4xx, an unreadable body or a token the engine could not
+        Only a failure that *is_down* reads as HyperDX being unreachable counts against
+        the breaker. A 4xx, an unreadable body or a token the engine could not
         mint fails the one call and leaves the breaker closed. A status in
         ``nothing_held_on`` is logged and answered as an empty result, not None.
         """
@@ -218,7 +276,7 @@ class HyperDXClient:
 
             async with AsyncHttpClient(
                 base_url=self._base_url,
-                timeout=_TIMEOUT_SECONDS,
+                timeout=_TIMEOUT_SECONDS if timeout is None else timeout,
                 retries=_RETRIES,
                 cafile=self._ca_cert,
                 **self._tls.http_kwargs(self._base_url),
@@ -232,9 +290,9 @@ class HyperDXClient:
                 # PUT/DELETE succeed with an empty body. Report success, not JSON.
                 result = response.json() if response.content else {}
         except Exception as exc:
-            if _is_unreachable(exc):
+            if is_down(exc) or (probing and _is_unreachable(exc)):
                 self._breaker.record_failure()
-            else:
+            elif not _is_unreachable(exc):
                 self._breaker.record_success()
             # The exception text names the request URL, so the log carries the class and the status.
             logger.warning(

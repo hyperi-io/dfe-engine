@@ -162,6 +162,8 @@ def default_registry() -> ResourceClassRegistry:
                 versioned=True,
                 layout=Layout.BUNDLE,
             ),
+            # packs class - one install record a pack: what it wrote, and for which orgs.
+            ResourceClass("packs", "packs", rbac_prefix="packs"),
             # governance class - RBAC + curated actions + protected-var policies
             ResourceClass("accounts", "governance/rbac/accounts", rbac_prefix="governance"),
             ResourceClass("groups", "governance/rbac/groups", rbac_prefix="governance"),

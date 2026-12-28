@@ -1,0 +1,16 @@
+name: Ovens
+tags: [bakery]
+tiles:
+  - id: coldest
+    x: 0
+    y: 0
+    w: 24
+    h: 8
+    config:
+      configType: sql
+      displayType: table
+      name: Coldest reading by oven, against ${min_celsius}
+      source: oven-temps
+      sqlTemplate: |-
+        SELECT toString(_json.oven) AS oven, min(toFloat64OrNull(toString(_json.celsius))) AS celsius
+        FROM `${data_database}`.`oven-temps` WHERE $__timeFilter(_timestamp) GROUP BY oven ORDER BY celsius

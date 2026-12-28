@@ -8,6 +8,7 @@ from dfe_engine.schema.schema_builder_v2 import SchemaBuildResult
 from dfe_engine.source.deployment import SourceDeploymentStore, artifact_from_build
 from dfe_engine.source.models import Source, SourceFetcher, SourceWriteRequest
 from dfe_engine.source.registry import (
+    SourceChangedError,
     SourceMatchConflictError,
     SourceNotFoundError,
     SourceRegistry,
@@ -147,6 +148,19 @@ class TestCRUD:
         assert registry.source_exists("filebeat")
 
         registry.delete_source("filebeat")
+        assert not registry.source_exists("filebeat")
+
+    def test_a_delete_never_takes_a_source_changed_since_it_was_read(
+        self, registry: SourceRegistry
+    ):
+        read = registry.save_source(_make_source("filebeat", match_value="filebeat"))
+        edited = registry.save_source(read.model_copy(update={"description": "Mine now"}))
+
+        with pytest.raises(SourceChangedError):
+            registry.delete_source("filebeat", expect=read)
+        assert registry.get_source("filebeat").description == "Mine now"
+
+        registry.delete_source("filebeat", expect=edited)
         assert not registry.source_exists("filebeat")
 
     def test_delete_nonexistent(self, registry: SourceRegistry):

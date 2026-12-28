@@ -467,6 +467,7 @@ dependencies = [
     { name = "msal" },
     { name = "numpy" },
     { name = "oauthlib" },
+    { name = "packaging" },
     { name = "pandas" },
     { name = "pydantic" },
     { name = "pyjwt", extra = ["crypto"] },
@@ -516,7 +517,7 @@ requires-dist = [
     { name = "confluent-kafka", specifier = ">=2.16.2" },
     { name = "croniter", specifier = ">=6.2.2" },
     { name = "cryptography", specifier = ">=50.0.0" },
-    { name = "dfe-schemas", specifier = ">=0.2.36,<1" },
+    { name = "dfe-schemas", specifier = ">=0.2.37,<1" },
     { name = "dulwich", specifier = ">=1.2.7" },
     { name = "faker", specifier = ">=40.43.0" },
     { name = "fastapi", specifier = ">=0.143.0" },
@@ -531,6 +532,7 @@ requires-dist = [
     { name = "msal", specifier = ">=1.37.0" },
     { name = "numpy", specifier = ">=2.5.4" },
     { name = "oauthlib", specifier = ">=4.0.1" },
+    { name = "packaging", specifier = ">=26.4" },
     { name = "pandas", specifier = ">=3.0.3" },
     { name = "pydantic", specifier = ">=2.14.1" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.15.1" },
@@ -570,14 +572,14 @@ dev = [
 
 [[package]]
 name = "dfe-schemas"
-version = "0.2.36"
+version = "0.2.37"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ruamel-yaml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a8/f6/1a61e6f2883a6550df81fcffe7c804a01bd496de2e59b99c0a52bf887e2a/dfe_schemas-0.2.36.tar.gz", hash = "sha256:fdbf340e4d8e7b08dce82b6ef0cab9761400cc458308acd0db2c54ea8690c9cd", size = 1367074, upload-time = "2026-12-26T15:11:20.796Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b4/ea/ab6a2dda155180a4e9a00c93c88d186d1f7050fea329c8aa465b30afff56/dfe_schemas-0.2.37.tar.gz", hash = "sha256:201193d7238ab86182d9b3df312f8c88fe4cd75188dc77f33b959d5c75c78333", size = 1384937, upload-time = "2026-12-28T12:39:00.871Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f7/3c/bbc03b22bb1e780d04bfc690b860d4ee03f8c006cc3e8c3b86ef00b690c5/dfe_schemas-0.2.36-py3-none-any.whl", hash = "sha256:e313c7b160821d36c136bf5a94dcf42f86190de5975f795f09ff539da9e371d9", size = 2831741, upload-time = "2026-12-26T15:11:19.502Z" },
+    { url = "https://files.pythonhosted.org/packages/93/dd/cf14b5b38a098124b053afa4e11ad32d9d5d7ee0958eba2603630d273c4a/dfe_schemas-0.2.37-py3-none-any.whl", hash = "sha256:2bb0c740785ef1d0d4960bd8d370014298620d6d09c249c6799897dd70184e96", size = 2846707, upload-time = "2026-12-28T12:38:59.109Z" },
 ]
 
 [[package]]
