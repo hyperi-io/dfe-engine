@@ -399,3 +399,32 @@ def test_a_new_version_waits_for_its_access_rules(ch_client, kafka_stack, kafka_
 
     assert version != first
     _assert_finished(ch_client, stack, name, version, loader, kafka_bootstrap)
+
+
+def test_a_view_is_recorded_once_its_access_rules_land(ch_client, kafka_stack):
+    stack = kafka_stack
+    name = f"rules-{uuid.uuid4().hex[:8]}"
+    body = _body(name, {"type": "timeseries", "version": "1.0.0"})
+    body["views"] = [{"standard": "ecs"}]
+    created = stack.client.post("/api/v1/sources", headers=stack.headers, json=body)
+    assert created.status_code == 201, created.text
+
+    with _rules_refused(f"{name}_ecs"):
+        resp = stack.client.post(f"/api/v1/sources/{name}/deploy", headers=stack.headers)
+        assert (resp.status_code, resp.json()["code"]) == (502, "access_rules_not_applied")
+    doc = _store(stack).load_deploy_document(name)
+    assert doc is None or not doc.live_views
+
+    _deploy(stack, name)
+
+    assert _has_rules(ch_client, stack.database, f"{name}_ecs")
+    doc = _store(stack).load_deploy_document(name)
+    assert doc is not None
+    assert list(doc.live_views) == ["ecs"]
+
+    with _rules_refused(f"{name}_ecs"):
+        resp = stack.client.post(f"/api/v1/sources/{name}/deploy", headers=stack.headers)
+        assert (resp.status_code, resp.json()["code"]) == (502, "access_rules_not_applied")
+    doc = _store(stack).load_deploy_document(name)
+    assert doc is not None
+    assert doc.live_views == {"ecs": ""}

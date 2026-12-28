@@ -39,7 +39,7 @@ source away again. Like the reconcile, neither ever fails the source write.
 import asyncio
 import contextlib
 import functools
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal, NamedTuple, NoReturn
@@ -3241,25 +3241,31 @@ def _refuse_invalid_schema(validation_errors: list[str]) -> None:
         )
 
 
-def _fence_source_table(ch: Any, database: str, source: Source, **how: Any) -> None:
-    """Put the tenant policy of a source's table in place.
+def _fence_source_table(
+    ch: Any, database: str, source: Source, *, views: Iterable[str] = (), **how: Any
+) -> None:
+    """Put the tenant policy of a source's table and its *views*, by standard, in place.
 
     Raises:
         ProblemError: 502 ``access_rules_not_applied`` when ClickHouse doesn't take it and the
             deployment isolates tenants.
     """
     from dfe_engine.governance.ch.bootstrap import tenant_isolation_enabled
-    from dfe_engine.governance.ch.reconciler import fence_tables
+    from dfe_engine.governance.ch.reconciler import TenantSettingRenamedError, fence_tables
 
     name = source.source
     try:
-        fence_tables(ch._client, database=database, tables=[source.table_name], **how)
+        tables = [source.table_name, *(f"{source.table_name}_{view}" for view in views)]
+        fence_tables(ch._client, database=database, tables=tables, **how)
     except Exception as exc:
         logger.warning("Tenant fence not applied for a deploy", source=name, error=str(exc))
         if tenant_isolation_enabled():
             raise ProblemError(
                 502,
-                f"ClickHouse didn't take the access rules of source '{name}', so it was not "
+                f"The access rules of source '{name}' can't be put in place, so it was not "
+                f"deployed. {exc}"
+                if isinstance(exc, TenantSettingRenamedError)
+                else f"ClickHouse didn't take the access rules of source '{name}', so it was not "
                 "deployed. Deploy again once ClickHouse takes them",
                 code=ACCESS_RULES_NOT_APPLIED,
                 source=name,
@@ -3374,8 +3380,15 @@ def _apply_source_schema(
             planned, applied = _plan_and_apply_ddl(
                 builder, source, version_id, result, ch=ch, db=db, name=name, platform=platform
             )
+            store = SourceDeploymentStore.from_settings(settings)
+            # Again now the columns are final, and for any table an earlier fence missed.
+            try:
+                _fence_source_table(ch, db, source, views=planned.views, with_unfenced=True)
+            except ProblemError:
+                store.mark_views_unfenced(source, planned.views)
+                raise
             # Under the DDL's lease: a view converge must not read the views as they were.
-            SourceDeploymentStore.from_settings(settings).save_live_views(
+            store.save_live_views(
                 source,
                 version_id,
                 applied=planned.views,
@@ -3391,9 +3404,6 @@ def _apply_source_schema(
         ) from exc
     except SchemaLockError as exc:
         raise _ch_unreadable(exc, name) from exc
-
-    # Again now the columns are final, and for any table an earlier fence missed.
-    _fence_source_table(ch, db, source, with_unfenced=True)
 
     return _AppliedSchema(
         source,

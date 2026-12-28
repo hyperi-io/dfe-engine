@@ -10,7 +10,8 @@
 pySigma parses the rule and applies its field-mapping pipeline. :class:`TreeBackend`
 then takes each test with its value still typed, so nothing here ever unpicks SQL text.
 Every test is either true or false on every event: a missing field fails its test, and
-so passes one under ``not``.
+so passes one under ``not``. A test for absence or for an empty value is the exception,
+which a missing field passes.
 """
 
 from collections.abc import Container, Mapping
@@ -51,7 +52,7 @@ from sigma.types import (
     SpecialChars,
 )
 
-type Test = Text | Regex | Number | Truth | Network | SameAs | Missing
+type Test = Text | Regex | Number | Truth | Network | SameAs | Missing | Empty
 type Node = Constant | AllOf | AnyOf | Not | Test
 type Part = str | SpecialChars
 type Place = Literal["whole", "start", "end", "anywhere"]
@@ -156,6 +157,16 @@ class Missing:
     field: str
 
 
+@dataclass(frozen=True, slots=True)
+class Empty:
+    """The field's value is empty, or the event has no such field.
+
+    An ingest transform may drop an empty value, so the two look the same.
+    """
+
+    field: str
+
+
 _ANY_TEXT = SpecialChars.WILDCARD_MULTI
 _OPERATORS: Mapping[CompareOperators, Literal["!=", "<", "<=", ">", ">="]] = {
     CompareOperators.LT: "<",
@@ -193,9 +204,16 @@ def _place(value: SigmaFieldReference) -> Place:
     return "end" if value.ends_with else "whole"
 
 
+def is_empty_value(value: SigmaType) -> bool:
+    """Return whether a rule's value is the empty string."""
+    return isinstance(value, SigmaString) and all(part == "" for part in value.s)
+
+
 def _field_test(name: str, value: SigmaType) -> Node:
     """Return the test of field *name* against a rule's value."""
     match value:
+        case SigmaString() if is_empty_value(value):
+            return Empty(name)
         case SigmaString():
             return Text(name, _parts(value), cased=isinstance(value, SigmaCasedString))
         case SigmaTimestampPart():

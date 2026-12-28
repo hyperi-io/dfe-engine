@@ -18,6 +18,7 @@ import re
 from collections.abc import Generator
 from contextlib import contextmanager
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from clickhouse_connect.driver.exceptions import OperationalError
@@ -35,6 +36,7 @@ from dfe_engine.governance.ch.models import (
 from dfe_engine.governance.ch.reconciler import (
     ChRbacReconciler,
     TenantFenceError,
+    TenantSettingRenamedError,
     _default_tier_name,
     _tenant_granted_dbs,
     compute_drops,
@@ -42,6 +44,7 @@ from dfe_engine.governance.ch.reconciler import (
 )
 from dfe_engine.secrets import SecretNameHeldError, build_secrets
 from dfe_engine.settings import SecretsSettings
+from dfe_engine.source import view_converge
 from tests.support.racing_stores import RacingSecrets
 from tests.unit.test_governance.ch_reconciler_cases import (
     FENCE_TABLES_CASES,
@@ -767,8 +770,11 @@ def _service_run(client: _FakeAdminClient) -> list[str]:
 
 
 def _fence_run(client: _FakeAdminClient) -> list[str]:
-    """A deploy's fence, which reports no error of its own."""
-    fence_tables(client, database="dfe")
+    """The refusal a deploy's fence raises, or nothing."""
+    try:
+        fence_tables(client, database="dfe")
+    except TenantFenceError as exc:
+        return [str(exc)]
     return []
 
 
@@ -794,10 +800,9 @@ def test_a_renamed_tenant_setting_waits_for_the_users_pinned_to_the_old_one(run,
     assert [stmt for stmt in client.executed if "USER" in stmt] == drops
     assert [stmt for stmt in altered if "`zeek`" in stmt and "USING 0" in stmt]
     assert not [stmt for stmt in altered if any(f"`{t}`" in stmt for _, _, t in held)]
-    if run is not _fence_run:
-        (error,) = errors
-        assert "SQL_former" in error
-        assert "SQL_current_tenant_id" in error
+    (error,) = errors
+    assert "SQL_former" in error
+    assert "SQL_current_tenant_id" in error
 
 
 @pytest.mark.parametrize("run", [_full_run, _service_run, _fence_run])
@@ -815,13 +820,27 @@ def test_a_deny_policy_refused_under_a_renamed_setting_is_said(run):
     )
 
     if run is _fence_run:
-        with pytest.raises(TenantFenceError, match="SQL_former"):
-            run(client)
+        with pytest.raises(TenantSettingRenamedError, match="SQL_former"):
+            fence_tables(client, database="dfe")
         return
     *denied, refusal = run(client)
     assert denied
     assert all("zeek" in error for error in denied)
     assert "SQL_former" in refusal
+
+
+@pytest.mark.parametrize("refused", ["`zeek_ecs`", ""], ids=["view refused", "view fenced"])
+def test_a_views_refused_policy_leaves_it_unfenced(refused):
+    class _Refuses(_DiscoveringAdminClient):
+        def command(self, stmt: str) -> None:
+            if refused and "ROW POLICY" in stmt and refused in stmt:
+                raise RuntimeError("Code: 497. DB::Exception: refused")
+            super().command(stmt)
+
+    client = _Refuses(extra=[("dfe", "zeek_ecs")])
+    source: Any = SimpleNamespace(source="zeek", table_name="zeek")
+
+    assert view_converge._fence(client, "dfe", source, ["ecs"]) is not bool(refused)
 
 
 class TestReconcileServiceRoles:

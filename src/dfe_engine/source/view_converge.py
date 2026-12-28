@@ -19,7 +19,7 @@ Each source is read, rendered and written inside the turn its deploy takes and u
 the schema lease, so a deploy or a delete can't land between the read and the DDL.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -297,9 +297,9 @@ def _converge_source(
             )
             outcome.dropped.append(f"{database}.{name}")
 
-    # A view goes unrecorded until its fence lands, so the next pass makes and fences it again.
-    if applied and not _fence(client, database, source):
+    if applied and not _fence(client, database, source, applied):
         outcome.errors.append(f"{source.table_name}: access rules not applied to its views")
+        store.mark_views_unfenced(source, applied)
         applied = {}
     gone = [*stale, *forgotten]
     if not (applied or gone):
@@ -313,22 +313,29 @@ def _converge_source(
         store.save_deploy(record.model_copy(update={"views": shown}), source, deployed=False)
 
 
-def _fence(client: Any, database: str, source: Source) -> bool:
-    """Give a view the tenant policy and hunt-rule grant a deploy gives it, and say whether it has them."""
+def _fence(client: Any, database: str, source: Source, standards: Iterable[str]) -> bool:
+    """Give the views the tenant policy and hunt-rule grant a deploy gives them.
+
+    The fence raises only for a table it was asked for by name, so each view is named.
+
+    Returns:
+        False when ClickHouse refused a policy and the deployment isolates tenants.
+    """
+    from dfe_engine.governance.ch.bootstrap import tenant_isolation_enabled
     from dfe_engine.governance.ch.reconciler import fence_tables
 
     try:
         fence_tables(
             getattr(client, "_client", client),
             database=database,
-            tables=[source.table_name],
+            tables=[source.table_name, *(f"{source.table_name}_{s}" for s in standards)],
             with_unfenced=True,
         )
     except Exception as exc:
         logger.warning(
             "Tenant fence not applied after rebuilding views", source=source.source, error=str(exc)
         )
-        return False
+        return not tenant_isolation_enabled()
     return True
 
 

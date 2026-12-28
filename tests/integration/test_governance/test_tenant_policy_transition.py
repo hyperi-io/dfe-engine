@@ -25,7 +25,11 @@ from clickhouse_connect.driver.exceptions import DatabaseError
 
 from dfe_engine.clickhouse.role_catalogue import tenant_setting
 from dfe_engine.governance.ch.models import ChTier, org_user_name, tenant_policy_name, tenant_role
-from dfe_engine.governance.ch.reconciler import ChRbacReconciler, fence_tables
+from dfe_engine.governance.ch.reconciler import (
+    ChRbacReconciler,
+    TenantFenceError,
+    fence_tables,
+)
 from dfe_engine.governance.ch.render import render_pinned_user, render_tier
 from dfe_engine.schema.phase import apply_plan
 from dfe_engine.schema.plan import build_plan, core_schemas_root
@@ -355,7 +359,8 @@ def test_a_renamed_tenant_setting_never_lets_an_org_user_name_its_own_orgs(
         ch_client.command(f"CREATE TABLE {db}.fresh AS {db}.{TABLE}")
         ch_client.command(f"INSERT INTO {db}.fresh {rows}")
 
-        assert fence_tables(watched, tiers=[tier], database=db, tables=["fresh"]) == 0
+        with pytest.raises(TenantFenceError, match=former):
+            fence_tables(watched, tiers=[tier], database=db, tables=["fresh"])
         tables.append("fresh")
         (refusal,) = reconcile(watched)
         assert former in refusal
