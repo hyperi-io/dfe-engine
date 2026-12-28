@@ -783,6 +783,17 @@ def reporting_name(app: instances.AppInstance, settings: Any) -> str:
     return app.telemetry_name
 
 
+def start_command(app: instances.AppInstance, settings: Any) -> str | None:
+    """The command that starts *app*'s container, or None where the deployment starts it itself."""
+    if not enabled(settings):
+        return None
+    own_container = app.descriptor.multiplicity is Multiplicity.PER_CONFIG and (
+        not shares_one_container(app.descriptor, settings)
+    )
+    container = container_name(app.service, app.instance if own_container else "")
+    return apply_command(settings).format(service=container)
+
+
 def _merge_disjoint(into: dict[str, Any], block: dict[str, Any], prefix: str) -> str:
     """Merge *block* into *into* in place, or name the first key both set differently.
 

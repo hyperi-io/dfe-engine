@@ -9,6 +9,7 @@
 
 import time
 from dataclasses import replace
+from datetime import UTC, datetime
 
 import httpx
 import pytest
@@ -153,6 +154,43 @@ class TestCatalogue:
         assert resp.status_code == 200, resp.text
         assert resp.json()["reporting"] is None
         assert resp.json()["telemetry_name"] == "dfe-hyperdx"
+
+    @pytest.mark.parametrize(
+        ("target", "service", "query", "samples", "expected"),
+        [
+            pytest.param(
+                "docker", VRL, "", 0, "make apply SERVICES=dfe-transform-vrl-edge", id="one-each"
+            ),
+            pytest.param(
+                "docker", "dfe-loader", "", 0, "make apply SERVICES=dfe-loader", id="app-wide"
+            ),
+            pytest.param("docker", VRL, "", 3, None, id="reporting"),
+            pytest.param("kubernetes", VRL, "", 0, None, id="kubernetes"),
+            pytest.param(
+                "docker", "dfe-engine", "?process=dfe-hunt-runner", 0, None, id="a-process"
+            ),
+        ],
+    )
+    def test_a_silent_compose_instance_names_the_command_that_starts_it(
+        self, client, app, admin_headers, tmp_path, target, service, query, samples, expected
+    ):
+        from dfe_engine.api.deps import get_interactive_clickhouse_client
+
+        class Telemetry:
+            def execute(self, sql, **_):
+                return [(datetime.now(UTC), samples)] if "last_seen" in sql else []
+
+        _wire(app, tmp_path, target=target)
+        app.state.settings.deployment.app_config_dir = str(tmp_path / "apps")
+        app.dependency_overrides[get_interactive_clickhouse_client] = Telemetry
+        try:
+            resp = client.get(f"/api/v1/apps/{service}/edge/status{query}", headers=admin_headers)
+        finally:
+            app.dependency_overrides.pop(get_interactive_clickhouse_client)
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["reporting"] is (samples > 0)
+        assert resp.json()["start_command"] == expected
 
     def test_only_the_engine_lists_processes_of_its_own(self, client, app, admin_headers, tmp_path):
         _wire(app, tmp_path)

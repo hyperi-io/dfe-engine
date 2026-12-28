@@ -726,6 +726,14 @@ class StatusResponse(BaseModel):
             "not be read (telemetry_unavailable)."
         ),
     )
+    start_command: str | None = Field(
+        default=None,
+        description=(
+            "The command an operator runs to start the instance's container, while the "
+            "instance isn't reporting. Null once it reports, when its state is unknown, "
+            "and where the deployment starts containers itself, as on Kubernetes."
+        ),
+    )
     telemetry_unavailable: str | None = Field(
         default=None,
         description="Why the telemetry tables could not be read, or null when they were not asked "
@@ -2590,6 +2598,11 @@ def get_status(
     return StatusResponse(
         telemetry_name=status.telemetry_name,
         reporting=status.reporting,
+        start_command=(
+            None
+            if status.reporting or process is not None
+            else appconfig.start_command(app, request.app.state.settings)
+        ),
         last_seen_epoch=status.last_seen_epoch,
         started_epoch=status.started_epoch,
         uptime_seconds=status.uptime_seconds,
