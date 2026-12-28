@@ -16,6 +16,7 @@ source routes on.
 
 import json
 import re
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -34,9 +35,17 @@ from dfe_engine.services.source_routing import (
     compile_ingest_rules,
     match_rows,
 )
-from dfe_engine.source.models import CompatBinding, Source, SourceMatch
+from dfe_engine.source.catalogue import write_request_for
+from dfe_engine.source.models import (
+    CatalogueIntake,
+    CompatBinding,
+    Source,
+    SourceMatch,
+    source_from_write,
+)
 from tests.support.config_schema import definitions, type_mismatches, unread_keys
 from tests.support.producer_contract import DFE_RECEIVER, producer_file
+from tests.unit.test_source.factories import make_source_catalogue
 
 LEGACY = "dfe-legacy-2x"
 ELASTIC = "elastic-agent"
@@ -44,6 +53,69 @@ ELASTIC = "elastic-agent"
 
 def _source(name: str, **body: Any) -> Source:
     return Source.model_validate({"source": name, **body})
+
+
+def _catalogue_source(
+    entry: str, *, intake: CatalogueIntake | None = "hyperi_agent", name: str | None = None
+) -> Source:
+    """The source a create from a catalogue entry stores."""
+    write = write_request_for(
+        entry=make_source_catalogue().entry(name=entry), intake=intake, name=name
+    )
+    return source_from_write(write, source_name=name or entry)
+
+
+def _mac_header(facility: str, msgid: str) -> dict[str, Any]:
+    """An edge-integration-macos syslog line as the receiver reads it, its JSON body still text."""
+    return {
+        "_source": "syslog",
+        "appname": "hyperi-audit",
+        "facility": facility,
+        "hostname": "mac01",
+        "message": '{"time":"2026-01-02T03:04:05Z","host":"mac01"}',
+        "msgid": msgid,
+    }
+
+
+def _mac_event(**changes: Any) -> dict[str, Any]:
+    """An Endpoint Security event as edge-integration-macos posts it, less each key set to None."""
+    event = {
+        "time": "2026-01-02T03:04:05Z",
+        "host": "mac01",
+        "key": "example_key_1",
+        "event": "exec",
+        "Image": "/usr/bin/true",
+        "pid": 4211,
+        "seq": 90211,
+        "schema_version": 1,
+    }
+    return {key: value for key, value in (event | changes).items() if value is not None}
+
+
+_LINUX_SYSMON = (
+    '<Event><System><Provider Name="Linux-Sysmon" Guid="{ff032593-a8d3-4f13-b0d6-01fc615a0f97}"/>'
+    "<EventID>1</EventID></System></Event>"
+)
+
+# Some releases write the namespace.
+_NAMESPACED_SYSMON = _LINUX_SYSMON.replace(
+    "<Event>", '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">'
+)
+
+_WINDOWS_SYSMON = _LINUX_SYSMON.replace("Linux-Sysmon", "Microsoft-Windows-Sysmon").replace(
+    "</Event>",
+    '<EventData><Data Name="CommandLine">find "Linux-Sysmon"</Data></EventData></Event>',
+)
+
+# As a file rsyslog wrote it to holds it.
+_SYSMON_LINE = f"Jan  2 03:04:05 web1 sysmon: {_LINUX_SYSMON}"
+
+
+def _agent_over_syslog(**body: str) -> dict[str, Any]:
+    """A hyperi-agent record as the receiver reads it off syslog, still one JSON text."""
+    held = {"id": "0a1b", "source": {"type": "file", "name": "audit"}, "event": body}
+    record = json.dumps(held, separators=(",", ":"))
+    return {"_source": "syslog", "appname": "hyperi-agent", "message": record}
 
 
 def _dataset(value: str, **extra: Any) -> dict[str, Any]:
@@ -198,6 +270,244 @@ class TestCompoundMatch:
         pairs = [{"any": [_dataset(f"{n}.a"), _dataset(f"{n}.b")]} for n in range(6)]
         with pytest.raises(MatchTooWideError, match=str(MAX_SOURCE_ROWS)):
             match_rows(SourceMatch.model_validate({"all": pairs}))
+
+    @pytest.mark.parametrize(
+        ("record", "routed"),
+        [
+            ({"_tags": {"hyperi": {"dataset": "macos.audit"}}, "event": {"key": "exec"}}, True),
+            ({"appname": "hyperi-agent", "msgid": "macos.audit"}, True),
+            ({"attributes": {"hyperi_dataset": "macos.audit"}}, True),
+            ({"LogAttributes": {"hyperi_dataset": "macos.audit"}}, True),
+            ({"attributes": {"hyperi_dataset": "macos.log"}}, False),
+            ({"LogAttributes": {"hyperi_dataset": "macos.log"}}, False),
+            ({"hyperi_dataset": "macos.audit"}, False),
+            ({"_tags": {"hyperi": {"dataset": "macos.log"}}}, False),
+            ({"appname": "hyperi-agent", "msgid": "macos.log"}, False),
+            (_mac_header("local6", "example_key_1"), False),
+            ({"appname": "sshd", "message": "macos.audit"}, False),
+            # The dataset names are ours, so a sender that sets one names that dataset.
+            ({"msgid": "macos.audit"}, True),
+            ({"_tags": "forwarded", "msgid": "macos.audit"}, True),
+            ({"_tags": ["forwarded"], "msgid": "macos.audit"}, True),
+            ({"_tags": {"site": "syd"}, "msgid": "macos.audit"}, True),
+            ({"_tags": "macos.audit"}, False),
+            ({"_tags.hyperi.dataset": "macos.audit"}, False),
+            ({"msgid": "MACOS.AUDIT"}, False),
+            ({"msgid": "macos.audit.v2"}, False),
+            ({"msgid": "my.macos.audit"}, False),
+        ],
+    )
+    def test_an_agent_intake_routes_on_the_dataset_however_it_is_sent(self, record, routed):
+        expected = "macos-audit" if routed else None
+        assert _route(_compile(_catalogue_source("macos-audit")), record)["_source"] == expected
+
+    @pytest.mark.parametrize("other", ["a-macos-log", "z-macos-log"])
+    @pytest.mark.parametrize(
+        ("tag", "msgid", "expected"),
+        [
+            ("macos.audit", "macos.log", "macos-audit"),
+            ("macos.log", "macos.audit", "log"),
+            ("macos.audit", "macos.audit", "macos-audit"),
+            (None, "macos.log", "log"),
+            ("okta.system", "macos.audit", None),
+        ],
+    )
+    def test_the_tag_wins_over_the_msgid(self, other, tag, msgid, expected):
+        # The names put the other source's rows before and after this one's.
+        compiled = _compile(
+            _catalogue_source("macos-audit"), _catalogue_source("macos-log", name=other)
+        )
+        record = {"msgid": msgid, **({"_tags": {"hyperi": {"dataset": tag}}} if tag else {})}
+        assert _route(compiled, record)["_source"] == (other if expected == "log" else expected)
+
+    @pytest.mark.parametrize(
+        ("record", "expected"),
+        [
+            (_mac_header("local6", "example_key_1"), "macos-audit"),
+            (_mac_header("local6", "hyperi_audit_gap"), "macos-audit"),
+            (_mac_header("local5", "syslog"), "macos-log"),
+            (_mac_header("local5", "hyperi_syslog_loss"), "macos-log"),
+            (_mac_event(), "macos-audit"),
+            ({"key": "hyperi_audit_gap", "after": 9}, "macos-audit"),
+            ({"key": "hyperi_audit_restart", "after": 9}, "macos-audit"),
+            ({"key": "hyperi_audit_status"}, "macos-audit"),
+            ({"key": "syslog", "pid": 0, "uid": 0, "message": "panic"}, "macos-log"),
+            ({"key": "hyperi_syslog_loss", "pid": 0, "uid": 0}, "macos-log"),
+            # Other senders that share some of the fields.
+            (_mac_event(Image="C:\\Windows\\System32\\cmd.exe"), None),
+            (_mac_event(Image=None), None),
+            (_mac_event(seq=None), None),
+            (_mac_event(schema_version=None), None),
+            ({"time": "t", "host": "web1", "key": "order-7", "event": "paid", "seq": 1}, None),
+            ({"appname": "auditd", "facility": "local6"}, None),
+            ({"appname": "hyperi-audit", "facility": "user"}, None),
+            ({"appname": "hyperi-agent", "msgid": "macos.audit", "facility": "local6"}, None),
+            ({"_tags": {"hyperi": {"dataset": "macos.audit"}}}, None),
+            ({"time": "t", "host": "web1", "event": {"a": 1}, "sourcetype": "x"}, None),
+            ({"key": "syslog", "value": "x"}, None),
+            ({"key": "syslog", "uid": 0}, None),
+        ],
+    )
+    def test_the_mac_is_known_by_the_fields_it_sends(self, record, expected):
+        compiled = _compile(
+            *(
+                _catalogue_source(entry, intake="edge_integration_macos")
+                for entry in ("macos-audit", "macos-log")
+            )
+        )
+        assert _route(compiled, record)["_source"] == expected
+
+    @pytest.mark.parametrize("node", ["", "node=web1 "])
+    @pytest.mark.parametrize(
+        "place",
+        [
+            lambda text: {"appname": "hyperi-auditd", "message": text},
+            # rsyslog can send the tag with no colon, so it stays in the message.
+            lambda text: {"facility": "local0", "message": f"auditd {text}"},
+            lambda text: {"log": text},
+            lambda text: {"body": text, "severity_text": "INFO"},
+            lambda text: {"Body": text, "LogAttributes": {"log.file.name": "audit.log"}},
+            lambda text: {"event": {"message": text}, "source": {"type": "file"}},
+            lambda text: _agent_over_syslog(message=text),
+        ],
+    )
+    def test_an_audit_line_is_known_wherever_a_sender_puts_it(self, place, node):
+        line = f"{node}type=EXECVE msg=audit(1642723501.123:1001): argc=1"
+        compiled = _compile(_catalogue_source("linux-endpoint", intake="edge_integration_linux"))
+        assert _route(compiled, place(line))["_source"] == "linux-endpoint"
+
+    @pytest.mark.parametrize(
+        ("record", "routed"),
+        [
+            ({"message": _LINUX_SYSMON}, True),
+            ({"log": _LINUX_SYSMON}, True),
+            ({"body": _LINUX_SYSMON}, True),
+            ({"Body": _LINUX_SYSMON, "LogAttributes": {"log.file.name": "sysmon"}}, True),
+            ({"event": {"message": _LINUX_SYSMON}, "source": {"type": "file"}}, True),
+            ({"log": {"file": {"path": "/var/log/sysmon.log"}}, "message": _SYSMON_LINE}, True),
+            ({"event": {"path": "/var/log/sysmon.log", "message": _SYSMON_LINE}}, True),
+            (_agent_over_syslog(message=_LINUX_SYSMON), True),
+            ({"message": _NAMESPACED_SYSMON}, True),
+            ({"log": _NAMESPACED_SYSMON}, True),
+            ({"body": _NAMESPACED_SYSMON}, True),
+            ({"event": {"message": _NAMESPACED_SYSMON}, "source": {"type": "file"}}, True),
+            (_agent_over_syslog(message=_NAMESPACED_SYSMON), True),
+            # A Windows event that has the provider's name in a value.
+            ({"message": _WINDOWS_SYSMON}, False),
+            ({"log": _WINDOWS_SYSMON}, False),
+            ({"body": _WINDOWS_SYSMON}, False),
+            ({"event": {"message": _WINDOWS_SYSMON}, "source": {"type": "file"}}, False),
+            ({"Body": _WINDOWS_SYSMON, "LogAttributes": {"log.file.name": "sysmon"}}, False),
+            ({"event": {"_TRANSPORT": "audit"}}, True),
+            ({"event": {"MESSAGE": _LINUX_SYSMON}}, True),
+            ({"winlog": {"channel": "Linux-Sysmon/Operational"}}, True),
+            ({"auditd": {"log": {"record_type": "SYSCALL"}}}, True),
+            ({"auditd": {"message_type": "syscall"}}, True),
+            # A command line, a login name or a field that holds the same words.
+            ({"message": "Process Command Line: cmd /c rem type= msg=audit("}, False),
+            ({"appname": "sshd", "message": "Invalid user type= msg=audit( from 192.0.2.1"}, False),
+            ({"message": f"Invalid user {_LINUX_SYSMON}"}, False),
+            (_agent_over_syslog(command='"message":"type= msg=audit('), False),
+            ({"message": _LINUX_SYSMON, "key": "syslog", "uid": 0}, False),
+            ({"body": _LINUX_SYSMON, "attributes": {"hyperi_dataset": "macos.log"}}, False),
+            ({"Body": _LINUX_SYSMON, "LogAttributes": {"hyperi_dataset": "windows.dns"}}, False),
+            ({"event": {"message": _LINUX_SYSMON}, "source": {"type": "macos_syslog"}}, False),
+            ({"message": _SYSMON_LINE}, False),
+            ({"appname": "auditd", "message": "The audit daemon is exiting."}, False),
+            ({"message": "type=notice disk full"}, False),
+        ],
+    )
+    def test_a_linux_record_is_known_by_what_it_holds(self, record, routed):
+        compiled = _compile(_catalogue_source("linux-endpoint", intake="edge_integration_linux"))
+        assert _route(compiled, record)["_source"] == ("linux-endpoint" if routed else None)
+
+    @pytest.mark.parametrize("dataset", ["linux.auditd", "linux.sysmon"])
+    @pytest.mark.parametrize(
+        "place",
+        [
+            lambda dataset: {"_tags": {"hyperi": {"dataset": dataset}}},
+            lambda dataset: {"attributes": {"hyperi_dataset": dataset}},
+            lambda dataset: {"LogAttributes": {"hyperi_dataset": dataset}},
+            lambda dataset: {"appname": "hyperi-agent", "msgid": dataset},
+        ],
+    )
+    def test_the_widest_entry_takes_the_agents_datasets_too(self, place, dataset):
+        compiled = _compile(_catalogue_source("linux-endpoint", intake=None))
+        assert _route(compiled, place(dataset))["_source"] == "linux-endpoint"
+        assert _route(compiled, place("linux.dns"))["_source"] is None
+
+    @pytest.mark.parametrize(
+        ("record", "routed"),
+        [
+            ({"_tags": {"hyperi": {"dataset": "macos.audit"}}}, True),
+            ({"msgid": "macos.audit"}, True),
+            ({"data_stream": {"dataset": "macos.audit"}}, True),
+            ({"event": {"dataset": "macos.audit"}}, True),
+            (_mac_header("local6", "example_key_1"), True),
+            ({"System": "<Event>"}, True),
+            ({"_source": "studio-macs"}, True),
+            ({"_source": "macos-audit"}, False),
+            ({"event": {"dataset": "macos.log"}}, False),
+        ],
+    )
+    def test_a_source_made_with_no_intake_takes_every_one(self, record, routed):
+        entry = make_source_catalogue().entry(name="macos-audit")
+        match = entry.request.match
+        assert match is not None
+        shipped = SourceMatch(any=[*match.any, SourceMatch(field="System", operator="exists")])
+        entry = replace(
+            entry,
+            intakes=(
+                "receiver",
+                "windows_event",
+                "edge_integration_macos",
+                "hyperi_agent",
+                "beats",
+            ),
+            request=entry.request.model_copy(update={"match": shipped}),
+        )
+        write = write_request_for(entry=entry, name="studio-macs")
+        assert write.from_catalogue_intake is None
+        assert write.match is not None
+        # The two intakes that share the entry's own match test each field once.
+        assert len(write.match.any) == len(shipped.any) + 7
+        compiled = _compile(source_from_write(write, source_name="studio-macs"))
+        assert _route(compiled, record)["_source"] == ("studio-macs" if routed else None)
+
+    @pytest.mark.parametrize(
+        ("intake", "record", "routed"),
+        [
+            ("hyperi_agent", {"_tags": {"hyperi": {"dataset": "macos.audit"}}}, True),
+            ("hyperi_agent", {"_tags": {"hyperi": {"dataset": "macos.log"}}}, True),
+            ("hyperi_agent", {"msgid": "macos.log"}, True),
+            ("hyperi_agent", {"attributes": {"hyperi_dataset": "macos.audit"}}, True),
+            ("hyperi_agent", {"LogAttributes": {"hyperi_dataset": "macos.log"}}, True),
+            ("hyperi_agent", {"LogAttributes": {"hyperi_dataset": "x.y"}}, False),
+            ("hyperi_agent", {"message": "macos.log"}, False),
+            (
+                "hyperi_agent",
+                {"_tags": {"hyperi": {"dataset": "x.y"}}, "msgid": "macos.log"},
+                False,
+            ),
+            # The entry's name is no dataset once it lists some.
+            ("hyperi_agent", {"_tags": {"hyperi": {"dataset": "endpoint.macos"}}}, False),
+            ("beats", {"data_stream": {"dataset": "macos.audit"}}, True),
+            ("beats", {"event": {"dataset": "macos.log"}}, True),
+            ("beats", {"event": {"dataset": "endpoint.macos"}}, False),
+        ],
+    )
+    def test_one_source_takes_every_dataset_its_entry_lists(self, intake, record, routed):
+        entry = replace(
+            make_source_catalogue().entry(name="macos-audit"),
+            data_stream="macos",
+            datasets=("macos.audit", "macos.log"),
+            intakes=("beats", "hyperi_agent"),
+            package="endpoint",
+        )
+        source = source_from_write(
+            write_request_for(entry=entry, intake=intake), source_name="macos-audit"
+        )
+        assert _route(_compile(source), record)["_source"] == ("macos-audit" if routed else None)
 
     def test_the_rows_route_the_records_they_describe(self):
         compiled = _compile(

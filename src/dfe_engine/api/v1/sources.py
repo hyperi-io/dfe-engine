@@ -888,16 +888,21 @@ class CatalogueEntryObject(BaseModel):
     description: str | None = Field(default=None, description="What the source carries")
     package: str = Field(description="Vendor integration package it came from")
     data_stream: str = Field(description="Data stream within that package")
-    dataset: str = Field(
+    dataset: str = Field(description="package.data_stream")
+    datasets: list[str] = Field(
         description=(
-            "package.data_stream, the dataset a Beats event carries in data_stream.dataset "
-            "(Elastic Agent) or event.dataset (plain Filebeat)"
+            "Every dataset the source takes, dataset alone unless the entry lists some. A Beats "
+            "event carries it in data_stream.dataset (Elastic Agent) or event.dataset (plain "
+            "Filebeat), and hyperi-agent in _tags.hyperi.dataset, the hyperi_dataset OTLP "
+            "attribute or the syslog msgid"
         )
     )
     intakes: list[str] = Field(description="Ways this source's data can reach the platform")
     default_intake: source_catalogue_module.CatalogueIntake = Field(
-        description="The intake a create takes when it names none: the first of fetcher, "
-        "beats and receiver the entry lists"
+        description="The first of "
+        f"{', '.join(source_catalogue_module.DEFAULT_ORIGIN_ORDER)} the entry lists, and the "
+        "one runnable is about. A create that names no intake takes every one the entry lists, "
+        "or fetcher alone where it is one"
     )
     has_schema: bool = Field(
         description="Whether the entry binds a table schema. A fetcher intake without one is "
@@ -937,7 +942,8 @@ class CatalogueSourceItem(BaseModel):
     entry: str = Field(min_length=1, description="Catalogue entry name")
     intake: source_catalogue_module.CatalogueIntake | None = Field(
         default=None,
-        description="How this source's data arrives, the entry's default intake when omitted",
+        description="The one way this source's data arrives. Omit it to take every intake the "
+        "entry lists, or fetcher alone where it is one",
     )
     name: str | None = Field(
         default=None,
@@ -1543,7 +1549,9 @@ def list_catalogue(
     settings: Settings,
     query: ListParams,
     intake: str | None = Query(
-        None, description="Only entries that arrive this way (beats, receiver, fetcher)"
+        None,
+        description="Only entries that arrive this way "
+        f"({', '.join(source_catalogue_module.DEFAULT_ORIGIN_ORDER)})",
     ),
     search: str | None = Query(None, description="Search the entry name, package and data stream"),
     tags: list[str] | None = Query(
@@ -1870,13 +1878,14 @@ def create_sources_from_catalogue(
     request: Request,
     response: Response,
 ) -> CatalogueSourcesResponse:
-    """Create a source for each catalogue entry, on the intake it arrives by.
+    """Create a source for each catalogue entry, on the intake named or on every one it lists.
 
-    Each entry's file is the write body for its default intake, and another intake
-    swaps in the match rule that intake derives. A variant the deployed transform's
-    contract does not list is refused for that entry, and one whose contract is not
-    mounted is allowed. The source records the catalogue entry and the intake that
-    was selected, and a later edit leaves both in place.
+    The match rule comes from the intake. With none named it takes the records of
+    every intake the entry lists, or the entry's fetcher alone where it has one. A
+    variant the deployed transform's contract does not list is refused for that
+    entry, and one whose contract is not mounted is allowed. The source records the
+    catalogue entry and its intake where it has just one, and a later edit leaves
+    both in place.
 
     At most 50 entries. A longer or empty selection is refused before anything is
     stored, as ``{code, message}``. Entries are stored in the order given. One
@@ -4200,6 +4209,7 @@ def _to_catalogue_object(
         availability_reason=available.reason,
         data_stream=entry.data_stream,
         dataset=entry.dataset,
+        datasets=list(entry.datasets),
         default_intake=entry.default_intake,
         description=entry.request.description,
         display_name=entry.request.display_name,

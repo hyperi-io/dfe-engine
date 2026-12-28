@@ -53,6 +53,12 @@ CISCO_ASA_BEATS_BODY: dict[str, Any] = {
     "from_catalogue_intake": "beats",
 }
 
+CISCO_ASA_EVERY_INTAKE_BODY: dict[str, Any] = {
+    **CISCO_ASA_BODY,
+    "match": {"any": [*CISCO_ASA_BEATS_BODY["match"]["any"], CISCO_ASA_BODY["match"]]},
+    "from_catalogue_intake": None,
+}
+
 EDGESTREAM_HUB_SYSLOG_BODY: dict[str, Any] = {
     "source": "edgestream-hub-syslog",
     "display_name": "EdgeStream Hub syslog",
@@ -86,6 +92,62 @@ COREDNS_LOG_BODY: dict[str, Any] = {
     "archive": False,
     "from_catalogue_item": "coredns-log",
     "from_catalogue_intake": "beats",
+}
+
+MACOS_AUDIT_BODY: dict[str, Any] = {
+    "source": "macos-audit",
+    "display_name": "macos.audit",
+    "description": "Endpoint Security events from edge-integration-macos, sent by the Mac or by "
+    "hyperi-agent.",
+    "match": {
+        "any": [
+            {"field": "_tags.hyperi.dataset", "operator": "equals", "value": "macos.audit"},
+            {"field": "attributes.hyperi_dataset", "operator": "equals", "value": "macos.audit"},
+            {"field": "LogAttributes.hyperi_dataset", "operator": "equals", "value": "macos.audit"},
+            {
+                "all": [
+                    {"field": "msgid", "operator": "equals", "value": "macos.audit"},
+                    {"field": "_tags.hyperi.dataset", "operator": "exists", "negate": True},
+                ]
+            },
+        ]
+    },
+    "schema": {
+        "meta_schema": "meta/elastic/ecs",
+        "derived_schema": "derived/endpoint/macos",
+        "additional_fields": "additional/endpoint/macos",
+    },
+    "transform": {"engine": "elastic", "variant": "filebeat.macos_audit.default"},
+    "transport": None,
+    "archive": False,
+    "from_catalogue_item": "macos-audit",
+    "from_catalogue_intake": "hyperi_agent",
+}
+
+MACOS_AUDIT_EDGE_MATCH: dict[str, Any] = {
+    "any": [
+        {
+            "all": [
+                {"field": "appname", "operator": "equals", "value": "hyperi-audit"},
+                {"field": "facility", "operator": "equals", "value": "local6"},
+            ]
+        },
+        {
+            "all": [
+                {"field": "Image", "operator": "starts_with", "value": "/"},
+                {"field": "event", "operator": "exists"},
+                {"field": "seq", "operator": "exists"},
+                {"field": "schema_version", "operator": "exists"},
+            ]
+        },
+        {"field": "key", "operator": "equals", "value": "hyperi_audit_gap"},
+        {"field": "key", "operator": "equals", "value": "hyperi_audit_restart"},
+        {"field": "key", "operator": "equals", "value": "hyperi_audit_status"},
+    ]
+}
+
+MACOS_AUDIT_EVERY_INTAKE_MATCH: dict[str, Any] = {
+    "any": [*MACOS_AUDIT_BODY["match"]["any"], *MACOS_AUDIT_EDGE_MATCH["any"]]
 }
 
 WELL_FORMED_FILE: dict[str, Any] = {
@@ -127,6 +189,7 @@ DEFAULT_INTAKE_CASES: list[DefaultIntakeCase] = [
     {"id": "fetcher_first", "entry": "aws-cloudtrail", "expected_default_intake": "fetcher"},
     {"id": "beats_before_receiver", "entry": "cisco-asa", "expected_default_intake": "beats"},
     {"id": "beats_alone", "entry": "coredns-log", "expected_default_intake": "beats"},
+    {"id": "agent_first", "entry": "macos-audit", "expected_default_intake": "hyperi_agent"},
     {
         "id": "receiver_alone",
         "entry": "edgestream-hub-syslog",
@@ -248,6 +311,38 @@ LOAD_SOURCE_CATALOGUE_SKIP_CASES: list[LoadSourceCatalogueSkipCase] = [
         "Unknown fetcher source_type 'nope'.",
     },
     {
+        "id": "an_edge_intake_with_no_match",
+        "text": _document(
+            changes={
+                "catalogue.intakes": ["edge_integration_macos", "fetcher"],
+                "fetcher": {"source_type": "aws", "topic": "own"},
+                "match": None,
+            }
+        ),
+        "expected_reason": "its body must carry the match for edge_integration_macos, "
+        "which sends no dataset",
+    },
+    {
+        "id": "a_dataset_beside_datasets",
+        "text": _document(
+            changes={"catalogue.dataset": "acme.log", "catalogue.datasets": ["acme.log"]}
+        ),
+        "expected_reason": "its catalogue block is not valid: Value error, it names both dataset "
+        "and datasets, and takes datasets alone",
+    },
+    {
+        "id": "no_datasets",
+        "text": _document(changes={"catalogue.datasets": []}),
+        "expected_reason": "its catalogue block is not valid: datasets: List should have at "
+        "least 1 item after validation, not 0",
+    },
+    {
+        "id": "an_empty_dataset",
+        "text": _document(changes={"catalogue.datasets": [" "]}),
+        "expected_reason": "its catalogue block is not valid: datasets.0: String should match "
+        "pattern '\\S'",
+    },
+    {
         "id": "source_is_not_the_file_name",
         "text": _document(changes={"source": "acme-other"}),
         "expected_reason": "it creates source 'acme-other', not its file name",
@@ -265,10 +360,26 @@ LOAD_SOURCE_CATALOGUE_SKIP_CASES: list[LoadSourceCatalogueSkipCase] = [
         "list",
     },
     {
-        "id": "an_unknown_intake",
-        "text": _document(changes={"catalogue.intakes": ["beats", "email"]}),
-        "expected_reason": "its catalogue block is not valid: intakes.1: Input should be "
-        "'beats', 'receiver' or 'fetcher'",
+        "id": "no_intake_this_engine_knows",
+        "text": _document(changes={"catalogue.intakes": ["carrier", "email"]}),
+        "expected_reason": "this engine knows none of its intakes: carrier, email",
+    },
+    {
+        "id": "an_intake_that_is_not_text",
+        "text": _document(changes={"catalogue.intakes": ["beats", 7]}),
+        "expected_reason": "its catalogue block is not valid: intakes.1: Input should be 'beats', ",
+    },
+    {
+        "id": "a_windows_event_intake_with_no_match",
+        "text": _document(
+            changes={
+                "catalogue.intakes": ["windows_event", "fetcher"],
+                "fetcher": {"source_type": "aws", "topic": "own"},
+                "match": None,
+            }
+        ),
+        "expected_reason": "its body must carry the match for windows_event, "
+        "which sends no dataset",
     },
     {
         "id": "a_package_that_is_not_a_string",
@@ -365,10 +476,10 @@ class WriteRequestForCase(TypedDict):
 
 WRITE_REQUEST_FOR_CASES: list[WriteRequestForCase] = [
     {
-        "id": "default_on_a_beats_and_receiver_entry_matches_the_dataset",
+        "id": "no_intake_on_a_beats_and_receiver_entry_matches_both",
         "entry": "cisco-asa",
         "arguments": {},
-        "expected_body": CISCO_ASA_BEATS_BODY,
+        "expected_body": CISCO_ASA_EVERY_INTAKE_BODY,
     },
     {
         "id": "explicit_receiver_matches_the_source_label",
@@ -395,8 +506,35 @@ WRITE_REQUEST_FOR_CASES: list[WriteRequestForCase] = [
     {
         "id": "beats_renamed_still_matches_the_dataset",
         "entry": "cisco-asa",
-        "arguments": {"name": "edge-firewall"},
+        "arguments": {"intake": "beats", "name": "edge-firewall"},
         "expected_body": {**CISCO_ASA_BEATS_BODY, "source": "edge-firewall"},
+    },
+    {
+        "id": "explicit_agent_matches_the_tagged_dataset",
+        "entry": "macos-audit",
+        "arguments": {"intake": "hyperi_agent"},
+        "expected_body": MACOS_AUDIT_BODY,
+    },
+    {
+        "id": "no_intake_matches_the_agent_and_the_mac",
+        "entry": "macos-audit",
+        "arguments": {},
+        "expected_body": {
+            **MACOS_AUDIT_BODY,
+            "from_catalogue_intake": None,
+            "match": MACOS_AUDIT_EVERY_INTAKE_MATCH,
+        },
+    },
+    {
+        "id": "a_mac_renamed_still_matches_the_fields_it_sends",
+        "entry": "macos-audit",
+        "arguments": {"intake": "edge_integration_macos", "name": "studio-macs"},
+        "expected_body": {
+            **MACOS_AUDIT_BODY,
+            "source": "studio-macs",
+            "from_catalogue_intake": "edge_integration_macos",
+            "match": MACOS_AUDIT_EDGE_MATCH,
+        },
     },
     {
         "id": "fetcher_default_carries_no_match",

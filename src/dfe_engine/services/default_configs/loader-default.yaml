@@ -76,8 +76,8 @@ metadata:
   extract_timestamp_collector: true
   collector_timestamp_path: tags.collector.timestamp
   tags_fields:
-    - tags
     - _tags
+    - tags
     - meta
     - metadata.tags
   tags_output: _tags

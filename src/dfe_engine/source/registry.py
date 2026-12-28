@@ -1069,9 +1069,21 @@ class SourceRegistry:
 
     @staticmethod
     def _refuse_shared_condition(source: Source, version: SourceVersion, existing: Source) -> None:
-        """Refuse a condition another enabled source already has, which would never fire."""
-        match = version.match
-        if match is not None and existing.match is not None and match == existing.match:
+        """Refuse a condition another enabled source already has, which would never fire.
+
+        Two sources of one catalogue entry conflict on any test they share, because its
+        intakes' tests are joined and one source would take the other's records.
+        """
+        match, held = version.match, existing.match
+        same_entry = (
+            source.from_catalogue_item is not None
+            and source.from_catalogue_item == existing.from_catalogue_item
+        )
+        if (
+            match is not None
+            and held is not None
+            and (match == held or (same_entry and match.shares_a_test(held)))
+        ):
             raise SourceMatchConflictError(
                 source=source.source,
                 conflicting_source=existing.source,

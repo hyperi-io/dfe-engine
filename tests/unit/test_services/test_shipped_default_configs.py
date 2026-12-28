@@ -28,6 +28,7 @@ from dfe_engine.services.registry import (
     service_apps,
 )
 from dfe_engine.settings import DFESettings, SecretsSettings
+from dfe_engine.synthetic_data.tags import TAG_FIELDS
 from dfe_engine.yaml_utils import yaml_load_string
 
 _TOKEN = re.compile(r"\{[^{}]*\}")
@@ -109,6 +110,14 @@ def test_every_shipped_loader_config_consumes_as_the_loader_does(name: str, text
     # loader's own empty list discovers every *_load / *_land topic.
     shipped = (yaml_load_string(text) or {})["kafka"][field]
     assert shipped == _app_default("contract", "dfe-loader", "kafka")[field], name
+
+
+@pytest.mark.parametrize(("name", "text"), _LOADER, ids=[n for n, _ in _LOADER])
+def test_every_shipped_loader_config_reads_tags_in_the_order_the_marker_is_written(
+    name: str, text: str
+):
+    shipped = (yaml_load_string(text) or {})["metadata"]["tags_fields"]
+    assert tuple(shipped[: len(TAG_FIELDS)]) == TAG_FIELDS, name
 
 
 @pytest.mark.parametrize(("name", "text"), _RECEIVER, ids=[n for n, _ in _RECEIVER])

@@ -17,7 +17,7 @@ import json
 import re
 from datetime import date
 from functools import cache, lru_cache
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_args
 
 from pydantic import (
     AfterValidator,
@@ -504,6 +504,11 @@ class SourceMatch(BaseModel):
         if self.is_test:
             return self.operator == "always"
         return any(part.has_always() for part in self.parts)
+
+    def shares_a_test(self, other: SourceMatch) -> bool:
+        """Whether one alternative of this match is also one of *other*'s."""
+        mine, theirs = self.any or [self], other.any or [other]
+        return not (self.negate or other.negate) and any(test in theirs for test in mine)
 
     def describe(self) -> str:
         """The match as one line of text, for a report or a console card."""
@@ -1051,6 +1056,25 @@ SourceOrigin = Literal["receiver", "fetcher", "external"]
 
 A source can have NO origin, and then it is None. That is the catch-all table the loader writes to when it has nowhere else to send a record: those records came in through a receiver or a fetcher like any other, so naming either would be false, and the table does not select them.
 """
+
+CatalogueIntake = Literal[
+    "beats",
+    "receiver",
+    "fetcher",
+    "hyperi_agent",
+    "edge_integration_linux",
+    "edge_integration_macos",
+    "windows_event",
+]
+"""How a catalogue entry's data reaches the platform.
+
+``windows_event`` is a Windows event as Fluent Bit, NXLog or an OpenTelemetry Collector sends it.
+"""
+
+CATALOGUE_INTAKE_DESCRIPTION = (
+    "The one intake selected for that catalogue entry, null when the source takes every intake "
+    f"the entry lists. One of {', '.join(get_args(CatalogueIntake))}"
+)
 
 # Literal takes no constant, so DEFAULT_LANDING_LABEL is restated here and tested.
 FetcherTopic = Literal["own", "main"]
@@ -1806,9 +1830,9 @@ class SourceWriteRequest(BaseModel):
         default=None,
         description="Catalogue entry this source was created from; absent when written by hand",
     )
-    from_catalogue_intake: Literal["beats", "receiver", "fetcher"] | None = Field(
+    from_catalogue_intake: CatalogueIntake | None = Field(
         default=None,
-        description="Intake selected for that catalogue entry: beats, receiver or fetcher",
+        description=CATALOGUE_INTAKE_DESCRIPTION,
     )
     views: list[SourceView] | None = Field(
         default=None,
@@ -2108,9 +2132,9 @@ class Source(BaseModel):
         default=None,
         description="Catalogue entry this source was created from; absent when written by hand",
     )
-    from_catalogue_intake: Literal["beats", "receiver", "fetcher"] | None = Field(
+    from_catalogue_intake: CatalogueIntake | None = Field(
         default=None,
-        description="Intake selected for that catalogue entry: beats, receiver or fetcher",
+        description=CATALOGUE_INTAKE_DESCRIPTION,
     )
     state: SourceState = Field(
         default="active",

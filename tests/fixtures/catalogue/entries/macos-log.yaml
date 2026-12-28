@@ -1,0 +1,31 @@
+# Catalogue source macos-log: the POST /sources write body that creates it.
+# See docs/catalogue.md.
+
+source: macos-log
+display_name: macos.log
+description: Unified log lines from edge-integration-macos, sent by the Mac or by hyperi-agent.
+match:
+  any:
+    # Syslog, as the Mac frames it.
+    - all:
+        - { field: appname, operator: equals, value: hyperi-audit }
+        - { field: facility, operator: equals, value: local5 }
+    # HTTPS, which has no header: a line, then the count of lines the log lost.
+    - all:
+        - { field: key, operator: equals, value: syslog }
+        - { field: pid, operator: exists }
+        - { field: uid, operator: exists }
+    - { field: key, operator: equals, value: hyperi_syslog_loss }
+schema:
+  meta_schema: meta/elastic/ecs
+  derived_schema: derived/endpoint/macos
+  additional_fields: additional/endpoint/macos
+transform:
+  engine: elastic
+  variant: filebeat.macos_log.default
+catalogue:
+  package: macos
+  data_stream: log
+  intakes: [edge_integration_macos, hyperi_agent]
+  variants:
+    - filebeat.macos_log.default
