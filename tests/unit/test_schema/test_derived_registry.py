@@ -26,6 +26,7 @@ from dfe_engine.schema.derived import (
     CAPTURE_MODE_JSON_ONLY,
     CAPTURE_MODE_RAW_ONLY,
     DerivedSchema,
+    IncompatibleCardinalityError,
     IncompatibleIndexError,
     UnknownIndexUseCaseError,
     UnknownSelectionError,
@@ -100,9 +101,16 @@ class TestDocument:
         with pytest.raises(ValueError, match="is not defined in versions"):
             DerivedSchema.model_validate({**_doc(), "current": "9.9.9"})
 
-    def test_a_select_entry_may_set_nothing_but_index(self):
+    def test_a_select_entry_may_set_nothing_but_index_and_cardinality(self):
         with pytest.raises(ValueError):
             DerivedSchema.model_validate(_doc(select=[{"name": "host_name", "type": "integer"}]))
+        with pytest.raises(ValueError):
+            DerivedSchema.model_validate(_doc(select=[{"name": "host_name", "cardinality": "few"}]))
+
+    def test_a_cardinality_is_stored(self):
+        select = [{"name": "host_name", "cardinality": "low"}]
+        stored = _schema(select=select).to_yaml_dict()["versions"]["1.0.0"]
+        assert stored["select"] == select
 
     def test_capture_json_without_capture_raw_is_accepted(self):
         # dfe-loader's json_only populates _json and leaves _raw empty.
@@ -140,6 +148,12 @@ class TestValidationAgainstBase:
     def test_an_index_the_primitive_cannot_take_is_refused(self):
         schema = _schema(select=[{"name": "log_offset", "index": "word_search"}])
         with pytest.raises(IncompatibleIndexError) as exc:
+            validate_against_base(schema, BASE_COLUMNS, registry=TypeRegistry.default())
+        assert exc.value.primitive == "integer"
+
+    def test_low_cardinality_on_a_number_is_refused(self):
+        schema = _schema(select=[{"name": "log_offset", "cardinality": "low"}])
+        with pytest.raises(IncompatibleCardinalityError) as exc:
             validate_against_base(schema, BASE_COLUMNS, registry=TypeRegistry.default())
         assert exc.value.primitive == "integer"
 

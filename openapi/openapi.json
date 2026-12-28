@@ -44205,6 +44205,23 @@
             ],
             "title": "Index",
             "description": "Index use case for this column, overriding the base column's. 'none' keeps the column and drops its index; omitting the key keeps the base column's use case."
+          },
+          "cardinality": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "low",
+                  "high",
+                  "unknown"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cardinality",
+            "description": "How many distinct values this source puts in the column: low, high or unknown. A shared base can't know. Omitting the key keeps the base column's"
           }
         },
         "additionalProperties": false,
@@ -44213,7 +44230,7 @@
           "name"
         ],
         "title": "DerivedSelectEntry",
-        "description": "One selected column, optionally re-answering the question it is asked."
+        "description": "One selected column, with the index and cardinality this source gives it."
       },
       "DetachResponse": {
         "properties": {

@@ -368,6 +368,20 @@ class TestApplyDerived:
         assert result[0].name == "a"
         assert result[0].use_case is None
 
+    @pytest.mark.parametrize("declared", ["low", "high"])
+    def test_cardinality_overrides_the_base(self, tmp_versioned_schema, declared):
+        base = SchemaColumn(
+            name="a", type="string", use_case="dimension", attribute=["lowcardinality"]
+        )
+        path = _derived(tmp_versioned_schema, [{"name": "a", "cardinality": declared}])
+        (column,) = SchemaLoader.apply_derived_schema([base], path)
+        assert (column.declared_cardinality, column.use_case) == (declared, "dimension")
+
+    def test_an_unknown_cardinality_is_refused(self, tmp_versioned_schema):
+        path = _derived(tmp_versioned_schema, [{"name": "a", "cardinality": "few"}])
+        with pytest.raises(SchemaLoadError, match="Valid: low, high, unknown"):
+            SchemaLoader.apply_derived_schema(ABC, path)
+
     def test_expr_resolves_from_the_base(self, tmp_versioned_schema):
         # expr is the directive dfe-loader reads out of the column comment, so
         # a selection must carry it through untouched.
@@ -398,7 +412,7 @@ class TestApplyDerived:
         with pytest.raises(SchemaLoadError, match="does not define"):
             SchemaLoader.apply_derived_schema(ABC, path)
 
-    def test_overriding_anything_but_index_is_refused(self, tmp_versioned_schema):
+    def test_overriding_type_is_refused(self, tmp_versioned_schema):
         path = _derived(tmp_versioned_schema, [{"name": "a", "type": "integer"}])
         with pytest.raises(SchemaLoadError, match="resolves from the base"):
             SchemaLoader.apply_derived_schema(ABC, path)

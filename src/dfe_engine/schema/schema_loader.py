@@ -34,7 +34,12 @@ from typing import Any
 from scalo.logger import logger
 
 from dfe_engine.source.models import PROMOTED_FIELD_TYPE, SchemaColumn
-from dfe_engine.source.type_registry import current_use_case
+from dfe_engine.source.type_registry import (
+    CARDINALITIES,
+    DEFAULT_CARDINALITY,
+    LOWCARDINALITY_ATTRIBUTE,
+    current_use_case,
+)
 from dfe_engine.yaml_utils import yaml_load_scoped
 
 # Subdirectories of a dfe-schemas tree, wherever that tree is resolved from.
@@ -674,12 +679,18 @@ class SchemaLoader:
         for entry in entries:
             if not isinstance(entry, dict) or "name" not in entry:
                 raise SchemaLoadError(f"Each 'select' entry in {path} needs a 'name': {entry!r}")
-            extra = set(entry) - {"name", "index"}
+            extra = set(entry) - {"name", "index", "cardinality"}
             if extra:
                 raise SchemaLoadError(
                     f"Derived schema {path} sets {sorted(extra)} on {entry['name']!r}. "
-                    f"A derived schema selects columns and may override 'index'; every other "
-                    f"field, 'expr' included, resolves from the base."
+                    f"A derived schema selects columns and may override 'index' and 'cardinality'; "
+                    f"every other field, 'expr' included, resolves from the base."
+                )
+            cardinality = entry.get("cardinality", DEFAULT_CARDINALITY)
+            if cardinality not in CARDINALITIES:
+                raise SchemaLoadError(
+                    f"Derived schema {path} sets cardinality {cardinality!r} on "
+                    f"{entry['name']!r}. Valid: {', '.join(CARDINALITIES)}"
                 )
             checked.append(entry)
         return checked
@@ -695,9 +706,9 @@ class SchemaLoader:
         The result is the ``select`` list, in its order, then every promoted base
         column the list does not name. A promotion adds its column to the meta schema
         after the selection was written, so the selection cannot name it. A selected
-        entry may override ``index`` (the column's index use case) and nothing
-        else -- ``expr`` in particular resolves from the base, because it is the
-        directive dfe-loader reads back out of the ClickHouse column comment.
+        entry may override ``index`` (the column's index use case) and ``cardinality``
+        and nothing else -- ``expr`` in particular resolves from the base, because it
+        is the directive dfe-loader reads back out of the ClickHouse column comment.
 
         ``index: none`` keeps the column and drops its index.
 
@@ -720,14 +731,16 @@ class SchemaLoader:
                     f"Derived schema {path} selects {name!r}, which its base does not define. "
                     f"A derived schema narrows its base and never adds to it."
                 )
-            if "index" not in entry:
-                selected.append(base)
-                continue
-            index = entry["index"]
             # model_copy runs no validators, so the retired vocabulary is
             # translated here rather than on the way into the model.
-            use_case = None if index == "none" else current_use_case(index)
-            selected.append(base.model_copy(update={"use_case": use_case}))
+            override: dict[str, Any] = {}
+            if "index" in entry:
+                index = entry["index"]
+                override["use_case"] = None if index == "none" else current_use_case(index)
+            if "cardinality" in entry:
+                override["cardinality"] = entry["cardinality"]
+                override["attribute"] = [a for a in base.attribute if a != LOWCARDINALITY_ATTRIBUTE]
+            selected.append(base.model_copy(update=override) if override else base)
 
         chosen = {column.name for column in selected}
         selected.extend(
