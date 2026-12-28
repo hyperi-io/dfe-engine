@@ -1111,6 +1111,17 @@ class TestTheDestinationUrlStaysOffThePod:
             listed = alert_client.get("/api/v1/alerts/destinations", headers=alert_admin_headers)
             assert listed.json()["items"] == []
 
+    def test_a_web_address_is_refused_with_the_scheme_to_write(
+        self, alert_client, alert_admin_headers, sample_destination
+    ):
+        for given, want in (("http", "json://"), ("https", "jsons://")):
+            resp = alert_client.post(
+                "/api/v1/alerts/destinations",
+                json={**sample_destination, "url": f"{given}://hooks.example.test/x"},
+                headers=alert_admin_headers,
+            )
+            assert resp.json()["detail"].endswith(f"Write a webhook as {want}")
+
     def test_an_update_repointing_the_url_at_the_pod_is_refused(
         self, alert_client, alert_admin_headers, sample_destination
     ):

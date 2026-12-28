@@ -349,7 +349,7 @@ class TestSend:
         d = AlertDispatcher(config)
         assert d._send("title", "body") is True
         mock_ap.add.assert_called_once_with("slack://t")
-        mock_ap.notify.assert_called_once_with(title="title", body="body")
+        mock_ap.notify.assert_called_once_with(title="title", body="body", body_format="markdown")
 
     @patch("dfe_engine.hunts.alert.apprise.Apprise")
     def test_send_failure(self, mock_apprise):

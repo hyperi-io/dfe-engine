@@ -25,7 +25,7 @@ import pytest
 
 from dfe_engine.hunts.alert import AlertDestination, AlertDestinationRegistry, AlertDispatcher
 from dfe_engine.hunts.delivery import MatchNotifier
-from dfe_engine.hunts.hunt_spec import HuntSpec
+from dfe_engine.hunts.hunt_spec import HuntSpec, HuntStatement
 from dfe_engine.hunts.runner import HuntRunner
 from dfe_engine.hunts.spec_loader import load_specs
 from dfe_engine.hunts.worker import HuntWorker
@@ -273,6 +273,54 @@ def test_global_channels_alert_a_hunt_with_no_alerts_block():
     assert len(sent) == 1
     assert "h" in sent[0][0]
     assert "4" in sent[0][1]
+
+
+def _compiled(rule_id: str, name: str, severity: str) -> HuntStatement:
+    named = {"dfe_rule_name": name, "dfe_severity": severity}
+    return HuntStatement(sql="SELECT 1 WHERE {window}", rule_id=rule_id, summary_params=named)
+
+
+@pytest.mark.parametrize(
+    ("matched", "want_lines", "want_severity"),
+    [
+        pytest.param(
+            {"r1": 2, "r3": 1, "r2": 7},
+            [
+                "- critical: Sticky keys (1)",
+                "- high: Event log cleared (7)",
+                "- low: Odd logon (2)",
+            ],
+            "critical",
+            id="the_most_severe_first",
+        ),
+        pytest.param({"gone": 3}, ["- gone (3)"], "", id="a_rule_no_longer_in_the_hunt"),
+        pytest.param(
+            {f"x{n:02}": 1 for n in range(13)},
+            [*(f"- x{n:02} (1)" for n in range(10)), "and 3 more"],
+            "",
+            id="cut_past_ten",
+        ),
+        pytest.param({}, [], "", id="a_query_with_no_rules"),
+    ],
+)
+def test_an_alert_names_each_rule_that_matched(matched, want_lines, want_severity):
+    rules = [("r1", "Odd logon", "low"), ("r2", "Event log cleared", "high")]
+    template = {"title_template": "{severity}|{hunt_name}"}
+    with _Webhook() as hook:
+        spec = HuntSpec(
+            hunt_id="h",
+            interval_seconds=60,
+            customers=["acme"],
+            queries=[_compiled(*rule) for rule in [*rules, ("r3", "Sticky keys", "critical")]],
+            alerts={"channels": [hook.url], **template},
+        )
+        assert MatchNotifier().notify(spec, 10, matched) is True
+
+    says = "Hunt **h** detected **10** result(s) for customer **acme**."
+    assert hook.bodies[0]["title"] == f"{want_severity}|h"
+    assert hook.bodies[0]["message"] == "\n\n".join(
+        [says, *(["\n".join(want_lines)] * bool(want_lines))]
+    )
 
 
 @pytest.mark.parametrize(

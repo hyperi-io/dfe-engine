@@ -403,7 +403,7 @@ class AlertConfig(BaseModel):
     body_template: str = Field(
         default=(
             "Hunt **{hunt_name}** detected **{result_count}** result(s) "
-            "for customer **{customer}** (rule: {rule_name})."
+            "for customer **{customer}**.\n\n{matches}"
         ),
         description="Notification body template (Markdown)",
     )
@@ -454,6 +454,8 @@ class AlertDispatcher:
         results: list[dict[str, Any]] | None = None,
         group_context: dict[str, Any] | None = None,
         score: int = 50,
+        severity: str = "",
+        matches: str = "",
     ) -> bool:
         """Evaluate triggers against hunt results and send alerts if matched.
 
@@ -467,6 +469,8 @@ class AlertDispatcher:
                 group_fields (dict), match_count (int),
                 first_seen (str), last_seen (str).
             score: The hunt's score, passed to the alert template context.
+            severity: The highest severity among the rules that matched.
+            matches: One line for each rule that matched. The rule name stands in for it.
 
         Returns:
             True if an alert was sent, False otherwise.
@@ -486,6 +490,8 @@ class AlertDispatcher:
             "rule_name": rule_name,
             "result_count": result_count,
             "score": score,
+            "severity": severity,
+            "matches": matches or (f"Rule: {rule_name}" if rule_name else ""),
         }
 
         # Enrich with group context if available
@@ -497,7 +503,7 @@ class AlertDispatcher:
             context["group_fields"] = ", ".join(f"{k}={v}" for k, v in group_fields.items())
 
         title = render_template(self._config.title_template, context)
-        body = render_template(self._config.body_template, context)
+        body = render_template(self._config.body_template, context).rstrip()
 
         return self._send(title, body)
 
@@ -533,7 +539,7 @@ class AlertDispatcher:
         """Send notification via Apprise. Returns True on success."""
         try:
             ap = self._get_apprise()
-            result = ap.notify(title=title, body=body)
+            result = ap.notify(title=title, body=body, body_format=apprise.NotifyFormat.MARKDOWN)
             if result:
                 logger.info(f"Alert sent: {title}")
             else:

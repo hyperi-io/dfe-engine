@@ -60,6 +60,8 @@ _SeverityValue = Literal["low", "medium", "high", "critical"]
 
 SEVERITIES = frozenset(get_args(_SeverityValue))
 
+SEVERITY_ORDER = {name: rank for rank, name in enumerate(get_args(_SeverityValue))}
+
 SeverityName = Annotated[
     _SeverityValue, BeforeValidator(lambda v: v.lower() if isinstance(v, str) else v)
 ]

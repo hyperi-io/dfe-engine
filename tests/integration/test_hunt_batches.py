@@ -657,7 +657,7 @@ def test_a_miss_that_cannot_be_recorded_holds_the_window(
     notifier = Mock()
     HuntWorker(hunt_client, coord, notifier=notifier).run(spec, FIRE)
     # The first try stored the detection and told nobody.
-    notifier.notify.assert_called_once_with(spec, 1, ["a"])
+    notifier.notify.assert_called_once_with(spec, 1, {"a": 1})
 
 
 def test_what_a_rules_page_shows_follows_the_last_try_of_a_fire(ch_client, dfe_db, coord):

@@ -21,6 +21,7 @@ shadow the source column there.
 import json
 import time
 import uuid
+from unittest.mock import Mock
 
 from common.hunt_files import write_hunt, write_rule
 from prometheus_client.parser import text_string_to_metric_families
@@ -77,10 +78,13 @@ def _specs(tmp_path, **kwargs) -> dict:
     return load_specs(tmp_path / "hunts", rules_dir=tmp_path / "rules", **kwargs)
 
 
-def _tick(ch_client, db: str, specs: dict, metrics: HuntRunnerMetrics, fire: int) -> ChCoordinator:
+def _tick(
+    ch_client, db: str, specs: dict, metrics: HuntRunnerMetrics, fire: int, notifier=None
+) -> ChCoordinator:
     coord = ChCoordinator(ch_client, database=db, sleep=lambda _s: None, monotonic=lambda: 0.0)
     coord.ensure_schema()
-    runner = HuntRunner(coord, HuntWorker(ch_client, coord, metrics=metrics), specs, cap=8)
+    worker = HuntWorker(ch_client, coord, metrics=metrics, notifier=notifier)
+    runner = HuntRunner(coord, worker, specs, cap=8)
     assert runner.tick(fire + 1) == 1
     return coord
 
@@ -137,10 +141,11 @@ def test_a_rule_over_the_cap_writes_the_cap_and_one_summary_row(
     _land(ch_client, dfe_db, org, fire, matched)
 
     captured: list = []
+    notifier = Mock()
     handler_id = logger.add(captured.append, level="WARNING")
     try:
         manager, metrics = _metrics()
-        coord = _tick(hunt_client, dfe_db, _specs(tmp_path), metrics, fire)
+        coord = _tick(hunt_client, dfe_db, _specs(tmp_path), metrics, fire, notifier)
     finally:
         logger.remove(handler_id)
 
@@ -154,6 +159,7 @@ def test_a_rule_over_the_cap_writes_the_cap_and_one_summary_row(
         org,
         {"dfe_capped": True, "matched": matched, "written": _SHIPPED_CAP, "rule_id": rule_id},
     )
+    assert notifier.notify.call_args.args[1:] == (_SHIPPED_CAP + 1, {rule_id: matched})
     # The window is consumed: holding it would re-run the same flood every fire.
     assert coord.get_watermark(hunt) == fire
     assert _run_status(ch_client, dfe_db, hunt, fire) == "completed"

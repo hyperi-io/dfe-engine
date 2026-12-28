@@ -128,9 +128,11 @@ def confine_apprise_url(url: str, field: str) -> None:
     parsed = urlsplit(url.strip())
     scheme = parsed.scheme.lower()
     if scheme not in NotificationManager().schemas():
+        webhook = {"http": "json", "https": "jsons"}.get(scheme)
+        hint = f". Write a webhook as {webhook}://" if webhook else ""
         raise ProblemError(
             422,
-            f"{field} scheme {scheme!r} is not an Apprise service",
+            f"{field} scheme {scheme!r} is not an Apprise service{hint}",
             code="unsupported_url_scheme",
         )
     webhook = _WEBHOOK_SCHEMES.get(scheme)
