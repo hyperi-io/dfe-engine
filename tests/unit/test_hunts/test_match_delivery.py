@@ -295,10 +295,10 @@ def _compiled(rule_id: str, name: str, severity: str) -> HuntStatement:
         ),
         pytest.param({"gone": 3}, ["- gone (3)"], "", id="a_rule_no_longer_in_the_hunt"),
         pytest.param(
-            {f"x{n:02}": 1 for n in range(23)},
-            [*(f"- x{n:02} (1)" for n in range(20)), "and 3 more"],
+            {f"x{n:02}": 1 for n in range(13)},
+            [*(f"- x{n:02} (1)" for n in range(10)), "and 3 more"],
             "",
-            id="cut_past_twenty",
+            id="cut_past_ten",
         ),
         pytest.param({}, [], "", id="a_query_with_no_rules"),
     ],

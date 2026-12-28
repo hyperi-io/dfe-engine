@@ -503,7 +503,7 @@ class AlertDispatcher:
             context["group_fields"] = ", ".join(f"{k}={v}" for k, v in group_fields.items())
 
         title = render_template(self._config.title_template, context)
-        body = render_template(self._config.body_template, context).strip()
+        body = render_template(self._config.body_template, context).rstrip()
 
         return self._send(title, body)
 
@@ -539,7 +539,7 @@ class AlertDispatcher:
         """Send notification via Apprise. Returns True on success."""
         try:
             ap = self._get_apprise()
-            result = ap.notify(title=title, body=body)
+            result = ap.notify(title=title, body=body, body_format=apprise.NotifyFormat.MARKDOWN)
             if result:
                 logger.info(f"Alert sent: {title}")
             else:

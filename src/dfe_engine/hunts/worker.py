@@ -885,8 +885,7 @@ class HuntWorker:
                 continue
             rows = _written_rows(result)
             written += rows
-            if rows and statement.rule_id:
-                matched[statement.rule_id] = rows
+            found = rows
             if began_ms is not None and rows and self._metrics.enabled:
                 self._detection_latency(spec, statement, began_ms, read_start, end, settings)
             if statement.cap and rows >= statement.cap:
@@ -894,13 +893,15 @@ class HuntWorker:
                 earlier = self._unseen(spec, statement, read_start, end, before_ms=began_ms)
                 count_sql = statement.count_sql.replace(WINDOW_TOKEN, pred)
                 count_sql = count_sql.replace(UNSEEN_TOKEN, earlier)
-                rows, unknown = self._summarise_cap(
+                rows, unknown, found = self._summarise_cap(
                     spec, statement, scheduled_start, count_sql, settings, fence
                 )
                 written += rows
                 if unknown:
                     missed[statement.rule_id] = unknown
                     partly.add(statement.rule_id)
+            if found and statement.rule_id:
+                matched[statement.rule_id] = matched.get(statement.rule_id, 0) + found
         # Advance ONLY after every statement committed (crash-safe resume).
         # What the next fire must know lands before the watermark, so a crash between
         # them has the window read again. What it may forget lands after.
@@ -968,7 +969,7 @@ class HuntWorker:
         count_sql: str,
         settings: dict[str, str],
         fence: dict[str, str],
-    ) -> tuple[int, str]:
+    ) -> tuple[int, str, int]:
         """Count a statement that filled its cap, and record what it left out.
 
         The count runs only here, so a run under its cap pays nothing for it. It runs the
@@ -978,15 +979,15 @@ class HuntWorker:
         them again next fire.
 
         Returns:
-            Rows written, 1 for the summary row and 0 where nothing was left out, and why
-            what was left out isn't known.
+            Rows written, 1 for the summary row and 0 where nothing was left out, why what
+            was left out isn't known, and how many records matched, the cap where that is why.
         """
         try:
             counted = self._ch.query(count_sql, settings=settings | fence | {"readonly": "1"})
             runtime = dict(zip(counted.column_names, counted.result_rows[0], strict=True))
             matched = int(runtime.pop(MATCHED))
             if matched <= statement.cap:
-                return 0, ""
+                return 0, "", matched
             self._write_summary(
                 spec,
                 fire,
@@ -1006,11 +1007,13 @@ class HuntWorker:
                 cap=statement.cap,
                 error=str(exc),
             )
-            return 0, (
+            return (
+                0,
                 f"it stored {statement.cap} matches, its cap, and those left out "
-                f"weren't counted: {caller_message(exc)}"
+                f"weren't counted: {caller_message(exc)}",
+                statement.cap,
             )
-        return 1, ""
+        return 1, "", matched
 
     def _summarise_found(
         self,

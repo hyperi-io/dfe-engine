@@ -32,7 +32,7 @@ from dfe_engine.hunts.alert import (
 from dfe_engine.hunts.hunt_spec import HuntSpec
 from dfe_engine.hunts.rule_model import SEVERITY_ORDER
 
-_MOST_NAMED = 20
+_MOST_NAMED = 10
 
 DispatcherFactory = Callable[[AlertConfig], AlertDispatcher]
 """Builds the dispatcher for one fire's config."""
@@ -87,7 +87,7 @@ class MatchNotifier:
             rules = _matched_rules(spec, matched or {})
             return self._dispatcher_factory(config).evaluate_and_send(
                 hunt_name=spec.hunt_id,
-                customer=", ".join(spec.customers or []),
+                customer=", ".join(spec.customers or ["none named"]),
                 rule_name=_cut([rule.name for rule in rules], ", "),
                 result_count=rows_written,
                 severity=rules[0].severity if rules else "",
@@ -159,7 +159,9 @@ def _matched_rules(spec: HuntSpec, matched: Mapping[str, int]) -> list[_MatchedR
     rules = []
     for rule_id, count in matched.items():
         name, severity = known.get(rule_id, ("", ""))
-        rules.append(_MatchedRule(name=name or rule_id, severity=severity, count=count))
+        # A title is one line of the message, whatever its rule file holds.
+        name = " ".join(name.split()) or rule_id
+        rules.append(_MatchedRule(name=name, severity=severity.lower(), count=count))
     return sorted(rules, key=lambda r: (-SEVERITY_ORDER.get(r.severity, -1), -r.count, r.name))
 
 
