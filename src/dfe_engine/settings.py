@@ -669,8 +669,9 @@ class HuntsSettings(BaseModel):
         description=(
             "Run the detection guard's alert-volume preview after every hunt fire and "
             "store it on the fire's execution row. Off, a fire records no estimate. It "
-            "costs one count per compiled rule inside the fire's lease, up to the guard's "
-            "timeout and row limits. DFE_ENGINE_HUNTS_MEASURE_FIRE_COST."
+            "costs one count for each rule that runs by itself, each group of Sigma rules "
+            "and each table read for different orgs, inside the fire's lease and up to the "
+            "guard's timeout and row limits. DFE_ENGINE_HUNTS_MEASURE_FIRE_COST."
         ),
     )
     lookup_databases: list[str] = Field(
@@ -683,7 +684,8 @@ class HuntsSettings(BaseModel):
             "reload, while one of its tables has an _org_id column or is not a plain store "
             "of its own rows, as a view is. The engine refuses to start on one when "
             "ClickHouse answers at its start, and starts with the check unrun when it does not. "
-            "The hunt runner's role needs SELECT on each. Empty refuses every lookup. "
+            "The hunt runner's ClickHouse user, dfe_hunt_runner, needs SELECT on each, "
+            "which a grant to its role doesn't give a rule. Empty refuses every lookup. "
             "DFE_ENGINE_HUNTS_LOOKUP_DATABASES (comma-separated)."
         ),
     )
@@ -693,8 +695,17 @@ class HuntsSettings(BaseModel):
         description=(
             "Seconds before its watermark each rule hunt re-reads, so a row committed or "
             "replicated up to this late is still matched. A row already detected is skipped, "
-            "so the overlap costs reads, never a second detection. "
+            "so the overlap costs reads. "
             "DFE_ENGINE_HUNTS_WINDOW_OVERLAP_SECONDS."
+        ),
+    )
+    max_memory_usage: int = Field(
+        default=6656 * 1024 * 1024,
+        ge=0,
+        description=(
+            "Bytes of ClickHouse memory one statement of a Sigma batch may take. A batch "
+            "past it is cut up, and a rule past it by itself misses the window. 0 sets no "
+            "limit of the runner's. DFE_ENGINE_HUNTS_MAX_MEMORY_USAGE."
         ),
     )
     safe_horizon: bool = Field(
@@ -2945,6 +2956,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_HUNTS_MAX_DETECTIONS_PER_RUN": "hunts.max_detections_per_run",
             "DFE_ENGINE_HUNTS_MAX_DETECTIONS_PER_RUN_CEILING": "hunts.max_detections_per_run_ceiling",
             "DFE_ENGINE_HUNTS_WINDOW_OVERLAP_SECONDS": "hunts.window_overlap_seconds",
+            "DFE_ENGINE_HUNTS_MAX_MEMORY_USAGE": "hunts.max_memory_usage",
             "DFE_ENGINE_HUNTS_SAFE_HORIZON_MAX_DEFERRAL_SECONDS": "hunts.safe_horizon_max_deferral_seconds",
             "DFE_ENGINE_HUNTS_SMOOTHING_BUCKET_SECONDS": "hunts.smoothing.bucket_seconds",
             "DFE_ENGINE_HUNTS_SMOOTHING_WINDOW_DAYS": "hunts.smoothing.window_days",

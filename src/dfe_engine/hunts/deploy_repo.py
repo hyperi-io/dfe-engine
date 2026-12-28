@@ -30,6 +30,7 @@ from dfe_engine.gitcrud.commit_policy import (
     CommitPolicyError,
     build_message,
     message_actor,
+    validate_name,
 )
 from dfe_engine.gitcrud.engine import ResourceNotFoundError
 from dfe_engine.gitcrud.routing import WriteOutcome, WritePosture, branch_resource, pr_branch_name
@@ -56,6 +57,33 @@ class PendingDoc:
     """Who made the branch's last commit, None when the commit names nobody."""
     committed_at: int
     """When that commit was made, in seconds since the epoch."""
+
+
+class EditedMeanwhileError(Exception):
+    """A file changed after it was read, so the write made from it was not."""
+
+
+def stored_text(path: Path) -> str:
+    """The text of the file at *path*, empty where there is none."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
+
+
+def read_stored(path: Path, name: str, deploy: DeployRepoStore | None) -> tuple[str, Any]:
+    """A stored file's text and the mapping in it, or no text and None where there is no file."""
+    text = stored_text(path) if deploy is None else deploy.text(name)
+    doc = yaml_load_string(text) if text else None
+    if text and not isinstance(doc, dict):
+        raise ValueError("the stored file is not a YAML mapping")
+    return text, doc
+
+
+def refuse_edited(path: Path, expected: str | None) -> None:
+    """Raise EditedMeanwhileError where *path* no longer holds *expected*, None refusing nothing."""
+    if expected is not None and stored_text(path) != expected:
+        raise EditedMeanwhileError("edited meanwhile, propagate again")
 
 
 def read_mapping(raw: str | None) -> dict[str, Any]:
@@ -111,13 +139,13 @@ class DeployRepoStore:
             return None
 
     def text(self, name: str) -> str:
-        """The stored doc's YAML as written, for a name :meth:`names` gave, empty once it is gone."""
-        suffix = self._crud.resource_class(self._cls_name).suffix
+        """The stored doc's YAML as written, empty where there is none."""
+        validate_name(name)
         with self._crud.reading():
-            try:
-                return (self.directory / f"{name}{suffix}").read_text(encoding="utf-8")
-            except FileNotFoundError, UnicodeDecodeError:
-                return ""
+            return stored_text(self._path(name))
+
+    def _path(self, name: str) -> Path:
+        return self.directory / f"{name}{self._crud.resource_class(self._cls_name).suffix}"
 
     def branch_resource(self, branch: str) -> str | None:
         """The resource of this class a review branch was opened for, by its name, or None."""
@@ -170,7 +198,13 @@ class DeployRepoStore:
         ]
 
     def put(
-        self, name: str, doc: dict[str, Any], *, actor: str, create_only: bool = False
+        self,
+        name: str,
+        doc: dict[str, Any],
+        *,
+        actor: str,
+        create_only: bool = False,
+        expected: str | None = None,
     ) -> WriteOutcome:
         """Write one doc verbatim and commit it, routed by posture.
 
@@ -179,18 +213,34 @@ class DeployRepoStore:
         the operator the runner has it when it does not.
 
         Raises:
+            EditedMeanwhileError: The file no longer holds *expected*, the text the doc was made from.
+            DeployRepoBusyError: The head moved under every attempt at an *expected* write.
             ResourceExistsError: ``create_only``, and the name is taken on main or on an
                 open review branch.
         """
         summary = "create" if create_only or self.get(name) is None else "update"
         message = self._message(name, summary, actor)
 
-        def _write(branch: str):
-            return self._crud.put(
-                self._cls_name, name, doc, actor, message, branch=branch, create_only=create_only
-            )
+        def _attempt() -> WriteOutcome:
+            revision = None if expected is None else self._crud.head_revision()
+            with self._crud.reading():
+                refuse_edited(self._path(name), expected)
 
-        return self._route(name, summary, actor, _write, create_only=create_only)
+            def _write(branch: str):
+                return self._crud.put(
+                    self._cls_name,
+                    name,
+                    doc,
+                    actor,
+                    message,
+                    base_revision=revision,
+                    branch=branch,
+                    create_only=create_only,
+                )
+
+            return self._route(name, summary, actor, _write, create_only=create_only)
+
+        return self._crud.retry_on_conflict(_attempt)
 
     def on_read_head[T](self, attempt: Callable[[str | None], T]) -> T:
         """Run *attempt*, which reads and then writes against the revision it is given.
@@ -236,16 +286,29 @@ class DeployRepoStore:
 
         return self._route(scope, summary, actor, _write)
 
-    def delete(self, name: str, *, actor: str) -> WriteOutcome | None:
-        """Remove one resource and commit it. None when it was not there."""
+    def delete(self, name: str, *, actor: str, expected: str | None = None) -> WriteOutcome | None:
+        """Remove one resource and commit it. None when it was not there.
+
+        Raises:
+            EditedMeanwhileError: The file no longer holds *expected*.
+        """
         if self.get(name) is None:
             return None
         message = self._message(name, "delete", actor)
 
-        def _write(branch: str):
-            return self._crud.delete(self._cls_name, name, actor, message, branch=branch)
+        def _attempt() -> WriteOutcome:
+            revision = None if expected is None else self._crud.head_revision()
+            with self._crud.reading():
+                refuse_edited(self._path(name), expected)
 
-        return self._route(name, "delete", actor, _write)
+            def _write(branch: str):
+                return self._crud.delete(
+                    self._cls_name, name, actor, message, base_revision=revision, branch=branch
+                )
+
+            return self._route(name, "delete", actor, _write)
+
+        return self._crud.retry_on_conflict(_attempt)
 
     def _message(self, name: str, summary: str, actor: str) -> str:
         return build_message(

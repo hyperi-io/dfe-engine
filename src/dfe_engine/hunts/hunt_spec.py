@@ -9,9 +9,10 @@
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, InstanceOf, field_validator
 
 from dfe_engine.hunts.checkpoint import TIMESTAMP_FIELD
+from dfe_engine.hunts.rule_batches import RuleGroup
 
 
 class HuntStatement(BaseModel):
@@ -36,6 +37,7 @@ class HuntStatement(BaseModel):
         target: The (database, table) a compiled rule writes its detections to. A
             statement with one carries an ``{unseen}`` placeholder, so it reads the
             overlap and skips what it already detected. None for a direct query.
+        tenant_ids: The orgs it reads. Empty for a direct query.
         where_clause: The rule's detection condition, so a fire can estimate its
             volume. Empty for a direct query.
         row: The name ``sql`` and ``count_sql`` give the source table, which the window
@@ -49,9 +51,10 @@ class HuntStatement(BaseModel):
     cap: int = 0
     count_sql: str = ""
     summary_sql: str = ""
-    summary_params: dict[str, str] = {}
+    summary_params: dict[str, Any] = {}
     source: tuple[str, str] | None = None
     target: tuple[str, str] | None = None
+    tenant_ids: tuple[str, ...] = ()
     where_clause: str = ""
     row: str = ""
 
@@ -64,9 +67,15 @@ class HuntSpec(BaseModel):
     # Every statement this hunt runs, each carrying its own INSERT target and a
     # {window} placeholder. One per rule when the hunt was compiled from `rules`.
     queries: list[HuntStatement] = []
+    # Its rules with a bound condition, which share statements.
+    batches: list[InstanceOf[RuleGroup]] = []
+    # It has no rule left to run, so a fire does nothing and moves the watermark on.
+    idle: bool = False
+    # Each rule beside a batched one that can't run, or can't for an org, and why.
+    missed_rules: dict[str, str] = {}
     # Each rule left out of queries while the others run, and why.
     skipped_rules: dict[str, str] = {}
-    # Each rule that did not compile, which leaves the hunt with no queries.
+    # Each rule that did not compile, which leaves a hunt of hand-written ones with no queries.
     refused_rules: list[str] = []
     # The org names a rules hunt reads, or None for a direct query, which is its own SQL.
     customers: list[str] | None = None

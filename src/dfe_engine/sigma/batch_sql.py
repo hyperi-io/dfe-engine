@@ -35,14 +35,15 @@ import itertools
 import math
 import re
 from collections import defaultdict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
 import re2
-from sigma.types import SpecialChars
 
 from dfe_engine.clickhouse.quoting import quote_identifier, quote_literal
-from dfe_engine.sigma.condition import (
+from dfe_engine.sigma.nodes import (
+    ANY,
+    ONE,
     AllOf,
     AnyOf,
     Constant,
@@ -56,6 +57,7 @@ from dfe_engine.sigma.condition import (
     SameAs,
     Test,
     Text,
+    tests_of,
 )
 from dfe_engine.sigma.pattern_cache import Slots, quote_meta
 from dfe_engine.sigma.plain_sql import (
@@ -109,7 +111,7 @@ _PLACES: tuple[Place, ...] = ("anywhere", "start", "end")
 _SMALL = {ord(c): c.lower() for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"} | {0x17F: "s", 0x212A: "k"}
 """The letters :func:`_small` writes in SQL, with the long s and the Kelvin sign."""
 
-_WILDCARD = {SpecialChars.WILDCARD_MULTI: r"[\s\S]*", SpecialChars.WILDCARD_SINGLE: r"[\s\S]"}
+_WILDCARD = {ANY: r"[\s\S]*", ONE: r"[\s\S]"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,6 +216,7 @@ def write_batches(
     events: str,
     keep: Sequence[str],
     most_bytes: int,
+    where: str = "",
 ) -> Batches:
     """Write the queries that answer every rule in *conditions*.
 
@@ -223,6 +226,8 @@ def write_batches(
         events: The table to read, or a subquery in its brackets.
         keep: The columns to return beside the rule.
         most_bytes: The longest query to write.
+        where: A test of the events, made where they are read. A WHERE around *events*
+            itself would have every path of ``_json`` load the whole column.
 
     Returns:
         The queries, and the rules no query of that size can answer.
@@ -237,13 +242,13 @@ def write_batches(
     for key, condition in conditions.items():
         if isinstance(condition, Constant):
             done.refused[key] = f"it matches {'every' if condition.value else 'no'} event"
-        elif bad := next(filter(None, (_fault(t, columns) for t in _tests(condition))), None):
+        elif bad := next(filter(None, (_fault(t, columns) for t in tests_of(condition))), None):
             done.refused[key] = bad
 
     def write(keys: tuple[str, ...]) -> bool:
         """Add the query for *keys* when it is short enough."""
         query = _Query(columns, [conditions[key] for key in keys])
-        sql = query.write(events, kept)
+        sql = query.write(events, kept, where)
         fits = len(sql.encode()) <= most_bytes and query.numbered <= _MOST_NUMBERS
         if fits:
             done.queries.append(Batch(keys, sql))
@@ -267,24 +272,11 @@ def write_batches(
     kinds: dict[bool, list[tuple[bool, str]]] = defaultdict(list)
     for key in left:
         named = all(way.named() for way in fields.plan(conditions[key]))
-        has_regex = any(isinstance(test, Regex) for test in _tests(conditions[key]))
+        has_regex = any(isinstance(test, Regex) for test in tests_of(conditions[key]))
         kinds[named].append((has_regex, key))
     for rules in kinds.values():
         split(tuple(key for _, key in sorted(rules, key=lambda rule: rule[0])))
     return done
-
-
-def _tests(node: Node) -> Iterator[Test]:
-    match node:
-        case Constant():
-            return
-        case Not(child):
-            yield from _tests(child)
-        case AllOf(children) | AnyOf(children):
-            for child in children:
-                yield from _tests(child)
-        case _:
-            yield node
 
 
 def _fault(test: Test, columns: Columns) -> str | None:
@@ -341,7 +333,7 @@ class _Fields:
     def sql(self, node: Node) -> str:
         """Return *node* in the reference form, over the short names."""
         used: dict[str | None, Column] = {}
-        for test in _tests(node):
+        for test in tests_of(node):
             used[test.field] = self[test.field]
             if isinstance(test, (Missing, Empty)) and (sql := self._from[test.field].missing):
                 alias = self._missing.setdefault(sql, f"__m{len(self._missing)}")
@@ -398,7 +390,7 @@ class _Fields:
                         return plain
                     if pattern := _text_pattern(test):
                         last = [part for part in test.parts if part][-1]
-                        ends = last != SpecialChars.WILDCARD_MULTI
+                        ends = last != ANY
                         exact = isinstance(last, str) and not last.endswith("\n")
                         return _Scan(
                             present,
@@ -472,13 +464,12 @@ def _plain(present: str, test: Text) -> _Plain | None:
         or not _LEAST_TEXT <= len(literal.encode()) <= _MOST_STATES
     ):
         return None
-    anything = SpecialChars.WILDCARD_MULTI
     match tuple(part for part in test.parts if part):
-        case (first, str(text), last) if first == last == anything:
+        case (first, str(text), last) if first == last == ANY:
             return _Plain(present, text.translate(_SMALL))
-        case (str(text), last) if last == anything:
+        case (str(text), last) if last == ANY:
             return _Plain(present, text.translate(_SMALL), "start")
-        case (first, str(text)) if first == anything:
+        case (first, str(text)) if first == ANY:
             return _Plain(present, text.translate(_SMALL), "end")
     return None
 
@@ -497,7 +488,7 @@ def _text_pattern(test: Text) -> str | None:
         for part in test.parts
         if part
     ]
-    anything = _WILDCARD[SpecialChars.WILDCARD_MULTI]
+    anything = _WILDCARD[ANY]
     head, tail = parts[0] != anything, parts[-1] != anything
     body = "".join(parts[not head : len(parts) - (not tail)])
     # Vectorscan's \z misses hits. Its $ finds them all, and stops before a last newline too.
@@ -589,7 +580,7 @@ class _Query:
     def _asks(self, key: _Key) -> Iterable[_Key]:
         """Return the tests *key* is worked out from, or itself when it is one."""
         if isinstance(key, _Derived):
-            return map(self._fields.find, _tests(key.node))
+            return map(self._fields.find, tests_of(key.node))
         return (key,)
 
     def _ways_in(self, late: Iterable[_Scan]) -> dict[_Scan, _Group | None]:
@@ -599,9 +590,10 @@ class _Query:
             groups = itertools.chain(*(rule.needs, *rule.unless))
             asked = set(itertools.chain(*map(self._asks, itertools.chain(*groups))))
             known = [g for g in rule.needs if not any(isinstance(k, (_Scan, _Derived)) for k in g)]
+            least = min(known, key=_rarity, default=None)
             for key in asked:
                 if isinstance(key, _Scan):
-                    rarest[key].append(min(known, key=_rarity, default=None))
+                    rarest[key].append(least)
         ways_in: dict[_Scan, _Group | None] = {}
         for key in late:
             ways = []
@@ -736,8 +728,8 @@ class _Query:
             for subject, values in wanted.items()
         )
 
-    def write(self, events: str, keep: Sequence[str]) -> str:
-        """Return the query over *events*."""
+    def write(self, events: str, keep: Sequence[str], where: str) -> str:
+        """Return the query over the *events* that pass *where*."""
         needs = _array(sorted(map(self._group, rule.needs)) for rule in self._rules)
         # One group is enough to rule most rules out, so only the rest need a step of their own.
         barred = _array(
@@ -762,7 +754,7 @@ class _Query:
         confirmed = {
             self._fields.names[test.field]
             for key in self._derived
-            for test in _tests(key.node)
+            for test in tests_of(key.node)
             if isinstance(scan := self._fields.find(test), _Scan) and scan.confirm
         }
         scanned = {subject for subject, _ in self._late}
@@ -774,6 +766,8 @@ class _Query:
         ruled_out = f"arrayDistinct(arrayFlatten(arrayMap(r -> {unless}[r], held)))"
 
         names = self._names()
+        if where:
+            names = f"({where}) AND ({names})" if names else where
         sql = _select((*keep, *self._fields.read()), f"{events} WHERE {names}" if names else events)
         sql = _select((*keep, *sorted(confirmed | late), f"{self._hits()} AS hits"), f"({sql})")
         if late:

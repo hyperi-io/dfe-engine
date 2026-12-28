@@ -197,17 +197,21 @@ def test_a_longer_window_reaches_the_older_events(seeded, manager):
 
 
 def test_a_preview_past_its_time_limit_says_it_could_not_finish(seeded, manager):
+    slow = " + ".join(
+        f"arraySum(x -> sipHash64(x, {n}), range(5000 + ignore(_uuid)))" for n in range(20)
+    )
     result = _create(
-        _service(manager, preview_timeout_seconds=0.5),
+        _service(manager, preview_timeout_seconds=0.05),
         seeded,
-        "sleepEachRow(0.001) = 0 AND _json.kind = 'login'",
+        f"{slow} != 1 AND _json.kind = 'login'",
     )
 
+    assert result.sql_errors == []
     assert result.cost_estimate is not None
     assert result.cost_estimate.band is VolumeBand.UNMEASURED
     assert result.cost_estimate.estimated_rows is None
     assert result.volume_warnings == [
-        "The alert-volume preview could not finish: it ran past its 0.5 second limit on "
+        "The alert-volume preview could not finish: it ran past its 0.05 second limit on "
         f"{seeded}.main. This rule's alert volume is unknown until it runs."
     ]
 

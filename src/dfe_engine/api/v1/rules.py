@@ -41,7 +41,7 @@ from dfe_engine.api.review import (
     set_review_headers,
 )
 from dfe_engine.api.v1.rule_creates import (
-    hunts_of_rule,
+    preview_tenant_ids,
     repeat_warning,
     save_new_rule,
     save_search_rule,
@@ -51,7 +51,6 @@ from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.clickhouse.statements import CLICKHOUSE_DEFAULT_MAX_QUERY_SIZE
-from dfe_engine.hunts.customers import hunt_tenant_ids
 from dfe_engine.hunts.hunt_config_registry import default_display_name
 from dfe_engine.hunts.rule_condition import RuleCondition
 from dfe_engine.hunts.rule_creation_service import (
@@ -248,8 +247,8 @@ class RulePreviewRequest(RuleText):
     name: str | None = Field(
         default=None,
         description=(
-            "The rule being edited. The volume preview then counts the orgs of the hunts "
-            "that run it and of the hunt it names, as its save would"
+            "The rule being edited. The volume preview then counts the orgs the hunts that "
+            "run it, and the hunt it names, run it for"
         ),
     )
     hunt_name: str | None = Field(
@@ -490,7 +489,7 @@ def create_rule(
     validates column references, and optionally estimates query cost. A rule whose SQL
     the hunt runner could not compile is refused with 422. A ``_json`` path the source's
     recent rows never carried comes back as a warning. The cost preview counts only the
-    orgs the hunts running the rule read, cut to the orgs its author may read.
+    orgs the hunts running the rule run it for, cut to the orgs its author may read.
 
     A production+team write is routed to a review branch instead of the branch the
     runner git-syncs, and the ``X-DFE-Review-Required`` header says so.
@@ -519,7 +518,7 @@ def create_rule(
         cost_window_minutes=body.cost_window_minutes,
     )
 
-    fence = _preview_tenant_ids(request, user, hunts, body.name, body.hunt_name)
+    fence = preview_tenant_ids(request, user, hunts, body.name, body.hunt_name)
     result = service.create_rule(svc_request, body.name, tenant_ids=fence)
     _refuse_uncompilable(result)
     _refuse_matches_everything(result)
@@ -659,7 +658,7 @@ def _check_search_rule(
     """
     named = {"name": reading.request.name or default_display_name(rule_id)}
     reading = replace(reading, request=reading.request.model_copy(update=named))
-    fence = _preview_tenant_ids(request, user, hunts, rule_id, reading.request.hunt_name)
+    fence = preview_tenant_ids(request, user, hunts, rule_id, reading.request.hunt_name)
     result = service.check_reading(reading, rule_id, tenant_ids=fence)
     _refuse_uncompilable(result)
     _refuse_matches_everything(result)
@@ -809,7 +808,7 @@ def preview_rule(
         hunt_name=hunt_name,
         cost_window_minutes=body.cost_window_minutes,
     )
-    fence = _preview_tenant_ids(request, user, hunts, body.name or "", hunt_name)
+    fence = preview_tenant_ids(request, user, hunts, body.name or "", hunt_name)
     result = _rule_service(settings, sources).create_rule(svc_request, rule_id, tenant_ids=fence)
     return RulePreviewResponse(
         user_sql=result.rule.original_sql,
@@ -913,13 +912,12 @@ def update_rule(
         estimate_cost=body.estimate_cost,
         cost_window_minutes=body.cost_window_minutes,
     )
-    fence = _preview_tenant_ids(request, user, hunts, name, effective_hunt)
+    fence = preview_tenant_ids(request, user, hunts, name, effective_hunt)
     result = service.create_rule(svc_request, name, tenant_ids=fence)
     _refuse_uncompilable(result)
     _refuse_matches_everything(result)
-    updated = result.rule.model_copy(
-        update={"created_at": existing.created_at, "name": effective_display},
-    )
+    kept = {"name": effective_display, "description": existing.description}
+    updated = result.rule.model_copy(update=kept).edit_of(existing)
     outcome = registry.save(updated, created_by=user.user_id)
     apply_review_headers(response, outcome)
     audit_resource_change(user.user_id, "rule", name, "updated", review_audit_detail(outcome))
@@ -1041,36 +1039,6 @@ def _repeat_test(
         return bool(parsed.source_table) and stored == asked
 
     return repeats
-
-
-def _preview_tenant_ids(
-    request: Request, user: CurrentUser, hunts: Any, rule: str, hunt_name: str | None
-) -> list[str] | None:
-    """The orgs a rule write's volume preview counts, or None for every org.
-
-    A rule a hunt runs, or names as its hunt, is counted over those hunts' customers,
-    as the compiled statements read them. Every rule is held to the orgs its author
-    may read as well, so a count never reports another org's rows.
-
-    Args:
-        request: The request, for the role definitions and the org registry.
-        user: The rule's author.
-        hunts: The hunt registry, or None where the deployment carries none.
-        rule: The rule's name.
-        hunt_name: The hunt the rule names as its own, if any.
-
-    Returns:
-        The tenant ids, sorted, or None when the author reads every org and no hunt
-        runs the rule.
-    """
-    readable = held_tenant_ids(request, user, scopes_dict["rule_write"])
-    running = hunts_of_rule(hunts, rule, hunt_name)
-    if not running:
-        return readable
-    hunt_ids = {tenant for hunt in running for tenant in hunt_tenant_ids(hunt)[0]}
-    if readable is None:
-        return sorted(hunt_ids)
-    return sorted(hunt_ids & set(readable))
 
 
 def _sql_errors_for_original_sql(

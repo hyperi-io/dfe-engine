@@ -311,6 +311,9 @@ class _LongWorker:
     def hold_for_safe_horizon(self, spec: HuntSpec, fire: int) -> bool:
         return False
 
+    def retain(self, hunt_ids) -> None:
+        """Keeps nothing by hunt."""
+
     def run(self, spec: HuntSpec, fire: int) -> None:
         # The runner's own client, as a hunt statement uses it, while the lease is renewed.
         # ClickHouse caps one sleep() at 3s, so the run is several of them.

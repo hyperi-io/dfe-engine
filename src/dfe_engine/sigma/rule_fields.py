@@ -28,7 +28,6 @@ from sigma.rule import SigmaLogSource
 
 from dfe_engine.clickhouse.quoting import quote_identifier
 from dfe_engine.fieldmap.remap_view import JSON_COLUMN, LIST_ITEM, json_missing, json_text
-from dfe_engine.sigma.condition import Node
 from dfe_engine.sigma.log_source import log_source_test
 from dfe_engine.sigma.naming import (
     Steps,
@@ -39,6 +38,7 @@ from dfe_engine.sigma.naming import (
     unmarked,
     values_fields,
 )
+from dfe_engine.sigma.nodes import Node
 from dfe_engine.sigma.plain_sql import Column
 from dfe_engine.source.models import FieldTarget, LogSource
 

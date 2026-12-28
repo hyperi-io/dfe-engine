@@ -595,6 +595,8 @@ def test_the_summary_binds_every_value_rather_than_quoting_it(tmp_path: Path):
         "dfe_source_table": "main",
         "dfe_hunt_name": "noisy",
         "dfe_severity": "low",
+        "dfe_rule_author": "",
+        "dfe_rule_tags": [],
     }
 
 

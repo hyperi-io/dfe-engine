@@ -15,11 +15,13 @@ import pytest
 from clickhouse_connect.driver.exceptions import DatabaseError
 from scalo.logger import logger
 
-from dfe_engine.hunts.ch_coordinator import Lease
+from dfe_engine.hunts.ch_coordinator import Lease, LeaseLostError
+from dfe_engine.hunts.rule_batches import HuntFaultError, HuntPausedError
 from dfe_engine.hunts.runner import HuntFailures, HuntRunner
 from dfe_engine.hunts.runner_metrics import HuntRunnerMetrics
 from dfe_engine.hunts.schedule import next_due, phase_offset
 from tests.support.recording_metrics import Observation
+from tests.unit.test_hunts.test_rule_batches import RULE, _groups
 
 
 def test_phase_offset_is_stable_and_within_window():
@@ -96,6 +98,7 @@ class _RecordingCoordinator:
     def __init__(self, *, heartbeat_raises: bool = False, backlog_raises: bool = False) -> None:
         self.calls: list[str] = []
         self.beats: list[tuple[int, float]] = []
+        self.marks: dict[tuple[str, str], int] = {}
         self.backlog = 0
         self._heartbeat_raises = heartbeat_raises
         self._backlog_raises = backlog_raises
@@ -126,6 +129,15 @@ class _RecordingCoordinator:
     def get_watermark(self, hunt_id: str) -> int | None:
         return None
 
+    def get_safe_horizon_mark(self, hunt_id: str, mark: str) -> int | None:
+        return self.marks.get((hunt_id, mark))
+
+    def pin_first_fire(self, hunt_id: str, fire: int) -> int:
+        return self.marks.setdefault((hunt_id, "first_fire"), fire)
+
+    def set_safe_horizon_mark(self, hunt_id: str, mark: str, value: int) -> None:
+        self.marks[hunt_id, mark] = value
+
     def current_lease(self, hunt_id: str):
         return None
 
@@ -136,7 +148,7 @@ class _RecordingCoordinator:
         self.calls.append("try_claim")
         return True
 
-    def release(self, hunt_id: str, fire: int) -> None:
+    def give_back(self, hunt_id: str, fire: int) -> None:
         self.calls.append("release")
 
     def record_run(self, hunt_id: str, fire: int, rows_written: int, **extra) -> None:
@@ -149,7 +161,7 @@ class _RecordingCoordinator:
         try:
             yield
         finally:
-            self.release(hunt_id, fire)
+            self.give_back(hunt_id, fire)
 
 
 class _WatermarkCoordinator(_RecordingCoordinator):
@@ -161,13 +173,16 @@ class _WatermarkCoordinator(_RecordingCoordinator):
     def __init__(self) -> None:
         super().__init__()
         self.watermarks: dict[str, int] = {}
+        # Whether the run now in hand fails, so its watermark stays where it was.
+        self.fails = False
 
     def get_watermark(self, hunt_id: str) -> int | None:
         return self.watermarks.get(hunt_id)
 
-    def release(self, hunt_id: str, fire: int) -> None:
+    def give_back(self, hunt_id: str, fire: int) -> None:
         self.calls.append("release")
-        self.watermarks[hunt_id] = fire
+        if not self.fails:
+            self.watermarks[hunt_id] = fire
 
 
 class _PeerRanItCoordinator(_WatermarkCoordinator):
@@ -205,6 +220,9 @@ class _Worker:
 
     def fire_recorded(self, hunt_id: str, fire: int) -> bool:
         return False
+
+    def retain(self, hunt_ids) -> None:
+        """Keeps nothing by hunt."""
 
 
 class _CountingWorker(_Worker):
@@ -312,6 +330,123 @@ def test_an_offset_move_keeps_coverage_contiguous_and_never_repeats_a_fire(ticks
     # Each fire is past the watermark it started from: the window it covers is new rows.
     assert all(f > wm for f, wm in zip(worker.fires, watermark_before, strict=True))
     assert coord.watermarks["h"] == want_fires[-1]
+
+
+class _HoldingWorker(_FireWorker):
+    """A worker the safe horizon holds until *until*, which fails every run before *works*."""
+
+    def __init__(self, *, until: int = 0, works: int = 0) -> None:
+        super().__init__()
+        self.now = 0
+        self._until = until
+        self._works = works
+
+    def hold_for_safe_horizon(self, spec, fire: int) -> bool:
+        return self.now < self._until
+
+    def run(self, spec, fire: int) -> None:
+        super().run(spec, fire)
+        if self.now < self._works:
+            raise DatabaseError("Code: 60. UNKNOWN_TABLE")
+
+
+_OFFSET = phase_offset("h", 600)
+_DUE = _B + _OFFSET
+
+
+@pytest.mark.parametrize("batched", [True, False], ids=["sigma", "hand-written"])
+@pytest.mark.parametrize(
+    ("watermark", "worker", "ticks", "one_by_one"),
+    [
+        pytest.param(
+            _DUE - 1800,
+            _HoldingWorker(),
+            [_DUE] * 4,
+            [_DUE - 1200, _DUE - 600, _DUE],
+            id="behind-its-watermark",
+        ),
+        pytest.param(None, _HoldingWorker(), [_DUE] * 2, [_DUE], id="new"),
+        pytest.param(
+            None,
+            _HoldingWorker(until=_DUE + 1200),
+            [_DUE, *[_DUE + 1200] * 4],
+            [_DUE, _DUE + 600, _DUE + 1200],
+            id="new-and-held",
+        ),
+        pytest.param(
+            None,
+            _HoldingWorker(works=_DUE + 1200),
+            [_DUE, *[_DUE + 1200] * 4],
+            [_DUE, _DUE, _DUE + 600, _DUE + 1200],
+            id="new-and-failing",
+        ),
+    ],
+)
+def test_a_hunt_that_fell_behind_catches_up_from_its_last_position(
+    batched, watermark, worker, ticks, one_by_one
+):
+    """One interval a fire, so no statement is given more than it reads on schedule."""
+    from copy import deepcopy
+
+    from dfe_engine.hunts.hunt_spec import HuntSpec
+
+    worker = deepcopy(worker)
+    coord = _WatermarkCoordinator()
+    if watermark is not None:
+        coord.watermarks["h"] = watermark
+    spec = HuntSpec(
+        hunt_id="h",
+        interval_seconds=600,
+        batches=_groups([RULE]) if batched else [],
+        queries=[] if batched else ["SELECT 1"],
+    )
+    runner = HuntRunner(coord, worker, {"h": spec}, cap=8)  # ty: ignore[invalid-argument-type]  # stand-ins carrying only the calls this path makes
+
+    for worker.now in ticks:
+        coord.fails = worker.now < worker._works
+        runner.tick(worker.now)
+
+    assert worker.fires == one_by_one
+    if watermark is None:
+        assert coord.marks["h", "first_fire"] == _DUE
+
+
+@pytest.mark.parametrize("call", ["get_watermark", "try_claim", "pin_first_fire"])
+def test_a_hunt_clickhouse_has_no_quorum_for_waits_and_the_rest_run(call, monkeypatch):
+    from dfe_engine.hunts.hunt_spec import HuntSpec
+
+    specs = {h: HuntSpec(hunt_id=h, interval_seconds=600, queries=["SELECT 1"]) for h in "abc"}
+    coord, worker = _RecordingCoordinator(), _NamingWorker()
+    real = getattr(coord, call)
+
+    def refused(hunt_id, *args):
+        if hunt_id == "b":
+            raise DatabaseError("Code: 286. UNSATISFIED_QUORUM_FOR_PREVIOUS_WRITE")
+        return real(hunt_id, *args)
+
+    monkeypatch.setattr(coord, call, refused)
+
+    assert HuntRunner(coord, worker, specs, cap=8).tick(_DUE) == 2  # ty: ignore[invalid-argument-type]  # stand-ins carrying only the calls this path makes
+    assert worker.ran == ["a", "c"]
+
+
+def test_a_backlog_goes_on_where_it_stopped_across_a_reload():
+    from dfe_engine.hunts.hunt_spec import HuntSpec
+    from dfe_engine.hunts.runner_cli import _ReloadingRunner
+
+    ids = ["a", "b", "c", "d"]
+    specs = {h: HuntSpec(hunt_id=h, interval_seconds=600, queries=["SELECT 1"]) for h in ids}
+    worker = _NamingWorker()
+    runners = _ReloadingRunner(
+        lambda: HuntRunner(_RecordingCoordinator(), worker, specs, cap=1),  # ty: ignore[invalid-argument-type]  # stand-ins carrying only the calls this path makes
+        lambda: None,
+    )
+
+    for _ in ids:
+        runners.tick(_DUE)
+        runners.reload()
+
+    assert worker.ran == ids
 
 
 @pytest.mark.parametrize(
@@ -623,6 +758,34 @@ def test_the_back_off_doubles_from_its_first_step_up_to_its_cap():
     assert set(gaps[3:]) == {120}
 
 
+def test_a_fire_that_got_nearer_the_rules_at_fault_carries_on_after_the_first_wait():
+    failures = HuntFailures(initial_seconds=30, max_seconds=600, jitter=_exact)
+    waits = []
+    for fault in (HuntFaultError, HuntFaultError, HuntPausedError, HuntPausedError):
+        failures.failed("h", 0, 0, fault("tries that failed took 300s"))
+        waits.append(failures.retry_at("h"))
+
+    assert waits == [30, 60, 30, 30]
+
+
+class _LeaselessWorker(_TableWorker):
+    """A worker that finds its lease gone part way through a fire."""
+
+    def run(self, spec, fire: int) -> None:
+        raise LeaseLostError("another runner may have it")
+
+
+def test_a_fire_that_lost_its_lease_leaves_the_peers_record_of_it():
+    coord = _RunRecordingCoordinator()
+    failures = HuntFailures(jitter=_exact)
+    runner, now = _due_runner(coord, _LeaselessWorker(), failures=failures)
+
+    runner.tick(now)
+
+    assert coord.runs == []
+    assert failures.retry_at("h") is not None
+
+
 def test_autodisable_off_in_settings_counts_nothing():
     from dfe_engine.settings import HuntAutodisableSettings, HuntsSettings
 
@@ -795,7 +958,8 @@ def test_hunts_past_the_cap_take_their_turn_on_the_next_ticks(fails):
 
 def _code(code: int) -> Exception:
     """A driver-style error carrying a ClickHouse ``Code: NNN``."""
-    return Exception(f"Code: {code}. DB::Exception: boom")
+    says = "Query memory limit exceeded" if code == 241 else "boom"
+    return Exception(f"Code: {code}. DB::Exception: {says}")
 
 
 @pytest.mark.parametrize(
@@ -811,10 +975,11 @@ def _code(code: int) -> Exception:
         pytest.param(
             3,
             3600,
-            [(0, 241), (10, 201), (20, 158)],
+            [(0, 241), (10, 307), (20, 158)],
             "resource_limit:158",
-            id="quota_and_too_many_rows_count",
+            id="too_many_rows_and_bytes_count",
         ),
+        pytest.param(1, 3600, [(0, 201)], None, id="a_quota_shared_with_other_hunts_does_not"),
         pytest.param(3, 3600, [(0, 62), (10, 62), (20, 62)], None, id="syntax_errors_never_count"),
         pytest.param(
             3, 3600, [(0, 516), (10, 241), (20, 241)], None, id="an_auth_failure_is_not_a_hit"
@@ -838,7 +1003,7 @@ def test_a_tripped_hunt_starts_its_count_again():
     assert tracker.limit_tripped("h", 0, _code(241)) is None
     assert tracker.limit_tripped("h", 1, _code(241)) == "resource_limit:241"
     assert tracker.limit_tripped("h", 2, _code(241)) is None
-    tracker.retain([])
+    tracker.retain({})
     assert tracker.limit_tripped("h", 3, _code(241)) is None
 
 
@@ -870,7 +1035,7 @@ class _LimitWorker(_Worker):
 
     def run(self, spec, fire: int) -> None:
         self.runs += 1
-        raise Exception("Code: 241. DB::Exception: Memory limit exceeded")
+        raise Exception("Code: 241. DB::Exception: Query memory limit exceeded")
 
     def alert_auto_disabled(self, spec, reason: str) -> None:
         self.alerts.append((spec.hunt_id, reason))

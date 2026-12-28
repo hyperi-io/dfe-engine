@@ -22,7 +22,8 @@ already answers for all of them. The history of each fire is the executions list
 """
 
 import time
-from collections.abc import Collection
+from collections.abc import Callable, Collection
+from dataclasses import asdict
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Request, Response
@@ -71,7 +72,12 @@ from dfe_engine.hunts.alert_hunt_link import (
     disown_destination,
     remove_destination_from_hunt,
 )
-from dfe_engine.hunts.customers import CUSTOMER_TENANT_IDS, hunt_customers
+from dfe_engine.hunts.customers import (
+    CUSTOMER_TENANT_IDS,
+    ORG_LISTS,
+    hunt_customers,
+    orgs_of,
+)
 from dfe_engine.hunts.hunt_config_registry import (
     HuntConfigNotFoundError,
     HuntExistsError,
@@ -91,6 +97,7 @@ from dfe_engine.hunts.run_status import (
     clear_auto_disable,
     live_runner_count,
     read_hunt_executions,
+    read_missed_rules,
     read_run_status,
 )
 from dfe_engine.hunts.schedule import next_due, phase_offset, read_schedule
@@ -101,7 +108,7 @@ from dfe_engine.hunts.validator import HuntValidator, UnknownRuleError
 from dfe_engine.names import HuntName, InvalidNameError, validate_rule_name
 from dfe_engine.orgs.tenant_scope import tenant_ids_by_org
 from dfe_engine.settings import DFESettings
-from dfe_engine.yaml_utils import YAMLError, yaml_load
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS, YAMLError, yaml_load
 
 
 def _rules_to_yaml(rule_names: list[str]) -> list[dict[str, str]]:
@@ -114,8 +121,11 @@ def _rules_keeping_entries(rule_names: list[str], stored: dict[str, Any]) -> lis
     The API takes rules by name only, so an edit would otherwise drop a ``source_table_name``
     or ``target_table_name`` a hunt written straight to the deploy repo gives a rule.
     """
-    held = {entry["rule_name"]: entry for entry in rule_entries(stored.get("rules"))}
-    return [held.get(name, {"rule_name": name}) for name in rule_names]
+    held: dict[str, list[dict[str, Any]]] = {}
+    for entry in reversed(rule_entries(stored.get("rules"))):
+        held.setdefault(entry["rule_name"], []).append(entry)
+    # A hunt may name one rule twice, each entry with a table of its own.
+    return [held[name].pop() if held.get(name) else {"rule_name": name} for name in rule_names]
 
 
 def _held_rules(stored: dict[str, Any]) -> set[str]:
@@ -142,6 +152,25 @@ def _refuse_new_rule_names(rules: list[str], stored: dict[str, Any]) -> None:
             raise ProblemError(422, str(exc), code="validation_error") from exc
 
 
+def _keep_unwritten(config: dict[str, Any], stored: dict[str, Any]) -> None:
+    """Keep what an edit doesn't write: destinations, linked through /alerts, and org lists.
+
+    Raises:
+        ProblemError: 422 ``validation_error`` when the edit changes the customers of a hunt
+            whose org lists say who each rule is for.
+    """
+    for key in ("alerts", ORG_LISTS):
+        if key in stored:
+            config[key] = stored[key]
+    if ORG_LISTS in stored and set(hunt_customers(config)) != set(hunt_customers(stored)):
+        raise ProblemError(
+            422,
+            "This hunt's org_lists say which orgs each rule is for, so its customers can't be "
+            "changed without them",
+            code="validation_error",
+        )
+
+
 def _resolve_customers(request: Request, config: dict[str, Any]) -> None:
     """Store each customer's tenant ids beside the names, as the runner reads them.
 
@@ -158,10 +187,28 @@ def _rules_dir(settings: Any, rules: Any) -> Any:
     return rules.directory if rules is not None else settings.hunts.rules_dir
 
 
-def _unreadable_rule_error(missing: list[str]) -> str:
-    """The error a hunt carries while *missing* name no stored rule."""
+def _unreadable_rule_error(
+    missing: list[str], names: list[str], rules: Any, *, has_org_lists: bool
+) -> str:
+    """The error a hunt carries while *missing* of its rules' *names* have no stored rule.
+
+    Empty where the runner fires the others, as it does in a hunt with ``org_lists`` or
+    beside a rule that came from Sigma.
+    """
+    if not missing or has_org_lists:
+        return ""
+    if any(getattr(_stored_rule(rules, name), "origin", None) for name in names):
+        return ""
     listed = ", ".join(f"'{name}'" for name in missing)
     return f"The runner cannot fire this hunt: no stored rule named {listed}"
+
+
+def _stored_rule(rules: Any, name: str) -> Any:
+    """The stored rule, or None where it is missing or its file can't be read."""
+    try:
+        return None if rules is None else rules.get(name)
+    except (RuleNotFoundError, *STORED_YAML_ERRORS):
+        return None
 
 
 def _validate_hunt_config(
@@ -361,7 +408,7 @@ class HuntSummary(BaseModel):
     )
     missing_rules: list[str] = Field(
         default_factory=list,
-        description="Rules the hunt names that no stored rule file backs, so it cannot fire",
+        description="Rules the hunt names that no stored rule file backs",
     )
     error: str = Field(
         default="",
@@ -394,6 +441,24 @@ class HuntRuleEntry(BaseModel):
         ),
     )
     initial_checkpoint_lookback_minutes: int | None = None
+    orgs: str | None = Field(
+        default=None,
+        description=(
+            "Which of the hunt's org_lists the rule is for, absent in a hunt with none. "
+            "This, held, over and fault are read back by GET alone"
+        ),
+    )
+    held: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Each org of those the rule doesn't run for, with why",
+    )
+    over: dict[str, int] = Field(  # noqa: V107
+        default_factory=dict,
+        description="Each org the rule runs for above its limit, with the count that is over",
+    )
+    fault: str = Field(
+        default="", description="Why the runner can't tell which orgs the rule is for, else empty"
+    )
 
 
 class _HuntConfigFields(BaseModel):
@@ -472,6 +537,13 @@ class HuntWriteRequest(_HuntConfigFields):
         return data
 
 
+class MissedRule(BaseModel):
+    """A rule that didn't read the window of its hunt's last completed fire for every org."""
+
+    rule_name: str = Field(description="The rule's file name")
+    reason: str = Field(description="The window it missed, and why")
+
+
 class HuntDetailResponse(_HuntConfigFields):
     """Full hunt configuration returned from GET/create/update."""
 
@@ -498,7 +570,15 @@ class HuntDetailResponse(_HuntConfigFields):
         default_factory=dict,
         description=(
             "Each customer's tenant ids, resolved when the hunt was saved: the _org_id "
-            "values the runner reads. A customer missing here stops every run."
+            "values the runner reads. A customer missing here stops every run, or with "
+            "org_lists is a miss for each rule listing it."
+        ),
+    )
+    org_lists: dict[str, list[str]] = Field(  # noqa: V107
+        default_factory=dict,
+        description=(
+            "Lists of orgs the rules of a generated hunt name, empty for any other. Read "
+            "back by GET alone"
         ),
     )
     # The runner's stop rides on GET alone: a save answers with what it stored, and a
@@ -512,7 +592,15 @@ class HuntDetailResponse(_HuntConfigFields):
     )
     missing_rules: list[str] = Field(
         default_factory=list,
-        description="Rules the hunt names that no stored rule file backs, so it cannot fire",
+        description="Rules the hunt names that no stored rule file backs",
+    )
+    # Read back by GET alone, like the stop.
+    missed_rules: list[MissedRule] | None = Field(
+        default=None,
+        description=(
+            "Rules that missed the last completed fire, which ran the others. Null when "
+            "ClickHouse didn't say, and in the answer to a write"
+        ),
     )
     error: str = Field(
         default="",
@@ -520,10 +608,23 @@ class HuntDetailResponse(_HuntConfigFields):
     )
 
     @classmethod
-    def from_stored_config(cls, name: str, config: dict[str, Any]) -> HuntDetailResponse:
-        """Build the response from a stored hunt config."""
-        payload = {k: v for k, v in config.items() if k not in ("hunt_id", "name")}
-        payload["rules"] = rule_entries(config.get("rules"))
+    def from_stored_config(
+        cls, name: str, config: dict[str, Any], *, orgs: bool = False
+    ) -> HuntDetailResponse:
+        """Build the response from a stored hunt config, with who each rule is for if *orgs*."""
+        payload = {k: v for k, v in config.items() if k not in ("hunt_id", "name", ORG_LISTS)}
+        payload["rules"] = [
+            {k: v for k, v in entry.items() if k not in ("orgs", "held", "over")}
+            | (_who_for(config, entry) if orgs else {})
+            for entry in rule_entries(config.get("rules"))
+        ]
+        lists = config.get(ORG_LISTS)
+        if orgs and isinstance(lists, dict):
+            payload[ORG_LISTS] = {
+                str(of): [org for org in held if isinstance(org, str)]
+                for of, held in lists.items()
+                if isinstance(held, list)
+            }
         payload["display_name"] = resolve_display_name(config, name)
         stored_ids = config.get(CUSTOMER_TENANT_IDS)
         # A hand-written entry the runner would not read is shown as absent, not a 500.
@@ -537,6 +638,24 @@ class HuntDetailResponse(_HuntConfigFields):
             else {}
         )
         return cls.model_validate({"name": name, **payload})
+
+
+def _who_for(config: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any]:
+    """What *entry* says of the orgs its rule is for, and why the runner can't read it if so."""
+    name, held, over = (entry.get(key) for key in ("orgs", "held", "over"))
+    try:
+        orgs_of(config, entry)
+        fault = ""
+    except ValueError as exc:
+        fault = f"The rule {exc}"
+    return {
+        "orgs": name if isinstance(name, str) else None,
+        "held": {str(org): why for org, why in held.items()} if isinstance(held, dict) else {},
+        "over": {str(org): count for org, count in over.items() if isinstance(count, int)}
+        if isinstance(over, dict)
+        else {},
+        "fault": fault,
+    }
 
 
 class HuntCreateRequest(HuntWriteRequest):
@@ -553,17 +672,27 @@ class HuntCreateRequest(HuntWriteRequest):
 
 
 class HuntExecution(BaseModel):
-    """One finished fire of a hunt. The rows it wrote are not included."""
+    """One finished fire of a hunt, as it went for a rule where one is asked about.
+
+    The rows it wrote are not included.
+    """
 
     execution_id: str = Field(
         description="This fire's id: the hunt name and the scheduled fire, as {hunt}:{fire}"
     )
     fire: int = Field(description="Epoch seconds of the scheduled fire")
-    status: str = Field(description="completed, or failed when the fire raised")
-    rows_returned: int = Field(description="Rows the fire wrote. A failed fire is 0")
+    status: str = Field(
+        description="completed, or failed when the fire raised or the rule missed it"
+    )
+    rows_returned: int = Field(
+        description="Rows the fire wrote, for all its rules. 0 where it or the rule failed"
+    )
     error: str | None = Field(
         default=None,
-        description="Why the fire failed, or which rules a completed fire ran without. Absent otherwise",
+        description=(
+            "Why the fire failed, the window the rule missed for some org and why, or which "
+            "rules a completed fire ran without. Absent otherwise"
+        ),
     )
     execution_time_ms: float = Field(description="How long the fire took, in milliseconds")
     cost_window_minutes: int = Field(
@@ -633,6 +762,17 @@ def _run_status_for(settings: DFESettings, hunt_names: list[str], now: int) -> d
     except Exception as exc:
         logger.warning("hunt run status unavailable", error=str(exc))
         return {}
+
+
+def _missed_rules_of(settings: DFESettings, name: str) -> list[MissedRule] | None:
+    """The rules the hunt's last completed fire ran without, or None if ClickHouse didn't say."""
+    try:
+        client, db = _data_database_client(settings)
+        missed = read_missed_rules(client, db, name)
+    except Exception as exc:
+        logger.warning("hunt missed rules unavailable", hunt=name, error=str(exc))
+        return None
+    return [MissedRule(rule_name=rule, reason=reason) for rule, reason in missed.items()]
 
 
 def _clear_auto_disable(
@@ -742,9 +882,11 @@ def _hunt_row_to_summary(
     fraction: float,
     learned: dict[str, tuple[int, int]],
     rules_dir: Any,
+    rules: Any,
 ) -> HuntSummary:
     customers = row.get("customers") or []
-    missing = missing_rules(rules_dir, row.get("rules") or [])
+    names = row.get("rules") or []
+    missing = missing_rules(rules_dir, names)
     # No status = the runner has never touched this hunt, or ClickHouse is down.
     run = status or RunStatus(hunt_id=row["name"])
     return HuntSummary(
@@ -766,32 +908,28 @@ def _hunt_row_to_summary(
         auto_disabled_at=run.auto_disabled_at,
         auto_disabled_reason=run.auto_disabled_reason,
         missing_rules=missing,
-        error=_unreadable_rule_error(missing) if missing else run.error,
+        error=_unreadable_rule_error(
+            missing, names, rules, has_org_lists=bool(row.get("has_org_lists"))
+        )
+        or run.error,
     )
 
 
-def _flag_missing_rules(detail: HuntDetailResponse, rules_dir: Any) -> HuntDetailResponse:
-    """Set the error a hunt carries while a rule it names has no stored rule file."""
-    missing = missing_rules(rules_dir, [entry.rule_name for entry in detail.rules])
-    detail.missing_rules = missing
-    detail.error = _unreadable_rule_error(missing) if missing else ""
-    return detail
+def _hunt_detail(
+    name: str, config: dict[str, Any], settings: Any, rules: Any, *, orgs: bool = False
+) -> HuntDetailResponse:
+    """The stored hunt with what its rule files say, and who each rule is for if *orgs*.
 
-
-def _attach_rule_descriptions(detail: HuntDetailResponse, rules: Any) -> HuntDetailResponse:
-    """Copy each named rule's description onto the detail. A missing or unloadable file stays blank."""
-    if rules is None:
-        return detail
-    described: list[HuntRuleEntry] = []
+    A missing or unreadable rule file leaves its description blank.
+    """
+    detail = HuntDetailResponse.from_stored_config(name, config, orgs=orgs)
+    names = [entry.rule_name for entry in detail.rules]
+    detail.missing_rules = missing_rules(_rules_dir(settings, rules), names)
+    detail.error = _unreadable_rule_error(
+        detail.missing_rules, names, rules, has_org_lists=ORG_LISTS in config
+    )
     for entry in detail.rules:
-        try:
-            rule = rules.get(entry.rule_name)
-        except RuleNotFoundError, ValueError:
-            description = None
-        else:
-            description = rule.description or None
-        described.append(entry.model_copy(update={"description": description}))
-    detail.rules = described
+        entry.description = getattr(_stored_rule(rules, entry.rule_name), "description", None)
     return detail
 
 
@@ -863,7 +1001,7 @@ def list_hunts(
     (last run), the lease (running now), hunt_state (too aggressive) and hunt_run
     (rows the last run wrote, and the ``error`` of a newest fire that failed). Next due is
     derived, not stored. A hunt naming a rule with no stored rule file carries
-    ``missing_rules`` and an ``error``.
+    ``missing_rules``, and an ``error`` where the runner can't fire it without the rule.
     """
     raw = registry.list_hunts()
     if rule is not None:
@@ -880,7 +1018,7 @@ def list_hunts(
     learned = _learned_offsets(settings, current_schedule_mode(request))
     rules_dir = _rules_dir(settings, rules)
     summaries = [
-        _hunt_row_to_summary(row, status.get(row["name"]), now, fraction, learned, rules_dir)
+        _hunt_row_to_summary(row, status.get(row["name"]), now, fraction, learned, rules_dir, rules)
         for row in raw
     ]
     return paginate(summaries, query, bound={"rule": rule})
@@ -927,12 +1065,7 @@ def create_hunt(
         raise name_taken("Hunt", body.name, exc.branch) from None
     apply_review_headers(response, outcome)
     audit_resource_change(user.user_id, "hunt", body.name, "created", review_audit_detail(outcome))
-    return _attach_rule_descriptions(
-        _flag_missing_rules(
-            HuntDetailResponse.from_stored_config(body.name, config), _rules_dir(settings, rules)
-        ),
-        rules,
-    )
+    return _hunt_detail(body.name, config, settings, rules)
 
 
 def _execution_cost(row: HuntExecutionRow) -> CostEstimate:
@@ -950,17 +1083,48 @@ def _execution_cost(row: HuntExecutionRow) -> CostEstimate:
     )
 
 
-def _execution(name: str, row: HuntExecutionRow) -> HuntExecution:
-    return HuntExecution(
-        execution_id=f"{name}:{row.fire}",
-        fire=row.fire,
-        status=row.status,
-        rows_returned=row.rows_returned,
-        error=row.error or None,
-        execution_time_ms=row.execution_time_ms,
-        cost_window_minutes=row.cost_window_minutes,
-        cost_estimate=_execution_cost(row),
-    )
+def executions_page[T: HuntExecution](
+    shown: type[T], query: Any, read: Callable[..., tuple[list[HuntExecutionRow], int]]
+) -> Page[T]:
+    """One page of the finished fires *read* returns, each as *shown*.
+
+    Raises:
+        ProblemError: 503 where ClickHouse can't be reached, 500 for any other failure.
+    """
+    start = decode_page_token(query) + query.skip
+    end = start + query.page_size
+    try:
+        rows, total = read(limit=query.page_size, offset=start)
+    except Exception as exc:
+        if not _clickhouse_unreachable(exc):
+            logger.exception("could not list executions", error=str(exc))
+            raise ProblemError(
+                500,
+                "The executions could not be listed and the cause was not a ClickHouse "
+                "connection failure; the error is in the engine log",
+                code="executions_unavailable",
+            ) from exc
+        logger.error("could not list executions", error=str(exc))
+        raise ProblemError(
+            503,
+            "The hunt coordination tables in ClickHouse are unreachable, so the "
+            "executions could not be listed.",
+            code="clickhouse_unreachable",
+        ) from exc
+    items = [
+        shown.model_validate(
+            asdict(row)
+            | {
+                "execution_id": f"{row.hunt_id}:{row.fire}",
+                "hunt_name": row.hunt_id,
+                "error": row.error or None,
+                "cost_estimate": _execution_cost(row),
+            }
+        )
+        for row in rows
+    ]
+    next_token = encode_page_token(end, query) if end < total else None
+    return Page[shown](items=items, next_page_token=next_token, total_size=total)  # ty: ignore[invalid-type-form]  # the model is the caller's
 
 
 @router.get(
@@ -986,33 +1150,10 @@ def list_hunt_executions(
     except HuntConfigNotFoundError:
         raise ProblemError(404, f"Hunt '{name}' not found", code="not_found") from None
 
-    start = decode_page_token(query) + query.skip
-    try:
-        client, db = _data_database_client(settings)
-        rows, total = read_hunt_executions(client, db, name, limit=query.page_size, offset=start)
-    except Exception as exc:
-        if not _clickhouse_unreachable(exc):
-            logger.exception("could not list hunt executions", hunt=name, error=str(exc))
-            raise ProblemError(
-                500,
-                "The executions could not be listed and the cause was not a ClickHouse "
-                "connection failure; the error is in the engine log",
-                code="executions_unavailable",
-            ) from exc
-        logger.error("could not list hunt executions", hunt=name, error=str(exc))
-        raise ProblemError(
-            503,
-            "The hunt coordination tables in ClickHouse are unreachable, so the "
-            "executions could not be listed.",
-            code="clickhouse_unreachable",
-        ) from exc
-
-    end = start + query.page_size
-    next_token = encode_page_token(end, query) if end < total else None
-    return Page[HuntExecution](
-        items=[_execution(name, row) for row in rows],
-        next_page_token=next_token,
-        total_size=total,
+    return executions_page(
+        HuntExecution,
+        query,
+        lambda **page: read_hunt_executions(*_data_database_client(settings), name, **page),
     )
 
 
@@ -1031,24 +1172,21 @@ def get_hunt(
     """Get full hunt configuration by file name, with the runner's stop on it if any.
 
     Each rule item carries the stored rule's description. A hunt naming a rule with
-    no stored rule file carries ``missing_rules`` and an ``error``, and that item's
-    description is absent. Any other ``error`` is why the hunt's newest fire failed.
+    no stored rule file carries ``missing_rules``, and an ``error`` where the runner can't
+    fire it without the rule. That item's description is absent. Any other ``error`` is why the hunt's newest fire failed.
+    ``missed_rules`` are those the last completed fire ran without.
     """
     try:
         config = registry.get(name)
     except HuntConfigNotFoundError:
         raise ProblemError(404, f"Hunt '{name}' not found", code="not_found") from None
-    detail = _attach_rule_descriptions(
-        _flag_missing_rules(
-            HuntDetailResponse.from_stored_config(name, config), _rules_dir(settings, rules)
-        ),
-        rules,
-    )
+    detail = _hunt_detail(name, config, settings, rules, orgs=True)
     run = _run_status_for(settings, [name], int(time.time())).get(name)
     if run is not None:
         detail.auto_disabled_at = run.auto_disabled_at
         detail.auto_disabled_reason = run.auto_disabled_reason
         detail.error = detail.error or run.error
+    detail.missed_rules = _missed_rules_of(settings, name)
     return detail
 
 
@@ -1077,8 +1215,11 @@ def update_hunt(
     A production+team write is routed to a review branch instead of the branch the
     runner git-syncs, and the ``X-DFE-Review-Required`` header says so. 422
     ``unknown_org`` when a customer names no registered org, 422 ``unknown_rule`` when a
-    rule newly named has no stored rule file. 403 ``org_not_granted`` when the edit
-    changes the customers and names one the caller may not read.
+    rule newly named has no stored rule file. 422 ``validation_error`` when the hunt has
+    ``org_lists`` and the edit changes its customers, or adds a rule while it is enabled,
+    which no list is for.
+    403 ``org_not_granted`` when the edit changes the customers and names one the caller
+    may not read.
     """
     try:
         stored = registry.get(name)
@@ -1093,9 +1234,7 @@ def update_hunt(
     config["rules"] = _rules_keeping_entries(body.rules, stored)
     if body.enabled is None and "enabled" in stored:
         config["enabled"] = stored["enabled"]
-    # The alert destinations are linked through /alerts, so an edit keeps the stored ones.
-    if "alerts" in stored:
-        config["alerts"] = stored["alerts"]
+    _keep_unwritten(config, stored)
     _validate_hunt_config(config, settings, rules, _held_rules(stored))
     # A disabled hunt runs nothing, so one whose rule or target broke can still be switched off.
     if config.get("enabled", True) is not False:
@@ -1107,12 +1246,7 @@ def update_hunt(
     _clear_auto_disable(settings, name, enabled=body.enabled, outcome=outcome)
     apply_review_headers(response, outcome)
     audit_resource_change(user.user_id, "hunt", name, "updated", review_audit_detail(outcome))
-    return _attach_rule_descriptions(
-        _flag_missing_rules(
-            HuntDetailResponse.from_stored_config(name, config), _rules_dir(settings, rules)
-        ),
-        rules,
-    )
+    return _hunt_detail(name, config, settings, rules)
 
 
 @router.delete(

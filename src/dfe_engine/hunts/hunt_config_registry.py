@@ -21,7 +21,8 @@ from scalo.config import DirectoryConfigStore
 from scalo.logger import logger
 
 from dfe_engine.gitcrud.engine import ResourceExistsError
-from dfe_engine.hunts.customers import customer_tenant_ids, with_org_tenant_ids
+from dfe_engine.hunts.customers import ORG_LISTS, customer_tenant_ids, with_org_tenant_ids
+from dfe_engine.hunts.deploy_repo import read_stored, refuse_edited
 from dfe_engine.hunts.rule_names import rule_entries
 from dfe_engine.yaml_utils import STORED_YAML_ERRORS, contained_yaml_file, yaml_dump
 
@@ -229,6 +230,7 @@ class HuntConfigRegistry:
         *,
         created_by: str | None,
         create_only: bool = False,
+        expected: str | None = None,
     ) -> WriteOutcome | None:
         """Write one hunt doc and log where it landed. Returns the git outcome.
 
@@ -239,7 +241,11 @@ class HuntConfigRegistry:
         if self._deploy is not None:
             try:
                 outcome = self._deploy.put(
-                    name, doc, actor=created_by or "engine", create_only=create_only
+                    name,
+                    doc,
+                    actor=created_by or "engine",
+                    create_only=create_only,
+                    expected=expected,
                 )
             except ResourceExistsError as exc:
                 raise HuntExistsError(name, exc.branch) from exc
@@ -254,21 +260,27 @@ class HuntConfigRegistry:
             raise HuntConfigRegistryError(
                 f"Hunt name {name!r} resolves outside the hunts directory"
             )
-        yaml_dump(doc, yaml_path)
+        yaml_path.parent.mkdir(parents=True, exist_ok=True)
+        with store._write_lock(yaml_path):
+            refuse_edited(yaml_path, expected)
+            yaml_dump(doc, yaml_path)
         store._refresh_all()
         logger.info(f"Saved hunt config '{name}' -> {yaml_path}")
         return None
 
-    def _delete_raw(self, name: str, *, created_by: str | None) -> tuple[bool, WriteOutcome | None]:
+    def _delete_raw(
+        self, name: str, *, created_by: str | None, expected: str | None
+    ) -> tuple[bool, WriteOutcome | None]:
         """Remove one hunt doc. False when it did not exist, plus the git outcome."""
         if self._deploy is not None:
-            outcome = self._deploy.delete(name, actor=created_by or "engine")
+            outcome = self._deploy.delete(name, actor=created_by or "engine", expected=expected)
             return outcome is not None, outcome
 
         store = self._require_store()
         yaml_path = contained_yaml_file(self._hunts_directory, name)
         if yaml_path is None or not yaml_path.exists():
             return False, None
+        refuse_edited(yaml_path, expected)
         yaml_path.unlink(missing_ok=True)
 
         with store._lock:
@@ -297,6 +309,18 @@ class HuntConfigRegistry:
             raise HuntConfigNotFoundError(f"Hunt not found: '{name}'")
         return dict(config_data)
 
+    def read(self, name: str) -> tuple[str, dict[str, Any] | None]:
+        """A hunt's file as it stands, for a :meth:`save` made from it, and the config in it.
+
+        Raises:
+            ValueError: No hunt can have the name, or the file isn't a mapping.
+            YAMLError: The file isn't YAML.
+        """
+        path = contained_yaml_file(self._hunts_directory, name)
+        if path is None:
+            raise ValueError(f"Hunt name {name!r} resolves outside the hunts directory")
+        return read_stored(path, name, self._deploy)
+
     def alert_destination_names_for_hunt(self, hunt_name: str) -> list[str]:
         """Destination names listed under ``alerts.destinations`` for a hunt config."""
         return alert_destination_names_from_config(self.get(hunt_name))
@@ -308,6 +332,7 @@ class HuntConfigRegistry:
         *,
         created_by: str | None = None,
         create_only: bool = False,
+        expected: str | None = None,
     ) -> WriteOutcome | None:
         """Persist one hunt config. Returns the git routing outcome, None off gitops.
 
@@ -315,11 +340,14 @@ class HuntConfigRegistry:
         runner git-syncs, so the caller has to be able to say so.
 
         Raises:
+            EditedMeanwhileError: The file no longer holds *expected*, as :meth:`read` gave it.
             HuntExistsError: ``create_only``, and the name is taken on main or on an open
                 review branch.
         """
         payload = strip_identity_fields_from_yaml(config)
-        outcome = self._put_raw(name, payload, created_by=created_by, create_only=create_only)
+        outcome = self._put_raw(
+            name, payload, created_by=created_by, create_only=create_only, expected=expected
+        )
         self._changed(outcome)
         return outcome
 
@@ -459,9 +487,15 @@ class HuntConfigRegistry:
                 )
         return held
 
-    def delete(self, name: str, created_by: str | None = None) -> WriteOutcome | None:
-        """Remove one hunt config. Returns the git routing outcome, None off gitops."""
-        found, outcome = self._delete_raw(name, created_by=created_by)
+    def delete(
+        self, name: str, created_by: str | None = None, *, expected: str | None = None
+    ) -> WriteOutcome | None:
+        """Remove one hunt config. Returns the git routing outcome, None off gitops.
+
+        Raises:
+            EditedMeanwhileError: The file no longer holds *expected*, as :meth:`read` gave it.
+        """
+        found, outcome = self._delete_raw(name, created_by=created_by, expected=expected)
         if not found:
             raise HuntConfigNotFoundError(f"Hunt not found: '{name}'")
         logger.info(f"Deleted hunt config '{name}'")
@@ -491,6 +525,7 @@ class HuntConfigRegistry:
                     "source_table": config.get("global_source_table_name", ""),
                     "target_table": config.get("global_target_table_name", ""),
                     "enabled": config.get("enabled", True),
+                    "has_org_lists": ORG_LISTS in config,
                 }
             )
         return results

@@ -246,6 +246,18 @@ def test_summaries_and_multi_rule_import(crud):
     assert ids == {_UUID_A, _UUID_B}
 
 
+@pytest.mark.parametrize("held", ["a: [", "- a list", "provenance: a word"])
+def test_a_catalogue_file_that_cant_be_read_is_listed_by_its_id(crud, tmp_path, held):
+    store = SigmaCatalogStore(crud)
+    store.import_docs([_doc(_UUID_A), _doc(_UUID_B)], actor="a", source="hq")
+    [damaged] = (tmp_path / "deploy").rglob(f"{_UUID_A}.yaml")
+    damaged.write_text(held, encoding="utf-8")
+
+    rows = {row["id"]: row["title"] for row in store.summaries()}
+
+    assert rows == {_UUID_A: "", _UUID_B: _doc().title}
+
+
 # -- Selection CRUD (Task C) ---------------------------------
 
 

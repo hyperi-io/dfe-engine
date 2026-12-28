@@ -18,14 +18,14 @@ from scalo.config import DirectoryConfigStore
 from scalo.logger import logger
 
 from dfe_engine.gitcrud.engine import ResourceExistsError
-from dfe_engine.hunts.deploy_repo import read_mapping
+from dfe_engine.hunts.deploy_repo import read_mapping, read_stored, refuse_edited
 from dfe_engine.hunts.hunt_config_registry import (
     resolve_display_name,
     strip_identity_fields_from_yaml,
 )
 from dfe_engine.hunts.rule_model import Rule
 from dfe_engine.hunts.rule_names import RuleNameError, rule_file
-from dfe_engine.yaml_utils import yaml_dump
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS, yaml_dump
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -39,9 +39,10 @@ def _rule_to_yaml_dict(rule: Rule) -> dict[str, Any]:
     data.pop("rule_id", None)
     display = data.pop("name")
     data["display_name"] = display
-    # Absent means no description. A null key would appear on every rule that has none.
-    if data.get("description") is None:
-        data.pop("description", None)
+    # A null key would appear on every rule that has none.
+    for name in ("description", "bound_condition", "origin"):
+        if data.get(name) is None:
+            data.pop(name, None)
     return data
 
 
@@ -249,7 +250,13 @@ class RuleRegistry:
         return self._require_store().get(name)
 
     def _put_raw(
-        self, name: str, doc: dict[str, Any], *, created_by: str | None, create_only: bool
+        self,
+        name: str,
+        doc: dict[str, Any],
+        *,
+        created_by: str | None,
+        create_only: bool,
+        expected: str | None,
     ) -> WriteOutcome | None:
         """Write one rule doc and log where it landed. Returns the git outcome.
 
@@ -260,7 +267,11 @@ class RuleRegistry:
         if self._deploy is not None:
             try:
                 outcome = self._deploy.put(
-                    name, doc, actor=created_by or "engine", create_only=create_only
+                    name,
+                    doc,
+                    actor=created_by or "engine",
+                    create_only=create_only,
+                    expected=expected,
                 )
             except ResourceExistsError as exc:
                 raise RuleExistsError(name, exc.branch) from exc
@@ -271,7 +282,9 @@ class RuleRegistry:
         if create_only and self.name_exists(name):
             raise RuleExistsError(name)
         yaml_path = rule_file(self._rules_directory, name, ".yaml")
-        yaml_dump(doc, yaml_path)
+        with store._write_lock(yaml_path):
+            refuse_edited(yaml_path, expected)
+            yaml_dump(doc, yaml_path)
         store._refresh_all()
         logger.info(f"Saved rule '{name}' -> {yaml_path}")
         return None
@@ -317,17 +330,33 @@ class RuleRegistry:
             raise RuleNotFoundError(f"Rule not found: '{name}'")
         return _rule_from_stored(name, dict(config_data))
 
+    def read(self, name: str) -> tuple[str, Rule | None]:
+        """A rule's file as it stands, for a :meth:`save` made from it, and the rule in it.
+
+        Raises:
+            ValueError: No rule can have the name, or the file holds no rule.
+            YAMLError: The file isn't YAML.
+        """
+        path = rule_file(self._rules_directory, name, ".yaml")
+        text, config = read_stored(path, name, self._deploy)
+        return text, _rule_from_stored(name, config) if config is not None else None
+
     def get_storing(self, name: str, where: str) -> Rule | None:
         """The named rule, or None when it is absent, unreadable or stores no condition *where*."""
-        if self._deploy is not None and not may_store(self._deploy.text(name), where):
-            return None
         try:
+            if self._deploy is not None and not may_store(self._deploy.text(name), where):
+                return None
             return self.get(name)
         except Exception:  # ruamel raises what a bad value does, and the runner refuses it too
             return None
 
     def save(
-        self, rule: Rule, *, created_by: str | None = None, create_only: bool = False
+        self,
+        rule: Rule,
+        *,
+        created_by: str | None = None,
+        create_only: bool = False,
+        expected: str | None = None,
     ) -> WriteOutcome | None:
         """Persist one rule. Returns the git routing outcome, None off gitops.
 
@@ -335,10 +364,15 @@ class RuleRegistry:
         runner git-syncs, so the caller has to be able to say so.
 
         Raises:
+            EditedMeanwhileError: The file no longer holds *expected*, as :meth:`read` gave it.
             RuleExistsError: ``create_only``, and the name is taken when the write commits.
         """
         return self._put_raw(
-            rule.rule_id, _rule_to_yaml_dict(rule), created_by=created_by, create_only=create_only
+            rule.rule_id,
+            _rule_to_yaml_dict(rule),
+            created_by=created_by,
+            create_only=create_only,
+            expected=expected,
         )
 
     def delete(self, name: str, created_by: str | None = None) -> WriteOutcome | None:
@@ -353,7 +387,11 @@ class RuleRegistry:
         """Return metadata dicts for all stored rules."""
         results: list[dict[str, Any]] = []
         for table in self.names():
-            config_data = self._get_raw(table)
+            try:
+                config_data = self._get_raw(table)
+            except STORED_YAML_ERRORS:
+                logger.warning(f"Failed to parse rule '{table}', skipping")
+                continue
             if config_data is None:
                 continue
             try:

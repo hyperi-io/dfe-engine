@@ -145,7 +145,7 @@ def test_ch_params_maps_settings_fields():
         "port": 8123,
         "username": "dfe",
         "password": "secret",
-        "settings": JSON_DATES_AS_TEXT,
+        "settings": JSON_DATES_AS_TEXT | {"max_execution_time": 300},
         "secure": True,
         "verify": True,
     }
@@ -184,7 +184,7 @@ def test_ch_params_omits_tls_kwargs_when_insecure():
         "port": settings.clickhouse.port,
         "username": settings.clickhouse.username,
         "password": settings.clickhouse.password,
-        "settings": JSON_DATES_AS_TEXT,
+        "settings": JSON_DATES_AS_TEXT | {"max_execution_time": 300},
     }
 
 
@@ -420,6 +420,8 @@ def run_events(monkeypatch) -> list[str]:
     events: list[str] = []
 
     class _Runner:
+        next_hunt = ""
+
         def __init__(self, *_args, leveller, **_kwargs) -> None:
             assert isinstance(leveller, cli._Leveller)
 

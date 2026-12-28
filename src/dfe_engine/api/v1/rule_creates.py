@@ -11,6 +11,7 @@ The write is create-only, so two engine replicas that create one name keep both 
 A create sent again answers with the rule or the review the first one made.
 """
 
+import contextlib
 import itertools
 import math
 import re
@@ -35,9 +36,10 @@ from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.jit import API_KEY_SUBJECT_PREFIX
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud.routing import WriteOutcome
-from dfe_engine.hunts.customers import hunt_tenant_ids
+from dfe_engine.hunts.customers import hunt_tenant_ids, orgs_of
 from dfe_engine.hunts.hunt_config_registry import HuntConfigNotFoundError, default_display_name
 from dfe_engine.hunts.rule_model import Rule
+from dfe_engine.hunts.rule_names import rule_entries
 from dfe_engine.hunts.rule_registry import PendingRule, RuleExistsError
 from dfe_engine.names import MAX_NAME_LENGTH
 
@@ -231,6 +233,40 @@ def hunts_of_rule(hunts: Any, rule: str, hunt_name: str | None) -> list[dict[str
         except HuntConfigNotFoundError:
             continue
     return definitions
+
+
+def preview_tenant_ids(
+    request: Request, user: CurrentUser, hunts: Any, rule: str, hunt_name: str | None
+) -> list[str] | None:
+    """The orgs a rule write's volume preview counts, or None for every org.
+
+    A rule a hunt runs, or names as its hunt, is counted over the orgs those hunts run it
+    for. Every rule is held to the orgs its author may read as well, so a count never
+    reports another org's rows.
+
+    Args:
+        request: The request, for the role definitions and the org registry.
+        user: The rule's author.
+        hunts: The hunt registry, or None where the deployment carries none.
+        rule: The rule's name.
+        hunt_name: The hunt the rule names as its own, if any.
+
+    Returns:
+        The tenant ids, sorted, or None when the author reads every org and no hunt
+        runs the rule.
+    """
+    readable = held_tenant_ids(request, user, scopes_dict["rule_write"])
+    running = hunts_of_rule(hunts, rule, hunt_name)
+    if not running:
+        return readable
+    hunt_ids: set[str] = set()
+    for hunt in running:
+        entries = [e for e in rule_entries(hunt.get("rules")) if e["rule_name"] == rule]
+        for entry in entries or [{}]:
+            with contextlib.suppress(ValueError):  # the runner reads no org for it
+                orgs = orgs_of(hunt, entry)
+                hunt_ids |= set(orgs.listed) - orgs.held
+    return sorted(hunt_ids if readable is None else hunt_ids & set(readable))
 
 
 def repeat_warning(branch: str | None) -> str:

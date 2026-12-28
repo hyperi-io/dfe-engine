@@ -11,8 +11,6 @@ test wires plain closures (a list-appending tick, a counting reload, a
 list/iterator clock) and asserts on the observable effects: tick count, the exact
 epoch ints tick saw, when sleep was and was not called, and the reload cadence."""
 
-from __future__ import annotations
-
 from collections.abc import Iterator
 
 from dfe_engine.hunts.daemon import run_loop
@@ -74,6 +72,22 @@ def test_sleep_not_called_after_final_tick_and_uses_poll_seconds():
     # final tick, and always with poll_seconds.
     assert ticks == 2
     assert slept == [7.5]
+
+
+def test_a_tick_that_completed_a_run_is_followed_by_the_next_with_no_wait():
+    completed = [2, 1, 0, 1, 0]
+    left = list(completed)
+    slept: list[int] = []
+
+    run_loop(
+        tick=lambda _now: left.pop(0),
+        should_stop=lambda: not left,
+        clock=lambda: 0.0,
+        sleep=lambda _s: slept.append(len(completed) - len(left)),
+        poll_seconds=1.0,
+    )
+
+    assert slept == [3]
 
 
 def test_reload_fires_at_positive_multiples_only():

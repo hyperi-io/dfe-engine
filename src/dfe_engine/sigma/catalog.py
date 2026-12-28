@@ -38,7 +38,7 @@ from typing import Any
 from dfe_engine.gitcrud import GitCrud, ResourceClass, ResourceClassRegistry, ResourceNotFoundError
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
 from dfe_engine.gitcrud.routing import GovernedWrites, WritePosture
-from dfe_engine.yaml_utils import deep_merge
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS, deep_merge
 
 from .providers import ProviderConfig, ProviderKind, SigmaProvider, SigmaRuleDoc
 
@@ -122,6 +122,12 @@ class SyncReport:
 # ---- rule catalogue store -----------------------------------------------------
 
 
+def stored_provenance(doc: Any) -> dict[str, Any]:
+    """The provenance of a catalogue file, empty where the file holds none."""
+    provenance = doc.get("provenance") if isinstance(doc, dict) else None
+    return provenance if isinstance(provenance, dict) else {}
+
+
 class SigmaCatalogStore:
     """CRUD over the id-keyed sigma rule catalogue (gitcrud sigma_rules)."""
 
@@ -148,19 +154,26 @@ class SigmaCatalogStore:
             return False
 
     def summaries(self) -> list[dict[str, Any]]:
-        """Lightweight rows for the catalogue list (no full detection payload)."""
+        """Lightweight rows for the catalogue list (no full detection payload).
+
+        A file that can't be read is a row with its id alone.
+        """
         out: list[dict[str, Any]] = []
         for rule_id in self.list_ids():
             try:
                 doc = self._crud.get(RULES_CLASS, rule_id)
             except ResourceNotFoundError:
                 continue
-            prov = doc.get("provenance", {}) or {}
+            except STORED_YAML_ERRORS:
+                doc = {}
+            if not isinstance(doc, dict):
+                doc = {}
+            prov = stored_provenance(doc)
             out.append(
                 {
-                    "id": doc.get("id", rule_id),
-                    "title": doc.get("title", ""),
-                    "origin": prov.get("origin", ""),
+                    "id": as_text(doc.get("id")) or rule_id,
+                    "title": as_text(doc.get("title")) or "",
+                    "origin": as_text(prov.get("origin")) or "",
                     "upstream_modified": as_text(prov.get("upstream_modified")),
                     "local_edited": bool(prov.get("local_edited", False)),
                     "drift": bool(prov.get("drift", False)),

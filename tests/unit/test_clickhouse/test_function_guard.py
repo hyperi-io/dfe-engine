@@ -33,6 +33,9 @@ REFUSED_CALLS = {
     "join table": ("joinGet('j', 'v', 1) = 'x'", "reads outside the table"),
     "ai": ("aiFilter(message, 'is it bad') = 1", "sends data to another service"),
     "keeper counter": ("generateSerialID(message) > 0", "sends data to another service"),
+    "sleep": ("sleep(1) = 0", "holds up or fails the statement"),
+    "sleepEachRow": ("sleepEachRow(0.1) = 0", "holds up or fails the statement"),
+    "throwIf": ("throwIf(severity = 'high') = 0", "holds up or fails the statement"),
     "globalIn": ("globalIn(severity, dfe.main)", "can read a table"),
     "notIn": ("notIn(severity, dfe.main)", "can read a table"),
     "in": ("in(severity, dfe.main)", "can read a table"),
@@ -211,6 +214,14 @@ def test_sql_read_one_way_passes(sql):
             "(from ref.items) = 22",
             "filter may not use FROM without a SELECT: "
             "a column named from must be backtick-quoted, as `from`",
+        ),
+        (
+            "arrayExists(throwIf, [severity = 'high'])",
+            "filter may not pass throwIf where ClickHouse calls it as a function",
+        ),
+        (
+            "arraySum(sleepEachRow, [0.1]) = 0",
+            "filter may not pass sleepEachRow where ClickHouse calls it as a function",
         ),
         (
             "arrayMap(file, [host]) = ['a']",

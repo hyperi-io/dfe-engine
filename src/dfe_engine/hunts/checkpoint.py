@@ -60,9 +60,16 @@ def read_from(start: int, last_watermark: int | None, overlap_seconds: int) -> i
     return start - overlap_seconds
 
 
-def predicate(start: int, end: int, field: str = TIMESTAMP_FIELD, *, row: str = "") -> str:
+DETECTION_TIME_COLUMNS = frozenset({"_timestamp_load", "_timestamp"})
+"""The times a detection copies from its matched row, so a search for it can bound on them."""
+
+
+def predicate(
+    start: int | str, end: int | str, field: str = TIMESTAMP_FIELD, *, row: str = ""
+) -> str:
     """The SQL predicate for the window, epoch-second bounds cast to DateTime64(3).
 
+    A bound may be a ClickHouse query parameter, for a statement written once.
     ``row`` is the name the statement gives its source table, empty for a table read
     under its own.
     """

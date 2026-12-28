@@ -56,8 +56,17 @@ class _Executions:
             return _Result([[2]])
         return _Result(
             [
-                (1_700_000_100, "completed", 4, "", 12.5, 60, _ESTIMATE),
-                (1_700_000_000, "failed", 0, "Code: 241. memory limit", 1500.0, 60, ""),
+                ("visible_hunt", 1_700_000_100, "completed", 4, "", 12.5, 60, _ESTIMATE),
+                (
+                    "visible_hunt",
+                    1_700_000_000,
+                    "failed",
+                    0,
+                    "Code: 241. memory limit",
+                    1500.0,
+                    60,
+                    "",
+                ),
             ]
         )
 

@@ -63,6 +63,7 @@ OBSERVED_OVERLAP_PEAK = "hunt_observed_overlap_peak"
 OBSERVED_MEM_PEAK = "hunt_observed_mem_peak_bytes"
 OBSERVED_CPU_WAIT = "hunt_observed_cpu_wait_seconds"
 AUTODISABLED = "hunt_autodisabled_total"
+RULES_MISSED = "hunt_rules_missed"
 
 
 class HuntRunnerMetrics:
@@ -213,6 +214,10 @@ class HuntRunnerMetrics:
             ["hunt_id", "reason"],
         )
 
+        self._rules_missed = manager.gauge(
+            RULES_MISSED, "Rules that missed the hunt's last completed fire", ["hunt_id"]
+        )
+
     @property
     def enabled(self) -> bool:
         """Whether a backend is wired, so a caller can skip work nothing reads."""
@@ -237,6 +242,12 @@ class HuntRunnerMetrics:
         if self._manager is None:
             return
         self._rows.labels(hunt_id=hunt_id).inc(rows)
+
+    def rules_missed(self, hunt_id: str, count: int) -> None:
+        """Record how many rules a completed fire ran without."""
+        if self._manager is None:
+            return
+        self._rules_missed.labels(hunt_id=hunt_id).set(count)
 
     def overrun(self, hunt_id: str) -> None:
         """Record a fire deferred because the hunt was still running."""
@@ -467,6 +478,7 @@ __all__ = [
     "PHASE_OFFSET",
     "PHASE_SHIFTS",
     "ROWS_WRITTEN",
+    "RULES_MISSED",
     "RUNS",
     "RUN_DURATION",
     "SAFE_HORIZON_CAP_REACHED",

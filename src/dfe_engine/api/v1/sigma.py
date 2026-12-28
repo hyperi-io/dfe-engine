@@ -49,6 +49,7 @@ from dfe_engine.fieldmap.registry import FieldMapError, FieldMapFileError
 from dfe_engine.gitcrud import GitCrud, ResourceNotFoundError
 from dfe_engine.gitcrud.routing import WritePosture
 from dfe_engine.governance.actions import HUNT_CLASS
+from dfe_engine.hunts.deploy_repo import EditedMeanwhileError
 from dfe_engine.hunts.hunt_target_check import DETECTION_TABLE
 from dfe_engine.hunts.rule_creation_service import service_from_settings
 from dfe_engine.outbound_tls import OutboundTls
@@ -781,7 +782,7 @@ class BindingSummary(BaseModel):
     source: str = ""
     source_table: str = ""
     severity: str = "medium"
-    missing_fields: list[str] = Field(
+    missing_fields: list[str] = Field(  # noqa: V107
         default_factory=list, description="Fields the rule tests that the source doesn't have"
     )
     hunts: list[str] = Field(default_factory=list)
@@ -1027,7 +1028,12 @@ async def delete_binding(
     says so.
     """
     propagator = _propagator(request, rules, hunts, user.user_id)
-    routing = await asyncio.to_thread(propagator.delete_binding, rule_id)
+    try:
+        routing = await asyncio.to_thread(propagator.delete_binding, rule_id)
+    except EditedMeanwhileError:
+        raise ProblemError(
+            409, "a hunt that runs the rule was edited meanwhile, delete it again", code="conflict"
+        ) from None
     if routing is None:
         raise ProblemError(404, f"no sigma binding '{rule_id}'", code="not_found")
     set_review_headers(

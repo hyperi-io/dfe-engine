@@ -17,7 +17,7 @@ A rule's statement also runs under the org row policies. Those tests take the en
 own org condition out of every statement, so what still holds is ClickHouse's.
 
 The catalogue flag comes from the dfe-schemas wheel, so it is set here the way the
-role catalogue's 1.1.0 sets it. No mocks: a real ClickHouse and a real file store.
+role catalogue's 1.1.0 sets it, and so is the grant its 1.5.0 adds. No mocks: a real ClickHouse and a real file store.
 """
 
 import json
@@ -36,18 +36,28 @@ from dfe_engine.clickhouse.all_sources import ALL_SOURCES, merge_columns, merge_
 from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
 from dfe_engine.governance.ch.models import default_service_roles, default_tiers
 from dfe_engine.governance.ch.reconciler import ChRbacReconciler, fence_tables
-from dfe_engine.hunts import hunt_output, rule_guard, rule_json_paths
+from dfe_engine.hunts import hunt_output, rule_compiler, rule_guard, rule_json_paths
 from dfe_engine.hunts.ch_coordinator import ChCoordinator
+from dfe_engine.hunts.execution_cost import measure_hunt_cost
 from dfe_engine.hunts.org_fence import rule_settings
+from dfe_engine.hunts.rule_batches import group_rules, window_parameters
 from dfe_engine.hunts.rule_creation_service import RuleCreateRequest, RuleCreationService
 from dfe_engine.hunts.rule_model import Rule
 from dfe_engine.hunts.runner import HuntRunner
+from dfe_engine.hunts.safe_horizon import read_safe_horizon
 from dfe_engine.hunts.schedule import current_fire
 from dfe_engine.hunts.spec_loader import load_specs
-from dfe_engine.hunts.worker import HuntWorker
+from dfe_engine.hunts.worker import EmptyHuntQuery, HuntWorker
 from dfe_engine.schema.applier import live_columns
 from dfe_engine.secrets import build_secrets
-from dfe_engine.settings import ClickHouseSettings, DFESettings, SecretsSettings
+from dfe_engine.settings import (
+    ClickHouseSettings,
+    DetectionGuardSettings,
+    DFESettings,
+    SecretsSettings,
+)
+from dfe_engine.sigma.plain_sql import Column
+from tests.support.batch_rules import batch_rule
 
 from .conftest import drop_safely
 
@@ -58,6 +68,7 @@ _PROVIDED = "Provided4By7The2Deploy9Layer"  # gitleaks:allow - throwaway test pa
 # Unroutable by design: a request that leaves ClickHouse fails to connect, which is
 # a different error from the grant refusal these assertions look for.
 _URL = "url('http://127.0.0.1:9/leak.csv', 'CSV', 'c String')"
+_READ_REMOTE = "READ ON REMOTE"
 _S3 = "s3('http://127.0.0.1:9/bucket/key.csv', 'CSV', 'c String')"
 
 
@@ -81,7 +92,9 @@ def runner_world(request, ch_client, ch_params, dfe_db, tmp_path):
         pytest.skip(f"refusing to reconcile: service users already exist here: {sorted(taken)}")
 
     roles = [
-        r.model_copy(update={"mint_user": True}) if r.name == "hunt_runner" else r
+        r.model_copy(update={"mint_user": True, "grants": [*{*r.grants, _READ_REMOTE}]})
+        if r.name == "hunt_runner"
+        else r
         for r in default_service_roles()
     ]
     store = build_secrets(SecretsSettings(provider="file", path=str(tmp_path / "secrets")))
@@ -484,6 +497,80 @@ def test_a_second_reconcile_changes_nothing_a_hunt_reads(runner_world, ch_client
     held = client.query(read, settings=rule_settings([OWN])).result_rows
     assert held == [(OWN,)] * 3
     assert len(_orgs(client, read)) == 6
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        pytest.param("clusterAllReplicas('{{cluster}}', `{db}`.main)", id="clusterAllReplicas"),
+        pytest.param("cluster('{{cluster}}', `{db}`.main)", id="cluster"),
+        pytest.param("remote('127.0.0.1:9000', `{db}`.main)", id="remote"),
+    ],
+)
+def test_a_rule_reads_no_other_server_whatever_the_runner_may(
+    runner_world, ch_client, tmp_path, rule_checks, monkeypatch, read
+):
+    """The engine refuses the text, and with that taken out ClickHouse refuses the read."""
+    db, client = runner_world.db, runner_world.runner
+    source = read.format(db=db)
+    where = f"1 IN (SELECT toUInt8(count() >= 0) FROM {source})"
+    hunt = f"away_{uuid.uuid4().hex[:8]}"
+    fire = current_fire(hunt, 60, int(time.time()))
+    _land_both_orgs(ch_client, db, "main", fire)
+    write_rule(tmp_path / "rules", f"{hunt}_rule", where)
+    write_hunt(tmp_path / "hunts", hunt, f"{hunt}_rule", db, customers=[OWN])
+    coord = ChCoordinator(client, database=db, sleep=lambda _s: None, monotonic=lambda: 0.0)
+    coord.ensure_schema()
+
+    def spec():
+        return load_specs(tmp_path / "hunts", rules_dir=tmp_path / "rules")[hunt]
+
+    # The runner holds the grant, so what refuses the rule isn't its absence.
+    assert _READ_REMOTE.split()[-1] in str(
+        client.query("SHOW GRANTS FOR dfe_hunt_runner_role").result_rows
+    )
+    with pytest.raises(EmptyHuntQuery, match="refused rule"):
+        HuntWorker(client, coord).run(spec(), fire)
+
+    monkeypatch.setattr(rule_compiler, "refuse_rule_condition", lambda *_args, **_kwargs: None)
+    with pytest.raises(DatabaseError, match="ACCESS_DENIED"):
+        HuntWorker(client, coord).run(spec(), fire)
+    estimate = json.loads(measure_hunt_cost(client, spec(), DetectionGuardSettings())[1])
+    assert estimate["estimated_rows"] is None
+    assert "Not enough privileges" in str(estimate["warnings"])
+    assert _preview(rule_checks, db, "main", where).estimated_rows is None
+    assert _preview(rule_checks, db, "main", "isNotNull(_raw)").estimated_rows == 3
+
+    column = Column(f"(SELECT toString(count()) FROM {source})")
+    for cap in (1000, None):
+        [group] = group_rules(
+            [batch_rule("r", db, column=column, orgs=(OWN,))],
+            hunt_id=hunt,
+            cap=cap,
+            timestamp_field="_timestamp_load",
+        )
+        [part] = group.parts(group.rules)[0]
+        with pytest.raises(DatabaseError, match="ACCESS_DENIED"):
+            client.query(
+                part.sql,
+                parameters=window_parameters(fire - 60, fire),
+                settings=rule_settings([OWN]),
+            )
+
+
+def test_the_runner_reads_the_horizon_of_every_replica(runner_world, monkeypatch):
+    """The one read its grant is for, which falls back to the answering replica when refused."""
+    asked = []
+    query = runner_world.runner.query
+
+    def record(sql, *args, **kwargs):
+        answer = query(sql, *args, **kwargs)
+        asked.append(sql)
+        return answer
+
+    monkeypatch.setattr(runner_world.runner, "query", record)
+    read_safe_horizon(runner_world.runner, [(runner_world.db, "main")], commit_allowance_seconds=10)
+    assert ["clusterAllReplicas" in sql for sql in asked] == [True]
 
 
 @pytest.mark.parametrize(

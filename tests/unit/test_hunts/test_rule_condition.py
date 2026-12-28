@@ -24,6 +24,7 @@ from dfe_engine.hunts.rule_condition import (
     RuleConditionError,
     compile_condition,
     instant_literal,
+    refuse_labels,
 )
 from dfe_engine.hunts.rule_rewriter import RuleRewriter
 from dfe_engine.source.models import MATCH_NESTING_LIMIT
@@ -366,3 +367,28 @@ def test_the_one_case_the_rule_reader_changes_is_a_time_bound():
 
     assert parsed.where_clause == ""
     assert parsed.stripped_time_bounds
+
+
+@pytest.mark.parametrize(
+    ("labels", "reason"),
+    [
+        pytest.param({}, None, id="none"),
+        pytest.param(
+            {"title": "t" * 1024, "author": "a" * 4096, "tags": ["x" * 256] * 100}, None, id="most"
+        ),
+        pytest.param({"title": "t" * 1025}, "its title is 1025 bytes, over 1024", id="title"),
+        pytest.param({"title": "\u00e9" * 513}, "its title is 1026 bytes, over 1024", id="bytes"),
+        pytest.param({"author": "a" * 4097}, "its author is 4097 bytes, over 4096", id="author"),
+        pytest.param({"tags": ["x" * 257]}, "its tag is 257 bytes, over 256", id="tag"),
+        pytest.param({"tags": ["x"] * 101}, "it has 101 tags, over 100", id="tags"),
+        pytest.param({"severity": "s" * 257}, "its severity is 257 bytes, over 256", id="severity"),
+        pytest.param(
+            {"author": "\ud800"}, "its author holds a character with no UTF-8 form", id="no-form"
+        ),
+        pytest.param(
+            {"tags": ["{window}"]}, "its tag holds {window}, which a hunt fills", id="token"
+        ),
+    ],
+)
+def test_a_rules_labels_are_short_text(labels, reason):
+    assert refuse_labels(**{"title": "", "author": "", "tags": []} | labels) == reason

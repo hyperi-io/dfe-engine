@@ -18,8 +18,6 @@ SIGTERM-driven stop flag, and "reload specs + rebuild the runner" into it, so th
 loop itself stays agnostic about what a tick or a reload actually does.
 """
 
-from __future__ import annotations
-
 from collections.abc import Callable
 
 from scalo.logger import logger
@@ -45,7 +43,8 @@ def run_loop(
       - call ``tick(int(clock()))`` and increment the tick counter;
       - re-check ``should_stop`` AFTER the tick and BEFORE sleeping, so a stop
         signalled during (or just before) a tick is prompt - no wasted final sleep;
-      - otherwise ``sleep(poll_seconds)`` before the next cycle.
+      - otherwise ``sleep(poll_seconds)`` before the next cycle, unless the tick
+        completed a run, so a hunt that is behind catches up without the wait.
 
     Returns the total number of ticks executed. Injecting clock/sleep/stop keeps
     this pure and deterministic to test. The caller owns the real clock, the
@@ -55,10 +54,11 @@ def run_loop(
     while not should_stop():
         if on_reload is not None and reload_every > 0 and ticks > 0 and ticks % reload_every == 0:
             on_reload()
-        tick(int(clock()))
+        completed = tick(int(clock()))
         ticks += 1
         if should_stop():
             break
-        sleep(poll_seconds)
+        if not completed:
+            sleep(poll_seconds)
     logger.info(f"hunt-runner loop exiting after {ticks} tick(s)")
     return ticks

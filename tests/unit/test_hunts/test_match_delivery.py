@@ -108,11 +108,17 @@ class _Coordinator:
     def get_watermark(self, hunt_id: str) -> int | None:
         return self.watermark
 
+    def check_lease(self, hunt_id: str) -> None:
+        pass
+
     def set_watermark(self, hunt_id: str, watermark: int) -> None:
         self.watermark = watermark
 
     def get_safe_horizon_mark(self, hunt_id: str, mark: str) -> int | None:
         return None
+
+    def pin_first_fire(self, hunt_id: str, fire: int) -> int:
+        return fire
 
     def set_safe_horizon_mark(self, hunt_id: str, mark: str, value: int) -> None:
         pass

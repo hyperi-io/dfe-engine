@@ -130,7 +130,9 @@ class TestThePreviewCountsWhatTheRunReads:
 class TestAHeldAuthorCountsOnlyItsOwnOrgs:
     @pytest.fixture
     def held(self, monkeypatch) -> None:
-        monkeypatch.setattr("dfe_engine.api.v1.rules.held_tenant_ids", lambda *_args: ["t-held"])
+        monkeypatch.setattr(
+            "dfe_engine.api.v1.rule_creates.held_tenant_ids", lambda *_args: ["t-held"]
+        )
 
     def test_a_rule_no_hunt_runs_counts_the_authors_orgs(
         self, client, admin_headers, clickhouse, acme_hunt, held

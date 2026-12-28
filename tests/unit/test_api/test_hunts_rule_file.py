@@ -19,11 +19,12 @@ from pathlib import Path
 
 import pytest
 
-from dfe_engine.api.deps import _registries
+from dfe_engine.api.deps import _registries, get_hunt_config_registry, get_rule_registry
 from dfe_engine.api.v1 import hunts
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.hunts.deploy_repo import DeployRepoStore
+from dfe_engine.hunts.rule_model import Rule
 from dfe_engine.hunts.rule_registry import RuleRegistry
 from dfe_engine.hunts.run_status import RunStatus
 
@@ -133,6 +134,51 @@ def test_a_hunt_shows_an_error_once_its_rule_is_deleted(client, admin_headers, a
     for shown in (detail, listed):
         assert shown["missing_rules"] == ["certutil"]
         assert "'certutil'" in shown["error"]
+
+
+def test_a_hunt_with_org_lists_fires_without_a_rule_whose_file_is_gone(client, admin_headers):
+    get_hunt_config_registry().save(
+        "windows_hunt",
+        {
+            "cron": "*/5 * * * *",
+            "customers": ["acme"],
+            "org_lists": {"a": ["acme"]},
+            "rules": [{"rule_name": "gone", "orgs": "a"}],
+        },
+    )
+
+    detail = client.get("/api/v1/hunts/windows_hunt", headers=admin_headers).json()
+    [listed] = client.get("/api/v1/hunts", headers=admin_headers).json()["items"]
+
+    for shown in (detail, listed):
+        assert (shown["missing_rules"], shown["error"]) == (["gone"], "")
+
+
+@pytest.mark.parametrize("file", [None, "where_clause: [unclosed"], ids=["gone", "unreadable"])
+def test_a_hunt_that_fires_without_a_rule_isnt_said_to_be_stopped(
+    client, admin_headers, api_settings, file
+):
+    """A rule that came from Sigma runs whatever becomes of the others."""
+    directory = Path(api_settings.hunts.rules_dir)
+    for name in ("certutil", "from_sigma"):
+        rule = Rule(rule_id=name, name=name, where_clause="a = 1", origin={"author": "A"})
+        get_rule_registry().save(rule)
+    created = client.post(
+        "/api/v1/hunts",
+        json={"name": "windows_hunt", **_HUNT, "rules": ["certutil", "from_sigma"]},
+        headers=admin_headers,
+    )
+    assert created.status_code == 201, created.text
+    (directory / "certutil.yaml").unlink()
+    if file:
+        (directory / "certutil.yaml").write_text(file, encoding="utf-8")
+
+    detail = client.get("/api/v1/hunts/windows_hunt", headers=admin_headers)
+    [listed] = client.get("/api/v1/hunts", headers=admin_headers).json()["items"]
+
+    assert detail.status_code == 200, detail.text
+    for shown in (detail.json(), listed):
+        assert (shown["missing_rules"], shown["error"]) == ([] if file else ["certutil"], "")
 
 
 def test_a_hunt_shows_why_its_newest_fire_failed(client, admin_headers, monkeypatch):

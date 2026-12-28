@@ -16,7 +16,7 @@ from collections.abc import Callable, Container, Sequence
 
 from sigma.rule import SigmaLogSource
 
-from dfe_engine.sigma.condition import AllOf, AnyOf, Constant, Node, Number, Text, Truth
+from dfe_engine.sigma.nodes import AllOf, AnyOf, Constant, Node, Number, Text, Truth
 from dfe_engine.source.models import LogSource
 
 

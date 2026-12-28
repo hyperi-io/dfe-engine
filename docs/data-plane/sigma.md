@@ -236,6 +236,10 @@ WHERE over the source's table) plus a per-source hunt. The
 generated rule carries a `sigma_rule_id` back-reference and a `sigma_provenance`
 marker (the upstream change signal + a hash of the generated WHERE) so drift and
 hand-edits are detected. Deselecting a rule leaves its binding STALE until pruned.
+`bound_condition` holds the WHERE as data, each test with the column it reads, and
+the hunt runner runs [many rules in one statement](../deployment/hunt-runner-reliability.md#sigma-rules-run-in-batches)
+from it until someone edits it or the WHERE. `origin` holds the rule's author and tags, which each detection carries
+as `rule_author` and `rule_tags`, and an edit through the API keeps both.
 
 Propagation runs through the API only. There is no console flow for it.
 

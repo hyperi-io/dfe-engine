@@ -35,7 +35,8 @@ _.authorization_url, _.availability, _.availability_reason, _.average, _.awaitin
 _.bucket_epoch, _.clickhouse_data_database, _.clickhouse_database, _.clickhouse_default_ttl_days
 _.clickhouse_host, _.config_schema, _.consumer_group, _.copy_directives, _.core_tables_altered
 _.create_table, _.deploy_target, _.desired_partitions, _.desired_replication_factor
-_.directory_setting, _.editable, _.expires_in, _.execution_id, _.explain_queries
+_.directory_setting, _.editable, _.expires_in, _.execution_id, _.execution_time_ms
+_.explain_queries
 _.field_count, _.groups_skipped, _.sigma_field
 (
     _.has_fetcher,
@@ -58,7 +59,16 @@ _.json_column, _.landed_in_default, _.mapping_count, _.member_count
 _.pending_reconcile, _.per_source_apps, _.preferences, _.principal, _.principals, _.processes
 _.provider_idle_scaling
 _.provider_max_replica_memory_gb, _.provider_min_replica_memory_gb, _.provider_replicas
-_.python_version, _.queued, _.read_rows, _.relinked, _.requested_fire, _.rule_errors, _.runnable
+(
+    _.python_version,
+    _.queued,
+    _.read_rows,
+    _.relinked,
+    _.requested_fire,
+    _.rows_returned,
+    _.rule_errors,
+)
+_.runnable
 _.runnable_intakes, _.runnable_reason, _.sampled, _.service_account_json, _.services_config_dir
 _.source_build, _.source_deployment, _.source_tables_altered, _.source_url, _.storage_model
 _.target_table_name, _.upstream_modified, _.url_scheme, _.validation
@@ -121,7 +131,7 @@ _.add_verify_key_pem, _.candidate_fields
 _.FORK_ACCEPTS
 _.get_version, _.list_adapters
 _.load_plan, _.protocol_paths, _.query_names, _.read_payload, _.save_plan
-_.slot, _.write_batches
+_.slot
 
 # Registry entries the schema vocabulary route reads through pydantic from_attributes.
 _.retired_names, _.retired_attributes, _.ch_overrides
