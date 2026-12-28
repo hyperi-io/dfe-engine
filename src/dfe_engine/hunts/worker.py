@@ -952,7 +952,7 @@ class HuntWorker:
         self._metrics.rows_written(spec.hunt_id, written)
         self._metrics.rules_missed(spec.hunt_id, len(missed))
         if self._notifier is not None:
-            self._notifier.notify(spec, written, list(matched))
+            self._notifier.notify(spec, written, matched)
         return end
 
     def alert_auto_disabled(self, spec: HuntSpec, reason: str) -> None:

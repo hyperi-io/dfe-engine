@@ -17,7 +17,8 @@ watermark are already committed, and failing the fire would re-run the window
 and write the same rows again.
 """
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from scalo.logger import logger
@@ -29,6 +30,7 @@ from dfe_engine.hunts.alert import (
     build_alert_config,
 )
 from dfe_engine.hunts.hunt_spec import HuntSpec
+from dfe_engine.hunts.rule_model import SEVERITY_ORDER
 
 _MOST_NAMED = 20
 
@@ -58,13 +60,15 @@ class MatchNotifier:
         self._global_channels = global_channels or []
         self._dispatcher_factory = dispatcher_factory
 
-    def notify(self, spec: HuntSpec, rows_written: int, matched: Sequence[str] = ()) -> bool:
+    def notify(
+        self, spec: HuntSpec, rows_written: int, matched: Mapping[str, int] | None = None
+    ) -> bool:
         """Send the fire's notification if the hunt asks for one and the fire found something.
 
         Args:
             spec: The hunt that fired.
             rows_written: Rows the fire wrote across its statements.
-            matched: The rules that matched, which the message names.
+            matched: How many records each rule matched, by rule id.
 
         Returns:
             True when a notification was sent.
@@ -80,11 +84,14 @@ class MatchNotifier:
             if config is None:
                 logger.warning("hunt alerts resolve to no destination", hunt_id=spec.hunt_id)
                 return False
+            rules = _matched_rules(spec, matched or {})
             return self._dispatcher_factory(config).evaluate_and_send(
                 hunt_name=spec.hunt_id,
                 customer=", ".join(spec.customers or []),
-                rule_name=_named(matched),
+                rule_name=_cut([rule.name for rule in rules], ", "),
                 result_count=rows_written,
+                severity=rules[0].severity if rules else "",
+                matches=_cut([str(rule) for rule in rules], "\n"),
             )
         except Exception as exc:
             logger.error("hunt alert delivery failed", hunt_id=spec.hunt_id, error=str(exc))
@@ -128,11 +135,39 @@ class MatchNotifier:
             return False
 
 
-def _named(rule_ids: Sequence[str]) -> str:
-    """The rules as one line, cut to the first ones where there are many."""
-    more = len(rule_ids) - _MOST_NAMED
-    listed = ", ".join(rule_ids[:_MOST_NAMED])
-    return f"{listed} and {more} more" if more > 0 else listed
+@dataclass(frozen=True, slots=True)
+class _MatchedRule:
+    name: str
+    severity: str
+    count: int
+
+    def __str__(self) -> str:
+        return f"- {self.severity + ': ' if self.severity else ''}{self.name} ({self.count})"
+
+
+def _matched_rules(spec: HuntSpec, matched: Mapping[str, int]) -> list[_MatchedRule]:
+    """The rules that matched as a person knows them, the most severe first."""
+    known = {
+        statement.rule_id: (
+            statement.summary_params.get("dfe_rule_name", ""),
+            statement.summary_params.get("dfe_severity", ""),
+        )
+        for statement in spec.queries
+    }
+    for group in spec.batches:
+        known |= {rule_id: (rule.name, rule.severity) for rule_id, rule in group.rules.items()}
+    rules = []
+    for rule_id, count in matched.items():
+        name, severity = known.get(rule_id, ("", ""))
+        rules.append(_MatchedRule(name=name or rule_id, severity=severity, count=count))
+    return sorted(rules, key=lambda r: (-SEVERITY_ORDER.get(r.severity, -1), -r.count, r.name))
+
+
+def _cut(entries: list[str], between: str) -> str:
+    """The entries as one text, cut to the first ones where there are many."""
+    more = len(entries) - _MOST_NAMED
+    listed = between.join(entries[:_MOST_NAMED])
+    return f"{listed}{between}and {more} more" if more > 0 else listed
 
 
 def alerts_block(definition: dict[str, Any]) -> dict[str, Any]:

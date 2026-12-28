@@ -43,7 +43,9 @@ With no trigger the default is `result_count > 0`. Creating a destination with a
 
 ## What the runner sends
 
-After a fire commits its rows and its watermark, the runner checks the hunt's `alerts` block and sends one message through Apprise if a trigger holds. The message has the hunt, the customers, the rules and `result_count`, the rows the fire wrote.
+After a fire commits its rows and its watermark, the runner checks the hunt's `alerts` block and sends one message through Apprise if a trigger holds. The message has the hunt, the customers and `result_count`, the rows the fire wrote. Under them each rule that matched has a line with its severity, its name and how many records it matched, the most severe first. After 20 rules the rest are counted.
+
+A hunt can set its own `alerts.title_template` and `alerts.body_template`. They take `{hunt_name}`, `{customer}`, `{result_count}`, `{rule_name}`, `{severity}` (the highest that matched) and `{matches}` (the lines above).
 
 - One message per fire, however many rows it wrote. 10,000 matches in a window is one message.
 - Triggers see `result_count` and nothing else. The runner does not read the matched rows back, so a trigger over a row field such as `severity` never fires.
