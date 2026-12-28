@@ -400,10 +400,10 @@ class TestAlertDestinationsCRUD:
         )
         assert made.status_code == 201, made.text
         (tmp_path / "hunts" / "broken_hunt.yaml").write_text("alerts: [\n", encoding="utf-8")
-        body = {} if write == "delete" else {"json": {**sample_destination, "enabled": False}}
+        body = None if write == "delete" else {**sample_destination, "enabled": False}
 
-        refused = held.request(write, url, **body)
-        allowed = alert_client.request(write, url, headers=alert_admin_headers, **body)
+        refused = held.request(write, url, json=body)
+        allowed = alert_client.request(write, url, headers=alert_admin_headers, json=body)
 
         assert (refused.status_code, refused.json()["code"]) == (403, "org_not_granted")
         assert "broken_hunt" not in refused.json()["detail"]
