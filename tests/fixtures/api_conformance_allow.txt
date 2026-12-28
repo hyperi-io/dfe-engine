@@ -170,6 +170,7 @@ hierarchy DELETE /api/v1/governance/admin/actions/{name}
 hierarchy DELETE /api/v1/governance/admin/policies/{name}
 hierarchy DELETE /api/v1/helm/files/{name}/vars/{path}
 hierarchy DELETE /api/v1/hunts/{name}
+hierarchy DELETE /api/v1/hunts/{name}/alert-destinations/{destination}
 hierarchy DELETE /api/v1/library/{artifact}
 hierarchy DELETE /api/v1/library/{artifact}/tags/{tag}
 hierarchy DELETE /api/v1/repository/objects/{scope}/{scope_id}/{namespace}/{key}
@@ -378,6 +379,7 @@ hierarchy PUT /api/v1/backing-services/overlays/{name}/vars/{path}
 hierarchy PUT /api/v1/gitops/auto-merge
 hierarchy PUT /api/v1/helm/files/{name}/vars/{path}
 hierarchy PUT /api/v1/hunts/{name}
+hierarchy PUT /api/v1/hunts/{name}/alert-destinations/{destination}
 hierarchy PUT /api/v1/library/{artifact}/state
 hierarchy PUT /api/v1/library/{artifact}/tags/{tag}
 hierarchy PUT /api/v1/repository/objects/{scope}/{scope_id}/{namespace}/{key}
@@ -401,6 +403,7 @@ if-match DELETE /api/v1/governance/admin/actions/{name}
 if-match DELETE /api/v1/governance/admin/policies/{name}
 if-match DELETE /api/v1/helm/files/{name}/vars/{path}
 if-match DELETE /api/v1/hunts/{name}
+if-match DELETE /api/v1/hunts/{name}/alert-destinations/{destination}
 if-match DELETE /api/v1/library/{artifact}
 if-match DELETE /api/v1/library/{artifact}/tags/{tag}
 if-match DELETE /api/v1/orgs/{name}
@@ -430,6 +433,7 @@ if-match PUT /api/v1/auth/oidc-providers/{name}
 if-match PUT /api/v1/auth/roles/{name}
 if-match PUT /api/v1/gitops/auto-merge
 if-match PUT /api/v1/hunts/{name}
+if-match PUT /api/v1/hunts/{name}/alert-destinations/{destination}
 if-match PUT /api/v1/library/{artifact}/state
 if-match PUT /api/v1/library/{artifact}/tags/{tag}
 if-match PUT /api/v1/orgs/{name}

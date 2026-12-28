@@ -349,6 +349,12 @@ class TestProductionTeamWritesReportReview:
         client.app.state.gitcrud, client.app.state.forge = deploy_repo, forge
         link = "/api/v1/hunts/windows_hunt/alert-destinations/oncall"
 
+        before = deploy_repo.head_revision()
+        checked = client.put(link, params={"dry_run": True}, headers=admin_headers)
+        assert checked.status_code == 204, checked.text
+        assert "X-DFE-Review-Required" not in checked.headers
+        assert deploy_repo.head_revision() == before
+
         first = client.put(link, headers=admin_headers)
         again = client.put(link, headers=admin_headers)
 
@@ -384,9 +390,14 @@ class TestProductionTeamWritesReportReview:
         client.app.state.gitcrud, client.app.state.forge = deploy_repo, forge
         listing = {"params": {"hunt": "windows_hunt"}, "headers": admin_headers}
 
-        resp = client.delete(
-            "/api/v1/hunts/windows_hunt/alert-destinations/oncall", headers=admin_headers
-        )
+        link = "/api/v1/hunts/windows_hunt/alert-destinations/oncall"
+        before = deploy_repo.head_revision()
+        checked = client.delete(link, params={"dry_run": True}, headers=admin_headers)
+        assert checked.status_code == 204, checked.text
+        assert deploy_repo.head_revision() == before
+        assert destinations.get("oncall").hunt_name == "windows_hunt"
+
+        resp = client.delete(link, headers=admin_headers)
 
         assert resp.status_code == 204, resp.text
         assert resp.headers.get("X-DFE-Review-Required") == ("true" if held else None)

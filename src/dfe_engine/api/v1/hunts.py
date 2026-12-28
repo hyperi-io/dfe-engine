@@ -28,6 +28,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import AliasChoices, BaseModel, Field, field_validator
 from scalo.api import (
+    DryRun,
     ListParams,
     ListQuery,
     Page,
@@ -1193,6 +1194,7 @@ def link_alert_destination(
     alert_registry: OptionalAlertDestRegistry,
     request: Request,
     response: Response,
+    dry_run: DryRun,
 ) -> None:
     """Add a stored alert destination to a hunt, which then notifies it.
 
@@ -1211,7 +1213,7 @@ def link_alert_destination(
         )
     if destination not in alert_registry:
         raise ProblemError(404, f"Alert destination '{destination}' not found", code="not_found")
-    if destination in alert_destination_names_from_config(stored):
+    if dry_run or destination in alert_destination_names_from_config(stored):
         return
     outcome = add_destination_to_hunt(registry, name, destination)
     apply_review_headers(response, outcome)
@@ -1232,6 +1234,7 @@ def unlink_alert_destination(
     alert_registry: OptionalAlertDestRegistry,
     request: Request,
     response: Response,
+    dry_run: DryRun,
 ) -> None:
     """Take an alert destination off one hunt. The destination itself stays.
 
@@ -1243,6 +1246,8 @@ def unlink_alert_destination(
     stored = _hunt_to_link(request, user, registry, name)
     if destination not in alert_destination_names_from_config(stored):
         raise ProblemError(404, f"Hunt '{name}' doesn't notify '{destination}'", code="not_found")
+    if dry_run:
+        return
     outcome = remove_destination_from_hunt(registry, name, destination)
     apply_review_headers(response, outcome)
     held = outcome is not None and outcome.review_required
