@@ -1,0 +1,205 @@
+# Project:   dfe-engine
+# File:      src/dfe_engine/packs/xdr/console/dashboards/macos-endpoints.yaml
+# Purpose:   What the XDR pack's macOS hosts report
+# Language:  YAML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+# A record lands after its event, so `_timestamp_load` alone lets ClickHouse skip older days.
+# The hour is for a host whose clock runs ahead.
+name: macOS endpoints
+tags: [xdr]
+filters:
+  - id: host
+    type: QUERY_EXPRESSION
+    name: Host
+    expression: host_name
+    source: macos
+    whereLanguage: sql
+tiles:
+  - id: hosts
+    x: 0
+    y: 0
+    w: 6
+    h: 4
+    config:
+      configType: sql
+      displayType: number
+      name: Hosts sending events
+      source: macos
+      sqlTemplate: |-
+        SELECT uniqExact(host_name) AS "hosts"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+  - id: starts
+    x: 6
+    y: 0
+    w: 6
+    h: 4
+    config:
+      configType: sql
+      displayType: number
+      name: Programs started
+      source: macos
+      sqlTemplate: |-
+        SELECT count() AS "starts"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND event_action = 'exec'
+  - id: unsigned
+    x: 12
+    y: 0
+    w: 6
+    h: 4
+    config:
+      configType: sql
+      displayType: number
+      name: Non-Apple programs with no team
+      source: macos
+      sqlTemplate: |-
+        SELECT uniqExact(process_executable) AS "programs"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND event_action = 'exec'
+          AND ifNull(process_code_signature_team_id, '') = ''
+          AND NOT startsWith(ifNull(process_code_signature_signing_id, ''), 'com.apple.')
+  - id: launch-items
+    x: 18
+    y: 0
+    w: 6
+    h: 4
+    config:
+      configType: sql
+      displayType: number
+      name: Launch item changes
+      source: macos
+      sqlTemplate: |-
+        SELECT count() AS "files"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND has(event_category, 'file')
+          AND match(ifNull(file_path, ''), '/Library/Launch(Agents|Daemons)/')
+  - id: rate
+    x: 0
+    y: 4
+    w: 16
+    h: 8
+    config:
+      configType: sql
+      displayType: stacked_bar
+      name: Events a minute, by action
+      source: macos
+      sqlTemplate: |-
+        SELECT $__timeInterval(_timestamp) AS ts,
+               if(event_action = '', 'log line', event_action) AS action,
+               count() * 60 / $__interval_s AS "events/min"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+        GROUP BY ts, action
+        ORDER BY ts
+  - id: last-event
+    x: 16
+    y: 4
+    w: 8
+    h: 8
+    config:
+      configType: sql
+      displayType: table
+      name: Hosts, longest silent first
+      source: macos
+      sqlTemplate: |-
+        SELECT host_name AS "Host",
+               max(_timestamp) AS "Last event",
+               count() AS "Events"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND isNotNull(host_name)
+        GROUP BY 1
+        ORDER BY 2
+        LIMIT 100
+  - id: rare-programs
+    x: 0
+    y: 12
+    w: 24
+    h: 9
+    config:
+      configType: sql
+      displayType: table
+      name: Programs started on the fewest hosts
+      source: macos
+      sqlTemplate: |-
+        SELECT process_executable AS "Program",
+               any(ifNull(process_code_signature_team_id, '')) AS "Team",
+               any(ifNull(process_code_signature_signing_id, '')) AS "Signed as",
+               uniqExact(host_name) AS "Hosts",
+               count() AS "Starts",
+               min(_timestamp) AS "First"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND event_action = 'exec' AND isNotNull(process_executable)
+        GROUP BY 1
+        ORDER BY 4, 5
+        LIMIT 100
+  - id: commands
+    x: 0
+    y: 21
+    w: 12
+    h: 9
+    config:
+      configType: sql
+      displayType: table
+      name: Shell and script commands
+      source: macos
+      sqlTemplate: |-
+        SELECT _timestamp AS "Time",
+               host_name AS "Host",
+               ifNull(user_name, '') AS "User",
+               ifNull(process_parent_name, '') AS "Started by",
+               ifNull(process_command_line, '') AS "Command"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND event_action = 'exec'
+          AND process_name IN ('sh', 'bash', 'zsh', 'osascript', 'python3', 'perl', 'ruby', 'curl')
+        ORDER BY 1 DESC
+        LIMIT 100
+  - id: launch-item-files
+    x: 12
+    y: 21
+    w: 12
+    h: 9
+    config:
+      configType: sql
+      displayType: table
+      name: Launch item changes, by file
+      source: macos
+      sqlTemplate: |-
+        SELECT _timestamp AS "Time",
+               host_name AS "Host",
+               ifNull(file_path, '') AS "File",
+               event_action AS "Action",
+               ifNull(process_executable, '') AS "Program"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND has(event_category, 'file')
+          AND match(ifNull(file_path, ''), '/Library/Launch(Agents|Daemons)/')
+        ORDER BY 1 DESC
+        LIMIT 100

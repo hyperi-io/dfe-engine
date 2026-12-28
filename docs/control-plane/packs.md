@@ -26,7 +26,7 @@ Each command calls one route, and a change is planned the same way whether it is
 
 ## The `xdr` pack
 
-`xdr` holds three sources, `windows`, `linux` and `macos`, for endpoint events. Each needs `dfe-transform-elastic`. It holds no rules, hunts, dashboards or saved searches yet.
+`xdr` holds three sources, `windows`, `linux` and `macos`, for endpoint events. Each needs `dfe-transform-elastic` and has a dashboard of its hosts, rare programs, and services or launch items. The Windows and Linux ones show sign-ins and account changes too. It holds no rules, hunts or saved searches yet.
 
 ```sh
 dfe packs plan xdr --orgs <org>

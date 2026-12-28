@@ -12,6 +12,7 @@ import json
 import shutil
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -334,6 +335,85 @@ def test_a_source_with_its_own_schema_and_transform_builds_its_table(
     assert held == "oven_log"
 
 
+# Events for the endpoint dashboards. The last one of each source is older than the range asked for.
+_ENDPOINT_EVENTS: dict[str, list[dict[str, Any]]] = {
+    "windows": [
+        {"winlog_channel": "Security", "event_code": "4625", "host_name": "w1"}
+        | {"winlog_event_data_TargetUserName": "bob", "source_ip": "::ffff:10.0.0.5"},
+        # The same id in another log is another event.
+        {"winlog_channel": "Application", "event_code": "4625", "host_name": "w2"},
+        {"winlog_channel": "System", "event_code": "104", "host_name": "w2"},
+        {"winlog_channel": "Security", "event_code": "4732", "host_name": "w1"}
+        | {"winlog_event_data_TargetUserName": "Administrators"}
+        | {"_json": {"winlog": {"event_data": {"MemberName": "-", "MemberSid": "S-1-5-21-9"}}}},
+        {"winlog_channel": "Security", "event_code": "4625", "host_name": "w3", "age": 7200},
+    ],
+    "linux": [
+        {"auditd_log_record_type": "USER_LOGIN", "event_outcome": "failure", "host_name": "l1"},
+        {"auditd_log_record_type": "USER_LOGIN", "event_outcome": "success", "host_name": "l1"},
+        {"auditd_log_record_type": "USER_CMD", "host_name": "l2", "user_name": "eve"}
+        | {"event_outcome": "success", "process_args": ["cat", "/etc/shadow"]},
+        {"auditd_log_SYSCALL": "connect", "host_name": "l1", "destination_ip": "::ffff:10.0.0.9"}
+        | {"process_executable": "/usr/bin/curl"},
+        # An address on any other record isn't a connection.
+        {"auditd_log_record_type": "USER_AUTH", "host_name": "l1", "destination_ip": "::1"}
+        | {"process_executable": "/usr/sbin/sshd"},
+        {"auditd_log_record_type": "USER_CMD", "host_name": "l3", "age": 7200},
+    ],
+    "macos": [
+        {"event_action": "exec", "process_executable": "/bin/zsh", "host_name": "m1"}
+        | {"process_code_signature_signing_id": "com.apple.zsh"},
+        {"event_action": "exec", "process_executable": "/tmp/x", "host_name": "m1"},
+        {"event_action": "create", "event_category": ["file"], "host_name": "m2"}
+        | {"file_path": "/Library/LaunchDaemons/x.plist"},
+        {"event_action": "exec", "process_executable": "/tmp/y", "host_name": "m3", "age": 7200},
+    ],
+}
+# What a tile answers over them. A table's times are left out.
+_TILE_ANSWERS: dict[tuple[str, str], list[tuple[Any, ...]]] = {
+    ("windows", "hosts"): [(2,)],
+    ("windows", "failed"): [(1,)],
+    ("windows", "cleared"): [(1,)],
+    ("windows", "lockouts"): [(0,)],
+    ("windows", "failed-by-account"): [("bob", "10.0.0.5", 1, 1)],
+    ("windows", "remote-desktop"): [],
+    ("windows", "accounts"): [("w1", "Added to group", "Administrators", "S-1-5-21-9", "")],
+    ("linux", "hosts"): [(2,)],
+    ("linux", "failed"): [(1,)],
+    ("linux", "sudo-commands"): [("l2", "eve", "cat /etc/shadow", "success")],
+    ("linux", "destinations"): [("/usr/bin/curl", 1, 1, 1, "10.0.0.9")],
+    ("macos", "hosts"): [(2,)],
+    ("macos", "starts"): [(2,)],
+    ("macos", "unsigned"): [(1,)],
+    ("macos", "launch-item-files"): [("m2", "/Library/LaunchDaemons/x.plist", "create", "")],
+}
+
+
+def _tile_answers(ch_client: Any, database: str) -> dict[tuple[str, str], list[tuple[Any, ...]]]:
+    """What each tile of the pack's dashboards answers for the last hour, its times left out."""
+    since = "now64(3) - INTERVAL 1 HOUR"
+    answers = {}
+    for path in sorted((SHIPPED / "xdr" / "console" / "dashboards").glob("*.yaml")):
+        for tile in yaml_load(path)["tiles"]:
+            config = tile["config"]
+            sql = config["sqlTemplate"]
+            # What the console puts in each macro's place.
+            for macro, text in {
+                "$__timeFilter(_timestamp)": f"_timestamp >= {since}",
+                "$__timeInterval(_timestamp)": "toStartOfMinute(_timestamp)",
+                "$__interval_s": "60",
+                "$__fromTime": since,
+                "$__filters": "1 = 1",
+                "$__sourceTable": f"`{database}`.`{config['source']}`",
+            }.items():
+                sql = sql.replace(macro, text)
+            rows = ch_client.query(sql).result_rows
+            answers[config["source"], tile["id"]] = [
+                tuple(value for value in row if not isinstance(value, datetime)) for row in rows
+            ]
+    return answers
+
+
 def test_the_xdr_pack_installs_on_an_empty_deployment(
     stack: SimpleNamespace, ch_client: Any
 ) -> None:
@@ -383,6 +463,17 @@ def test_the_xdr_pack_installs_on_an_empty_deployment(
         _wait(lambda overlay=overlay: overlay in crud.list("helmvars"), overlay)
         assert landing_topic(name) in str(crud.get("helmvars", overlay))
     _settled(stack)
+
+    for name, events in _ENDPOINT_EVENTS.items():
+        for event in events:
+            at = datetime.now(UTC) - timedelta(seconds=event.get("age", 60))
+            columns = {k: v for k, v in event.items() if k != "age"}
+            row = {"_timestamp": at, "_json": {}, **columns}
+            ch_client.insert(
+                name, [list(row.values())], column_names=list(row), database=stack.database
+            )
+    answers = _tile_answers(ch_client, stack.database)
+    assert {tile: answers[tile] for tile in _TILE_ANSWERS} == _TILE_ANSWERS
 
     settled = head()
     send("update", {})

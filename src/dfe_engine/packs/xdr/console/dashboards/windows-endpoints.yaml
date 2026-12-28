@@ -1,0 +1,283 @@
+# Project:   dfe-engine
+# File:      src/dfe_engine/packs/xdr/console/dashboards/windows-endpoints.yaml
+# Purpose:   What the XDR pack's Windows hosts report
+# Language:  YAML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+# A record lands after its event, so `_timestamp_load` alone lets ClickHouse skip older days.
+# The hour is for a host whose clock runs ahead.
+name: Windows endpoints
+tags: [xdr]
+filters:
+  - id: host
+    type: QUERY_EXPRESSION
+    name: Host
+    expression: host_name
+    source: windows
+    whereLanguage: sql
+tiles:
+  - id: hosts
+    x: 0
+    y: 0
+    w: 6
+    h: 4
+    config:
+      configType: sql
+      displayType: number
+      name: Hosts sending events
+      source: windows
+      sqlTemplate: |-
+        SELECT uniqExact(host_name) AS "hosts"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+  - id: failed
+    x: 6
+    y: 0
+    w: 6
+    h: 4
+    config:
+      configType: sql
+      displayType: number
+      name: Failed sign-ins
+      source: windows
+      sqlTemplate: |-
+        SELECT count() AS "failed sign-ins"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND winlog_channel = 'Security' AND event_code = '4625'
+  - id: lockouts
+    x: 12
+    y: 0
+    w: 6
+    h: 4
+    config:
+      configType: sql
+      displayType: number
+      name: Accounts locked out
+      source: windows
+      sqlTemplate: |-
+        SELECT count() AS "lockouts"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND winlog_channel = 'Security' AND event_code = '4740'
+  - id: cleared
+    x: 18
+    y: 0
+    w: 6
+    h: 4
+    config:
+      configType: sql
+      displayType: number
+      name: Event logs cleared
+      source: windows
+      sqlTemplate: |-
+        SELECT count() AS "logs cleared"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND (winlog_channel, event_code) IN (('Security', '1102'), ('System', '104'))
+  - id: rate
+    x: 0
+    y: 4
+    w: 16
+    h: 8
+    config:
+      configType: sql
+      displayType: stacked_bar
+      name: Events a minute, by log
+      source: windows
+      sqlTemplate: |-
+        SELECT $__timeInterval(_timestamp) AS ts,
+               winlog_channel AS channel,
+               count() * 60 / $__interval_s AS "events/min"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+        GROUP BY ts, channel
+        ORDER BY ts
+  - id: last-event
+    x: 16
+    y: 4
+    w: 8
+    h: 8
+    config:
+      configType: sql
+      displayType: table
+      name: Hosts, longest silent first
+      source: windows
+      sqlTemplate: |-
+        SELECT host_name AS "Host",
+               max(_timestamp) AS "Last event",
+               count() AS "Events"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND isNotNull(host_name)
+        GROUP BY 1
+        ORDER BY 2
+        LIMIT 100
+  - id: failed-by-account
+    x: 0
+    y: 12
+    w: 12
+    h: 8
+    config:
+      configType: sql
+      displayType: table
+      name: Failed sign-ins, by account and address
+      source: windows
+      sqlTemplate: |-
+        SELECT ifNull(winlog_event_data_TargetUserName, '') AS "Account",
+               ifNull(replaceOne(IPv6NumToString(source_ip), '::ffff:', ''), '') AS "From",
+               uniqExact(host_name) AS "Hosts",
+               count() AS "Failures",
+               max(_timestamp) AS "Last"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND winlog_channel = 'Security' AND event_code = '4625'
+        GROUP BY 1, 2
+        ORDER BY 4 DESC
+        LIMIT 100
+  - id: remote-desktop
+    x: 12
+    y: 12
+    w: 12
+    h: 8
+    config:
+      configType: sql
+      displayType: table
+      name: Remote desktop sign-ins
+      source: windows
+      sqlTemplate: |-
+        SELECT host_name AS "Host",
+               ifNull(winlog_event_data_TargetUserName, '') AS "Account",
+               ifNull(replaceOne(IPv6NumToString(source_ip), '::ffff:', ''), '') AS "From",
+               count() AS "Sign-ins",
+               max(_timestamp) AS "Last"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND winlog_channel = 'Security' AND event_code = '4624'
+          AND winlog_event_data_LogonType = '10'
+        GROUP BY 1, 2, 3
+        ORDER BY 5 DESC
+        LIMIT 100
+  - id: persistence
+    x: 0
+    y: 20
+    w: 12
+    h: 8
+    config:
+      configType: sql
+      displayType: table
+      name: New services and scheduled tasks
+      source: windows
+      sqlTemplate: |-
+        SELECT _timestamp AS "Time",
+               host_name AS "Host",
+               if(event_code = '4698', 'Task', 'Service') AS "Kind",
+               coalesce(winlog_event_data_TaskName, winlog_event_data_ServiceName, service_name, '') AS "Name",
+               coalesce(winlog_event_data_ServiceFileName, winlog_event_data_ImagePath, '') AS "Runs",
+               coalesce(winlog_event_data_SubjectUserName, winlog_event_data_AccountName, '') AS "By"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND (winlog_channel, event_code) IN (('Security', '4698'), ('System', '7045'))
+        ORDER BY 1 DESC
+        LIMIT 100
+  - id: accounts
+    x: 12
+    y: 20
+    w: 12
+    h: 8
+    config:
+      configType: sql
+      displayType: table
+      name: Account and group changes
+      source: windows
+      sqlTemplate: |-
+        SELECT _timestamp AS "Time",
+               host_name AS "Host",
+               multiIf(event_code = '4720', 'Account created',
+                       event_code = '4722', 'Account enabled',
+                       event_code = '4724', 'Password reset',
+                       event_code = '4725', 'Account disabled',
+                       event_code = '4726', 'Account deleted',
+                       event_code IN ('4728', '4732', '4756'), 'Added to group',
+                       'Removed from group') AS "Change",
+               ifNull(winlog_event_data_TargetUserName, '') AS "Account or group",
+               if(event_code >= '4728', coalesce(nullIf(toString(_json.winlog.event_data.MemberName), '-'), toString(_json.winlog.event_data.MemberSid), ''), '') AS "Member",
+               ifNull(winlog_event_data_SubjectUserName, '') AS "By"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND winlog_channel = 'Security'
+          AND event_code IN ('4720', '4722', '4724', '4725', '4726', '4728', '4729', '4732', '4733', '4756', '4757')
+        ORDER BY 1 DESC
+        LIMIT 100
+  - id: rare-programs
+    x: 0
+    y: 28
+    w: 12
+    h: 8
+    config:
+      configType: sql
+      displayType: table
+      name: Programs started on the fewest hosts
+      source: windows
+      sqlTemplate: |-
+        SELECT process_executable AS "Program",
+               uniqExact(host_name) AS "Hosts",
+               count() AS "Starts",
+               any(ifNull(process_parent_name, '')) AS "Started by",
+               min(_timestamp) AS "First"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND (winlog_channel, event_code) IN (('Microsoft-Windows-Sysmon/Operational', '1'), ('Security', '4688'))
+          AND isNotNull(process_executable)
+        GROUP BY 1
+        ORDER BY 2, 3
+        LIMIT 100
+  - id: destinations
+    x: 12
+    y: 28
+    w: 12
+    h: 8
+    config:
+      configType: sql
+      displayType: table
+      name: Programs by addresses reached
+      source: windows
+      sqlTemplate: |-
+        SELECT process_executable AS "Program",
+               uniqExact(destination_ip) AS "Addresses",
+               uniqExact(host_name) AS "Hosts",
+               count() AS "Connections",
+               arrayStringConcat(topK(3)(ifNull(replaceOne(IPv6NumToString(destination_ip), '::ffff:', ''), '')), ', ') AS "Most reached"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND winlog_channel = 'Microsoft-Windows-Sysmon/Operational' AND event_code = '3'
+          AND isNotNull(process_executable)
+        GROUP BY 1
+        ORDER BY 2 DESC
+        LIMIT 100
