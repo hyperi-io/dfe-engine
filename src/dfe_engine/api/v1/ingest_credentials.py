@@ -374,11 +374,12 @@ def _refuse_open_listeners(request: Request, user: Any, credential: IngestCreden
 
 
 def unreadable_listeners(exc: UnreadableListenersError) -> ProblemError:
-    """409 ``ingest_listeners_unreadable``, naming the doc to fix."""
+    """409 ``ingest_listeners_unreadable``, naming the doc to fix and what is wrong with it."""
+    logger.warning("closed ingest listeners not readable", error=str(exc))
     return ProblemError(
         409,
         "The stored list of closed listeners cannot be read, fix "
-        f"governance/settings/ingest_listeners.yaml: {exc}",
+        f"governance/settings/ingest_listeners.yaml: {exc.fault}",
         code="ingest_listeners_unreadable",
     )
 

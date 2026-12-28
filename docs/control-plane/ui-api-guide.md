@@ -286,6 +286,8 @@ There is no progress stream: poll the operation, and read `metadata` for progres
 - `GET /orgs` leaves out an org whose file does not load, and a write that needs the file answers `503` naming it.
 - Until the deploy repo is cloned, a write that needs the list answers `503` with `Retry-After`.
 - `GET /ingest/listeners` sets `closed_reason` on each listener when the list can't be read, which reads every one as closed.
+- `receiver_in_step` is true only where the receiver's config holds the auth block the listener should have, in the deploy repo as this engine last had it and in the file a Compose stack renders. A dry run answers null.
+- `credentials` names those in orgs the caller reads, so it can be shorter than `credential_count`.
 - On a deployment that renders the app config itself, `GET /ingest/listeners` sets `restart_required` on a listener whose change the receiver takes only at a restart. It clears once the receiver's telemetry reports a start after the change. With no telemetry it stays set.
 - A create that fails after closing a listener leaves it closed, and its error names the `open` call.
 - A listener is every org's, so an operator closes it before an org's admin adds a credential to it. Below system scope, an apply that lists an open listener answers `409 listener_open` and changes nothing.

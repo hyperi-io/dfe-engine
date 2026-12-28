@@ -47,6 +47,8 @@ class Tenancy:
         home: Your org's name, None while none is named.
         token_listeners: The listeners stored as needing a token.
         unreadable: The names of the orgs whose files do not load, none of which is in ``orgs``.
+        list_error: Why the closed list could not be read, so every listener is in
+            ``token_listeners``.
     """
 
     orgs: tuple[Org, ...] = ()
@@ -54,6 +56,7 @@ class Tenancy:
     home: str | None = None
     token_listeners: frozenset[IngestListener] = frozenset()
     unreadable: frozenset[str] = frozenset()
+    list_error: Exception | None = None
 
     @classmethod
     def read(cls, registry: OrgRegistry) -> Tenancy:
@@ -71,6 +74,7 @@ class Tenancy:
                 error=str(exc),
             )
             home = None
+        list_error = None
         try:
             closed = registry.token_listeners.get()
         except Exception as exc:  # whatever stops the read, no listener may open on it
@@ -79,6 +83,7 @@ class Tenancy:
                 error=str(exc),
             )
             closed = frozenset(BEARER_LISTENERS)
+            list_error = exc
         orgs, unreadable = registry.snapshot()
         return cls(
             orgs=tuple(orgs),
@@ -86,6 +91,7 @@ class Tenancy:
             credentials=tuple(registry.ingest_credentials.list()),
             home=home,
             token_listeners=closed,
+            list_error=list_error,
         )
 
     def without_org(self, name: str) -> Tenancy:

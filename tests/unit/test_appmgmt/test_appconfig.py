@@ -1295,17 +1295,17 @@ class TestWhatTakingTheChangeCosts:
         rendered = {r.service: r for r in appconfig.render(crud, settings)}
 
         assert _rendered(settings, LOADER)["hot_reload"] == {"enabled": False}
-        assert rendered[LOADER].restart_hint == f"restart required: make apply SERVICES={LOADER}"
+        assert rendered[LOADER].restart_hint == f"make apply SERVICES={LOADER}"
 
     @pytest.mark.parametrize(
         ("apply_command", "expected"),
         [
             # A checkout applies it through make.
-            ("", f"restart required: make apply SERVICES={VRL}-filebeat"),
+            ("", f"make apply SERVICES={VRL}-filebeat"),
             # A published install has no Makefile, so it names its own command.
             (
                 "docker compose -f oci://example/dfe:compose up -d --force-recreate {service}",
-                "restart required: docker compose -f oci://example/dfe:compose up -d "
+                "docker compose -f oci://example/dfe:compose up -d "
                 f"--force-recreate {VRL}-filebeat",
             ),
         ],

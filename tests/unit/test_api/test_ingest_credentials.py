@@ -15,6 +15,7 @@ credential goes, until an operator opens it.
 
 import errno
 import functools
+import json
 import math
 import os
 import tempfile
@@ -37,7 +38,7 @@ from dfe_engine.api.v1 import ingest_credentials as credentials_api
 from dfe_engine.api.v1 import orgs as orgs_api
 from dfe_engine.api.v1 import sources as sources_api
 from dfe_engine.appmgmt import appconfig
-from dfe_engine.gitcrud import GitCrud, default_registry
+from dfe_engine.gitcrud import ConcurrencyConflictError, GitCrud, default_registry
 from dfe_engine.gitops.repo import (
     GitopsRefusedError,
     GitopsRemoteError,
@@ -69,6 +70,7 @@ from dfe_engine.orgs.token_listeners import PLAIN_FILE as LISTENERS_FILE
 from dfe_engine.orgs.token_listeners import TokenListenerStore, UnreadableListenersError
 from dfe_engine.secrets import SecretNameHeldError
 from dfe_engine.settings import IngestSettings
+from dfe_engine.yaml_utils import yaml_load_string
 from tests.support.accounts import session_token
 from tests.support.deploy_remote import seeded_remote
 from tests.support.held_callers import caller_in_group, define_role
@@ -720,6 +722,43 @@ def _listeners(client, headers) -> dict[str, tuple[bool, int]]:
     }
 
 
+def _out_of_step(client, headers) -> list[str]:
+    """The listeners the list says the receiver's config does not match."""
+    resp = client.get(LISTENERS, headers=headers)
+    assert resp.status_code == 200, resp.text
+    return [item["name"] for item in resp.json()["items"] if not item["receiver_in_step"]]
+
+
+def _opened(doc: dict) -> None:
+    doc["config"]["server"]["auth"] = {"mode": "none"}
+
+
+def _other_source(doc: dict) -> None:
+    doc["config"]["server"]["auth"]["bearer"]["secret_source"] = "file:/elsewhere"
+
+
+def _no_source(doc: dict) -> None:
+    del doc["config"]["server"]["auth"]["bearer"]
+
+
+def _no_block(doc: dict) -> None:
+    del doc["config"]["server"]["auth"]
+
+
+def _overridden(doc: dict) -> None:
+    doc["configOverrides"] = {"server": {"auth": {"mode": "none"}}}
+
+
+def _render_open(config: Path) -> None:
+    doc = yaml_load_string(config.read_text(encoding="utf-8"))
+    doc["server"]["auth"] = {"mode": "none"}
+    config.write_text(json.dumps(doc), encoding="utf-8")
+
+
+def _render_broken(config: Path) -> None:
+    config.write_text("server: [\n", encoding="utf-8")
+
+
 def _mode(gc: GitCrud, section: str) -> str:
     return gc.get("helmvars", RECEIVER_OVERLAY)["config"][section]["auth"]["mode"]
 
@@ -772,6 +811,7 @@ REFUSALS = pytest.mark.parametrize(
 
 UNREADABLE = "fix governance/settings/ingest_listeners.yaml"
 UNREACHABLE = "deploy repo is unreachable"
+CANNOT_REACH = "can't reach the git server"
 NO_RETRY = "a retry will not fix it"
 NOT_DELETED = (
     "The org was not deleted, but its accounts, keys, providers and hunts were already changed."
@@ -983,10 +1023,11 @@ class TestAListenerStaysClosed:
 
         for resp in (deleted, created, opened):
             assert resp.status_code == 503, resp.text
-            assert UNREACHABLE in resp.json()["detail"]
             assert "Retry-After" in resp.headers
+        assert all(UNREACHABLE in resp.json()["detail"] for resp in (deleted, created))
+        assert CANNOT_REACH in opened.json()["detail"]
         assert all(item["token_required"] for item in listed)
-        assert all(UNREACHABLE in item["closed_reason"].lower() for item in listed)
+        assert all(CANNOT_REACH in item["closed_reason"] for item in listed)
         assert not (Path(app.state.settings.config_dir) / LISTENERS_FILE).exists()
         assert client.get(f"{BASE}/agents", headers=admin_headers).status_code == 200
 
@@ -1291,8 +1332,240 @@ class TestAListenerStaysClosed:
 
         assert resp.status_code == 409, resp.text
         assert resp.json()["code"] == "listener_in_use"
-        assert "agents" in resp.json()["detail"]
+        assert "is covered by ingest credential 'agents' of org 'acme'" in resp.json()["detail"]
         assert _listeners(client, admin_headers)["http"] == (True, 1)
+
+    def test_the_list_names_the_credentials_that_cover_each_listener(
+        self, client, admin_headers, orgs
+    ):
+        _create(client, admin_headers, listeners=["http", "otlp"])
+
+        listed = client.get(LISTENERS, headers=admin_headers).json()["items"]
+        covering = {item["name"]: item["credentials"] for item in listed}
+
+        held = {"org": "acme", "name": "agents", "listeners": ["http", "otlp"]}
+        expected = {name: [] for name in BEARER_LISTENERS} | {"http": [held], "otlp": [held]}
+        assert covering == expected
+
+    @pytest.mark.parametrize(
+        ("failure", "status", "said", "retry_after"),
+        [
+            (GitopsUnavailableError("forge down"), 503, "can't reach the git server", "1"),
+            (GitopsRefusedError("protected branch"), 503, "refused the engine's change", None),
+            (GitopsRemoteError("http resp 401"), 503, "can't use the git server", None),
+            (OSError("no space left"), 503, "couldn't write to its settings", None),
+            (
+                ConcurrencyConflictError("gov_settings", "ingest_listeners", {}, "abc"),
+                409,
+                "Someone else saved a change",
+                None,
+            ),
+        ],
+        ids=["forge-down", "push-refused", "credential-rejected", "disk", "conflict"],
+    )
+    def test_a_close_that_is_not_saved_says_why_in_plain_words(
+        self,
+        client,
+        app,
+        admin_headers,
+        orgs,
+        tmp_path,
+        monkeypatch,
+        failure,
+        status,
+        said,
+        retry_after,
+    ):
+        gc = _wire(app, tmp_path)
+        monkeypatch.setattr(gc, "put", _raising(failure))
+
+        resp = client.post(f"{LISTENERS}/http/close", headers=admin_headers)
+
+        assert resp.status_code == status, resp.text
+        assert said in resp.json()["detail"]
+        assert str(failure) not in resp.json()["detail"]
+        assert "deploy" not in resp.json()["detail"]
+        assert resp.headers.get("Retry-After") == retry_after
+
+    @pytest.mark.parametrize(
+        ("change", "before", "mode"), [("close", "open", "bearer"), ("open", "close", "none")]
+    )
+    def test_a_write_the_receiver_missed_is_listed_until_it_is_sent_again(
+        self, client, app, admin_headers, orgs, tmp_path, monkeypatch, change, before, mode
+    ):
+        gc = _wire(app, tmp_path)
+        client.post(f"{LISTENERS}/http/{before}", headers=admin_headers)
+        assert _out_of_step(client, admin_headers) == []
+
+        with monkeypatch.context() as patched:
+            patched.setattr(sources_api.derived, "plan", _raising(RuntimeError("repo locked")))
+            first = client.post(f"{LISTENERS}/http/{change}", headers=admin_headers).json()
+
+        assert first["apps_sync_error"]
+        assert first["receiver_in_step"] is False
+        assert _out_of_step(client, admin_headers) == ["http"]
+
+        again = client.post(f"{LISTENERS}/http/{change}", headers=admin_headers).json()
+
+        assert again["apps_sync_error"] is None
+        assert again["receiver_in_step"] is True
+        assert _mode(gc, "server") == mode
+        assert _out_of_step(client, admin_headers) == []
+
+    @pytest.mark.parametrize(
+        ("target", "command"),
+        [("docker", "make apply SERVICES=dfe-receiver"), ("kubernetes", None)],
+    )
+    def test_the_list_and_a_write_name_the_command_that_restarts_the_receiver(
+        self, client, app, admin_headers, orgs, target, command
+    ):
+        app.state.settings.deployment.target = target
+
+        listed = client.get(LISTENERS, headers=admin_headers).json()["items"]
+        url = f"{LISTENERS}/http/close"
+        previewed = client.post(f"{url}?dry_run=true", headers=admin_headers).json()
+        written = client.post(url, headers=admin_headers).json()
+
+        assert previewed["receiver_in_step"] is None
+        assert {item["restart_command"] for item in listed} == {command}
+        assert previewed["restart_command"] == command
+        assert written["restart_command"] == command
+
+    def test_a_receiver_config_that_cannot_be_read_is_not_said_to_agree(
+        self, client, app, admin_headers, orgs, tmp_path, monkeypatch
+    ):
+        _wire(app, tmp_path)
+        monkeypatch.setattr(ingest_api.instances, "read_overlay", _raising(OSError("gone")))
+
+        assert _out_of_step(client, admin_headers) == list(BEARER_LISTENERS)
+
+    @pytest.mark.parametrize("edit", [_opened, _other_source, _no_source, _no_block, _overridden])
+    def test_a_closed_listener_agrees_only_with_its_own_auth_block(
+        self, client, app, admin_headers, orgs, tmp_path, edit
+    ):
+        gc = _wire(app, tmp_path)
+        _close(client, admin_headers, "http")
+        assert _out_of_step(client, admin_headers) == []
+
+        doc = gc.get("helmvars", RECEIVER_OVERLAY)
+        edit(doc)
+        gc.put("helmvars", RECEIVER_OVERLAY, doc, "test", message="test: hand edit")
+
+        assert _out_of_step(client, admin_headers) == ["http"]
+
+    def test_with_no_receiver_overlay_nothing_is_said_to_agree(
+        self, client, app, admin_headers, orgs, tmp_path
+    ):
+        gc = _wire(app, tmp_path)
+        gc.delete("helmvars", RECEIVER_OVERLAY, "test")
+
+        assert _out_of_step(client, admin_headers) == list(BEARER_LISTENERS)
+
+    @pytest.mark.parametrize(
+        ("edit", "missed"),
+        [
+            (_render_open, ["http"]),
+            (_render_broken, list(BEARER_LISTENERS)),
+            (Path.unlink, list(BEARER_LISTENERS)),
+        ],
+        ids=["stale", "unloadable", "missing"],
+    )
+    def test_on_compose_the_rendered_file_has_to_agree_too(
+        self, client, app, admin_headers, orgs, tmp_path, otel, edit, missed
+    ):
+        _compose(app, tmp_path)
+        _close(client, admin_headers, "http")
+        assert _out_of_step(client, admin_headers) == []
+
+        edit(tmp_path / "app-config" / "dfe-receiver" / "config.yaml")
+
+        assert _out_of_step(client, admin_headers) == missed
+
+    def test_on_compose_with_nowhere_to_render_nothing_is_said_to_agree(
+        self, client, app, admin_headers, orgs, tmp_path, otel
+    ):
+        _compose(app, tmp_path)
+        _close(client, admin_headers, "http")
+        app.state.settings.deployment.app_config_dir = ""
+
+        assert _out_of_step(client, admin_headers) == list(BEARER_LISTENERS)
+
+    def test_an_unreadable_list_is_not_said_to_agree(
+        self, client, app, admin_headers, orgs, tmp_path
+    ):
+        _wire(app, tmp_path)
+        _close(client, admin_headers, "http")
+        _damage(app, tmp_path, "deploy-repo", b"token_required: http\n")
+
+        assert _out_of_step(client, admin_headers) == list(BEARER_LISTENERS)
+
+    def test_with_no_deploy_repo_nothing_is_said_to_agree(self, client, admin_headers, orgs):
+        _create(client, admin_headers, listeners=["http"])
+
+        assert _out_of_step(client, admin_headers) == list(BEARER_LISTENERS)
+
+    def test_a_scoped_caller_is_told_only_its_own_orgs_credential_names(
+        self, client, app, api_settings, admin_headers, orgs
+    ):
+        _create(client, admin_headers, listeners=["http"])
+        theirs = client.put(
+            "/api/v1/orgs/beta/ingest-credentials/beta-agents",
+            json={"listeners": ["http"]},
+            headers={**admin_headers, **CREATE},
+        )
+        assert theirs.status_code == 201, theirs.text
+        define_role(app, "acme_ingest", ["org:read", "org:ingest_credentials:write"], scoped=True)
+        tenant = caller_in_group(
+            app, api_settings, "tenant", roles=["acme_ingest"], org_ids=["acme"]
+        )
+        url = f"{LISTENERS}/http"
+
+        listed = tenant.get(LISTENERS)
+        previewed = tenant.post(f"{url}/close?dry_run=true")
+        refused = tenant.post(f"{url}/open")
+        written = tenant.post(f"{url}/close")
+
+        http = next(i for i in listed.json()["items"] if i["name"] == "http")
+        for answer in (http, previewed.json(), written.json()):
+            assert answer["credential_count"] == 2
+            assert [held["name"] for held in answer["credentials"]] == ["agents"]
+        assert refused.status_code == 409, refused.text
+        assert "'agents' of org 'acme', 1 of orgs you can't read" in refused.text
+        for resp in (listed, previewed, refused, written):
+            assert "beta" not in resp.text
+
+    @pytest.mark.parametrize(
+        "damage",
+        [
+            b"token_required: [sk-in-the-list]\n",
+            b"sk-in-the-list\n",
+            b"token_required: {sk-in-the-list\n",
+        ],
+        ids=["not-a-listener", "not-a-mapping", "not-yaml"],
+    )
+    @pytest.mark.parametrize("query", ["", "?dry_run=true"])
+    def test_a_refused_write_shows_nothing_of_the_damaged_list(
+        self, client, app, admin_headers, orgs, tmp_path, damage, query
+    ):
+        _damage(app, tmp_path, "config-dir", damage)
+
+        resp = client.post(f"{LISTENERS}/http/close{query}", headers=admin_headers)
+
+        assert resp.status_code == 409, resp.text
+        assert "ingest_listeners.yaml: it" in resp.json()["detail"]
+        assert "sk-in-the-list" not in resp.text
+
+    def test_a_credential_file_that_cannot_be_read_is_not_a_failed_write(
+        self, client, app, admin_headers, orgs, monkeypatch
+    ):
+        credentials = app.state.org_registry.ingest_credentials
+        monkeypatch.setattr(credentials, "list", _raising(OSError("/srv/held")))
+
+        resp = client.post(f"{LISTENERS}/http/close", headers=admin_headers)
+
+        assert resp.status_code == 503, resp.text
+        assert "couldn't read its organisations" in resp.json()["detail"]
+        assert "/srv/held" not in resp.text
 
     def test_disabling_the_org_keeps_it_closed_and_lets_it_be_opened(
         self, client, app, admin_headers, orgs, tmp_path
@@ -1522,6 +1795,18 @@ class TestAChangeWaitingOnARestart:
         _create(client, admin_headers, listeners=["otlp"])
 
         assert list(_restarts(client, admin_headers)) == ["otlp"]
+
+    def test_a_command_stored_with_its_old_prefix_is_given_bare(
+        self, client, app, admin_headers, orgs, tmp_path, otel
+    ):
+        _compose(app, tmp_path)
+        (tmp_path / "app-config" / ".listener-restarts.yaml").write_text(
+            "http:\n  since: 1.0\n  telemetry_name: dfe-receiver\n"
+            "  command: 'restart required: make apply SERVICES=dfe-receiver'\n",
+            encoding="utf-8",
+        )
+
+        assert _restarts(client, admin_headers) == {"http": ["make apply SERVICES=dfe-receiver"]}
 
     def test_a_chart_deployment_reports_none(
         self, client, app, admin_headers, orgs, tmp_path, otel

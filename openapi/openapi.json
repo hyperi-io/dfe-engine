@@ -47010,6 +47010,14 @@
             "title": "Credential Count",
             "description": "Accepted ingest credentials that list it, the engine's own not counted"
           },
+          "credentials": {
+            "items": {
+              "$ref": "#/components/schemas/ListenerCredential"
+            },
+            "type": "array",
+            "title": "Credentials",
+            "description": "Those in orgs the caller reads, so it can be shorter than credential_count"
+          },
           "closed_reason": {
             "anyOf": [
               {
@@ -47021,6 +47029,30 @@
             ],
             "title": "Closed Reason",
             "description": "Why every listener reads as closed, when the closed list cannot be read"
+          },
+          "receiver_in_step": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Receiver In Step",
+            "description": "True only where the receiver's config holds the auth block, mode and secret source, that token_required calls for: in the deploy repo as this engine last had it, and on Compose in the rendered file too. False otherwise, and where that cannot be compared. Sending the same change again writes it. Null on a dry run"
+          },
+          "restart_command": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Restart Command",
+            "description": "The command an operator runs to restart the receiver here. None where the platform restarts it itself"
           },
           "restart_required": {
             "items": {
@@ -47064,6 +47096,14 @@
             "title": "Credential Count",
             "description": "Accepted ingest credentials that list it, the engine's own not counted"
           },
+          "credentials": {
+            "items": {
+              "$ref": "#/components/schemas/ListenerCredential"
+            },
+            "type": "array",
+            "title": "Credentials",
+            "description": "Those in orgs the caller reads, so it can be shorter than credential_count"
+          },
           "closed_reason": {
             "anyOf": [
               {
@@ -47075,6 +47115,30 @@
             ],
             "title": "Closed Reason",
             "description": "Why every listener reads as closed, when the closed list cannot be read"
+          },
+          "receiver_in_step": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Receiver In Step",
+            "description": "True only where the receiver's config holds the auth block, mode and secret source, that token_required calls for: in the deploy repo as this engine last had it, and on Compose in the rendered file too. False otherwise, and where that cannot be compared. Sending the same change again writes it. Null on a dry run"
+          },
+          "restart_command": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Restart Command",
+            "description": "The command an operator runs to restart the receiver here. None where the platform restarts it itself"
           },
           "restart_required": {
             "items": {
@@ -47889,6 +47953,43 @@
         ],
         "title": "LinkedIdentityResponse",
         "description": "An IdP sign-in linked to an account, which reaches it without a password."
+      },
+      "ListenerCredential": {
+        "properties": {
+          "org": {
+            "type": "string",
+            "title": "Org",
+            "description": "The org that owns it"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "description": "The credential id"
+          },
+          "listeners": {
+            "items": {
+              "type": "string",
+              "enum": [
+                "http",
+                "grpc",
+                "otlp",
+                "splunk_hec",
+                "prometheus_rw"
+              ]
+            },
+            "type": "array",
+            "title": "Listeners",
+            "description": "Every listener it covers"
+          }
+        },
+        "type": "object",
+        "required": [
+          "org",
+          "name",
+          "listeners"
+        ],
+        "title": "ListenerCredential",
+        "description": "An accepted ingest credential that covers a listener."
       },
       "LogEntryModel": {
         "properties": {

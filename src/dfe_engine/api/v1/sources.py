@@ -73,8 +73,7 @@ from dfe_engine.api.deps import (
     get_field_map_registry_optional,
     get_interactive_clickhouse_client,
     get_source_registry_optional,
-    held_orgs,
-    reads_every_org,
+    held_org_names,
     refuse_unknown_orgs,
     request_tenancy,
     require_action,
@@ -1380,13 +1379,9 @@ def list_sources(
 def held_source_orgs(request: Request, user: AuthContext) -> set[str] | None:
     """The org names ``user`` may read fetcher sources of, or None when it may read every org.
 
-    A caller that reads every org with ``source:read`` (:func:`reads_every_org`) is
-    not held. Any other caller is held to its :func:`~dfe_engine.api.deps.held_orgs`.
+    See :func:`~dfe_engine.api.deps.held_org_names`.
     """
-    action = scopes_dict["source_read"]
-    if not request.app.state.settings.auth.enabled or reads_every_org(request, user, action):
-        return None
-    return {org.name for org in held_orgs(request, user, action)}
+    return held_org_names(request, user, scopes_dict["source_read"])
 
 
 def source_is_readable(fetcher_orgs: Collection[str], held: set[str] | None) -> bool:

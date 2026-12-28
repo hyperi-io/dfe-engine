@@ -53,7 +53,7 @@ import shutil
 import stat
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -123,8 +123,8 @@ per-source container this render has only just declared, which a plain
 chains.
 """
 
-RESTART_HINT = "restart required: {command}"
-"""What an operator runs to apply a write the running app cannot take in place."""
+RESTART_HINT = "{command}"
+"""The command alone: what an operator runs to apply a write the app cannot take in place."""
 
 RECREATE_HINT = "recreate required: {command}"
 """Compose reads env_file at up time, so a restart keeps the old environment."""
@@ -241,6 +241,7 @@ class RenderedApp:
 
 # Kept beside the rendered apps: the listener changes the receiver takes only at a restart.
 _LISTENER_RESTARTS_FILE = ".listener-restarts.yaml"
+_STORED_PREFIXES = ("restart required: ", "recreate required: ")
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,10 +265,19 @@ def listener_restarts(settings: Any) -> dict[IngestListener, ListenerRestart]:
     path = _out_root(settings) / _LISTENER_RESTARTS_FILE
     try:
         held = yaml_load(path) if path.is_file() else None
-        return {name: ListenerRestart(**entry) for name, entry in (held or {}).items()}
+        restarts = {name: ListenerRestart(**entry) for name, entry in (held or {}).items()}
+        return {name: _bare_command(restart) for name, restart in restarts.items()}
     except (OSError, YAMLError, TypeError, AttributeError) as exc:
         logger.warning("listener restarts not read", path=str(path), error=str(exc))
         return {}
+
+
+def _bare_command(restart: ListenerRestart) -> ListenerRestart:
+    """*restart* with any prefix an earlier engine stored before its command taken off."""
+    command = restart.command
+    for prefix in _STORED_PREFIXES:
+        command = command.removeprefix(prefix)
+    return replace(restart, command=command)
 
 
 def drop_listener_restarts(settings: Any, listeners: Iterable[IngestListener]) -> None:
@@ -373,6 +383,39 @@ def _config_block(doc: dict) -> dict[str, Any]:
     """The overlay's ``config:`` block, which is what the app reads."""
     block = doc.get(CONFIG_ROOT)
     return dict(block) if isinstance(block, dict) else {}
+
+
+def delivered_configs(
+    gc: GitCrud, settings: Any, instance: instances.AppInstance
+) -> list[dict[str, Any]]:
+    """Each copy of *instance*'s config the engine holds, shaped as an overlay.
+
+    The overlay in the deploy repo, ``configOverrides`` merged over it as the chart
+    merges them, and on Compose the file the engine renders. Empty on a Compose stack
+    with no ``app_config_dir``, where nothing delivers an overlay.
+
+    Raises:
+        ResourceNotFoundError: The instance has no overlay.
+        OSError: A file cannot be read.
+        YAMLError: A file cannot be loaded.
+    """
+    doc = instances.read_overlay(gc, instance)
+    config = deep_merge(_config_block(doc), doc.get("configOverrides") or {})
+    held = [{CONFIG_ROOT: config}]
+    if DeployTarget(settings.deployment.target) is not DeployTarget.DOCKER:
+        return held
+    if not enabled(settings):
+        return []
+    app = instances.descriptor(instance.service)
+    target = _out_root(settings) / _leaf(app, instance) / app.config_file
+    return [*held, {CONFIG_ROOT: yaml_load_string(target.read_text(encoding="utf-8"))}]
+
+
+def _leaf(app: AppDescriptor, instance: instances.AppInstance | None) -> str:
+    """Where under the render root *instance*'s config goes."""
+    if app.multiplicity is Multiplicity.PER_CONFIG and instance is not None:
+        return f"{app.service}/{instance.instance}"
+    return app.service
 
 
 def custom_env(doc: dict) -> dict[str, Any]:
@@ -979,7 +1022,7 @@ def _render_one(
     # A per-config app's container reads its OWN instance directory, so two
     # sources of one connector never share a config file.
     per_instance = app.multiplicity is Multiplicity.PER_CONFIG and instance is not None
-    leaf = f"{app.service}/{instance.instance}" if per_instance else app.service
+    leaf = _leaf(app, instance)
 
     config = deep_merge(_base_config(settings, app.service), _config_block(doc))
     reloads = _enable_reload(app, config)
@@ -1026,9 +1069,8 @@ def _render_one(
     )
     if restart and previous is not None and app.routing_compiler == "receiver":
         name = reporting_name(instance, settings) if instance is not None else app.service
-        pending = ListenerRestart(
-            since=time.time(), command=result.restart_hint, telemetry_name=name
-        )
+        command = result.apply_command.format(service=result.container)
+        pending = ListenerRestart(since=time.time(), command=command, telemetry_name=name)
         _record_listener_restarts(settings, previous, rendered, pending)
     return result
 
