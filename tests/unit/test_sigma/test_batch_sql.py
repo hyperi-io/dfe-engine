@@ -7,6 +7,7 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """Batches of made-up rules against the plain form of each, on a real ClickHouse."""
 
+import itertools
 import json
 import re
 import subprocess
@@ -18,6 +19,7 @@ from sigma.types import SpecialChars
 from dfe_engine.clickhouse.quoting import quote_literal
 from dfe_engine.sigma.batch_sql import write_batches
 from dfe_engine.sigma.condition import AllOf, AnyOf, Not, Number, Place, Regex, SameAs, Text
+from dfe_engine.sigma.pattern_cache import quote_meta, slot
 from dfe_engine.sigma.plain_sql import Column, write_condition
 from tests.support.clickhouse_local import clickhouse_local
 
@@ -180,6 +182,131 @@ def test_rules_too_many_for_one_query_split_on_whether_they_name_a_program():
     assert set(where) == {tuple(named), tuple(loose)}
     assert where[tuple(loose)] == []
     assert where[tuple(named)] != []
+
+
+_MISSES = (
+    "SELECT sumIf(value, event = 'RegexpWithMultipleNeedlesGlobalCacheMiss') FROM system.events"
+)
+
+
+def _compiled(query: str) -> int:
+    """Return how many pattern sets the server compiled while it ran *query* a block at a time."""
+    # The hash reads every column, so none of the query's scans is pruned away.
+    *_, [misses] = _run(
+        f"SELECT sum(cityHash64(*)) FROM ({query})"
+        f" SETTINGS max_block_size = 100, max_threads = 1;\n{_MISSES}"
+    )
+    return int(misses)
+
+
+def _skip_an_older_hash() -> None:
+    """Skip where the server hashes a pattern set in another way than the writer works out."""
+    [[version]] = _run("SELECT version()")
+    if tuple(map(int, version.split(".")[:2])) < (26, 3):
+        pytest.skip(f"ClickHouse {version} hashes a pattern set with an older boost")
+
+
+_PATTERN_SETS = {
+    "every_tail_length": [("abcdefgh" * 3)[:n] for n in range(1, 25)],
+    "one_long_pattern": [r"(?-s)^c:\\windows\\system32\\[a-z]{1,40}\.exe$"],
+    "folded_and_written": [r"(?i)^c:\\users\\", r"(?i)powershell[\s\S]*-enc", r"(?-s)abc$"],
+    "outside_ascii": ["kapal\u0131\\.exe", "\u00e9-\u00df-\U0001f600", "\u01c5\u03c2"],
+    "quoted": [quote_meta("c:\\temp\\a+b(1).exe"), quote_meta("-enc {x}[0]:?*|^$.")],
+    "salted": ["(?:)(?:)(?i)mimikatz", "(?:)^cmd"],
+}
+
+
+def test_the_server_caches_a_pattern_set_in_the_slot_worked_out_for_it():
+    """A second set predicted to share a set's slot pushes it out, so it is compiled thrice."""
+    _skip_an_older_hash()
+    statements = []
+    for n, patterns in enumerate(_PATTERN_SETS.values()):
+        wanted = slot(patterns)
+        other = next(text for k in itertools.count() if slot([text := f"p{n}_{k}"]) == wanted)
+        for found in (patterns, [other], patterns):
+            statements.append(
+                "SELECT multiMatchAllIndices(toString(number),"
+                f" [{', '.join(map(quote_literal, found))}]) FROM numbers(1)"
+            )
+        statements.append(_MISSES)
+    totals = [int(total) for [total] in _run(";\n".join(statements))[3::4]]
+    compiled = [after - before for before, after in itertools.pairwise([0, *totals])]
+    assert dict(zip(_PATTERN_SETS, compiled, strict=True)) == dict.fromkeys(_PATTERN_SETS, 3)
+
+
+def test_regexp_quote_meta_quotes_as_the_server_does():
+    text = "".join(map(chr, range(1, 128))) + "é\u01c5"
+    [[quoted]] = _run(f"SELECT regexpQuoteMeta({quote_literal(text)})")
+    assert quote_meta(text) == quoted
+
+
+def test_two_scans_of_a_query_never_share_a_cache_slot():
+    """Two that do are compiled again on every block, which took one 558 rule query 15 times longer."""
+    _skip_an_older_hash()
+    wanted = slot(["yyy"])
+    clashing = next(text for n in range(10_000) if slot([text := f"zz{n}"]) == wanted)
+    events = (
+        "(SELECT toString(number) AS a, toString(number) AS b, number AS id FROM numbers(10000))"
+    )
+    unsalted = (
+        f"SELECT multiMatchAllIndices(a, ['{clashing}']), multiMatchAllIndices(b, ['yyy'])"
+        f" FROM {events}"
+    )
+    assert _compiled(unsalted) > 100
+    rules = {"a": Text("a", (ANY, clashing, ANY)), "b": Text("b", (ANY, "yyy", ANY))}
+    [batch] = write_batches(rules, COLUMNS, events=events, keep=("id",), most_bytes=2**16).queries
+    assert _compiled(batch.sql) == 2
+
+
+@pytest.mark.parametrize(
+    ("rule", "value", "salted"),
+    [
+        (lambda n: Regex("a", f"(?-s)^x{n}$"), "x{n}", "['(?:)(?-s)^"),
+        (lambda n: Text("a", (ANY, f"q{n}", ONE, ANY)), "q{n}z", "['(?:)(?i)"),
+    ],
+    ids=["an_anchored_regex", "a_folded_text"],
+)
+def test_a_salted_late_scan_finds_what_it_found(rule, value, salted):
+    _skip_an_older_hash()
+    events = "(SELECT toString(number) AS a, number AS id FROM numbers(10000))"
+
+    def written(n: int):
+        rules = {"r": rule(n)}
+        [batch] = write_batches(
+            rules, COLUMNS, events=events, keep=("id",), most_bytes=2**16
+        ).queries
+        return rules, batch, n
+
+    rules, batch, n = next(found for found in map(written, range(20_000)) if salted in found[1].sql)
+    word = value.format(n=n)
+    values = [word, word.upper(), f"{word}\n", f"a{word}", f"{word}a", "none", ""]
+    rows = [f"({at}, {quote_literal(found)}, '', '', [])" for at, found in enumerate(values)]
+    *wrong, [fired, hits] = _differences([rules], rows)
+    assert (wrong, fired) == ([], 1)
+    assert hits >= 1
+    assert _compiled(batch.sql) == batch.sql.count("multiMatchAllIndices(")
+
+
+@pytest.mark.parametrize("parts", [(ANY, "abc", ANY), (ANY, "q", ONE, ANY)], ids=["plain", "late"])
+def test_scans_of_the_same_patterns_share_a_cache_slot(parts):
+    events = (
+        "(SELECT toString(number) AS a, toString(number) AS b, number AS id FROM numbers(10000))"
+    )
+    rules = {name: Text(name, parts) for name in ("a", "b")}
+    [batch] = write_batches(rules, COLUMNS, events=events, keep=("id",), most_bytes=2**16).queries
+    assert batch.sql.count("multiMatchAllIndices(") == 2
+    assert "(?:)" not in batch.sql
+    assert _compiled(batch.sql) == 1
+
+
+def test_a_query_with_more_scans_than_cache_slots_is_still_written():
+    names = [f"f{n}" for n in range(600)]
+    rules = {name: Text(name, (ANY, f"text of {name}", ANY)) for name in names}
+    columns: dict[str | None, Column] = {name: Column(name) for name in names}
+    [batch] = write_batches(rules, columns, events="events", keep=("id",), most_bytes=2**22).queries
+    assert batch.rules == tuple(rules)
+    assert batch.sql.count("multiMatchAllIndices(") == 600
+    assert max(map(len, re.findall(r"(?:\(\?:\))+", batch.sql))) <= 63 * len("(?:)")
 
 
 @pytest.mark.parametrize(

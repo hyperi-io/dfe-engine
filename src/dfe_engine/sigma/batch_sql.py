@@ -27,8 +27,8 @@ Rules with a regular expression go last, because one slows the scan it is in.
 
 Vectorscan is quick while every pattern is plain text of a few characters. One regular
 expression, anchor or single character beside them slows the whole scan, so those are the
-late patterns. ClickHouse keeps 500 compiled scans a server, each in the one slot its
-patterns hash to, and two in use that share a slot are compiled again on every block.
+late patterns. A query's scans are each written to a cache slot of their own, which
+:mod:`dfe_engine.sigma.pattern_cache` describes.
 """
 
 import itertools
@@ -56,6 +56,7 @@ from dfe_engine.sigma.condition import (
     Test,
     Text,
 )
+from dfe_engine.sigma.pattern_cache import Slots, quote_meta
 from dfe_engine.sigma.plain_sql import (
     Column,
     Columns,
@@ -525,6 +526,10 @@ def _texts(texts: Iterable[str]) -> str:
     return f"[{','.join(map(quote_literal, texts))}]::Array(String)"
 
 
+def _quoted(texts: Iterable[str]) -> str:
+    return f"arrayMap(t -> regexpQuoteMeta(t), {_texts(texts)})"
+
+
 def _array(rows: Iterable[Iterable[int]]) -> str:
     """Return lists of numbers as a typed literal, so an empty list has a type."""
     return f"[{','.join(f'[{",".join(map(str, row))}]' for row in rows)}]::Array(Array(UInt16))"
@@ -541,6 +546,7 @@ class _Query:
         self._tests: dict[_Key, int] = {}
         self._groups: dict[tuple[int, ...], int] = {}
         self._terms: dict[tuple[int, ...], int] = {}
+        self._slots = Slots()
 
         used = dict.fromkeys(
             key
@@ -645,8 +651,7 @@ class _Query:
         """
         lists = []
         for number, ((subject, ascii_only), keys) in enumerate(self._plains.items()):
-            texts = f"arrayMap(t -> regexpQuoteMeta(t), {_texts(key.text for key in keys)})"
-            found = f"multiMatchAllIndices({_small(subject)}, {texts})"
+            found = f"multiMatchAllIndices({_small(subject)}, {self._plain_patterns(keys)})"
             if any(key.place != "anywhere" for key in keys):
                 found = _placed(found, f"__s{number}", _small(subject), keys)
             if not ascii_only:
@@ -667,10 +672,7 @@ class _Query:
         """Return ``hits`` with the late patterns an event holds."""
         lists = ["hits"]
         for (subject, gated), keys in self._late.items():
-            folded = _texts(key.pattern for key in keys if key.folded)
-            written = _texts(key.pattern for key in keys if not key.folded)
-            patterns = f"arrayConcat(arrayMap(p -> concat('(?i)', p), {folded}), {written})"
-            found = f"multiMatchAllIndices({subject}, {patterns})"
+            found = f"multiMatchAllIndices({subject}, {self._late_patterns(keys)})"
             if ends := [number for number, key in enumerate(keys, 1) if key.ends]:
                 others = f"arrayFilter(i -> i < {ends[0]} OR i > {ends[-1]}, {found})"
                 found = f"if(endsWith({subject}, '\\n'), {others}, {found})"
@@ -679,6 +681,27 @@ class _Query:
                 found = f"if(arrayExists(x -> x IN ({gate}), hits), {found}, [])"
             lists.append(self._numbers(keys[0], found))
         return f"arrayConcat({', '.join(lists)})"
+
+    def _plain_patterns(self, keys: Sequence[_Plain]) -> str:
+        """Return the SQL of the patterns that find plain texts, in a cache slot of their own."""
+        texts = [key.text for key in keys]
+        if salt := self._slots.salt([quote_meta(text) for text in texts]):
+            last = f"concat({quote_literal(salt)}, regexpQuoteMeta({quote_literal(texts[-1])}))"
+            return f"arrayPushBack({_quoted(texts[:-1])}, {last})"
+        return _quoted(texts)
+
+    def _late_patterns(self, keys: Sequence[_Scan]) -> str:
+        """Return the SQL of one late scan's patterns, the folded first, in a slot of their own."""
+        folded = [key.pattern for key in keys if key.folded]
+        written = [key.pattern for key in keys if not key.folded]
+        read = [*(f"(?i){pattern}" for pattern in folded), *written]
+        if salt := self._slots.salt(read):
+            # The salted pattern is written whole, the last as the server reads them.
+            if not written:
+                folded.pop()
+            written[-1:] = [salt + read[-1]]
+        patterns = f"arrayMap(p -> concat('(?i)', p), {_texts(folded)})"
+        return f"arrayConcat({patterns}, {_texts(written)})"
 
     def _numbers(self, first: _Key, found: str) -> str:
         """Return the places a scan *found* as test numbers, *first* being at place 1."""
