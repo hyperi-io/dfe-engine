@@ -121,7 +121,7 @@ _.add_verify_key_pem, _.candidate_fields
 _.FORK_ACCEPTS
 _.get_version, _.list_adapters
 _.load_plan, _.protocol_paths, _.query_names, _.read_payload, _.save_plan
-_.write_batches
+_.slot, _.write_batches
 
 # Registry entries the schema vocabulary route reads through pydantic from_attributes.
 _.retired_names, _.retired_attributes, _.ch_overrides
