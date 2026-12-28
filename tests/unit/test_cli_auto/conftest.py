@@ -33,6 +33,12 @@ from tests.support.accounts import admin_on_its_own_password, session_token
 ADMIN_PASSWORD = "test-admin-pw"
 
 
+@pytest.fixture(autouse=True)
+def _keep_the_sessions_logger(monkeypatch):
+    """``main()`` in-process would leave its own logger, which masks emails, to every later test."""
+    monkeypatch.setattr("dfe_engine.cli.auto.main.setup", lambda **_: None)
+
+
 @pytest.fixture
 def api_settings(tmp_path: Path) -> DFESettings:
     for name in ("sources", "services", "rules", "hunts", "auth"):

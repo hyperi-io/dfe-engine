@@ -23,7 +23,7 @@ from scalo.logger import logger
 from dfe_engine.gitcrud.engine import ResourceExistsError
 from dfe_engine.hunts.customers import customer_tenant_ids, with_org_tenant_ids
 from dfe_engine.hunts.rule_names import rule_entries
-from dfe_engine.yaml_utils import contained_yaml_file, yaml_dump
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS, contained_yaml_file, yaml_dump
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
@@ -484,6 +484,31 @@ class HuntConfigRegistry:
             for hunt in deploy.pending(holds=names_one)
             for entry in rule_entries(hunt.doc.get("rules"))
         }
+
+    def hunts_without_destination(self, destination_name: str) -> dict[str, dict[str, Any]]:
+        """Each hunt naming ``destination_name``, as it reads with the name taken out.
+
+        A hunt file that does not load is logged and left as it is.
+        """
+        changed: dict[str, dict[str, Any]] = {}
+        for hunt_name in self._names():
+            try:
+                config = self._get_raw(hunt_name)
+                if config is None:
+                    continue
+                named = alert_destination_names_from_config(config)
+            except STORED_YAML_ERRORS as exc:
+                logger.warning(
+                    f"Hunt '{hunt_name}' does not load ({type(exc).__name__}), "
+                    "so its alert destinations were not read"
+                )
+                continue
+            if destination_name not in named:
+                continue
+            alerts = dict(config["alerts"])
+            alerts["destinations"] = [n for n in alerts["destinations"] if n != destination_name]
+            changed[hunt_name] = {**config, "alerts": alerts}
+        return changed
 
     def hunt_names_referencing_destination(self, destination_name: str) -> list[str]:
         """Hunt configs whose ``alerts.destinations`` includes ``destination_name``."""

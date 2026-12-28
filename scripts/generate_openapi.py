@@ -16,6 +16,7 @@ from pathlib import Path
 
 import route_map
 from fastapi import FastAPI
+from scalo.logger import setup
 
 from dfe_engine.api.app import create_app
 from dfe_engine.api.e2e_docs import build_e2e_spec
@@ -93,6 +94,7 @@ def product_spec(app: FastAPI | None = None) -> dict:
 
 def main() -> None:
     """Write both specs and the route map."""
+    setup(otel_tracing=False)
     app = product_app()
     spec = product_spec(app)
     version = spec["info"]["version"]

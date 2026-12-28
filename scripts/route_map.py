@@ -47,6 +47,7 @@ from typing import Any
 
 from fastapi.routing import APIRoute, iter_route_contexts
 from scalo.api import OperationName
+from scalo.logger import setup
 
 from dfe_engine.api.conventions import HIERARCHY
 
@@ -727,6 +728,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    setup(otel_tracing=False)
     app, spec = _product()
     unlisted = unlisted_operations(app, spec)
     if args.refresh_consumers:

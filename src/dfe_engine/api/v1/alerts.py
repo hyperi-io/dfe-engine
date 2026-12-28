@@ -22,7 +22,7 @@ DELETE /api/v1/alerts/destinations/{name}     -> Delete destination
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, Field
 from scalo.api import (
     ListQuery,
@@ -38,13 +38,15 @@ from dfe_engine.api.conventions import apply_search
 from dfe_engine.api.deps import (
     AlertDestRegistry,
     CurrentUser,
+    held_orgs,
+    reads_every_org,
     require_action,
     require_platform_action,
 )
-from dfe_engine.api.review import apply_review_headers
+from dfe_engine.api.review import apply_review_headers, review_audit_detail
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.appmgmt import contract
-from dfe_engine.auth.audit import audit_resource_change
+from dfe_engine.auth.audit import audit_permission_denied, audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.hunts.alert import DESTINATION_NAME_RULE, is_destination_name
 from dfe_engine.hunts.alert import AlertDestination as RegistryAlertDestination
@@ -52,8 +54,10 @@ from dfe_engine.hunts.alert_hunt_link import (
     add_destination_to_hunt,
     require_hunt,
 )
+from dfe_engine.hunts.customers import hunt_customers
 from dfe_engine.hunts.hunt_config_registry import HuntConfigNotFoundError
 from dfe_engine.outbound_url import confine_apprise_url
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS
 
 # Writes take the engine's write turn: each one syncs the whole mirror Secret, and a
 # hunt write or delete changes destinations too, so two in flight could land an older view.
@@ -182,6 +186,7 @@ def create_destination(
     user: CurrentUser,
     registry: AlertDestRegistry,
     hunt_registry: OptionalHuntConfigReg,
+    request: Request,
     response: Response,
 ):
     """Create an alert destination.
@@ -189,7 +194,8 @@ def create_destination(
     Linking it to a hunt writes the hunt YAML, so in production+team that link is
     routed to a review branch and ``X-DFE-Review-Required`` says so. A URL whose scheme
     Apprise has no service for is 422 ``unsupported_url_scheme``, and one naming a
-    loopback, link-local or cloud metadata host is 422 ``host_blocked``.
+    loopback, link-local or cloud metadata host is 422 ``host_blocked``. A caller held
+    to some orgs is 403 ``org_not_granted`` where a hunt using it reads another.
     """
     if not is_destination_name(body.name):
         raise ProblemError(
@@ -206,6 +212,9 @@ def create_destination(
     confine_apprise_url(body.url, "url")
     if body.hunt_name is not None:
         _ensure_hunt_for_link(hunt_registry, body.hunt_name)
+    _refuse_other_orgs_hunts(
+        request, user, scopes_dict["alert_write"], hunt_registry, body.name, body.hunt_name
+    )
     _write_destination(registry, body, hunt_name=body.hunt_name)
     if body.hunt_name is not None and hunt_registry is not None:
         apply_review_headers(
@@ -238,13 +247,15 @@ def update_destination(
     user: CurrentUser,
     registry: AlertDestRegistry,
     hunt_registry: OptionalHuntConfigReg,
+    request: Request,
     response: Response,
 ):
     """Update an alert destination.
 
     Linking it to a hunt writes the hunt YAML, so in production+team that link is
     routed to a review branch and ``X-DFE-Review-Required`` says so. A changed URL is
-    checked as a create checks it.
+    checked as a create checks it. A caller held to some orgs is 403 ``org_not_granted``
+    where a hunt using it reads another.
     """
     if name not in registry:
         raise ProblemError(404, f"Alert destination '{name}' not found", code="not_found")
@@ -256,6 +267,15 @@ def update_destination(
     hunt_to_link = body.hunt_name
     if hunt_to_link is not None:
         _ensure_hunt_for_link(hunt_registry, hunt_to_link)
+    _refuse_other_orgs_hunts(
+        request,
+        user,
+        scopes_dict["alert_write"],
+        hunt_registry,
+        name,
+        existing.hunt_name,
+        hunt_to_link,
+    )
     stored_hunt_name = hunt_to_link if hunt_to_link is not None else existing.hunt_name
     _write_destination(registry, body, hunt_name=stored_hunt_name)
     if hunt_to_link is not None and hunt_registry is not None:
@@ -269,14 +289,83 @@ def update_destination(
     status_code=204,
     dependencies=[Depends(require_action(scopes_dict["alert_delete"]))],
 )
-def delete_destination(name: str, user: CurrentUser, registry: AlertDestRegistry):
-    """Delete an alert destination."""
+def delete_destination(
+    name: str,
+    user: CurrentUser,
+    registry: AlertDestRegistry,
+    hunt_registry: OptionalHuntConfigReg,
+    request: Request,
+    response: Response,
+):
+    """Delete an alert destination, and take it out of every hunt that names it.
+
+    The hunts change in one commit, then the destination goes. In production+team
+    that commit waits on a review branch (``X-DFE-Review-Required``) while the
+    destination goes at once. A caller held to some orgs is 403 ``org_not_granted``
+    where a hunt using it reads another.
+    """
+    detail = None
+    if hunt_registry is not None and name in registry:
+        owner = registry.get(name).hunt_name
+        _refuse_other_orgs_hunts(
+            request, user, scopes_dict["alert_delete"], hunt_registry, name, owner
+        )
+        if unlinked := hunt_registry.hunts_without_destination(name):
+            outcome = hunt_registry.save_many(
+                unlinked,
+                created_by=user.user_id,
+                scope=f"alert-{name}",
+                summary="remove a deleted destination",
+            )
+            apply_review_headers(response, outcome)
+            detail = {**(review_audit_detail(outcome) or {}), "hunts_unlinked": sorted(unlinked)}
     if not registry.remove(name):
         raise ProblemError(404, f"Alert destination '{name}' not found", code="not_found")
-    audit_resource_change(user.user_id, "alert_destination", name, "deleted")
+    audit_resource_change(user.user_id, "alert_destination", name, "deleted", detail)
 
 
 # -- Helpers --------------------------------------------------
+
+
+def _refuse_other_orgs_hunts(
+    request: Request,
+    user: CurrentUser,
+    action: str,
+    hunt_registry: Any | None,
+    name: str,
+    *also: str | None,
+) -> None:
+    """Refuse a write to destination *name* that reaches a hunt of an org *action* doesn't.
+
+    A destination has no org, so changing it changes what every hunt using it does:
+    those that name it, and those in *also*, its owner or one it is being linked to.
+
+    Raises:
+        ProblemError: 403 ``org_not_granted``, which names no other org or hunt.
+    """
+    if (
+        hunt_registry is None
+        or not request.app.state.settings.auth.enabled
+        or reads_every_org(request, user, action)
+    ):
+        return
+    held = {org.name for org in held_orgs(request, user, action)}
+    for hunt_name in {*hunt_registry.hunts_without_destination(name), *filter(None, also)}:
+        try:
+            customers = hunt_customers(hunt_registry.get(hunt_name))
+        except (HuntConfigNotFoundError, *STORED_YAML_ERRORS):
+            continue
+        if set(customers) - held:
+            reason = (
+                f"a hunt using alert destination '{name}' reads an org '{action}' doesn't reach"
+            )
+            audit_permission_denied(user.user_id, action, user.roles, reason)
+            raise ProblemError(
+                403,
+                f"Alert destination '{name}' is used by a hunt of an org you may not change, "
+                "so nothing was changed",
+                code="org_not_granted",
+            )
 
 
 def _destination_url_shown(url: str) -> str:

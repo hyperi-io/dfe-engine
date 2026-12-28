@@ -979,6 +979,33 @@ def test_breakglass_hash_without_a_forge_hands_back_the_merge_command(tmp_path):
     assert breakglass.stored_hash(gc) == before
 
 
+@pytest.mark.parametrize(
+    "checked_out",
+    ["main", "master"],
+    ids=["tracked-branch", "an-older-init-on-another"],
+)
+def test_the_merge_command_of_a_local_repo_names_the_branch_it_is_on(tmp_path, checked_out):
+    path = tmp_path / "engine"
+    Repo.init(str(path), mkdir=True, default_branch=checked_out.encode()).close()
+    gc = GitCrud(GitopsRepo(local_path=str(path), repo_url="", branch="main", push=False))
+    _publish_seed(gc, _account(password_hash=_HASH_A))
+    pending = present(ad.state_from_outcome(gc, _rotate_to_review_branch(gc, _HASH_B)).pending)
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "operator",
+        "GIT_AUTHOR_EMAIL": "operator@example.com",
+        "GIT_COMMITTER_NAME": "operator",
+        "GIT_COMMITTER_EMAIL": "operator@example.com",
+    }
+
+    subprocess.run(["sh", "-c", present(pending.command)], cwd=path, env=env, check=True)
+
+    on_main = path / "governance" / "rbac" / "accounts" / "admin.yaml"
+    assert _HASH_B in on_main.read_text(encoding="utf-8")
+
+
 def test_breakglass_state_follows_the_remote(tmp_path):
     remote = GitopsRepo(local_path=str(tmp_path / "remote"), repo_url="", push=False)
     remote_gc = GitCrud(remote)

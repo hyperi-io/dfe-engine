@@ -168,7 +168,7 @@ def _cli_merge_command(gc: GitCrud, branch: str) -> str:
     Where the engine doesn't push, the branch is in its own clone alone, so they are run there.
     """
     # The branch can end in the caller's X-Request-ID, and an operator pastes this into a shell.
-    base, branch = shlex.quote(gc.repo.branch), shlex.quote(branch)
+    base, branch = shlex.quote(gc.repo.merge_target()), shlex.quote(branch)
     if not gc.repo.pushes():
         return f"git switch {base} && git merge --no-ff {branch}"
     merge = f"git merge --no-ff origin/{branch}"
