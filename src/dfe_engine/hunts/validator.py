@@ -10,8 +10,9 @@ from dfe_engine.hunts.schedule import parse_interval
 
 from ..clickhouse.quoting import plain_column_name, plain_source_name, plain_table_name
 from ..yaml_utils import YAMLError, yaml_dump_string, yaml_load, yaml_load_string
+from .customers import ORG_LISTS, orgs_of
 from .rule_guard import refuse_direct_query
-from .rule_names import missing_rules, rule_file
+from .rule_names import missing_rules, rule_entries, rule_file
 
 
 def rule_source(source_db: str, source_table: str) -> str:
@@ -194,10 +195,26 @@ class HuntValidator:
 
     @staticmethod
     def _validate_customers(hunt_data: dict) -> None:
-        """Refuse a hunt whose customers are missing or not a list."""
+        """Refuse a hunt whose customers are missing or not a list.
+
+        One with ``org_lists`` may have none, and each of its rules must name one of them.
+        """
         customers = hunt_data.get("customers")
-        if not customers or not isinstance(customers, list):
-            raise ValueError("Customers list is missing or invalid.")
+        if ORG_LISTS not in hunt_data:
+            if not customers or not isinstance(customers, list):
+                raise ValueError("Customers list is missing or invalid.")
+            return
+        lists = hunt_data[ORG_LISTS]
+        if not isinstance(lists, dict) or not all(isinstance(o, list) for o in lists.values()):
+            raise ValueError(f"Invalid '{ORG_LISTS}'. It should give each name a list of orgs.")
+        if hunt_data.get("enabled", True) is False:
+            # It runs nothing, so one with a rule at fault can be switched off.
+            return
+        for entry in rule_entries(hunt_data.get("rules")):
+            try:
+                orgs_of(hunt_data, entry)
+            except ValueError as exc:
+                raise ValueError(f"Rule '{entry['rule_name']}' {exc}") from exc
 
     @staticmethod
     def _validate_rules(
@@ -227,7 +244,8 @@ class HuntValidator:
                     )
             rule_path = rule_file(rules_dir, str(rule_name or ""), ".yaml")
             if rule_path.is_file():
-                HuntValidator.validate_rule_file(rule_path)
+                if hunt_data.get("enabled", True) is not False:
+                    HuntValidator.validate_rule_file(rule_path)
             else:
                 # Rule file may be uploaded AFTER the hunt is drafted (create-then-add).
                 # Warn instead of blocking. The file is checked once it exists.

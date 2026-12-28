@@ -1,8 +1,11 @@
 """Tests for HuntResultSchema -- dynamic hunt output column generation."""
 
 import pytest
+import sqlglot
 
+from dfe_engine.hunts import hunt_output
 from dfe_engine.hunts.hunt_output import (
+    HuntDetectionColumn,
     HuntResultSchema,
     hunt_detection_columns,
     row_alias,
@@ -214,9 +217,8 @@ class TestBuildInsertSelect:
         assert "process_executable IN ('certutil.exe')" in sql
 
     def test_insert_columns_match_select(self):
-        """Number of insert columns should match select expressions."""
-        schema = HuntResultSchema()
-        sql = schema.build_insert_select(
+        """Each insert column is filled by the select expression of its name."""
+        sql = HuntResultSchema().build_insert_select(
             target_db="org",
             target_table="results",
             source_db="org",
@@ -226,25 +228,11 @@ class TestBuildInsertSelect:
             rule_name="Rule",
             hunt_name="hunt",
             severity="low",
+            timestamp_placeholder="1",
         )
-        # Extract insert column count from the parenthesized list
-        insert_line = next(line for line in sql.split("\n") if line.strip().startswith("("))
-        insert_count = insert_line.count(",") + 1
-        # Extract select expression count (lines between SELECT and FROM)
-        select_lines = []
-        in_select = False
-        for line in sql.split("\n"):
-            if "SELECT" in line:
-                in_select = True
-                continue
-            if "FROM" in line:
-                break
-            if in_select:
-                select_lines.append(line.strip())
-        select_expr = " ".join(select_lines)
-        # Count top-level commas in select (not inside quotes)
-        select_count = select_expr.count(",") + 1
-        assert insert_count == select_count
+        insert = sqlglot.parse_one(sql, dialect="clickhouse")
+        columns = [column.name for column in insert.this.expressions]
+        assert columns == insert.expression.named_selects
 
     def test_empty_where_clause(self):
         """Empty WHERE clause should only have timestamp condition."""
@@ -315,3 +303,29 @@ class TestDetectionColumnsComeFromTheSchemas:
         by_name = {dc.name: dc for dc in hunt_detection_columns()}
 
         assert by_name[name].select_expr == select_expr
+
+
+@pytest.mark.parametrize("declared", [False, True])
+def test_a_match_credits_the_rules_author_where_the_table_has_a_column_for_it(
+    monkeypatch, declared
+):
+    credits = ("rule_author", "rule_tags")
+    columns = tuple(c for c in hunt_detection_columns() if c.name not in credits)
+    if declared:
+        columns += tuple(map(HuntDetectionColumn, credits))
+    monkeypatch.setattr(hunt_output, "hunt_detection_columns", lambda: columns)
+    schema = HuntResultSchema()
+
+    selected = schema.select_expression(
+        rule_id="r",
+        rule_name="n",
+        source_table="t",
+        hunt_name="h",
+        severity="low",
+        rule_author="O'B",
+        rule_tags=["attack.t1059", "it's"],
+    )
+
+    assert set(credits).issubset(schema.insert_columns()) is declared
+    assert ("'O''B' AS rule_author" in selected) is declared
+    assert ("CAST(['attack.t1059', 'it''s'], 'Array(String)') AS rule_tags" in selected) is declared

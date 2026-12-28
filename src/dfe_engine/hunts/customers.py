@@ -16,7 +16,11 @@ entry goes. The runner refuses every fire of a hunt holding a customer with no
 stored tenant ids, so its watermark waits for the hunt to be edited.
 """
 
+from dataclasses import dataclass
 from typing import Any
+
+ORG_LISTS = "org_lists"
+"""The hunt YAML key of a generated hunt's lists of orgs, which its rules name."""
 
 CUSTOMER_TENANT_IDS = "customer_tenant_ids"
 """The hunt YAML key holding each customer's tenant ids, written by the engine."""
@@ -82,6 +86,58 @@ def hunt_tenant_ids(definition: dict[str, Any]) -> tuple[list[str], list[str]]:
         else:
             unresolved.append(customer)
     return sorted(tenant_ids), unresolved
+
+
+@dataclass(frozen=True, slots=True)
+class RuleOrgs:
+    """The orgs one rule of a hunt reads, by the tenant ids the hunt holds.
+
+    Attributes:
+        listed: The tenant ids of the orgs the rule is for, sorted.
+        held: Those of them it leaves out.
+        unresolved: The orgs it is for that the hunt holds no tenant ids for.
+    """
+
+    listed: tuple[str, ...]
+    held: frozenset[str]
+    unresolved: tuple[str, ...]
+
+
+def orgs_of(definition: dict[str, Any], entry: dict[str, Any]) -> RuleOrgs:
+    """The orgs one rule of a hunt is for: the list it names, in a hunt that has lists.
+
+    The rules of any other hunt are for all its customers.
+
+    Args:
+        definition: The parsed hunt YAML.
+        entry: The hunt's entry for the rule. ``orgs`` names one of the hunt's
+            ``org_lists``, and ``held`` has a key for each org the rule leaves out.
+
+    Raises:
+        ValueError: The entry names no list where the hunt has some, or one the hunt doesn't
+            have, or ``held`` isn't a mapping.
+    """
+    ids = customer_tenant_ids(definition)
+    orgs: Any = list(ids)
+    name = entry.get("orgs")
+    if name is not None or ORG_LISTS in definition:
+        if name is None:
+            raise ValueError("names no org list, so it is for no org")
+        lists = definition.get(ORG_LISTS)
+        orgs = lists.get(name) if isinstance(lists, dict) and isinstance(name, str) else None
+        if not isinstance(orgs, list):
+            raise ValueError(f"names the org list {name!r}, which the hunt doesn't have")
+    held = entry.get("held")
+    held = {} if held is None else held
+    if not isinstance(held, dict):
+        raise ValueError("has a 'held' that isn't a mapping of orgs")
+    orgs = [org for org in orgs if isinstance(org, str)]
+    listed = {tenant for org in orgs for tenant in ids.get(org, ())}
+    return RuleOrgs(
+        tuple(sorted(listed)),
+        frozenset(tenant for org in held for tenant in ids.get(org, ())) & listed,
+        tuple(sorted(org for org in orgs if org not in held and not ids.get(org))),
+    )
 
 
 def with_org_tenant_ids(

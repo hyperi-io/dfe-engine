@@ -14,16 +14,14 @@ import subprocess
 from random import Random
 
 import pytest
-from sigma.types import SpecialChars
 
 from dfe_engine.clickhouse.quoting import quote_literal
 from dfe_engine.sigma.batch_sql import write_batches
-from dfe_engine.sigma.condition import AllOf, AnyOf, Not, Number, Place, Regex, SameAs, Text
+from dfe_engine.sigma.nodes import ANY, ONE, AllOf, AnyOf, Not, Number, Place, Regex, SameAs, Text
 from dfe_engine.sigma.pattern_cache import quote_meta, slot
 from dfe_engine.sigma.plain_sql import Column, write_condition
 from tests.support.clickhouse_local import clickhouse_local
 
-ANY, ONE = SpecialChars.WILDCARD_MULTI, SpecialChars.WILDCARD_SINGLE
 FIELDS = ("a", "b", "c", "d")
 PLACES: tuple[Place, ...] = ("whole", "start", "end", "anywhere")
 TYPES = dict.fromkeys(FIELDS, "Nullable(String)") | {"d": "Array(String)"}
@@ -319,6 +317,27 @@ def test_a_text_no_scan_can_hold_still_runs(parts):
     events = [f"(0, {quote_literal(fitting)}, '', '', [])", "(1, 'other', '', '', [])"]
     *wrong, [fired, _] = _differences([{"rule": Text("a", parts)}], events)
     assert (wrong, fired) == ([], 1)
+
+
+def test_the_events_test_holds_whichever_field_names_the_program():
+    """The two fields' names are joined with OR, and the test covers both."""
+    rules = {"a": Text("a", ("x",)), "b": Text("b", ("x",))}
+    [batch] = write_batches(
+        rules, COLUMNS, events="events", keep=("id",), most_bytes=48 * 1024, where="id < 2"
+    ).queries
+    declared = ", ".join(f"{name} {ch_type}" for name, ch_type in TYPES.items())
+    rows = ", ".join(
+        f"({n}, {values}, '', [])" for n, values in enumerate(("'x', ''", "'', 'x'") * 2)
+    )
+
+    found = _run(
+        f"CREATE TABLE events (id UInt32, {declared}) ENGINE = Memory;"
+        f"INSERT INTO events VALUES {rows};"
+        f"SELECT rule, id FROM ({batch.sql}) ORDER BY id"
+    )
+
+    assert " OR " in batch.sql[: batch.sql.index("events WHERE") + 200]
+    assert found == [[1, 0], [2, 1]]
 
 
 def test_a_kept_column_may_not_take_a_name_the_query_uses():

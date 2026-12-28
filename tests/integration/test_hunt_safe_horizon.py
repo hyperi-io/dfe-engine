@@ -19,22 +19,27 @@ with an overlap of 0 to show the row the horizon-less, overlap-less runner skipp
 
 import time
 import uuid
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import clickhouse_connect
 import pytest
+from clickhouse_connect.driver.exceptions import DatabaseError
 from common.hunt_files import write_hunt, write_rule
 from dfe_schemas.clickhouse import PlatformProbe
 
+from dfe_engine.hunts import safe_horizon
 from dfe_engine.hunts.ch_coordinator import _COORDINATION_IDS, ChCoordinator
 from dfe_engine.hunts.delivery import MatchNotifier
 from dfe_engine.hunts.runner import HuntRunner
 from dfe_engine.hunts.runner_metrics import HuntRunnerMetrics
+from dfe_engine.hunts.safe_horizon import read_safe_horizon
 from dfe_engine.hunts.schedule import latest_fire
 from dfe_engine.hunts.spec_loader import load_specs
 from dfe_engine.hunts.worker import HuntWorker
 from dfe_engine.schema.applier import SchemaApplier
 from dfe_engine.schema.plan import render_one
+from tests.support.batch_rules import HUNT, batch_rule, batch_spec
 from tests.support.clickhouse_cleanup import drop_database_and_policies
 from tests.support.hunt_client import hunt_user
 from tests.support.recording_metrics import RecordingManager
@@ -88,12 +93,17 @@ def _hunt(tmp_path, db: str) -> tuple[str, str, dict]:
     return hunt, org, specs
 
 
+def _batched(_tmp_path, db: str) -> tuple[str, str, dict]:
+    rule = batch_rule("r", db, "late")
+    return HUNT, "acme", {HUNT: batch_spec([rule], interval=_INTERVAL)}
+
+
 def _land(client, db: str, org: str, count: int, *, newest: int | None = None) -> None:
     """Land *count* rows for *org*, loaded now, or over the 20 seconds before *newest*."""
     loaded = "now64(3)" if newest is None else f"toDateTime64({newest} - 1 - number % 20, 3)"
     client.command(
         f"INSERT INTO `{db}`.`main` (_timestamp_load, _timestamp, _org_id, _json) "
-        f"SELECT {loaded}, now64(3), '{org}', '{{}}' FROM numbers({count})"
+        f"SELECT {loaded}, now64(3), '{org}', '{{\"kind\":\"late\"}}' FROM numbers({count})"
     )
 
 
@@ -211,14 +221,17 @@ def _sleep_until(epoch: int) -> None:
         time.sleep(remaining)
 
 
-def test_rows_a_capped_fire_could_not_read_are_detected_once_by_the_next_fire(cluster, tmp_path):
+@pytest.mark.parametrize("hunt_of", [_hunt, _batched], ids=["hand-written", "sigma"])
+def test_rows_a_capped_fire_could_not_read_are_detected_once_by_the_next_fire(
+    cluster, tmp_path, hunt_of
+):
     """The cap lets a fire run short of the horizon, and the next fire re-reads from there.
 
     The rows are loaded about 40 s before the fire, further back than the 10 s overlap
     reaches, so only the re-read from the recorded horizon can find them.
     """
     db, writer, reader = cluster
-    hunt, org, specs = _hunt(tmp_path, db)
+    hunt, org, specs = hunt_of(tmp_path, db)
     spec = specs[hunt]
     coord = ChCoordinator(reader, database=db, sleep=lambda _s: None, monotonic=lambda: 0.0)
     manager = RecordingManager()
@@ -255,3 +268,100 @@ def test_rows_a_capped_fire_could_not_read_are_detected_once_by_the_next_fire(cl
     assert coord.get_safe_horizon_mark(hunt, "safe_from") is None
     assert coord.get_safe_horizon_mark(hunt, "deferred_since") is None
     assert len(manager.observed("hunt_safe_horizon_cap_reached_total")) == 1
+
+
+@contextmanager
+def _asking(params, *grants):
+    """A client of a user who holds *grants* and no others, on the replica at *params*."""
+    user, password = f"hunt_{uuid.uuid4().hex[:8]}", uuid.uuid4().hex
+    admin = clickhouse_connect.get_client(**params)
+    admin.command(f"CREATE USER {user} IDENTIFIED WITH sha256_password BY '{password}'")
+    try:
+        for grant in ("SELECT ON system.replicas", *grants):
+            admin.command(f"GRANT {grant} TO {user}")
+        with clickhouse_connect.get_client(
+            **params | {"username": user, "password": password}
+        ) as client:
+            yield client
+    finally:
+        admin.command(f"DROP USER IF EXISTS {user}")
+        admin.close()
+
+
+def test_the_horizon_is_the_furthest_replicas_and_the_answering_one_without_the_grant(
+    cluster, three_replicas
+):
+    """Replica 1 has every row, and replica 3 is behind."""
+    db, writer, reader = cluster
+    table = [(db, "main")]
+    rows = f"SELECT ON `{db}`.*"
+    with (
+        _asking(three_replicas[0], rows) as ahead,
+        _asking(three_replicas[2], rows) as behind,
+    ):
+        reader.command(f"SYSTEM STOP FETCHES `{db}`.`main`")
+        _land(writer, db, "acme", 5)
+        assert _until(lambda: _delay(writer, table) > 0)
+        assert _until(lambda: _delay(behind, table) > 0)
+
+        assert _delay(ahead, table) == 0
+        _catch_up(reader, db)
+        assert _until(lambda: _delay(writer, table) == 0)
+
+
+def test_a_replica_that_doesnt_answer_puts_the_horizon_back(cluster, monkeypatch):
+    """Its delay may be any, so a margin goes on the largest one known."""
+    db, writer, _reader = cluster
+    table = [(db, "main")]
+    known = _delay(writer, table)
+    one = "(SELECT * FROM system.replicas)"
+    monkeypatch.setattr(safe_horizon, "_EVERY_REPLICA", one)
+
+    assert _delay(writer, table) >= known + safe_horizon._SILENT_REPLICA_SECONDS
+
+
+def test_a_fault_while_asking_the_replicas_leaves_the_horizon_unknown(cluster, monkeypatch):
+    db, writer, _reader = cluster
+    monkeypatch.setattr(safe_horizon, "_EVERY_REPLICA", "(SELECT throwIf(1) FROM system.one)")
+
+    with pytest.raises(DatabaseError):
+        _delay(writer, [(db, "main")])
+
+
+def _until(true, seconds: float = 30) -> bool:
+    """Whether *true* came to hold within *seconds*."""
+    deadline = time.monotonic() + seconds
+    while not true():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.5)
+    return True
+
+
+def _delay(client, tables) -> int:
+    return read_safe_horizon(client, tables, commit_allowance_seconds=10).delay_seconds
+
+
+def test_a_replica_without_a_hunts_first_watermark_does_not_take_it_for_a_new_hunt(cluster):
+    """The hunt last ran ten intervals ago, and the replica the runner reads never heard."""
+    db, writer, reader = cluster
+    fire = int(time.time()) // _INTERVAL * _INTERVAL
+    _land(writer, db, "acme", 20, newest=fire - 5 * _INTERVAL)
+    reader.command(f"SYSTEM SYNC REPLICA `{db}`.`main`")
+    now = int(time.time())
+    reader.command(f"SYSTEM STOP FETCHES `{db}`.`hunt_watermark`")
+    try:
+        ChCoordinator(writer, database=db).set_watermark(HUNT, fire - 10 * _INTERVAL)
+        coord = ChCoordinator(reader, database=db, sleep=lambda _s: None, monotonic=lambda: 0.0)
+        _, _, specs = _batched(None, db)
+        runner = HuntRunner(coord, HuntWorker(reader, coord, safe_horizon=False), specs, cap=8)
+
+        assert runner.tick(now) == 0
+        assert _detected(reader, db, HUNT) == (0, 0, 0)
+    finally:
+        reader.command(f"SYSTEM START FETCHES `{db}`.`hunt_watermark`")
+    reader.command(f"SYSTEM SYNC REPLICA `{db}`.`hunt_watermark`")
+    for _ in range(12):
+        runner.tick(now)
+    assert coord.get_watermark(HUNT) == latest_fire(HUNT, _INTERVAL, now)
+    assert _detected(reader, db, HUNT) == (20, 20, 0)

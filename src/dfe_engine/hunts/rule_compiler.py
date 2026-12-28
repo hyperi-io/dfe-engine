@@ -59,9 +59,9 @@ a rule may read is a lookup database's, which ``hunts.lookup_databases`` lists a
 holding no org's rows.
 """
 
-from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
+from functools import cache, lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -73,7 +73,7 @@ from dfe_engine.clickhouse.quoting import (
     plain_table_name,
     quote_identifier,
 )
-from dfe_engine.hunts.customers import hunt_tenant_ids
+from dfe_engine.hunts.customers import ORG_LISTS, RuleOrgs, hunt_tenant_ids, orgs_of
 from dfe_engine.hunts.hunt_output import (
     UNSEEN_TOKEN,
     WINDOW_TOKEN,
@@ -82,13 +82,17 @@ from dfe_engine.hunts.hunt_output import (
     row_alias,
 )
 from dfe_engine.hunts.hunt_spec import HuntStatement
+from dfe_engine.hunts.rule_batches import BatchRule
+from dfe_engine.hunts.rule_condition import refuse_labels
 from dfe_engine.hunts.rule_guard import org_column_refusal, refuse_rule_condition
 from dfe_engine.hunts.rule_model import ColumnLookup, transpile_cel
 from dfe_engine.hunts.rule_names import RuleNameError, rule_entries, rule_file
 from dfe_engine.hunts.rule_rewriter import RuleRewriter, strip_time_placeholder
 from dfe_engine.hunts.validator import rule_source
 from dfe_engine.settings import MAX_DETECTIONS_PER_RUN
-from dfe_engine.yaml_utils import yaml_load
+from dfe_engine.sigma.bound_condition import BoundCondition, from_yaml
+from dfe_engine.sigma.plain_sql import Column
+from dfe_engine.yaml_utils import yaml_load_string
 
 # The summary row's matched_uuid: no source record, so it can never be taken for a match.
 NIL_UUID = "00000000-0000-0000-0000-000000000000"
@@ -114,6 +118,8 @@ _SUMMARY_VALUES = {
     "source_table": "{dfe_source_table:String}",
     "hunt_name": "{dfe_hunt_name:String}",
     "severity": "{dfe_severity:String}",
+    "rule_author": "{dfe_rule_author:String}",
+    "rule_tags": "{dfe_rule_tags:Array(String)}",
     "_json": f"CAST({{{SUMMARY}:String}}, 'JSON')",
 }
 
@@ -246,7 +252,7 @@ def _count_sql(source_db: str, source_table: str, where: str, tenant_ids: Sequen
     )
 
 
-def _summary_sql(schema: HuntResultSchema, target_db: str, target_table: str) -> str:
+def summary_sql(schema: HuntResultSchema, target_db: str, target_table: str) -> str:
     """The one summary row's INSERT. Every value is a bound parameter, never a literal."""
     columns = schema.insert_columns()
     values = ",\n    ".join(_SUMMARY_VALUES[column] for column in columns)
@@ -266,8 +272,13 @@ def compile_hunt_queries(
     columns_of: ColumnLookup | None = None,
     skipped: dict[str, str] | None = None,
     refused: list[str] | None = None,
+    batched: list[BatchRule] | None = None,
+    missed: dict[str, str] | None = None,
 ) -> list[HuntStatement]:
     """Compile every rule the hunt names into one capped INSERT ... SELECT each.
+
+    A rule whose file holds a bound condition is put in *batched* instead. In a hunt with
+    one, and in one with ``org_lists``, a rule that doesn't compile holds back no other.
 
     Args:
         definition: The parsed hunt YAML.
@@ -286,6 +297,10 @@ def compile_hunt_queries(
             a name that table has no column for reads from ``_json``.
         skipped: Filled with each rule left out for naming the org column, and why.
         refused: Filled with each other rule that did not compile, by name.
+        batched: Filled with each rule that can share a statement. None compiles those
+            from their ``where_clause`` too.
+        missed: Filled with each rule that did not compile and holds back no other, and
+            with each one an org can't be read for, and why.
 
     Returns:
         The statements, in the hunt's own rule order. Empty when any other rule was
@@ -300,14 +315,15 @@ def compile_hunt_queries(
     if not entries:
         return []
     tenant_ids, unresolved = hunt_tenant_ids(definition)
-    if unresolved:
+    alone = ORG_LISTS in definition
+    if unresolved and not alone:
         logger.error(
             "hunt names customers the engine did not resolve to tenant ids, so it runs nothing",
             hunt_id=hunt_id,
             customers=unresolved,
         )
         return []
-    if not tenant_ids:
+    if not tenant_ids and not alone:
         logger.error(
             "hunt names no customers, so it reads no org and runs nothing", hunt_id=hunt_id
         )
@@ -319,39 +335,30 @@ def compile_hunt_queries(
     hunt_target = str(definition.get("global_target_table_name") or "")
 
     left_out = skipped if skipped is not None else {}
+    sharing = batched if batched is not None else []
+    not_run = missed if missed is not None else {}
+    failed: dict[str, str] = {}
     statements: list[HuntStatement] = []
-    for entry in entries:
+
+    def compiled(entry: dict[str, Any], orgs: RuleOrgs) -> HuntStatement | BatchRule:
+        """Compile one rule, raising ValueError with what follows the rule's name in the log."""
+        nonlocal alone
         rule_name = entry["rule_name"]
         try:
             path = rule_file(directory, rule_name, ".yaml")
         except RuleNameError as exc:
-            logger.error(f"hunt {hunt_id}: rule '{rule_name}' refused: {exc}")
-            continue
+            raise ValueError(f"refused: {exc}") from None
         try:
-            payload = yaml_load(path)
+            payload, bound = _read_rule(path.read_bytes())
+        except OSError as exc:
+            raise ValueError(f"unreadable: {exc.strerror}") from exc
         except Exception as exc:
-            logger.error(f"hunt {hunt_id}: rule '{rule_name}' unreadable at {path}: {exc}")
-            continue
+            raise ValueError(f"unreadable: {exc}") from exc
         if not isinstance(payload, dict):
-            logger.error(f"hunt {hunt_id}: rule '{rule_name}' is not a YAML mapping")
-            continue
+            raise ValueError("is not a YAML mapping")
 
-        where, rule_db, rule_table = detection_clause(payload, rewriter)
-        if not where:
-            logger.error(f"hunt {hunt_id}: rule '{rule_name}' has no detection logic")
-            continue
-
-        # A rule YAML can also be committed straight into the deploy repo, so the
-        # API's refusal is not the only gate the condition passes.
-        refusal = refuse_rule_condition(where, lookup_databases=lookup_databases)
-        if refusal is not None:
-            logger.error(f"hunt {hunt_id}: rule '{rule_name}' refused: {refusal}")
-            if refusal == org_column_refusal():
-                left_out[rule_name] = refusal
-            continue
-
-        try:
-            tables = rule_tables(
+        def tables_of(rule_db: str, rule_table: str) -> RuleTables:
+            return rule_tables(
                 entry,
                 rule_db,
                 rule_table,
@@ -360,9 +367,45 @@ def compile_hunt_queries(
                 default_target=default_target,
                 default_database=default_database,
             )
-        except ValueError as exc:
-            logger.error(f"hunt {hunt_id}: rule '{rule_name}' {exc}")
-            continue
+
+        display_name = str(payload.get("display_name") or payload.get("name") or rule_name)
+        severity = str(payload.get("severity") or "medium")
+        author, tags = rule_origin(payload)
+        # A rule from elsewhere fails alone, one a person wrote stops its hunt.
+        alone = alone or bool(payload.get("origin"))
+        if refusal := refuse_labels(display_name, author, tags, severity):
+            raise ValueError(f"refused: {refusal}")
+        if _of_a_feed(payload) and ORG_LISTS not in definition:
+            raise ValueError("refused: a feed's rule runs in the hunt generated for its source")
+        if batched is not None and bound is not None:
+            for column in bound.fields.values():
+                refuse_column(column)
+            tables = tables_of(
+                str(payload.get("source_db") or ""), str(payload.get("source_table") or "")
+            )
+            return BatchRule(
+                rule_id=rule_name,
+                name=display_name,
+                severity=severity,
+                source=(tables.source_db, tables.source_table),
+                target=(tables.target_db, tables.target_table),
+                log_source=bound.log_source,
+                condition=bound.condition,
+                fields=bound.fields,
+                tenant_ids=orgs.listed,
+                held=orgs.held,
+                author=author,
+                tags=tags,
+                digest=bound.digest,
+            )
+
+        where, rule_db, rule_table = detection_clause(payload, rewriter)
+        if not where:
+            raise ValueError("has no detection logic")
+        # A rule YAML can also be committed straight into the deploy repo, so the
+        # API's refusal is not the only gate the condition passes.
+        refuse(where)
+        tables = tables_of(rule_db, rule_table)
         source_db, source_table = tables.source_db, tables.source_table
         target_db, target_table = tables.target_db, tables.target_table
 
@@ -371,17 +414,10 @@ def compile_hunt_queries(
             try:
                 where = transpile_cel(cel_filter, columns_of(source_db, source_table))
             except (ExpressionError, TranspileError) as exc:
-                logger.error(f"hunt {hunt_id}: rule '{rule_name}' CEL filter refused: {exc}")
-                continue
-            refusal = refuse_rule_condition(where, lookup_databases=lookup_databases)
-            if refusal is not None:
-                logger.error(f"hunt {hunt_id}: rule '{rule_name}' refused: {refusal}")
-                if refusal == org_column_refusal():
-                    left_out[rule_name] = refusal
-                continue
+                raise ValueError(f"CEL filter refused: {exc}") from exc
+            refuse(where)
 
-        display_name = str(payload.get("display_name") or payload.get("name") or rule_name)
-        severity = str(payload.get("severity") or "medium")
+        reads = [tenant for tenant in orgs.listed if tenant not in orgs.held]
         insert = schema.build_insert_select(
             target_db=target_db,
             target_table=target_table,
@@ -392,45 +428,82 @@ def compile_hunt_queries(
             rule_name=display_name,
             hunt_name=hunt_id,
             severity=severity,
+            rule_author=author,
+            rule_tags=tags,
             timestamp_placeholder=WINDOW_TOKEN,
-            tenant_ids=tenant_ids,
+            tenant_ids=reads,
             unseen_condition=UNSEEN_TOKEN,
         )
         # The runner fills each token wherever it sits, so one in the rule's own text would be filled too.
         if any(insert.count(token) != 1 for token in (WINDOW_TOKEN, UNSEEN_TOKEN)):
-            logger.error(
-                f"hunt {hunt_id}: rule '{rule_name}' refused: its text, name or severity holds "
+            raise ValueError(
+                "refused: its text, name or severity holds "
                 f"{WINDOW_TOKEN} or {UNSEEN_TOKEN}, which the hunt fills in"
             )
-            continue
-        statements.append(
-            HuntStatement(
-                sql=f"{insert}\nLIMIT {max_detections}",
-                rule_id=rule_name,
-                cap=max_detections,
-                count_sql=_count_sql(source_db, source_table, where, tenant_ids),
-                summary_sql=_summary_sql(schema, target_db, target_table),
-                summary_params={
-                    "dfe_rule_id": rule_name,
-                    "dfe_rule_name": display_name,
-                    "dfe_source_table": source_table,
-                    "dfe_hunt_name": hunt_id,
-                    "dfe_severity": severity,
-                },
-                source=(source_db, source_table),
-                target=(target_db, target_table),
-                where_clause=where,
-                row=row_alias(where),
-            )
+        return HuntStatement(
+            sql=f"{insert}\nLIMIT {max_detections}",
+            rule_id=rule_name,
+            cap=max_detections,
+            count_sql=_count_sql(source_db, source_table, where, reads),
+            summary_sql=summary_sql(schema, target_db, target_table),
+            summary_params={
+                "dfe_rule_id": rule_name,
+                "dfe_rule_name": display_name,
+                "dfe_source_table": source_table,
+                "dfe_hunt_name": hunt_id,
+                "dfe_severity": severity,
+                "dfe_rule_author": author,
+                "dfe_rule_tags": list(tags),
+            },
+            source=(source_db, source_table),
+            target=(target_db, target_table),
+            tenant_ids=tuple(reads),
+            where_clause=where,
+            row=row_alias(where),
         )
-    uncompiled = Counter(
-        str(entry["rule_name"]) for entry in entries if entry["rule_name"] not in left_out
-    )
-    uncompiled.subtract(statement.rule_id for statement in statements)
-    names = sorted(name for name, count in uncompiled.items() if count > 0)
-    if names:
-        if refused is not None:
-            refused += names
+
+    def refuse(where: str) -> None:
+        refusal = refuse_rule_condition(where, lookup_databases=lookup_databases)
+        if refusal == org_column_refusal():
+            raise _ReadsOrgColumn(refusal)
+        if refusal is not None:
+            raise ValueError(f"refused: {refusal}")
+
+    @cache
+    def refuse_column(column: Column) -> None:
+        """Hold a stored column's SQL to what a rule's own condition may say."""
+        for text in filter(None, (column.text, column.missing)):
+            if refusal := refuse_rule_condition(text):
+                raise ValueError(f"refused: {refusal}")
+
+    for entry in entries:
+        rule_name = entry["rule_name"]
+        try:
+            orgs = orgs_of(definition, entry)
+            if orgs.unresolved:
+                not_run[rule_name] = (
+                    f"the hunt holds no tenant ids for {', '.join(orgs.unresolved)}"
+                )
+            if orgs.held.issuperset(orgs.listed):
+                continue
+            rule = compiled(entry, orgs)
+        except _ReadsOrgColumn as exc:
+            logger.error(f"hunt {hunt_id}: rule '{rule_name}' refused: {exc}")
+            left_out[rule_name] = str(exc)
+        except ValueError as exc:
+            logger.error(f"hunt {hunt_id}: rule '{rule_name}' {exc}")
+            failed[rule_name] = str(exc)
+        else:
+            if isinstance(rule, BatchRule):
+                sharing.append(rule)
+            else:
+                statements.append(rule)
+    names = sorted(failed)
+    if refused is not None:
+        refused += names
+    if failed and alone:
+        not_run |= failed
+    elif failed:
         # Each refusal already logged its own ERROR, and this line names the consequence.
         logger.warning(
             "hunt names rules that did not compile, so it runs none of them until each does",
@@ -439,3 +512,42 @@ def compile_hunt_queries(
         )
         return []
     return statements
+
+
+@lru_cache(maxsize=10_000)
+def _read_rule(raw: bytes) -> tuple[Any, BoundCondition | None]:
+    """A rule file's mapping and its bound condition, None where its ``where_clause`` runs.
+
+    Kept by content because the YAML of 3,000 rules takes half a minute to parse, and a
+    reload finds nearly all of them unchanged.
+    """
+    payload = yaml_load_string(raw.decode())
+    block = payload.pop("bound_condition", None) if isinstance(payload, dict) else None
+    if block is None:
+        return payload, None
+    try:
+        return payload, from_yaml(block, str(payload.get("where_clause") or ""))
+    except ValueError as exc:
+        logger.warning(f"rule '{payload.get('display_name')}' runs by its where_clause: {exc}")
+        return payload, None
+
+
+class _ReadsOrgColumn(ValueError):
+    """A rule's condition names the org column, which leaves out that rule alone."""
+
+
+def _of_a_feed(payload: Mapping[str, Any]) -> bool:
+    origin = payload.get("origin")
+    return isinstance(origin, dict) and bool(origin.get("feed"))
+
+
+def rule_origin(payload: Mapping[str, Any]) -> tuple[str, tuple[str, ...]]:
+    """Who wrote a rule that came from elsewhere, and its tags, each empty where unsaid."""
+    origin = payload.get("origin")
+    if not isinstance(origin, dict):
+        return "", ()
+    tags = origin.get("tags")
+    return (
+        str(origin.get("author") or ""),
+        tuple(map(str, tags)) if isinstance(tags, list) else (),
+    )

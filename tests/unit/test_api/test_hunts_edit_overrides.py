@@ -17,8 +17,9 @@ from pathlib import Path
 import pytest
 from common.hunt_files import store_rule_file
 
-from dfe_engine.api.deps import get_hunt_config_registry
+from dfe_engine.api.deps import get_hunt_config_registry, get_rule_registry
 from dfe_engine.hunts.rule_compiler import rule_tables
+from dfe_engine.hunts.rule_model import Rule
 
 HUNTS = "/api/v1/hunts"
 _HUNT = {
@@ -152,3 +153,149 @@ class TestTheSourceOverrideIsOneValue:
 
         shown = _entry(detail, "certutil")["source"]
         assert f"{tables.source_db}.{tables.source_table}" == shown
+
+
+_LISTS = {"a": ["org_a"]}
+_LISTED = {
+    "rule_name": "certutil",
+    "orgs": "a",
+    "held": {"org_a": {"matches": 4210}},
+    "over": {"org_a": 3},
+}
+
+
+def _give_lists(*entries: dict) -> None:
+    """Store the hunt with org lists and these entries, as its generator writes it."""
+    registry = get_hunt_config_registry()
+    stored = registry.get("windows_hunt")
+    registry.save("windows_hunt", {**stored, "org_lists": _LISTS, "rules": list(entries)})
+
+
+@pytest.mark.usefixtures("hunt_with_overrides")
+def test_an_edit_keeps_the_orgs_each_rule_is_for_and_get_shows_them(client, admin_headers):
+    _give_lists(dict(_LISTED))
+
+    edited = client.put(
+        f"{HUNTS}/windows_hunt",
+        json={**_HUNT, "cron": "*/10 * * * *", "rules": ["certutil"]},
+        headers=admin_headers,
+    )
+
+    assert edited.status_code == 200, edited.text
+    after = get_hunt_config_registry().get("windows_hunt")
+    assert (after["cron"], after["org_lists"], after["rules"]) == (
+        "*/10 * * * *",
+        _LISTS,
+        [_LISTED],
+    )
+    shown = client.get(f"{HUNTS}/windows_hunt", headers=admin_headers).json()
+    assert shown["org_lists"] == _LISTS
+    assert {key: _entry(shown, "certutil")[key] for key in _LISTED} == _LISTED
+    saved = _entry(edited.json(), "certutil")
+    assert (edited.json()["org_lists"], saved["orgs"], saved["held"], saved["over"]) == (
+        {},
+        None,
+        {},
+        {},
+    )
+
+
+@pytest.mark.usefixtures("hunt_with_overrides")
+@pytest.mark.parametrize(
+    ("edit", "says"),
+    [
+        ({"customers": ["org_a", "org_b"]}, "customers can't be changed"),
+        ({"rules": ["certutil", "added"]}, "Rule 'added' names no org list"),
+    ],
+)
+def test_an_edit_the_org_lists_say_nothing_of_is_refused(client, admin_headers, edit, says):
+    _give_lists(dict(_LISTED))
+
+    resp = client.put(
+        f"{HUNTS}/windows_hunt",
+        json={**_HUNT, "rules": ["certutil"]} | edit,
+        headers=admin_headers,
+    )
+
+    assert resp.status_code == 422, resp.text
+    assert says in resp.json()["detail"]
+
+
+@pytest.mark.usefixtures("hunt_with_overrides")
+@pytest.mark.parametrize(
+    ("entry", "fault"),
+    [
+        ({}, "names no org list"),
+        ({"orgs": "gone"}, "names the org list 'gone'"),
+        ({"orgs": ["org_a"]}, "names the org list ['org_a']"),
+        ({"orgs": "a", "held": ["org_a"]}, "'held' that isn't a mapping"),
+        ({"orgs": "a", "held": None, "over": None}, ""),
+        ({"orgs": "a", "over": {"org_a": "many"}}, ""),
+    ],
+)
+def test_a_hunt_with_a_broken_entry_is_shown_with_the_fault_and_can_be_stopped(
+    client, admin_headers, entry, fault
+):
+    _give_lists(dict(_LISTED), {"rule_name": "netcat"} | entry)
+
+    shown = client.get(f"{HUNTS}/windows_hunt", headers=admin_headers)
+    stopped = client.put(
+        f"{HUNTS}/windows_hunt",
+        json={**_HUNT, "rules": ["certutil", "netcat"], "enabled": False},
+        headers=admin_headers,
+    )
+
+    assert shown.status_code == 200, shown.text
+    said = _entry(shown.json(), "netcat")["fault"]
+    assert fault in said if fault else not said
+    assert (stopped.status_code, stopped.json().get("enabled")) == (200, False), stopped.text
+
+
+@pytest.mark.usefixtures("hunt_with_overrides")
+def test_a_rule_named_twice_keeps_each_of_its_entries(client, admin_headers):
+    other = {"rule_name": "certutil", "source_table_name": "dfe.other"}
+    registry = get_hunt_config_registry()
+    registry.save(
+        "windows_hunt", {**registry.get("windows_hunt"), "rules": [dict(_KEPT), dict(other)]}
+    )
+
+    resp = client.put(
+        f"{HUNTS}/windows_hunt",
+        json={**_HUNT, "rules": ["certutil", "certutil"]},
+        headers=admin_headers,
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert registry.get("windows_hunt")["rules"] == [_KEPT, other]
+
+
+@pytest.mark.parametrize("route", ["rules", "rules-v2"])
+@pytest.mark.parametrize("where", ["severity = 'high'", "severity = 'low'"])
+def test_an_edit_of_a_generated_rule_keeps_where_it_came_from(client, admin_headers, route, where):
+    rules = get_rule_registry()
+    generated = Rule(
+        rule_id="sigma_r",
+        name="[sigma] R",
+        source="main",
+        source_table="main",
+        where_clause="severity = 'high'",
+        bound_condition={"form": 1},
+        origin={"author": "A. Writer", "tags": ["attack.t1"]},
+        sigma_rule_id="r",
+        sigma_provenance={"generated_hash": "0" * 16},
+    )
+    rules.save(generated)
+
+    resp = client.put(
+        f"/api/v1/{route}/sigma_r",
+        json={"severity": "low", "where_clause": where},
+        headers=admin_headers,
+    )
+
+    assert resp.status_code == 200, resp.text
+    after = rules.get("sigma_r")
+    assert (after.severity, after.where_clause) == ("low", where)
+    for kept in ("origin", "sigma_rule_id", "sigma_provenance", "created_at"):
+        assert getattr(after, kept) == getattr(generated, kept)
+    unedited = where == generated.where_clause
+    assert after.bound_condition == (generated.bound_condition if unedited else None)

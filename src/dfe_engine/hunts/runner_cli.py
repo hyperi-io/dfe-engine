@@ -60,15 +60,19 @@ from dfe_engine.hunts.delivery import MatchNotifier
 from dfe_engine.hunts.hunt_spec import HuntSpec
 from dfe_engine.hunts.lookups import refuse_tenant_lookups
 from dfe_engine.hunts.org_fence import require_rule_role
+from dfe_engine.hunts.rule_batches import MOST_SECONDS
 from dfe_engine.hunts.runner import HuntFailures, HuntRunner
 from dfe_engine.hunts.schedule_mode import ScheduleMode, checkout_mode
 from dfe_engine.hunts.schedule_publish import publish_hunt_schedule, spec_sources
 from dfe_engine.hunts.smoothing import PhaseSmoother
-from dfe_engine.hunts.spec_loader import load_specs
+from dfe_engine.hunts.spec_loader import CheckoutMovingError, load_specs
 from dfe_engine.hunts.worker import HuntWorker
 from dfe_engine.schema.plan import LOCK_ID, object_names
 from dfe_engine.secrets import build_secrets
 from dfe_engine.settings import DFESettings, load_settings
+
+# The server's limit on every statement that doesn't set its own.
+_LONGEST_SECONDS = 300
 
 app = typer.Typer(help="dfe-hunt-runner: CH-coordinated pull-based hunt execution.")
 
@@ -92,7 +96,7 @@ def _ch_params(settings: DFESettings) -> dict[str, Any]:
         "port": ch.port,
         "username": ch.username,
         "password": ch.password,
-        "settings": dict(JSON_DATES_AS_TEXT),
+        "settings": {**JSON_DATES_AS_TEXT, "max_execution_time": _LONGEST_SECONDS},
         **tls.connect_kwargs(),
     }
 
@@ -108,9 +112,14 @@ def _build_ch(settings: DFESettings) -> tuple[Any, str]:
     the connection resolves to.
 
     The client opens no ClickHouse session, because the lease renewals run on their
-    own thread beside a hunt's statement and a session takes one query at a time.
+    own thread beside a hunt's statement and a session takes one query at a time. It
+    waits longer than any statement may run, so the server ends a slow one and says so.
     """
-    client = clickhouse_connect.get_client(**_ch_params(settings), autogenerate_session_id=False)
+    client = clickhouse_connect.get_client(
+        **_ch_params(settings),
+        autogenerate_session_id=False,
+        send_receive_timeout=MOST_SECONDS + 60,
+    )
     return client, settings.clickhouse.effective_data_database
 
 
@@ -164,8 +173,17 @@ class _ReloadingRunner:
         return self._runner.tick(now)
 
     def reload(self) -> None:
-        """Swap in a runner from freshly loaded specs, the lookups unchecked until the next tick."""
-        self._runner = self._build()
+        """Swap in a runner from freshly loaded specs, the lookups unchecked until the next tick.
+
+        It starts where the last one stopped, so a long backlog reaches its last hunts.
+        """
+        try:
+            runner = self._build()
+        except CheckoutMovingError as exc:
+            logger.warning(f"{exc}, so the last ones loaded go on running")
+            return
+        runner.next_hunt = self._runner.next_hunt
+        self._runner = runner
         self._unchecked = True
 
 
@@ -337,6 +355,8 @@ def run(
         user=settings.clickhouse.username,
     )
     db = settings.clickhouse.effective_data_database
+    # Outlives each rebuild below, so a reload does not restart a failing hunt's back-off.
+    failures = HuntFailures.from_settings(settings.hunts)
     worker = HuntWorker(
         ch,
         coord,
@@ -346,11 +366,11 @@ def run(
         safe_horizon=settings.hunts.safe_horizon,
         max_deferral_seconds=settings.hunts.safe_horizon_max_deferral_seconds,
         guard=settings.hunts.detection_guard if settings.hunts.measure_fire_cost else None,
+        failures=failures,
+        max_memory=settings.hunts.max_memory_usage,
     )
     hunt_dir = settings.hunts.hunt_dir
     sources = spec_sources(settings, db, client=ch)
-    # Outlives each rebuild below, so a reload does not restart a failing hunt's back-off.
-    failures = HuntFailures.from_settings(settings.hunts)
     mode = checkout_mode(hunt_dir)
     publisher = _SchedulePublisher(ch, db, settings, mode())
     # Outlives each rebuild too, so a reload does not reset the cycle clock or the lease.

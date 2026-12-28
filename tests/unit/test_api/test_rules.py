@@ -297,6 +297,34 @@ class TestRulesUpdateAndDelete:
         assert resp.json()["rule"]["display_name"] == "Updated Rule Name"
         assert resp.json()["rule"]["created_at"] == created_at
 
+    def test_update_keeps_the_description_it_cant_carry(self, client, admin_headers):
+        created = client.post(
+            "/api/v1/rules", json=_sample_create_payload(), headers=admin_headers
+        ).json()["rule"]
+        registry = get_rule_registry()
+        stored = registry.get(created["name"])
+        registry.save(stored.model_copy(update={"description": "Said through rules-v2"}))
+
+        client.put(
+            f"/api/v1/rules/{created['name']}",
+            json=_sample_create_payload(display_name="Renamed"),
+            headers=admin_headers,
+        ).raise_for_status()
+
+        assert registry.get(created["name"]).description == "Said through rules-v2"
+
+    @pytest.mark.parametrize("title", ["x" * 1025, "holds {unseen}"])
+    def test_a_title_no_detection_can_carry_is_refused(self, client, admin_headers, title):
+        """The runner refuses such a rule, which would stop its hunt."""
+        refused = client.post(
+            "/api/v1/rules",
+            json=_sample_create_payload(display_name=title),
+            headers=admin_headers,
+        )
+
+        assert refused.status_code == 422
+        assert "its title" in refused.text
+
     def test_update_rule_ignores_source_type(self, client, admin_headers):
         create = client.post(
             "/api/v1/rules",

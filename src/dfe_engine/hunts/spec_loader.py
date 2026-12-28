@@ -35,6 +35,7 @@ single INSERT INTO a table from a SELECT. It runs as a user that may write, so
 ClickHouse cannot be asked to refuse either.
 """
 
+import os
 from collections.abc import Collection
 from pathlib import Path
 from typing import Any
@@ -44,12 +45,14 @@ from scalo.logger import logger
 from dfe_engine.clickhouse.quoting import plain_column_name
 from dfe_engine.gitcrud.commit_policy import CommitPolicyError, validate_name
 from dfe_engine.hunts.checkpoint import TIMESTAMP_FIELD
-from dfe_engine.hunts.customers import hunt_customers, hunt_tenant_ids
+from dfe_engine.hunts.customers import ORG_LISTS, hunt_customers, hunt_tenant_ids
 from dfe_engine.hunts.delivery import alerts_block
 from dfe_engine.hunts.hunt_spec import HuntSpec, HuntStatement
+from dfe_engine.hunts.rule_batches import BatchRule, group_rules
 from dfe_engine.hunts.rule_compiler import compile_hunt_queries
 from dfe_engine.hunts.rule_guard import refuse_direct_query
 from dfe_engine.hunts.rule_model import ColumnLookup
+from dfe_engine.hunts.rule_names import rule_entries
 from dfe_engine.hunts.schedule import parse_interval
 from dfe_engine.settings import MAX_DETECTIONS_PER_RUN
 from dfe_engine.yaml_utils import yaml_load
@@ -145,6 +148,9 @@ def _build_spec(
 
     skipped: dict[str, str] = {}
     refused: list[str] = []
+    batched: list[BatchRule] = []
+    missed: dict[str, str] = {}
+    idle = False
     query = str(definition.get("query", "")).strip()
     if query:
         # A hunt YAML committed straight into the deploy repo never passes the API.
@@ -172,24 +178,52 @@ def _build_spec(
             columns_of=columns_of,
             skipped=skipped,
             refused=refused,
+            batched=batched,
+            missed=missed,
         )
         customers = hunt_customers(definition)
         tenant_ids, unresolved = hunt_tenant_ids(definition)
+        if generated := ORG_LISTS in definition:
+            # Each of its rules says which of its orgs it can't read.
+            unresolved = []
+        named = generated or (bool(customers) and bool(rule_entries(definition.get("rules"))))
+        idle = named and not any((queries, batched, refused, skipped, unresolved))
 
+    timestamp_field = _timestamp_field(definition)
     return HuntSpec(
         hunt_id=stem,
         interval_seconds=interval_seconds,
         queries=queries,
+        batches=group_rules(
+            batched, hunt_id=stem, cap=max_detections, timestamp_field=timestamp_field
+        ),
+        missed_rules=missed,
+        idle=idle,
         skipped_rules=skipped,
         refused_rules=refused,
         customers=customers,
         tenant_ids=tenant_ids,
         unresolved_customers=unresolved,
         target_table=str(definition.get("global_target_table_name", definition.get("target", ""))),
-        timestamp_field=_timestamp_field(definition),
+        timestamp_field=timestamp_field,
         alerts=alerts_block(definition),
         enabled=enabled,
     )
+
+
+_MOST_LOADS = 3
+
+
+class CheckoutMovingError(RuntimeError):
+    """The deploy repo moved on each time its hunts loaded, so no one revision was read."""
+
+
+def _one_revision(hunt_dir: str | Path, rules_dir: str | Path) -> tuple[Path, Path]:
+    """Both directories in the checkout their common link points to at this moment."""
+    hunts, rules = Path(hunt_dir).absolute(), Path(rules_dir).absolute()
+    root = Path(os.path.commonpath([hunts, rules]))
+    checkout = root.resolve()
+    return checkout / hunts.relative_to(root), checkout / rules.relative_to(root)
 
 
 def load_specs(
@@ -210,6 +244,9 @@ def load_specs(
     of the rest. Anchored and non-positive-interval hunts are skipped too, and so is a
     stem gitcrud refuses as a name, because the engine's hunt registry never reads it.
 
+    git-sync moves a link to each new revision and deletes the last. Hunts and rules are
+    read from one of them, and read again when the link moved meanwhile.
+
     Args:
         hunt_dir: Directory of hunt YAML files (``hunts.hunt_dir``).
         rules_dir: Directory of rule YAML files (``hunts.rules_dir``), read when a
@@ -223,8 +260,36 @@ def load_specs(
             rule's condition may look values up in.
         columns_of: Reads a source table's columns, so a CEL-only rule reads a
             name its source has no column for from ``_json``.
+
+    Raises:
+        CheckoutMovingError: The link moved during every load.
     """
-    directory = Path(hunt_dir)
+    for _ in range(_MOST_LOADS):
+        revision = _one_revision(hunt_dir, rules_dir)
+        specs = _load_revision(
+            *revision,
+            default_target=default_target,
+            default_database=default_database,
+            max_detections=max_detections,
+            lookup_databases=lookup_databases,
+            columns_of=columns_of,
+        )
+        if _one_revision(hunt_dir, rules_dir) == revision:
+            return specs
+        logger.info("the deploy repo moved on while its hunts loaded, so they load again")
+    raise CheckoutMovingError("the deploy repo moved on during every load of its hunts")
+
+
+def _load_revision(
+    directory: Path,
+    rules_dir: Path,
+    *,
+    default_target: str,
+    default_database: str,
+    max_detections: int,
+    lookup_databases: Collection[str],
+    columns_of: ColumnLookup | None,
+) -> dict[str, HuntSpec]:
     if not directory.is_dir():
         logger.debug(f"hunt dir {directory} does not exist; no specs loaded")
         return {}

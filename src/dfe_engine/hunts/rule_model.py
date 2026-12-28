@@ -50,7 +50,7 @@ from pydantic import (
     model_validator,
 )
 
-from .rule_condition import RuleCondition
+from .rule_condition import RuleCondition, refuse_labels
 from .rule_rewriter import ParsedRule, RuleRewriter
 
 if TYPE_CHECKING:
@@ -221,6 +221,13 @@ class Rule(BaseModel):
     source_db: str | None = Field(default=None, description="Source database")
     source_table: str | None = Field(default=None, description="Source table name")
     where_clause: str = Field(default="", description="Detection logic (WHERE clause)")
+    bound_condition: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "The same logic as the hunt runner's batches read it, for a generated rule "
+            "whose where_clause nobody has edited"
+        ),
+    )
     cel_filter: str | None = Field(
         default=None,
         description="Original CEL expression (before transpilation)",
@@ -261,6 +268,10 @@ class Rule(BaseModel):
             "hand-authored rules."
         ),
     )
+    origin: dict[str, Any] | None = Field(
+        default=None,
+        description="The author and tags a generated rule's detections carry",
+    )
     created_at: str = Field(
         default_factory=lambda: datetime.now(UTC).isoformat(),
         description="Creation timestamp (ISO 8601)",
@@ -272,6 +283,16 @@ class Rule(BaseModel):
         if condition is None:
             return None
         return condition.model_dump(exclude_defaults=True, exclude_none=True)
+
+    def edit_of(self, stored: Rule) -> Rule:
+        """This edit of *stored* with what an edit can't say: when it was made and where from.
+
+        The bound condition stays while the WHERE it was written with does.
+        """
+        kept = ["created_at", "origin", "sigma_rule_id", "sigma_provenance"]
+        if self.where_clause == stored.where_clause:
+            kept.append("bound_condition")
+        return self.model_copy(update={name: getattr(stored, name) for name in kept})
 
     @classmethod
     def from_create(
@@ -361,6 +382,9 @@ class Rule(BaseModel):
             cel_errors = validate_cel(self.cel_filter, _hunt_profile())
             if cel_errors:
                 errors.append(f"CEL filter validation failed: {'; '.join(cel_errors)}")
+
+        if refusal := refuse_labels(self.name, "", (), self.severity):
+            errors.append(f"A detection can't carry what the rule says of itself: {refusal}.")
 
         if self.had_select_star:
             # Warning, not error -- the system rewrites to lean output

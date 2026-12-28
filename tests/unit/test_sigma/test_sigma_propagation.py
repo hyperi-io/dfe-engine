@@ -13,6 +13,7 @@ SqlBackend conversion. The generated WHERE clause is asserted as a string only.
 """
 
 from collections.abc import Sequence
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -20,11 +21,12 @@ import pytest
 from dfe_engine.fieldmap.registry import FieldMapRegistry
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitcrud.forge import PullRequest
-from dfe_engine.gitops.repo import GitopsRepo
-from dfe_engine.hunts.deploy_repo import DeployRepoStore
+from dfe_engine.gitops.repo import GitopsRepo, GitopsUnavailableError
+from dfe_engine.hunts.deploy_repo import DeployRepoStore, EditedMeanwhileError
 from dfe_engine.hunts.hunt_config_registry import HuntConfigRegistry
 from dfe_engine.hunts.rule_registry import RuleRegistry
 from dfe_engine.orgs.models import Org
+from dfe_engine.sigma.bound_condition import from_yaml
 from dfe_engine.sigma.catalog import (
     RULES_CLASS,
     SigmaCatalogStore,
@@ -41,9 +43,11 @@ from dfe_engine.sigma.propagation import (
 from dfe_engine.sigma.providers import parse_sigma_yaml
 from dfe_engine.sigma.source_mapper import SigmaSourceMapper
 from dfe_engine.source.registry import SourceRegistry
+from dfe_engine.yaml_utils import yaml_load_string
 from tests.support.present import present
 
 _ID = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+_LATER = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
 COLUMNS = {
     "process_executable": "String",
     "event_code": "UInt32",
@@ -57,6 +61,9 @@ def _rule_yaml(rule_id: str = _ID, level: str = "high", modified: str = "2023-05
 title: Suspicious Certutil
 id: {rule_id}
 status: experimental
+author: A. Writer
+tags:
+    - attack.t1003
 logsource:
     category: process_creation
     product: windows
@@ -294,6 +301,114 @@ def test_propagate_creates_a_binding_over_the_sources_table(env):
     assert rule.sigma_provenance["source"] == "windows-audit"
     assert rule.sigma_provenance["upstream_modified"] == "2023-05-01"
     assert rule.sigma_provenance["generated_hash"]
+    assert rule.origin == {"author": "A. Writer", "tags": ["attack.t1003"]}
+    assert from_yaml(rule.bound_condition, rule.where_clause) is not None
+
+
+@pytest.mark.parametrize(
+    ("fields", "says"),
+    [
+        ({"title": "\ud83d"}, "no UTF-8 form"),
+        ({"author": "{unseen}"}, "holds {unseen}"),
+        ({"tags": ["attack." + "x" * 250]}, "its tag is 257 bytes, over 256"),
+        ({"detection": "nested"}, "nested more than"),
+    ],
+)
+def test_a_rule_no_detection_can_carry_is_named_and_the_rest_propagate(env, fields, says):
+    _add_windows_source(env)
+    _import_and_select(env, _rule_yaml(), _ID)
+    doc = env.catalog.get_rule(_ID)
+    rule = dict(doc["rule"])
+    if fields.pop("detection", None):
+        nested = "not (" * 60 + "selection" + ")" * 60
+        rule["detection"] = {**rule["detection"], "condition": nested}
+    title = fields.get("title", doc["title"])
+    bad = doc | {"rule": rule | fields, "title": title}
+    env.selection.select(_LATER, actor="tester")
+    env.catalog.get_rule = lambda sigma_id: bad if sigma_id == _ID else doc
+
+    report = _propagator(env).propagate()
+
+    [failed] = report.failed
+    assert (failed["sigma_rule_id"], says in failed["error"]) == (_ID, True)
+    assert report.created == [binding_rule_id(_LATER, "windows-audit")]
+    assert report.hunts_touched == [sigma_hunt_name("windows-audit")]
+
+
+@pytest.mark.parametrize("held", ["a: [", "- a list", "rule: a word"])
+def test_a_catalogue_file_that_cant_be_read_stops_no_other_rule(env, held):
+    _add_windows_source(env)
+    _import_and_select(env, _rule_yaml(), _ID)
+    doc = env.catalog.get_rule(_ID)
+    env.selection.select(_LATER, actor="tester")
+    env.catalog.get_rule = lambda sigma_id: yaml_load_string(held) if sigma_id == _ID else doc
+    propagator = _propagator(env)
+
+    assert propagator.stored_hunts() == {}
+    report = propagator.propagate()
+
+    assert [failed["sigma_rule_id"] for failed in report.failed] == [_ID]
+    assert report.created == [binding_rule_id(_LATER, "windows-audit")]
+
+
+@pytest.mark.parametrize("held", ["a: [", "- a list", "provenance: a word"])
+def test_a_binding_whose_catalogue_file_cant_be_read_is_listed(env, held):
+    _add_windows_source(env)
+    _import_and_select(env, _rule_yaml(), _ID)
+    _propagator(env).propagate()
+    env.catalog.get_rule = lambda _sigma_id: yaml_load_string(held)
+
+    [binding] = _propagator(env).list_bindings()
+
+    assert (binding["sigma_rule_id"], binding["drift"], binding["orphaned"]) == (_ID, True, False)
+
+
+def test_a_hunt_given_a_rule_while_its_last_binding_goes_is_kept(env, monkeypatch):
+    _add_windows_source(env)
+    _import_and_select(env, _rule_yaml(), _ID)
+    propagator = _propagator(env)
+    propagator.propagate()
+    name, rid = sigma_hunt_name("windows-audit"), binding_rule_id(_ID, "windows-audit")
+    text, config = env.hunts.read(name)
+    env.hunts.save(name, env.hunts.get(name) | {"rules": [{"rule_name": r} for r in (rid, "x")]})
+    monkeypatch.setattr(env.hunts, "read", lambda _name: (text, config))
+
+    with pytest.raises(EditedMeanwhileError):
+        propagator.delete_binding(rid)
+
+    assert [rule["rule_name"] for rule in env.hunts.get(name)["rules"]] == [rid, "x"]
+
+
+def test_a_hunt_edited_while_a_binding_is_taken_out_keeps_the_edit(env, monkeypatch):
+    _add_windows_source(env)
+    _import_and_select(env, _rule_yaml(), _ID)
+    propagator = _propagator(env)
+    propagator.propagate()
+    name, rid = sigma_hunt_name("windows-audit"), binding_rule_id(_ID, "windows-audit")
+    env.hunts.save(name, env.hunts.get(name) | {"rules": [{"rule_name": r} for r in (rid, "x")]})
+    text, config = env.hunts.read(name)
+    env.hunts.save(name, env.hunts.get(name) | {"cron": "7 * * * *"})
+    monkeypatch.setattr(env.hunts, "read", lambda _name: (text, config))
+
+    with pytest.raises(EditedMeanwhileError):
+        propagator.delete_binding(rid)
+
+    assert env.hunts.get(name)["cron"] == "7 * * * *"
+    assert env.rules.get(rid) is not None
+
+
+def test_a_hunt_with_org_lists_takes_no_rule_from_propagation(env):
+    _add_windows_source(env)
+    _import_and_select(env, _rule_yaml(), _ID)
+    name = sigma_hunt_name("windows-audit")
+    stored = {"cron": "*/5 * * * *", "customers": ["acme"], "org_lists": {}, "rules": []}
+    env.hunts.save(name, stored)
+
+    report = _propagator(env).propagate()
+
+    assert env.hunts.get(name)["rules"] == []
+    assert any(name in said and "names no org list" in said for said in report.warnings)
+    assert report.hunts_touched == []
 
 
 def test_propagate_binds_one_rule_to_every_matching_source(env):
@@ -731,6 +846,132 @@ def test_a_write_that_fails_part_way_reports_the_branches_already_opened(review_
     assert len(report.review_branches) == 1
     assert report.pr_urls == ["http://forge/pr/1"]
     assert report.as_dict()["error"] == "forge unavailable"
+
+
+_OTHER = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
+
+
+@pytest.fixture(params=["directory", "deploy repo"])
+def two_rules(env, request):
+    """Two rules propagated once, in each store the registries keep their files in."""
+    _add_windows_source(env)
+    for rule_id in (_ID, _OTHER):
+        _import_and_select(env, _rule_yaml(rule_id), rule_id)
+    if request.param == "deploy repo":
+        _rebind(env, environment="dev", mode="solo")
+    assert len(_propagator(env).propagate().created) == 2
+    return env
+
+
+def _file(env, kind: str) -> Path:
+    if kind == "rules":
+        return env.rules.directory / f"{binding_rule_id(_ID, 'windows-audit')}.yaml"
+    return env.hunts.directory / f"{sigma_hunt_name('windows-audit')}.yaml"
+
+
+def _write(env, path: Path, text: str) -> None:
+    """Change a stored file as another replica or a person would, past the registry."""
+    if path.is_relative_to(env.gc.repo_path):
+        env.gc.repo.publish({str(path.relative_to(env.gc.repo_path)): text}, "edit")
+    else:
+        path.write_text(text, encoding="utf-8")
+
+
+@pytest.mark.parametrize("stored", ["a: [", "- a list", "severity: 3"])
+def test_a_rule_whose_file_cant_be_read_fails_by_itself(two_rules, stored):
+    broken, other = _file(two_rules, "rules"), binding_rule_id(_OTHER, "windows-audit")
+    _write(two_rules, broken, stored)
+
+    report = _propagator(two_rules).propagate()
+
+    assert report.updated == [other]
+    assert [(f["sigma_rule_id"], f["source"]) for f in report.failed] == [(_ID, "windows-audit")]
+    assert report.hunts_touched == [sigma_hunt_name("windows-audit")]
+    assert broken.read_text(encoding="utf-8") == stored
+
+
+def test_a_hunt_whose_file_cant_be_read_is_left_and_named(two_rules):
+    broken = _file(two_rules, "hunts")
+    _write(two_rules, broken, "a: [")
+
+    report = _propagator(two_rules).propagate()
+
+    assert len(report.updated) == 2
+    assert report.hunts_touched == []
+    assert [w.split(" was left")[0] for w in report.warnings] == [f"hunt {broken.stem}"]
+    assert broken.read_text(encoding="utf-8") == "a: ["
+
+
+def test_a_deploy_repo_out_of_reach_stops_the_run(two_rules, monkeypatch):
+    def unreachable(*_args, **_kwargs):
+        raise GitopsUnavailableError("the deploy repo is out of reach")
+
+    monkeypatch.setattr(two_rules.rules, "save", unreachable)
+
+    with pytest.raises(PropagationError) as stopped:
+        _propagator(two_rules).propagate()
+
+    assert stopped.value.report.failed == []
+
+
+@pytest.mark.parametrize("kind", ["rules", "hunts"])
+def test_a_file_edited_while_the_run_works_is_left_alone(two_rules, monkeypatch, kind):
+    path, registry = _file(two_rules, kind), getattr(two_rules, kind)
+    edited = path.read_text(encoding="utf-8") + "# edited\n"
+    save = registry.save
+
+    def edit_first(*args, **kwargs):
+        if path.read_text(encoding="utf-8") != edited:
+            _write(two_rules, path, edited)
+        return save(*args, **kwargs)
+
+    monkeypatch.setattr(registry, "save", edit_first)
+
+    report = _propagator(two_rules).propagate()
+
+    assert path.read_text(encoding="utf-8") == edited
+    told = [f["error"] for f in report.failed] + report.warnings
+    assert len(told) == 1
+    assert told[0].endswith("edited meanwhile, propagate again")
+
+
+@pytest.mark.parametrize("ours", [True, False], ids=["the file", "another file"])
+def test_a_commit_that_lands_under_a_write_costs_only_its_own_file(two_rules, monkeypatch, ours):
+    """The check and the commit are two steps, so the commit is held to the revision checked."""
+    _rebind(two_rules, environment="dev", mode="solo")
+    _propagator(two_rules).propagate()
+    path, put = _file(two_rules, "rules"), two_rules.gc.put
+    target = path if ours else path.with_name("by_hand.yaml")
+    edits = iter([path.read_text(encoding="utf-8") + "# edited\n"])
+
+    def commit_first(*args, **kwargs):
+        if (text := next(edits, None)) is not None:
+            _write(two_rules, target, text)
+        return put(*args, **kwargs)
+
+    monkeypatch.setattr(two_rules.gc, "put", commit_first)
+
+    report = _propagator(two_rules).propagate(force=True)
+
+    assert len(report.failed) == ours
+    assert len(report.updated) == 2 - ours
+    assert target.read_text(encoding="utf-8").endswith("# edited\n")
+
+
+def test_a_hunt_edited_on_disk_since_the_last_read_keeps_the_edit(two_rules):
+    path = _file(two_rules, "hunts")
+    _write(two_rules, path, path.read_text(encoding="utf-8").replace("*/15", "*/20"))
+    _import_and_select(
+        two_rules,
+        _rule_yaml("ffffffff-ffff-ffff-ffff-ffffffffffff"),
+        "ffffffff-ffff-ffff-ffff-ffffffffffff",
+    )
+
+    _propagator(two_rules).propagate()
+
+    hunt = two_rules.hunts.get(path.stem)
+    assert hunt["cron"].startswith("*/20")
+    assert len(hunt["rules"]) == 3
 
 
 def test_delete_binding_says_review_required(env):

@@ -16,10 +16,10 @@ from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv6Address, IPv6Network
 from typing import Protocol
 
-from sigma.types import SpecialChars
-
 from dfe_engine.clickhouse.quoting import quote_literal
-from dfe_engine.sigma.condition import (
+from dfe_engine.sigma.nodes import (
+    ANY,
+    ONE,
     AllOf,
     AnyOf,
     Constant,
@@ -33,12 +33,13 @@ from dfe_engine.sigma.condition import (
     SameAs,
     Text,
     Truth,
+    Wildcard,
 )
 
 _ELEMENT, _OTHER = "__e", "__o"
 """Lambda arguments, which no column may share a name with."""
 _LIKE_SPECIAL = str.maketrans({"\\": "\\\\", "%": "\\%", "_": "\\_"})
-_LIKE_WILDCARD = {SpecialChars.WILDCARD_MULTI: "%", SpecialChars.WILDCARD_SINGLE: "_"}
+_LIKE_WILDCARD = {ANY: "%", ONE: "_"}
 _LOWER_LEAVES = ("\u017f\u212a", "sk")
 """The long s and the Kelvin sign, which a match that ignores case takes for s and k."""
 
@@ -130,7 +131,7 @@ def file_name(test: Text) -> tuple[str, str] | None:
     Text inside a field also takes a long s for an s and a Kelvin sign for a k.
     """
     match test.parts:
-        case (SpecialChars.WILDCARD_MULTI, str(tail)) if tail[:1] in ("\\", "/"):
+        case (Wildcard("*"), str(tail)) if tail[:1] in ("\\", "/"):
             separator, name = tail[0], tail[1:]
             return (separator, name) if name and separator not in name else None
     return None

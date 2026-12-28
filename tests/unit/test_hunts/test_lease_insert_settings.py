@@ -19,13 +19,15 @@ starts, as ``DEFAULT now64(3)`` is, and is seen only once it commits.
 
 import threading
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from clickhouse_connect.driver.exceptions import DatabaseError
 
-from dfe_engine.hunts.ch_coordinator import ChCoordinator
+from dfe_engine.hunts.ch_coordinator import ChCoordinator, LeaseLostError
 
 KEEP = {"insert_deduplicate": 0, "deduplicate_insert": "disable"}
 
@@ -131,6 +133,8 @@ class _Driver:
 
     def query(self, sql: str, parameters=None, **_kwargs) -> SimpleNamespace:
         params = parameters or {}
+        if "hunt_run" in sql:
+            return SimpleNamespace(result_rows=[])
         for table in ("system.settings", "system.tables", "system.replicas"):
             if table in sql:
                 self.system_reads.append(table)
@@ -318,3 +322,147 @@ def test_a_claim_dropped_for_landing_late_holds_nothing_on_the_next_poll(next_cl
     late_driver.lag = 0.0
     claimant = late if next_claimant == "same-worker" else _pod(_Driver(server, _PodClock()), "b")
     assert claimant.try_claim("h", fire=1000, now=151) is True
+
+
+class _ReleaseRefusedDriver(_Driver):
+    """A driver whose release fails, and with *marker* the end of its marker too."""
+
+    def __init__(self, server: _Server, *, marker: bool) -> None:
+        super().__init__(server, _PodClock())
+        self._marker = marker
+
+    def command(self, sql: str, parameters=None, settings=None, **_kwargs) -> None:
+        raise DatabaseError("Code: 286. DB::Exception: refused")
+
+    def insert(self, table: str, data, settings=None, **_kwargs) -> None:
+        if self._marker and data[0][3] == 0:
+            raise DatabaseError("Code: 286. DB::Exception: refused")
+        super().insert(table, data, settings)
+
+
+@pytest.mark.parametrize("raised", [None, ValueError("the run's own error")], ids=["ran", "failed"])
+@pytest.mark.parametrize(
+    ("marker", "free"),
+    [
+        pytest.param(False, True, id="marker-ended"),
+        pytest.param(True, False, id="nothing-lands"),
+    ],
+)
+def test_a_release_that_fails_changes_nothing_the_run_did(marker, free, raised):
+    server = _Server()
+    coord = _pod(_ReleaseRefusedDriver(server, marker=marker), "w1")
+    assert coord.try_claim("h", fire=1000, now=100) is True
+
+    with nullcontext() if raised is None else pytest.raises(ValueError, match="own error"):
+        with coord.held("h", fire=1000):
+            if raised is not None:
+                raise raised
+
+    assert _pod(_Driver(server, _PodClock()), "w2").try_claim("h", fire=1060, now=160) is free
+
+
+@pytest.mark.parametrize(
+    ("waited", "raised"),
+    [(287.0, ValueError), (289.0, LeaseLostError)],
+    ids=["still-held", "lease-out"],
+)
+def test_a_run_that_fails_after_its_lease_ran_out_says_that_instead(waited, raised):
+    """Its lease is counted from the claim, and no renewal has landed in this time."""
+    clock = _PodClock()
+    coord = _pod(_Driver(_Server(), clock), "w1")
+    assert coord.try_claim("h", fire=1000, now=100) is True
+
+    with pytest.raises(raised):
+        with coord.held("h", fire=1000):
+            clock.now = waited
+            raise ValueError("the run's own error")
+
+
+class _RefusingDriver(_Driver):
+    """A driver ClickHouse turns away with *code* the first *times* it writes a hunt's own rows."""
+
+    def __init__(self, code: int, times: int) -> None:
+        super().__init__(_Server(), _PodClock())
+        self.tables: list[str] = []
+        self._code = code
+        self._times = times
+
+    def insert(self, table: str, data, settings=None, **_kwargs) -> None:
+        self.tables.append(table)
+        if len(self.tables) <= self._times:
+            raise DatabaseError(f"Code: {self._code}. DB::Exception: refused")
+        self.writes.append(dict(settings or {}))
+
+
+@pytest.mark.parametrize(
+    ("write", "table"),
+    [
+        pytest.param(lambda c: c.set_watermark("h", 1), "hunt_watermark", id="watermark"),
+        pytest.param(
+            lambda c: c.set_safe_horizon_mark("h", "safe_from", 0), "hunt_watermark", id="mark"
+        ),
+        pytest.param(
+            lambda c: c.record_misses("h", 1, {"r": "why"}, (0, 1)), "hunt_run", id="miss"
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("code", "times", "tries"),
+    [
+        pytest.param(286, 0, 1, id="taken"),
+        pytest.param(286, 2, 3, id="turned-away-twice"),
+        pytest.param(286, 99, 5, id="never-taken"),
+        pytest.param(60, 1, 1, id="another-error"),
+    ],
+)
+def test_a_write_a_fire_rests_on_waits_its_turn_for_the_quorum(write, table, code, times, tries):
+    driver = _RefusingDriver(code, times)
+    lands = tries > times
+
+    with nullcontext() if lands else pytest.raises(DatabaseError):
+        write(_pod(driver, "w1"))
+
+    assert driver.tables == [table] * tries
+    assert [KEEP.items() | {("insert_quorum", 2)} <= sent.items() for sent in driver.writes] == (
+        [True] if lands else []
+    )
+
+
+@pytest.mark.parametrize(
+    ("renewals", "lost"),
+    [
+        pytest.param([True], False, id="renewed"),
+        pytest.param([DatabaseError("down"), True], False, id="renewed-at-the-second-try"),
+        pytest.param([DatabaseError("down")] * 2, True, id="none-landed-in-time"),
+        pytest.param([False], True, id="lapsed"),
+    ],
+)
+def test_a_run_may_write_until_a_peer_may_have_its_hunt(renewals, lost, monkeypatch):
+    now = 0.0
+    coord = ChCoordinator(object(), "dfe", lease_seconds=300, monotonic=lambda: now)
+    answers = iter(renewals)
+
+    def renew(_hunt_id: str, _fire: int) -> bool:
+        if isinstance(answer := next(answers), Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(coord, "renew", renew)
+    monkeypatch.setattr(coord, "give_back", lambda _hunt_id, _fire: None)
+    # The renewals of a run that is waiting on one long statement, 140 s apart.
+    waits = iter([False] * len(renewals) + [True])
+
+    def wait(_seconds: float) -> bool:
+        nonlocal now
+        now += 140
+        return next(waits)
+
+    with coord.held("h", 300):
+        coord.check_lease("h")
+        coord._keep_renewing("h", 300, SimpleNamespace(wait=wait))  # ty: ignore[invalid-argument-type]
+        if lost:
+            with pytest.raises(LeaseLostError):
+                coord.check_lease("h")
+        else:
+            coord.check_lease("h")
+    coord.check_lease("h")

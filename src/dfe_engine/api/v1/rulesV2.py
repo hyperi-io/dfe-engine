@@ -33,8 +33,6 @@ from scalo.api import (
     ListQuery,
     Page,
     ProblemError,
-    decode_page_token,
-    encode_page_token,
     list_query,
     paginate,
     sort_by_order,
@@ -55,7 +53,6 @@ from dfe_engine.api.deps import (
     Settings,
     SourceReg,
     allowed_at_system_or_own_org,
-    get_clickhouse_client,
     held_tenant_ids,
     reads_every_org,
     require_action,
@@ -67,7 +64,9 @@ from dfe_engine.api.review import (
     review_audit_detail,
     set_review_headers,
 )
+from dfe_engine.api.v1.hunts import HuntExecution, _data_database_client, executions_page
 from dfe_engine.api.v1.rule_creates import (
+    preview_tenant_ids,
     repeat_warning,
     save_new_rule,
     save_search_rule,
@@ -77,9 +76,13 @@ from dfe_engine.auth import AuthorizationError
 from dfe_engine.auth.audit import audit_permission_denied, audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.clickhouse.errors import caller_message
-from dfe_engine.hunts.customers import hunt_tenant_ids
-from dfe_engine.hunts.hunt_config_registry import HuntConfigNotFoundError, default_display_name
-from dfe_engine.hunts.rule_condition import RuleCondition, RuleConditionError, compile_condition
+from dfe_engine.hunts.hunt_config_registry import default_display_name
+from dfe_engine.hunts.rule_condition import (
+    RuleCondition,
+    RuleConditionError,
+    compile_condition,
+    refuse_labels,
+)
 from dfe_engine.hunts.rule_creation_service import CostEstimate, unknown_field_error
 from dfe_engine.hunts.rule_guard import (
     match_everything,
@@ -90,9 +93,9 @@ from dfe_engine.hunts.rule_guard import (
 from dfe_engine.hunts.rule_model import Rule, RuleText, Severity, SeverityName
 from dfe_engine.hunts.rule_model import RuleCreate as StoredRuleCreate
 from dfe_engine.hunts.rule_registry import RuleNotFoundError
-from dfe_engine.hunts.run_status import RuleExecutionRow, read_rule_executions
+from dfe_engine.hunts.run_status import read_rule_executions
 from dfe_engine.names import RuleName
-from dfe_engine.settings import DFESettings
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS
 
 router = APIRouter(prefix="/rules-v2", tags=["Rules V2"], dependencies=[WRITE_TURN])
 
@@ -280,8 +283,8 @@ class RulePreviewRequest(RuleText):
     name: str | None = Field(
         default=None,
         description=(
-            "The rule being edited. The volume preview then counts the orgs of the hunts "
-            "that run it and of the hunt it names, as its save would"
+            "The rule being edited. The volume preview then counts the orgs the hunts that "
+            "run it, and the hunt it names, run it for"
         ),
     )
     hunt_name: str | None = Field(
@@ -567,25 +570,10 @@ class RuleV2FromHyperdxResponse(BaseModel):
     sql_errors: list[SqlValidationError] = Field(default_factory=list)
 
 
-class RuleExecution(BaseModel):
+class RuleExecution(HuntExecution):
     """One finished fire of a hunt that names this rule. The rows it wrote are not included."""
 
-    execution_id: str = Field(
-        description="This fire's id: the hunt name and the scheduled fire, as {hunt}:{fire}"
-    )
     hunt_name: str = Field(description="Hunt whose fire this is")
-    fire: int = Field(description="Epoch seconds of the scheduled fire")
-    status: str = Field(description="completed, or failed when the fire raised")
-    rows_returned: int = Field(description="Rows the fire wrote. A failed fire is 0")
-    error: str | None = Field(
-        default=None,
-        description="Why the fire failed, or which rules a completed fire ran without. Absent otherwise",
-    )
-    execution_time_ms: float = Field(description="How long the fire took, in milliseconds")
-    cost_window_minutes: int = Field(
-        description="Lookback the alert-volume estimate counted over, 0 when it was not measured"
-    )
-    cost_estimate: CostEstimate
 
 
 # -- Endpoints ------------------------------------------------
@@ -750,7 +738,7 @@ def _create_rule_from_sql(
     def check(rule_id: str) -> Rule:
         named = {"name": body.saved_search_name or default_display_name(rule_id)}
         named_reading = replace(reading, request=reading.request.model_copy(update=named))
-        fence = _preview_tenant_ids(request, user, hunts, rule_id, None)
+        fence = preview_tenant_ids(request, user, hunts, rule_id, None)
         result = service.check_reading(named_reading, rule_id, tenant_ids=fence, plan=plan)
         _refuse_uncompilable(result)
         _refuse_matches_everything(result)
@@ -874,7 +862,7 @@ def preview_rule(
         hunt_name=hunt_name,
         cost_window_minutes=body.cost_window_minutes,
     )
-    fence = _preview_tenant_ids(request, user, hunts, body.name or "", hunt_name)
+    fence = preview_tenant_ids(request, user, hunts, body.name or "", hunt_name)
     result = _rule_service(settings).create_rule(svc_request, rule_id, tenant_ids=fence)
     return RulePreviewResponse(
         user_sql=result.rule.original_sql,
@@ -968,7 +956,8 @@ def list_rule_executions(
     Each item is one fire of one such hunt, named ``{hunt}:{fire}``: how many rows
     the fire wrote, the error when it failed, how long it took, and the alert-volume
     estimate over its cost window. A fire runs every rule in its hunt together, so
-    those figures are the fire's, and the rows themselves are not returned. A
+    those figures are the fire's, and the rows themselves are not returned. A fire
+    this rule missed by itself is ``failed`` here, though its hunt completed. A
     run-now that is still queued is not a fire yet. A rule no hunt names has an
     empty list, and so has a caller who may not list a hunt's own executions.
 
@@ -978,41 +967,21 @@ def list_rule_executions(
         registry.get(name)
     except RuleNotFoundError:
         raise ProblemError(404, f"Rule '{name}' not found", code="not_found") from None
+    except STORED_YAML_ERRORS as exc:
+        # Its history is what says since when.
+        logger.warning("stored rule unreadable", rule=name, error=str(exc))
 
     shown = not settings.auth.enabled or reads_every_org(request, user, scopes_dict["hunt_read"])
     hunt_ids = sorted(hunts.hunt_names_referencing_rule(name)) if shown else []
-    start = decode_page_token(query) + query.skip
     if not hunt_ids:
         return Page[RuleExecution](items=[], next_page_token=None, total_size=0)
 
-    try:
-        client, db = _data_database_client(settings)
-        rows, total = read_rule_executions(
-            client, db, hunt_ids, limit=query.page_size, offset=start
-        )
-    except Exception as exc:
-        if not _clickhouse_unreachable(exc):
-            logger.exception("could not list rule executions", rule=name, error=str(exc))
-            raise ProblemError(
-                500,
-                "The executions could not be listed and the cause was not a ClickHouse "
-                "connection failure; the error is in the engine log",
-                code="executions_unavailable",
-            ) from exc
-        logger.error("could not list rule executions", rule=name, error=str(exc))
-        raise ProblemError(
-            503,
-            "The hunt coordination tables in ClickHouse are unreachable, so the "
-            "executions could not be listed.",
-            code="clickhouse_unreachable",
-        ) from exc
-
-    end = start + query.page_size
-    next_token = encode_page_token(end, query) if end < total else None
-    return Page[RuleExecution](
-        items=[_rule_execution(row) for row in rows],
-        next_page_token=next_token,
-        total_size=total,
+    return executions_page(
+        RuleExecution,
+        query,
+        lambda **page: read_rule_executions(
+            *_data_database_client(settings), name, hunt_ids, **page
+        ),
     )
 
 
@@ -1089,7 +1058,7 @@ def update_rule(
         tenant_ids=held_tenant_ids(request, user, scopes_dict["rule_write"]),
     )
     _refuse_detection(rule, sql_errors)
-    updated = rule.model_copy(update={"created_at": existing.created_at})
+    updated = rule.edit_of(existing)
     outcome = registry.save(updated, created_by=user.user_id)
     apply_review_headers(response, outcome)
     audit_resource_change(user.user_id, "rule", name, "updated", review_audit_detail(outcome))
@@ -1159,45 +1128,6 @@ def _rule_service(settings: Settings):
         hunts=hunts,
         data_database=getattr(clickhouse, "effective_data_database", None),
     )
-
-
-def _preview_tenant_ids(
-    request: Request, user: CurrentUser, hunts: Any, rule: str, hunt_name: str | None
-) -> list[str] | None:
-    """The orgs a rule write's volume preview counts, or None for every org.
-
-    A rule a hunt runs, or names as its hunt, is counted over those hunts' customers,
-    as the compiled statements read them. Every rule is held to the orgs its author
-    may read as well, so a count never reports another org's rows.
-
-    Args:
-        request: The request, for the role definitions and the org registry.
-        user: The rule's author.
-        hunts: The hunt registry, or None where the deployment carries none.
-        rule: The rule's name.
-        hunt_name: The hunt the rule names as its own, if any.
-
-    Returns:
-        The tenant ids, sorted, or None when the author reads every org and no hunt
-        runs the rule.
-    """
-    readable = held_tenant_ids(request, user, scopes_dict["rule_write"])
-    running = set(hunts.hunt_names_referencing_rule(rule)) if hunts is not None else set()
-    if hunt_name:
-        running.add(hunt_name)
-    hunt_ids: set[str] | None = None
-    for hunt in sorted(running):
-        try:
-            definition = hunts.get(hunt) if hunts is not None else None
-        except HuntConfigNotFoundError:
-            continue
-        if definition is not None:
-            hunt_ids = (hunt_ids or set()) | set(hunt_tenant_ids(definition)[0])
-    if hunt_ids is None:
-        return readable
-    if readable is None:
-        return sorted(hunt_ids)
-    return sorted(hunt_ids & set(readable))
 
 
 def _associated_hunt_counts(hunts: Any) -> dict[str, int]:
@@ -1735,8 +1665,15 @@ def _refuse_detection(rule: Rule, sql_errors: list[SqlValidationError]) -> None:
     """Refuse, before anything is written, a detection a hunt cannot run.
 
     Raises:
-        ProblemError: 422 ``invalid_sql`` or ``rule_matches_everything``.
+        ProblemError: 422 ``validation_error`` for a title no detection can carry, else
+            ``invalid_sql`` or ``rule_matches_everything``.
     """
+    if refusal := refuse_labels(rule.name, "", (), rule.severity):
+        raise ProblemError(
+            422,
+            f"Rule not saved: a detection can't carry what the rule says of itself: {refusal}",
+            code=ErrorCode.VALIDATION_ERROR,
+        )
     if sql_errors:
         raise ProblemError(
             422,
@@ -1817,57 +1754,6 @@ def _refuse_matches_everything(result) -> None:
         code=ErrorCode.RULE_MATCHES_EVERYTHING,
         source=source_label(result.rule),
         where_clause=result.rule.where_clause,
-    )
-
-
-def _data_database_client(settings: DFESettings) -> tuple[Any, str]:
-    """The ClickHouse client and data database the coordination tables live in."""
-    return get_clickhouse_client(settings), settings.clickhouse.effective_data_database
-
-
-def _clickhouse_unreachable(exc: BaseException) -> bool:
-    """True only when *exc* means ClickHouse could not be reached.
-
-    A CONNECTION outage, or scalo's ServiceUnavailable once the reconnect budget is
-    spent. Everything else -- a query error, a missing table, a bug in this process
-    -- is NOT a reachability problem and must not be reported as one.
-    """
-    from scalo.resilience import ServiceUnavailable
-
-    from dfe_engine.clickhouse.errors import is_connection_error
-
-    return isinstance(exc, ServiceUnavailable) or is_connection_error(exc)
-
-
-def _execution_cost(row: RuleExecutionRow) -> CostEstimate:
-    """The stored estimate, or an unmeasured one when the fire did not record one."""
-    if row.cost_estimate:
-        try:
-            return CostEstimate.model_validate_json(row.cost_estimate)
-        except ValueError as exc:
-            logger.warning(
-                "stored hunt cost estimate does not parse",
-                hunt=row.hunt_id,
-                fire=row.fire,
-                error=str(exc),
-            )
-    return CostEstimate(
-        window_minutes=row.cost_window_minutes,
-        warnings=["The alert volume was not measured for this execution."],
-    )
-
-
-def _rule_execution(row: RuleExecutionRow) -> RuleExecution:
-    return RuleExecution(
-        execution_id=f"{row.hunt_id}:{row.fire}",
-        hunt_name=row.hunt_id,
-        fire=row.fire,
-        status=row.status,
-        rows_returned=row.rows_returned,
-        error=row.error or None,
-        execution_time_ms=row.execution_time_ms,
-        cost_window_minutes=row.cost_window_minutes,
-        cost_estimate=_execution_cost(row),
     )
 
 

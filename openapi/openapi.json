@@ -14283,7 +14283,7 @@
           "Rules"
         ],
         "summary": "Create Rule",
-        "description": "Create a new hunt rule via RuleCreationService.\n\nThe rule is written as SQL, as a ``where_clause`` on ``source``, or as a structured\n``condition``, which the engine compiles to the SQL and stores with it. A named\n``source`` must be a registered source. The service applies CEL->SQL transpilation,\nvalidates column references, and optionally estimates query cost. A rule whose SQL\nthe hunt runner could not compile is refused with 422. A ``_json`` path the source's\nrecent rows never carried comes back as a warning. The cost preview counts only the\norgs the hunts running the rule read, cut to the orgs its author may read.\n\nA production+team write is routed to a review branch instead of the branch the\nrunner git-syncs, and the ``X-DFE-Review-Required`` header says so.",
+        "description": "Create a new hunt rule via RuleCreationService.\n\nThe rule is written as SQL, as a ``where_clause`` on ``source``, or as a structured\n``condition``, which the engine compiles to the SQL and stores with it. A named\n``source`` must be a registered source. The service applies CEL->SQL transpilation,\nvalidates column references, and optionally estimates query cost. A rule whose SQL\nthe hunt runner could not compile is refused with 422. A ``_json`` path the source's\nrecent rows never carried comes back as a warning. The cost preview counts only the\norgs the hunts running the rule run it for, cut to the orgs its author may read.\n\nA production+team write is routed to a review branch instead of the branch the\nrunner git-syncs, and the ``X-DFE-Review-Required`` header says so.",
         "operationId": "rules.create",
         "requestBody": {
           "required": true,
@@ -15795,7 +15795,7 @@
           "Rules V2"
         ],
         "summary": "List Rule Executions",
-        "description": "List the finished fires of the hunts that name this rule, newest first.\n\nEach item is one fire of one such hunt, named ``{hunt}:{fire}``: how many rows\nthe fire wrote, the error when it failed, how long it took, and the alert-volume\nestimate over its cost window. A fire runs every rule in its hunt together, so\nthose figures are the fire's, and the rows themselves are not returned. A\nrun-now that is still queued is not a fire yet. A rule no hunt names has an\nempty list, and so has a caller who may not list a hunt's own executions.\n\n503 is reserved for ClickHouse actually being unreachable.",
+        "description": "List the finished fires of the hunts that name this rule, newest first.\n\nEach item is one fire of one such hunt, named ``{hunt}:{fire}``: how many rows\nthe fire wrote, the error when it failed, how long it took, and the alert-volume\nestimate over its cost window. A fire runs every rule in its hunt together, so\nthose figures are the fire's, and the rows themselves are not returned. A fire\nthis rule missed by itself is ``failed`` here, though its hunt completed. A\nrun-now that is still queued is not a fire yet. A rule no hunt names has an\nempty list, and so has a caller who may not list a hunt's own executions.\n\n503 is reserved for ClickHouse actually being unreachable.",
         "operationId": "rules-v2.executions.list",
         "parameters": [
           {
@@ -18381,7 +18381,7 @@
           "hunts"
         ],
         "summary": "List Hunts",
-        "description": "List persisted hunt configurations, each with its run state, paginated.\n\nRun state comes from ONE ClickHouse read across every listed hunt: the watermark\n(last run), the lease (running now), hunt_state (too aggressive) and hunt_run\n(rows the last run wrote, and the ``error`` of a newest fire that failed). Next due is\nderived, not stored. A hunt naming a rule with no stored rule file carries\n``missing_rules`` and an ``error``.",
+        "description": "List persisted hunt configurations, each with its run state, paginated.\n\nRun state comes from ONE ClickHouse read across every listed hunt: the watermark\n(last run), the lease (running now), hunt_state (too aggressive) and hunt_run\n(rows the last run wrote, and the ``error`` of a newest fire that failed). Next due is\nderived, not stored. A hunt naming a rule with no stored rule file carries\n``missing_rules``, and an ``error`` where the runner can't fire it without the rule.",
         "operationId": "hunts.list",
         "parameters": [
           {
@@ -18836,7 +18836,7 @@
           "hunts"
         ],
         "summary": "Get Hunt",
-        "description": "Get full hunt configuration by file name, with the runner's stop on it if any.\n\nEach rule item carries the stored rule's description. A hunt naming a rule with\nno stored rule file carries ``missing_rules`` and an ``error``, and that item's\ndescription is absent. Any other ``error`` is why the hunt's newest fire failed.",
+        "description": "Get full hunt configuration by file name, with the runner's stop on it if any.\n\nEach rule item carries the stored rule's description. A hunt naming a rule with\nno stored rule file carries ``missing_rules``, and an ``error`` where the runner can't\nfire it without the rule. That item's description is absent. Any other ``error`` is why the hunt's newest fire failed.\n``missed_rules`` are those the last completed fire ran without.",
         "operationId": "hunts.get",
         "parameters": [
           {
@@ -18927,7 +18927,7 @@
           "hunts"
         ],
         "summary": "Update Hunt",
-        "description": "Replace an existing hunt configuration, resolving its customers afresh.\n\nA rule that stays in the hunt keeps its stored entry, per-rule source and target\nincluded. A rule the edit adds is stored by name. The rule and results-table checks\nof the create apply to the kept entries, except that ClickHouse is not asked to plan\na hunt the update leaves disabled.\n\nA production+team write is routed to a review branch instead of the branch the\nrunner git-syncs, and the ``X-DFE-Review-Required`` header says so. 422\n``unknown_org`` when a customer names no registered org, 422 ``unknown_rule`` when a\nrule newly named has no stored rule file. 403 ``org_not_granted`` when the edit\nchanges the customers and names one the caller may not read.",
+        "description": "Replace an existing hunt configuration, resolving its customers afresh.\n\nA rule that stays in the hunt keeps its stored entry, per-rule source and target\nincluded. A rule the edit adds is stored by name. The rule and results-table checks\nof the create apply to the kept entries, except that ClickHouse is not asked to plan\na hunt the update leaves disabled.\n\nA production+team write is routed to a review branch instead of the branch the\nrunner git-syncs, and the ``X-DFE-Review-Required`` header says so. 422\n``unknown_org`` when a customer names no registered org, 422 ``unknown_rule`` when a\nrule newly named has no stored rule file. 422 ``validation_error`` when the hunt has\n``org_lists`` and the edit changes its customers, or adds a rule while it is enabled,\nwhich no list is for.\n403 ``org_not_granted`` when the edit changes the customers and names one the caller\nmay not read.",
         "operationId": "hunts.apply",
         "parameters": [
           {
@@ -46198,7 +46198,18 @@
             },
             "type": "object",
             "title": "Customer Tenant Ids",
-            "description": "Each customer's tenant ids, resolved when the hunt was saved: the _org_id values the runner reads. A customer missing here stops every run."
+            "description": "Each customer's tenant ids, resolved when the hunt was saved: the _org_id values the runner reads. A customer missing here stops every run, or with org_lists is a miss for each rule listing it."
+          },
+          "org_lists": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": "object",
+            "title": "Org Lists",
+            "description": "Lists of orgs the rules of a generated hunt name, empty for any other. Read back by GET alone"
           },
           "auto_disabled_at": {
             "anyOf": [
@@ -46224,7 +46235,22 @@
             },
             "type": "array",
             "title": "Missing Rules",
-            "description": "Rules the hunt names that no stored rule file backs, so it cannot fire"
+            "description": "Rules the hunt names that no stored rule file backs"
+          },
+          "missed_rules": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/MissedRule"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Missed Rules",
+            "description": "Rules that missed the last completed fire, which ran the others. Null when ClickHouse didn't say, and in the answer to a write"
           },
           "error": {
             "type": "string",
@@ -46290,12 +46316,12 @@
           "status": {
             "type": "string",
             "title": "Status",
-            "description": "completed, or failed when the fire raised"
+            "description": "completed, or failed when the fire raised or the rule missed it"
           },
           "rows_returned": {
             "type": "integer",
             "title": "Rows Returned",
-            "description": "Rows the fire wrote. A failed fire is 0"
+            "description": "Rows the fire wrote, for all its rules. 0 where it or the rule failed"
           },
           "error": {
             "anyOf": [
@@ -46307,7 +46333,7 @@
               }
             ],
             "title": "Error",
-            "description": "Why the fire failed, or which rules a completed fire ran without. Absent otherwise"
+            "description": "Why the fire failed, the window the rule missed for some org and why, or which rules a completed fire ran without. Absent otherwise"
           },
           "execution_time_ms": {
             "type": "number",
@@ -46334,7 +46360,7 @@
           "cost_estimate"
         ],
         "title": "HuntExecution",
-        "description": "One finished fire of a hunt. The rows it wrote are not included."
+        "description": "One finished fire of a hunt, as it went for a rule where one is asked about.\n\nThe rows it wrote are not included."
       },
       "HuntRuleEntry": {
         "properties": {
@@ -46387,6 +46413,38 @@
               }
             ],
             "title": "Initial Checkpoint Lookback Minutes"
+          },
+          "orgs": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Orgs",
+            "description": "Which of the hunt's org_lists the rule is for, absent in a hunt with none. This, held, over and fault are read back by GET alone"
+          },
+          "held": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Held",
+            "description": "Each org of those the rule doesn't run for, with why"
+          },
+          "over": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Over",
+            "description": "Each org the rule runs for above its limit, with the count that is over"
+          },
+          "fault": {
+            "type": "string",
+            "title": "Fault",
+            "description": "Why the runner can't tell which orgs the rule is for, else empty",
+            "default": ""
           }
         },
         "type": "object",
@@ -46681,7 +46739,7 @@
             },
             "type": "array",
             "title": "Missing Rules",
-            "description": "Rules the hunt names that no stored rule file backs, so it cannot fire"
+            "description": "Rules the hunt names that no stored rule file backs"
           },
           "error": {
             "type": "string",
@@ -49271,6 +49329,27 @@
         ],
         "title": "MetricsResponse",
         "description": "An instance's current gauges and its rates over a window."
+      },
+      "MissedRule": {
+        "properties": {
+          "rule_name": {
+            "type": "string",
+            "title": "Rule Name",
+            "description": "The rule's file name"
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason",
+            "description": "The window it missed, and why"
+          }
+        },
+        "type": "object",
+        "required": [
+          "rule_name",
+          "reason"
+        ],
+        "title": "MissedRule",
+        "description": "A rule that didn't read the window of its hunt's last completed fire for every org."
       },
       "NonEmptyDict_str_SchemaVersionCreate_": {
         "additionalProperties": {
@@ -54559,11 +54638,6 @@
             "title": "Execution Id",
             "description": "This fire's id: the hunt name and the scheduled fire, as {hunt}:{fire}"
           },
-          "hunt_name": {
-            "type": "string",
-            "title": "Hunt Name",
-            "description": "Hunt whose fire this is"
-          },
           "fire": {
             "type": "integer",
             "title": "Fire",
@@ -54572,12 +54646,12 @@
           "status": {
             "type": "string",
             "title": "Status",
-            "description": "completed, or failed when the fire raised"
+            "description": "completed, or failed when the fire raised or the rule missed it"
           },
           "rows_returned": {
             "type": "integer",
             "title": "Rows Returned",
-            "description": "Rows the fire wrote. A failed fire is 0"
+            "description": "Rows the fire wrote, for all its rules. 0 where it or the rule failed"
           },
           "error": {
             "anyOf": [
@@ -54589,7 +54663,7 @@
               }
             ],
             "title": "Error",
-            "description": "Why the fire failed, or which rules a completed fire ran without. Absent otherwise"
+            "description": "Why the fire failed, the window the rule missed for some org and why, or which rules a completed fire ran without. Absent otherwise"
           },
           "execution_time_ms": {
             "type": "number",
@@ -54603,18 +54677,23 @@
           },
           "cost_estimate": {
             "$ref": "#/components/schemas/CostEstimate"
+          },
+          "hunt_name": {
+            "type": "string",
+            "title": "Hunt Name",
+            "description": "Hunt whose fire this is"
           }
         },
         "type": "object",
         "required": [
           "execution_id",
-          "hunt_name",
           "fire",
           "status",
           "rows_returned",
           "execution_time_ms",
           "cost_window_minutes",
-          "cost_estimate"
+          "cost_estimate",
+          "hunt_name"
         ],
         "title": "RuleExecution",
         "description": "One finished fire of a hunt that names this rule. The rows it wrote are not included."
@@ -54985,7 +55064,7 @@
               }
             ],
             "title": "Name",
-            "description": "The rule being edited. The volume preview then counts the orgs of the hunts that run it and of the hunt it names, as its save would"
+            "description": "The rule being edited. The volume preview then counts the orgs the hunts that run it, and the hunt it names, run it for"
           },
           "hunt_name": {
             "anyOf": [

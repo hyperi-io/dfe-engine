@@ -273,6 +273,8 @@ class HuntResultSchema:
         source_table: str,
         hunt_name: str,
         severity: str,
+        rule_author: str = "",
+        rule_tags: Sequence[str] = (),
     ) -> str:
         """Build the SELECT column expression for a hunt rule.
 
@@ -286,6 +288,8 @@ class HuntResultSchema:
             source_table: Source table being scanned.
             hunt_name: Parent hunt name.
             severity: Detection severity level.
+            rule_author: Who wrote the rule.
+            rule_tags: The rule's tags.
 
         Returns:
             SELECT expression string (without the SELECT keyword).
@@ -297,18 +301,22 @@ class HuntResultSchema:
             parts.append(col.name)
 
         # Hunt detection columns
-        literals = {
+        texts = {
             "rule_id": rule_id,
             "rule_name": rule_name,
             "source_table": source_table,
             "hunt_name": hunt_name,
             "severity": severity,
+            "rule_author": rule_author,
         }
+        literals = {name: quote_literal(text) for name, text in texts.items()}
+        tags = ", ".join(map(quote_literal, rule_tags))
+        literals["rule_tags"] = f"CAST([{tags}], 'Array(String)')"
         for dc in hunt_detection_columns():
             if dc.select_expr:
                 parts.append(f"{dc.select_expr} AS {dc.name}")
             else:
-                parts.append(f"{quote_literal(literals[dc.name])} AS {dc.name}")
+                parts.append(f"{literals[dc.name]} AS {dc.name}")
 
         # JSON copy of the full matched record
         if self._include_json_copy and self._has_json:
@@ -328,6 +336,8 @@ class HuntResultSchema:
         rule_name: str,
         hunt_name: str,
         severity: str,
+        rule_author: str = "",
+        rule_tags: Sequence[str] = (),
         timestamp_placeholder: str = "{timestamp_condition}",
         tenant_ids: Sequence[str] | None = None,
         unseen_condition: str = "",
@@ -350,6 +360,8 @@ class HuntResultSchema:
             rule_name: Human-readable rule name.
             hunt_name: Parent hunt name.
             severity: Detection severity level.
+            rule_author: Who wrote the rule.
+            rule_tags: The rule's tags.
             timestamp_placeholder: Placeholder for checkpoint time bounds.
             tenant_ids: The orgs the statement may read. None reads every org.
             unseen_condition: The conjunct leaving out rows already detected, or empty.
@@ -364,6 +376,8 @@ class HuntResultSchema:
             source_table=source_table,
             hunt_name=hunt_name,
             severity=severity,
+            rule_author=rule_author,
+            rule_tags=rule_tags,
         )
 
         matched = matching_rows(

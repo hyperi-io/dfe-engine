@@ -820,6 +820,7 @@ class TestEnvOverrides:
         ("path", "env", "default", "raw", "expected"),
         [
             ("hunts.phase_spread_fraction", "HUNTS_PHASE_SPREAD_FRACTION", 0.8, "0.5", 0.5),
+            ("hunts.max_memory_usage", "HUNTS_MAX_MEMORY_USAGE", 6656 * 1024**2, "0", 0),
             ("hunts.autodisable.enabled", "HUNTS_AUTODISABLE_ENABLED", True, "false", False),
             ("hunts.autodisable.failures", "HUNTS_AUTODISABLE_FAILURES", 3, "5", 5),
             (

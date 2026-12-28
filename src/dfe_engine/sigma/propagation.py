@@ -41,8 +41,6 @@ The hunt runner reads a source as ``database.table``, so every generated rule an
 hunt names the table in the data database the propagator is given.
 """
 
-import hashlib
-from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -51,31 +49,43 @@ from sigma.rule import SigmaRule
 
 from dfe_engine.gitcrud import ResourceNotFoundError
 from dfe_engine.gitcrud.routing import ReviewRouting, WriteOutcome
-from dfe_engine.hunts.customers import CUSTOMER_TENANT_IDS
+from dfe_engine.hunts.customers import CUSTOMER_TENANT_IDS, orgs_of
+from dfe_engine.hunts.deploy_repo import EditedMeanwhileError
 from dfe_engine.hunts.hunt_config_registry import (
     HuntConfigNotFoundError,
     HuntConfigRegistry,
     default_display_name,
 )
-from dfe_engine.hunts.rule_condition import MAX_WHERE_BYTES, RESERVED_TOKENS
+from dfe_engine.hunts.rule_condition import MAX_WHERE_BYTES, refuse_labels
 from dfe_engine.hunts.rule_guard import refuse_rule_condition
 from dfe_engine.hunts.rule_model import Rule
 from dfe_engine.hunts.rule_names import rule_entries
 from dfe_engine.hunts.rule_registry import RuleNotFoundError, RuleRegistry
 from dfe_engine.hunts.rule_rewriter import strip_time_placeholder
 from dfe_engine.orgs.tenant_scope import tenant_ids_by_org
-from dfe_engine.sigma.catalog import SigmaCatalogStore, SigmaSelectionStore, as_text
-from dfe_engine.sigma.condition import Constant, Node, bind, rule_condition
+from dfe_engine.sigma.bound_condition import to_yaml, where_hash
+from dfe_engine.sigma.catalog import (
+    SigmaCatalogStore,
+    SigmaSelectionStore,
+    as_text,
+    stored_provenance,
+)
+from dfe_engine.sigma.condition import bind, rule_condition
 from dfe_engine.sigma.naming import lower_logsource, unmarked
+from dfe_engine.sigma.nodes import Constant, Node
 from dfe_engine.sigma.plain_sql import write_condition
 from dfe_engine.sigma.rule_fields import RuleFields
 from dfe_engine.sigma.source_mapper import SigmaSourceMapper
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS
 
 # Prefixes for the deterministic generated-artifact names. A binding rule keys on
 # (source, sigma id) so a rule that matches N sources yields N distinct bindings.
 # A hunt keys on source so all of a source's bindings share ONE per-source hunt.
 BINDING_RULE_PREFIX = "sigma"
 SIGMA_HUNT_PREFIX = "sigma_hunt"
+
+# What a write raises for its own rule or hunt. A deploy repo it can't write to raises others.
+_OWN_FAULTS = (*STORED_YAML_ERRORS, EditedMeanwhileError)
 
 # Sigma severity levels -> the Rule severity vocabulary (low/medium/high/critical).
 # Sigma additionally has 'informational', which maps to the lowest DFE severity.
@@ -102,11 +112,6 @@ def binding_rule_id(sigma_id: str, source: str) -> str:
 def sigma_hunt_name(source: str) -> str:
     """Deterministic per-source hunt name that runs a source's sigma bindings."""
     return f"{SIGMA_HUNT_PREFIX}_{source}"
-
-
-def _where_hash(where_clause: str) -> str:
-    """Short stable hash of a generated WHERE clause (binding hand-edit detector)."""
-    return hashlib.sha256(where_clause.encode("utf-8")).hexdigest()[:16]
 
 
 class NoReadableFieldError(ValueError):
@@ -136,18 +141,22 @@ class Converted:
         log_source: The log source test, empty where the log source means every event.
         condition: The rule's own condition.
         missing: The fields the rule tests that the source lacks.
+        bound_condition: The two as the hunt runner reads them from the rule's file.
     """
 
     log_source: str
     condition: str
     missing: list[str]
+    bound_condition: dict[str, Any]
 
     @property
     def where(self) -> str:
         """The WHERE clause of the rule run by itself."""
-        if not self.log_source:
-            return self.condition
-        return f"({self.log_source} AND {self.condition})"
+        return _both(self.log_source, self.condition)
+
+
+def _both(log_source: str, condition: str) -> str:
+    return f"({log_source} AND {condition})" if log_source else condition
 
 
 def bind_rule(rule_dict: dict[str, Any], fields: RuleFields) -> BoundRule:
@@ -205,22 +214,37 @@ def convert_detection_to_where(
     """
     bound = bind_rule(rule_dict, fields)
     scope = bound.log_source
+    log_source = "" if isinstance(scope, Constant) else write_condition(scope, fields)
+    condition = write_condition(bound.condition, fields)
     converted = Converted(
-        "" if isinstance(scope, Constant) else write_condition(scope, fields),
-        write_condition(bound.condition, fields),
+        log_source,
+        condition,
         bound.missing,
+        to_yaml(scope, bound.condition, fields, _both(log_source, condition)),
     )
     if (size := len(converted.where.encode())) > MAX_WHERE_BYTES:
         raise ValueError(f"the condition is {size} bytes, and a hunt can run {MAX_WHERE_BYTES}")
     if refusal := refuse_rule_condition(converted.where):
         raise ValueError(refusal)
-    # The runner replaces this one and fills the others, in the title as in the condition.
+    if strip_time_placeholder(converted.where) != converted.where:
+        raise ValueError("the condition holds {timestamp_condition}, which a hunt fills")
     title = str(rule_dict.get("title", "")) if title is None else title
-    if strip_time_placeholder(converted.where) != converted.where or any(
-        token in title for token in RESERVED_TOKENS
-    ):
-        raise ValueError(f"the rule holds one of {', '.join(RESERVED_TOKENS)}, which a hunt fills")
+    if refusal := refuse_labels(_binding_name(title), **_origin(rule_dict)):
+        raise ValueError(refusal)
     return converted
+
+
+def _origin(rule_dict: dict[str, Any]) -> dict[str, Any]:
+    """The author and tags a Sigma rule's detections have."""
+    return {
+        "author": str(rule_dict.get("author") or ""),
+        "tags": [str(tag) for tag in rule_dict.get("tags") or ()],
+    }
+
+
+def _binding_name(title: str) -> str:
+    """What a binding of the sigma rule *title* is called."""
+    return f"[sigma] {title}"
 
 
 def _binding_title(sigma_id: str, doc: dict[str, Any]) -> str:
@@ -243,7 +267,7 @@ def sigma_level(rule_dict: dict[str, Any]) -> str:
 
 def _catalogue_drifted(doc: dict[str, Any]) -> bool:
     """True when the SIGMA catalogue rule is locally edited or carries drift."""
-    prov = doc.get("provenance", {}) or {}
+    prov = stored_provenance(doc)
     return bool(prov.get("local_edited", False)) or bool(prov.get("drift", False))
 
 
@@ -258,36 +282,38 @@ def binding_hand_edited(rule: Rule) -> bool:
     stored = prov.get("generated_hash")
     if not stored:
         return False
-    return _where_hash(rule.where_clause) != stored
+    return where_hash(rule.where_clause) != stored
 
 
 def build_binding_rule(
     sigma_id: str,
     doc: dict[str, Any],
     source: str,
-    where_clause: str,
+    converted: Converted,
     *,
     database: str,
     table: str,
-    missing_fields: Sequence[str] = (),
 ) -> Rule:
     """Build the sigma-bound DFE Rule, which reads the source's *table*.
 
     It carries the ``sigma_rule_id`` back-reference and a
     ``sigma_provenance`` marker snapshot of the catalogue state + a WHERE-clause
-    hash for later hand-edit detection. ``missing_fields`` are the fields the rule
-    tests that the source lacks, kept so an operator can see what the rule can't check.
+    hash for later hand-edit detection. The fields the source lacks are kept so an
+    operator can see what the rule can't check.
     """
+    where_clause = converted.where
     rule_dict = doc.get("rule", {}) or {}
     prov = doc.get("provenance", {}) or {}
     return Rule(
         rule_id=binding_rule_id(sigma_id, source),
-        name=f"[sigma] {_binding_title(sigma_id, doc)}",
+        name=_binding_name(_binding_title(sigma_id, doc)),
         severity=sigma_level(rule_dict),
         source=source,
         source_db=database,
         source_table=table,
         where_clause=where_clause,
+        bound_condition=converted.bound_condition,
+        origin=_origin(rule_dict),
         original_sql="",
         hunt_name=sigma_hunt_name(source),
         sigma_rule_id=sigma_id,
@@ -297,8 +323,8 @@ def build_binding_rule(
             "upstream_modified": as_text(prov.get("upstream_modified")),
             "sigma_local_edited": bool(prov.get("local_edited", False)),
             "sigma_drift": bool(prov.get("drift", False)),
-            "generated_hash": _where_hash(where_clause),
-            "missing_fields": list(missing_fields),
+            "generated_hash": where_hash(where_clause),
+            "missing_fields": converted.missing,
         },
     )
 
@@ -407,6 +433,19 @@ class SigmaPropagator:
 
     # -- source binding --
 
+    def _catalog_rule(self, sigma_id: str) -> dict[str, Any]:
+        """The catalogue's file for a rule.
+
+        Raises:
+            ResourceNotFoundError: The catalogue has none.
+            ValueError: The file isn't one, or one of ``STORED_YAML_ERRORS`` where it can't
+                be read.
+        """
+        doc = self._catalog.get_rule(sigma_id)
+        if not isinstance(doc, dict) or not isinstance(doc.get("rule") or {}, dict):
+            raise ValueError("its catalogue file doesn't hold a rule")
+        return doc
+
     def _sources_for(self, doc: dict[str, Any]) -> list[str]:
         """Source labels a sigma rule's logsource maps to (via SigmaSourceMapper)."""
         logsource = (doc.get("rule", {}) or {}).get("logsource", {}) or {}
@@ -426,8 +465,7 @@ class SigmaPropagator:
         sigma_id: str,
         doc: dict[str, Any],
         source: str,
-        where: str,
-        missing: list[str],
+        converted: Converted,
         *,
         force: bool,
     ) -> tuple[str, WriteOutcome | None]:
@@ -437,14 +475,12 @@ class SigmaPropagator:
         outcome of the write (None when nothing was written, or gitops is off).
         Honours drift: an EXISTING binding is not regenerated when the catalogue
         rule drifted OR the binding was hand-edited, unless ``force``.
+
+        Raises:
+            EditedMeanwhileError: The binding's file changed after it was read here.
+            ValueError: The rule, or the file it is stored in, is no rule a hunt can read.
         """
-        rid = binding_rule_id(sigma_id, source)
-        existing: Rule | None = None
-        if self._rules.exists(rid):
-            try:
-                existing = self._rules.get(rid)
-            except RuleNotFoundError:
-                existing = None
+        text, existing = self._rules.read(binding_rule_id(sigma_id, source))
 
         if existing is not None and not force:
             if _catalogue_drifted(doc) or binding_hand_edited(existing):
@@ -454,16 +490,15 @@ class SigmaPropagator:
             sigma_id,
             doc,
             source,
-            where,
+            converted,
             database=self._database,
             table=self._mapper.get_source(source).table_name,
-            missing_fields=missing,
         )
         if existing is not None:
             # Preserve the original creation time so a re-propagate of an
             # unchanged rule is a true content no-op (no churn commit).
             rule = rule.model_copy(update={"created_at": existing.created_at})
-        outcome = self._rules.save(rule, created_by=self._actor)
+        outcome = self._rules.save(rule, created_by=self._actor, expected=text)
         return ("updated" if existing is not None else "created"), outcome
 
     # -- hunt binding (Task B) --
@@ -484,12 +519,13 @@ class SigmaPropagator:
         bindings) and their per-rule YAML overrides - only ABSENT bindings are
         appended, mirroring the PUT /hunts merge contract. A brand-new hunt is
         seeded with sensible defaults the operator can later adjust via PUT.
+
+        Raises:
+            EditedMeanwhileError: The hunt's file changed after it was read here.
+            ValueError: The hunt's rules each name an org list, and one added has none.
         """
         hunt_name = sigma_hunt_name(source)
-        try:
-            existing = self._hunts.get(hunt_name)
-        except HuntConfigNotFoundError:
-            existing = None
+        text, existing = self._hunts.read(hunt_name)
 
         if existing is None:
             table = self._mapper.get_source(source).table_name
@@ -504,11 +540,14 @@ class SigmaPropagator:
                 "rules": [{"rule_name": rid} for rid in rule_ids],
             }
         else:
-            config = dict(existing)
             merged = _merged_rule_entries(existing.get("rules"), rule_ids)
-            config["rules"] = merged
+            try:
+                orgs_of(existing, merged[-1])
+            except ValueError as exc:
+                raise ValueError(f"a rule added to it {exc}") from exc
+            config = {**existing, "rules": merged}
 
-        outcome = self._hunts.save(hunt_name, config, created_by=self._actor)
+        outcome = self._hunts.save(hunt_name, config, created_by=self._actor, expected=text)
         return hunt_name, outcome
 
     def stored_hunts(self) -> dict[str, dict[str, Any]]:
@@ -519,14 +558,14 @@ class SigmaPropagator:
         sources: set[str] = set()
         for sigma_id in self._selection.list_selected():
             try:
-                sources.update(self._sources_for(self._catalog.get_rule(sigma_id)))
-            except ResourceNotFoundError, ValueError:
-                continue
+                sources.update(self._sources_for(self._catalog_rule(sigma_id)))
+            except (ResourceNotFoundError, *STORED_YAML_ERRORS):
+                continue  # The run names it.
         stored: dict[str, dict[str, Any]] = {}
         for name in map(sigma_hunt_name, sorted(sources)):
             try:
                 hunt = self._hunts.get(name)
-            except HuntConfigNotFoundError:
+            except (HuntConfigNotFoundError, *STORED_YAML_ERRORS):
                 continue
             if hunt.get("enabled", True) is not False:
                 stored[name] = hunt
@@ -590,14 +629,12 @@ class SigmaPropagator:
 
         for sigma_id in selected:
             try:
-                doc = self._catalog.get_rule(sigma_id)
+                doc = self._catalog_rule(sigma_id)
+                sources = self._sources_for(doc)
             except ResourceNotFoundError:
                 report.warnings.append(f"selected rule {sigma_id} is not in the catalogue")
                 continue
-
-            try:
-                sources = self._sources_for(doc)
-            except ValueError as exc:
+            except STORED_YAML_ERRORS as exc:
                 report.failed.append({"sigma_rule_id": sigma_id, "source": "", "error": str(exc)})
                 continue
             if not sources:
@@ -632,9 +669,16 @@ class SigmaPropagator:
                     )
                     continue
                 rid = binding_rule_id(sigma_id, source)
-                status, outcome = self._apply_binding(
-                    sigma_id, doc, source, converted.where, converted.missing, force=force
-                )
+                try:
+                    status, outcome = self._apply_binding(
+                        sigma_id, doc, source, converted, force=force
+                    )
+                except _OWN_FAULTS as exc:
+                    logger.warning("sigma propagate: rule not saved", rule_id=rid, error=str(exc))
+                    report.failed.append(
+                        {"sigma_rule_id": sigma_id, "source": source, "error": str(exc)}
+                    )
+                    continue
                 routing.record(outcome)
                 if status == "created":
                     report.created.append(rid)
@@ -650,13 +694,18 @@ class SigmaPropagator:
 
         if create_hunts:
             for source in sorted(bindings_by_source):
-                hunt, outcome = self._bind_hunt(
-                    source,
-                    bindings_by_source[source],
-                    cron=hunt_cron,
-                    target_table=hunt_target_table,
-                    customers=customers,
-                )
+                try:
+                    hunt, outcome = self._bind_hunt(
+                        source,
+                        bindings_by_source[source],
+                        cron=hunt_cron,
+                        target_table=hunt_target_table,
+                        customers=customers,
+                    )
+                except _OWN_FAULTS as exc:
+                    name = sigma_hunt_name(source)
+                    report.warnings.append(f"hunt {name} was left as it is: {exc}")
+                    continue
                 routing.record(outcome)
                 report.hunts_touched.append(hunt)
 
@@ -731,14 +780,16 @@ class SigmaPropagator:
         orphaned = False
         hunts = self._hunts.hunt_names_referencing_rule(rule_id)
         try:
-            doc = self._catalog.get_rule(sigma_id) if sigma_id else None
+            doc = self._catalog_rule(sigma_id) if sigma_id else None
         except ResourceNotFoundError:
             doc = None
+        except STORED_YAML_ERRORS:
+            doc = {}
         if sigma_id and doc is None:
             orphaned = True
         elif doc is not None:
             catalogue_drift = _catalogue_drifted(doc)
-            live_upstream = as_text((doc.get("provenance", {}) or {}).get("upstream_modified"))
+            live_upstream = as_text(stored_provenance(doc).get("upstream_modified"))
             if live_upstream != prov.get("upstream_modified"):
                 catalogue_drift = True
 
@@ -769,6 +820,10 @@ class SigmaPropagator:
         folded routing of the rule delete plus every hunt write the unlink caused.
         A generated per-source hunt that is emptied by the unlink is deleted. Any
         other hunt is left with the binding removed.
+
+        Raises:
+            EditedMeanwhileError: A hunt changed while the rule was taken out of it. The
+                rule stays, so the delete can be sent again.
         """
         try:
             rule = self._rules.get(rule_id)
@@ -786,9 +841,8 @@ class SigmaPropagator:
 
     def _unlink_rule_from_hunt(self, hunt_name: str, rule_id: str) -> WriteOutcome | None:
         """Remove ``rule_id`` from a hunt. Delete the hunt if it is left empty."""
-        try:
-            config = self._hunts.get(hunt_name)
-        except HuntConfigNotFoundError:
+        text, config = self._hunts.read(hunt_name)
+        if config is None:
             return None
         remaining = [
             entry
@@ -797,10 +851,10 @@ class SigmaPropagator:
         ]
         if not remaining:
             # An empty hunt is invalid (min one rule). Drop it entirely.
-            return self._hunts.delete(hunt_name)
+            return self._hunts.delete(hunt_name, expected=text)
         config = dict(config)
         config["rules"] = remaining
-        return self._hunts.save(hunt_name, config, created_by=self._actor)
+        return self._hunts.save(hunt_name, config, created_by=self._actor, expected=text)
 
 
 # -- hunt rule-list helpers (mirror the PUT /hunts merge contract) --

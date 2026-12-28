@@ -59,6 +59,7 @@ def test_the_whole_instrument_set_is_registered_up_front(manager):
         ("gauge", "hunt_observed_mem_peak_bytes"),
         ("gauge", "hunt_observed_cpu_wait_seconds"),
         ("counter", "hunt_autodisabled_total"),
+        ("gauge", "hunt_rules_missed"),
     ]
 
 
@@ -84,6 +85,7 @@ def test_no_backend_registers_nothing_and_records_nothing():
     metrics.run_completed("h", duration_seconds=1.0)
     metrics.run_failed("h", duration_seconds=1.0)
     metrics.rows_written("h", 5)
+    metrics.rules_missed("h", 1)
     metrics.overrun("h")
     metrics.claim("h", won=True)
     metrics.backlog(3)
@@ -98,6 +100,16 @@ def test_no_backend_registers_nothing_and_records_nothing():
     metrics.phase_offset("h", 1)
     metrics.phase_shift("h", 1)
     metrics.auto_disabled("h", reason="resource_limit:241")
+
+
+def test_the_rules_missed_are_the_last_fires(manager):
+    metrics = HuntRunnerMetrics(manager)
+    for count in (3, 1):
+        metrics.rules_missed("h", count)
+
+    assert manager.observed("hunt_rules_missed") == [
+        Observation("hunt_rules_missed", {"hunt_id": "h"}, "set", count) for count in (3, 1)
+    ]
 
 
 def test_a_completed_fire_counts_once_and_records_its_duration(manager):

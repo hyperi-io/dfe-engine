@@ -84,15 +84,13 @@ def test_the_safe_horizon_reads_every_table_once_as_quoted_literals():
         [("acme", "aws-guardduty"), ("acme", "detection"), ("acme", "detection")]
     )
 
-    assert sql.endswith(
-        "WHERE (database, table) IN (('acme', 'aws-guardduty'), ('acme', 'detection'))"
-    )
+    assert "WHERE (database, table) IN (('acme', 'aws-guardduty'), ('acme', 'detection'))" in sql
 
 
 def test_the_safe_horizon_reads_the_detection_tables_delay_on_its_own():
     sql = safe_horizon_sql([("acme", "main"), ("acme", "detection")], [("acme", "detection")])
 
-    assert "maxIf(absolute_delay, (database, table) IN (('acme', 'detection')))" in sql
+    assert "maxIf(delay, (database, table) IN (('acme', 'detection')))" in sql
 
 
 def test_a_safe_horizon_over_no_table_is_refused():

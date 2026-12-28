@@ -160,6 +160,8 @@ _NOT_TREE_CACHES = {
     "dfe_engine.governance.actions._warn_stored_credential": "a warn-once guard",
     "dfe_engine.governance.policies._prefix_matcher": "a compiled regex",
     "dfe_engine.hunts.org_fence._runner_manager": "a connection pool per ClickHouse user",
+    "dfe_engine.hunts.rule_compiler._read_rule": "parsed rule files, keyed on their bytes",
+    "dfe_engine.hunts.safe_horizon._judge_one_replica": "a log-once guard",
     "dfe_engine.sigma.naming._installed": "the installed pySigma pipelines",
 }
 

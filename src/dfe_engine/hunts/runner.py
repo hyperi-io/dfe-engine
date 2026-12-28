@@ -31,6 +31,9 @@ backlog gauge, the claim outcome, and a counter plus a duration per fire - so a
 runner that stops firing is visible in telemetry rather than only as an absence of
 detection rows.
 
+A hunt that fell behind runs one interval a fire until it catches up, so an outage of
+hours isn't one read.
+
 A fire that fails leaves its watermark where it was, so the same fire is due on
 the very next poll. :class:`HuntFailures` holds such a hunt back for a doubling,
 capped wait instead, and logs the failure when it starts, when its cause changes,
@@ -45,15 +48,30 @@ mode needs no restart.
 
 import time
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
+from clickhouse_connect.driver.exceptions import ClickHouseError
 from scalo.logger import logger
 
 from dfe_engine.backoff import jittered
-from dfe_engine.clickhouse.errors import ErrorCategory, caller_message, classify, parse_code
-from dfe_engine.hunts.ch_coordinator import ChCoordinator
-from dfe_engine.hunts.hunt_spec import HuntSpec
+from dfe_engine.clickhouse.errors import (
+    ErrorCategory,
+    caller_message,
+    classify,
+    parse_code,
+    passed_its_own_limit,
+)
+from dfe_engine.clickhouse.lease import is_quorum_refusal
+from dfe_engine.hunts.ch_coordinator import ChCoordinator, LeaseLostError
+from dfe_engine.hunts.hunt_spec import HuntSpec, HuntStatement
+from dfe_engine.hunts.rule_batches import (
+    LONGEST_REST,
+    BatchRule,
+    HuntFaultError,
+    HuntPausedError,
+    Rest,
+)
 from dfe_engine.hunts.runner_metrics import HuntRunnerMetrics
 from dfe_engine.hunts.schedule import latest_fire, learned_offsets
 from dfe_engine.hunts.smoothing import PhaseSmoother
@@ -89,6 +107,8 @@ def failure_reason(exc: BaseException) -> str:
         return UNKNOWN_CUSTOMERS_REASON
     if isinstance(exc, EmptyHuntQuery):
         return EMPTY_QUERY_REASON
+    if isinstance(exc, HuntFaultError) and exc.__cause__ is not None:
+        return classify(exc.__cause__).value
     return classify(exc).value
 
 
@@ -103,6 +123,12 @@ class _Failing:
     retry_at: float
     request_tried: int | None = None
     """The operator run-now the last attempt served, so the same request is not served twice."""
+
+
+def _rest_key(
+    hunt_id: str, rule: BatchRule | HuntStatement, orgs: tuple[str, ...]
+) -> tuple[str, ...]:
+    return (hunt_id, rule.rule_id, *(rule.source or ()), *(rule.target or ()), *orgs)
 
 
 class HuntFailures:
@@ -143,6 +169,7 @@ class HuntFailures:
         self._autodisable_window = autodisable_window
         # Resource-limit failure times per hunt, inside the window.
         self._limit_hits: dict[str, deque[int]] = {}
+        self._rests: dict[tuple[str, ...], Rest] = {}
 
     @classmethod
     def from_settings(
@@ -185,22 +212,68 @@ class HuntFailures:
             return False
         return now < state.retry_at
 
-    def retain(self, hunt_ids: Iterable[str]) -> None:
-        """Forget every hunt not in ``hunt_ids``, so a removed hunt leaves no state behind."""
-        keep = set(hunt_ids)
+    def retain(self, specs: Mapping[str, HuntSpec]) -> None:
+        """Forget every hunt not in *specs*, and the rest of each rule its hunt no longer has."""
+        keep = set(specs)
         for hunt_id in [h for h in self._failing if h not in keep]:
             del self._failing[hunt_id]
         for hunt_id in [h for h in self._limit_hits if h not in keep]:
             del self._limit_hits[hunt_id]
+        self._rests = {
+            key: rest
+            for key, rest in self._rests.items()
+            if key[0] in keep
+            and (
+                rest.rule in specs[key[0]].queries
+                or any(g.rules.get(rest.rule.rule_id) == rest.rule for g in specs[key[0]].batches)
+            )
+        }
+
+    def rule_rest(
+        self, hunt_id: str, rule: BatchRule | HuntStatement, orgs: tuple[str, ...] = ()
+    ) -> Rest | None:
+        """The rest a rule was given if its last try missed and it is unchanged.
+
+        *orgs* are those it was tried for, or none for every one of its own.
+        """
+        rest = self._rests.get(_rest_key(hunt_id, rule, orgs))
+        return rest if rest is not None and rest.rule == rule else None
+
+    def rule_ran(
+        self,
+        hunt_id: str,
+        rule: BatchRule | HuntStatement,
+        fire: int,
+        interval: int,
+        missed: str | None,
+        orgs: tuple[str, ...] = (),
+    ) -> None:
+        """Record what a rule's try came to, *missed* being why it failed if it did.
+
+        Each miss in a row doubles the wait, from one interval to a day or one interval,
+        whichever is longer. A try for every org that works ends the rests for some of them.
+        """
+        key = _rest_key(hunt_id, rule, orgs)
+        last = self.rule_rest(hunt_id, rule, orgs)
+        self._rests.pop(key, None)
+        if missed is None:
+            if not orgs:
+                self._rests = {k: v for k, v in self._rests.items() if k[: len(key)] != key}
+            return
+        wait = min(interval if last is None else last.wait * 2, max(LONGEST_REST, interval))
+        self._rests[key] = Rest(rule, missed, fire, wait)
 
     def limit_tripped(self, hunt_id: str, now: int, exc: BaseException) -> str | None:
         """Count a resource-limit failure and say whether it is the one that stops the hunt.
 
-        Only ``ErrorCategory.RESOURCE_LIMIT`` counts, never a syntax, access or
-        connection failure. Returns the reason to record (``resource_limit:<code>``)
-        when the window now holds ``autodisable_failures`` hits, else None.
+        Only a limit the statement passed by itself counts, never a shortage of the server's,
+        a syntax, access or connection failure. Returns the reason to record
+        (``resource_limit:<code>``) when the window now holds ``autodisable_failures``
+        hits, else None.
         """
-        if self._autodisable_failures <= 0 or classify(exc) is not ErrorCategory.RESOURCE_LIMIT:
+        if self._autodisable_failures <= 0 or isinstance(exc, HuntFaultError):
+            return None
+        if classify(exc) is not ErrorCategory.RESOURCE_LIMIT or not passed_its_own_limit(exc):
             return None
         hits = self._limit_hits.setdefault(hunt_id, deque())
         hits.append(now)
@@ -229,7 +302,7 @@ class HuntFailures:
             requested: The run-now this attempt served, if the hunt had one outstanding.
         """
         reason = failure_reason(exc)
-        cause = f"{reason}:{parse_code(exc)}"
+        cause = f"{reason}:{parse_code(exc.__cause__ or exc)}"
         state = self._failing.get(hunt_id)
         if state is None:
             state = _Failing(failures=0, cause=cause, since=now, logged_at=now, retry_at=now)
@@ -240,11 +313,15 @@ class HuntFailures:
         state.failures += 1
         state.cause = cause
         state.request_tried = requested
-        wait = self._jitter(min(self._max, self._initial * 2 ** (state.failures - 1)))
+        # The exponent stops growing long after the cap holds, or it would pass a float's range.
+        doubled = 0 if isinstance(exc, HuntPausedError) else min(state.failures - 1, 64)
+        wait = self._jitter(min(self._max, self._initial * 2**doubled))
         state.retry_at = now + wait
         if not news:
             return
         state.logged_at = now
+        # A hunt fault's own text is what a caller may read, and its cause holds ClickHouse's.
+        fault = f" ({exc.__cause__})" if isinstance(exc, HuntFaultError) else ""
         # A table that does not exist yet is a hunt waiting on a deploy, not a fault in it.
         log = logger.warning if reason == ErrorCategory.NOT_FOUND else logger.error
         log(
@@ -252,7 +329,7 @@ class HuntFailures:
             hunt_id=hunt_id,
             fire=fire,
             reason=reason,
-            error=str(exc),
+            error=f"{exc}{fault}",
             failures=state.failures,
             failing_seconds=now - state.since,
             retry_in_seconds=round(wait, 1),
@@ -304,8 +381,9 @@ class HuntRunner:
         self._metrics = metrics or HuntRunnerMetrics()
         self._failures = failures if failures is not None else HuntFailures()
         self._failures.retain(specs)
-        # Where the next tick starts, so the hunts a full cap left out go first next time.
-        self._start = 0
+        worker.retain(specs)
+        # The hunt the next tick starts at, so those a full cap left out go first next time.
+        self.next_hunt = ""
 
     def _already_run(self, hunt_id: str, fire: int) -> bool:
         """Whether the watermark has reached *fire*, so that fire's window is committed."""
@@ -321,6 +399,10 @@ class HuntRunner:
         says it is already done. Failing that, an operator's run-now, which is just
         a fire the API wrote down. Both go through the same claim, so a requested
         run cannot double-run one already in flight.
+
+        It is no more than one interval past the hunt's last position, so an outage never
+        leaves a window too long for one statement. A hunt with no watermark has its first
+        fire pinned here, before anything can hold it.
         """
         fire = latest_fire(
             spec.hunt_id,
@@ -329,9 +411,12 @@ class HuntRunner:
             self._phase_fraction,
             offsets.get(spec.hunt_id),
         )
-        if not self._already_run(spec.hunt_id, fire):
-            return fire
-        return requested.get(spec.hunt_id)
+        position = self._coord.get_watermark(spec.hunt_id)
+        if position is None:
+            position = self._coord.pin_first_fire(spec.hunt_id, fire) - spec.interval_seconds
+        if position >= fire:
+            return requested.get(spec.hunt_id)
+        return min(fire, position + spec.interval_seconds)
 
     def _learned_offsets(self, smoother: PhaseSmoother | None) -> dict[str, int]:
         """The offsets ``hunt_schedule`` holds for these specs, or none on the simple schedule.
@@ -376,10 +461,11 @@ class HuntRunner:
         """Store a fire that raised, unless the worker already stored the completed one.
 
         A notifier that fails after the statements committed must not replace that
-        completed row with a failure. A failed run-now stays queued. Recording itself
+        completed row with a failure, nor may one that lost its lease replace a peer's.
+        A failed run-now stays queued. Recording itself
         must not escape the tick.
         """
-        if self._worker.fire_recorded(hunt_id, fire):
+        if self._worker.fire_recorded(hunt_id, fire) or isinstance(exc, LeaseLostError):
             return
         # The executions list shows this. HuntFailures.failed logs the error's own text.
         text = caller_message(exc) or type(exc).__name__
@@ -456,6 +542,42 @@ class HuntRunner:
         except Exception as exc:
             logger.warning("hunt backlog gauge unavailable", error=str(exc))
 
+    def _claim_due(
+        self, spec: HuntSpec, now: int, requested: dict[str, int], offsets: dict[str, int]
+    ) -> int | None:
+        """Claim the fire this tick should run for the hunt, or return None to leave it."""
+        fire = self._fire_for(spec, now, requested, offsets)
+        if fire is None:
+            return None
+        if self._failures.held(spec.hunt_id, now, requested.get(spec.hunt_id)):
+            self._metrics.fire_held(spec.hunt_id)
+            return None
+        if self._worker.hold_for_safe_horizon(spec, fire):
+            # Still due, so the next poll checks the horizon again: no claim, no back-off.
+            return None
+        # The lease is timed from now, not the tick's start: earlier hunts in this
+        # tick may have run for minutes, and a lease dated then is already short.
+        lease = self._coord.current_lease(spec.hunt_id)
+        if lease is not None and lease.lease_until > self._coord.now():
+            # still running from a prior fire -> defer, NEVER double-run
+            self._coord.record_overrun(spec.hunt_id)
+            self._metrics.overrun(spec.hunt_id)
+            return None
+        claimed = self._coord.try_claim(spec.hunt_id, fire)
+        try:
+            already_run = claimed and self._already_run(spec.hunt_id, fire)
+        except ClickHouseError:
+            self._coord.give_back(spec.hunt_id, fire)
+            raise
+        if already_run:
+            # A peer ran and released this fire after the watermark read above.
+            self._metrics.claim_already_run(spec.hunt_id)
+            self._coord.give_back(spec.hunt_id, fire)
+            return None
+        self._metrics.claim(spec.hunt_id, won=claimed)
+        # Unclaimed, another worker has it, or our claim landed too late and was dropped.
+        return fire if claimed else None
+
     def tick(self, now: int) -> int:
         """One cycle: claim + run every due hunt (never double-run), up to the cap.
 
@@ -477,39 +599,26 @@ class HuntRunner:
         executed = 0
         started = 0
         specs = list(self._specs.values())
-        first = self._start % len(specs) if specs else 0
-        for reached, spec in enumerate(specs[first:] + specs[:first]):
+        first = next((n for n, spec in enumerate(specs) if spec.hunt_id == self.next_hunt), 0)
+        for spec in specs[first:] + specs[:first]:
             if running + started >= self._cap:
-                self._start = first + reached
+                self.next_hunt = spec.hunt_id
                 break  # global cap protects ClickHouse, lateness surfaces as overload
             if spec.hunt_id in disabled:
                 continue
-            fire = self._fire_for(spec, now, requested, offsets)
+            try:
+                fire = self._claim_due(spec, now, requested, offsets)
+            except ClickHouseError as exc:
+                if not is_quorum_refusal(exc):
+                    raise
+                logger.warning(
+                    "hunt left for the next tick: ClickHouse has no quorum",
+                    hunt_id=spec.hunt_id,
+                    error=str(exc),
+                )
+                continue
             if fire is None:
                 continue
-            if self._failures.held(spec.hunt_id, now, requested.get(spec.hunt_id)):
-                self._metrics.fire_held(spec.hunt_id)
-                continue
-            if self._worker.hold_for_safe_horizon(spec, fire):
-                # Still due, so the next poll checks the horizon again: no claim, no back-off.
-                continue
-            # The lease is timed from now, not the tick's start: earlier hunts in this
-            # tick may have run for minutes, and a lease dated then is already short.
-            lease = self._coord.current_lease(spec.hunt_id)
-            if lease is not None and lease.lease_until > self._coord.now():
-                # still running from a prior fire -> defer, NEVER double-run
-                self._coord.record_overrun(spec.hunt_id)
-                self._metrics.overrun(spec.hunt_id)
-                continue
-            claimed = self._coord.try_claim(spec.hunt_id, fire)
-            if claimed and self._already_run(spec.hunt_id, fire):
-                # A peer ran and released this fire after the watermark read above.
-                self._metrics.claim_already_run(spec.hunt_id)
-                self._coord.release(spec.hunt_id, fire)
-                continue
-            self._metrics.claim(spec.hunt_id, won=claimed)
-            if not claimed:
-                continue  # another worker has it, or our claim landed too late and was dropped
             run_began = time.monotonic()
             started += 1
             try:

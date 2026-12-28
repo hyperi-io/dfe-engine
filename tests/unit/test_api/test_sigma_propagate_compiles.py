@@ -110,8 +110,10 @@ def test_a_propagated_hunt_compiles_over_its_sources_table(
 
     specs = load_specs(api_settings.hunts.hunt_dir, **spec_sources(api_settings, database))
 
-    [statement] = specs[_HUNT].queries
-    assert statement.rule_id == _BINDING
-    assert f"\n    FROM `{database}`.`windows-audit` AS `dfe row " in statement.sql
-    assert "CAST(_json.`Image` AS Nullable(String))) LIKE" in statement.sql
-    assert statement.sql.startswith(f"INSERT INTO `{database}`.`detection`\n")
+    assert specs[_HUNT].queries == []
+    [group] = specs[_HUNT].batches
+    assert (group.source, group.target) == ((database, "windows-audit"), (database, "detection"))
+    assert list(group.rules) == [_BINDING]
+    [part] = group.parts(group.rules)[0]
+    assert f"FROM `{database}`.`windows-audit`" in part.sql
+    assert "CAST(_json.`Image` AS Nullable(String))" in part.sql

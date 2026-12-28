@@ -93,7 +93,7 @@ A rule stored before sources were registered is read as the registered source it
 
 `GET /api/v1/hunts?rule=<name>` lists the hunts with exactly that name in `rules`.
 
-A hunt can only name a stored rule: `POST /api/v1/hunts` answers 422 `unknown_rule` for one that is not, and so does a `PUT` that adds one. Under review-required writes a rule is stored once its review merges, so a hunt naming it gets 422 until then. A hunt whose rule file is deleted afterwards stays editable, and its list row and detail carry `missing_rules` and an `error` saying the runner cannot fire it. A hunt whose newest fire failed carries that fire's `error`, which names each rule the runner refused, until a fire completes.
+A hunt can only name a stored rule: `POST /api/v1/hunts` answers 422 `unknown_rule` for one that is not, and so does a `PUT` that adds one. Under review-required writes a rule is stored once its review merges, so a hunt naming it gets 422 until then. A hunt whose rule file is deleted afterwards stays editable, and its list row and detail carry `missing_rules`. They have an `error` as well where the runner can't fire it, and none where it fires the other rules: in a hunt with `org_lists` or a rule that came from Sigma. A hunt whose newest fire failed carries that fire's `error`, which names each rule the runner refused, until a fire completes.
 
 A hunt write also runs each stored rule through the query check a rule save runs (422 `invalid_sql`, naming the rule), and reads the results table's columns from `system.columns` against the columns the runner inserts (422 `invalid_target`). The results table must be a MergeTree table or a materialized view. A Sigma propagate that binds hunts, and an action that moves a hunt to another results table, get the same results table check, for each stored Sigma hunt the propagate binds rules into as well.
 
@@ -212,6 +212,17 @@ match is [hunt-match-delivery.md](hunt-match-delivery.md).
 ## Hunt customers
 
 A hunt's `customers` are org names. The engine resolves each to the org's tenant ids when it saves the hunt and stores them as `customer_tenant_ids`, and the runner reads the rows with one of them in `_org_id` and no others. ClickHouse's own [org row policies](../control-plane/rbac-clickhouse.md#a-hunt-rule-runs-under-the-same-policies) hold a rule to the same ids. Every org create, update and delete stores that org's tenant ids afresh in each hunt naming it, as one deploy-repo change, before the org itself is written. A deleted org keeps its name in `customers` and loses its stored ids, so the hunt fails every fire as `unknown_customers` and holds its watermark until someone edits it. A hunt carrying a direct `query` instead of `rules` is trusted SQL from the operator-controlled deploy repo, and no customer holds it.
+
+A hunt with `org_lists` can give each rule its own orgs. The entry's `orgs` names one of the lists, and `held` has a key for each org in it that the rule leaves out:
+
+```yaml
+org_lists: {a: [acme, beta], b: [acme]}
+rules:
+  - {rule_name: sigma_wef_0f3a, orgs: a, held: {beta: {matches: 4210}}}
+  - {rule_name: sigma_wef_1b2c, orgs: b}
+```
+
+An entry with no `orgs` is for no org there, and is a miss. The API refuses to add one to an enabled hunt, to enable a hunt that has one, or to change such a hunt's customers. An org with no stored tenant ids is a [miss](../deployment/hunt-runner-reliability.md#sigma-rules-run-in-batches) for each rule listing it, and the rule still reads its others. A list the hunt doesn't have is a miss for that rule. With no org left to read, a fire does nothing and moves the watermark on.
 
 In production+team the hunt change waits on review while the org is written at once. So an org create or update is refused with 409 `tenant_id_held` when it takes a tenant id a hunt reads for another org, on main or on an unmerged review branch. Merge or delete that branch, or edit the hunt, to release the id. A squash merge leaves the branch behind, so turn on the forge's auto-delete of merged head branches. The startup seed skips such an org, and one the forge cannot check, until the next boot.
 

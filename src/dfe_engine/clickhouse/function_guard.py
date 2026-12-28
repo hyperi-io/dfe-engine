@@ -16,14 +16,16 @@ service. ClickHouse's ``readonly=1`` refuses ``url()`` but not an ``ai*`` call,
 and a statement that must write cannot set it at all, so the refusal has to
 happen before the SQL is sent.
 
-Three families, each its own refusal:
+Four families, each its own refusal:
 
 * a table function, a dictionary reader, or a scalar that reads a Join table or
   another table's schema -- it reads outside the row;
 * the function forms of ``IN`` (``in``, ``globalIn``, ``notIn`` and the rest),
   each of which resolves a name in its second argument as a table;
 * a call that posts its arguments to another service (``ai*``) or writes a
-  counter to Keeper (``generateSerialID``).
+  counter to Keeper (``generateSerialID``);
+* a call that waits or fails on purpose (``sleep``, ``throwIf``), which takes every
+  other rule in the statement with it.
 
 The check reads the text that will run: every name directly followed by ``(``
 is looked up, so a quoted call name is caught as well as a bare one.
@@ -230,6 +232,9 @@ REMOTE_CALLERS = frozenset({"generateserialid"})
 # ai* post their arguments to an LLM provider, and readonly=1 does not stop them.
 REMOTE_CALLER_PREFIXES = ("ai",)
 
+# Each waits, or fails the statement for every other rule in it.
+STOPPERS = frozenset({"sleep", "sleepeachrow", "throwif"})
+
 # The function forms of IN, each of which resolves a name in its second argument as a table.
 IN_FUNCTION = re.compile(r"(global)?(not)?(null)?in(ignoreset)?", re.IGNORECASE)
 
@@ -318,6 +323,7 @@ _HIGHER_ORDER = re.compile(r"(?:array|map)[A-Z]\w*")
 _REFUSED_BY_NAME = re.compile(
     r"file|dict(?:Get|Has|Is)\w*|region(?:To|In|Hierarchy)\w*|joinGet\w*|hasColumnInTable"
     r"|naiveBayes\w*|(?:ai|AI)[A-Z]\w*|generateSerialID"
+    r"|sleep(?:EachRow)?|throwIf"
 )
 
 _NAME_TOKENS = frozenset({TokenType.VAR, TokenType.IDENTIFIER, TokenType.DOT})
@@ -833,6 +839,10 @@ def refuse_calls_outside_the_row(
         if calls_another_service(name.text):
             raise CallNotPermittedError(
                 f"{subject} may not call {name.text}(), which sends data to another service"
+            )
+        if name.text.lower() in STOPPERS:
+            raise CallNotPermittedError(
+                f"{subject} may not call {name.text}(), which holds up or fails the statement"
             )
 
 

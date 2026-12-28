@@ -152,6 +152,8 @@ class _CoordinationClient:
     def query(self, sql: str, parameters: dict | None = None):
         if sql.startswith("SELECT h.hunt_id"):
             return type("Result", (), {"result_rows": [self._row]})()
+        if parameters and "prefix" in parameters:
+            return type("Result", (), {"result_rows": [["bad", "missed: too heavy"]]})()
         return type("Result", (), {"result_rows": [[3, 1]]})()
 
     def insert(self, table: str, data: list[list], column_names: list[str], database: str):
@@ -303,6 +305,7 @@ def test_the_detail_carries_the_runners_stop_so_a_direct_link_shows_it(
     assert detail["enabled"] is True
     assert detail["auto_disabled_at"] == 1700000000
     assert detail["auto_disabled_reason"] == "resource_limit:241"
+    assert detail["missed_rules"] == [{"rule_name": "bad", "reason": "missed: too heavy"}]
 
 
 def test_a_direct_query_hunt_with_no_rules_is_a_detail_not_a_500():

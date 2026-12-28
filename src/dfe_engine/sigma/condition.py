@@ -16,7 +16,6 @@ which a missing field passes.
 
 from collections.abc import Container, Mapping
 from dataclasses import dataclass, field
-from ipaddress import IPv4Address, IPv6Address
 from typing import Any, ClassVar, Literal
 
 from sigma.collection import SigmaCollection
@@ -52,122 +51,27 @@ from sigma.types import (
     SpecialChars,
 )
 
-type Test = Text | Regex | Number | Truth | Network | SameAs | Missing | Empty
-type Node = Constant | AllOf | AnyOf | Not | Test
-type Part = str | SpecialChars
-type Place = Literal["whole", "start", "end", "anywhere"]
+from dfe_engine.sigma.nodes import (
+    ANY,
+    ONE,
+    AllOf,
+    AnyOf,
+    Constant,
+    Empty,
+    Missing,
+    Network,
+    Node,
+    Not,
+    Number,
+    Part,
+    Place,
+    Regex,
+    SameAs,
+    Text,
+    Truth,
+)
 
-
-@dataclass(frozen=True, slots=True)
-class Constant:
-    """A condition that is the same for every event."""
-
-    value: bool
-
-
-@dataclass(frozen=True, slots=True)
-class AllOf:
-    """True when every child is."""
-
-    children: tuple[Node, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class AnyOf:
-    """True when any child is."""
-
-    children: tuple[Node, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class Not:
-    """True when the child is false."""
-
-    child: Node
-
-
-@dataclass(frozen=True, slots=True)
-class Text:
-    """The field's text fits the pattern, end to end.
-
-    Attributes:
-        field: The field, or None for the whole event's text.
-        parts: Literal text and wildcards, in order.
-        cased: Whether letter case counts.
-    """
-
-    field: str | None
-    parts: tuple[Part, ...]
-    cased: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class Regex:
-    """The RE2 pattern is found in the field's text.
-
-    Attributes:
-        field: The field, or None for the whole event's text.
-        pattern: The pattern, its flags included.
-    """
-
-    field: str | None
-    pattern: str
-
-
-@dataclass(frozen=True, slots=True)
-class Number:
-    """The field is a number on the stated side of the limit."""
-
-    field: str
-    operator: Literal["=", "!=", "<", "<=", ">", ">="]
-    limit: int | float
-
-
-@dataclass(frozen=True, slots=True)
-class Truth:
-    """The field is the given boolean."""
-
-    field: str
-    value: bool
-
-
-@dataclass(frozen=True, slots=True)
-class Network:
-    """The field is an address from *first* to *last*."""
-
-    field: str
-    first: IPv4Address | IPv6Address
-    last: IPv4Address | IPv6Address
-
-
-@dataclass(frozen=True, slots=True)
-class SameAs:
-    """The field holds another field's text at the given place."""
-
-    field: str
-    other: str
-    place: Place
-    cased: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class Missing:
-    """The event has no such field."""
-
-    field: str
-
-
-@dataclass(frozen=True, slots=True)
-class Empty:
-    """The field's value is empty, or the event has no such field.
-
-    An ingest transform may drop an empty value, so the two look the same.
-    """
-
-    field: str
-
-
-_ANY_TEXT = SpecialChars.WILDCARD_MULTI
+_WILDCARDS = {SpecialChars.WILDCARD_MULTI: ANY, SpecialChars.WILDCARD_SINGLE: ONE}
 _OPERATORS: Mapping[CompareOperators, Literal["!=", "<", "<=", ">", ">="]] = {
     CompareOperators.LT: "<",
     CompareOperators.LTE: "<=",
@@ -184,7 +88,11 @@ def _unsupported(what: str) -> SigmaFeatureNotSupportedByBackendError:
 def _parts(value: SigmaString) -> tuple[Part, ...]:
     if value.contains_placeholder():
         raise SigmaPlaceholderError(f"'{value}' holds a placeholder nothing has filled in")
-    return tuple(part for part in value.s if isinstance(part, (str, SpecialChars)))
+    return tuple(
+        part if isinstance(part, str) else _WILDCARDS[part]
+        for part in value.s
+        if isinstance(part, (str, SpecialChars))
+    )
 
 
 def _pattern(value: SigmaRegularExpression) -> str:
@@ -245,9 +153,9 @@ def _keyword_test(value: SigmaType) -> Node:
     """Return the test for a keyword, found anywhere in the event's text."""
     match value:
         case SigmaString():
-            return Text(None, (_ANY_TEXT, *_parts(value), _ANY_TEXT))
+            return Text(None, (ANY, *_parts(value), ANY))
         case SigmaNumber():
-            return Text(None, (_ANY_TEXT, str(value.number), _ANY_TEXT))
+            return Text(None, (ANY, str(value.number), ANY))
         case SigmaRegularExpression():
             return Regex(None, _pattern(value))
         case SigmaExpansion():

@@ -351,6 +351,21 @@ def test_a_tautology_is_refused_before_save():
         _refuse_detection(rule, errors)
 
 
+def test_a_title_no_detection_can_have_is_refused_before_save():
+    body = RuleV2CreateRequest(name="long", where_clause="a = 1")
+    rule, errors = _rule_from_write(
+        _settings(),
+        body,
+        rule_id="long",
+        display_name="x" * 100_000,
+        description=None,
+        tenant_ids=None,
+    )
+    assert errors == []
+    with pytest.raises(ProblemError, match="can't carry"):
+        _refuse_detection(rule, errors)
+
+
 def test_description_round_trips_and_the_list_has_no_source_or_hunt(tmp_path):
     reg = RuleRegistry(rules_directory=tmp_path, writable=True, refresh_interval=0)
     try:

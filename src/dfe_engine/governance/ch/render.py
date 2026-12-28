@@ -307,15 +307,6 @@ def render_rule_reads(
     ]
 
 
-def _opens_more_than_a_rule_may_read(grant: str, database: str) -> bool:
-    """Whether *grant* reaches system tables, or SELECT on a whole ``database`` or on every one."""
-    privileges, _on, target = grant.replace("`", "").partition(" ON ")
-    if target.startswith("system."):
-        return True
-    reads = any(name in privileges.upper() for name in ("SELECT", "ALL"))
-    return reads and target in {f"{database}.*", "*.*"}
-
-
 def render_rule_role(
     runner: ChServiceRole,
     *,
@@ -326,15 +317,15 @@ def render_rule_role(
 ) -> list[str]:
     """DDL for the role a hunt rule's statement runs under, and its grant to the runner's user.
 
-    The role holds the tenant role, the runner's own grants bar its database-wide SELECT
-    and any on ``system``, and SELECT on each of ``tables``. A table with no tenant policy
-    is therefore refused by ClickHouse rather than read in full.
+    The role holds the tenant role, INSERT on ``database`` and SELECT on each of
+    ``tables``, so ClickHouse refuses a table with no tenant policy rather than read it in
+    full. It takes nothing from the runner's own grants, which rule text must not reach.
 
     The grant to the user comes last, so a runner waiting for the role finds the tables
     open. The role is never a default one, or the runner's own reads would be fenced too.
 
     Args:
-        runner: The runner's service role, its grants resolved to ``database``.
+        runner: The runner's service role.
         database: The data database.
         tables: The ``_org_id`` tables a rule may read, whose policies are rendered before this.
         fenced: Those holding a tenant policy before this run. They stay readable
@@ -344,12 +335,12 @@ def render_rule_role(
     role = quote_identifier(hunt_rule_role())
     user = quote_identifier(runner.user())
     base = _rule_role_base()
-    kept = [g for g in runner.grants if not _opens_more_than_a_rule_may_read(g, database)]
-    kept += [_select_on(db, table) for db, table in tables if (db, table) in fenced]
+    held = [f"INSERT ON {quote_identifier(database)}.*"]
+    held += [_select_on(db, table) for db, table in tables if (db, table) in fenced]
     own_reads = f"ALTER USER {user} DEFAULT ROLE ALL EXCEPT {role}"
     return [
         *base,
-        ReplacingGrant(role, kept, after=base),
+        ReplacingGrant(role, held, after=base),
         *render_rule_reads([t for t in tables if t not in fenced], former=former)[len(base) :],
         own_reads,
         FencedGrant(f"GRANT {role} TO {user}", after=(*base, own_reads)),

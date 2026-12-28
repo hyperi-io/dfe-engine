@@ -12,17 +12,26 @@ rows landed. These assert the LINE - that it carries the hunt, the rows and the
 duration - and the rows counter beside it.
 """
 
+import contextlib
 import time
 from types import SimpleNamespace
+from typing import Any
+from uuid import UUID
 
+import pytest
+from clickhouse_connect.driver.exceptions import DatabaseError
 from scalo.logger import logger
 
+from dfe_engine.hunts.ch_coordinator import LeaseLostError
 from dfe_engine.hunts.hunt_spec import HuntSpec, HuntStatement
 from dfe_engine.hunts.org_fence import rule_settings
+from dfe_engine.hunts.rule_batches import HuntFaultError
 from dfe_engine.hunts.rule_compiler import MATCHED
+from dfe_engine.hunts.runner import HuntFailures
 from dfe_engine.hunts.runner_metrics import HuntRunnerMetrics
 from dfe_engine.hunts.worker import HuntWorker
 from dfe_engine.settings import DetectionGuardSettings
+from tests.support.batch_rules import INTERVAL, batch_rule, batch_spec
 from tests.support.recording_metrics import Observation
 
 SPEC = HuntSpec(
@@ -56,11 +65,17 @@ class _FakeCoordinator:
     def get_watermark(self, hunt_id: str) -> int | None:
         return None
 
+    def check_lease(self, hunt_id: str) -> None:
+        pass
+
     def set_watermark(self, hunt_id: str, watermark: int) -> None:
         pass
 
     def get_safe_horizon_mark(self, hunt_id: str, mark: str) -> int | None:
         return None
+
+    def pin_first_fire(self, hunt_id: str, fire: int) -> int:
+        return fire
 
     def set_safe_horizon_mark(self, hunt_id: str, mark: str, value: int) -> None:
         pass
@@ -188,6 +203,7 @@ def test_a_fire_stores_its_own_duration_without_the_cost_preview():
             HuntStatement(
                 sql="INSERT INTO dfe.detection SELECT * FROM dfe.events WHERE {window}",
                 source=("dfe", "events"),
+                tenant_ids=("acme",),
                 where_clause="severity = 1",
             )
         ],
@@ -212,3 +228,175 @@ def test_a_worker_keeps_only_each_hunts_latest_recorded_fire():
         False,
         True,
     ]
+
+
+def _steps(lost_at: int) -> list[str]:
+    """Run a fire that writes at every step, its lease found lost at the *lost_at*th check."""
+    steps: list[str] = []
+
+    def query(sql: str, **_kwargs: object) -> SimpleNamespace:
+        found = [[1, "acme", 2, 0, 0, 0, [(1, 1, UUID(int=1))]]]
+        return SimpleNamespace(result_rows=found if "groupArraySortedIf" in sql else [[0]])
+
+    def command(sql: str, **_kwargs: object) -> _FakeSummary:
+        steps.append("insert")
+        return _FakeSummary(1)
+
+    def check(_hunt_id: str) -> None:
+        steps.append("check")
+        if steps.count("check") == lost_at:
+            raise LeaseLostError("another runner may have it")
+
+    ch = SimpleNamespace(query=query, command=command)
+    coord = SimpleNamespace(
+        check_lease=check,
+        get_watermark=lambda _hunt_id: 1_000_000,
+        get_safe_horizon_mark=lambda _hunt_id, _mark: None,
+        record_misses=lambda *_args, **_kwargs: steps.append("record_misses"),
+        set_watermark=lambda *_args: steps.append("set_watermark"),
+        record_run=lambda *_args, **_kwargs: steps.append("record_run"),
+    )
+    spec = batch_spec([batch_rule("r0", "dfe")], cap=1)
+    spec = spec.model_copy(update={"queries": SPEC.queries})
+    with contextlib.suppress(LeaseLostError):
+        HuntWorker(ch, coord).run(spec, 1_000_000 + INTERVAL)  # ty: ignore[invalid-argument-type]
+    return steps
+
+
+def test_a_fire_that_loses_its_lease_writes_nothing_more():
+    written = ["insert", "insert", "insert", "record_misses", "set_watermark"]
+    whole = [step for write in written for step in ("check", write)]
+
+    # The rule's detections, its summary at the cap, and the direct query.
+    assert _steps(0) == [*whole, "record_run"]
+    for lost_at in range(1, len(written) + 1):
+        assert _steps(lost_at) == whole[: 2 * lost_at - 1]
+
+
+class _Recording:
+    """A client and coordinator that keep each statement's settings and each miss.
+
+    Statements holding *fails* fail with *code*, and every read finds one match.
+    """
+
+    def __init__(self, fails: str = "no statement", code: int = 47) -> None:
+        self.fails, self.code = fails, code
+        self.sent: list[tuple[str, dict]] = []
+        self.missed: dict[str, str] = {}
+        self.partly: set[str] = set()
+        self.watermark = 1_000_000
+
+    def _send(self, sql: str, settings: dict | None) -> None:
+        self.sent.append((sql, settings or {}))
+        if self.fails in sql:
+            raise DatabaseError(f"Code: {self.code}. DB::Exception: no")
+
+    def query(self, sql: str, settings: dict | None = None, **_kwargs: object) -> SimpleNamespace:
+        self._send(sql, settings)
+        found = [[1, "acme", 2, 0, 0, 0, [(1, 1, UUID(int=1))]]]
+        rows = found if "groupArraySortedIf" in sql else [[0, 0]]
+        return SimpleNamespace(result_rows=rows, column_names=["matched"])
+
+    def command(self, sql: str, settings: dict | None = None, **_kwargs: object) -> _FakeSummary:
+        self._send(sql, settings)
+        return _FakeSummary(1)
+
+    def run(self, spec: HuntSpec, **options: Any) -> None:
+        coord = SimpleNamespace(
+            check_lease=lambda _hunt_id: None,
+            get_watermark=lambda _hunt_id: self.watermark,
+            get_safe_horizon_mark=lambda _hunt_id, _mark: None,
+            record_misses=self._record,
+            set_watermark=lambda _hunt_id, end: setattr(self, "watermark", end),
+            record_run=lambda *_args, **_kwargs: None,
+        )
+        HuntWorker(self, coord, **options).run(spec, 1_000_000 + INTERVAL)  # ty: ignore[invalid-argument-type]
+
+    def _record(self, _hunt: str, _fire: int, missed: dict, _window: tuple, *, partly: set) -> None:
+        # What the next fire can't know is written before the watermark moves.
+        assert self.watermark == 1_000_000
+        self.missed, self.partly = dict(missed), set(partly)
+
+
+def test_every_statement_of_a_batch_takes_the_memory_setting(manager):
+    seen = _Recording()
+
+    seen.run(
+        batch_spec([batch_rule("r0", "dfe")], cap=1),
+        max_memory=5,
+        metrics=HuntRunnerMetrics(manager),
+    )
+
+    reads = [settings for sql, settings in seen.sent if "`dfe`" in sql]
+    # The overlap count, the read, the detections and the row for those left out.
+    assert len(reads) == 4
+    assert {settings.get("max_memory_usage") for settings in reads} == {"5"}
+
+
+def test_a_rule_left_out_is_a_miss_before_the_watermark_moves():
+    seen = _Recording()
+
+    seen.run(SPEC.model_copy(update={"skipped_rules": {"bad": "names _org_id"}}))
+
+    assert (seen.missed, seen.partly) == ({"bad": "names _org_id"}, set())
+
+
+_EDITED = HuntStatement(sql="INSERT INTO t SELECT edited WHERE {window}", rule_id="edited")
+
+
+@pytest.mark.parametrize(
+    ("batched", "code", "held"),
+    [
+        pytest.param(True, 47, False, id="its-own-fault"),
+        pytest.param(True, 202, True, id="the-servers"),
+        pytest.param(False, 47, True, id="no-other-rule"),
+    ],
+)
+def test_a_rule_run_by_itself_beside_a_batch_stops_no_other(batched, code, held):
+    seen = _Recording("SELECT edited", code)
+    spec = batch_spec([batch_rule("r0", "dfe")]) if batched else SPEC
+    spec = spec.model_copy(update={"queries": [_EDITED]})
+
+    with pytest.raises((HuntFaultError, DatabaseError)) if held else contextlib.nullcontext():
+        seen.run(spec)
+
+    assert (seen.watermark == 1_000_000) is held
+    assert set(seen.missed) == (set() if held else {"edited"})
+
+
+@pytest.mark.parametrize(("failing", "missed"), [(1, set()), (2, {"edited"})])
+def test_a_rule_run_by_itself_has_a_second_try_and_then_rests(failing, missed):
+    seen, failures = _Recording("SELECT edited", 159), HuntFailures()
+    spec = batch_spec([batch_rule("r0", "dfe")]).model_copy(
+        update={"queries": [_EDITED], "missed_rules": {"edited": "an org has no tenant ids"}}
+    )
+    send = seen._send
+
+    def fail_for_a_while(sql, settings):
+        tries = sum(seen.fails in text for text, _settings in seen.sent)
+        seen.code = 159 if tries < failing else 0
+        if seen.fails in sql and not seen.code:
+            seen.sent.append((sql, settings or {}))
+            return
+        send(sql, settings)
+
+    seen._send = fail_for_a_while
+    for _started in range(2):
+        seen.watermark = 1_000_000
+        seen.run(spec, failures=failures)
+        assert {r for r in seen.missed if r not in seen.partly} == missed
+
+    tries = sum(seen.fails in sql for sql, _settings in seen.sent)
+    assert tries == (2 if missed else 3)
+
+
+def test_matches_past_the_cap_that_cant_be_counted_are_named():
+    seen = _Recording("count_all", 159)
+    capped = _EDITED.model_copy(
+        update={"cap": 1, "count_sql": "SELECT count_all WHERE {window}", "target": ("dfe", "d")}
+    )
+
+    seen.run(SPEC.model_copy(update={"queries": [capped]}))
+
+    assert seen.partly == {"edited"}
+    assert "it stored 1 matches, its cap" in seen.missed["edited"]

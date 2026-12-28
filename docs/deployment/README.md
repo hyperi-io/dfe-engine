@@ -16,7 +16,7 @@ The pages in this area:
 | [transports.md](transports.md) | profile x transport, Kafka provider swap, receiver buffers |
 | [keda-scaling.md](keda-scaling.md) | CPU and ScalingPressure scaling via dfe-keda-shim |
 | [observability-standard.md](observability-standard.md) | one OTel destination, modes, log schema |
-| [hunt-runner-reliability.md](hunt-runner-reliability.md) | failed fires, the detection cap, late rows |
+| [hunt-runner-reliability.md](hunt-runner-reliability.md) | failed fires, the detection cap, Sigma rules in batches, late rows |
 | [supply-chain-pinning.md](supply-chain-pinning.md) | pick-latest-per-rules then SHA-pin |
 | [e2e-acceptance.md](e2e-acceptance.md) | the two sign-off scenarios (k8s + docker) |
 

@@ -28,7 +28,7 @@ that into a match. ``exists`` negated is how to find rows that lack a field.
 
 import math
 import re
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -94,7 +94,33 @@ MAX_OPERAND_BYTES = 128 * 1024
 """The most operand bytes one condition holds, keeping its SQL under ClickHouse's 256 KiB max_query_size."""
 
 RESERVED_TOKENS = ("{window}", "{unseen}", "{timestamp_condition}")
+
 """Placeholders the hunt runner replaces in a rule's text wherever they sit, a quoted operand included."""
+
+_MOST_TAGS = 100
+_MOST_LABEL_BYTES = {"title": 1024, "author": 4096, "tag": 256, "severity": 256}
+
+
+def refuse_labels(title: str, author: str, tags: Sequence[str], severity: str = "") -> str | None:
+    """Why a detection can't carry what a rule says of itself, or None.
+
+    The reason names the field and never its text. A long author isn't cut short, because
+    the Detection Rule License asks for the whole of it.
+    """
+    if len(tags) > _MOST_TAGS:
+        return f"it has {len(tags)} tags, over {_MOST_TAGS}"
+    labels = [("title", title), ("author", author), ("severity", severity)]
+    for field, text in [*labels, *(("tag", tag) for tag in tags)]:
+        try:
+            size = len(text.encode())
+        except UnicodeEncodeError:
+            return f"its {field} holds a character with no UTF-8 form"
+        if size > (most := _MOST_LABEL_BYTES[field]):
+            return f"its {field} is {size} bytes, over {most}"
+        if token := next((token for token in RESERVED_TOKENS if token in text), None):
+            return f"its {field} holds {token}, which a hunt fills"
+    return None
+
 
 MAX_FIELD_PARTS = 16
 """The most dotted parts one field names."""

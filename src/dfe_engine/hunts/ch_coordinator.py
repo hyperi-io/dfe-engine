@@ -38,11 +38,13 @@ has more than a settle and a quorum wait left on the server's clock, and a relea
 frees the hunt only while this worker's row for that fire is the newest. So an owner
 whose lease ran out cannot extend or free the lease a successor took.
 
-The lease does not fence the run's own writes: a run whose renewals stop landing
-keeps writing after a peer may have claimed the hunt. The renewals share the
-runner's client, which must therefore not use a ClickHouse session.
+The run asks :meth:`ChCoordinator.check_lease` before each write, and stops once its
+renewals have stopped landing for so long that a peer may claim the hunt. A write
+already sent isn't fenced. The renewals share the runner's client, which must therefore
+not use a ClickHouse session.
 
-The watermark gives crash-safe incremental resume, and hunt_state carries the
+The watermark is written and read as the lease is, so a replica that lacks one can't
+make an old hunt look new. It gives crash-safe incremental resume, and hunt_state carries the
 too_aggressive / overrun signal for the UI.
 
 Tables (all ReplacingMergeTree, the first three bounded to ~1 row/hunt after merge):
@@ -58,9 +60,10 @@ Tables (all ReplacingMergeTree, the first three bounded to ~1 row/hunt after mer
                    says an idle runner is alive.
 """
 
+import math
 import threading
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Collection, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -79,8 +82,18 @@ from dfe_engine.clickhouse.lease import (
     write_settings,
 )
 from dfe_engine.clickhouse.quoting import quote_identifier
+from dfe_engine.hunts.rule_batches import HuntFaultError
 from dfe_engine.hunts.schedule import due_count, read_schedule
 from dfe_engine.schema.require import require_objects
+
+_QUORUM_WAITS = (0.25, 0.5, 1.0, 2.0)
+"""Seconds between tries of a write or read ClickHouse turns away for want of a quorum."""
+
+# The hunt_watermark mark holding the fire a hunt first came due for.
+FIRST_FIRE = "first_fire"
+
+# In 2100, so an earlier fire has a later version, and any of them a later one than now.
+_FIRST_FIRE_VERSIONS = 4_102_444_800
 
 _LEASE_COLUMNS = ["hunt_id", "owner", "fire", "lease_until"]
 
@@ -171,6 +184,13 @@ def pending_runs_sql(qdb: str) -> str:
 # the counter row's read-then-write never carries it and no overrun can overwrite it.
 STOP_MARK = "#stopped"
 
+# Joins a hunt and one of its rules in a key. Neither name can hold a colon.
+RULE_MARK = "::"
+
+
+class LeaseLostError(HuntFaultError):
+    """A fire stopped because another runner may have its hunt."""
+
 
 class ChCoordinator:
     """Hunt coordination in ClickHouse: lease (claim), watermark, and state.
@@ -225,6 +245,12 @@ class ChCoordinator:
         self._sleep = sleep
         self._monotonic = monotonic
         self._lease_settings: dict[str, Any] | None = None
+        # The first fire of each hunt whose pin hasn't been stored yet.
+        self._unpinned: dict[str, int] = {}
+        # When a peer may claim each hunt held, on the monotonic clock.
+        self._ours_until: dict[str, float] = {}
+        # When each hunt's last claim began, which its lease is counted from.
+        self._claimed_at: dict[str, float] = {}
 
     @property
     def worker_id(self) -> str:
@@ -317,9 +343,9 @@ class ChCoordinator:
         """End this worker's marker, or log that peers wait out its lease when that write fails."""
         try:
             self._end_marker(hunt_id, fire)
-        except Exception as exc:  # the claim already missed, so a failed end only delays peers
+        except Exception as exc:  # the claim is over, so a failed end only delays peers
             logger.warning(
-                "missed hunt claim not marked ended; peers wait out its lease",
+                "hunt claim not marked ended; peers wait out its lease",
                 hunt_id=hunt_id,
                 fire=fire,
                 error=str(exc),
@@ -359,6 +385,7 @@ class ChCoordinator:
         a settle or more after its free read. That last claim holds nothing once its
         marker has ended, so the next poll claims the hunt again.
         """
+        self._claimed_at[hunt_id] = self._monotonic()
         now = self.now() if now is None else now
         # Read once per coordinator, before the clock starts, so it never makes a claim slow.
         self._lease_writes()
@@ -445,14 +472,32 @@ class ChCoordinator:
         )
         self._end_marker(hunt_id, fire)
 
+    def give_back(self, hunt_id: str, fire: int) -> None:
+        """Release our claim on *fire*, logging a failure rather than raising it.
+
+        Ending the marker frees the hunt by itself, so that is tried once more.
+        """
+        try:
+            self.release(hunt_id, fire)
+        except Exception as exc:  # what was done under the claim stands, whatever became of it
+            logger.warning("hunt lease release failed", hunt_id=hunt_id, fire=fire, error=str(exc))
+            self._end_marker_quietly(hunt_id, fire)
+
     @contextmanager
     def held(self, hunt_id: str, fire: int) -> Generator[None]:
-        """Keep our claim on *fire* live while the body runs, then release it.
+        """Keep our claim on *fire* live while the body runs, then give it back.
 
         Renewals run on their own thread every third of the lease, so one statement
         outlasting the lease does not leave the hunt claimable while they land. Once
-        they stop landing the body runs on unfenced, and a peer may claim the hunt.
+        they stop landing, :meth:`check_lease` stops the body.
+
+        Raises:
+            LeaseLostError: The body failed after the lease ran out.
         """
+        claimed = self._claimed_at.pop(hunt_id, None)
+        self._ours_until[hunt_id] = self._claimable_after(
+            self._monotonic() if claimed is None else claimed
+        )
         stop = threading.Event()
         renewer = threading.Thread(
             target=self._keep_renewing,
@@ -463,15 +508,35 @@ class ChCoordinator:
         renewer.start()
         try:
             yield
+        except Exception:
+            self.check_lease(hunt_id)
+            raise
         finally:
             stop.set()
             renewer.join()
-            self.release(hunt_id, fire)
+            del self._ours_until[hunt_id]
+            self.give_back(hunt_id, fire)
+
+    def _claimable_after(self, asked: float) -> float:
+        """The last moment no peer can hold a hunt whose lease was asked for at *asked*."""
+        return asked + self._lease_seconds - self._margin
+
+    def check_lease(self, hunt_id: str) -> None:
+        """Raise if a hunt under :meth:`held` may be a peer's by now.
+
+        Raises:
+            LeaseLostError: The lease lapsed, or no renewal has landed for as long as it lasts.
+        """
+        if self._monotonic() >= self._ours_until.get(hunt_id, math.inf):
+            raise LeaseLostError(
+                "the hunt's lease ran out, so another runner may have it: this fire stops here"
+            )
 
     def _keep_renewing(self, hunt_id: str, fire: int, stop: threading.Event) -> None:
         """Renew until *stop* is set or our marker has lapsed, logging a failing streak once."""
         failing = False
         while not stop.wait(self._lease_seconds / 3):
+            asked = self._monotonic()
             try:
                 still_ours = self.renew(hunt_id, fire)
             except Exception as exc:  # the run goes on, and the next renewal may land
@@ -484,6 +549,7 @@ class ChCoordinator:
             if failing:
                 logger.info("hunt lease renewal recovered", hunt_id=hunt_id, fire=fire)
             failing = False
+            self._ours_until[hunt_id] = self._claimable_after(asked) if still_ours else -math.inf
             if not still_ours:
                 logger.error(
                     "hunt lease lapsed mid-run; another runner may claim the hunt",
@@ -527,21 +593,46 @@ class ChCoordinator:
 
     def get_watermark(self, hunt_id: str) -> int | None:
         """Last committed window end for the hunt, or None if never run."""
-        rows = self._ch.query(
-            f"SELECT watermark FROM {self._qdb}.hunt_watermark "  # noqa: S608 - quoted configured database, values bound
-            "WHERE hunt_id = {h:String} ORDER BY updated DESC LIMIT 1",
-            parameters={"h": hunt_id},
+        rows = self._with_quorum(
+            lambda: self._ch.query(
+                f"SELECT watermark FROM {self._qdb}.hunt_watermark "  # noqa: S608 - quoted configured database, values bound
+                "WHERE hunt_id = {h:String} ORDER BY updated DESC LIMIT 1",
+                parameters={"h": hunt_id},
+                settings=READ_SETTINGS,
+            )
         ).result_rows
         return int(rows[0][0]) if rows else None
 
     def set_watermark(self, hunt_id: str, watermark: int) -> None:
         """Advance the watermark (called only after the query has committed)."""
-        self._ch.insert(
-            "hunt_watermark",
-            [[hunt_id, watermark]],
-            column_names=["hunt_id", "watermark"],
-            database=self._db,
+        self._insert_kept("hunt_watermark", [[hunt_id, watermark]], ["hunt_id", "watermark"])
+
+    def _insert_kept(self, table: str, rows: list[list[Any]], columns: list[str]) -> None:
+        """Insert *rows* as a lease is written, so every later read of them has them."""
+        self._with_quorum(
+            lambda: self._ch.insert(
+                table,
+                rows,
+                column_names=columns,
+                database=self._db,
+                settings=self._lease_writes(),
+            )
         )
+
+    def _with_quorum[T](self, attempt: Callable[[], T]) -> T:
+        """Run *attempt* again for a few seconds while ClickHouse refuses it a quorum.
+
+        It refuses a write outright while another write to the table waits for its own.
+        """
+        began = self._monotonic()
+        for wait in _QUORUM_WAITS:
+            try:
+                return attempt()
+            except Exception as exc:
+                if not is_quorum_refusal(exc) or self._monotonic() - began > sum(_QUORUM_WAITS):
+                    raise
+            self._sleep(wait)
+        return attempt()
 
     def get_safe_horizon_mark(self, hunt_id: str, mark: str) -> int | None:
         """A safe horizon mark for the hunt (``deferred_since`` or ``safe_from``), or None.
@@ -555,6 +646,26 @@ class ChCoordinator:
     def set_safe_horizon_mark(self, hunt_id: str, mark: str, value: int) -> None:
         """Set a safe horizon mark for the hunt, or clear it with 0."""
         self.set_watermark(f"{hunt_id}#{mark}", value)
+
+    def pin_first_fire(self, hunt_id: str, fire: int) -> int:
+        """The earliest fire the hunt ever came due for, *fire* where none is stored.
+
+        Two runners may each find none before either claims the hunt, so the earliest
+        carries the newest version and stands whichever lands last. One that couldn't be
+        stored is the fire a later call stores.
+        """
+        first = self.get_safe_horizon_mark(hunt_id, FIRST_FIRE)
+        if first is not None:
+            return first
+        fire = self._unpinned.setdefault(hunt_id, fire)
+        version = datetime.fromtimestamp(_FIRST_FIRE_VERSIONS - fire, tz=UTC)
+        self._insert_kept(
+            "hunt_watermark",
+            [[f"{hunt_id}#{FIRST_FIRE}", fire, version]],
+            ["hunt_id", "watermark", "updated"],
+        )
+        del self._unpinned[hunt_id]
+        return fire
 
     # ---- state (UI overrun signal) ------------------------------------
 
@@ -647,6 +758,39 @@ class ChCoordinator:
             cost_estimate,
         ]
         self._ch.insert("hunt_run", [row], column_names=_RUN_COLUMNS, database=self._db)
+
+    def record_misses(
+        self,
+        hunt_id: str,
+        fire: int,
+        missed: Mapping[str, str],
+        window: tuple[int, int],
+        *,
+        partly: Collection[str] = (),
+    ) -> None:
+        """Record each rule that didn't read *window*, by rule id, and why.
+
+        A miss is a failed run of ``<hunt_id>::<rule_id>``, a name no hunt can have. A rule
+        in *partly* read it for some orgs, so its run is completed with an error. A miss an
+        earlier try of the fire left, and this one didn't have, is completed with none.
+        """
+        start, end = (datetime.fromtimestamp(at, tz=UTC).isoformat() for at in window)
+        prefix = f"{hunt_id}{RULE_MARK}"
+        earlier = self._ch.query(
+            f"SELECT DISTINCT hunt_id FROM {self._qdb}.hunt_run "  # noqa: S608 - quoted configured database, values bound
+            "WHERE fire = {fire:Int64} AND startsWith(hunt_id, {prefix:String})",
+            parameters={"fire": fire, "prefix": prefix},
+        ).result_rows
+        runs = {str(run): ("completed", "") for (run,) in earlier} | {
+            f"{prefix}{rule_id}": (
+                "completed" if rule_id in partly else "failed",
+                f"missed {start} to {end}: {reason}"[:_ERROR_LIMIT],
+            )
+            for rule_id, reason in missed.items()
+        }
+        rows = [[run, fire, status, 0, error, 0.0, 0, ""] for run, (status, error) in runs.items()]
+        if rows:
+            self._insert_kept("hunt_run", rows, _RUN_COLUMNS)
 
     def request_run(self, hunt_id: str, fire: int) -> None:
         """Mark a hunt due at *fire*, for the running runner to claim on its next poll.

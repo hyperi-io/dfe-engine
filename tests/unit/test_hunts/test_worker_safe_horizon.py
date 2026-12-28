@@ -60,7 +60,7 @@ class _Ch:
         if "system.replicas" in sql:
             if self.broken:
                 raise DatabaseError("Code: 497. ACCESS_DENIED")
-            return SimpleNamespace(result_rows=[(self.now, self.delay, self.target_delay)])
+            return SimpleNamespace(result_rows=[(self.now, self.delay, self.target_delay, 0)])
         return SimpleNamespace(result_rows=[(self.now * 1000, 0, 0)])
 
     def command(self, sql: str, settings=None) -> SimpleNamespace:
@@ -80,6 +80,9 @@ class _Coordinator:
     def get_watermark(self, hunt_id: str) -> int | None:
         return self.watermark
 
+    def check_lease(self, hunt_id: str) -> None:
+        pass
+
     def set_watermark(self, hunt_id: str, watermark: int) -> None:
         if self.fail_on == "watermark":
             raise DatabaseError("Code: 210. NETWORK_ERROR")
@@ -87,6 +90,9 @@ class _Coordinator:
 
     def get_safe_horizon_mark(self, hunt_id: str, mark: str) -> int | None:
         return self.marks.get(mark) or None
+
+    def pin_first_fire(self, hunt_id: str, fire: int) -> int:
+        return self.marks.setdefault("first_fire", fire)
 
     def set_safe_horizon_mark(self, hunt_id: str, mark: str, value: int) -> None:
         if self.fail_on == mark:
@@ -265,8 +271,8 @@ def test_a_rule_reads_the_overlap_and_skips_what_it_detected_over_the_same_windo
     )
     assert sql == (
         f"INSERT INTO `d`.`det` SELECT _uuid FROM `d`.`src` WHERE {window} AND "
-        "_uuid NOT IN (SELECT matched_uuid FROM `d`.`det` "
-        f"WHERE hunt_name = 'h' AND rule_id = 'r1' AND {window})"
+        "(_org_id, _uuid) NOT IN (SELECT _org_id, matched_uuid FROM `d`.`det` "
+        f"WHERE hunt_name = 'h' AND rule_id IN ('r1') AND {window})"
     )
 
 
@@ -287,7 +293,18 @@ def test_the_watermark_still_advances_to_the_fire():
     assert coord.watermark == 1000
 
 
-@pytest.mark.parametrize("fail_on", ["safe_from", "deferred_since", "watermark"])
+def test_a_hold_that_cannot_be_cleared_leaves_the_fire_committed():
+    coord = _Coordinator(400, deferred_since=700)
+    worker = _worker(_Ch(now=1000, delay=190), coord=coord, max_deferral_seconds=300)
+    assert not worker.hold_for_safe_horizon(RULES_HUNT, 1000)
+    coord.fail_on = "deferred_since"
+
+    worker.run(RULES_HUNT, 1000)
+
+    assert (coord.watermark, coord.marks["safe_from"]) == (1000, 800)
+
+
+@pytest.mark.parametrize("fail_on", ["safe_from", "watermark"])
 def test_a_failed_write_after_a_capped_fire_keeps_the_re_read_range(fail_on):
     """No persistence boundary loses the horizon: the fire stays due, and its retry recovers."""
     coord = _Coordinator(400, deferred_since=700)
@@ -316,7 +333,7 @@ def test_a_failed_write_after_a_capped_fire_keeps_the_re_read_range(fail_on):
     [sql] = ch.commands
     # 820 (fire - 180) is inside the read, and the dedupe skips what an attempt already wrote.
     assert "`_timestamp_load` >= toDateTime64(680, 3)" in sql
-    assert "_uuid NOT IN (SELECT matched_uuid FROM `d`.`det`" in sql
+    assert "(_org_id, _uuid) NOT IN (SELECT _org_id, matched_uuid FROM `d`.`det`" in sql
 
 
 @pytest.mark.parametrize(("target_delay", "counted"), [(0, 0), (5, 1)])

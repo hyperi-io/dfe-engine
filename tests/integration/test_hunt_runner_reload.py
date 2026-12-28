@@ -179,24 +179,21 @@ def test_a_hunt_removed_while_the_loop_runs_stops_running(ch_client, dfe_db, tmp
     assert set(load_specs(hunts_dir)) == {hunt}
     ticks: list[int] = []
 
-    def _tick(now: int) -> int:
-        ran = cell[0].tick(now)
-        ticks.append(ran)
-        if len(ticks) == 1:
-            path.unlink()
-        return ran
-
     # Tick 2 sits on the NEXT interval, so a hunt still loaded would be due again.
     clock = {"now": float(fixed_now)}
 
-    def _advance(_seconds: float) -> None:
+    def _tick(now: int) -> int:
+        ran = cell[0].tick(now)
+        ticks.append(ran)
+        path.unlink(missing_ok=True)
         clock["now"] += 2
+        return ran
 
     run_loop(
         tick=_tick,
         should_stop=lambda: len(ticks) >= 2,
         clock=lambda: clock["now"],
-        sleep=_advance,
+        sleep=lambda _seconds: None,
         poll_seconds=0.0,
         on_reload=lambda: cell.__setitem__(0, _build_runner()),
         reload_every=1,

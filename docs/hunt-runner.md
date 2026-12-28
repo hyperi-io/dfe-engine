@@ -110,7 +110,7 @@ flowchart LR
 
 ## How it works
 
-1. The runner loads each hunt file from the synced `config/hunts/` directory, and the file's name is the hunt's id. A hunt that names rules gets one `INSERT ... SELECT` per rule, compiled at load, so a hunt made in dfe-ui runs with no hand-written SQL.
+1. The runner loads each hunt file from the synced `config/hunts/` directory, and the file's name is the hunt's id. A hunt that names rules gets one `INSERT ... SELECT` per rule, compiled at load, so a hunt made in dfe-ui runs with no hand-written SQL. Its Sigma rules share statements, many rules to one.
 2. Every poll (15 seconds, `huntRunner.poll`) the scheduler finds the fires that are due. A hunt fires once per interval at a stable offset inside the first 80% of it (`hunts.phase_spread_fraction`), so hunts do not all start at once.
 3. A due fire waits until every ClickHouse replica holds its window, then the scheduler claims a lease on it in ClickHouse. At most 8 fires run at once across all runner pods (`huntRunner.cap`), so ClickHouse is never flooded.
 4. The worker runs the fire's statements over its window, writing matches to the hunt's target table, `detection` by default. It advances the watermark only after they commit.
@@ -129,7 +129,8 @@ flowchart LR
 - A pod that dies mid-fire loses its lease after 300 seconds, and another pod re-runs the window from the last committed watermark. Nothing is lost and nothing is skipped.
 - A ClickHouse that is down or full never ends the process. Each tick that hits it is skipped until the next poll.
 - A failed fire keeps its watermark, so it stays due. It is retried after 30 seconds, doubling to 600.
-- A rule writes at most 1,000 matches a fire (`hunts.max_detections_per_run`), then one summary row with the true count.
+- A Sigma rule at fault misses the window by itself and the hunt's other rules read it. The miss is on record. A shortage in ClickHouse holds the window for all of them.
+- A rule writes at most 1,000 matches a fire (`hunts.max_detections_per_run`), then one summary row with the true count. A Sigma rule in a batch has that for each tenant id.
 - With the API server down, a running pod keeps firing hunts. A pod that is starting waits for it, and for the ClickHouse user and role the engine's reconcile makes.
 
 ## Key metrics
@@ -142,6 +143,7 @@ What each metric reads when the runner is healthy:
 | `dfe_hunt_backlog` | Near 0 between fires |
 | `dfe_hunt_fire_failures_total{reason}` | Flat |
 | `dfe_hunt_clickhouse_unavailable_total` | Flat |
+| `dfe_hunt_rules_missed` | 0 |
 | `dfe_hunt_detections_capped_total` | Flat. A rise means a rule matches more than its cap |
 
 ## Related
@@ -149,6 +151,6 @@ What each metric reads when the runner is healthy:
 - [Hunt runner internals](hunt-runner-internals.md): the claim, the run, the fire lifecycle and the coordination tables.
 - [Hunt-runner scaling](data-plane/hunt-runner-scaling.md): the leases, the schedule table and KEDA.
 - [Hunt schedule smoothing](data-plane/hunt-schedule-smoothing.md).
-- [Hunt runner reliability](deployment/hunt-runner-reliability.md): failed fires, the detection cap and late rows.
+- [Hunt runner reliability](deployment/hunt-runner-reliability.md): failed fires, the detection cap, Sigma rules in batches and late rows.
 - [How a hunt match reaches a person](data-plane/hunt-match-delivery.md).
 - [Source detections](data-plane/source-detections.md) and [Sigma](data-plane/sigma.md).

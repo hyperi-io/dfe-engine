@@ -17,7 +17,7 @@ watermark are already committed, and failing the fire would re-run the window
 and write the same rows again.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from scalo.logger import logger
@@ -29,6 +29,8 @@ from dfe_engine.hunts.alert import (
     build_alert_config,
 )
 from dfe_engine.hunts.hunt_spec import HuntSpec
+
+_MOST_NAMED = 20
 
 DispatcherFactory = Callable[[AlertConfig], AlertDispatcher]
 """Builds the dispatcher for one fire's config."""
@@ -56,12 +58,13 @@ class MatchNotifier:
         self._global_channels = global_channels or []
         self._dispatcher_factory = dispatcher_factory
 
-    def notify(self, spec: HuntSpec, rows_written: int) -> bool:
+    def notify(self, spec: HuntSpec, rows_written: int, matched: Sequence[str] = ()) -> bool:
         """Send the fire's notification if the hunt asks for one and the fire found something.
 
         Args:
             spec: The hunt that fired.
             rows_written: Rows the fire wrote across its statements.
+            matched: The rules that matched, which the message names.
 
         Returns:
             True when a notification was sent.
@@ -80,7 +83,7 @@ class MatchNotifier:
             return self._dispatcher_factory(config).evaluate_and_send(
                 hunt_name=spec.hunt_id,
                 customer=", ".join(spec.customers or []),
-                rule_name=", ".join(_rule_ids(spec)),
+                rule_name=_named(matched),
                 result_count=rows_written,
             )
         except Exception as exc:
@@ -125,13 +128,11 @@ class MatchNotifier:
             return False
 
 
-def _rule_ids(spec: HuntSpec) -> list[str]:
-    """The distinct rules the hunt's statements were compiled from, in order."""
-    seen: dict[str, None] = {}
-    for statement in spec.queries:
-        if statement.rule_id:
-            seen[statement.rule_id] = None
-    return list(seen)
+def _named(rule_ids: Sequence[str]) -> str:
+    """The rules as one line, cut to the first ones where there are many."""
+    more = len(rule_ids) - _MOST_NAMED
+    listed = ", ".join(rule_ids[:_MOST_NAMED])
+    return f"{listed} and {more} more" if more > 0 else listed
 
 
 def alerts_block(definition: dict[str, Any]) -> dict[str, Any]:

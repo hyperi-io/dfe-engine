@@ -16,6 +16,7 @@ from dfe_engine.hunts.execution_cost import measure_hunt_cost
 from dfe_engine.hunts.hunt_spec import HuntSpec, HuntStatement
 from dfe_engine.hunts.rule_creation_service import CostEstimate
 from dfe_engine.settings import DetectionGuardSettings
+from tests.support.batch_rules import batch_rule, batch_spec
 
 
 class _ClickHouse:
@@ -41,6 +42,7 @@ def test_a_compiled_rule_is_estimated_over_the_preview_window():
             HuntStatement(
                 sql="INSERT INTO dfe.detection SELECT 1",
                 source=("dfe", "main"),
+                tenant_ids=("acme",),
                 where_clause="severity = 1",
             )
         ],
@@ -70,10 +72,10 @@ def test_two_rules_on_one_source_count_its_events_once():
     spec = HuntSpec(
         hunt_id="h",
         interval_seconds=60,
-        tenant_ids=["acme"],
+        tenant_ids=["acme", "bob"],
         queries=[
-            HuntStatement(sql="a", source=("dfe", "main"), where_clause="a = 1"),
-            HuntStatement(sql="b", source=("dfe", "main"), where_clause="b = 1"),
+            HuntStatement(sql=n, source=("dfe", "main"), tenant_ids=orgs, where_clause=f"{n} = 1")
+            for n, orgs in (("a", ("acme", "bob")), ("b", ("acme",)))
         ],
     )
 
@@ -82,6 +84,33 @@ def test_two_rules_on_one_source_count_its_events_once():
     estimate = CostEstimate.model_validate_json(raw)
     assert estimate.estimated_rows == 5
     assert estimate.rows_in_window == 10
+    # Rule b is held for bob, so his events are none of its cost.
+    assert ["'bob'" in sql for sql, _settings in client.queries] == [True, False]
+
+
+def test_a_table_read_for_two_orgs_apart_is_counted_over_both():
+    client = _ClickHouse([(1000, 0), (1000, 0), (2000, 0)])
+    rules = [batch_rule("r", "dfe", orgs=("acme",)), batch_rule("s", "dfe", orgs=("bob",))]
+
+    _window, raw = measure_hunt_cost(client, batch_spec(rules), DetectionGuardSettings())
+
+    assert CostEstimate.model_validate_json(raw).rows_in_window == 2000
+    assert "'acme'" in client.queries[-1][0]
+    assert "'bob'" in client.queries[-1][0]
+
+
+def test_what_the_batches_matched_counts_towards_the_estimate():
+    client = _ClickHouse([(100, 0)])
+
+    _window, raw = measure_hunt_cost(
+        client,
+        batch_spec([batch_rule("r", "dfe")]),
+        DetectionGuardSettings(preview_window_minutes=60),
+        batched_per_minute=0.5,
+    )
+
+    estimate = CostEstimate.model_validate_json(raw)
+    assert (estimate.estimated_rows, estimate.rows_in_window) == (30, 100)
 
 
 def test_a_direct_query_is_not_estimated_and_reads_nothing():
@@ -97,7 +126,7 @@ def test_a_direct_query_is_not_estimated_and_reads_nothing():
     assert client.queries == []
 
 
-_RULE = HuntStatement(sql="a", source=("dfe", "main"), where_clause="a = 1")
+_RULE = HuntStatement(sql="a", source=("dfe", "main"), tenant_ids=("acme",), where_clause="a = 1")
 _DRIVER_ERROR = DatabaseError(
     "Received ClickHouse exception, code: 62, server response: Code: 62. DB::Exception: "
     "Syntax error (for url http://clickhouse.internal:8123)"

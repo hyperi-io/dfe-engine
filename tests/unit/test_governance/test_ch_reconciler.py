@@ -902,6 +902,7 @@ class TestReconcileServiceRoles:
                 "INSERT ON {db}.*",
                 "SELECT ON system.replicas",
                 "SELECT ON intel.*",
+                "READ ON REMOTE",
             ],
         )
         ChRbacReconciler(
@@ -910,13 +911,13 @@ class TestReconcileServiceRoles:
 
         rule = [stmt for stmt in client.executed if stmt.endswith("TO `dfe_hunt_rule_role`")]
         replaced = [stmt for stmt in client.executed if "`dfe_hunt_rule_role` WITH REPLACE" in stmt]
-        reads = "INSERT ON dfe.*, SELECT ON intel.*"
         held_back = refused.startswith("GRANT")
         assert replaced == (
             []
             if held_back
             else [
-                f"GRANT {reads}, SELECT ON `dfe`.`main` TO `dfe_hunt_rule_role` WITH REPLACE OPTION"
+                "GRANT INSERT ON `dfe`.*, SELECT ON `dfe`.`main` "
+                "TO `dfe_hunt_rule_role` WITH REPLACE OPTION"
             ]
         )
         assert [stmt for stmt in rule if "SELECT" in stmt] == [

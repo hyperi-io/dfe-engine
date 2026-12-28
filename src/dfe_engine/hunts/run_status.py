@@ -30,7 +30,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from dfe_engine.clickhouse.quoting import quote_identifier
-from dfe_engine.hunts.ch_coordinator import STOP_MARK, pending_runs_sql
+from dfe_engine.hunts.ch_coordinator import RULE_MARK, STOP_MARK, pending_runs_sql
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,6 +149,25 @@ def read_run_status(ch: Any, database: str, hunt_ids: list[str], now: int) -> di
     return status
 
 
+def read_missed_rules(ch: Any, database: str, hunt_id: str) -> dict[str, str]:
+    """The Sigma rules that missed the hunt's last completed fire, and why each did.
+
+    Args:
+        ch: a ClickHouse client exposing ``query``.
+        database: the data database the coordination tables live in.
+        hunt_id: the hunt.
+    """
+    table = f"{quote_identifier(database)}.hunt_run"
+    rows = ch.query(
+        "SELECT substring(hunt_id, length({prefix:String}) + 1) AS rule, argMax(error, updated) "  # noqa: S608 - quoted configured database, values bound
+        f"FROM {table} WHERE startsWith(hunt_id, {{prefix:String}}) AND fire = "
+        f"(SELECT max(fire) FROM {table} WHERE hunt_id = {{hunt:String}} AND status = 'completed') "
+        "GROUP BY rule HAVING argMax(error, updated) != '' ORDER BY rule",
+        parameters={"hunt": hunt_id, "prefix": f"{hunt_id}{RULE_MARK}"},
+    ).result_rows
+    return {str(rule): str(reason) for rule, reason in rows}
+
+
 def clear_auto_disable(ch: Any, database: str, hunt_id: str) -> None:
     """Write the hunt's stop marker row with a NULL time, which lifts the runner's stop.
 
@@ -180,82 +199,7 @@ def clear_auto_disable(ch: Any, database: str, hunt_id: str) -> None:
 
 @dataclass(frozen=True, slots=True)
 class HuntExecutionRow:
-    """One finished hunt fire, newest facts after the replacing merge."""
-
-    fire: int
-    status: str
-    rows_returned: int
-    error: str
-    execution_time_ms: float
-    cost_window_minutes: int
-    cost_estimate: str
-
-
-def _execution_sql(database: str) -> str:
-    """Fires that ran, newest first.
-
-    A ``requested`` row with an error is a run-now whose attempt failed and that
-    stays queued for the next one, so it lists as failed.
-    """
-    db = quote_identifier(database)
-    return (
-        "SELECT fire, if(status = 'requested', 'failed', status) AS shown, rows_written, "  # noqa: S608 - quoted database, bound hunt id
-        "error, duration_ms, cost_window_minutes, cost_estimate FROM ("
-        "SELECT fire, argMax(status, updated) AS status, "
-        "argMax(rows_written, updated) AS rows_written, "
-        "argMax(error, updated) AS error, "
-        "argMax(duration_ms, updated) AS duration_ms, "
-        "argMax(cost_window_minutes, updated) AS cost_window_minutes, "
-        "argMax(cost_estimate, updated) AS cost_estimate "
-        f"FROM {db}.hunt_run WHERE hunt_id = {{hunt:String}} GROUP BY fire"
-        ") WHERE status != 'requested' OR error != '' ORDER BY fire DESC"
-    )
-
-
-def read_hunt_executions(
-    ch: Any, database: str, hunt_id: str, *, limit: int, offset: int
-) -> tuple[list[HuntExecutionRow], int]:
-    """One page of a hunt's finished fires, and how many there are.
-
-    A run-now that has not executed is not a fire here. A ``requested`` row with an
-    error is a failed run-now, listed as ``failed``. The page is newest fire first.
-
-    Args:
-        ch: a ClickHouse client exposing ``query``.
-        database: the data database the coordination tables live in.
-        hunt_id: the hunt whose fires to list.
-        limit: rows in this page.
-        offset: finished fires to skip.
-    """
-    sql = _execution_sql(database)
-    parameters = {"hunt": hunt_id}
-    total_rows = ch.query(
-        "SELECT count() FROM (" + sql + ") AS fires",  # noqa: S608 - the statement is built above
-        parameters=parameters,
-    ).result_rows
-    total = int(total_rows[0][0]) if total_rows else 0
-    rows = ch.query(
-        sql + " LIMIT {limit:UInt32} OFFSET {offset:UInt32}",
-        parameters={**parameters, "limit": limit, "offset": offset},
-    ).result_rows
-    executions = [
-        HuntExecutionRow(
-            fire=int(row[0]),
-            status=str(row[1]),
-            rows_returned=int(row[2]),
-            error=str(row[3] or ""),
-            execution_time_ms=float(row[4] or 0),
-            cost_window_minutes=int(row[5] or 0),
-            cost_estimate=str(row[6] or ""),
-        )
-        for row in rows
-    ]
-    return executions, total
-
-
-@dataclass(frozen=True, slots=True)
-class RuleExecutionRow:
-    """One finished fire of a hunt that names a rule."""
+    """One finished fire, newest facts after the replacing merge."""
 
     hunt_id: str
     fire: int
@@ -267,31 +211,44 @@ class RuleExecutionRow:
     cost_estimate: str
 
 
+def read_hunt_executions(
+    ch: Any, database: str, hunt_id: str, *, limit: int, offset: int
+) -> tuple[list[HuntExecutionRow], int]:
+    """One page of a hunt's finished fires, as :func:`read_rule_executions` gives a rule's."""
+    return read_rule_executions(ch, database, "", [hunt_id], limit=limit, offset=offset)
+
+
 def _rule_execution_sql(database: str) -> str:
-    """Fires of the named hunts that ran, newest fire first.
+    """Fires of the named hunts that ran, newest fire first, as they went for one rule.
 
     A ``requested`` row with an error is a run-now whose attempt failed and that
-    stays queued for the next one, so it lists as failed. Hunt ids are bound.
+    stays queued for the next one, so it lists as failed. Where the rule missed a fire it
+    lists as failed with no rows, and its own error shows before the fire's. Ids are bound.
     """
     db = quote_identifier(database)
     return (
-        "SELECT hunt_id, fire, if(status = 'requested', 'failed', status) AS shown, "  # noqa: S608 - quoted database, bound hunt ids
-        "rows_written, error, duration_ms, cost_window_minutes, cost_estimate FROM ("
-        "SELECT hunt_id, fire, argMax(status, updated) AS status, "
+        "SELECT splitByString({mark:String}, hunt_id)[1] AS hunt, fire, "  # noqa: S608 - quoted database, bound ids
+        "if(countIf(status != 'completed') > 0, 'failed', 'completed') AS shown, "
+        "if(shown = 'failed', 0, sum(rows_written)), "
+        "argMax(error, (error != '', own)), "
+        "max(duration_ms), max(cost_window_minutes), max(cost_estimate) FROM ("
+        "SELECT hunt_id, hunt_id IN {misses:Array(String)} AS own, fire, "
+        "argMax(status, updated) AS status, "
         "argMax(rows_written, updated) AS rows_written, "
         "argMax(error, updated) AS error, "
         "argMax(duration_ms, updated) AS duration_ms, "
         "argMax(cost_window_minutes, updated) AS cost_window_minutes, "
         "argMax(cost_estimate, updated) AS cost_estimate "
         f"FROM {db}.hunt_run WHERE hunt_id IN {{hunts:Array(String)}} "
-        "GROUP BY hunt_id, fire"
-        ") WHERE status != 'requested' OR error != '' ORDER BY fire DESC, hunt_id"
+        "OR hunt_id IN {misses:Array(String)} GROUP BY hunt_id, fire"
+        ") WHERE status != 'requested' OR error != '' GROUP BY hunt, fire "
+        "HAVING countIf(NOT own) > 0 ORDER BY fire DESC, hunt"
     )
 
 
 def read_rule_executions(
-    ch: Any, database: str, hunt_ids: list[str], *, limit: int, offset: int
-) -> tuple[list[RuleExecutionRow], int]:
+    ch: Any, database: str, rule_id: str, hunt_ids: list[str], *, limit: int, offset: int
+) -> tuple[list[HuntExecutionRow], int]:
     """One page of finished fires for the hunts that name a rule, and how many there are.
 
     A run-now that has not executed is not a fire here. A ``requested`` row with an
@@ -302,6 +259,7 @@ def read_rule_executions(
     Args:
         ch: a ClickHouse client exposing ``query``.
         database: the data database the coordination tables live in.
+        rule_id: the rule, whose own misses show in place of its hunts' fires.
         hunt_ids: hunts whose fires to list. Empty returns no rows.
         limit: rows in this page.
         offset: finished fires to skip.
@@ -309,7 +267,11 @@ def read_rule_executions(
     if not hunt_ids:
         return [], 0
     sql = _rule_execution_sql(database)
-    parameters = {"hunts": hunt_ids}
+    parameters = {
+        "hunts": hunt_ids,
+        "misses": [f"{hunt_id}{RULE_MARK}{rule_id}" for hunt_id in hunt_ids],
+        "mark": RULE_MARK,
+    }
     total_rows = ch.query(
         "SELECT count() FROM (" + sql + ") AS fires",  # noqa: S608 - the statement is built above
         parameters=parameters,
@@ -320,7 +282,7 @@ def read_rule_executions(
         parameters={**parameters, "limit": limit, "offset": offset},
     ).result_rows
     executions = [
-        RuleExecutionRow(
+        HuntExecutionRow(
             hunt_id=str(row[0]),
             fire=int(row[1]),
             status=str(row[2]),

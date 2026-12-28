@@ -89,13 +89,17 @@ class _Meta:
 # so the message holds no value read from a row.
 _CODES: dict[int, _Meta] = {
     6: _Meta("CANNOT_PARSE_TEXT", ErrorCategory.USER_ERROR),
+    10: _Meta("NOT_FOUND_COLUMN_IN_BLOCK", ErrorCategory.USER_ERROR),
     12: _Meta("PARAMETER_OUT_OF_BOUND", ErrorCategory.USER_ERROR),
+    16: _Meta("NO_SUCH_COLUMN_IN_TABLE", ErrorCategory.USER_ERROR),
+    26: _Meta("CANNOT_PARSE_QUOTED_STRING", ErrorCategory.USER_ERROR),
     27: _Meta("CANNOT_PARSE_INPUT_ASSERTION_FAILED", ErrorCategory.USER_ERROR),
     36: _Meta("BAD_ARGUMENTS", ErrorCategory.USER_ERROR),
     38: _Meta("CANNOT_PARSE_DATE", ErrorCategory.USER_ERROR),
     41: _Meta("CANNOT_PARSE_DATETIME", ErrorCategory.USER_ERROR),
     42: _Meta("NUMBER_OF_ARGUMENTS_DOESNT_MATCH", ErrorCategory.USER_ERROR),
     43: _Meta("ILLEGAL_TYPE_OF_ARGUMENT", ErrorCategory.USER_ERROR),
+    44: _Meta("ILLEGAL_COLUMN", ErrorCategory.USER_ERROR),
     46: _Meta("UNKNOWN_FUNCTION", ErrorCategory.USER_ERROR, user_safe=True),
     47: _Meta("UNKNOWN_IDENTIFIER", ErrorCategory.USER_ERROR, user_safe=True),
     53: _Meta("TYPE_MISMATCH", ErrorCategory.USER_ERROR),
@@ -108,11 +112,15 @@ _CODES: dict[int, _Meta] = {
     72: _Meta("CANNOT_PARSE_NUMBER", ErrorCategory.USER_ERROR),
     81: _Meta("UNKNOWN_DATABASE", ErrorCategory.NOT_FOUND, user_safe=True),
     82: _Meta("DATABASE_ALREADY_EXISTS", ErrorCategory.EXISTS, user_safe=True),
+    117: _Meta("INCORRECT_DATA", ErrorCategory.USER_ERROR),
+    153: _Meta("ILLEGAL_DIVISION", ErrorCategory.USER_ERROR),
     158: _Meta("TOO_MANY_ROWS", ErrorCategory.RESOURCE_LIMIT, user_safe=True),
     159: _Meta("TIMEOUT_EXCEEDED", ErrorCategory.TIMEOUT, user_safe=True),
     # Its text estimates the rows of every org the read passes over.
     160: _Meta("TOO_SLOW", ErrorCategory.TIMEOUT),
     164: _Meta("READONLY", ErrorCategory.ACCESS, user_safe=True),
+    167: _Meta("TOO_DEEP_AST", ErrorCategory.USER_ERROR),
+    168: _Meta("TOO_BIG_AST", ErrorCategory.USER_ERROR),
     192: _Meta("UNKNOWN_USER", ErrorCategory.ACCESS, user_safe=True),
     193: _Meta("WRONG_PASSWORD", ErrorCategory.ACCESS, user_safe=True),
     201: _Meta("QUOTA_EXCEEDED", ErrorCategory.RESOURCE_LIMIT, user_safe=True),
@@ -121,11 +129,27 @@ _CODES: dict[int, _Meta] = {
     210: _Meta("NETWORK_ERROR", ErrorCategory.CONNECTION),
     241: _Meta("MEMORY_LIMIT_EXCEEDED", ErrorCategory.RESOURCE_LIMIT, user_safe=True),
     242: _Meta("TABLE_IS_READ_ONLY", ErrorCategory.ACCESS, user_safe=True),
+    306: _Meta("TOO_DEEP_RECURSION", ErrorCategory.USER_ERROR),
+    307: _Meta("TOO_MANY_BYTES", ErrorCategory.RESOURCE_LIMIT, user_safe=True),
+    321: _Meta("VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE", ErrorCategory.USER_ERROR),
+    376: _Meta("CANNOT_PARSE_UUID", ErrorCategory.USER_ERROR),
+    386: _Meta("NO_COMMON_TYPE", ErrorCategory.USER_ERROR),
     394: _Meta("QUERY_WAS_CANCELLED", ErrorCategory.CANCELLED, user_safe=True),
+    396: _Meta("TOO_MANY_ROWS_OR_BYTES", ErrorCategory.RESOURCE_LIMIT, user_safe=True),
+    407: _Meta("DECIMAL_OVERFLOW", ErrorCategory.USER_ERROR),
+    427: _Meta("CANNOT_COMPILE_REGEXP", ErrorCategory.USER_ERROR),
     439: _Meta("CANNOT_SCHEDULE_TASK", ErrorCategory.RATE_LIMITED),
+    469: _Meta("VIOLATED_CONSTRAINT", ErrorCategory.USER_ERROR),
     497: _Meta("ACCESS_DENIED", ErrorCategory.ACCESS, user_safe=True),
     516: _Meta("AUTHENTICATION_FAILED", ErrorCategory.ACCESS, user_safe=True),
+    675: _Meta("CANNOT_PARSE_IPV4", ErrorCategory.USER_ERROR),
+    676: _Meta("CANNOT_PARSE_IPV6", ErrorCategory.USER_ERROR),
 }
+
+_MEMORY_LIMIT = 241
+_RESULT_LIMIT = 396
+# Limits on one statement's rows, bytes and time.
+_STATEMENT_LIMITS = frozenset({158, 159, 160, 307, _RESULT_LIMIT})
 
 # The retry SSoT - categories a backoff retry can help. CONNECTION also reconnects.
 _RETRYABLE_CATEGORIES = frozenset({ErrorCategory.CONNECTION, ErrorCategory.RATE_LIMITED})
@@ -264,6 +288,27 @@ def classify(exc: BaseException) -> ErrorCategory:
     if any(keyword in msg for keyword in _CONN_KEYWORDS):
         return ErrorCategory.CONNECTION
     return ErrorCategory.UNKNOWN
+
+
+def is_too_big(exc: BaseException) -> bool:
+    """True when a smaller statement might run where this one passed a limit."""
+    return parse_code(exc) in {*_STATEMENT_LIMITS, _MEMORY_LIMIT}
+
+
+def result_is_too_big(exc: BaseException) -> bool:
+    """True when a statement found more than one result may hold."""
+    return parse_code(exc) == _RESULT_LIMIT
+
+
+def passed_its_own_limit(exc: BaseException) -> bool:
+    """True when a statement passed a limit set for each one, not the server's or its user's.
+
+    ClickHouse has one code for every memory limit and says in the text which it was.
+    """
+    code = parse_code(exc)
+    return code in _STATEMENT_LIMITS or (
+        code == _MEMORY_LIMIT and "query memory limit" in str(exc).lower()
+    )
 
 
 def is_retryable_error(exc: BaseException) -> bool:
