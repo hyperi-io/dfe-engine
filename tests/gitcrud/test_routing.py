@@ -17,7 +17,7 @@ covered in test_forge.py.
 
 import pytest
 from dulwich import porcelain
-from dulwich.objects import Commit
+from dulwich.objects import Commit, ObjectID
 from dulwich.refs import Ref
 from dulwich.repo import Repo
 
@@ -34,6 +34,8 @@ from dfe_engine.gitcrud.routing import (
     ReviewRequiredError,
     WriteOutcome,
     WritePosture,
+    create_branch_name,
+    pr_branch_name,
     route_write,
 )
 from dfe_engine.gitops.repo import GitopsRepo
@@ -422,3 +424,14 @@ def test_a_create_only_write_in_a_batch_is_refused(wired, branch):
 
     with pytest.raises(ValueError, match="never in a batch"), gc.batch("several"):
         gc.put("rules", "x", {"where_clause": "a = 1"}, "alice", branch=branch, create_only=True)
+
+
+@pytest.mark.parametrize("name_of", [create_branch_name, lambda c, r: pr_branch_name(c, r, "id")])
+def test_a_long_name_has_a_branch_of_its_own_that_git_can_store(tmp_path, name_of):
+    names = [name_of("rules", "core/" + "a" * 250 + last) for last in "xy"]
+
+    with Repo.init(str(tmp_path)) as repo:
+        for name in names:
+            repo.refs[Ref(f"refs/heads/{name}".encode())] = ObjectID(b"0" * 40)
+
+        assert len(repo.refs.keys(Ref(b"refs/heads/"))) == 2

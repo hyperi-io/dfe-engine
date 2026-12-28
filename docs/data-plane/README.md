@@ -131,7 +131,7 @@ The pages on tables, columns and standard field names.
 | [Schema classes](schema-classes.md) | Engine classes for the schema system |
 | [Schema sync](schema-sync.md) | The engine to loader runtime schema contract |
 | [Field mapping](field-mapping.md) | Standards translation layer (Sigma, ECS, CIM views) |
-| [Sigma](sigma.md) | Rule-provider pipeline and query cost leaderboard |
+| [Rule feeds and rule groups](sigma.md) | Feeds, Sigma rules and the query cost leaderboard |
 | [Expressions](expressions-cel.md) | [CEL](https://cel.dev/) profile, classifier tiers, SQL transpile |
 
 ### Query and hunts
@@ -157,7 +157,7 @@ More on the source pages:
 More on the schema, query and hunt pages:
 
 - Schema classes cover `SchemaLoader`, `SchemaBuilderV2` and DDL generation.
-- Sigma runs feeds, then catalogue, then propagation, then source views.
+- A rule feed is fetched, tried on past events, then run by one hunt a source.
 - Expressions link the [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) language definition.
 - The Python client is the [in-image Python client](query-api-python.md).
 - Hunt match delivery also covers what the runner sends.

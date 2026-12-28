@@ -29,6 +29,7 @@ from starlette.routing import BaseRoute
 ROOTS = frozenset(
     {
         "deployment",
+        "feeds",
         "governance",
         "identity",
         "ingest",
@@ -36,6 +37,8 @@ ROOTS = frozenset(
         "orgs",
         "packs",
         "pipelines",
+        "rule-decisions",
+        "rule-groups",
         "schemas",
         "sources",
         "system",
@@ -47,6 +50,7 @@ SINGLETONS = frozenset(
     {
         "attributes",
         "ch-rbac",
+        "choice",
         "compat",
         "contract",
         "defaults",
@@ -70,7 +74,7 @@ PROTOCOL_NAMESPACES = frozenset({"auth", "scim", "v2"})
 
 # Namespaces today's routers use with no id, declared only where two operations would
 # otherwise share an id. Each goes when its router moves into the hierarchy.
-UNPLACED_NAMESPACES = frozenset({"gitops", "repository", "sigma"})
+UNPLACED_NAMESPACES = frozenset({"gitops", "repository"})
 
 # Collection names that are plural without ending in "s".
 PLURALS = frozenset({"library"})

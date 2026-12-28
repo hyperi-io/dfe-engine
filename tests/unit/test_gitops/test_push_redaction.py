@@ -40,8 +40,6 @@ from dfe_engine.gitops.dulwich_auth import (
     redact_credentials,
 )
 from dfe_engine.gitops.repo import GitopsRemoteError, GitopsRepo
-from dfe_engine.sigma.providers.base import ProviderConfig, ProviderKind
-from dfe_engine.sigma.providers.git_repo import GitRepoProvider
 from tests.support.loopback import stop_server
 
 _TOKEN = "s3cr3t-deploy-token"
@@ -318,26 +316,6 @@ def test_credentials_reach_the_remote_whatever_they_hold():
     url = authed_https_url("https://forge.example/r.git", "bot@example.com", "a/b:c\n")
     assert url == "https://bot%40example.com:a%2Fb%3Ac@forge.example/r.git"
     assert "a%2Fb" not in redact_credentials(url)
-
-
-def test_the_sigma_cache_clone_keeps_no_token_from_its_url(tmp_path: Path, git_http_remote):
-    """A token written into the provider's URL is taken out with no secret configured."""
-    url, branch = git_http_remote
-    provider = GitRepoProvider(
-        ProviderConfig(
-            name="rules",
-            kind=ProviderKind.GIT_REPO,
-            options={
-                "url": f"http://{_USER}:{_TOKEN}@{url.removeprefix('http://')}",
-                "branch": branch,
-            },
-        ),
-        work_dir=tmp_path / "cache",
-    )
-    provider._clone_or_refresh()
-    provider._clone_or_refresh()
-
-    assert _files_holding(tmp_path / "cache", _TOKEN) == []
 
 
 def test_an_empty_token_still_scrubs_the_userinfo_off_disk(tmp_path: Path, git_http_remote):

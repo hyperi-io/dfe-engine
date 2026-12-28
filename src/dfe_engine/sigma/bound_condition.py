@@ -125,8 +125,21 @@ def from_yaml(block: Any, where_clause: str) -> BoundCondition | None:
     if not isinstance(block, dict):
         raise ValueError("the bound condition isn't a mapping")
     try:
-        if block.get("digest") != (digest := _digest(block, where_clause)):
-            return None
+        edited = block.get("digest") != _digest(block, where_clause)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise _unreadable(exc) from exc
+    return None if edited else read_block(block)
+
+
+def read_block(block: Any) -> BoundCondition:
+    """Read a block as the converter just wrote it, with no rule file to compare it with.
+
+    Raises:
+        ValueError: The block has another form, or isn't one :func:`to_yaml` writes.
+    """
+    if not isinstance(block, dict):
+        raise ValueError("the bound condition isn't a mapping")
+    try:
         if (form := block["form"]) != FORM or not isinstance(form, int) or form is True:
             raise ValueError(f"it has form {form!r}, and this runner reads {FORM}")
         found: dict[str | None, Column] = {}
@@ -138,10 +151,14 @@ def from_yaml(block: Any, where_clause: str) -> BoundCondition | None:
                 raise ValueError(f"it has no column for {name}")
         log_source, condition = _read(block["log_source"]), _read(block["condition"])
     except (KeyError, TypeError, ValueError, RecursionError) as exc:
-        raise ValueError(f"the bound condition can't be read: {type(exc).__name__}: {exc}") from exc
+        raise _unreadable(exc) from exc
     if absent := {*_tested(log_source), *_tested(condition)} - found.keys():
         raise ValueError(f"the bound condition has no column for {', '.join(map(str, absent))}")
-    return BoundCondition(log_source, condition, found, digest)
+    return BoundCondition(log_source, condition, found, str(block.get("digest") or ""))
+
+
+def _unreadable(exc: Exception) -> ValueError:
+    return ValueError(f"the bound condition can't be read: {type(exc).__name__}: {exc}")
 
 
 def _tested(node: Node) -> Iterator[str | None]:

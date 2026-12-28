@@ -41,7 +41,7 @@ from dfe_engine.yaml_health import FailureReason, write_health
 # thread-safe: a single shared instance dumped/loaded from two threads at once
 # corrupts that state and can emit a file with two documents (a ComposerError on
 # the next read). FastAPI runs sync handlers in a worker-thread pool and
-# background tasks (e.g. sigma propagate wait=0) run in their own threads, so
+# background tasks run in their own threads, so
 # concurrent YAML ops across threads are real. Give each thread its own
 # instances via thread-local storage - no shared mutable state, no lock.
 _local = threading.local()

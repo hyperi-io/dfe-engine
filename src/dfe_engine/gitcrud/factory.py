@@ -53,7 +53,18 @@ def build_gitcrud(
         attach_retry_seconds=gs.attach_retry_seconds,
         attach_retry_max_seconds=gs.attach_retry_max_seconds,
     )
-    return GitCrud(repo, wait_for_clone=True)
+    crud = GitCrud(repo, wait_for_clone=True)
+    if repo.attached:
+        try:
+            repo.recover_unfinished()
+        except Exception as exc:
+            # The next write would commit what the killed one staged, so nothing is served.
+            repo.hold()
+            logger.error(
+                "Deploy repo not recovered: every read and write of it answers 503 until it is",
+                error=str(exc),
+            )
+    return crud
 
 
 def seed_governance(repo: GitopsRepo) -> None:

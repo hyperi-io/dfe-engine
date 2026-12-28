@@ -95,7 +95,7 @@ A rule stored before sources were registered is read as the registered source it
 
 A hunt can only name a stored rule: `POST /api/v1/hunts` answers 422 `unknown_rule` for one that is not, and so does a `PUT` that adds one. Under review-required writes a rule is stored once its review merges, so a hunt naming it gets 422 until then. A hunt whose rule file is deleted afterwards stays editable, and its list row and detail carry `missing_rules`. They have an `error` as well where the runner can't fire it, and none where it fires the other rules: in a hunt with `org_lists` or a rule that came from Sigma. A hunt whose newest fire failed carries that fire's `error`, which names each rule the runner refused, until a fire completes.
 
-A hunt write also runs each stored rule through the query check a rule save runs (422 `invalid_sql`, naming the rule), and reads the results table's columns from `system.columns` against the columns the runner inserts (422 `invalid_target`). The results table must be a MergeTree table or a materialized view. A Sigma propagate that binds hunts, and an action that moves a hunt to another results table, get the same results table check, for each stored Sigma hunt the propagate binds rules into as well.
+A hunt write also runs each stored rule through the query check a rule save runs (422 `invalid_sql`, naming the rule), and reads the results table's columns from `system.columns` against the columns the runner inserts (422 `invalid_target`). The results table must be a MergeTree table or a materialized view. An action that moves a hunt to another results table gets the same results table check.
 
 ## Hunts
 
@@ -218,8 +218,8 @@ A hunt with `org_lists` can give each rule its own orgs. The entry's `orgs` name
 ```yaml
 org_lists: {a: [acme, beta], b: [acme]}
 rules:
-  - {rule_name: sigma_wef_0f3a, orgs: a, held: {beta: {matches: 4210}}}
-  - {rule_name: sigma_wef_1b2c, orgs: b}
+  - {rule_name: wef_0f3a_1b2c3d, orgs: a, held: {beta: {matches: 4210}}}
+  - {rule_name: wef_1b2c_4d5e6f, orgs: b}
 ```
 
 An entry with no `orgs` is for no org there, and is a miss. The API refuses to add one to an enabled hunt, to enable a hunt that has one, or to change such a hunt's customers. An org with no stored tenant ids is a [miss](../deployment/hunt-runner-reliability.md#sigma-rules-run-in-batches) for each rule listing it, and the rule still reads its others. A list the hunt doesn't have is a miss for that rule. With no org left to read, a fire does nothing and moves the watermark on.
@@ -230,7 +230,7 @@ Accepted residual: the runner keeps the hunts it loaded until its next reload (`
 
 A rule condition may not name `_org_id`, or read it through `*` or `COLUMNS('...')`, because the hunt picks the orgs: name them in its `customers`. A field of the record called `_org_id` is read as `_json._org_id`. A hunt's direct `query` is not a rule condition and may name it.
 
-A caller who isn't granted every org may name only orgs their `hunt:write` reaches, else the write answers 403 `org_not_granted`. An edit that leaves the customers as stored is allowed. A Sigma run's `hunt_customers` are held the same way to `sigma:write`.
+A caller who isn't granted every org may name only orgs their `hunt:write` reaches, else the write answers 403 `org_not_granted`. An edit that leaves the customers as stored is allowed.
 
 ## Lookup databases
 
@@ -276,6 +276,5 @@ views:
       ParentCommandLine: parent_cmd
 ```
 
-The view deploys whether Sigma is on or off. Converting a Sigma rule is a beta behind `sigma.enabled`, default `false`, tracked in <https://github.com/hyperi-io/dfe-engine/issues/887>. A converted Sigma rule becomes a DFE rule tied to the source, querying its table. The provider pipeline that keeps the rule catalogue
-current is [sigma.md](sigma.md). The mapping layer itself is
+A [rule feed](sigma.md) turns a Sigma rule into a DFE rule tied to the source, querying its table. The mapping layer itself is
 [field-mapping.md](field-mapping.md).

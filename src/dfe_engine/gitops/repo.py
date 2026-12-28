@@ -33,7 +33,7 @@ import sys
 import threading
 import time
 import zlib
-from collections.abc import Callable, Collection, Generator, Iterable, Mapping
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -171,6 +171,8 @@ def _is_transient(exc: BaseException, *, outer: BaseException | None = None) -> 
 
 # Where a clone is made before it is moved into the tree.
 _CLONE_STAGING = ".clone-staging"
+# In ``.git``: the paths of a write that hasn't finished, for a process killed part way.
+_UNFINISHED_WRITE = "dfe-unfinished-write"
 # The held repo this context is taking up.
 _TAKING_UP: ContextVar[GitopsRepo | None] = ContextVar("dfe_gitops_taking_up", default=None)
 # The clones whose head this scope has already taken. None outside a scope.
@@ -255,6 +257,14 @@ class GitopsDivergedError(GitopsRemoteError):
 
 class GitopsPathEscapeError(ValueError):
     """A write's directory resolves, through a committed symlink, outside the checkout."""
+
+
+class GitopsIgnoredPathError(ValueError):
+    """A write's files are ones the deploy repo's ``.gitignore`` keeps out of git."""
+
+    def __init__(self, paths: Sequence[str]) -> None:
+        super().__init__(f"the deploy repo's .gitignore leaves out {', '.join(paths[:5])}")
+        self.paths = tuple(paths)
 
 
 class GitopsHeadMovedError(Exception):
@@ -347,9 +357,14 @@ class _Batch:
         return self.message + "\n\n" + "\n".join(f"- {s}" for s in subjects)
 
 
-def _directory_blobs(repo: Any, commit: bytes | None, directory: str) -> dict[bytes, bytes]:
-    """Each file directly in ``directory`` at ``commit``, by name, to its blob id."""
-    from dulwich.object_store import tree_lookup_path
+def _directory_blobs(
+    repo: Any, commit: bytes | None, directory: str, *, nested: bool = False
+) -> dict[bytes, bytes]:
+    """Each file in ``directory`` at ``commit``, by name, to its blob id.
+
+    One in a directory below it is left out, or with *nested* is named by its path.
+    """
+    from dulwich.object_store import iter_tree_contents, tree_lookup_path
     from dulwich.objects import Tree
 
     if commit is None:
@@ -361,7 +376,8 @@ def _directory_blobs(repo: Any, commit: bytes | None, directory: str) -> dict[by
         return {}
     if not isinstance(tree, Tree):
         return {}
-    return {entry.path: entry.sha for entry in tree.items() if stat.S_ISREG(entry.mode)}
+    entries = iter_tree_contents(repo.object_store, tree_id) if nested else tree.items()
+    return {entry.path: entry.sha for entry in entries if stat.S_ISREG(entry.mode)}
 
 
 def _branch_name(ref: bytes) -> str:
@@ -489,6 +505,8 @@ def _branch_changes(
     held: dict[bytes, bytes],
     directory: str,
     holds: Callable[[str, str, Callable[[], str]], bool] | None = None,
+    *,
+    nested: bool = False,
 ) -> list[ReviewBranchFile]:
     """The files in ``directory`` that merging review branch ``ref`` would change.
 
@@ -499,14 +517,14 @@ def _branch_changes(
     branch = _branch_name(ref)
     files = {
         name: blob
-        for name, blob in _directory_blobs(repo, head, directory).items()
+        for name, blob in _directory_blobs(repo, head, directory, nested=nested).items()
         if held.get(name) != blob
         and (holds is None or holds(branch, _file_name(name), lambda blob=blob: _text(repo[blob])))
     }
     if not files:
         return []
     base = None if tracked is None else _merge_base(repo, head, tracked)
-    before = _directory_blobs(repo, base, directory)
+    before = _directory_blobs(repo, base, directory, nested=nested)
     commit = _last_own_commit(repo, head)
     changed = []
     for name, blob in sorted(files.items()):
@@ -562,6 +580,8 @@ class GitopsRepo:
         attach_retry_seconds: float = 10.0,
         attach_retry_max_seconds: float = 300.0,
     ) -> None:
+        # Set while what a killed process left may still be in the tree.
+        self._unrecovered = False
         #: The first and longest waits between tries to take up a repo that failed at start.
         self.attach_retry_seconds = attach_retry_seconds
         self.next_attach_seconds = attach_retry_seconds
@@ -639,11 +659,11 @@ class GitopsRepo:
 
     @property
     def attached(self) -> bool:
-        """Whether the tree may be read and written. Always, with no remote to clone."""
-        if not self._repo_url:
-            return True
+        """Whether the tree may be read and written. Always, with no remote and not held."""
         if self._held and _TAKING_UP.get() is not self:
             return False
+        if not self._repo_url:
+            return True
         # ensure() moves .git into place last, so it is there only with the whole tree.
         return (self._path / ".git").exists()
 
@@ -717,6 +737,30 @@ class GitopsRepo:
         except KeyError, FileNotFoundError:
             return None
 
+    def tree_ids(self, directories: Sequence[str]) -> tuple[str, ...]:
+        """The git tree id of each directory at HEAD, empty for one that isn't there."""
+        from dulwich.object_store import tree_lookup_path
+        from dulwich.objects import Commit
+        from dulwich.repo import Repo
+
+        self.require_attached()
+        found = []
+        with Repo(str(self._path)) as repo:
+            try:
+                commit = repo[repo.head()]
+            except KeyError:
+                commit = None
+            for directory in directories:
+                tree_id = ""
+                if isinstance(commit, Commit):
+                    try:
+                        _, sha = tree_lookup_path(repo.get_object, commit.tree, directory.encode())
+                        tree_id = sha.decode()
+                    except KeyError:
+                        tree_id = ""
+                found.append(tree_id)
+        return tuple(found)
+
     @property
     def has_remote(self) -> bool:
         """True when a remote deploy repo is configured (vs a local-only init)."""
@@ -771,6 +815,7 @@ class GitopsRepo:
         only: Callable[[str], bool] | None = None,
         holds: Callable[[str, str, Callable[[], str]], bool] | None = None,
         unmerged: Callable[[str], None] | None = None,
+        nested: bool = False,
     ) -> list[ReviewBranchFile]:
         """Each file directly in ``directory`` that merging a review branch would change.
 
@@ -798,6 +843,7 @@ class GitopsRepo:
                 none is never compared with the tracked branch, which walks their history.
             unmerged: Told the name of each picked branch that the tracked branch's
                 history does not hold.
+            nested: Look in the directories below it as well, naming each file by its path.
 
         Returns:
             The changed files, by branch and then name.
@@ -818,7 +864,7 @@ class GitopsRepo:
             if ref.startswith(_REVIEW_REF_PREFIX) and (only is None or only(_branch_name(ref)))
         }
         with Repo(str(self._path)) as repo:
-            held = _directory_blobs(repo, tracked, directory)
+            held = _directory_blobs(repo, tracked, directory, nested=nested)
             merged: set[bytes] = set()
             if unmerged is not None:
                 merged = _in_history(repo, tracked, set(picked.values()))
@@ -827,7 +873,9 @@ class GitopsRepo:
                     continue
                 if unmerged is not None:
                     unmerged(_branch_name(ref))
-                found += _branch_changes(repo, ref, head, tracked, held, directory, holds)
+                found += _branch_changes(
+                    repo, ref, head, tracked, held, directory, holds, nested=nested
+                )
         return found
 
     def branch_heads(
@@ -1093,7 +1141,7 @@ class GitopsRepo:
 
         Raises:
             GitopsRemoteError: The clone failed.
-            OSError: The clone already there cannot be opened.
+            OSError: The clone already there cannot be opened, or put right.
         """
         from dulwich.repo import Repo
 
@@ -1109,6 +1157,8 @@ class GitopsRepo:
             else:
                 self._path.mkdir(parents=True, exist_ok=True)
                 Repo.init(str(self._path), default_branch=self._branch.encode()).close()
+            if self._unrecovered:
+                self.recover_unfinished()
             self._remove_reflogs()
             self._switch_off_auto_gc()
         return self._path
@@ -1537,7 +1587,7 @@ class GitopsRepo:
                 if not _is_ancestor(repo, local.encode(), remote_head):
                     raise GitopsDivergedError(self._branch, local, remote_head.decode())
         repo_path = str(self._path)
-        porcelain.update_ref(repo_path, b"refs/heads/" + self._branch.encode(), remote_head)
+        # It moves the branch last, so one that stops part way is done again by the next refresh.
         porcelain.reset(repo_path, "hard", remote_head)
         logger.info("Gitops clone fast-forwarded to the remote head", commit=remote_head.decode())
         return True
@@ -1582,6 +1632,7 @@ class GitopsRepo:
             batch, self._batch = self._batch, None
             try:
                 landed = self._land(batch)
+                self._forget_unfinished()
             except BaseException:
                 self._metrics.batch("failed")
                 raise
@@ -1643,9 +1694,11 @@ class GitopsRepo:
                 tree = None
             else:
                 tree = parse_tree(repo, head.encode()).id
+            root = self._path.resolve()
             for rel in written:
                 target = self._path / rel
-                if not target.is_file():
+                # A path written through a link out of the repo is not this clone's.
+                if not target.is_file() or not target.parent.resolve().is_relative_to(root):
                     continue
                 if tree is not None:
                     try:
@@ -1654,6 +1707,7 @@ class GitopsRepo:
                     except KeyError, NotTreeError:
                         pass
                 target.unlink()
+        self._forget_unfinished()
 
     @contextmanager
     def _discarding_on_failure(self, written: Iterable[str]) -> Generator[None]:
@@ -1767,15 +1821,73 @@ class GitopsRepo:
         # the commit and never for the fetch or the push.
         with self._write_outcome():
             try:
-                return self._publish_locked(
+                result = self._publish_locked(
                     artifacts, message, deletions, branch, expected_head, created=created
                 )
+                # A batch's writes are unfinished until the batch lands.
+                if self._batch is None:
+                    self._forget_unfinished()
+                return result
             finally:
                 # This clone just wrote, so the next read in this scope asks the
                 # remote again instead of reusing the head from before the write.
                 scope = _READ_SCOPE.get()
                 if scope is not None:
                     scope.discard(self)
+
+    def recover_unfinished(self) -> None:
+        """Put right what a process killed part way through a write left behind.
+
+        Its lock files would refuse every later write, and what it staged would be read
+        and committed as another write's. Call as the server starts, with no write of
+        this clone running. :meth:`ensure` calls it again where it failed.
+
+        Raises:
+            OSError: A lock file or the tree can't be put back.
+        """
+        git_dir = self._path / ".git"
+        # A repo held because this failed is still this method's to mend.
+        with self.taking_up(), self._write_lock, self._lock:
+            self._unrecovered = True
+            fixed = ("index.lock", "HEAD.lock", "config.lock", "packed-refs.lock")
+            for lock in [*(git_dir / name for name in fixed), *git_dir.glob("refs/**/*.lock")]:
+                if lock.is_file():
+                    lock.unlink()
+                    logger.warning("Removed a git lock a killed process left", lock=str(lock))
+            if (left := self._unfinished()) is not None:
+                base, paths = left
+                logger.warning("Undoing a write a killed process left part done", paths=len(paths))
+                if base:
+                    self._take_off_tracked_branch(base)
+                self._discard_staged(paths)
+            self._unrecovered = False
+
+    def _unfinished(self) -> tuple[str, list[str]] | None:
+        """The head a review write started from, else empty, and the paths it touches."""
+        marker = self._path / ".git" / _UNFINISHED_WRITE
+        if not marker.is_file():
+            return None
+        base, *paths = marker.read_text(encoding="utf-8").split("\n")
+        return base, paths
+
+    def _note_unfinished(self, paths: Iterable[str], *, review_base: str = "") -> None:
+        """Record what a write is about to touch, before it touches it.
+
+        ``review_base`` is the tracked head, which a review write must leave as it was.
+        """
+        marker = self._path / ".git" / _UNFINISHED_WRITE
+        base, held = self._unfinished() or ("", [])
+        staged = marker.with_suffix(".new")
+        lines = [review_base or base, *sorted({*held, *paths})]
+        staged.write_text("\n".join(lines), encoding="utf-8", newline="\n")
+        staged.replace(marker)
+
+    def _forget_unfinished(self) -> None:
+        """Drop the record of a finished write, which stays finished where this fails."""
+        try:
+            (self._path / ".git" / _UNFINISHED_WRITE).unlink(missing_ok=True)
+        except OSError as exc:
+            logger.error("Could not clear a finished gitops write's record", error=str(exc))
 
     def push_local_commits(self) -> PublishResult:
         """Push commits this clone made with push off, as a fast-forward of the remote.
@@ -1844,6 +1956,8 @@ class GitopsRepo:
             if branch and base_head is None:
                 raise ValueError("cannot open a review branch: the deploy repo has no commits yet")
 
+            if branch:
+                self._note_unfinished([], review_base=cast("str", base_head))
             sha_str, written = self._stage_and_commit(artifacts, deletions, message)
             if sha_str is None:
                 logger.info("Gitops repo unchanged; skipping commit")
@@ -1857,6 +1971,7 @@ class GitopsRepo:
                     review = self._open_review(sha_str, branch, base, refs, created)
                 finally:
                     self._take_off_tracked_branch(base)
+                    self._forget_unfinished()
                 if review is not None:
                     return review
                 side_ref = f"refs/heads/{branch}".encode()
@@ -2121,6 +2236,7 @@ class GitopsRepo:
         """
         root = self._path.resolve()
         written: list[str] = []
+        self._note_unfinished([*artifacts, *(deletions or [])])
         for rel, content in sorted(artifacts.items()):
             target = self._path / rel
             if not target.parent.resolve().is_relative_to(root):
@@ -2133,17 +2249,26 @@ class GitopsRepo:
             else:
                 target.write_text(content, encoding="utf-8", newline="\n")
             written.append(rel)
-            porcelain.add(str(self._path), paths=[str(target)])
+        # One call each, since each rewrites the index and a write may carry thousands of files.
+        if written:
+            wanted = [str(self._path / rel) for rel in written]
+            _, ignored = porcelain.add(str(self._path), paths=wanted)
+            if ignored:
+                raise GitopsIgnoredPathError(sorted(ignored))
 
-        for rel in sorted(deletions or []):
-            target = self._path / rel
-            if target.exists(follow_symlinks=False):
-                # Unstaged by hand: porcelain.remove refuses a file whose staged content
-                # differs from HEAD, which is what an earlier write in a batch leaves.
-                porcelain.remove(str(self._path), paths=[str(target)], cached=True)
-                target.unlink()
-                written.append(rel)
-        return written
+        removed = [
+            rel
+            for rel in sorted(deletions or [])
+            if (self._path / rel).exists(follow_symlinks=False)
+        ]
+        if removed:
+            # Unstaged by hand: porcelain.remove refuses a file whose staged content
+            # differs from HEAD, which is what an earlier write in a batch leaves.
+            paths = [str(self._path / rel) for rel in removed]
+            porcelain.remove(str(self._path), paths=paths, cached=True)
+            for rel in removed:
+                (self._path / rel).unlink()
+        return written + removed
 
     def _stage_and_commit(
         self,

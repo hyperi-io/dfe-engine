@@ -1659,13 +1659,72 @@ class FieldMapSettings(BaseModel):
     )
 
 
-class SigmaSettings(BaseModel):
-    """Sigma detection pipeline settings."""
+class FeedsSettings(BaseModel):
+    """Rule feeds."""
 
-    enabled: bool = Field(
-        default=False,
-        description="Mount the /api/v1/sigma API; while off every path under it answers 404",
+    allowed_hosts: list[str] = Field(
+        default_factory=list,
+        description=(
+            "The hosts a git or Valhalla feed may name. Empty allows any host but loopback "
+            "and link-local ones"
+        ),
     )
+    large_removal_rules: int = Field(
+        default=20,
+        ge=0,
+        description=(
+            "A fetch that would stop more running rules than this, and more than "
+            "large_removal_share of them, waits for a person"
+        ),
+    )
+    large_removal_share: float = Field(default=0.2, ge=0.0, le=1.0)
+    max_bytes: int = Field(
+        default=256 * 1024**2,
+        ge=1024**2,
+        description="The most bytes one fetch of a feed receives, inflates or reads",
+    )
+    max_files: int = Field(
+        default=20_000,
+        ge=100,
+        description="The most files and directories one fetch of a feed reads",
+    )
+    fetch_seconds: int = Field(
+        default=900,
+        ge=1,
+        description="The longest one fetch of a feed takes, from connecting to the last file read",
+    )
+    lease_seconds: int = Field(
+        default=60, ge=10, description="How long one fetch or pass holds its lease between renewals"
+    )
+    tick_seconds: int = Field(default=60, ge=5, description="How often due feeds are looked for")
+    retry_seconds: int = Field(
+        default=3600,
+        ge=60,
+        description="The longest a failed fetch waits for its next try",
+    )
+    pass_seconds: int = Field(
+        default=3600, ge=60, description="How often the generated rules are worked out again"
+    )
+    hunt_cron: str = Field(
+        default="*/15 * * * *", description="The schedule a generated hunt starts with"
+    )
+    trial_memory_bytes: int = Field(
+        default=4 * 1024**3,
+        ge=64 * 1024**2,
+        description="The most memory one trial statement may use in ClickHouse",
+    )
+    trial_seconds: int = Field(
+        default=300, ge=10, description="The longest one trial statement may run"
+    )
+
+    @field_validator("hunt_cron")
+    @classmethod
+    def _a_schedule(cls, value: str) -> str:
+        # Imported here: hunts.schedule reads a constant of this module.
+        from dfe_engine.hunts.schedule import parse_interval
+
+        parse_interval(value)
+        return value
 
 
 class ServicesSettings(BaseModel):
@@ -2566,7 +2625,7 @@ class DFESettings(BaseModel):
     schemas: SchemasSettings = Field(default_factory=SchemasSettings)
     source: SourceSettings = Field(default_factory=SourceSettings)
     fieldmap: FieldMapSettings = Field(default_factory=FieldMapSettings)
-    sigma: SigmaSettings = Field(default_factory=SigmaSettings)
+    feeds: FeedsSettings = Field(default_factory=FeedsSettings)
     services: ServicesSettings = Field(default_factory=ServicesSettings)
     repository: RepositorySettings = Field(default_factory=RepositorySettings)
     deployment: DeploymentSettings = Field(default_factory=DeploymentSettings)
@@ -3081,7 +3140,6 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_TRANSPORT_BUS_PRESENT": "transport.bus_present",
             "DFE_ENGINE_MESH_ENABLED": "transport.mesh_enabled",
             "DFE_ENGINE_SOURCE_ALLOW_MIXED_FETCHER_TYPES": "source.allow_mixed_fetcher_types",
-            "DFE_ENGINE_SIGMA_ENABLED": "sigma.enabled",
             "DFE_ENGINE_TRANSFORM_VALIDATION_ENABLED": "transform_validation.enabled",
             "DFE_ENGINE_TRANSFORM_VALIDATION_BLOCKING": "transform_validation.blocking",
             "DFE_ENGINE_TRANSFORM_DRY_RUN_ENABLED": "transform_validation.dry_run",
@@ -3147,6 +3205,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_API_CORS_ORIGINS": "api.cors_origins",
             "DFE_ENGINE_API_TLS_CA_FILES": "api.tls.ca_files",
             "DFE_ENGINE_STACK_IMAGES": "stack_images",
+            "DFE_ENGINE_FEEDS_ALLOWED_HOSTS": "feeds.allowed_hosts",
         },
     ),
 )

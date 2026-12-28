@@ -18,12 +18,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from dulwich import porcelain
 
 from dfe_engine.appmgmt import instances
 from dfe_engine.gitops.repo import GitopsUnavailableError
 from dfe_engine.orgs.registry import OrgRegistry
 from dfe_engine.packs.orgs import remove_org_from_packs
 from dfe_engine.yaml_utils import yaml_dump, yaml_dump_string, yaml_load
+from tests.support.feed_types import NAME
 from tests.support.held_callers import caller_in_group
 from tests.unit.test_api.test_pack_routes.conftest import (
     BAKERY,
@@ -33,6 +35,7 @@ from tests.unit.test_api.test_pack_routes.conftest import (
     Bench,
     actions,
     content,
+    damage,
     edit,
     manifest,
 )
@@ -48,11 +51,6 @@ BGP = {"bgp_org": "org_a"}
 def _set(bench: Bench, kind: str, name: str, **changes: Any) -> None:
     """Edit a stored object as an operator does, leaving the rest of it."""
     bench.crud.put(kind, name, {**bench.crud.get(kind, name), **changes}, "operator")
-
-
-def _break(bench: Bench, path: str, text: str = "a: [") -> None:
-    """Commit *text* over a file of the deploy repo, as a hand edit does."""
-    bench.crud.repo.publish({path: text}, "hand edit")
 
 
 # -- Orgs ------------------------------------------------------
@@ -136,11 +134,15 @@ def test_a_hunt_whose_rule_went_loses_a_dropped_org_and_stays_the_packs(bench: B
         pytest.param({"orgs": ["org_a"]}, 200, None, "", id="kept"),
     ],
 )
+@pytest.mark.parametrize("settled", [True, False])
 def test_an_edited_source_never_keeps_an_org_the_install_drops(
-    bench: Bench, body: dict[str, Any], status: int, code: str | None, named: str
+    bench: Bench, settled: bool, body: dict[str, Any], status: int, code: str | None, named: str
 ) -> None:
     bench.install(TELCO, orgs=["org_a", "org_b"], parameters=BGP)
     _set(bench, "sources", "bgp-updates", description="Mine now")
+    if settled:
+        # The pass commits the fetcher's overlay.
+        bench.settle()
     before = bench.crud.head_revision()
 
     answer = bench.act(TELCO, "update", body)
@@ -149,6 +151,7 @@ def test_an_edited_source_never_keeps_an_org_the_install_drops(
     if code is not None:
         assert named in answer.json()["detail"]
         assert bench.crud.head_revision() == before
+    assert bench.crud.get("sources", "bgp-updates")["description"] == "Mine now"
 
 
 def test_an_edited_source_the_pack_drops_never_keeps_an_org_that_goes(bench: Bench) -> None:
@@ -190,7 +193,7 @@ def test_what_an_operator_gave_a_sources_app_keeps_the_source(
     content("sources/deliveries.yaml", transform={"engine": "vrl"})(bench)
     bench.install(BAKERY)
     if text is None:
-        _break(bench, f"values/{name}.yaml", "- a\n")
+        damage(bench, f"values/{name}.yaml", "- a\n")
     else:
         bench.crud.put(
             instances.HELMVARS_CLASS, name, {**instances.initial_overlay(_VRL), **text}, "operator"
@@ -234,6 +237,56 @@ def test_a_hunt_the_pack_drops_gains_no_org_the_update_adds(bench: Bench) -> Non
     assert bench.crud.get("hunts", HUNT)["customers"] == ["org_a"]
 
 
+def _ship_group(bench: Bench) -> None:
+    """Ship a rule group on a feed an operator added."""
+    feed = {"type": NAME, "from": "git", "location": "https://93.184.216.34/recipes.git"}
+    bench.crud.put("feeds", "recipes", feed, "operator")
+    folder = bench.packs / BAKERY / "rule_groups"
+    folder.mkdir()
+    yaml_dump({"feed": "recipes", "match": {}}, folder / "ovens.yaml")
+
+
+@pytest.mark.parametrize(
+    ("dropped", "left"),
+    [
+        pytest.param(True, [], id="released"),
+        pytest.param(False, ["org_b"], id="still-the-packs"),
+    ],
+)
+def test_a_narrowed_group_gains_an_org_only_while_it_is_the_packs(
+    bench: Bench, dropped: bool, left: list[str]
+) -> None:
+    _ship_group(bench)
+    bench.install(BAKERY, orgs=["org_a", "org_b"])
+    _set(bench, "rule_groups", "ovens", orgs=["org_a"])
+    if dropped:
+        (bench.packs / BAKERY / "rule_groups/ovens.yaml").unlink()
+    bench.ship(BAKERY, "1.1.0")
+
+    updated = bench.ok(bench.act(BAKERY, "update", {"orgs": ["org_b"]}))
+
+    assert actions(updated)["rule_groups/ovens"] == ("release" if dropped else "update")
+    assert bench.crud.get("rule_groups", "ovens")["orgs"] == left
+
+
+def test_a_group_that_is_not_valid_refuses_a_move_to_other_orgs(bench: Bench) -> None:
+    _ship_group(bench)
+    bench.install(BAKERY, orgs=["org_a", "org_b"])
+    text = "feed: recipes\nmatch: {}\norgs: org_a\n"
+    damage(bench, "config/rule_groups/ovens.yaml", text)
+    before = bench.crud.head_revision()
+
+    refused = bench.act(BAKERY, "update", {"orgs": ["org_b"]})
+
+    assert (refused.status_code, refused.json()["code"]) == (422, "pack_content_refused")
+    assert "rule_groups/ovens: orgs" in refused.json()["detail"]
+    assert bench.crud.head_revision() == before
+    # An update that moves no org leaves the group as it is.
+    bench.ship(BAKERY, "1.1.0")
+    bench.ok(bench.act(BAKERY, "update"))
+    assert bench.crud.get("rule_groups", "ovens")["orgs"] == "org_a"
+
+
 def test_a_source_the_pack_still_writes_follows_its_org(bench: Bench) -> None:
     bench.install(TELCO, orgs=["org_a", "org_b"], parameters=BGP)
 
@@ -263,10 +316,12 @@ def test_an_update_never_brings_back_a_deleted_org(bench: Bench, api_settings) -
 def test_a_deleted_org_comes_off_every_pack_and_its_hunts_in_one_commit(
     bench: Bench, edited: bool
 ) -> None:
+    _ship_group(bench)
     bench.install(BAKERY, orgs=["org_a", "org_b"])
     bench.install(TELCO, orgs=["org_b"], parameters={"bgp_org": "org_b"})
     if edited:
         _set(bench, "hunts", HUNT, enabled=False)
+        _set(bench, "rule_groups", "ovens", exclude=["one"])
     before = bench.states(BAKERY)
     history = bench.commits()
 
@@ -277,8 +332,9 @@ def test_a_deleted_org_comes_off_every_pack_and_its_hunts_in_one_commit(
     assert [bench.crud.get("packs", p)["orgs"] for p in (BAKERY, TELCO)] == [["org_a"], []]
     hunt = bench.crud.get("hunts", HUNT)
     assert (hunt["customers"], list(hunt["customer_tenant_ids"])) == (["org_a"], ["org_a"])
+    assert bench.crud.get("rule_groups", "ovens")["orgs"] == ["org_a"]
     assert bench.states(BAKERY) == before
-    assert before[COLD] == ("edited" if edited else "installed")
+    assert before[COLD] == before["rule_groups/ovens"] == ("edited" if edited else "installed")
     assert remove_org_from_packs(actor="admin", crud=bench.crud, org="org_b") == []
     # A pack left with no org needs one before it can move on.
     refused = bench.act(TELCO, "update")
@@ -324,6 +380,47 @@ def test_an_org_clean_up_that_cant_read_main_says_so(bench: Bench) -> None:
 
     with pytest.raises(GitopsUnavailableError):
         remove_org_from_packs(actor="admin", crud=bench.crud, org="org_b")
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        pytest.param(
+            "rule-groups/mine", {"feed": "recipes", "match": {}, "orgs": ["org_b"]}, id="group"
+        ),
+        pytest.param(
+            "feeds/recipes/items/one/choice",
+            {"sources": {"deliveries": {"org_b": {"stop": True}}}},
+            id="choice",
+        ),
+    ],
+)
+def test_an_org_cant_take_a_name_a_group_or_choice_in_review_was_for(
+    bench: Bench, path: str, body: dict[str, Any]
+) -> None:
+    _ship_group(bench)
+    bench.install(BAKERY)
+    item = {"id": "one", "body": "wants: x", "path": "a.yaml"}
+    bench.crud.put("catalogue", "recipes/one", item, "test")
+    bench.hold()
+    headers = {**bench.headers, "If-None-Match": "*"}
+    held = bench.client.put(f"/api/v1/{path}", json=body, headers=headers)
+    assert held.status_code == 202, held.text
+    branch = held.json()["review_branch"]
+    gone = bench.client.delete("/api/v1/orgs/org_b", headers=bench.headers)
+    assert gone.is_success, gone.text
+
+    def make():
+        return bench.client.post("/api/v1/orgs", json={"name": "org_b"}, headers=bench.headers)
+
+    refused = make()
+    assert (refused.status_code, refused.json()["code"]) == (409, "conflict"), refused.text
+    assert branch in refused.json()["detail"]
+
+    # Closing a review deletes its branch, which is what git keeps of it.
+    porcelain.branch_delete(str(bench.remote), branch)
+    made = make()
+    assert made.status_code == 201, made.text
 
 
 def test_an_org_cant_take_a_name_a_pack_in_review_was_for(bench: Bench) -> None:
@@ -378,7 +475,7 @@ def test_an_unreadable_record_stops_only_the_create_it_may_name(
     bench: Bench, text: str, status: int
 ) -> None:
     bench.install(BAKERY, orgs=["org_a"])
-    _break(bench, "packs/torn.yaml", text)
+    damage(bench, "packs/torn.yaml", text)
 
     made = bench.client.post("/api/v1/orgs", headers=bench.headers, json={"name": "org_c"})
 
@@ -390,7 +487,7 @@ def test_an_unreadable_record_stops_only_the_create_it_may_name(
 
 def test_an_org_delete_over_an_unreadable_record_changes_nothing(bench: Bench) -> None:
     bench.install(BAKERY, orgs=["org_a", "org_b"])
-    _break(bench, "packs/torn.yaml", "orgs: [org_a")
+    damage(bench, "packs/torn.yaml", "orgs: [org_a")
     head = bench.crud.head_revision()
 
     stopped = bench.client.delete("/api/v1/orgs/org_b", headers=bench.headers)
@@ -403,7 +500,7 @@ def test_an_org_delete_over_an_unreadable_record_changes_nothing(bench: Bench) -
 
 def test_an_org_clean_up_goes_round_a_record_naming_another(bench: Bench) -> None:
     bench.install(BAKERY, orgs=["org_a", "org_b"])
-    _break(bench, "packs/torn.yaml", "orgs: [org_a")
+    damage(bench, "packs/torn.yaml", "orgs: [org_a")
 
     assert remove_org_from_packs(actor="admin", crud=bench.crud, org="org_b") == [BAKERY]
 
@@ -597,7 +694,7 @@ def test_what_an_operator_deleted_stays_deleted(bench: Bench) -> None:
 )
 def test_an_object_damaged_by_hand_is_an_edit_the_pack_leaves(bench: Bench, text: str) -> None:
     bench.install(BAKERY)
-    _break(bench, "config/hunts/cold-oven.yaml", text)
+    damage(bench, "config/hunts/cold-oven.yaml", text)
     bench.ship(BAKERY, "1.1.0")
 
     assert bench.states(BAKERY)[COLD] == "edited"
@@ -615,7 +712,7 @@ def test_a_damaged_hunt_is_named_by_the_pass_and_stops_no_console(
     bench: Bench, backends: Backends, console: FakeHyperDX
 ) -> None:
     bench.install(BAKERY)
-    _break(bench, f"config/{COLD}.yaml", "- a\n")
+    damage(bench, f"config/{COLD}.yaml", "- a\n")
 
     bench.settle()
 
@@ -651,7 +748,7 @@ def test_an_edited_hunt_yaml_cannot_hold_again_refuses_the_move(bench: Bench) ->
     text = (bench.crud.repo_path / path).read_text(encoding="utf-8")
     edited = re.sub(r"(?m)^display_name: .*$", lambda _: r'display_name: "Cold\Novens"', text)
     assert edited != text
-    _break(bench, path, edited)
+    damage(bench, path, edited)
 
     refused = bench.act(BAKERY, "update", {"orgs": ["org_a"]})
 
@@ -784,9 +881,9 @@ def test_an_unreadable_record_is_the_platforms_to_see(
         "console": [],
         "apps": [],
     }
-    _break(bench, "packs/torn.yaml", yaml_dump_string(whole))
+    damage(bench, "packs/torn.yaml", yaml_dump_string(whole))
     bench.ok(bench.act(BAKERY, "update"))
-    _break(
+    damage(
         bench,
         "packs/torn.yaml",
         "a: [" if broken is None else yaml_dump_string({**whole, **broken}),

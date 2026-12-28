@@ -1,11 +1,11 @@
 #  Project:      dfe-engine
 #  File:         api/v1/rule_creates.py
-#  Purpose:      Save a new rule under a name no other rule has, and find the one a repeat made
+#  Purpose:      Save, edit and delete a rule, and find the one a repeated create made
 #  Language:     Python
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
-"""What both versions of the rules API do to create a rule.
+"""What both versions of the rules API do to create, edit or delete a rule.
 
 The write is create-only, so two engine replicas that create one name keep both rules.
 A create sent again answers with the rule or the review the first one made.
@@ -20,28 +20,31 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from fastapi import Request
+from fastapi import Request, Response
 from scalo.api import ProblemError
 from scalo.logger import logger
 
 from dfe_engine.api.deps import (
     CurrentUser,
+    HuntConfigReg,
     RuleReg,
     bound_account,
     held_tenant_ids,
     is_action_allowed,
 )
-from dfe_engine.api.review import name_taken, review_audit_detail
+from dfe_engine.api.review import apply_review_headers, name_taken, review_audit_detail
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.jit import API_KEY_SUBJECT_PREFIX
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud.routing import WriteOutcome
 from dfe_engine.hunts.customers import hunt_tenant_ids, orgs_of
+from dfe_engine.hunts.deploy_repo import EditedMeanwhileError
 from dfe_engine.hunts.hunt_config_registry import HuntConfigNotFoundError, default_display_name
 from dfe_engine.hunts.rule_model import Rule
-from dfe_engine.hunts.rule_names import rule_entries
-from dfe_engine.hunts.rule_registry import PendingRule, RuleExistsError
+from dfe_engine.hunts.rule_names import RuleNameError, feed_origin, rule_entries
+from dfe_engine.hunts.rule_registry import PendingRule, RuleExistsError, RuleNotFoundError
 from dfe_engine.names import MAX_NAME_LENGTH
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS
 
 # The number that ends a rule id, as in ``slow-search-2``.
 _ID_NUMBER = re.compile(r"-([0-9]+)$")
@@ -51,6 +54,24 @@ _STEM_LENGTH = MAX_NAME_LENGTH - 8
 
 # Each lost race means another create landed, so this many in a row is not a race.
 _CREATE_ATTEMPTS = 5
+
+EDIT_REFUSED: dict[int | str, dict[str, Any]] = {
+    409: {
+        "description": (
+            "A rule feed writes it (code generated_rule), it changed while this request was "
+            "writing it (code conflict), or its file can't be read (code file_unreadable)"
+        )
+    }
+}
+
+DELETE_REFUSED: dict[int | str, dict[str, Any]] = {
+    409: {
+        "description": (
+            "A rule feed writes it (code generated_rule), a hunt names it (code conflict), or "
+            "its file can't be read (code file_unreadable)"
+        )
+    }
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +123,96 @@ def save_new_rule(
         if outcome is not None:
             return outcome
     raise name_taken("Rule", rule.rule_id, taken.branch)
+
+
+def _generated(name: str) -> ProblemError:
+    return ProblemError(
+        409,
+        f"Rule '{name}' is written from a rule feed, which would write it again: "
+        "copy it to a rule of your own, or turn its item off in the feed",
+        code="generated_rule",
+    )
+
+
+def _file_unreadable(name: str, exc: Exception) -> ProblemError:
+    logger.warning("stored rule unreadable", rule=name, error=str(exc))
+    return ProblemError(
+        409, f"The file of rule '{name}' can't be read, so fix it there", code="file_unreadable"
+    )
+
+
+def _changed_meanwhile(name: str) -> ProblemError:
+    return ProblemError(
+        409,
+        f"Rule '{name}' changed while this request was writing it: read it again",
+        code="conflict",
+    )
+
+
+def rule_to_edit(registry: RuleReg, name: str) -> tuple[str, Rule]:
+    """The stored rule a person may edit, and the text of its file.
+
+    Raises:
+        ProblemError: 404 where there is none, 409 where the engine writes it from a feed
+            or its file can't be read.
+    """
+    try:
+        text, rule = registry.read(name)
+    except RuleNameError:
+        text, rule = "", None
+    except STORED_YAML_ERRORS as exc:
+        raise _file_unreadable(name, exc) from exc
+    if rule is None:
+        raise ProblemError(404, f"Rule '{name}' not found", code="not_found")
+    if feed_origin({"origin": rule.origin}) is not None:
+        raise _generated(name)
+    return text, rule
+
+
+def save_edited_rule(
+    registry: RuleReg, rule: Rule, stored: str, *, user: CurrentUser, response: Response
+) -> None:
+    """Save an edit of a rule while its file still holds *stored*.
+
+    Raises:
+        ProblemError: 409 ``conflict``, when another write changed it.
+    """
+    name = rule.rule_id
+    try:
+        outcome = registry.save(rule, created_by=user.user_id, expected=stored)
+    except EditedMeanwhileError as exc:
+        raise _changed_meanwhile(name) from exc
+    apply_review_headers(response, outcome)
+    audit_resource_change(user.user_id, "rule", name, "updated", review_audit_detail(outcome))
+
+
+def remove_rule(
+    registry: RuleReg, hunts: HuntConfigReg, name: str, *, user: CurrentUser, response: Response
+) -> None:
+    """Delete a rule no hunt names, while its file holds what was checked.
+
+    Raises:
+        ProblemError: 404 where there is none, 409 where the engine writes it from a feed,
+            a hunt names it or another write changed it.
+    """
+    try:
+        text, rule = registry.read(name)
+    except STORED_YAML_ERRORS:
+        # A file that holds no rule is deleted as it is.
+        text, rule = None, None
+    if rule is not None and feed_origin({"origin": rule.origin}) is not None:
+        raise _generated(name)
+    if used_by := hunts.hunt_names_referencing_rule(name):
+        named = ", ".join(sorted(used_by))
+        raise ProblemError(409, f"Rule '{name}' is referenced by hunt(s): {named}", code="conflict")
+    try:
+        outcome = registry.delete(name, created_by=user.user_id, expected=text)
+    except RuleNotFoundError:
+        raise ProblemError(404, f"Rule '{name}' not found", code="not_found") from None
+    except EditedMeanwhileError as exc:
+        raise _changed_meanwhile(name) from exc
+    apply_review_headers(response, outcome)
+    audit_resource_change(user.user_id, "rule", name, "deleted", review_audit_detail(outcome))
 
 
 def _review_again(

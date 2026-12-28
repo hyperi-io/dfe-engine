@@ -12,7 +12,7 @@ from ..clickhouse.quoting import plain_column_name, plain_source_name, plain_tab
 from ..yaml_utils import YAMLError, yaml_dump_string, yaml_load, yaml_load_string
 from .customers import ORG_LISTS, orgs_of
 from .rule_guard import refuse_direct_query
-from .rule_names import missing_rules, rule_entries, rule_file
+from .rule_names import missing_rules, rule_entries, rule_file, runs_feed_rule
 
 
 def rule_source(source_db: str, source_table: str) -> str:
@@ -28,6 +28,10 @@ def rule_source(source_db: str, source_table: str) -> str:
     if not source_table:
         return ""
     return f"{source_db}.{source_table}" if source_db else source_table
+
+
+class GeneratedRuleError(ValueError):
+    """A hunt of a person's names a rule the engine wrote from a feed."""
 
 
 class UnknownRuleError(ValueError):
@@ -53,6 +57,7 @@ class HuntValidator:
         checkpoint_timestamp_field: str | None,
         source_registry: Any = None,
         held_rules: Collection[str] | None = None,
+        hunt_id: str = "",
     ):
         """Validates the hunt configuration for correctness.
 
@@ -65,6 +70,8 @@ class HuntValidator:
             drafted before its rules. A collection refuses one with
             :class:`UnknownRuleError`, except a rule it holds: the rules a stored hunt
             already names, so a hunt whose rule was deleted stays editable.
+        :param hunt_id: The stored hunt's name, which a rule from a feed is checked
+            against. Empty means a hunt a person wrote.
         """
         # The config body holds alert channel URLs, and an Apprise URL can carry a token.
         hunt = hunt_data.get("name") or hunt_data.get("display_name") or ""
@@ -80,7 +87,7 @@ class HuntValidator:
         HuntValidator._validate_yaml_structure(hunt_data)
         HuntValidator._validate_required_fields(hunt_data, checkpoint_timestamp_field)
         HuntValidator._validate_customers(hunt_data)
-        HuntValidator._validate_rules(hunt_data, rules_dir, source_registry, held_rules)
+        HuntValidator._validate_rules(hunt_data, rules_dir, source_registry, held_rules, hunt_id)
         HuntValidator._validate_scheduling_fields(hunt_data)
 
         logger.info("hunt validated", hunt=hunt)
@@ -222,6 +229,7 @@ class HuntValidator:
         rules_dir: str | Path,
         source_registry: Any = None,
         held_rules: Collection[str] | None = None,
+        hunt_id: str = "",
     ) -> None:
         """Validate rules configuration and the rule files the hunt runner reads."""
         rules = hunt_data.get("rules", [])
@@ -245,7 +253,13 @@ class HuntValidator:
             rule_path = rule_file(rules_dir, str(rule_name or ""), ".yaml")
             if rule_path.is_file():
                 if hunt_data.get("enabled", True) is not False:
-                    HuntValidator.validate_rule_file(rule_path)
+                    payload = HuntValidator.validate_rule_file(rule_path)
+                    # Only the generated hunt leaves out the orgs such a rule is held for.
+                    if not runs_feed_rule(hunt_id, hunt_data, payload):
+                        raise GeneratedRuleError(
+                            f"Rule '{rule_name}' is written from a rule feed, so only its "
+                            "generated hunt may name it: copy it to a rule of your own"
+                        )
             else:
                 # Rule file may be uploaded AFTER the hunt is drafted (create-then-add).
                 # Warn instead of blocking. The file is checked once it exists.
@@ -312,10 +326,11 @@ class HuntValidator:
                     raise ValueError(f"Invalid '{field_name}' {entry!r}: {exc}") from exc
 
     @staticmethod
-    def validate_rule_file(rule_path: Path) -> None:
+    def validate_rule_file(rule_path: Path) -> dict:
         """Check a rule file reads as the YAML mapping the hunt runner compiles.
 
         :param rule_path: The rule's ``{name}.yaml``.
+        :returns: The mapping it holds.
         :raises ValueError: If the file cannot be read as YAML, is not a mapping,
             or names a source that is not a plain table name. The runner drops
             such a rule.
@@ -327,6 +342,7 @@ class HuntValidator:
         if not isinstance(payload, dict):
             raise ValueError(f"Rule file {rule_path} is not a YAML mapping")
         HuntValidator.validate_rule_source(payload, f"rule file {rule_path.name}")
+        return payload
 
     @staticmethod
     def validate_rule_source(payload: dict, label: str) -> None:

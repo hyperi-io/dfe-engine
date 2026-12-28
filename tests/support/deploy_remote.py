@@ -45,6 +45,20 @@ def remote_blobs(remote: Path, prefixes: tuple[str, ...], branch: str = "") -> d
     return {path: sha for path, sha in held.items() if path.startswith(prefixes)}
 
 
+def write_meanwhile(monkeypatch, crud, method: str, change, *, times: int = 1) -> None:
+    """Run *change* just before each of the next *times* calls of the *crud* write *method*."""
+    write, left = getattr(crud, method), [change] * times
+
+    def write_after(*args, **kwargs):
+        if left:
+            with monkeypatch.context() as plain:
+                plain.setattr(crud, method, write)
+                left.pop()()
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(crud, method, write_after)
+
+
 def merge_branch(remote: Path, branch: str) -> None:
     """Merge *branch* into the remote's default branch, with that branch as the first parent.
 

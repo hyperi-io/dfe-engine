@@ -39,6 +39,7 @@ from dfe_engine.api.deps import (
     require_own_org_action,
     require_platform_action,
 )
+from dfe_engine.api.feed_writes import request_pass
 from dfe_engine.api.middleware.console_reads import (
     read_under_budget,
     read_under_budget_on_dry_run,
@@ -642,6 +643,7 @@ async def _make(
         return result
     result.sources_removing = change.touched(SOURCES, Action.DELETE)
     outcome = await run_blocking(functools.partial(_commit, request, user, planned))
+    request_pass(request, outcome)
     audit_resource_change(
         user.user_id, "pack", change.pack, planned.name, review_audit_detail(outcome)
     )
@@ -753,8 +755,8 @@ _REFUSED = (
     "Refused whole, nothing written: an object is already there (code pack_object_taken), "
     "something still reads an object that would go, needs the pack or is bound to an org it "
     "drops (code pack_in_use), a need isn't met (code pack_needs_unmet), the pack is installed "
-    "with other settings (code pack_installed), it holds content this version doesn't install "
-    "(code pack_unsupported){also}, or an install record in the deploy repo doesn't parse (code "
+    "with other settings (code pack_installed){also}, or an install record in the deploy repo "
+    "doesn't parse (code "
     "pack_record_unreadable). ``objects`` names what stands in the way for pack_object_taken, "
     "pack_in_use and pack_needs_unmet, where that is an object or a pack"
 )

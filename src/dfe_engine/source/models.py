@@ -1438,8 +1438,8 @@ class SourceView(BaseModel):
     include_source_columns: bool = Field(
         default=True, description="Also SELECT * (keep the table's own columns in the view)"
     )
-    # Sigma-only logsource binding for rule->source propagation. When set,
-    # propagation only binds a rule to this source if the rule's category/service
+    # Sigma-only: which log source rules this source takes. When set,
+    # a rule goes to this source only if its category/service
     # also match. None matches ANY (so a bare-taxonomy source keeps the
     # product-only behaviour). Ignored for non-sigma standards.
     taxonomy: str | None = Field(

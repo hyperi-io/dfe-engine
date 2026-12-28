@@ -32,6 +32,7 @@ from dfe_engine.fastapi_telemetry import FASTAPI_TELEMETRY
 from dfe_engine.settings import DFESettings, e2e_routes_enabled, is_dev_posture, load_settings
 
 if TYPE_CHECKING:
+    from dfe_engine.feeds.rule_pass import Sources
     from dfe_engine.kafka.topics import TopicEnsureResult
     from dfe_engine.orgs.lifecycle import FinishedDeletes
     from dfe_engine.orgs.tenancy import Tenancy
@@ -227,6 +228,183 @@ def _finish_deletes_in_the_background(app: FastAPI) -> None:
     app.state.org_registry.on_change(trigger.request)
     app.state.account_store.on_delete_marked = trigger.request
     trigger.request()
+
+
+def _run_feeds_in_the_background(app: FastAPI, settings: DFESettings) -> None:
+    """Fetch each rule feed when it falls due, and keep the generated rules up to date."""
+    import asyncio
+    from datetime import UTC, datetime
+
+    from dfe_engine.api.deps import (
+        get_clickhouse_client,
+        get_field_map_registry_optional,
+    )
+    from dfe_engine.feeds.fetch import FetchDeps
+    from dfe_engine.feeds.lease import clickhouse_lease
+    from dfe_engine.feeds.rule_pass import PassDeps, PassState, RulePass
+    from dfe_engine.feeds.runner_trials import RunnerTrials
+    from dfe_engine.feeds.schedule import FeedFetcher
+    from dfe_engine.gitcrud.routing import WritePosture
+    from dfe_engine.governance.ch import ReconcileMetrics, ReconcileTrigger
+    from dfe_engine.governance.ch.trigger import request_every
+    from dfe_engine.hunts.org_fence import rule_client
+    from dfe_engine.sigma.feed_type import SIGMA, SigmaFeedType
+
+    work_dir = Path(settings.config_dir or "config") / ".feed-cache"
+
+    def lease(name: str) -> Any:
+        return clickhouse_lease(
+            get_clickhouse_client(settings),
+            data_database=settings.clickhouse.effective_data_database,
+            name=name,
+            seconds=settings.feeds.lease_seconds,
+        )
+
+    def posture() -> WritePosture:
+        return WritePosture.from_settings(
+            app.state.settings, forge=getattr(app.state, "forge", None)
+        )
+
+    def fetch_deps() -> FetchDeps:
+        return FetchDeps(
+            crud=app.state.gitcrud,
+            posture=posture(),
+            settings=app.state.settings,
+            types=getattr(app.state, "feed_types", {}),
+            secrets=app.state.dfe_secrets,
+            work_dir=work_dir,
+            lease=lease,
+        )
+
+    def pass_deps() -> PassDeps:
+        return PassDeps(
+            crud=app.state.gitcrud,
+            posture=posture(),
+            types=getattr(app.state, "feed_types", {}),
+            trials=app.state.rule_trials,
+            sources=functools.partial(_feed_sources, app.state.settings),
+            orgs=functools.partial(_feed_orgs, app.state.org_registry),
+            follow=functools.partial(_follow_feed_hunts, app),
+            lease=lease,
+            cron=app.state.settings.feeds.hunt_cron,
+            today=lambda: datetime.now(UTC).date(),
+        )
+
+    app.state.feed_types = {
+        SIGMA: SigmaFeedType(
+            field_maps=get_field_map_registry_optional,
+            default_standard=lambda: app.state.settings.fieldmap.default_standard,
+        )
+    }
+    app.state.rule_trials = RunnerTrials(
+        lambda: rule_client(app.state.settings),
+        lambda: app.state.settings.feeds,
+        lookup_databases=lambda: app.state.settings.hunts.lookup_databases,
+    )
+    app.state.rule_pass = RulePass(pass_deps, follow_seconds=settings.feeds.pass_seconds)
+
+    class Run:
+        def __init__(self, errors: list[str]) -> None:
+            self.errors = errors
+
+    def run_pass() -> Run:
+        found = app.state.rule_pass.run()
+        return Run([found.detail] if found.state is PassState.STOPPED else [])
+
+    app.state.rule_feeds_pass = ReconcileTrigger(
+        run_pass, metrics=ReconcileMetrics(app.state.metrics_manager), reconcile="feeds"
+    )
+    app.state.rule_feeds_ticker = asyncio.create_task(
+        request_every(app.state.rule_feeds_pass, settings.feeds.pass_seconds),
+        name="rule-feeds-pass",
+    )
+    app.state.org_registry.on_change(app.state.rule_feeds_pass.request)
+
+    def field_maps_changed() -> None:
+        # A map changes how rules bind with no change on main.
+        app.state.rule_pass.forget()
+        app.state.rule_feeds_pass.request()
+
+    if (field_maps := get_field_map_registry_optional()) is not None:
+        field_maps.on_change(field_maps_changed)
+    app.state.feed_fetcher = FeedFetcher(
+        fetch_deps,
+        retry_seconds=settings.feeds.retry_seconds,
+        on_commit=app.state.rule_feeds_pass.request,
+    )
+    app.state.feed_fetch = asyncio.create_task(
+        app.state.feed_fetcher.run_forever(settings.feeds.tick_seconds), name="feed-fetch"
+    )
+
+
+def _feed_sources(settings: DFESettings) -> Sources:
+    """Every source a generated rule can read, and why each other one can't be read by one.
+
+    Raises:
+        PassStoppedError: A source can't be read.
+    """
+    from dfe_engine.api.deps import get_source_registry_optional
+    from dfe_engine.feeds.rule_pass import PassStoppedError, Sources
+    from dfe_engine.feeds.types import SourceView
+    from dfe_engine.schema.schema_builder_v2 import SchemaBuilderV2, source_column_types
+
+    registry = get_source_registry_optional()
+    if registry is None:
+        raise PassStoppedError("there is no source registry")
+    found, unbuilt, left_out = {}, {}, {}
+    for name in registry.stored_names():
+        try:
+            source = registry.get_source(name)
+        except Exception as exc:  # whatever it raises, no rule is judged without the source
+            raise PassStoppedError(f"source {name} can't be read: {type(exc).__name__}") from exc
+        if not source.enabled:
+            left_out[source.source] = "it is disabled"
+            continue
+        if not source.owns_landing_topic:
+            left_out[source.source] = (
+                "its events land in a shared topic, so it has no table of its own"
+            )
+            continue
+        try:
+            snap = source.versions[source.runtime_version_id()]
+            if not SchemaBuilderV2.version_snapshot_has_schema_files(snap):
+                unbuilt[source.source] = "it has no schema, so no rule can read it"
+                continue
+            columns = source_column_types(source, settings=settings)
+        except Exception as exc:  # one source's broken schema holds back that source alone
+            unbuilt[source.source] = f"its table can't be worked out: {type(exc).__name__}: {exc}"
+            continue
+        found[source.source] = SourceView(
+            name=source.source,
+            database=settings.clickhouse.effective_data_database,
+            table=source.table_name,
+            columns=frozenset(columns),
+            definition=source.to_yaml_dict(),
+            column_types=dict(columns),
+        )
+    return Sources(found, unbuilt, left_out)
+
+
+def _feed_orgs(registry: Any) -> dict[str, tuple[str, ...]]:
+    """Each org's tenant ids. Only an org with no record is gone.
+
+    Raises:
+        PassStoppedError: An org file can't be read.
+    """
+    from dfe_engine.feeds.rule_pass import PassStoppedError
+    from dfe_engine.orgs.tenant_scope import org_tenant_ids
+
+    orgs, unreadable = registry.snapshot()
+    if unreadable:
+        raise PassStoppedError(f"fix orgs/{', orgs/'.join(sorted(unreadable))} first")
+    return {org.name: tuple(org_tenant_ids(org)) for org in orgs}
+
+
+def _follow_feed_hunts(app: FastAPI, names: list[str]) -> None:
+    from dfe_engine.api.pack_content import follow_hunts
+
+    for line in follow_hunts(app.state.gitcrud, app.state.settings, names):
+        logger.warning("Generated hunt not followed through", reason=line)
 
 
 def _seed_deploy_repo(gitcrud: Any, settings: DFESettings) -> None:
@@ -775,7 +953,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     app.state.jwt_authority = jwt_authority_for(settings)
 
     # The one entry point for secrets the engine mints - OIDC provider credentials and
-    # sigma provider tokens resolve through it, never through a backend SDK.
+    # rule feed tokens resolve through it, never through a backend SDK.
     app.state.dfe_secrets = build_secrets(settings.secrets)
     app.state.bearer_mirror = build_secret_mirror(
         settings.ingest.bearer_secret, settings.outbound_tls("kubernetes").exception
@@ -1078,7 +1256,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         def run_timed_pass() -> Any:
             settle_kept_passwords(gitcrud, app.state.account_store)
             # On the app's loop, which owns the HyperDX client the pass writes through.
-            return asyncio.run_coroutine_threadsafe(converge_main(app), loop).result()
+            merged = asyncio.run_coroutine_threadsafe(converge_main(app), loop).result()
+            # A merged review changes inputs no write here saw. The pass skips when none did.
+            if (feeds_pass := getattr(app.state, "rule_feeds_pass", None)) is not None:
+                feeds_pass.request()
+            return merged
 
         app.state.merged_deploy_converge = ReconcileTrigger(
             run_timed_pass, reconcile="merged_deploys"
@@ -1089,6 +1271,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             ),
             name="source-ticker",
         )
+
+    if gitcrud is not None:
+        _run_feeds_in_the_background(app, settings)
 
     from dfe_engine.api.mirror_retry import start_mirror_retry
 
@@ -1189,6 +1374,19 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     if source_ticker is not None:
         source_ticker.cancel()
         await asyncio.gather(source_ticker, return_exceptions=True)
+    rule_pass = getattr(app.state, "rule_pass", None)
+    if rule_pass is not None:
+        rule_pass.stop()
+    for feed_task in (
+        getattr(app.state, "feed_fetch", None),
+        getattr(app.state, "rule_feeds_ticker", None),
+    ):
+        if feed_task is not None:
+            feed_task.cancel()
+            await asyncio.gather(feed_task, return_exceptions=True)
+    rule_feeds_pass = getattr(app.state, "rule_feeds_pass", None)
+    if rule_feeds_pass is not None:
+        await asyncio.to_thread(rule_feeds_pass.close, 10.0)
     merged_deploy_converge = getattr(app.state, "merged_deploy_converge", None)
     if merged_deploy_converge is not None:
         # A run reads the registries and the deploy repo, so it ends before they close.
@@ -1415,7 +1613,7 @@ def create_app(
     # API routes
     from dfe_engine.api.v1 import build_v1_router
 
-    app.include_router(build_v1_router(settings), prefix="/api")
+    app.include_router(build_v1_router(), prefix="/api")
 
     if e2e_docs:
         from dfe_engine.api.e2e import router as e2e_router

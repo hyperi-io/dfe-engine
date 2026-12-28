@@ -74,6 +74,7 @@ from dfe_engine.settings import (
     SourceSettings,
 )
 from tests.support.accounts import session_token
+from tests.support.breakglass_switch import set_enabled as switch_breakglass
 from tests.support.deploy_remote import seeded_remote
 from tests.support.merge_commits import make_head_a_merge
 from tests.support.orgs import name_your_org
@@ -226,7 +227,7 @@ class TestBreakglassSwitchAtLogin:
         settings.auth.login_throttle = LoginThrottleSettings(username_failures=1)
         password = MINTED_BREAKGLASS if right else secrets.token_urlsafe(16)
         with _booted(settings) as (app, client):
-            breakglass.set_enabled(app.state.gitcrud, enabled, "tester")
+            switch_breakglass(app.state.gitcrud, enabled, "tester")
             generic = _login(client, "nobody", secrets.token_urlsafe(16))
             resp = _login(client, breakglass.USERNAME, password)
             # Waits (429) only when the attempt before it was counted as failed.
@@ -501,7 +502,7 @@ class TestAReviewDeploymentRestarts:
     ):
         with _booted(_settings(tmp_path, gitops=True, env=PROD)) as (app, _):
             admin_retirement.set_retired(app.state.gitcrud, "operator")
-            breakglass.set_enabled(app.state.gitcrud, False, "operator")
+            switch_breakglass(app.state.gitcrud, False, "operator")
             repo, file = app.state.gitcrud.repo, self._file("breakglass")
             parents = [present(app.state.gitcrud.head_revision())]
             if merged:
@@ -600,7 +601,7 @@ class TestAReviewDeploymentRestarts:
 
     def test_a_refused_sign_in_names_the_settings_file_that_does_not_load(self, tmp_path):
         with _booted(_settings(tmp_path, gitops=True, env=PROD)) as (app, client):
-            breakglass.set_enabled(app.state.gitcrud, False, "operator")
+            switch_breakglass(app.state.gitcrud, False, "operator")
             app.state.gitcrud.repo.publish({self._file("breakglass"): _BAD_DATE}, "edit")
 
             resp = _login(client, breakglass.USERNAME, MINTED_BREAKGLASS)
@@ -1920,7 +1921,7 @@ class TestARecoveryIsRecordedAndCanBeSwitchedOff:
         settings = _settings(tmp_path, gitops=True)
         with _booted(settings) as (app, client):
             headers = _session_of(kind, app, client, settings)
-            breakglass.set_enabled(app.state.gitcrud, False, "tester")
+            switch_breakglass(app.state.gitcrud, False, "tester")
             resp = _make_admin(client, headers, "ops", secrets.token_urlsafe(16))
             made = app.state.account_store.get("ops")
 

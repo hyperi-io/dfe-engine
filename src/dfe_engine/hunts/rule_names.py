@@ -11,6 +11,10 @@ from pathlib import Path
 from typing import Any
 
 from dfe_engine.gitcrud.commit_policy import CommitPolicyError, validate_name
+from dfe_engine.hunts.customers import ORG_LISTS
+
+GENERATED_HUNT_PREFIX = "feeds_"
+"""What the name of a source's generated hunt starts with, the source's name after it."""
 
 
 class RuleNameError(ValueError):
@@ -43,6 +47,36 @@ def rule_file(directory: str | Path, name: str, suffix: str) -> Path:
     if not path.resolve().is_relative_to(base.resolve()):
         raise RuleNameError(f"rule name {name!r} resolves outside the rules directory")
     return path
+
+
+def feed_origin(doc: Any) -> dict[str, Any] | None:
+    """What says the engine wrote a stored rule from a feed, or None where a person did."""
+    origin = doc.get("origin") if isinstance(doc, dict) else None
+    if isinstance(origin, dict) and all(origin.get(key) for key in ("feed", "item", "source")):
+        return origin
+    return None
+
+
+def is_feed_rule(doc: Any) -> bool:
+    """Whether the engine wrote a stored rule from a feed."""
+    return feed_origin(doc) is not None
+
+
+def is_generated_hunt(name: str, doc: Any) -> bool:
+    """Whether a stored hunt is the one the engine keeps for a source's feed rules."""
+    named = name.startswith(GENERATED_HUNT_PREFIX) and name != GENERATED_HUNT_PREFIX
+    return named and isinstance(doc, dict) and ORG_LISTS in doc
+
+
+def runs_feed_rule(hunt: str, doc: Any, rule: Any) -> bool:
+    """Whether the hunt may name the stored *rule*, which only its source's own hunt may.
+
+    That hunt alone says which orgs a feed's rule is held for.
+    """
+    origin = feed_origin(rule)
+    if origin is None:
+        return True
+    return is_generated_hunt(hunt, doc) and hunt == f"{GENERATED_HUNT_PREFIX}{origin['source']}"
 
 
 def rule_entries(rules: Any) -> list[dict[str, Any]]:

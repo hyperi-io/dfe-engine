@@ -58,6 +58,7 @@ ReconcileKind = Literal[
     "secret_mirrors",
     "source_views",
     "saved_objects",
+    "feeds",
 ]
 """Which reconcile a trigger runs: the full RBAC set, the service roles alone, the default TTL, what main holds and this engine has not applied, the deployed sources' views, the mirror Secrets a refused write left stale, or the saved objects of deleted orgs and groups."""
 
@@ -83,6 +84,7 @@ _DESCRIBED: dict[str, str] = {
     "secret_mirrors": "mirror Secret",
     "source_views": "source view",
     "saved_objects": "deleted record",
+    "feeds": "generated rule",
 }
 
 

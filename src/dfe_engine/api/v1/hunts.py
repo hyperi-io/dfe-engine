@@ -78,6 +78,7 @@ from dfe_engine.hunts.customers import (
     hunt_customers,
     orgs_of,
 )
+from dfe_engine.hunts.deploy_repo import EditedMeanwhileError
 from dfe_engine.hunts.hunt_config_registry import (
     HuntConfigNotFoundError,
     HuntExistsError,
@@ -88,7 +89,14 @@ from dfe_engine.hunts.hunt_config_registry import (
 from dfe_engine.hunts.hunt_target_check import DETECTION_TABLE
 from dfe_engine.hunts.rule_compiler import RuleTables, detection_clause, rule_tables
 from dfe_engine.hunts.rule_creation_service import CostEstimate, service_from_settings
-from dfe_engine.hunts.rule_names import RuleNameError, missing_rules, rule_entries, rule_file
+from dfe_engine.hunts.rule_names import (
+    GENERATED_HUNT_PREFIX,
+    RuleNameError,
+    is_generated_hunt,
+    missing_rules,
+    rule_entries,
+    rule_file,
+)
 from dfe_engine.hunts.rule_registry import RuleNotFoundError
 from dfe_engine.hunts.rule_rewriter import RuleRewriter
 from dfe_engine.hunts.run_status import (
@@ -104,7 +112,7 @@ from dfe_engine.hunts.schedule import next_due, phase_offset, read_schedule
 from dfe_engine.hunts.schedule_mode import ScheduleMode, stored_mode
 from dfe_engine.hunts.smoothing import load_flatness
 from dfe_engine.hunts.spec_loader import interval_seconds_for
-from dfe_engine.hunts.validator import HuntValidator, UnknownRuleError
+from dfe_engine.hunts.validator import GeneratedRuleError, HuntValidator, UnknownRuleError
 from dfe_engine.names import HuntName, InvalidNameError, validate_rule_name
 from dfe_engine.orgs.tenant_scope import tenant_ids_by_org
 from dfe_engine.settings import DFESettings
@@ -152,23 +160,85 @@ def _refuse_new_rule_names(rules: list[str], stored: dict[str, Any]) -> None:
             raise ProblemError(422, str(exc), code="validation_error") from exc
 
 
-def _keep_unwritten(config: dict[str, Any], stored: dict[str, Any]) -> None:
-    """Keep what an edit doesn't write: destinations, linked through /alerts, and org lists.
+# What the engine writes into a generated hunt that a request body can also carry.
+_ENGINE_WRITTEN = (
+    "log_buffer",
+    "global_target_table_name",
+    "global_source_table_name",
+    "checkpoint_timestamp_field",
+    "scheduling_mode",
+    "min_interval_seconds",
+    "explain_queries",
+)
+
+
+def _generated_hunt_edit(
+    name: str, body: HuntWriteRequest, stored: dict[str, Any], settings: Any, rules: Any
+) -> dict[str, Any]:
+    """*stored* with the cron and enabled of *body*.
 
     Raises:
-        ProblemError: 422 ``validation_error`` when the edit changes the customers of a hunt
-            whose org lists say who each rule is for.
+        ProblemError: 422 ``generated_hunt`` when *body* changes anything else, or
+            ``validation_error`` for a cron the runner can't read.
     """
-    for key in ("alerts", ORG_LISTS):
-        if key in stored:
-            config[key] = stored[key]
-    if ORG_LISTS in stored and set(hunt_customers(config)) != set(hunt_customers(stored)):
+    changed = [
+        field
+        for field in _ENGINE_WRITTEN
+        if field in body.model_fields_set and getattr(body, field) != stored.get(field)
+    ]
+    if body.display_name not in (None, resolve_display_name(stored, name)):
+        changed.append("display_name")
+    if set(hunt_customers({"customers": body.customers})) != set(hunt_customers(stored)):
+        changed.append("customers")
+    if set(body.rules) != _held_rules(stored):
+        changed.append("rules")
+    if changed:
         raise ProblemError(
             422,
-            "This hunt's org_lists say which orgs each rule is for, so its customers can't be "
-            "changed without them",
-            code="validation_error",
+            f"Hunt '{name}' is written from rule feeds, so only its cron, destinations and "
+            f"enabled can change, not {', '.join(changed)}",
+            code="generated_hunt",
         )
+    config = {**stored, "cron": body.cron}
+    if body.enabled is not None:
+        config["enabled"] = body.enabled
+    _validate_hunt_config(config, settings, rules, _held_rules(stored), hunt_id=name)
+    return config
+
+
+def _store_edit(
+    name: str,
+    config: dict[str, Any],
+    enabled: bool | None,
+    *,
+    expected: str,
+    user: Any,
+    registry: Any,
+    rules: Any,
+    settings: Any,
+    response: Response,
+) -> HuntDetailResponse:
+    """Save an edited hunt over the text it was made from, and answer with it.
+
+    Raises:
+        ProblemError: 409 ``conflict`` when the stored hunt changed since it was read.
+    """
+    try:
+        outcome = registry.save(name, config, created_by=user.user_id, expected=expected)
+    except EditedMeanwhileError as exc:
+        raise _changed_meanwhile(name) from exc
+    _clear_auto_disable(settings, name, enabled=enabled, outcome=outcome)
+    apply_review_headers(response, outcome)
+    audit_resource_change(user.user_id, "hunt", name, "updated", review_audit_detail(outcome))
+    return _hunt_detail(name, config, settings, rules)
+
+
+def _changed_meanwhile(name: str) -> ProblemError:
+    return ProblemError(
+        409,
+        f"Hunt '{name}' changed while this request was writing it: read it again",
+        code="conflict",
+    )
 
 
 def _resolve_customers(request: Request, config: dict[str, Any]) -> None:
@@ -212,7 +282,12 @@ def _stored_rule(rules: Any, name: str) -> Any:
 
 
 def _validate_hunt_config(
-    config: dict[str, Any], settings: Any, rules: Any, held: Collection[str] = ()
+    config: dict[str, Any],
+    settings: Any,
+    rules: Any,
+    held: Collection[str] = (),
+    *,
+    hunt_id: str = "",
 ) -> None:
     """Run the deep HuntValidator on an API create/update hunt config (422 on error).
 
@@ -236,10 +311,13 @@ def _validate_hunt_config(
             checkpoint_field,
             source_registry=None,
             held_rules=held,
+            hunt_id=hunt_id,
         )
     except UnknownRuleError as exc:
         listed = ", ".join(f"'{name}'" for name in exc.missing)
         raise ProblemError(422, f"Not a stored rule: {listed}", code="unknown_rule") from exc
+    except GeneratedRuleError as exc:
+        raise ProblemError(422, str(exc), code="generated_rule") from exc
     except ValueError as exc:
         raise ProblemError(422, str(exc), code="validation_error") from exc
 
@@ -461,6 +539,17 @@ class HuntRuleEntry(BaseModel):
     )
 
 
+_CUSTOMERS = (
+    "Names of the registered orgs the hunt reads. The engine resolves each to its tenant ids "
+    "when it saves the hunt, and the runner reads no other org's rows. Empty only for a hunt "
+    "written from rule feeds that runs no rule now."
+)
+_RULES = (
+    "Rule names, each the ``{name}.yaml`` rule file the hunt runner reads. Empty only for a "
+    "hunt written from rule feeds that runs no rule now."
+)
+
+
 class _HuntConfigFields(BaseModel):
     """Shared hunt config fields (write and detail differ on ``rules``)."""
 
@@ -468,20 +557,16 @@ class _HuntConfigFields(BaseModel):
         default=None,
         description="Human-readable label (defaults from ``name`` when omitted on write)",
     )
-    cron: str | list[str] = Field(description="Cron expression or list of expressions")
+    cron: str | Annotated[list[str], Field(min_length=1)] = Field(
+        description="Cron expression or list of expressions"
+    )
     log_buffer: int = Field(default=60, ge=1)
     global_target_table_name: str | None = Field(
         default=None,
         description="Results table override; the rule's query carries its own target when omitted",
     )
     global_source_table_name: str | None = None
-    customers: list[str] = Field(
-        min_length=1,
-        description=(
-            "Names of the registered orgs the hunt reads. The engine resolves each to its "
-            "tenant ids when it saves the hunt, and the runner reads no other org's rows."
-        ),
-    )
+    customers: list[str] = Field(description=_CUSTOMERS)
     checkpoint_timestamp_field: str | None = None
     scheduling_mode: str | None = None
     min_interval_seconds: int | None = None
@@ -500,10 +585,7 @@ class HuntWriteRequest(_HuntConfigFields):
             "value. True also clears a stop the runner put on the hunt."
         ),
     )
-    rules: list[str] = Field(
-        min_length=1,
-        description="Rule names, each the ``{name}.yaml`` rule file the hunt runner reads",
-    )
+    rules: list[str] = Field(description=_RULES)
 
     @field_validator("rules", mode="before")
     @classmethod
@@ -662,6 +744,8 @@ class HuntCreateRequest(HuntWriteRequest):
     """Body for creating a hunt under a new name."""
 
     name: HuntName = Field(description="Hunt file name (YAML stem); must be unique")
+    customers: list[str] = Field(min_length=1, description=_CUSTOMERS)
+    rules: list[str] = Field(min_length=1, description=_RULES)
 
     @field_validator("rules")
     @classmethod
@@ -866,7 +950,10 @@ def _next_due(
     A learned offset applies only while the hunt's interval matches the one it was
     learned for, as in the runner.
     """
-    interval = interval_seconds_for({"cron": row.get("cron")}, row["name"])
+    try:
+        interval = interval_seconds_for({"cron": row.get("cron")}, row["name"])
+    except AttributeError, TypeError, ValueError:  # a list that is empty or holds a bad cron
+        interval = None
     if interval is None:
         return None
     offset = None
@@ -885,6 +972,7 @@ def _hunt_row_to_summary(
     rules: Any,
 ) -> HuntSummary:
     customers = row.get("customers") or []
+    cron = row.get("cron") or ""
     names = row.get("rules") or []
     missing = missing_rules(rules_dir, names)
     # No status = the runner has never touched this hunt, or ClickHouse is down.
@@ -894,7 +982,7 @@ def _hunt_row_to_summary(
         display_name=row["display_name"],
         customer=customers[0] if customers else "",
         customers=customers,
-        cron=row.get("cron", ""),
+        cron=[str(entry) for entry in cron] if isinstance(cron, list) else str(cron),
         rules=row.get("rules", []),
         source_table=row.get("source_table", ""),
         target_table=row.get("target_table", ""),
@@ -1048,8 +1136,16 @@ def create_hunt(
     A production+team write is routed to a review branch instead of the branch the
     runner git-syncs, and the ``X-DFE-Review-Required`` header says so. 422
     ``unknown_org`` when a customer names no registered org, and 403
-    ``org_not_granted`` when it names one the caller may not read.
+    ``org_not_granted`` when it names one the caller may not read. 422 ``generated_hunt``
+    for a name that starts with ``feeds_``, which the engine keeps for its own hunts.
     """
+    if body.name.startswith(GENERATED_HUNT_PREFIX):
+        raise ProblemError(
+            422,
+            f"A hunt's name can't start with '{GENERATED_HUNT_PREFIX}', which names the hunts "
+            "written from rule feeds",
+            code="generated_hunt",
+        )
     if registry.name_exists(body.name):
         raise name_taken("Hunt", body.name, None)
     config = body.to_config_dict(hunt_name=body.name)
@@ -1215,26 +1311,45 @@ def update_hunt(
     A production+team write is routed to a review branch instead of the branch the
     runner git-syncs, and the ``X-DFE-Review-Required`` header says so. 422
     ``unknown_org`` when a customer names no registered org, 422 ``unknown_rule`` when a
-    rule newly named has no stored rule file. 422 ``validation_error`` when the hunt has
-    ``org_lists`` and the edit changes its customers, or adds a rule while it is enabled,
-    which no list is for.
-    403 ``org_not_granted`` when the edit changes the customers and names one the caller
-    may not read.
+    rule newly named has no stored rule file. 422 ``generated_hunt`` when the hunt is
+    written from rule feeds and the edit changes more than its cron or enabled.
+    403 ``org_not_granted`` when the hunt reads, or the edit names, an org the caller may
+    not change. 409 ``conflict`` when the hunt changed while the edit was being written.
     """
-    try:
-        stored = registry.get(name)
-    except HuntConfigNotFoundError:
-        raise ProblemError(404, f"Hunt '{name}' not found", code="not_found") from None
+    text, stored = _held_hunt(request, user, registry, name, scopes_dict["hunt_write"])
 
+    if is_generated_hunt(name, stored):
+        return _store_edit(
+            name,
+            _generated_hunt_edit(name, body, stored, settings, rules),
+            body.enabled,
+            expected=text,
+            user=user,
+            registry=registry,
+            rules=rules,
+            settings=settings,
+            response=response,
+        )
+    if not body.customers or not body.rules:
+        raise ProblemError(422, "Name at least one customer and one rule", code="validation_error")
     _refuse_new_rule_names(body.rules, stored)
     config = body.to_config_dict(hunt_name=name)
     customers = hunt_customers(config)
-    if set(customers) != set(hunt_customers(stored)):
-        refuse_unheld_orgs(request, user, scopes_dict["hunt_write"], customers)
+    refuse_unheld_orgs(request, user, scopes_dict["hunt_write"], customers)
+    if ORG_LISTS in stored:
+        if set(customers) != set(hunt_customers(stored)):
+            raise ProblemError(
+                422,
+                f"Hunt '{name}' has org lists, so its customers can't be changed here",
+                code="validation_error",
+            )
+        config[ORG_LISTS] = stored[ORG_LISTS]
     config["rules"] = _rules_keeping_entries(body.rules, stored)
     if body.enabled is None and "enabled" in stored:
         config["enabled"] = stored["enabled"]
-    _keep_unwritten(config, stored)
+    # Destinations are linked through /alerts, never by an edit.
+    if "alerts" in stored:
+        config["alerts"] = stored["alerts"]
     _validate_hunt_config(config, settings, rules, _held_rules(stored))
     # A disabled hunt runs nothing, so one whose rule or target broke can still be switched off.
     if config.get("enabled", True) is not False:
@@ -1242,11 +1357,17 @@ def update_hunt(
             config, settings, rules, held_tenant_ids(request, user, scopes_dict["hunt_write"])
         )
     _resolve_customers(request, config)
-    outcome = registry.save(name, config, created_by=user.user_id)
-    _clear_auto_disable(settings, name, enabled=body.enabled, outcome=outcome)
-    apply_review_headers(response, outcome)
-    audit_resource_change(user.user_id, "hunt", name, "updated", review_audit_detail(outcome))
-    return _hunt_detail(name, config, settings, rules)
+    return _store_edit(
+        name,
+        config,
+        body.enabled,
+        expected=text,
+        user=user,
+        registry=registry,
+        rules=rules,
+        settings=settings,
+        response=response,
+    )
 
 
 @router.delete(
@@ -1259,6 +1380,7 @@ def delete_hunt(
     user: CurrentUser,
     registry: HuntConfigReg,
     alert_registry: OptionalAlertDestRegistry,
+    request: Request,
     response: Response,
 ):
     """Delete a hunt configuration, and the alert destinations only it uses.
@@ -1267,13 +1389,21 @@ def delete_hunt(
     executing the hunt until that branch is merged. ``X-DFE-Review-Required`` says so.
     Its destinations stay, because the hunt still alerts to them. Once it is gone,
     only the destinations no other hunt names are left to remove, through
-    ``DELETE /alerts/destinations/{name}``.
+    ``DELETE /alerts/destinations/{name}``. 403 ``org_not_granted`` where the hunt reads an
+    org the caller may not change, 409 ``conflict`` where it changed during the delete.
     """
+    text, stored = _held_hunt(request, user, registry, name, scopes_dict["hunt_delete"])
+    if is_generated_hunt(name, stored):
+        raise ProblemError(
+            409,
+            f"Hunt '{name}' is written from rule feeds and goes when its source does. "
+            "Disable it, or remove the rule groups",
+            code="generated_hunt",
+        )
     try:
-        stored = registry.get(name)
-    except HuntConfigNotFoundError:
-        raise ProblemError(404, f"Hunt '{name}' not found", code="not_found") from None
-    outcome = registry.delete(name, created_by=user.user_id)
+        outcome = registry.delete(name, created_by=user.user_id, expected=text)
+    except EditedMeanwhileError as exc:
+        raise _changed_meanwhile(name) from exc
     apply_review_headers(response, outcome)
     left: list[str] = []
     try:
@@ -1292,27 +1422,34 @@ def delete_hunt(
         audit_resource_change(user.user_id, "hunt", name, "deleted", detail)
 
 
-def _hunt_to_link(
-    request: Request, user: CurrentUser, registry: HuntConfigReg, name: str
-) -> dict[str, Any]:
-    """The stored hunt *name*, whose alert destinations the caller may change.
+def _held_hunt(
+    request: Request, user: CurrentUser, registry: HuntConfigReg, name: str, action: str
+) -> tuple[str, dict[str, Any]]:
+    """The text of the stored hunt *name* and the config in it, for a caller who may change it.
 
     Raises:
-        ProblemError: 404 where it isn't stored, 403 ``org_not_granted`` where it reads an
-            org the caller may not change. The refusal names no org.
+        ProblemError: 404 where it isn't stored, 409 ``file_unreadable`` where its file is
+            damaged, 403 ``org_not_granted`` where it reads an org *action* doesn't reach.
+            The refusal names no org.
     """
     try:
-        stored = registry.get(name)
+        registry.get(name)
+        text, stored = registry.read(name)
     except HuntConfigNotFoundError:
         raise ProblemError(404, f"Hunt '{name}' not found", code="not_found") from None
-    action = scopes_dict["hunt_write"]
+    except STORED_YAML_ERRORS as exc:
+        raise ProblemError(
+            409, f"Hunt '{name}' can't be read: {exc}", code="file_unreadable"
+        ) from exc
+    if stored is None:
+        raise ProblemError(404, f"Hunt '{name}' not found", code="not_found")
     if unheld_orgs(request, user, action, hunt_customers(stored)):
         reason = f"hunt '{name}' reads an org '{action}' doesn't reach"
         audit_permission_denied(user.user_id, action, user.roles, reason)
         raise ProblemError(
             403, f"Hunt '{name}' reads an org you may not change", code="org_not_granted"
         )
-    return stored
+    return text, stored
 
 
 @router.put(
@@ -1337,7 +1474,7 @@ def link_alert_destination(
     says so. 404 where the hunt or the destination isn't stored, 403 ``org_not_granted``
     where the hunt reads an org the caller may not change.
     """
-    stored = _hunt_to_link(request, user, registry, name)
+    _, stored = _held_hunt(request, user, registry, name, scopes_dict["hunt_write"])
     if alert_registry is None:
         raise ProblemError(
             503,
@@ -1377,7 +1514,7 @@ def unlink_alert_destination(
     the hunt isn't stored or doesn't name the destination, 403 ``org_not_granted`` where
     it reads an org the caller may not change.
     """
-    stored = _hunt_to_link(request, user, registry, name)
+    _, stored = _held_hunt(request, user, registry, name, scopes_dict["hunt_write"])
     if destination not in alert_destination_names_from_config(stored):
         raise ProblemError(404, f"Hunt '{name}' doesn't notify '{destination}'", code="not_found")
     if dry_run:
@@ -1402,6 +1539,7 @@ def trigger_hunt(
     user: CurrentUser,
     registry: HuntConfigReg,
     settings: Settings,
+    request: Request,
 ) -> HuntRunQueued:
     """Queue an ad-hoc run: mark the hunt due now for the runner to claim.
 
@@ -1415,12 +1553,10 @@ def trigger_hunt(
     for one sits unclaimed. That is the schedule's shape, not a failure here.
 
     503 is reserved for ClickHouse actually being unreachable. Any other failure to
-    write the request is a 500, so a bug here never reads as an outage.
+    write the request is a 500, so a bug here never reads as an outage. 403
+    ``org_not_granted`` where the hunt reads an org the caller may not run it for.
     """
-    try:
-        registry.get(name)
-    except HuntConfigNotFoundError:
-        raise ProblemError(404, f"Hunt '{name}' not found", code="not_found") from None
+    _held_hunt(request, user, registry, name, scopes_dict["hunt_execute"])
 
     from dfe_engine.hunts.ch_coordinator import ChCoordinator
 

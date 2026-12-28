@@ -12,7 +12,12 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from dfe_engine.packs.record import InstallRecord, content_hash, differing_paths
+from dfe_engine.packs.record import (
+    InstallRecord,
+    content_hash,
+    differing_paths,
+    shared_objects,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -79,3 +84,23 @@ def test_a_record_that_could_lose_an_object_is_refused(changes: dict[str, Any]) 
 
     with pytest.raises(ValidationError):
         InstallRecord.model_validate({**_RECORD, **changes})
+
+
+def test_a_feed_or_group_two_packs_wrote_is_named_and_a_dashboard_is_not() -> None:
+    kinds = ("sources", "feeds", "rule_groups", "console/dashboards", "helmvars")
+    objects = [{**_OWNED, "kind": kind, "id": "Core"} for kind in kinds]
+    console = [{"kind": "console/dashboards", "id": "Core", "doc": {}}]
+    records = {
+        name: InstallRecord.model_validate(
+            {**_RECORD, "name": name, "objects": objects, "console": console}
+        )
+        for name in ("bakery", "cafe")
+    }
+
+    shared = shared_objects(records)
+
+    assert [line.partition(" ")[0] for line in shared] == [
+        "feeds/core",
+        "rule_groups/core",
+        "sources/core",
+    ]

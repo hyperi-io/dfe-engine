@@ -16,6 +16,7 @@ from dfe_engine.api.v1.backing_services import router as backing_services_router
 from dfe_engine.api.v1.cel import router as cel_router
 from dfe_engine.api.v1.config import router as config_router
 from dfe_engine.api.v1.derived_schemas import router as derived_schemas_router
+from dfe_engine.api.v1.feeds import router as feeds_router
 from dfe_engine.api.v1.fieldmaps import router as fieldmaps_router
 from dfe_engine.api.v1.gitops import router as gitops_router
 from dfe_engine.api.v1.governance import router as governance_router
@@ -37,20 +38,20 @@ from dfe_engine.api.v1.queries import router as queries_router
 from dfe_engine.api.v1.recovery import router as recovery_router
 from dfe_engine.api.v1.repository import router as repository_router
 from dfe_engine.api.v1.roles import router as roles_router
+from dfe_engine.api.v1.rule_groups import decisions_router as rule_decisions_router
+from dfe_engine.api.v1.rule_groups import router as rule_groups_router
 from dfe_engine.api.v1.rules import router as rules_router
 from dfe_engine.api.v1.rulesV2 import router as rules_v2_router
 from dfe_engine.api.v1.sampler import router as sampler_router
 from dfe_engine.api.v1.schemas import router as schemas_router
 from dfe_engine.api.v1.scim import router as scim_router
 from dfe_engine.api.v1.services import router as services_router
-from dfe_engine.api.v1.sigma import router as sigma_router
 from dfe_engine.api.v1.sources import router as sources_router
 from dfe_engine.api.v1.synthetic_data import router as synthetic_data_router
 from dfe_engine.api.v1.system import router as system_router
 from dfe_engine.api.v1.usage import router as usage_router
 from dfe_engine.clickhouse.attribution import tags_context
 from dfe_engine.gitops.repo import read_scope
-from dfe_engine.settings import DFESettings
 
 
 async def _deploy_repo_scope():
@@ -91,14 +92,8 @@ _auth_sub.include_router(oidc_providers_router)
 _auth_sub.include_router(recovery_router)
 
 
-def build_v1_router(settings: DFESettings) -> APIRouter:
-    """Assemble the /v1 API one app serves, mounting sigma only when ``sigma.enabled`` is set.
-
-    Built per app rather than at import, so the settings an app is created with decide
-    what it mounts. With sigma off every path under /v1/sigma answers 404.
-
-    Args:
-        settings: The settings the app is created with.
+def build_v1_router() -> APIRouter:
+    """Assemble the /v1 API one app serves.
 
     Returns:
         The /v1 router to include under the app's /api prefix.
@@ -140,8 +135,6 @@ def build_v1_router(settings: DFESettings) -> APIRouter:
     v1_router.include_router(schemas_router)
     # SCIM 2.0 provisioning face (/scim/v2) over the account/group stores
     v1_router.include_router(scim_router)
-    if settings.sigma.enabled:
-        v1_router.include_router(sigma_router)
     v1_router.include_router(cel_router)
     # Governed Ops (Tier-1 helm-var CRUD + Tier-2 actions/admin) - 503 until gitops on
     v1_router.include_router(helm_router)
@@ -157,6 +150,10 @@ def build_v1_router(settings: DFESettings) -> APIRouter:
     v1_router.include_router(gitops_router)
     # Versioned folders of content, each installed into the deploy repo as one commit
     v1_router.include_router(packs_router)
+    # Rule feeds, and which of their rules run for which orgs
+    v1_router.include_router(feeds_router)
+    v1_router.include_router(rule_groups_router)
+    v1_router.include_router(rule_decisions_router)
     v1_router.include_router(lifecycle_router)
     v1_router.include_router(authoring_router)
     # Runtime client-config bootstrap for the UI (public, no secrets)

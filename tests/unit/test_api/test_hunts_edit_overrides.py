@@ -111,6 +111,59 @@ def test_the_save_checks_the_kept_override_target(
         assert "dfe.windows_detections" in resp.json()["detail"]
 
 
+@pytest.mark.usefixtures("hunt_with_overrides")
+@pytest.mark.parametrize("ask", ["edit", "delete"])
+def test_a_hunt_that_changes_during_a_write_is_a_conflict_and_keeps_the_change(
+    client, admin_headers, monkeypatch, ask
+):
+    registry = get_hunt_config_registry()
+    read = registry.read
+
+    def read_then_changed(name: str):
+        found = read(name)
+        registry.save(name, {**found[1], "log_buffer": 77})
+        return found
+
+    monkeypatch.setattr(registry, "read", read_then_changed)
+    path = f"{HUNTS}/windows_hunt"
+
+    if ask == "edit":
+        resp = client.put(path, json={**_HUNT, "rules": ["certutil"]}, headers=admin_headers)
+    else:
+        resp = client.delete(path, headers=admin_headers)
+
+    assert (resp.status_code, resp.json()["code"]) == (409, "conflict"), resp.text
+    stored = registry.get("windows_hunt")
+    assert (stored["log_buffer"], stored["rules"]) == (77, [_KEPT, _DROPPED])
+
+
+@pytest.mark.usefixtures("hunt_with_overrides")
+@pytest.mark.parametrize("edit", [{"cron": []}, {"customers": []}, {"rules": []}])
+def test_an_edit_leaves_no_schedule_customer_or_rule_empty(client, admin_headers, edit):
+    resp = client.put(
+        f"{HUNTS}/windows_hunt",
+        json={**_HUNT, "rules": ["certutil"], **edit},
+        headers=admin_headers,
+    )
+
+    assert (resp.status_code, resp.json()["code"]) == (422, "validation_error"), resp.text
+
+
+@pytest.mark.usefixtures("hunt_with_overrides")
+@pytest.mark.parametrize("cron", [[], "nonsense", {"a": 1}, [None], [None, "5m"]])
+def test_a_stored_schedule_that_cannot_be_read_leaves_the_list_standing(
+    client, admin_headers, cron
+):
+    registry = get_hunt_config_registry()
+    registry.save("windows_hunt", {**registry.get("windows_hunt"), "cron": cron})
+
+    resp = client.get(HUNTS, headers=admin_headers)
+
+    assert resp.status_code == 200, resp.text
+    [row] = resp.json()["items"]
+    assert (row["name"], row["next_due"]) == ("windows_hunt", None)
+
+
 def _entry(detail: dict, rule: str) -> dict:
     (entry,) = [entry for entry in detail["rules"] if entry["rule_name"] == rule]
     return entry
@@ -205,7 +258,7 @@ def test_an_edit_keeps_the_orgs_each_rule_is_for_and_get_shows_them(client, admi
     ("edit", "says"),
     [
         ({"customers": ["org_a", "org_b"]}, "customers can't be changed"),
-        ({"rules": ["certutil", "added"]}, "Rule 'added' names no org list"),
+        ({"rules": ["certutil", "added"]}, "names no org list"),
     ],
 )
 def test_an_edit_the_org_lists_say_nothing_of_is_refused(client, admin_headers, edit, says):
@@ -281,8 +334,6 @@ def test_an_edit_of_a_generated_rule_keeps_where_it_came_from(client, admin_head
         where_clause="severity = 'high'",
         bound_condition={"form": 1},
         origin={"author": "A. Writer", "tags": ["attack.t1"]},
-        sigma_rule_id="r",
-        sigma_provenance={"generated_hash": "0" * 16},
     )
     rules.save(generated)
 
@@ -295,7 +346,7 @@ def test_an_edit_of_a_generated_rule_keeps_where_it_came_from(client, admin_head
     assert resp.status_code == 200, resp.text
     after = rules.get("sigma_r")
     assert (after.severity, after.where_clause) == ("low", where)
-    for kept in ("origin", "sigma_rule_id", "sigma_provenance", "created_at"):
+    for kept in ("origin", "created_at"):
         assert getattr(after, kept) == getattr(generated, kept)
     unedited = where == generated.where_clause
     assert after.bound_condition == (generated.bound_condition if unedited else None)

@@ -1,0 +1,393 @@
+#  Project:      dfe-engine
+#  File:         api/v1/rule_groups.py
+#  Purpose:      Which items of a feed run, and for which orgs
+#  Language:     Python
+#
+#  License:      BUSL-1.1
+#  Copyright:    (c) 2026 HYPERI PTY LIMITED
+"""Rule groups router.
+
+GET    /api/v1/rule-groups           -> Every group
+GET    /api/v1/rule-groups/{name}    -> One group
+PUT    /api/v1/rule-groups/{name}    -> Create or replace a group
+DELETE /api/v1/rule-groups/{name}    -> Remove a group
+POST   /api/v1/rule-groups/preview   -> The items a group asks for, writing nothing
+GET    /api/v1/rule-decisions        -> What isn't running, and why
+"""
+
+from fastapi import APIRouter, Depends, Request, Response
+from pydantic import BaseModel, Field
+from scalo.api import (
+    DryRun,
+    ListParams,
+    Page,
+    PreconditionHeaders,
+    ProblemError,
+    paginate,
+    scalo_extra,
+)
+
+from dfe_engine.api.deps import (
+    CurrentUser,
+    refuse_unknown_orgs,
+    require_own_org_action,
+    require_platform_action,
+)
+from dfe_engine.api.feed_writes import (
+    CONDITIONAL,
+    NOT_CONFIGURED,
+    UNREADABLE,
+    Listed,
+    commit,
+    deploy_repo,
+    doc_at_head,
+    doc_etag,
+    listed_page,
+    mark_review,
+    request_pass,
+    to_review,
+    unreadable,
+    visible_groups,
+    visible_orgs,
+)
+from dfe_engine.api.review import ReviewFields, review_audit_detail
+from dfe_engine.api.write_turn import WRITE_TURN
+from dfe_engine.auth.audit import audit_resource_change
+from dfe_engine.auth.rbac_scopes import scopes_dict
+from dfe_engine.feeds.models import Feed, FeedName, OrgName, RuleGroup
+from dfe_engine.feeds.rule_pass import PassStoppedError
+from dfe_engine.feeds.store import (
+    CATALOGUE,
+    FEEDS,
+    GROUPS,
+    BrokenFileError,
+    read,
+    read_feed_files,
+)
+from dfe_engine.feeds.trial import TrialUnavailableError
+from dfe_engine.gitcrud.engine import GitCrud, ResourceNotFoundError
+from dfe_engine.gitcrud.routing import WriteOutcome
+
+router = APIRouter(prefix="/rule-groups", tags=["Rule groups"], dependencies=[WRITE_TURN])
+
+_READ = scopes_dict["rule_groups_read"]
+_WRITE = scopes_dict["rule_groups_write"]
+
+decisions_router = APIRouter(prefix="/rule-decisions", tags=["Rule groups"])
+
+
+class RuleGroupWrite(RuleGroup):
+    """A group as a person writes it, which names at least one org."""
+
+    orgs: list[OrgName] = Field(min_length=1, description="The orgs they run for")
+
+
+class RuleGroupResponse(ReviewFields):
+    """One rule group."""
+
+    name: str
+    group: RuleGroup
+    dry_run: bool = False
+
+
+class RuleGroupItem(BaseModel):
+    """One item a group asks for."""
+
+    id: str
+    title: str
+    level: str
+    also_in: list[str] = Field(description="Other feeds that hold this item")
+
+
+class RuleGroupPreview(BaseModel):
+    """What a group asks for."""
+
+    items: list[RuleGroupItem]
+    not_fetched: list[str] = Field(description="Ids include names that the feed doesn't hold")
+    unreachable: list[str] = Field(
+        default_factory=list,
+        description="Catalogue files that can't be read, so their items are missing here",
+    )
+
+
+def _group(gc: GitCrud, name: str, orgs: frozenset[str] | None = None) -> RuleGroup:
+    try:
+        return read(gc, GROUPS, name, RuleGroup)
+    except ResourceNotFoundError as exc:
+        raise ProblemError(404, f"There is no rule group {name!r}", code="not_found") from exc
+    except BrokenFileError as exc:
+        raise unreadable(exc, orgs) from exc
+
+
+def _require_feed(gc: GitCrud, name: str) -> None:
+    try:
+        read(gc, FEEDS, name, Feed)
+    except ResourceNotFoundError as exc:
+        raise ProblemError(422, f"There is no feed {name!r}", code="unknown_feed") from exc
+    except BrokenFileError as exc:
+        raise unreadable(exc, None) from exc
+
+
+def _shown(group: RuleGroup, orgs: frozenset[str] | None) -> RuleGroup:
+    """*group* naming only the orgs a caller bound to orgs may see."""
+    if orgs is None:
+        return group
+    return group.model_copy(update={"orgs": [org for org in group.orgs if org in orgs]})
+
+
+@router.get(
+    "",
+    response_model=Listed[RuleGroupResponse],
+    responses=NOT_CONFIGURED,
+    dependencies=[Depends(require_own_org_action(_READ))],
+)
+def list_groups(
+    user: CurrentUser, request: Request, query: ListParams
+) -> Listed[RuleGroupResponse]:
+    """List the rule groups. A caller bound to orgs sees those naming one of theirs."""
+    gc = deploy_repo(request)
+    orgs = visible_orgs(request, user, _READ)
+    found = read_feed_files(gc)
+    groups = visible_groups(found.groups, orgs)
+    rows = [
+        RuleGroupResponse(name=name, group=_shown(group, orgs))
+        for name, group in sorted(groups.items())
+    ]
+    return listed_page(rows, query, found.broken, f"{GROUPS}/", orgs=orgs)
+
+
+@router.get(
+    "/{name}",
+    response_model=RuleGroupResponse,
+    responses={
+        404: {"description": "No such rule group"},
+        409: {"description": f"Refused: {UNREADABLE}"},
+        **NOT_CONFIGURED,
+    },
+    dependencies=[Depends(require_own_org_action(_READ))],
+)
+def get_group(
+    name: FeedName, user: CurrentUser, request: Request, response: Response
+) -> RuleGroupResponse:
+    """Read one rule group. Its ``ETag`` is the ``If-Match`` a change takes.
+
+    A caller bound to orgs sees the group with only theirs named, without an ``ETag``.
+    """
+    gc = deploy_repo(request)
+    orgs = visible_orgs(request, user, _READ)
+    with gc.reading():
+        group = _group(gc, name, orgs)
+        etag = doc_etag(gc.get(GROUPS, name))
+    if orgs is not None and not orgs & set(group.orgs):
+        raise ProblemError(404, f"There is no rule group {name!r}", code="not_found")
+    if orgs is None:
+        response.headers["ETag"] = f'"{etag}"'
+    return RuleGroupResponse(name=name, group=_shown(group, orgs))
+
+
+@router.put(
+    "/{name}",
+    response_model=RuleGroupResponse,
+    responses={
+        **to_review(RuleGroupResponse),
+        409: {
+            "description": (
+                "A group of the name, in any case, is there or in review (code name_taken), "
+                f"or {UNREADABLE}"
+            )
+        },
+        422: {"description": "It names no org, an unknown org or an unknown feed"},
+        **CONDITIONAL,
+    },
+    dependencies=[Depends(require_platform_action(_WRITE))],
+)
+def apply_group(
+    name: FeedName,
+    body: RuleGroupWrite,
+    user: CurrentUser,
+    request: Request,
+    response: Response,
+    preconditions: PreconditionHeaders,
+    dry_run: DryRun,
+) -> RuleGroupResponse:
+    """Create a rule group, or replace it."""
+    gc = deploy_repo(request)
+    doc = body.to_doc()
+
+    def attempt() -> tuple[str, WriteOutcome | None]:
+        current, head = doc_at_head(gc, GROUPS, name)
+        preconditions.check(doc_etag(current))
+        refuse_unknown_orgs(request, body.orgs)
+        _require_feed(gc, body.feed)
+        if current is None and name.casefold() in {held.casefold() for held in gc.list(GROUPS)}:
+            raise ProblemError(409, f"A group already has the name {name!r}", code="name_taken")
+        if dry_run or doc == current:
+            return "", None
+        return "updated" if current else "created", commit(
+            request,
+            user,
+            role=_WRITE,
+            scope=name,
+            summary="set the rule group" if current else "add the rule group",
+            writes=[(GROUPS, name, doc)],
+            head=head,
+            create_only=current is None,
+        )
+
+    change, outcome = gc.retry_on_conflict(attempt)
+    result = RuleGroupResponse(name=name, group=body, dry_run=dry_run)
+    response.headers["ETag"] = f'"{doc_etag(doc)}"'
+    if outcome is None:
+        return result
+    audit_resource_change(user.user_id, "rule_group", name, change, review_audit_detail(outcome))
+    mark_review(response, result, outcome)
+    request_pass(request, outcome)
+    return result
+
+
+@router.delete(
+    "/{name}",
+    response_model=RuleGroupResponse,
+    responses={
+        **to_review(RuleGroupResponse),
+        404: {"description": "No such rule group"},
+        409: {"description": f"Refused: {UNREADABLE}"},
+        **CONDITIONAL,
+    },
+    dependencies=[Depends(require_platform_action(_WRITE))],
+)
+def remove_group(
+    name: FeedName,
+    user: CurrentUser,
+    request: Request,
+    response: Response,
+    preconditions: PreconditionHeaders,
+    dry_run: DryRun,
+) -> RuleGroupResponse:
+    """Remove a rule group. Rules nothing else asks for go on the engine's next pass."""
+    gc = deploy_repo(request)
+
+    def attempt() -> tuple[RuleGroup, WriteOutcome | None]:
+        with gc.reading():
+            current, head = doc_at_head(gc, GROUPS, name)
+            group = _group(gc, name)
+        preconditions.check(doc_etag(current))
+        if dry_run:
+            return group, None
+        return group, commit(
+            request,
+            user,
+            role=_WRITE,
+            scope=name,
+            summary="remove the rule group",
+            deletions=[(GROUPS, name)],
+            head=head,
+        )
+
+    group, outcome = gc.retry_on_conflict(attempt)
+    result = RuleGroupResponse(name=name, group=group, dry_run=dry_run)
+    if outcome is None:
+        return result
+    audit_resource_change(user.user_id, "rule_group", name, "deleted", review_audit_detail(outcome))
+    mark_review(response, result, outcome)
+    request_pass(request, outcome)
+    return result
+
+
+@router.post(
+    "/preview",
+    response_model=RuleGroupPreview,
+    responses={
+        409: {"description": f"Refused: {UNREADABLE}"},
+        422: {"description": "It names an unknown feed"},
+        **NOT_CONFIGURED,
+    },
+    dependencies=[Depends(require_platform_action(_READ))],
+    openapi_extra=scalo_extra(read_only=True),
+)
+def preview_group(body: RuleGroup, request: Request) -> RuleGroupPreview:
+    """List the items a group would ask for. Nothing is written or tried."""
+    gc = deploy_repo(request)
+    with gc.reading():
+        _require_feed(gc, body.feed)
+        files = read_feed_files(gc)
+    held = files.items.get(body.feed, {})
+    others = {feed: items for feed, items in files.items.items() if feed != body.feed}
+    unread = sorted(e.path for e in files.broken if e.path.startswith(f"{CATALOGUE}/"))
+    # A file that can't be read is in unreachable, not missing from the feed.
+    broken_ids = {
+        path.rsplit("/", 1)[-1] for path in unread if path.startswith(f"{CATALOGUE}/{body.feed}/")
+    }
+    asked = [item for _, item in sorted(held.items()) if body.asks_for(item.id, item.labels)]
+    return RuleGroupPreview(
+        items=[
+            RuleGroupItem(
+                id=item.id,
+                title=item.title,
+                level=item.level,
+                also_in=sorted(feed for feed, items in others.items() if item.id in items),
+            )
+            for item in asked
+        ],
+        not_fetched=sorted(set(body.include) - held.keys() - broken_ids),
+        unreachable=unread,
+    )
+
+
+class RuleDecision(BaseModel):
+    """An item, or one org's use of it, that isn't running as asked."""
+
+    state: str = Field(
+        description="noisy, unmeasured, version_waiting, waiting, rejected or name_taken"
+    )
+    feed: str
+    item: str
+    source: str = ""
+    org: str = ""
+    matches: int | None = Field(default=None, description="The most it matched in a day")
+    detail: str = ""
+
+
+@decisions_router.get(
+    "",
+    response_model=Page[RuleDecision],
+    responses={
+        409: {"description": f"Refused: {UNREADABLE}"},
+        503: {
+            "description": (
+                "No deploy repo, or this engine runs no feeds pass (code not_configured), or "
+                "ClickHouse can't be reached to count (code clickhouse_unreachable)"
+            )
+        },
+    },
+    dependencies=[Depends(require_own_org_action(_READ))],
+)
+def list_rule_decisions(
+    user: CurrentUser, request: Request, query: ListParams
+) -> Page[RuleDecision]:
+    """What waits on a person, worked out from main. A caller bound to orgs sees theirs."""
+    gc = deploy_repo(request)
+    rule_pass = getattr(request.app.state, "rule_pass", None)
+    if rule_pass is None:
+        raise ProblemError(503, "This engine runs no feeds pass", code="not_configured")
+    orgs = visible_orgs(request, user, _READ)
+    try:
+        found = rule_pass.decisions()
+    except PassStoppedError as exc:
+        raise unreadable(exc, orgs) from exc
+    except TrialUnavailableError as exc:
+        raise ProblemError(503, str(exc), code="clickhouse_unreachable") from exc
+    if orgs is not None:
+        with gc.reading():
+            files = read_feed_files(gc)
+        groups = visible_groups(files.groups, orgs).values()
+
+        def asked(feed: str, item: str) -> bool:
+            held = files.items.get(feed, {}).get(item)
+            return held is not None and any(
+                group.feed == feed and group.asks_for(item, held.labels) for group in groups
+            )
+
+        found = [d for d in found if (d.org in orgs if d.org else asked(d.feed, d.item))]
+    rows = [RuleDecision.model_validate(d, from_attributes=True) for d in found]
+    return paginate(rows, query)

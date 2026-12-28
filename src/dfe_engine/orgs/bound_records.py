@@ -28,6 +28,7 @@ from dfe_engine.auth.identity_links import unlink_provider
 from dfe_engine.auth.membership import forget_member
 from dfe_engine.auth.oidc.credential_env import delete_stored_secrets
 from dfe_engine.delete_marks import ClearSaved, SavedObjectsLeftError, clear_saved_scopes
+from dfe_engine.feeds.orgs import remove_org_from_feeds
 from dfe_engine.governance.ch.models import group_secret_path, org_secret_path
 from dfe_engine.orgs.role_groups import (
     OrgRecordsLeftError,
@@ -266,7 +267,7 @@ def clear_earlier_org(
     removed_providers: list[str] | None = None,
     stores: OrgStores,
 ) -> bool:
-    """Remove what is bound to *org*: its ingest tokens, its two groups, then its keys, packs, providers and accounts.
+    """Remove what is bound to *org*: its ingest tokens, its two groups, then its keys, packs, rule groups, providers and accounts.
 
     Whatever makes an org calls this before it writes the record, and a delete again once the record has gone. The groups go first, so no key can be minted naming them while the keys are swept.
 
@@ -298,6 +299,7 @@ def clear_earlier_org(
             revoke_org_keys(actor=actor, identifiers=identifiers, key_store=stores.keys, org=org)
         if stores.deploy_repo is not None:
             remove_org_from_packs(actor=actor, crud=stores.deploy_repo, org=org)
+            remove_org_from_feeds(actor=actor, crud=stores.deploy_repo, org=org)
         if stores.accounts is None:
             return passwords_gone
         if stores.providers is not None:

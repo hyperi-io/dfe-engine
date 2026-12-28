@@ -21,7 +21,7 @@ auth is carried IN THE URL. That has two security hazards:
 The safe pattern (F-GITOPS-TOKEN): supply the credentialed URL EXPLICITLY on each
 op, scrub the stored remote back to the bare URL, and route the op's output and
 errors through the redactors here. These helpers are that pattern, shared by
-every dulwich caller (the gitops deploy repo + the sigma git-repo provider) so
+every dulwich caller (the gitops deploy repo + the rule feed fetch) so
 the escaping, the scrub and the redaction are written once.
 """
 

@@ -25,16 +25,22 @@ _HUNT = {
 _ESCAPES = ["../x", "a/b", "/etc/passwd", "", "..", "a\x00b"]
 
 
-@pytest.mark.parametrize("rule", _ESCAPES)
-def test_create_refuses_the_rule_name_and_saves_nothing(client, admin_headers, rule):
+@pytest.mark.parametrize(
+    ("name", "rule"),
+    [
+        *[("windows_hunt", rule) for rule in _ESCAPES],
+        pytest.param("feeds_windows", "certutil", id="a_name_the_engine_keeps"),
+    ],
+)
+def test_create_refuses_the_name_and_saves_nothing(client, admin_headers, name, rule):
     resp = client.post(
         "/api/v1/hunts",
-        json={"name": "windows_hunt", **_HUNT, "rules": [rule]},
+        json={"name": name, **_HUNT, "rules": [rule]},
         headers=admin_headers,
     )
 
     assert resp.status_code == 422, resp.text
-    assert client.get("/api/v1/hunts/windows_hunt", headers=admin_headers).status_code == 404
+    assert client.get(f"/api/v1/hunts/{name}", headers=admin_headers).status_code == 404
 
 
 @pytest.mark.parametrize("rule", _ESCAPES)

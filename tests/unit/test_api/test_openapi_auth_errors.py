@@ -55,13 +55,15 @@ MOUNTED_ROUTERS = (
     "/api/v1/auth/me",
     "/api/v1/auth/refresh",
     "/api/v1/cel",
+    "/api/v1/feeds",
     "/api/v1/orgs",
     "/api/v1/pipeline",
     "/api/v1/queries",
+    "/api/v1/rule-decisions",
+    "/api/v1/rule-groups",
     "/api/v1/rules",
     "/api/v1/schemas",
     "/api/v1/services",
-    "/api/v1/sigma",
     "/api/v1/sources",
 )
 
@@ -87,12 +89,6 @@ def spec(monkeypatch) -> dict[str, Any]:
     app = create_app(settings=settings)
     app.openapi_schema = None
     return app.openapi()
-
-
-@pytest.fixture
-def sigma_enabled() -> bool:
-    """Mount the sigma routes, which are off by default."""
-    return True
 
 
 def test_every_guarded_operation_answers_401_with_no_token(app, client):

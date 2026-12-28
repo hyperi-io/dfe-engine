@@ -13,6 +13,7 @@ behaviour, so a deployment can override them.
 """
 
 from collections.abc import Iterable
+from functools import partial
 from typing import Any
 
 from .models import Layout, ResourceClass
@@ -43,6 +44,42 @@ def _check_shared_container(repo: Any, name: str, doc: dict) -> None:
     from dfe_engine.appmgmt.appconfig import require_shared_fit
 
     require_shared_fit(repo, name, doc)
+
+
+def _check_feed_document(cls: str, name: str, doc: dict) -> None:
+    """Refuse a feed, group, choice or catalogue item its own route would refuse.
+
+    An action and the generic key routes write these files too, and a pass that meets one
+    it can't read holds back every rule that rests on it.
+    """
+    # At call time: the feeds package reads the deploy repo through this one.
+    from pydantic import ValidationError
+
+    from dfe_engine.appmgmt.contract import RefusedConfigError
+    from dfe_engine.feeds.models import FETCH_RECORD, CatalogueItem, Feed, RuleChoice, RuleGroup
+
+    if name.rpartition("/")[2] == FETCH_RECORD:
+        return
+    models = {
+        "feeds": Feed,
+        "rule_groups": RuleGroup,
+        "rule_choices": RuleChoice,
+        "catalogue": CatalogueItem,
+    }
+    try:
+        held = models[cls].model_validate(doc)
+    except ValidationError as exc:
+        # The message alone: a location's value can hold a password.
+        raise RefusedConfigError(
+            {
+                (path := ".".join(str(part) for part in error["loc"]) or name): (
+                    f"{path}: {error['msg']}"
+                )
+                for error in exc.errors(include_input=False, include_url=False)
+            }
+        ) from None
+    if isinstance(held, RuleChoice) and held.empty:
+        raise RefusedConfigError({name: f"{name} chooses nothing, so delete it"})
 
 
 class UnknownResourceClassError(KeyError):
@@ -164,6 +201,24 @@ def default_registry() -> ResourceClassRegistry:
             ),
             # packs class - one install record a pack: what it wrote, and for which orgs.
             ResourceClass("packs", "packs", rbac_prefix="packs"),
+            # rule feeds: where rules come from, which run for which orgs, where a person
+            # overrules the engine, and each item as fetched (<feed>/<id>).
+            ResourceClass(
+                "feeds",
+                "config/feeds",
+                rbac_prefix="feeds",
+                check=partial(_check_feed_document, "feeds"),
+            ),
+            *(
+                ResourceClass(
+                    name,
+                    f"config/{name}",
+                    rbac_prefix="rule_groups",
+                    nested=name != "rule_groups",
+                    check=partial(_check_feed_document, name),
+                )
+                for name in ("rule_groups", "rule_choices", "catalogue")
+            ),
             # governance class - RBAC + curated actions + protected-var policies
             ResourceClass("accounts", "governance/rbac/accounts", rbac_prefix="governance"),
             ResourceClass("groups", "governance/rbac/groups", rbac_prefix="governance"),

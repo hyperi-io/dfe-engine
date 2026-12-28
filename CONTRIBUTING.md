@@ -61,7 +61,8 @@ System design and why it is built this way:
 | `src/dfe_engine/source/` | Source definitions. Receiver and loader routing is COMPILED from these |
 | `src/dfe_engine/gitops/` | every mutation is a git commit, and the deploy repo is the authority |
 | `src/dfe_engine/gitcrud/` | one git-native CRUD engine for every YAML resource class, with the commit policy and RBAC bound per class |
-| `src/dfe_engine/sigma/` | Sigma rule import, conversion to ClickHouse SQL, propagation to hunts and the `_sigma` views |
+| `src/dfe_engine/feeds/` | Rule feeds: the fetch, the catalogue, the trial and the pass that writes rules and hunts |
+| `src/dfe_engine/sigma/` | The Sigma feed type and its conversion to ClickHouse SQL |
 | `src/dfe_engine/kafka/` | the Kafka credential contract and topic admin |
 | `src/dfe_engine/hyperdx/` | dfe-hyperdx teams, per-source sources and dashboards |
 | `src/dfe_engine/governance/ch/` | ClickHouse roles, quota tiers and the per-org row policies, reconciled |

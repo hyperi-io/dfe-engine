@@ -86,7 +86,7 @@ from dfe_engine.hunts.rule_batches import BatchRule
 from dfe_engine.hunts.rule_condition import refuse_labels
 from dfe_engine.hunts.rule_guard import org_column_refusal, refuse_rule_condition
 from dfe_engine.hunts.rule_model import ColumnLookup, transpile_cel
-from dfe_engine.hunts.rule_names import RuleNameError, rule_entries, rule_file
+from dfe_engine.hunts.rule_names import RuleNameError, rule_entries, rule_file, runs_feed_rule
 from dfe_engine.hunts.rule_rewriter import RuleRewriter, strip_time_placeholder
 from dfe_engine.hunts.validator import rule_source
 from dfe_engine.settings import MAX_DETECTIONS_PER_RUN
@@ -260,6 +260,17 @@ def summary_sql(schema: HuntResultSchema, target_db: str, target_table: str) -> 
     return f"INSERT INTO {target}\n    ({', '.join(columns)})\nSELECT\n    {values}"
 
 
+def refuse_column(column: Column) -> None:
+    """Hold a stored column's SQL to what a rule's own condition may say.
+
+    Raises:
+        ValueError: It says more.
+    """
+    for text in filter(None, (column.text, column.missing)):
+        if refusal := refuse_rule_condition(text):
+            raise ValueError(f"refused: {refusal}")
+
+
 def compile_hunt_queries(
     definition: dict[str, Any],
     hunt_id: str,
@@ -375,11 +386,11 @@ def compile_hunt_queries(
         alone = alone or bool(payload.get("origin"))
         if refusal := refuse_labels(display_name, author, tags, severity):
             raise ValueError(f"refused: {refusal}")
-        if _of_a_feed(payload) and ORG_LISTS not in definition:
+        if not runs_feed_rule(hunt_id, definition, payload):
             raise ValueError("refused: a feed's rule runs in the hunt generated for its source")
         if batched is not None and bound is not None:
             for column in bound.fields.values():
-                refuse_column(column)
+                check_column(column)
             tables = tables_of(
                 str(payload.get("source_db") or ""), str(payload.get("source_table") or "")
             )
@@ -469,12 +480,8 @@ def compile_hunt_queries(
         if refusal is not None:
             raise ValueError(f"refused: {refusal}")
 
-    @cache
-    def refuse_column(column: Column) -> None:
-        """Hold a stored column's SQL to what a rule's own condition may say."""
-        for text in filter(None, (column.text, column.missing)):
-            if refusal := refuse_rule_condition(text):
-                raise ValueError(f"refused: {refusal}")
+    # Once a column, as thousands of rules read the same ones.
+    check_column = cache(refuse_column)
 
     for entry in entries:
         rule_name = entry["rule_name"]
@@ -534,11 +541,6 @@ def _read_rule(raw: bytes) -> tuple[Any, BoundCondition | None]:
 
 class _ReadsOrgColumn(ValueError):
     """A rule's condition names the org column, which leaves out that rule alone."""
-
-
-def _of_a_feed(payload: Mapping[str, Any]) -> bool:
-    origin = payload.get("origin")
-    return isinstance(origin, dict) and bool(origin.get("feed"))
 
 
 def rule_origin(payload: Mapping[str, Any]) -> tuple[str, tuple[str, ...]]:

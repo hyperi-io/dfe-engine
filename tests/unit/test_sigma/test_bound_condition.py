@@ -16,6 +16,7 @@ from sigma.collection import SigmaCollection
 
 from dfe_engine.fieldmap.registry import FieldMapRegistry
 from dfe_engine.sigma.bound_condition import _digest, from_yaml, to_yaml
+from dfe_engine.sigma.convert import bind_rule, convert_detection_to_where
 from dfe_engine.sigma.nodes import (
     ANY,
     ONE,
@@ -33,7 +34,6 @@ from dfe_engine.sigma.nodes import (
     Truth,
 )
 from dfe_engine.sigma.plain_sql import Column
-from dfe_engine.sigma.propagation import bind_rule, convert_detection_to_where
 from dfe_engine.sigma.rule_fields import RuleFields
 from dfe_engine.yaml_utils import yaml_dump, yaml_load
 from tests.support.present import present

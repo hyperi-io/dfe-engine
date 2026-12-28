@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from dfe_engine.hunts.rule_names import RuleNameError, rule_file
+from dfe_engine.hunts.rule_names import RuleNameError, is_feed_rule, rule_file, runs_feed_rule
 
 _UUID_HEX = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
 
@@ -59,3 +59,24 @@ def test_a_rules_directory_reached_through_a_symlink_still_works(tmp_path: Path)
     current.symlink_to(checkout)
 
     assert rule_file(current, "certutil", ".yaml") == current / "certutil.yaml"
+
+
+_ORIGIN = {"feed": "core", "item": "one", "source": "wef"}
+
+
+@pytest.mark.parametrize(
+    ("hunt", "hunt_doc", "origin", "runs"),
+    [
+        ("feeds_wef", {"org_lists": {}}, _ORIGIN, True),
+        ("feeds_linux", {"org_lists": {}}, _ORIGIN, False),
+        ("feeds_wef", {"customers": ["acme"]}, _ORIGIN, False),
+        ("nightly", {"org_lists": {}}, _ORIGIN, False),
+        ("feeds_", {"org_lists": {}}, _ORIGIN | {"source": ""}, True),
+        ("nightly", {}, {"feed": "core"}, True),
+        ("nightly", {}, {"author": "A. Writer"}, True),
+        ("nightly", {}, None, True),
+    ],
+)
+def test_a_feeds_rule_runs_in_its_sources_own_hunt_alone(hunt, hunt_doc, origin, runs):
+    assert runs_feed_rule(hunt, hunt_doc, {"origin": origin}) is runs
+    assert is_feed_rule({"origin": origin}) is (origin is _ORIGIN)

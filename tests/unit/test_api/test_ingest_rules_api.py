@@ -13,6 +13,8 @@ the receiver's config itself and judges each change against the paths the
 receiver binds at startup, so ``reload: hot`` is that judgement, not a constant.
 """
 
+import itertools
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -23,6 +25,7 @@ from dfe_engine.governance import PolicyStore
 from dfe_engine.ingest.models import RuleOrder
 from dfe_engine.ingest.store import IngestStore, order_etag
 from dfe_engine.source.registry import SourceRegistry
+from tests.support.deploy_remote import write_meanwhile
 
 RECEIVER_OVERLAY = "dfe-receiver-main-values"
 LEGACY = "dfe-legacy-2x"
@@ -238,59 +241,63 @@ class TestReordering:
         assert wired.head_revision() == head
 
 
-class TestTheRefusedPushIsNotReappliedBlind:
-    """A conditional write against a head that moved is re-checked against what is there now."""
+class TestAWriteTheDeployRepoMovesUnder:
+    """Every check runs again at the newer head, so nothing is written on an older answer."""
 
-    def _store(self, tmp_path) -> tuple[GitCrud, IngestStore]:
-        gc = GitCrud(
-            GitopsRepo(local_path=str(tmp_path / "deploy"), push=False), default_registry()
+    UNRELATED = ("gov_settings", "unrelated")
+
+    def _reordered(self, wired) -> None:
+        theirs = RuleOrder().with_ids("_source", ["source.cisco-asa", "source.cisco-ios"])
+        IngestStore(wired).put_order(theirs, "other", base_revision=None)
+
+    @pytest.mark.parametrize(
+        ("other", "times", "status", "code"),
+        [
+            ("unrelated", 1, 200, None),
+            ("reorder", 1, 412, "etag_mismatch"),
+            ("source", 1, 409, "order_conflict"),
+            ("unrelated", 99, 503, "deploy_repo_busy"),
+        ],
+    )
+    def test_a_reorder(self, client, admin_headers, wired, monkeypatch, other, times, status, code):
+        _, etag = _listed(client, admin_headers)
+        count = itertools.count()
+        added = wired.get("sources", "cisco-asa") | {"source": "cisco-ftd"}
+        added["match"] = _dataset("cisco_ftd.log")
+        changes = {
+            "unrelated": lambda: wired.put(*self.UNRELATED, {"a": next(count)}, "other"),
+            "reorder": lambda: self._reordered(wired),
+            "source": lambda: wired.put("sources", "cisco-ftd", added, "other"),
+        }
+        write_meanwhile(monkeypatch, wired, "put", changes[other], times=times)
+        body = {"target": "_source", "blocks": ["source.cisco-ios", "source.cisco-asa"]}
+
+        resp = client.post(ORDER, json=body, headers={**admin_headers, "If-Match": etag})
+
+        assert (resp.status_code, resp.json().get("code")) == (status, code), resp.text
+        mine = RuleOrder().with_ids("_source", body["blocks"])
+        assert (IngestStore(wired).order() == mine) is (status == 200)
+
+    @pytest.mark.parametrize(
+        ("other", "status", "code"),
+        [("unrelated", 200, None), ("profile", 422, "invalid_binding")],
+    )
+    def test_a_binding(self, client, admin_headers, wired, monkeypatch, other, status, code):
+        got = client.get("/api/v1/ingest/compat", headers=admin_headers)
+        changes = {
+            "unrelated": lambda: wired.put(*self.UNRELATED, {"a": 1}, "other"),
+            "profile": lambda: wired.delete("compat_profiles", LEGACY, "other"),
+        }
+        write_meanwhile(monkeypatch, wired, "put", changes[other])
+
+        resp = client.put(
+            "/api/v1/ingest/compat",
+            json={"profiles": [{"profile": LEGACY}]},
+            headers={**admin_headers, "If-Match": got.headers["ETag"]},
         )
-        # A deploy repo with no commit has no head for a write to be conditional on.
-        gc.put("gov_settings", "seeded", {"a": 0}, "test", message="test: first commit")
-        return gc, IngestStore(gc)
 
-    def test_an_unrelated_commit_in_between_is_written_over_once_rechecked(self, tmp_path):
-        from dfe_engine.api.v1.ingest import _conditional_write
-
-        gc, store = self._store(tmp_path)
-        order, head = store.order_at_head()
-        gc.put("gov_settings", "unrelated", {"a": 1}, "test", message="test: another write")
-        desired = order.with_ids("_source", ["source.b", "source.a"])
-
-        _conditional_write(
-            lambda base: store.put_order(desired, "test", base_revision=base),
-            RuleOrder.model_validate,
-            order_etag,
-            order_etag(order),
-            head,
-            "rule order",
-        )
-
-        assert store.order() == desired
-
-    def test_a_reorder_in_between_is_412_and_kept(self, tmp_path):
-        from scalo.api import ProblemError
-
-        from dfe_engine.api.v1.ingest import _conditional_write
-
-        gc, store = self._store(tmp_path)
-        order, head = store.order_at_head()
-        theirs = order.with_ids("_source", ["source.a", "source.b"])
-        store.put_order(theirs, "other", base_revision=None)
-        mine = order.with_ids("_source", ["source.b", "source.a"])
-
-        with pytest.raises(ProblemError) as caught:
-            _conditional_write(
-                lambda base: store.put_order(mine, "test", base_revision=base),
-                RuleOrder.model_validate,
-                order_etag,
-                order_etag(order),
-                head,
-                "rule order",
-            )
-
-        assert caught.value.status == 412
-        assert store.order() == theirs
+        assert (resp.status_code, resp.json().get("code")) == (status, code), resp.text
+        assert bool(IngestStore(wired).compat().profiles) is (status == 200)
 
 
 class TestDeploymentBindings:

@@ -20,7 +20,7 @@ from scalo.logger import setup
 
 from dfe_engine.api.app import create_app
 from dfe_engine.api.e2e_docs import build_e2e_spec
-from dfe_engine.settings import SigmaSettings, load_settings
+from dfe_engine.settings import load_settings
 
 SPEC_DIR = Path(__file__).resolve().parents[1] / "openapi"
 SPEC_FILE = SPEC_DIR / "openapi.json"
@@ -69,10 +69,8 @@ def product_app() -> FastAPI:
     """The app the product spec describes, with every operation a deployment can switch on."""
     # Schema export only -- avoid production posture guard on dev JWT placeholder.
     os.environ["DFE_ENGINE_ENV"] = "dev"
-    # The spec describes every operation a deployment can switch on, sigma included.
-    settings = load_settings().model_copy(
-        update={"e2e_server": False, "sigma": SigmaSettings(enabled=True)}
-    )
+    # The spec describes every operation a deployment can switch on.
+    settings = load_settings().model_copy(update={"e2e_server": False})
     return create_app(settings=settings)
 
 

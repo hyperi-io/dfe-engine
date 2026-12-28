@@ -292,8 +292,14 @@ class DeployRepoStore:
         Raises:
             EditedMeanwhileError: The file no longer holds *expected*.
         """
-        if self.get(name) is None:
+        # Not parsed: a file that isn't YAML has to be deletable.
+        try:
+            validate_name(name)
+        except CommitPolicyError:
             return None
+        with self._crud.reading():
+            if not self._path(name).is_file():
+                return None
         message = self._message(name, "delete", actor)
 
         def _attempt() -> WriteOutcome:

@@ -695,14 +695,6 @@ class TestEnvOverrides:
         monkeypatch.setenv(name, "other.ch.com")
         assert load_settings().clickhouse.host == default
 
-    def test_sigma_is_off_by_default(self):
-        assert load_settings().sigma.enabled is False
-
-    @pytest.mark.parametrize(("value", "expected"), [("true", True), ("1", True), ("false", False)])
-    def test_sigma_enabled_override(self, monkeypatch, value, expected):
-        monkeypatch.setenv("DFE_ENGINE_SIGMA_ENABLED", value)
-        assert load_settings().sigma.enabled is expected
-
     @pytest.mark.parametrize(
         ("name", "value", "replacement"),
         [

@@ -1,0 +1,116 @@
+#  Project:      dfe-engine
+#  File:         tests/support/feed_types.py
+#  Purpose:      A feed type made up for the tests
+#  Language:     Python
+#
+#  License:      BUSL-1.1
+#  Copyright:    (c) 2026 HYPERI PTY LIMITED
+"""A feed type that nothing ships, so the feed code is tested with no Sigma in it.
+
+A file is a YAML mapping of ``items``. An item names the columns it ``reads`` and the value
+it ``wants``, and binds to any source holding those columns. Its ``sql`` is another wording
+of the same test.
+"""
+
+from collections.abc import Callable, Collection, Mapping, Sequence
+from datetime import date
+from typing import Any, override
+
+from dfe_engine.feeds.trial import Condition, DayCounts, TrialUnavailableError
+from dfe_engine.feeds.types import (
+    Binding,
+    Bound,
+    FeedType,
+    Item,
+    Rejected,
+    SourceView,
+    UnreadableFileError,
+    Waiting,
+    refuse_deep,
+)
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS, yaml_dump_string, yaml_load_string
+
+NAME = "made-up"
+
+
+class MadeUpType(FeedType):
+    """The made-up type."""
+
+    suffixes = (".yaml",)
+
+    @override
+    def parse(self, path: str, text: str) -> Sequence[Item]:
+        try:
+            doc = yaml_load_string(text)
+            entries = doc["items"]
+        except (*STORED_YAML_ERRORS, KeyError) as exc:
+            raise UnreadableFileError(f"not a made-up file: {exc}") from exc
+        refuse_deep(doc)
+        return [self.describe(yaml_dump_string(dict(entry))) for entry in entries]
+
+    @override
+    def describe(self, body: str) -> Item:
+        entry: dict[str, Any] = yaml_load_string(body)
+        return Item(
+            id=str(entry.get("id", "")),
+            body=body,
+            title=str(entry.get("title", "")),
+            level=str(entry.get("level", "")),
+            tags=tuple(entry.get("tags", ())),
+            author=str(entry.get("author", "")),
+            labels={k: str(v) for k, v in dict(entry.get("labels", {})).items()},
+            retired=bool(entry.get("retired", False)),
+        )
+
+    @override
+    def bind(self, body: str, source: SourceView) -> Binding:
+        entry: dict[str, Any] = yaml_load_string(body)
+        if reason := entry.get("reject"):
+            return Rejected(str(reason))
+        reads = [str(column) for column in entry.get("reads", ())]
+        if missing := sorted(set(reads) - source.columns):
+            return Waiting(f"{source.name} has no column {', '.join(missing)}")
+        wants = str(entry.get("wants", ""))
+        where = str(entry.get("sql") or " AND ".join(f"{column} = '{wants}'" for column in reads))
+        return Bound(
+            block={"form": NAME, "reads": reads, "wants": wants, "digest": where},
+            where_clause=where,
+            columns=frozenset(reads),
+            missing=tuple(entry.get("missing", ())),
+        )
+
+
+def runs_as(condition: Condition) -> str:
+    """What a rule wants, or its ``where_clause`` where someone edited that."""
+    block = condition.block
+    edited = block.get("digest", condition.where_clause) != condition.where_clause
+    return condition.where_clause if edited else block["wants"]
+
+
+def item_file(*items: dict[str, Any]) -> str:
+    """The text of one made-up file holding *items*."""
+    return yaml_dump_string({"items": [dict(item) for item in items]})
+
+
+class NoTrials:
+    """Stands where nothing can count, so only what needs no count is done."""
+
+    def ready(self, source: SourceView, tenants: Collection[str]) -> frozenset[str]:
+        """No tenant, so every org waits."""
+        return frozenset()
+
+    def count(
+        self,
+        rules: Mapping[str, Condition],
+        source: SourceView,
+        tenants: Sequence[str],
+        day: date,
+        *,
+        check: Callable[[], None],
+    ) -> DayCounts:
+        """Refuse.
+
+        Raises:
+            TrialUnavailableError: Always.
+        """
+        raise TrialUnavailableError("this engine has nothing to count matches with")

@@ -123,7 +123,10 @@ def test_a_rule_whose_block_isnt_as_written_runs_the_where_it_shows(files, edit,
         ({"origin": {"tags": ["x" * 257]}}, "its tag is 257 bytes"),
         ({"origin": {"author": "{unseen}"}}, "holds {unseen}"),
         ({"bound_condition": None, "where_clause": "f(("}, "refused: "),
-        ({"origin": {"feed": "sigmahq"}}, "runs in the hunt generated for its source"),
+        (
+            {"origin": {"feed": "sigmahq", "item": "one", "source": "other"}},
+            "runs in the hunt generated for its source",
+        ),
         (None, "unreadable"),
     ],
 )

@@ -169,6 +169,11 @@ class Bench:
         return portal.call(converge_main, self.app)
 
 
+def damage(bench: Bench, path: str, text: str = "a: [") -> None:
+    """Commit *text* over a file of the deploy repo, as a hand edit does."""
+    bench.crud.repo.publish({path: text}, "hand edit")
+
+
 def edit(path: Path, **changes: Any) -> None:
     """Change top-level keys of a YAML file."""
     yaml_dump({**yaml_load(path), **changes}, path)

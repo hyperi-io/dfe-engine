@@ -18,7 +18,7 @@ from scalo.api import EXTENSION, assert_conformant, check_conformance
 
 from dfe_engine.api.app import create_app
 from dfe_engine.api.conventions import HIERARCHY, protocol_paths
-from dfe_engine.settings import SigmaSettings, load_settings, reset_settings
+from dfe_engine.settings import load_settings, reset_settings
 
 ALLOW_FILE = Path(__file__).resolve().parents[2] / "fixtures" / "api_conformance_allow.txt"
 
@@ -33,9 +33,7 @@ def _clean_settings():
 @pytest.fixture
 def spec_app(monkeypatch) -> FastAPI:
     monkeypatch.setenv("DFE_ENGINE_ENV", "dev")
-    settings = load_settings().model_copy(
-        update={"e2e_server": False, "sigma": SigmaSettings(enabled=True)}
-    )
+    settings = load_settings().model_copy(update={"e2e_server": False})
     return create_app(settings=settings)
 
 

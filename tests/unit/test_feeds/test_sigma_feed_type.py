@@ -1,0 +1,294 @@
+#  Project:      dfe-engine
+#  File:         tests/unit/test_feeds/test_sigma_feed_type.py
+#  Purpose:      The sigma feed type reads rule files and binds a rule to a source
+#  Language:     Python
+#
+#  License:      BUSL-1.1
+#  Copyright:    (c) 2026 HYPERI PTY LIMITED
+"""Sigma rules as feed items, over the shipped field maps."""
+
+import pytest
+
+from dfe_engine.feeds.types import Bound, Rejected, SourceView, UnreadableFileError, Waiting
+from dfe_engine.fieldmap.registry import FieldMapRegistry
+from dfe_engine.sigma.feed_type import SigmaFeedType
+from dfe_engine.source.models import SourceWriteRequest, source_from_write
+
+_RULE = """title: A hit
+id: 0a1b2c3d-0000-4000-8000-000000000001
+status: {status}
+level: {level}
+logsource:
+    product: windows
+detection:
+    selection:
+        EventKind: hit
+    condition: selection
+"""
+
+
+def _rule(status: str = "test", level: str = "high") -> str:
+    return _RULE.format(status=status, level=level)
+
+
+@pytest.fixture(scope="module")
+def sigma() -> SigmaFeedType:
+    maps = FieldMapRegistry(field_maps_directory="")
+    return SigmaFeedType(field_maps=lambda: maps, default_standard=lambda: "ecs")
+
+
+def _view(taxonomy: str | None, columns: str = "_json _org_id") -> SourceView:
+    write = SourceWriteRequest.model_validate(
+        {
+            "display_name": "Events",
+            "match": {"field": "tags.collector.type", "value": "events"},
+            "header": {"type": "timeseries", "version": "1.0.0"},
+            "views": [{"standard": "sigma", "taxonomy": taxonomy}] if taxonomy else [],
+        }
+    )
+    types = {name: "JSON" if name == "_json" else "String" for name in columns.split()}
+    definition = source_from_write(write, source_name="events").to_yaml_dict()
+    return SourceView("events", "db", "events", frozenset(types), definition, types)
+
+
+@pytest.mark.parametrize(
+    ("text", "ids"),
+    [
+        pytest.param(_rule(), ["0a1b2c3d-0000-4000-8000-000000000001"], id="one"),
+        pytest.param(
+            f"{_rule()}---\n{_rule().replace('000000000001', '000000000002')}",
+            [
+                "0a1b2c3d-0000-4000-8000-000000000001",
+                "0a1b2c3d-0000-4000-8000-000000000002",
+            ],
+            id="two_documents",
+        ),
+        pytest.param(
+            "action: global\nlogsource:\n    product: windows\n---\n"
+            "title: a\nid: 0a1b2c3d-0000-4000-8000-000000000003\n"
+            "detection:\n    s:\n        a: b\n    condition: s\n",
+            ["0a1b2c3d-0000-4000-8000-000000000003"],
+            id="a_collection",
+        ),
+        pytest.param(
+            _rule().replace(
+                "0a1b2c3d-0000-4000-8000-000000000001", "0A1B2C3D000040008000000000000001"
+            ),
+            ["0a1b2c3d-0000-4000-8000-000000000001"],
+            id="an_id_spelled_another_way",
+        ),
+        pytest.param("id: my-workflow\ndetection: {}\n", ["my-workflow"], id="an_id_of_its_own"),
+        pytest.param("on: push\njobs: {}\n", [], id="not_a_rule"),
+        pytest.param("title: Bug report\nabout: Say what broke\n", [], id="a_title_alone"),
+        pytest.param("id: my-workflow\non: push\n", [], id="an_id_alone"),
+        pytest.param("- a\n- b\n", [], id="a_list"),
+        pytest.param(
+            "title: a\ndetection:\n    s:\n        a: b\n    condition: s\n",
+            [""],
+            id="no_id_is_reported_by_the_catalogue",
+        ),
+    ],
+)
+def test_a_file_gives_its_rules(sigma, text: str, ids: list[str]):
+    assert [item.id for item in sigma.parse("a.yml", text)] == ids
+
+
+def _aliases(levels: int) -> str:
+    """Lists of ten, each naming the one before it ten times."""
+    rows = ["l0: &l0 [1,1,1,1,1,1,1,1,1,1]"]
+    rows += [f"l{at}: &l{at} [{','.join([f'*l{at - 1}'] * 10)}]" for at in range(1, levels)]
+    return "\n".join(rows) + "\n"
+
+
+_ALIASES = _aliases(7)
+# Each document is under the bound, and the file as a whole is over it.
+_FEWER_ALIASES = _aliases(5)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("a: [", id="not_yaml"),
+        pytest.param("a: 1\na: 2", id="repeated_key"),
+        pytest.param("a: " + "[" * 100 + "]" * 100, id="too_deep"),
+        pytest.param(_ALIASES, id="aliases_that_expand_to_millions"),
+        pytest.param("---\n".join([_FEWER_ALIASES] * 4), id="aliases_across_documents"),
+        pytest.param("a: {<<: {b: 1, b: 2}}", id="repeated_key_in_a_merge"),
+        pytest.param("a: {<<: [{b: 1}, {c: 1, c: 2}]}", id="repeated_key_in_a_merged_list"),
+        pytest.param("a: !!map [x]", id="a_list_tagged_as_a_mapping"),
+        pytest.param("title: a cut file\nlogsource:\n    product: windows\n", id="cut_short"),
+        pytest.param(f"{_rule()}---\ntitle: the next\nid: two\n", id="one_of_two_cut_short"),
+        pytest.param(
+            "action: global\nlevel: low\n---\ntitle: a\nlogsource:\n    product: windows\n",
+            id="a_collection_cut_short",
+        ),
+        pytest.param(
+            f"action: global\nauthor: B\n---\n{_rule().replace('level: high', 'level: nope')}",
+            id="a_collection_pysigma_faults",
+        ),
+        pytest.param("action: global\n---\nnot a mapping\n", id="a_collection_of_text"),
+        pytest.param(
+            "title: a\nlogsource:\n    product: windows\nfilter:\n    rules: [a]\n",
+            id="a_filter",
+        ),
+        pytest.param(
+            f"a: &a {'x' * 100_000}\nb: [{','.join(['*a'] * 50)}]", id="one_long_text_repeated"
+        ),
+        pytest.param(
+            f"a: &a {{{'k' * 1000}: 1}}\nb: [{','.join(['*a'] * 5000)}]", id="one_long_key_repeated"
+        ),
+    ],
+)
+def test_a_file_that_cannot_be_read_says_so(sigma, text: str):
+    with pytest.raises(UnreadableFileError):
+        sigma.parse("a.yml", text)
+
+
+def test_a_collection_s_rules_keep_what_their_author_wrote(sigma):
+    head = "title: a\nid: 0a1b2c3d-0000-4000-8000-00000000000{n}\n"
+    detection = "detection:\n    s:\n        a: b\n    condition: s\n"
+    text = (
+        'action: global\nauthor: "A\\nteam"\nlogsource:\n    product: windows\n---\n'
+        f"{head.format(n=1)}tags: ['attack.{{x}}']\n{detection}---\n"
+        "action: repeat\nid: 0a1b2c3d-0000-4000-8000-000000000002\nauthor: B\n---\n"
+        f"action: reset\n---\n{head.format(n=3)}logsource:\n    product: linux\n{detection}"
+    )
+
+    items = sigma.parse("a.yml", text)
+
+    assert [(item.author, item.labels["product"]) for item in items] == [
+        ("A\nteam", "windows"),
+        ("B", "windows"),
+        ("", "linux"),
+    ]
+    assert items[0].tags == ("attack.{x}",)
+    assert [sigma.describe(item.body) for item in items] == items
+
+
+def test_a_rule_may_override_a_key_it_merges_in(sigma):
+    merged = "x: &x {product: linux}\nz: &z {<<: *x, product: windows}\n"
+    text = _rule().replace("logsource:\n    product: windows\n", "logsource: *z\n")
+
+    [item] = sigma.parse("a.yml", merged + text)
+
+    assert item.labels["product"] == "windows"
+
+
+@pytest.mark.parametrize(
+    ("status", "level", "severity", "retired"),
+    [
+        pytest.param("stable", "informational", "low", False, id="informational"),
+        pytest.param("deprecated", "Critical", "critical", True, id="deprecated"),
+        pytest.param("unsupported", "odd", "", True, id="unsupported"),
+    ],
+)
+def test_a_rule_s_labels_and_severity(sigma, status: str, level: str, severity: str, retired: bool):
+    [item] = sigma.parse("a.yml", _rule(status, level))
+
+    assert (item.level, item.retired) == (severity, retired)
+    assert item.labels == {"product": "windows", "level": level.lower(), "status": status}
+    assert item.body == _rule(status, level)
+    assert sigma.describe(item.body) == item
+
+
+def test_a_rule_binds_to_a_source_of_its_log_source(sigma):
+    bound = sigma.bind(_rule(), _view("windows"))
+
+    assert isinstance(bound, Bound), bound
+    assert bound.columns == {"_json"}
+    assert bound.block["form"] == 1
+    assert "EventKind" in bound.where_clause
+
+
+@pytest.mark.parametrize(
+    ("kind", "value", "columns", "reads"),
+    [
+        pytest.param("EventKind", "a `legacy` value", "_json legacy", {"_json"}, id="in_a_value"),
+        pytest.param(
+            "EventKind",
+            "hit",
+            "_json winlog_event_data_EventKind",
+            {"winlog_event_data_EventKind"},
+            id="its_own_column",
+        ),
+        pytest.param("winlog.event_data.EventKind", "hit", "_json winlog", {"_json"}, id="a_path"),
+    ],
+)
+def test_a_rule_reads_the_columns_its_fields_are_in(
+    sigma, kind: str, value: str, columns: str, reads: set[str]
+):
+    rule = _rule().replace("EventKind: hit", f"{kind}: '{value}'")
+
+    bound = sigma.bind(rule, _view("windows", columns))
+
+    assert isinstance(bound, Bound), bound
+    assert bound.columns == reads
+
+
+def test_a_rule_bound_without_a_field_names_it(sigma):
+    rule = _rule().replace(
+        "    condition: selection\n",
+        "    other:\n        Absent: x\n    condition: selection or other\n",
+    )
+
+    bound = sigma.bind(rule, _view("windows", "winlog_event_data_EventKind"))
+
+    assert isinstance(bound, Bound), bound
+    assert bound.missing == ("winlog.event_data.Absent",)
+    assert sigma.bind(_rule(), _view("windows")).missing == ()
+
+
+@pytest.mark.parametrize(
+    ("body", "view", "outcome", "says"),
+    [
+        pytest.param("a: [", _view("windows"), Rejected, "parse", id="not_yaml"),
+        pytest.param("- a", _view("windows"), Rejected, "isn't a Sigma", id="a_list"),
+        pytest.param(
+            "title: a\nlogsource:\n    product: windows\n",
+            _view("windows"),
+            Rejected,
+            "parse",
+            id="no_detection",
+        ),
+        pytest.param(
+            f"correlation:\n    type: event_count\n{_rule()}",
+            _view("windows"),
+            Rejected,
+            "correlations aren't supported",
+            id="a_correlation_with_a_detection",
+        ),
+        pytest.param(_rule(), _view(None), Waiting, "sigma view", id="no_sigma_view"),
+        pytest.param(_rule(), _view("linux"), Waiting, "sigma view", id="other_product"),
+        pytest.param(_rule(), _view("windows", "_org_id"), Waiting, "EventKind", id="no_field"),
+        pytest.param(
+            _rule().replace(
+                "product: windows\n", "product: windows\n    definition: Audit  Policy\n"
+            ),
+            _view("windows", "_org_id"),
+            Waiting,
+            "the rule says it needs: Audit Policy",
+            id="no_field_names_the_requirement",
+        ),
+        pytest.param(
+            f"author: {'a' * 4097}\n{_rule()}",
+            _view("windows"),
+            Rejected,
+            "its author is 4097 bytes",
+            id="author_too_long",
+        ),
+        pytest.param(
+            f"tags: [attack.t1, 'attack.{{window}}']\n{_rule()}",
+            _view("windows"),
+            Rejected,
+            "its tag holds {window}",
+            id="tag_holds_a_token",
+        ),
+    ],
+)
+def test_a_rule_a_source_cannot_run_says_why(
+    sigma, body: str, view: SourceView, outcome: type, says: str
+):
+    binding = sigma.bind(body, view)
+
+    assert isinstance(binding, outcome), binding
+    assert says in binding.reason

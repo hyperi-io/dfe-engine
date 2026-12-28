@@ -37,6 +37,7 @@ from dfe_engine.api.v1 import (
     auth,
     backing_services,
     derived_schemas,
+    feeds,
     fieldmaps,
     gitops,
     governance,
@@ -48,9 +49,9 @@ from dfe_engine.api.v1 import (
     orgs,
     packs,
     repository,
+    rule_groups,
     rules,
     schemas,
-    sigma,
     sources,
 )
 from dfe_engine.api.write_turn import WRITE_TURN
@@ -485,7 +486,8 @@ _THREADED_ROUTERS = [
     schemas.router,
     derived_schemas.router,
     fieldmaps.router,
-    sigma.router,
+    feeds.router,
+    rule_groups.router,
     orgs.router,
     packs.router,
 ]

@@ -69,6 +69,12 @@ deployment_scopes = {
     "deployment_admin_links_read": "deployment:admin_links:read",
 }
 
+# Where rules come from is an admin's to set.
+feeds_scopes = {
+    "feeds_read": "feeds:read",
+    "feeds_write": "feeds:write",
+}
+
 fieldmap_scopes = {
     "fieldmap_read": "fieldmap:read",
     "fieldmap_write": "fieldmap:write",
@@ -137,6 +143,11 @@ synthetic_data_scopes = {
     "synthetic_data_run": "synthetic-data:run",
 }
 
+rule_groups_scopes = {
+    "rule_groups_read": "rule_groups:read",
+    "rule_groups_write": "rule_groups:write",
+}
+
 rules_scopes = {
     "rule_read": "rule:read",
     "rule_write": "rule:write",
@@ -160,12 +171,6 @@ services_scopes = {
     "service_write": "service:write",
     "service_delete": "service:delete",
     "service_validate": "service:validate",
-}
-
-sigma_scopes = {
-    "sigma_read": "sigma:read",
-    "sigma_write": "sigma:write",
-    "sigma_admin": "sigma:admin",
 }
 
 source_scopes = {

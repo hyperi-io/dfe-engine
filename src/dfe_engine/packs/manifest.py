@@ -43,11 +43,13 @@ MAX_PACK_BYTES = 8 * MAX_FILE_BYTES
 MAX_DEPTH = 64
 
 # Each content directory, and the key in its files that repeats the object's id.
-# A console file has no such key, so its id is the file's name.
+# A console, feed or rule group file has no such key, so its id is the file's name.
 CONTENT_DIRECTORIES: Mapping[str, str | None] = {
     "sources": "source",
     "rules": "name",
     "hunts": "name",
+    "feeds": None,
+    "rule_groups": None,
     "console/dashboards": None,
     "console/searches": None,
 }
@@ -198,7 +200,6 @@ class PackManifest(_Strict):
         default_factory=dict,
         description="The datasets each source takes. A * at the end stands for any ending",
     )
-    feeds: tuple[dict[str, Any], ...] = ()
 
     @model_validator(mode="after")
     def _credentials_are_secret(self) -> Self:

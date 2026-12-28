@@ -28,7 +28,7 @@ from dfe_engine.schema.schema_ddl import DDLConfig, DDLGenerator
 from dfe_engine.schema.schema_loader import SchemaLoader, resolve_registry_path
 from dfe_engine.services.schema import elastic_schema_service
 from dfe_engine.services.schema.elastic_schema_service import _map_es_type
-from dfe_engine.sigma.propagation import convert_detection_to_where
+from dfe_engine.sigma.convert import convert_detection_to_where
 from dfe_engine.sigma.rule_fields import RuleFields
 from dfe_engine.source.models import SchemaColumn
 from dfe_engine.source.type_registry import RETIRED_USE_CASES, TypeRegistry

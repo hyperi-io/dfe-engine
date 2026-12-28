@@ -762,7 +762,9 @@ class TestARepeatedCreateFromSearchUnderReview:
         monkeypatch.setattr(
             repo_module,
             "_branch_changes",
-            lambda repo, ref, *rest: read.append(ref.split(b"/")[4]) or compare(repo, ref, *rest),
+            lambda repo, ref, *rest, **named: (
+                read.append(ref.split(b"/")[4]) or compare(repo, ref, *rest, **named)
+            ),
         )
 
         assert self._create(client, admin_headers, _search(2)).json()["id"] == "slow-search"

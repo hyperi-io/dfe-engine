@@ -1,1 +1,1 @@
-"""Sigma rule import, conversion to ClickHouse SQL and propagation to hunts."""
+"""Sigma rules as a feed type, and their conversion to ClickHouse SQL."""

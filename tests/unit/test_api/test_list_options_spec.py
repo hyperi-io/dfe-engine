@@ -10,7 +10,7 @@ from scalo.api import EXTENSION
 
 from dfe_engine.api.app import create_app
 from dfe_engine.hunts.rule_model import SEVERITIES
-from dfe_engine.settings import SigmaSettings, load_settings, reset_settings
+from dfe_engine.settings import load_settings, reset_settings
 
 # operationId -> (path, the fields its search term matches). Every list_query route.
 SEARCHABLE_LISTS = {
@@ -50,9 +50,7 @@ def spec() -> dict:
     mp = pytest.MonkeyPatch()
     mp.setenv("DFE_ENGINE_ENV", "dev")
     try:
-        settings = load_settings().model_copy(
-            update={"e2e_server": False, "sigma": SigmaSettings(enabled=True)}
-        )
+        settings = load_settings().model_copy(update={"e2e_server": False})
         app: FastAPI = create_app(settings=settings)
         return app.openapi()
     finally:

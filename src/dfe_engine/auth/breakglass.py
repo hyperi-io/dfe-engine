@@ -128,33 +128,6 @@ def is_enabled(crud: GitCrud | None) -> bool:
         return True
 
 
-def set_enabled(crud: GitCrud, enabled: bool, actor: str) -> None:
-    """Commit the enabled flag through the governed path (audited).
-
-    Conditional on the head it read (:meth:`~dfe_engine.gitcrud.engine.GitCrud.retry_on_conflict`),
-    so it never writes an older auth.yaml over a peer's commit to it.
-    """
-    message = build_message(
-        CommitContext(
-            ctype="rbac",
-            scope=NAME,
-            summary=f"break-glass {'enabled' if enabled else 'disabled'}",
-            actor=actor,
-        )
-    )
-    crud.retry_on_conflict(
-        lambda: crud.set_key(
-            CLASS,
-            NAME,
-            KEY_ENABLED,
-            enabled,
-            actor,
-            message=message,
-            base_revision=crud.head_revision(),
-        )
-    )
-
-
 def mint_hash(crud: GitCrud, password: str, actor: str = "dfe-engine") -> str:
     """Commit a hash of *password* as the break-glass hash, unless one is already there.
 

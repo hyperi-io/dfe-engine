@@ -34,6 +34,7 @@ from dfe_engine.settings import (
     ServicesSettings,
     SourceSettings,
 )
+from tests.support.breakglass_switch import set_enabled as switch_breakglass
 from tests.support.orgs import name_your_org
 from tests.support.reauth import create_app_without_reauth
 
@@ -487,7 +488,7 @@ def test_disabled_break_glass_login_is_403_with_a_reason(tmp_path):
     app = create_app_without_reauth(settings=settings)
     try:
         with TestClient(app, raise_server_exceptions=False) as client:
-            breakglass.set_enabled(_deploy_repo_crud(tmp_path), False, "tester")
+            switch_breakglass(_deploy_repo_crud(tmp_path), False, "tester")
 
             resp = client.post(
                 "/api/v1/auth/login",

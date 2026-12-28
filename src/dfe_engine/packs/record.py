@@ -195,8 +195,8 @@ def shared_objects(records: Mapping[str, InstallRecord]) -> list[str]:
     holders: dict[Ref, list[str]] = {}
     for name, record in sorted(records.items()):
         for kind, object_id in record.hashes:
-            # A dashboard is each pack's own copy, and an app's overlay is meant to be shared.
-            if CONTENT_DIRECTORIES.get(kind) is not None:
+            # Console content is each pack's own copy, and an app's overlay is meant to be shared.
+            if kind in CONTENT_DIRECTORIES and not kind.startswith("console/"):
                 holders.setdefault((kind, object_id.casefold()), []).append(name)
     return [
         f"{kind}/{name} is in the packs {' and '.join(names)}: remove all but one of them"
