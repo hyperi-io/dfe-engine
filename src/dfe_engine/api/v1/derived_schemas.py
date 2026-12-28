@@ -36,6 +36,7 @@ from dfe_engine.schema.derived import (
     DerivedSchema,
     DerivedSchemaError,
     DerivedSchemaVersion,
+    IncompatibleCardinalityError,
     IncompatibleIndexError,
     MalformedIndexError,
     UnknownIndexUseCaseError,
@@ -197,6 +198,8 @@ def _checked(
             raise _validation_error(str(exc), code="unknown_column") from exc
         except UnknownIndexUseCaseError as exc:
             raise _validation_error(str(exc), code="unknown_index_use_case") from exc
+        except IncompatibleCardinalityError as exc:
+            raise _validation_error(str(exc), code="incompatible_cardinality") from exc
         except IncompatibleIndexError as exc:
             raise _validation_error(str(exc), code="incompatible_index") from exc
         except MalformedIndexError as exc:

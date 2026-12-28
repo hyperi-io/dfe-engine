@@ -34,6 +34,8 @@ DEFAULT_CARDINALITY = "unknown"
 LOW_CARDINALITY = "low"
 # The retired spelling: a column declaring it means `cardinality: low`.
 LOWCARDINALITY_ATTRIBUTE = "lowcardinality"
+_LOW_CARDINALITY_PRIMITIVES = ("string", "text", "uuid")
+_LOW_CARDINALITY_CH_TYPE = re.compile(r"(Nullable\()?(String|UUID|FixedString\(\d+\))\)?")
 # The longest text a column field may hold. The SQL checks take time in line with it.
 MAX_COLUMN_TEXT_LENGTH = 10_000
 
@@ -49,6 +51,16 @@ def fold_cardinality(cardinality: str | None, attributes: Iterable[str] | None) 
     return (
         LOW_CARDINALITY if LOWCARDINALITY_ATTRIBUTE in (attributes or []) else DEFAULT_CARDINALITY
     )
+
+
+def takes_low_cardinality(primitive: str, ch_override: str | None) -> bool:
+    """Whether a default ClickHouse creates the column as LowCardinality.
+
+    It refuses one over a number or a date as suspicious.
+    """
+    if ch_override:
+        return _LOW_CARDINALITY_CH_TYPE.fullmatch(ch_override.strip()) is not None
+    return primitive in _LOW_CARDINALITY_PRIMITIVES
 
 
 @dataclass(frozen=True)

@@ -8,7 +8,7 @@
 """A derived schema is a SELECTION of columns from a meta schema.
 
 It is not an override layer and not an append layer: the result is the
-``select`` list, in its order, and ``index`` is the only key an entry may add.
+``select`` list, in its order, and an entry may add ``index`` and ``cardinality`` alone.
 A column promoted out of ``_json`` joins the table after the selection, because
 the promotion postdates it.
 ``type``, ``expr``, ``comment`` and ``attribute`` all resolve from the base
@@ -31,6 +31,7 @@ Document::
           - name: timestamp
           - name: user_name
             index: exact_match
+            cardinality: low
 
 ``base`` is extensionless: it is a meta-schema registry path, the same string
 the schemas list hands back.
@@ -42,7 +43,13 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from dfe_engine.source.type_registry import TypeRegistry, TypeRegistryError
+from dfe_engine.source.type_registry import (
+    LOW_CARDINALITY,
+    Cardinality,
+    TypeRegistry,
+    TypeRegistryError,
+    takes_low_cardinality,
+)
 
 DERIVED_PREFIX = "derived"
 """Top-level registry segment every derived schema is filed under."""
@@ -104,8 +111,20 @@ class MalformedIndexError(DerivedSchemaError):
         super().__init__(f"column {column!r}: {detail}")
 
 
+class IncompatibleCardinalityError(DerivedSchemaError):
+    """A column ClickHouse won't create as LowCardinality is declared low."""
+
+    def __init__(self, *, column: str, primitive: str) -> None:
+        self.column = column
+        self.primitive = primitive
+        super().__init__(
+            f"column {column!r}: cardinality 'low' is not valid for {primitive!r}. "
+            "Only a string or a UUID takes it"
+        )
+
+
 class DerivedSelectEntry(BaseModel):
-    """One selected column, optionally re-answering the question it is asked."""
+    """One selected column, with the index and cardinality this source gives it."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -118,8 +137,16 @@ class DerivedSelectEntry(BaseModel):
             "the base column's use case."
         ),
     )
+    cardinality: Cardinality | None = Field(
+        default=None,
+        description=(
+            "How many distinct values this source puts in the column: low, high or "
+            "unknown. A shared base can't know. Omitting the key keeps the base column's. "
+            "A table that exists keeps the type it was created with"
+        ),
+    )
 
-    @field_validator("index", mode="before")
+    @field_validator("index", "cardinality", mode="before")
     @classmethod
     def _empty_str_to_none(cls, value: Any) -> Any:
         return None if value == "" else value
@@ -240,12 +267,14 @@ def validate_against_base(
 ) -> None:
     """Refuse a selection the base cannot satisfy, loudly and one reason at a time.
 
-    Three failures, in the order a caller can act on them: a name the base does
-    not define, an index the registry does not know, and an index the column's
-    primitive cannot take.
+    Four failures, in the order a caller can act on them: a name the base does
+    not define, a low cardinality on a column ClickHouse can't store that way, an
+    index the registry does not know, and an index the column's primitive cannot
+    take.
 
     Raises:
-        UnknownSelectionError, UnknownIndexUseCaseError, IncompatibleIndexError.
+        UnknownSelectionError, IncompatibleCardinalityError, UnknownIndexUseCaseError,
+        IncompatibleIndexError.
     """
     by_name = {column.name: column for column in base_columns}
 
@@ -254,6 +283,12 @@ def validate_against_base(
         if base_column is None:
             raise UnknownSelectionError(
                 column=entry.name, base=schema.base, base_version=schema.base_version
+            )
+        if entry.cardinality == LOW_CARDINALITY and not takes_low_cardinality(
+            base_column.type, base_column.ch_override
+        ):
+            raise IncompatibleCardinalityError(
+                column=entry.name, primitive=base_column.ch_override or base_column.type
             )
         if entry.index is None or entry.index == NO_INDEX:
             continue
