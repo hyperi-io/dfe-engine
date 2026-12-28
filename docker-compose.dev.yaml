@@ -16,7 +16,7 @@ services:
 
   # For `make e2e-server`. single-node.xml adds the Keeper the replicated tables need.
   clickhouse:
-    image: clickhouse/clickhouse-server:26.8.66.20@sha256:c787699094569e879f7cb8e51145b75096785f7782eaca24aa88ddba19cb1fda
+    image: clickhouse/clickhouse-server:26.8.71.3@sha256:1f944e04fe3c061eeec1c271a19a67bdfa814c0bc49ed1918d310abee3ca04dd
     environment:
       CLICKHOUSE_PASSWORD: ${DFE_ENGINE_CLICKHOUSE_PASSWORD:-dfe-local-dev}
       # The engine creates roles, quotas and row policies for each org.
