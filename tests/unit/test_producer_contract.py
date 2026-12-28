@@ -184,7 +184,11 @@ def test_a_token_github_turns_away_is_dropped_for_one_more_read(
 
 @pytest.mark.parametrize(
     ("raw_status", "asks_api"),
-    [pytest.param(503, True, id="raw-is-down"), pytest.param(404, False, id="no-such-file")],
+    [
+        pytest.param(503, True, id="raw-is-down"),
+        pytest.param(429, True, id="raw-limits-us"),
+        pytest.param(404, False, id="no-such-file"),
+    ],
 )
 def test_the_api_serves_a_file_while_the_raw_server_is_down(
     monkeypatch, local_server, raw_status, asks_api

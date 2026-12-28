@@ -331,10 +331,41 @@ class TestProductionTeamWritesReportReview:
         if held:
             assert main == [["oncall", "kept"], ["oncall"]]
             assert deploy_repo.head_revision() == before
+            files = deploy_repo.repo.review_branch_files("config/hunts")
+            assert len({file.branch for file in files}) == 1
+            assert {
+                file.name: yaml_utils.yaml_load_string(file.content)["alerts"]["destinations"]
+                for file in files
+            } == {"first.yaml": ["kept"], "second.yaml": []}
             return
         assert main == [["kept"], []]
         with porcelain.open_repo_closing(str(deploy_repo.repo_path)) as repo:
             assert repo.get_parents(repo.head()) == [before.encode()]
+
+    def test_a_destination_delete_keeps_a_hunt_edit_that_lands_while_it_reads(
+        self, client, admin_headers, deploy_repo, monkeypatch
+    ):
+        destinations = AlertDestinationRegistry()
+        _registries["alert_destinations"] = destinations
+        destinations.add(AlertDestination(name="oncall", url="slack://token"))
+        named = {**_HUNT, "alerts": {"destinations": ["oncall"]}}
+        deploy_repo.put("hunts", "edited", named, "seed")
+        _rebind(deploy_repo, environment="dev", mode="team", forge=_RecordingForge())
+        read, edits = HuntConfigRegistry._without_destination, [{**named, "cron": "7 * * * *"}]
+
+        def beaten(self, name):
+            found = read(self, name)
+            if edits:
+                deploy_repo.put("hunts", "edited", edits.pop(), "another replica")
+            return found
+
+        monkeypatch.setattr(HuntConfigRegistry, "_without_destination", beaten)
+
+        resp = client.delete("/api/v1/alerts/destinations/oncall", headers=admin_headers)
+
+        assert resp.status_code == 204, resp.text
+        stored = deploy_repo.get("hunts", "edited")
+        assert (stored["cron"], stored["alerts"]["destinations"]) == ("7 * * * *", [])
 
     @pytest.mark.parametrize("held", [True, False], ids=["held-for-review", "direct"])
     def test_a_destination_is_linked_to_one_hunt_and_the_list_says_what_waits(

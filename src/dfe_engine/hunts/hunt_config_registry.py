@@ -330,6 +330,7 @@ class HuntConfigRegistry:
         created_by: str,
         scope: str,
         summary: str,
+        base_revision: str | None = None,
     ) -> WriteOutcome | None:
         """Persist several hunt configs as one change, and return the git routing outcome.
 
@@ -341,11 +342,20 @@ class HuntConfigRegistry:
             created_by: Who made the change.
             scope: What the commit subject names the change by.
             summary: The commit subject's summary.
+            base_revision: The deploy repo revision they were read at. None writes over
+                any change since.
+
+        Raises:
+            ConcurrencyConflictError: The deploy repo moved off *base_revision*.
         """
         payloads = {name: strip_identity_fields_from_yaml(c) for name, c in configs.items()}
         if self._deploy is not None:
             outcome = self._deploy.put_many(
-                payloads, actor=created_by, scope=scope, summary=summary
+                payloads,
+                actor=created_by,
+                scope=scope,
+                summary=summary,
+                base_revision=base_revision,
             )
             logger.info(f"Saved hunt configs {sorted(payloads)} -> deploy repo config/hunts")
             self._changed(outcome)
@@ -354,6 +364,32 @@ class HuntConfigRegistry:
             self._put_raw(name, payload, created_by=created_by)
         self._changed(None)
         return None
+
+    def _rewrite(
+        self,
+        read: Callable[[], dict[str, dict[str, Any]]],
+        *,
+        created_by: str,
+        scope: str,
+        summary: str,
+    ) -> tuple[list[str], WriteOutcome | None]:
+        """Save what *read* finds to change, reading again when the deploy repo moves first.
+
+        Returns:
+            The hunts rewritten, sorted, and where the change landed: None when no
+            hunt changed or off gitops.
+        """
+
+        def attempt(base: str | None) -> tuple[list[str], WriteOutcome | None]:
+            changed = read()
+            if not changed:
+                return [], None
+            outcome = self.save_many(
+                changed, created_by=created_by, scope=scope, summary=summary, base_revision=base
+            )
+            return sorted(changed), outcome
+
+        return attempt(None) if self._deploy is None else self._deploy.on_read_head(attempt)
 
     def store_org_tenant_ids(
         self, org: str, tenant_ids: list[str] | None, *, created_by: str
@@ -370,20 +406,21 @@ class HuntConfigRegistry:
             The hunts rewritten, sorted, and where the change landed: None when no
             hunt changed or off gitops.
         """
-        changed: dict[str, dict[str, Any]] = {}
-        for name in self._names():
-            stored = self._get_raw(name)
-            if stored is None:
-                continue
-            updated = with_org_tenant_ids(dict(stored), org, tenant_ids)
-            if updated is not None:
-                changed[name] = updated
-        if not changed:
-            return [], None
-        outcome = self.save_many(
-            changed, created_by=created_by, scope=f"org-{org}", summary="store tenant ids"
+
+        def read() -> dict[str, dict[str, Any]]:
+            changed: dict[str, dict[str, Any]] = {}
+            for name in self._names():
+                stored = self._get_raw(name)
+                if stored is None:
+                    continue
+                updated = with_org_tenant_ids(dict(stored), org, tenant_ids)
+                if updated is not None:
+                    changed[name] = updated
+            return changed
+
+        return self._rewrite(
+            read, created_by=created_by, scope=f"org-{org}", summary="store tenant ids"
         )
-        return sorted(changed), outcome
 
     def tenant_id_holders(
         self,
@@ -485,15 +522,20 @@ class HuntConfigRegistry:
             for entry in rule_entries(hunt.doc.get("rules"))
         }
 
-    def _destinations_by_hunt(self) -> Iterator[tuple[str, dict[str, Any], set[str]]]:
+    def _destinations_by_hunt(
+        self, unread: list[str] | None = None
+    ) -> Iterator[tuple[str, dict[str, Any], set[str]]]:
         """Each hunt's name, its config and the alert destinations it names.
 
-        A hunt file that does not load is logged and left out.
+        A hunt file that does not load is logged and left out, its name added to *unread*.
         """
         for hunt_name in self._names():
             try:
                 config = self._get_raw(hunt_name)
                 if config is None:
+                    # The directory backend holds nothing for a file it never parsed.
+                    if unread is not None and self._deploy is None:
+                        unread.append(hunt_name)
                     continue
                 named = set(alert_destination_names_from_config(config))
             except STORED_YAML_ERRORS as exc:
@@ -501,14 +543,41 @@ class HuntConfigRegistry:
                     f"Hunt '{hunt_name}' does not load ({type(exc).__name__}), "
                     "so its alert destinations were not read"
                 )
+                if unread is not None:
+                    unread.append(hunt_name)
                 continue
             yield hunt_name, config, named
 
-    def hunts_without_destination(self, destination_name: str) -> dict[str, dict[str, Any]]:
-        """Each hunt naming ``destination_name``, as it reads with the name taken out.
+    def hunts_that_may_use(self, destination_name: str) -> tuple[list[str], list[str]]:
+        """The hunts naming ``destination_name``, and those whose file does not load to say."""
+        unread: list[str] = []
+        naming = [
+            hunt
+            for hunt, _config, named in self._destinations_by_hunt(unread)
+            if destination_name in named
+        ]
+        return naming, unread
+
+    def unlink_destination(
+        self, destination_name: str, *, created_by: str
+    ) -> tuple[list[str], WriteOutcome | None]:
+        """Take ``destination_name`` out of every hunt naming it, as one change.
 
         A hunt file that does not load is left as it is.
+
+        Returns:
+            The hunts rewritten, sorted, and where the change landed: None when no
+            hunt changed or off gitops.
         """
+        return self._rewrite(
+            lambda: self._without_destination(destination_name),
+            created_by=created_by,
+            scope=f"alert-{destination_name}",
+            summary="remove a deleted destination",
+        )
+
+    def _without_destination(self, destination_name: str) -> dict[str, dict[str, Any]]:
+        """Each hunt naming ``destination_name``, as it reads with the name taken out."""
         changed: dict[str, dict[str, Any]] = {}
         for hunt_name, config, named in self._destinations_by_hunt():
             if destination_name not in named:

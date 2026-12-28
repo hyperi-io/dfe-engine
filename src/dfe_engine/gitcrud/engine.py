@@ -520,19 +520,29 @@ class GitCrud:
         actor: str,
         message: str,
         branch: str = "",
+        base_revision: str | None = None,
     ) -> PublishResult:
         """Write several resources in ONE commit (atomic actions).
 
         items: list of (cls_name, name, doc). All land in a single commit so a
         defined action that touches N resources is one atomic change. ``branch``
         routes them to a review branch (PR mode) instead of the tracked branch.
+
+        Raises:
+            ConcurrencyConflictError: The head moved off base_revision, naming the first item.
         """
         artifacts: dict[str, str] = {}
         for cls_name, name, doc in items:
             cls = self._cls(cls_name)
             rel = self._rel(cls, name)
             artifacts[rel] = self._yaml(cls, name, rel, doc)
-        return self._repo.publish(artifacts, with_actor(message, actor), branch=branch or None)
+        message = with_actor(message, actor)
+        if base_revision is None or not items:
+            return self._repo.publish(artifacts, message, branch=branch or None)
+        cls_name, name, _doc = items[0]
+        return self._publish(
+            cls_name, name, artifacts, message, base_revision=base_revision, branch=branch
+        )
 
     def payloads(self, cls_name: str, name: str) -> builtins.list[str]:
         """Every payload file in a bundle, as bundle-relative posix paths."""

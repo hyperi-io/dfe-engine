@@ -192,8 +192,21 @@ class DeployRepoStore:
 
         return self._route(name, summary, actor, _write, create_only=create_only)
 
+    def on_read_head[T](self, attempt: Callable[[str | None], T]) -> T:
+        """Run *attempt*, which reads and then writes against the revision it is given.
+
+        It runs again when another writer's commit lands in between.
+        """
+        return self._crud.retry_on_conflict(lambda: attempt(self._crud.head_revision()))
+
     def put_many(
-        self, docs: dict[str, dict[str, Any]], *, actor: str, scope: str, summary: str
+        self,
+        docs: dict[str, dict[str, Any]],
+        *,
+        actor: str,
+        scope: str,
+        summary: str,
+        base_revision: str | None = None,
     ) -> WriteOutcome:
         """Write several docs verbatim in ONE commit, routed by posture as one change.
 
@@ -205,15 +218,21 @@ class DeployRepoStore:
             actor: Who made the change.
             scope: What the commit subject names the change by, such as ``org-acme``.
             summary: The commit subject's summary.
+            base_revision: The revision the docs were read at. None writes over any other.
 
         Returns:
             Where the change landed.
+
+        Raises:
+            ConcurrencyConflictError: The head moved off *base_revision*.
         """
         message = self._message(scope, summary, actor)
         items = [(self._cls_name, name, doc) for name, doc in docs.items()]
 
         def _write(branch: str):
-            return self._crud.put_many(items, actor, message, branch=branch)
+            return self._crud.put_many(
+                items, actor, message, branch=branch, base_revision=base_revision
+            )
 
         return self._route(scope, summary, actor, _write)
 

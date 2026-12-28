@@ -183,6 +183,8 @@ class TestDriftRepair:
         kube.granted.add((NAMESPACE, SECRET))
 
         assert engine.remove("later") is True
+        assert engine.remove("gone") is True
+        assert engine.remove("gone") is False
 
         assert sorted(kube.data(SECRET)) == ["kept"]
 
@@ -201,16 +203,20 @@ class TestSyncMirror:
         ]
         assert engine.sync_mirror() == []
 
-    def test_a_stored_value_that_is_no_destination_is_a_secrets_error(self, tmp_path, kube, engine):
-        # Startup catches SecretsError, so a corrupted secret is logged and the engine still boots.
+    def test_a_damaged_secret_keeps_its_key_and_holds_up_no_other(self, tmp_path, kube, engine):
         kube.create_empty(SECRET)
         engine.add(AlertDestination(name="ops", url="slack://t"))
+        engine.add(AlertDestination(name="pd", url="pagerduty://k"))
         (tmp_path / "engine" / "alert-destinations" / "ops").write_text(
             "not json", encoding="utf-8"
         )
 
         with pytest.raises(SecretsError, match="no readable destination"):
-            engine.sync_mirror()
+            engine.get("ops")
+        assert engine.remove("pd") is True
+        assert sorted(kube.data(SECRET)) == ["ops"]
+        assert engine.remove("ops") is True
+        assert kube.data(SECRET) == {}
 
     def test_a_key_no_destination_has_is_removed(self, kube, engine, token_file):
         kube.create_empty(SECRET)

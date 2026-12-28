@@ -119,9 +119,11 @@ def test_a_production_team_choice_is_held_for_review(client, app, admin_headers,
 class _FailingOnceForge(_RecordingForge):
     """A forge that is down for the first PR asked of it."""
 
+    down = True
+
     def open_pull_request(self, **pr):
-        if not self.calls:
-            self.calls.append(pr)
+        if self.down:
+            self.down = False
             raise ForgeError("forge is down")
         return super().open_pull_request(**pr)
 
@@ -136,6 +138,7 @@ def test_a_review_the_forge_failed_to_open_is_opened_by_asking_again(
     again = _choose(client, admin_headers, "auto_level")
 
     assert again.json()["pr_url"] == "http://forge/pr/12", again.text
+    assert len(forge.calls) == 1
 
 
 class _UnreadableForge(_RecordingForge):

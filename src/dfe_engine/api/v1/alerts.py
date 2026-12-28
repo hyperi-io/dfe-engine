@@ -34,6 +34,7 @@ from scalo.api import (
     sort_by_order,
 )
 from scalo.logger import logger
+from scalo.secrets import SecretsError
 
 from dfe_engine.api.conventions import apply_search
 from dfe_engine.api.deps import (
@@ -346,21 +347,27 @@ def delete_destination(
     where a hunt using it reads another.
     """
     detail = None
-    if hunt_registry is not None and name in registry:
-        owner = registry.get(name).hunt_name
+    if hunt_registry is not None:
         _refuse_other_orgs_hunts(
-            request, user, scopes_dict["alert_delete"], hunt_registry, name, owner
+            request,
+            user,
+            scopes_dict["alert_delete"],
+            hunt_registry,
+            name,
+            registry.owner(name),
         )
-        if unlinked := hunt_registry.hunts_without_destination(name):
-            outcome = hunt_registry.save_many(
-                unlinked,
-                created_by=user.user_id,
-                scope=f"alert-{name}",
-                summary="remove a deleted destination",
-            )
+        unlinked, outcome = hunt_registry.unlink_destination(name, created_by=user.user_id)
+        if unlinked:
             apply_review_headers(response, outcome)
-            detail = {**(review_audit_detail(outcome) or {}), "hunts_unlinked": sorted(unlinked)}
-    if not registry.remove(name):
+            detail = {**(review_audit_detail(outcome) or {}), "hunts_unlinked": unlinked}
+    try:
+        removed = registry.remove(name)
+    except SecretsError:
+        if detail is not None:
+            audit_resource_change(user.user_id, "alert_destination", name, "unlinked", detail)
+        raise
+    # A retry finds the secret gone where the first delete failed after it.
+    if not (removed or detail):
         raise ProblemError(404, f"Alert destination '{name}' not found", code="not_found")
     audit_resource_change(user.user_id, "alert_destination", name, "deleted", detail)
 
@@ -380,6 +387,7 @@ def _refuse_other_orgs_hunts(
 
     A destination has no org, so changing it changes what every hunt using it does:
     those that name it, and those in *also*, its owner or one it is being linked to.
+    A hunt that does not load counts as another org's, because nothing says whose it is.
 
     Raises:
         ProblemError: 403 ``org_not_granted``, which names no other org or hunt.
@@ -391,22 +399,28 @@ def _refuse_other_orgs_hunts(
     ):
         return
     held = {org.name for org in held_orgs(request, user, action)}
-    for hunt_name in {*hunt_registry.hunts_without_destination(name), *filter(None, also)}:
+    naming, unread = hunt_registry.hunts_that_may_use(name)
+
+    def out_of_reach(hunt_name: str) -> bool:
         try:
-            customers = hunt_customers(hunt_registry.get(hunt_name))
-        except (HuntConfigNotFoundError, *STORED_YAML_ERRORS):
-            continue
-        if set(customers) - held:
-            reason = (
-                f"a hunt using alert destination '{name}' reads an org '{action}' doesn't reach"
-            )
-            audit_permission_denied(user.user_id, action, user.roles, reason)
-            raise ProblemError(
-                403,
-                f"Alert destination '{name}' is used by a hunt of an org you may not change, "
-                "so nothing was changed",
-                code="org_not_granted",
-            )
+            return bool(set(hunt_customers(hunt_registry.get(hunt_name))) - held)
+        except HuntConfigNotFoundError:
+            return False
+        except STORED_YAML_ERRORS:
+            return True
+
+    if unread or any(map(out_of_reach, {*naming, *filter(None, also)})):
+        reason = (
+            f"a hunt using alert destination '{name}' reads an org '{action}' doesn't reach, "
+            "or doesn't load"
+        )
+        audit_permission_denied(user.user_id, action, user.roles, reason)
+        raise ProblemError(
+            403,
+            f"Alert destination '{name}' may be used by a hunt of an org you may not change, "
+            "so nothing was changed",
+            code="org_not_granted",
+        )
 
 
 def _waiting_links(
