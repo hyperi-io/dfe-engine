@@ -552,7 +552,7 @@ class TestEnsureWecBookmarks:
         result = ensure_wec_bookmarks(credentials, settings, admin=admin)
 
         assert result.ok
-        assert admin.created == ([(WEC_BOOKMARK_TOPIC, 3, 3)] if created else [])
+        assert admin.created == ([(WEC_BOOKMARK_TOPIC, 1, 3)] if created else [])
         if created:
             config = admin.created_config[WEC_BOOKMARK_TOPIC]
             assert config["cleanup.policy"] == "compact"
@@ -581,7 +581,7 @@ class TestEnsureWecBookmarks:
         admin = _FakeAdmin(brokers=3)
 
         assert ensure_wec_bookmarks([_WINDOWS], settings, admin=admin).ok
-        assert admin.created == [(WEC_BOOKMARK_TOPIC, 3, 2)]
+        assert admin.created == [(WEC_BOOKMARK_TOPIC, 1, 2)]
 
     def test_one_that_is_there_is_left_as_it_is(self):
         settings = _deployment()
