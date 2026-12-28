@@ -39,7 +39,7 @@ alerts:
     - when: "result_count >= 10"
 ```
 
-With no trigger the default is `result_count > 0`. Creating a destination with a `hunt_name` adds it to that hunt's list. Apprise URLs in `hunts.alert_channels` (`DFE_ENGINE_HUNTS_ALERT_CHANNELS`) go to every hunt.
+With no trigger the default is `result_count > 0`. Creating a destination with a `hunt_name` adds it to that hunt's list. `PUT` and `DELETE` on `/api/v1/hunts/{name}/alert-destinations/{destination}` add a stored destination to a hunt and take it off again, without changing the destination. They need the right to edit the hunt and go to review where a hunt edit does. `GET /api/v1/alerts/destinations?hunt={name}` marks a change that waits with `pending_change`, its branch and its pull request. Apprise URLs in `hunts.alert_channels` (`DFE_ENGINE_HUNTS_ALERT_CHANNELS`) go to every hunt.
 
 ## What the runner sends
 

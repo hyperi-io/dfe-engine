@@ -20,9 +20,12 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 from scalo.api import ProblemError
+from scalo.logger import logger
+
+from dfe_engine.gitcrud.forge import ReviewFinder
 
 if TYPE_CHECKING:
-    from fastapi import Response
+    from fastapi import Request, Response
 
     from dfe_engine.gitcrud.routing import ReviewRouting, WriteOutcome
 
@@ -119,3 +122,25 @@ def review_fields(routing: ReviewRouting | None) -> dict[str, Any]:
 
 # What a write held for review answers in ``message`` in place of what it would have done.
 AWAITING_REVIEW = "awaiting review"
+
+
+def open_review_url(request: Request, branch: str) -> str | None:
+    """The open pull request on *branch*, None with no forge, none open or a failed lookup."""
+    forge = getattr(request.app.state, "forge", None)
+    if not isinstance(forge, ReviewFinder):
+        return None
+    try:
+        found = forge.find_open_pull_request(
+            head=branch, base=request.app.state.gitcrud.repo.branch
+        )
+        return (found.url or None) if found else None
+    except Exception as exc:
+        # No answer from a forge may fail the request. A failure's text can quote what was
+        # sent, so only its class and status are logged.
+        logger.warning(
+            "review PR unreadable",
+            branch=branch,
+            error=type(exc.__cause__ or exc).__name__,
+            status=getattr(exc, "status", None),
+        )
+        return None

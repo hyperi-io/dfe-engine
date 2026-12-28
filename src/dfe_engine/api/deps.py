@@ -1263,6 +1263,16 @@ def held_org_names(request: Request, user: AuthContext, action: str) -> set[str]
     return {org.name for org in held_orgs(request, user, action)}
 
 
+def unheld_orgs(
+    request: Request, user: AuthContext, action: str, names: Iterable[str]
+) -> list[str]:
+    """Those of *names* the caller's ``action`` doesn't reach, none for a platform caller."""
+    if not request.app.state.settings.auth.enabled or reads_every_org(request, user, action):
+        return []
+    held = {org.name for org in held_orgs(request, user, action)}
+    return [name for name in dict.fromkeys(names) if name and name not in held]
+
+
 def refuse_unheld_orgs(
     request: Request, user: AuthContext, action: str, names: Iterable[str]
 ) -> None:
@@ -1273,11 +1283,7 @@ def refuse_unheld_orgs(
     Raises:
         ProblemError: 403 ``org_not_granted`` naming every such org.
     """
-    if not request.app.state.settings.auth.enabled or reads_every_org(request, user, action):
-        return
-    held = {org.name for org in held_orgs(request, user, action)}
-    unheld = [name for name in dict.fromkeys(names) if name and name not in held]
-    if unheld:
+    if unheld := unheld_orgs(request, user, action, names):
         listed = ", ".join(f"'{name}'" for name in unheld)
         reason = f"no role grants '{action}' over org {listed}"
         audit_permission_denied(user.user_id, action, user.roles, reason)

@@ -195,7 +195,7 @@ def test_a_failed_lookup_logs_its_class_and_status_and_not_its_text(
 
     client.get(URL, headers=admin_headers)
 
-    (line,) = [e for e in audit_events if e["event"] == "hunt schedule review PR unreadable"]
+    (line,) = [e for e in audit_events if e["event"] == "review PR unreadable"]
     assert (line["error"], line["status"]) == (error, status)
     assert "s3cret-value" not in str(line)
 

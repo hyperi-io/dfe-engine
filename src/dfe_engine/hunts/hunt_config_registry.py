@@ -26,7 +26,7 @@ from dfe_engine.hunts.rule_names import rule_entries
 from dfe_engine.yaml_utils import STORED_YAML_ERRORS, contained_yaml_file, yaml_dump
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
     from dfe_engine.gitcrud.routing import WriteOutcome
     from dfe_engine.hunts.deploy_repo import DeployRepoStore
@@ -485,30 +485,72 @@ class HuntConfigRegistry:
             for entry in rule_entries(hunt.doc.get("rules"))
         }
 
-    def hunts_without_destination(self, destination_name: str) -> dict[str, dict[str, Any]]:
-        """Each hunt naming ``destination_name``, as it reads with the name taken out.
+    def _destinations_by_hunt(self) -> Iterator[tuple[str, dict[str, Any], set[str]]]:
+        """Each hunt's name, its config and the alert destinations it names.
 
-        A hunt file that does not load is logged and left as it is.
+        A hunt file that does not load is logged and left out.
         """
-        changed: dict[str, dict[str, Any]] = {}
         for hunt_name in self._names():
             try:
                 config = self._get_raw(hunt_name)
                 if config is None:
                     continue
-                named = alert_destination_names_from_config(config)
+                named = set(alert_destination_names_from_config(config))
             except STORED_YAML_ERRORS as exc:
                 logger.warning(
                     f"Hunt '{hunt_name}' does not load ({type(exc).__name__}), "
                     "so its alert destinations were not read"
                 )
                 continue
+            yield hunt_name, config, named
+
+    def hunts_without_destination(self, destination_name: str) -> dict[str, dict[str, Any]]:
+        """Each hunt naming ``destination_name``, as it reads with the name taken out.
+
+        A hunt file that does not load is left as it is.
+        """
+        changed: dict[str, dict[str, Any]] = {}
+        for hunt_name, config, named in self._destinations_by_hunt():
             if destination_name not in named:
                 continue
             alerts = dict(config["alerts"])
             alerts["destinations"] = [n for n in alerts["destinations"] if n != destination_name]
             changed[hunt_name] = {**config, "alerts": alerts}
         return changed
+
+    def destination_changes_in_review(
+        self, hunt_name: str
+    ) -> dict[str, tuple[Literal["add", "remove"], str]]:
+        """The alert destinations review branches would add to or take off *hunt_name*.
+
+        Returns:
+            Each destination's change and the branch carrying it, the newest branch
+            winning where two change one. A branch that deletes the hunt is left out.
+
+        Raises:
+            GitopsRemoteError: The deploy repo's review branches could not be fetched.
+        """
+        deploy = self._deploy
+        if deploy is None or not deploy.holds_for_review:
+            return {}
+        changes = deploy.pending(bound="read", holds=lambda name, _read: name == hunt_name)
+        found: dict[str, tuple[Literal["add", "remove"], str]] = {}
+        for change in sorted(changes, key=lambda doc: doc.committed_at):
+            if not change.doc:
+                continue
+            before = set(alert_destination_names_from_config(change.base))
+            after = set(alert_destination_names_from_config(change.doc))
+            found |= {name: ("add", change.branch) for name in after - before}
+            found |= {name: ("remove", change.branch) for name in before - after}
+        return found
+
+    def destination_users(self) -> dict[str, list[str]]:
+        """Each alert destination a hunt names, with the hunts naming it."""
+        users: dict[str, list[str]] = {}
+        for hunt_name, _config, named in self._destinations_by_hunt():
+            for destination in named:
+                users.setdefault(destination, []).append(hunt_name)
+        return {destination: sorted(hunts) for destination, hunts in users.items()}
 
     def hunt_names_referencing_destination(self, destination_name: str) -> list[str]:
         """Hunt configs whose ``alerts.destinations`` includes ``destination_name``."""
