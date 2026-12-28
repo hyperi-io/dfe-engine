@@ -57,8 +57,9 @@ def test_a_default_install_has_no_pack(bench: Bench) -> None:
     fixtures = bench.app.dependency_overrides.pop(shipped_packs_directory)
     listed = bench.ok(bench.client.get("/api/v1/packs", headers=bench.headers))["items"]
 
-    assert (listed, bench.crud.list("packs")) == ([], [])
-    # Where the engine does ship one, it is offered and not installed.
+    assert {p["name"]: p["installed_version"] for p in listed} == {"xdr": None}
+    assert bench.crud.list("packs") == []
+    # A pack shipped beside it is offered the same way.
     bench.app.dependency_overrides[shipped_packs_directory] = fixtures
     listed = bench.ok(bench.client.get("/api/v1/packs", headers=bench.headers))["items"]
     assert {p["name"]: p["installed_version"] for p in listed} == {BAKERY: None, TELCO: None}

@@ -1,0 +1,111 @@
+# The fields SigmaHQ's Core rules (status stable or test, level high or critical) read from each
+# endpoint source, by the rule's log source, with how many rules read them. "" is a bare keyword.
+# Counted from SigmaHQ/sigma 7e5653f48a85fd2e12f79f2ead7451776e49dce0, rules/.
+
+windows:
+  - logsource: {product: windows}
+    fields: {'': 1, EventID: 1}
+  - logsource: {product: windows, category: create_remote_thread}
+    fields: {TargetImage: 6, SourceImage: 5, StartModule: 2, StartAddress: 1}
+  - logsource: {product: windows, category: create_stream_hash}
+    fields: {Contents: 4, TargetFilename: 4, Hash: 1, Image: 1}
+  - logsource: {product: windows, category: dns_query}
+    fields: {QueryName: 4, Image: 1}
+  - logsource: {product: windows, category: driver_load}
+    fields: {Hashes: 6, ImageLoaded: 5}
+  - logsource: {product: windows, category: file_change}
+    fields: {Image: 1, TargetFilename: 1}
+  - logsource: {product: windows, category: file_delete}
+    fields: {TargetFilename: 3, Image: 2, User: 1}
+  - logsource: {product: windows, category: file_event}
+    fields: {TargetFilename: 86, Image: 44, ParentImage: 3, CommandLine: 2, ParentCommandLine: 1}
+  - logsource: {product: windows, category: image_load}
+    fields: {ImageLoaded: 40, Image: 27, Signed: 4, SignatureStatus: 4, Signature: 3, Hashes: 2, OriginalFileName: 1, CommandLine: 1, Description: 1}
+  - logsource: {product: windows, category: network_connection}
+    fields: {Image: 19, Initiated: 19, DestinationHostname: 8, DestinationPort: 7, DestinationIp: 6, SourcePort: 3, Protocol: 1, CommandLine: 1, SourceIp: 1, SourceIsIpv6: 1, User: 1}
+  - logsource: {product: windows, category: pipe_created}
+    fields: {PipeName: 9, Image: 1}
+  - logsource: {product: windows, category: process_access}
+    fields: {GrantedAccess: 12, SourceImage: 12, TargetImage: 11, CallTrace: 10}
+  - logsource: {product: windows, category: process_creation}
+    fields: {CommandLine: 436, Image: 416, OriginalFileName: 234, ParentImage: 125, Description: 34, ParentCommandLine: 32, Hashes: 26, IntegrityLevel: 20, Product: 18, User: 9, Company: 5, CurrentDirectory: 2, ParentUser: 2}
+  - logsource: {product: windows, category: ps_classic_provider_start}
+    fields: {Data: 1}
+  - logsource: {product: windows, category: ps_classic_start}
+    fields: {Data: 2}
+  - logsource: {product: windows, category: ps_module}
+    fields: {Payload: 14, ContextInfo: 5}
+  - logsource: {product: windows, category: ps_script}
+    fields: {ScriptBlockText: 53}
+  - logsource: {product: windows, category: registry_delete}
+    fields: {TargetObject: 3, EventType: 2, Image: 1}
+  - logsource: {product: windows, category: registry_event}
+    fields: {TargetObject: 21, Image: 6, Details: 5, EventType: 5, NewName: 2, EventID: 1}
+  - logsource: {product: windows, category: registry_set}
+    fields: {TargetObject: 100, Details: 76, Image: 15, User: 1}
+  - logsource: {product: windows, category: sysmon_error}
+    fields: {Description: 1}
+  - logsource: {product: windows, category: sysmon_status}
+    fields: {'': 1, State: 1}
+  - logsource: {product: windows, category: wmi_event}
+    fields: {Destination: 2}
+  - logsource: {product: windows, service: application}
+    fields: {Provider_Name: 11, EventID: 10, Data: 7, '': 1, Level: 1, Message: 1}
+  - logsource: {product: windows, service: appxdeployment-server}
+    fields: {EventID: 1, Path: 1}
+  - logsource: {product: windows, service: bits-client}
+    fields: {EventID: 3, RemoteName: 2, LocalName: 1}
+  - logsource: {product: windows, service: codeintegrity-operational}
+    fields: {EventID: 9, FileNameBuffer: 1}
+  - logsource: {product: windows, service: diagnosis-scripted}
+    fields: {EventID: 1, PackagePath: 1}
+  - logsource: {product: windows, service: dns-client}
+    fields: {EventID: 3, QueryName: 3}
+  - logsource: {product: windows, service: dns-server}
+    fields: {EventID: 1}
+  - logsource: {product: windows, service: firewall-as}
+    fields: {EventID: 2, Action: 1, ApplicationPath: 1, ModifyingApplication: 1}
+  - logsource: {product: windows, service: iis-configuration}
+    fields: {EventID: 1, Configuration: 1, NewValue: 1}
+  - logsource: {product: windows, service: microsoft-servicebus-client}
+    fields: {'': 1, EventID: 1}
+  - logsource: {product: windows, service: msexchange-management}
+    fields: {'': 5, EventID: 1, Data: 1}
+  - logsource: {product: windows, service: powershell-classic}
+    fields: {Data: 1}
+  - logsource: {product: windows, service: security}
+    fields: {EventID: 73, ServiceFileName: 15, ObjectName: 10, RelativeTargetName: 9, ShareName: 8, LogonType: 7, ObjectType: 7, IpAddress: 6, SubjectUserName: 6, AccessMask: 6, AttributeLDAPDisplayName: 5, TargetUserName: 4, AuthenticationPackageName: 3, WorkstationName: 3, AttributeValue: 3, ObjectValueName: 3, LogonProcessName: 2, Application: 2, ObjectClass: 2, Workstation: 2, NewValue: 2, FilterName: 2, ServiceName: 2, DestPort: 2, SamAccountName: 2, ProcessName: 2, TargetName: 2, TargetOutboundUserName: 1, IpPort: 1, TargetUserSid: 1, ObjectServer: 1, TemplateContent: 1, NewTemplateContent: 1, PrivilegeList: 1, AllowedToDelegateTo: 1, NewUacValue: 1, OldUacValue: 1, Provider_Name: 1, AuditPolicyChanges: 1, SubcategoryGuid: 1, AccessList: 1, ProviderContextName: 1, ServiceStartType: 1, ServiceType: 1, CertThumbprint: 1, FilterOrigin: 1, SourcePort: 1, DestAddress: 1, SourceAddress: 1, LayerRTID: 1, ClientProcessId: 1, ParentProcessId: 1, Status: 1, TaskContent: 1, TaskName: 1, TaskContentNew: 1, Keywords: 1, Service: 1}
+  - logsource: {product: windows, service: security-mitigations}
+    fields: {EventID: 2, ProcessPath: 1, ImageName: 1}
+  - logsource: {product: windows, service: sysmon}
+    fields: {EventID: 2}
+  - logsource: {product: windows, service: system}
+    fields: {EventID: 35, Provider_Name: 32, ImagePath: 19, ServiceName: 7, param1: 3, Binary: 2, Caption: 1, param2: 1, param3: 1, Channel: 1, HiveName: 1, '': 1, Origin: 1, Description: 1, AccountName: 1, ProcessId: 1}
+  - logsource: {product: windows, service: taskscheduler}
+    fields: {EventID: 1, UserName: 1, TaskName: 1}
+  - logsource: {product: windows, service: terminalservices-localsessionmanager}
+    fields: {EventID: 1, Address: 1}
+  - logsource: {product: windows, service: windefend}
+    fields: {EventID: 12, ProcessName: 2, NewValue: 2, Path: 1, OldValue: 1, SourceName: 1, Value: 1}
+
+linux:
+  - logsource: {product: linux}
+    fields: {'': 12}
+  - logsource: {product: linux, category: file_event}
+    fields: {TargetFilename: 2}
+  - logsource: {product: linux, category: network_connection}
+    fields: {DestinationHostname: 3, DestinationIp: 2, Initiated: 2, Image: 1, DestinationPort: 1}
+  - logsource: {product: linux, category: process_creation}
+    fields: {CommandLine: 29, Image: 25, ParentImage: 4, ParentCommandLine: 2, User: 2, LogonId: 2, CurrentDirectory: 2}
+  - logsource: {product: linux, service: auditd}
+    fields: {type: 10, name: 5, '': 2, a4: 1, a1: 1, a2: 1, a5: 1, a6: 1, a3: 1, a7: 1, unit: 1, exe: 1, comm: 1, euid: 1, SYSCALL: 1}
+  - logsource: {product: linux, service: clamav}
+    fields: {'': 1}
+  - logsource: {product: linux, service: guacamole}
+    fields: {'': 1}
+  - logsource: {product: linux, service: syslog}
+    fields: {'': 1}
+
+macos:
+  - logsource: {product: macos, category: process_creation}
+    fields: {CommandLine: 7, Image: 6, ParentImage: 1}

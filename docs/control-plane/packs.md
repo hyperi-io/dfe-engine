@@ -24,6 +24,17 @@ Each command calls one route, and a change is planned the same way whether it is
 - Installing the same version with the same settings again writes nothing.
 - Planning or changing a pack needs `packs:write` at system scope. An org admin has `packs:read` and sees the packs installed for its orgs. The fields that say what a pack needs, asks for and owns are null for it.
 
+## The `xdr` pack
+
+`xdr` holds three sources, `windows`, `linux` and `macos`, for endpoint events. Each needs `dfe-transform-elastic`. It holds no rules, hunts, dashboards or saved searches yet.
+
+```sh
+dfe packs plan xdr --orgs <org>
+dfe packs install xdr --orgs <org>
+```
+
+The plan and install warn of a deployed source that matches one of its datasets by name. A source that matches record content alone isn't reported.
+
 ## What a change writes
 
 One commit holds every object and the install record. In production+team it is one [review branch](governed-ops-design.md) and the call returns 202. Every object goes through the checks its own save runs, and one rejection stops the whole change. A plan, a dry run and a rejected change write nothing to the deploy repo, ClickHouse or the console.
@@ -145,7 +156,7 @@ parameters:
 - Each content file is the body of that object's create call, named after the object.
 - A hunt has no `customers`. They come from the install.
 - A pack reads its own sources and rules, an operator's, and those of a pack in `needs.packs`. Content that reads any other pack's is rejected.
-- `covers` lists the datasets each source takes, with `*` at the end for any ending. The plan and the install then warn of each deployed source with a match on one of them. It rejects nothing. A test holds every shipped pack's datasets to those in the dfe-schemas catalogue.
+- `covers` lists the datasets each source takes, with `*` at the end for any ending. The plan and the install then warn of each deployed source with a match on one of them. It rejects nothing. A deployed source that matches on what a record holds, such as how its line starts, gets no warning. A test holds every shipped pack's datasets to those in the dfe-schemas catalogue.
 - `needs.dfe` is a version range. Where the engine can't tell which DFE version runs, the response has a warning in place of the check.
 - A pack holds YAML and JSON files alone. A symlink, any other file, an unknown directory or an unknown manifest key makes the whole pack invalid.
 - A file is at most 1 MiB, a pack 8 MiB, and nothing nests more than 64 deep.

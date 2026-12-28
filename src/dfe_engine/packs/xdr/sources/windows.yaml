@@ -1,0 +1,137 @@
+# Source windows: the POST /sources body that creates it.
+
+source: windows
+display_name: Windows
+description: Every channel of the Windows event log, whichever agent sends it.
+# What the record holds, whoever sent it.
+match:
+  any:
+    - all:
+        - { field: winlog.event_id, operator: exists }
+        # Sysmon for Linux writes the same names.
+        - { field: winlog.channel, operator: not_equals, value: Linux-Sysmon/Operational }
+    # hyperi-agent, then the same over syslog, where the message id has the dataset.
+    - { field: source.type, operator: equals, value: windows_event_log }
+    - all:
+        - { field: appname, operator: equals, value: hyperi-agent }
+        - { field: msgid, operator: starts_with, value: windows. }
+    # hyperi-agent over OTLP, which has the event's message as the text.
+    - { field: attributes.hyperi_dataset, operator: starts_with, value: windows. }
+    - { field: LogAttributes.hyperi_dataset, operator: starts_with, value: windows. }
+    # The event's XML, which Fluent Bit puts in System and OpenTelemetry in the body. Windows
+    # always writes the namespace, and another program's XML can open with an <Event> too.
+    - all:
+        - any:
+            - { field: System, operator: starts_with, value: "<Event xmlns='http://schemas.microsoft.com/win/" }
+            - { field: System, operator: starts_with, value: '<Event xmlns="http://schemas.microsoft.com/win/' }
+        - field: System
+          operator: includes
+          value: '<Provider Name="Linux-Sysmon"'
+          negate: true
+    - all:
+        - any:
+            - { field: body.System, operator: starts_with, value: "<Event xmlns='http://schemas.microsoft.com/win/" }
+            - { field: body.System, operator: starts_with, value: '<Event xmlns="http://schemas.microsoft.com/win/' }
+        - field: body.System
+          operator: includes
+          value: '<Provider Name="Linux-Sysmon"'
+          negate: true
+    - all:
+        - any:
+            - { field: body, operator: starts_with, value: "<Event xmlns='http://schemas.microsoft.com/win/" }
+            - { field: body, operator: starts_with, value: '<Event xmlns="http://schemas.microsoft.com/win/' }
+        - field: body
+          operator: includes
+          value: '<Provider Name="Linux-Sysmon"'
+          negate: true
+        - { field: attributes.hyperi_dataset, operator: exists, negate: true }
+    - all:
+        - any:
+            - { field: Body, operator: starts_with, value: "<Event xmlns='http://schemas.microsoft.com/win/" }
+            - { field: Body, operator: starts_with, value: '<Event xmlns="http://schemas.microsoft.com/win/' }
+        - field: Body
+          operator: includes
+          value: '<Provider Name="Linux-Sysmon"'
+          negate: true
+        - { field: LogAttributes.hyperi_dataset, operator: exists, negate: true }
+        - { field: LogAttributes, operator: exists }
+    # The names Fluent Bit gives an event it has parsed, then OpenTelemetry's.
+    - all:
+        - { field: EventRecordID, operator: exists }
+        - { field: Channel, operator: exists }
+        - { field: ProviderName, operator: exists }
+    - all:
+        - { field: body.EventRecordID, operator: exists }
+        - { field: body.Channel, operator: exists }
+        - { field: body.ProviderName, operator: exists }
+    - all:
+        - { field: body.record_id, operator: exists }
+        - { field: body.channel, operator: exists }
+        - { field: body.event_id.id, operator: exists }
+    # The same three as JSON text, the receiver's default for OTLP. A quote inside a value is
+    # escaped, so only a real key matches.
+    - all:
+        - { field: Body, operator: starts_with, value: "{" }
+        - { field: Body, operator: includes, value: '"System":"<Event xmlns=' }
+        - { field: LogAttributes, operator: exists }
+    - all:
+        - { field: Body, operator: starts_with, value: "{" }
+        - { field: Body, operator: includes, value: '"EventRecordID":' }
+        - { field: Body, operator: includes, value: '"ProviderName":' }
+        - { field: Body, operator: includes, value: '"Channel":"' }
+        - { field: LogAttributes, operator: exists }
+    - all:
+        - { field: Body, operator: starts_with, value: "{" }
+        - { field: Body, operator: includes, value: '"record_id":' }
+        - { field: Body, operator: includes, value: '"event_id":{' }
+        - { field: Body, operator: includes, value: '"channel":"' }
+        - { field: LogAttributes, operator: exists }
+    # NXLog with CaptureEventXML TRUE, then its own fields, its default.
+    - all:
+        - any:
+            - { field: EventXML, operator: starts_with, value: "<Event xmlns='http://schemas.microsoft.com/win/" }
+            - { field: EventXML, operator: starts_with, value: '<Event xmlns="http://schemas.microsoft.com/win/' }
+        - field: EventXML
+          operator: includes
+          value: '<Provider Name="Linux-Sysmon"'
+          negate: true
+    - all:
+        - { field: SourceModuleType, operator: equals, value: im_msvistalog }
+        - { field: EventID, operator: exists }
+        - { field: SourceName, operator: exists }
+        - { field: Channel, operator: exists }
+schema:
+  meta_schema: meta/elastic/ecs
+  derived_schema: derived/endpoint/windows
+  additional_fields: additional/endpoint/windows
+transform:
+  engine: elastic
+  variant: filebeat.windows_forwarded.default
+views:
+  - standard: sigma
+    taxonomy: windows
+    custom_mappings:
+      # ECS drops the "DWORD (0x00000001)" text and splits "DOMAIN\user".
+      Details: winlog_event_data_Details
+      User: winlog_event_data_User
+      # A rule compares User with ParentUser, and a rename skips the field compared with.
+      ParentUser: process_parent_user
+      # ECS has valid and trusted, not signed.
+      Signed: winlog_event_data_Signed
+      # Renamed for process events alone, though every Sysmon event keeps it in one place.
+      CommandLine: process_command_line
+      # user.name is the account that acted on some Security events and the target on others.
+      SubjectUserName: winlog_event_data_SubjectUserName
+      SubjectDomainName: winlog_event_data_SubjectDomainName
+      SubjectUserSid: winlog_event_data_SubjectUserSid
+      SubjectLogonId: winlog_event_data_SubjectLogonId
+      TargetLogonId: winlog_event_data_TargetLogonId
+      TargetDomainName: winlog_event_data_TargetDomainName
+      AccountName: winlog_event_data_AccountName
+      # Windows writes "-" for no address and no workstation, and ECS drops it.
+      IpAddress: winlog_event_data_IpAddress
+      WorkstationName: winlog_event_data_WorkstationName
+      # Rebuilt from the parts ECS splits it into.
+      Payload: winlog_event_data_Payload
+      # ECS drops it, and the address says it.
+      SourceIsIpv6: source_is_ipv6
