@@ -1,0 +1,279 @@
+# Project:   dfe-engine
+# File:      src/dfe_engine/packs/xdr/console/dashboards/linux-endpoints.yaml
+# Purpose:   What the XDR pack's Linux hosts report
+# Language:  YAML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+# A record lands after its event, so `_timestamp_load` alone lets ClickHouse skip older days.
+# The hour is for a host whose clock runs ahead.
+name: Linux endpoints
+tags: [xdr]
+filters:
+  - id: host
+    type: QUERY_EXPRESSION
+    name: Host
+    expression: host_name
+    source: linux
+    whereLanguage: sql
+tiles:
+  - id: hosts
+    x: 0
+    y: 0
+    w: 6
+    h: 4
+    config:
+      configType: sql
+      displayType: number
+      name: Hosts sending events
+      source: linux
+      sqlTemplate: |-
+        SELECT uniqExact(host_name) AS "hosts"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+  - id: failed
+    x: 6
+    y: 0
+    w: 6
+    h: 4
+    config:
+      configType: sql
+      displayType: number
+      name: Failed sign-ins
+      source: linux
+      sqlTemplate: |-
+        SELECT count() AS "failed sign-ins"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND auditd_log_record_type = 'USER_LOGIN' AND event_outcome = 'failure'
+  - id: sudo
+    x: 12
+    y: 0
+    w: 6
+    h: 4
+    config:
+      configType: sql
+      displayType: number
+      name: Commands run through sudo
+      source: linux
+      sqlTemplate: |-
+        SELECT count() AS "sudo commands"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND auditd_log_record_type = 'USER_CMD'
+  - id: audit-changes
+    x: 18
+    y: 0
+    w: 6
+    h: 4
+    config:
+      configType: sql
+      displayType: number
+      name: Audit settings changed
+      source: linux
+      sqlTemplate: |-
+        SELECT count() AS "changes"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND auditd_log_record_type IN ('CONFIG_CHANGE', 'DAEMON_CONFIG', 'DAEMON_END', 'DAEMON_ABORT')
+  - id: rate
+    x: 0
+    y: 4
+    w: 16
+    h: 8
+    config:
+      configType: sql
+      displayType: stacked_bar
+      name: Events a minute, by category
+      source: linux
+      sqlTemplate: |-
+        SELECT $__timeInterval(_timestamp) AS ts,
+               if(empty(event_category), 'other', event_category[1]) AS category,
+               count() * 60 / $__interval_s AS "events/min"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+        GROUP BY ts, category
+        ORDER BY ts
+  - id: last-event
+    x: 16
+    y: 4
+    w: 8
+    h: 8
+    config:
+      configType: sql
+      displayType: table
+      name: Hosts, longest silent first
+      source: linux
+      sqlTemplate: |-
+        SELECT host_name AS "Host",
+               max(_timestamp) AS "Last event",
+               count() AS "Events"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND isNotNull(host_name)
+        GROUP BY 1
+        ORDER BY 2
+        LIMIT 100
+  - id: sign-ins
+    x: 0
+    y: 12
+    w: 12
+    h: 8
+    config:
+      configType: sql
+      displayType: table
+      name: Remote sign-in checks, by account and address
+      source: linux
+      sqlTemplate: |-
+        SELECT ifNull(user_name, '') AS "Account",
+               ifNull(replaceOne(IPv6NumToString(source_ip), '::ffff:', ''), '') AS "From",
+               uniqExact(host_name) AS "Hosts",
+               countIf(event_outcome = 'failure') AS "Failures",
+               countIf(event_outcome = 'success') AS "Successes",
+               max(_timestamp) AS "Last"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND auditd_log_record_type = 'USER_AUTH' AND isNotNull(source_ip)
+        GROUP BY 1, 2
+        ORDER BY 4 DESC, 5 DESC
+        LIMIT 100
+  - id: sudo-commands
+    x: 12
+    y: 12
+    w: 12
+    h: 8
+    config:
+      configType: sql
+      displayType: table
+      name: Commands run through sudo
+      source: linux
+      sqlTemplate: |-
+        SELECT _timestamp AS "Time",
+               host_name AS "Host",
+               ifNull(user_name, '') AS "User",
+               coalesce(nullIf(arrayStringConcat(process_args, ' '), ''), process_command_line, '') AS "Command",
+               ifNull(event_outcome, '') AS "Outcome"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND auditd_log_record_type = 'USER_CMD'
+        ORDER BY 1 DESC
+        LIMIT 100
+  - id: accounts
+    x: 0
+    y: 20
+    w: 12
+    h: 8
+    config:
+      configType: sql
+      displayType: table
+      name: Account and group changes
+      source: linux
+      sqlTemplate: |-
+        SELECT _timestamp AS "Time",
+               host_name AS "Host",
+               multiIf(auditd_log_record_type = 'ADD_USER', 'Account created',
+                       auditd_log_record_type = 'DEL_USER', 'Account deleted',
+                       auditd_log_record_type = 'ADD_GROUP', 'Group created',
+                       auditd_log_record_type = 'DEL_GROUP', 'Group deleted',
+                       auditd_log_record_type = 'USER_CHAUTHTOK', 'Password changed',
+                       'Account changed') AS "Change",
+               toString(_json.user.target.name) AS "Account",
+               ifNull(user_name, '') AS "By",
+               ifNull(process_executable, '') AS "Program"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND auditd_log_record_type IN ('ADD_USER', 'DEL_USER', 'ADD_GROUP', 'DEL_GROUP', 'USER_MGMT', 'GRP_MGMT', 'USER_CHAUTHTOK')
+        ORDER BY 1 DESC
+        LIMIT 100
+  - id: services
+    x: 12
+    y: 20
+    w: 12
+    h: 8
+    config:
+      configType: sql
+      displayType: table
+      name: Services started on the fewest hosts
+      source: linux
+      sqlTemplate: |-
+        SELECT ifNull(auditd_log_unit, '') AS "Service",
+               uniqExact(host_name) AS "Hosts",
+               count() AS "Starts",
+               min(_timestamp) AS "First"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND auditd_log_record_type = 'SERVICE_START'
+        GROUP BY 1
+        ORDER BY 2, 3
+        LIMIT 100
+  - id: rare-programs
+    x: 0
+    y: 28
+    w: 12
+    h: 8
+    config:
+      configType: sql
+      displayType: table
+      name: Programs started on the fewest hosts
+      source: linux
+      sqlTemplate: |-
+        SELECT process_executable AS "Program",
+               uniqExact(host_name) AS "Hosts",
+               count() AS "Starts",
+               any(ifNull(user_name, '')) AS "User",
+               min(_timestamp) AS "First"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND (event_code = '1' OR auditd_log_SYSCALL IN ('execve', 'execveat'))
+          AND isNotNull(process_executable)
+        GROUP BY 1
+        ORDER BY 2, 3
+        LIMIT 100
+  - id: destinations
+    x: 12
+    y: 28
+    w: 12
+    h: 8
+    config:
+      configType: sql
+      displayType: table
+      name: Programs by addresses reached
+      source: linux
+      sqlTemplate: |-
+        SELECT process_executable AS "Program",
+               uniqExact(destination_ip) AS "Addresses",
+               uniqExact(host_name) AS "Hosts",
+               count() AS "Connections",
+               arrayStringConcat(topK(3)(ifNull(replaceOne(IPv6NumToString(destination_ip), '::ffff:', ''), '')), ', ') AS "Most reached"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND (event_code = '3' OR auditd_log_SYSCALL IN ('connect', 'sendto', 'sendmsg'))
+          AND isNotNull(destination_ip) AND isNotNull(process_executable)
+        GROUP BY 1
+        ORDER BY 2 DESC
+        LIMIT 100

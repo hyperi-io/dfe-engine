@@ -237,8 +237,8 @@ def test_an_empty_transform_group_and_no_backlog_let_the_next_pass_delete(
     assert f"{name}_load" not in _topics(kafka_bootstrap)
 
 
-def test_a_load_topic_no_transform_of_the_source_wrote_is_held(kafka_stack, kafka_bootstrap):
-    # No version names a transform, so there is no consumer group to say its writer is gone.
+def test_a_load_topic_no_version_accounts_for_goes_once_it_is_read(kafka_stack, kafka_bootstrap):
+    # No version names a transform, so every transform's group is checked and all are idle.
     name = f"drops-{uuid.uuid4().hex[:8]}"
     created = kafka_stack.client.post(
         "/api/v1/sources", headers=kafka_stack.headers, json=_body(name, transform=False)
@@ -249,13 +249,19 @@ def test_a_load_topic_no_transform_of_the_source_wrote_is_held(kafka_stack, kafk
     admin = AdminClient({"bootstrap.servers": kafka_bootstrap})
     load = f"{name}_load"
     admin.create_topics([NewTopic(load, num_partitions=1, replication_factor=1)])[load].result()
+    _produce(kafka_bootstrap, load)
 
     again = kafka_stack.client.post(f"/api/v1/sources/{name}/deploy", headers=kafka_stack.headers)
 
     assert again.status_code == 200, again.text
     assert (again.json()["topics_removed"], again.json()["topics_pending_removal"]) == ([], [load])
-    _reconcile(kafka_stack)
     assert load in _topics(kafka_bootstrap)
+
+    _loader_reads_to(kafka_bootstrap, load, RECORDS)
+    cleared = _reconcile(kafka_stack)
+
+    assert (cleared["topics_removed"], cleared["topics_pending_removal"]) == ([load], [])
+    assert load not in _topics(kafka_bootstrap)
 
 
 def test_a_restart_deletes_a_topic_left_pending(kafka_engine_restarts, kafka_bootstrap):
