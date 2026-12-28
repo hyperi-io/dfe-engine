@@ -28,7 +28,7 @@ _.action_writable, _.api_cors_origins, _.api_host, _.api_port, _.api_token, _.ap
 _.apps_sync_error, _.apps_synced, _.as_of, _.associated_hunt_count
 _.closed_listeners, _.credential_count, _.token_required
 _.auth_enabled, _.auth_local_enabled
-_.costed_hunts, _.pending_mode
+_.costed_hunts, _.pending_change, _.pending_mode
 _.mode_error
 _.would_change
 _.authorization_url, _.availability, _.availability_reason, _.average, _.awaiting_review
