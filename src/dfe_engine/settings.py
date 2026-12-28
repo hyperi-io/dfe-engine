@@ -2467,8 +2467,67 @@ class SeedOrg(BaseModel):
     )
 
 
+class WecSettings(BaseModel):
+    """What the deployer gives dfe-receiver's Windows event listeners."""
+
+    cert_file: str = Field(
+        default="",
+        description=(
+            "The PEM server certificate Windows hosts are given, as a path in dfe-receiver's "
+            "container. Until it and key_file are set the engine refuses a credential that "
+            "signs Windows hosts in. DFE_ENGINE_INGEST_WEC_CERT_FILE."
+        ),
+    )
+    key_file: str = Field(
+        default="",
+        description=(
+            "The certificate's PEM key, as a path in dfe-receiver's container. "
+            "DFE_ENGINE_INGEST_WEC_KEY_FILE."
+        ),
+    )
+    kerberos_port: int = Field(
+        default=5986,
+        ge=1,
+        le=65535,
+        description=(
+            "The port hosts that sign in with Kerberos send to. "
+            "DFE_ENGINE_INGEST_WEC_KERBEROS_PORT."
+        ),
+    )
+    certificate_port: int = Field(
+        default=5987,
+        ge=1,
+        le=65535,
+        description=(
+            "The port hosts that sign in with a certificate send to. "
+            "DFE_ENGINE_INGEST_WEC_CERTIFICATE_PORT."
+        ),
+    )
+    store: Literal["", "kafka", "file"] = Field(
+        default="",
+        description=(
+            "Where dfe-receiver keeps each host's place in its logs. Empty is kafka on a "
+            "deployment with a bus, else file. The engine writes it into the receiver's "
+            "wec.bookmarks.store and creates a topic for kafka alone. DFE_ENGINE_INGEST_WEC_STORE."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _ports_differ(self) -> Self:
+        if self.kerberos_port == self.certificate_port:
+            raise ValueError("ingest.wec: kerberos_port and certificate_port are the same port")
+        return self
+
+    @property
+    def certificate_named(self) -> bool:
+        """Whether the deployer has named the server certificate and its key."""
+        return bool(self.cert_file and self.key_file)
+
+
 class IngestSettings(BaseModel):
     """Tenancy settings the engine compiles into dfe-receiver."""
+
+    wec: WecSettings = Field(default_factory=WecSettings)
 
     source_org_id: Literal["disallow", "allow"] = Field(
         default="disallow",
@@ -2960,6 +3019,8 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
         int,
         {
             "DFE_ENGINE_CLICKHOUSE_PORT": "clickhouse.port",
+            "DFE_ENGINE_INGEST_WEC_KERBEROS_PORT": "ingest.wec.kerberos_port",
+            "DFE_ENGINE_INGEST_WEC_CERTIFICATE_PORT": "ingest.wec.certificate_port",
             "DFE_ENGINE_CLICKHOUSE_CONNECTIONS_MAX": "clickhouse.connections_max",
             "DFE_ENGINE_CLICKHOUSE_DDL_MAX_QUERY_SIZE": "clickhouse.ddl_max_query_size",
             "DFE_ENGINE_CLICKHOUSE_DEFAULT_TTL_DAYS": "clickhouse.default_ttl_days",
@@ -3121,6 +3182,8 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_DEPLOYMENT_CLICKHOUSE_TIER": "deployment.backing.clickhouse.tier",
             "DFE_ENGINE_DEPLOYMENT_CLICKHOUSE_REGION": "deployment.backing.clickhouse.region",
             "DFE_ENGINE_INGEST_BEARER_SECRET": "ingest.bearer_secret",
+            "DFE_ENGINE_INGEST_WEC_CERT_FILE": "ingest.wec.cert_file",
+            "DFE_ENGINE_INGEST_WEC_KEY_FILE": "ingest.wec.key_file",
             "DFE_ENGINE_API_FORWARDED_ALLOW_IPS": "api.forwarded_allow_ips",
         },
     ),
@@ -3128,6 +3191,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
         str.lower,
         {
             "DFE_ENGINE_INGEST_SOURCE_ORG_ID": "ingest.source_org_id",
+            "DFE_ENGINE_INGEST_WEC_STORE": "ingest.wec.store",
         },
     ),
     (

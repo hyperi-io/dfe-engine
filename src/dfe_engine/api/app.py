@@ -12,7 +12,7 @@ Or via CLI::
 
 import contextlib
 import functools
-from collections.abc import AsyncGenerator, Callable, Generator
+from collections.abc import AsyncGenerator, Callable, Generator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,6 +33,7 @@ from dfe_engine.settings import DFESettings, e2e_routes_enabled, is_dev_posture,
 
 if TYPE_CHECKING:
     from dfe_engine.kafka.topics import TopicEnsureResult
+    from dfe_engine.orgs.ingest_credentials import IngestCredential
     from dfe_engine.orgs.lifecycle import FinishedDeletes
     from dfe_engine.orgs.tenancy import Tenancy
     from dfe_engine.schema.phase import SchemaBootstrapState
@@ -93,21 +94,35 @@ async def _sweep_stranded_topics(
 
 
 async def _ensure_startup_topics(
-    sources: list[Any], settings: DFESettings
-) -> TopicEnsureResult | None:
+    sources: list[Any], settings: DFESettings, credentials: Sequence[IngestCredential]
+) -> TopicEnsureResult:
     """Startup's ensure pass over every carried source's topics, off the event loop. Never raises.
 
-    Returns what the pass did, or None where it could not run at all.
+    *credentials* bring the topic dfe-receiver keeps Windows hosts' positions in.
+
+    Returns what the pass did. A fault in one half never hides what the other did.
     """
     import asyncio
 
-    from dfe_engine.kafka.topics import ensure_all_source_topics
+    from dfe_engine.kafka.topics import (
+        TopicEnsureResult,
+        ensure_all_source_topics,
+        ensure_wec_bookmarks,
+    )
 
-    try:
-        ensured = await asyncio.to_thread(ensure_all_source_topics, sources, settings)
-    except Exception as exc:  # a broker still coming up must never break startup
-        logger.warning("kafka topics not ensured at startup", error=str(exc))
-        return None
+    ensured = TopicEnsureResult()
+    for ensure in (
+        functools.partial(ensure_all_source_topics, sources, settings),
+        functools.partial(ensure_wec_bookmarks, credentials, settings),
+    ):
+        try:
+            done = await asyncio.to_thread(ensure)
+        except Exception as exc:  # a broker still coming up must never break startup
+            logger.warning("kafka topics not ensured at startup", error=str(exc))
+            continue
+        ensured.created.extend(done.created)
+        ensured.existing.extend(done.existing)
+        ensured.failed.extend(done.failed)
     if ensured.created:
         logger.info("Kafka topics created at startup", topics=ensured.created)
     for name, error in ensured.failed:
@@ -664,19 +679,22 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     # deployment restored from its config repo otherwise has topics only for the
     # sources somebody happens to redeploy, and the rest produce into nothing.
     from dfe_engine.kafka.topics import topics_managed_at_startup
+    from dfe_engine.orgs.wec import wec_rows
 
     async def ensure_topics() -> None:
-        if source_registry is None or not topics_managed_at_startup(settings):
+        carried: list[Any] = []
+        if source_registry is not None and topics_managed_at_startup(settings):
+            try:
+                carried = await asyncio.to_thread(source_registry.get_all_sources)
+            except Exception as exc:  # an unreadable registry must never break startup
+                logger.warning("kafka topics not ensured at startup", error=str(exc))
+        credentials = await asyncio.to_thread(app.state.org_registry.ingest_credentials.readable)
+        if not carried and not wec_rows(credentials):
             return
-        try:
-            carried = await asyncio.to_thread(source_registry.get_all_sources)
-        except Exception as exc:  # an unreadable registry must never break startup
-            logger.warning("kafka topics not ensured at startup", error=str(exc))
-        else:
-            # Not awaited: nothing is served until startup returns, and each broker call can stall.
-            app.state.startup_topic_ensure = asyncio.create_task(
-                _ensure_startup_topics(carried, settings), name="startup-topic-ensure"
-            )
+        # Not awaited: nothing is served until startup returns, and each broker call can stall.
+        app.state.startup_topic_ensure = asyncio.create_task(
+            _ensure_startup_topics(carried, settings, credentials), name="startup-topic-ensure"
+        )
 
     _build_org_registry(app, settings)
 

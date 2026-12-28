@@ -37,6 +37,7 @@ from dfe_engine.orgs.models import Org
 from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.orgs.tenant_scope import tenant_ids_by_org
 from dfe_engine.services.registry import judge_config
+from dfe_engine.settings import WecSettings
 from dfe_engine.source.alignment import MixedConnectorTypesError
 
 from .conftest import FakeRegistry, deployment
@@ -163,6 +164,10 @@ class TestManifest:
             "otlp_auth": "config.otlp.auth",
             "splunk_hec_auth": "config.splunk_hec.auth",
             "prometheus_rw_auth": "config.prometheus_rw.auth",
+            "wec_enabled": "config.wec.enabled",
+            "wec_listeners": "config.wec.listeners",
+            "wec_store": "config.wec.bookmarks.store",
+            "wec_deployment": "config.wec.bookmarks.deployment",
         }
 
     def test_the_loader_declares_its_own(self):
@@ -302,6 +307,26 @@ class TestUnknownCompiler:
         app = replace(catalogue.descriptor(RECEIVER), routing_paths={"routing": "config.routing"})
         with pytest.raises(catalogue.CatalogueError, match="destinations"):
             routing.compile_for(app, source_registry, settings, tenancy=NO_TENANCY)
+
+    @pytest.mark.parametrize("declared", [True, False])
+    def test_a_manifest_with_no_windows_paths_loses_those_blocks_alone(
+        self, source_registry, settings, declared
+    ):
+        settings.ingest.wec = WecSettings(cert_file="/c.pem", key_file="/k.pem")
+        row = {"ca_files": ["/ca.pem"], "names": ["*.acme.example"]}
+        windows = IngestCredential.model_validate(
+            {"name": "w", "org": "beta", "orgs": ["beta"], "default_org": "beta", "wec": row}
+        )
+        tenancy = replace(TENANCY, credentials=(*TENANCY.credentials, windows))
+        app = catalogue.descriptor(RECEIVER)
+        if not declared:
+            paths = {k: v for k, v in app.routing_paths.items() if not k.startswith("wec_")}
+            app = replace(app, routing_paths=paths)
+
+        blocks = routing.compile_for(app, source_registry, settings, tenancy=tenancy)
+
+        assert ("wec_enabled" in blocks, "wec_store" in blocks) == (declared, declared)
+        assert "http_auth" in blocks or "server_auth" in blocks
 
 
 def _receiver(registry, settings, tenancy=NO_TENANCY):

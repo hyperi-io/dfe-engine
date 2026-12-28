@@ -212,6 +212,8 @@ def drop_token(secrets: DfeSecrets, credential: IngestCredential) -> None:
 
     A later mint of the same id stores under another ``token_id``, so it is never dropped here.
     """
+    if credential.wec is not None:
+        return
     secrets.delete(credential_secret_path(credential))
 
 
@@ -239,6 +241,8 @@ def bearer_entries(credentials: Iterable[IngestCredential], secrets: DfeSecrets)
     """
     lines: dict[str, list[str]] = {listener: [] for listener in BEARER_LISTENERS}
     for credential in sorted(credentials, key=lambda c: c.name):
+        if credential.wec is not None:
+            continue
         token = stored_token(secrets, credential)
         if token is None:
             logger.warning("ingest credential has no stored token", ingest_id=credential.name)
