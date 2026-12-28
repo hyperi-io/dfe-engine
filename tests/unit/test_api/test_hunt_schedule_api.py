@@ -13,7 +13,7 @@ from dulwich.refs import local_branch_name
 from dulwich.repo import Repo
 
 from dfe_engine.api import deps
-from dfe_engine.gitcrud.forge import ForgeError
+from dfe_engine.gitcrud.forge import ForgeError, PullRequest
 from dfe_engine.hunts import schedule_publish
 from tests.support.accounts import session_token
 from tests.support.org_groups import seed_org_group
@@ -136,6 +136,106 @@ def test_a_review_the_forge_failed_to_open_is_opened_by_asking_again(
     again = _choose(client, admin_headers, "auto_level")
 
     assert again.json()["pr_url"] == "http://forge/pr/12", again.text
+
+
+class _UnreadableForge(_RecordingForge):
+    """A forge that opens a PR and then refuses to look it up."""
+
+    def find_open_pull_request(self, *, head, base):
+        raise ForgeError("forge said s3cret-value", status=401)
+
+
+class _MalformedForge(_RecordingForge):
+    """A forge whose answer to the lookup is not the shape it documents."""
+
+    def find_open_pull_request(self, *, head, base):
+        raise KeyError("s3cret-value")
+
+
+class _OpenOnlyForge:
+    """A forge that opens a PR and has no lookup."""
+
+    def __init__(self, url: str) -> None:
+        self._url = url
+
+    def open_pull_request(self, *, head, base, title, body) -> PullRequest:
+        return PullRequest(number=13, url=self._url, branch=head)
+
+
+@pytest.mark.parametrize(
+    ("forge_cls", "url"),
+    [
+        (_RecordingForge, "http://forge/pr/13"),
+        (_UnreadableForge, None),
+        (_MalformedForge, None),
+        (_OpenOnlyForge, None),
+    ],
+)
+def test_a_later_read_links_the_review_where_the_forge_answers(
+    client, app, admin_headers, tmp_path, forge_cls, url
+):
+    _wire_gitcrud_remote(app, tmp_path, forge_cls(url="http://forge/pr/13"))
+    held = _choose(client, admin_headers, "auto_level").json()
+
+    seen = client.get(URL, headers=admin_headers)
+
+    assert seen.status_code == 200, seen.text
+    assert (seen.json()["review_branch"], seen.json()["pr_url"]) == (held["review_branch"], url)
+
+
+@pytest.mark.parametrize(
+    ("forge_cls", "error", "status"),
+    [(_UnreadableForge, "ForgeError", 401), (_MalformedForge, "KeyError", None)],
+)
+def test_a_failed_lookup_logs_its_class_and_status_and_not_its_text(
+    client, app, admin_headers, tmp_path, audit_events, forge_cls, error, status
+):
+    _wire_gitcrud_remote(app, tmp_path, forge_cls(url="http://forge/pr/14"))
+    _choose(client, admin_headers, "auto_level")
+
+    client.get(URL, headers=admin_headers)
+
+    (line,) = [e for e in audit_events if e["event"] == "hunt schedule review PR unreadable"]
+    assert (line["error"], line["status"]) == (error, status)
+    assert "s3cret-value" not in str(line)
+
+
+class _OnceOnlyForge(_RecordingForge):
+    """A forge that refuses a second PR for a branch, and names none in refusing."""
+
+    def open_pull_request(self, **pr):
+        if self.calls:
+            raise ForgeError("pull request already exists", status=409)
+        return super().open_pull_request(**pr)
+
+
+@pytest.mark.parametrize(
+    ("mode", "routed"), [("auto_level", True), ("simple", False)], ids=["asked-again", "unchanged"]
+)
+def test_a_put_links_the_review_that_is_already_open(
+    client, app, admin_headers, tmp_path, mode, routed
+):
+    _wire_gitcrud_remote(app, tmp_path, _OnceOnlyForge(url="http://forge/pr/15"))
+    _choose(client, admin_headers, "auto_level")
+
+    again = _choose(client, admin_headers, mode)
+
+    assert again.status_code == 200, again.text
+    assert again.json()["pr_url"] == "http://forge/pr/15"
+    assert again.headers.get("X-DFE-PR-Url") == ("http://forge/pr/15" if routed else None)
+
+
+def test_the_forge_is_not_asked_while_nothing_waits(client, app, admin_headers, tmp_path):
+    asked = []
+
+    class _Counting(_RecordingForge):
+        def find_open_pull_request(self, *, head, base):
+            asked.append(head)
+
+    _wire_gitcrud_remote(app, tmp_path, _Counting())
+
+    assert client.get(URL, headers=admin_headers).status_code == 200
+    assert asked == []
 
 
 def test_a_review_with_no_forge_is_held_on_a_branch(client, app, admin_headers, tmp_path):

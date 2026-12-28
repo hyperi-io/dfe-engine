@@ -15,13 +15,16 @@ round-trip, and the response is really parsed.
 import base64
 import json
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from scalo.crypto import CryptoProfile, TlsException
 
+from dfe_engine.gitcrud import forge as forge_module
 from dfe_engine.gitcrud.forge import (
     ForgeError,
     ForgejoForge,
@@ -40,6 +43,7 @@ from tests.support.loopback import stop_server
 class _Captured:
     method: str = ""
     path: str = ""
+    paths: list = field(default_factory=list)
     headers: dict = field(default_factory=dict)
     body: dict = field(default_factory=dict)
 
@@ -55,7 +59,8 @@ class _Server:
         stop_server(self.httpd, self.thread)
 
 
-def _start_server(status: int = 201, response: dict | None = None) -> _Server:
+def _start_server(status: int = 201, response: dict | list | Callable | None = None) -> _Server:
+    """Serve *response*, or what it answers for each request's path and headers."""
     captured = _Captured()
     payload = response if response is not None else {"number": 7, "html_url": "http://forge/pr/7"}
 
@@ -66,11 +71,19 @@ def _start_server(status: int = 201, response: dict | None = None) -> _Server:
         def do_POST(self):
             length = int(self.headers.get("Content-Length", 0))
             raw = self.rfile.read(length) if length else b"{}"
-            captured.method = "POST"
+            captured.body = json.loads(raw or b"{}")
+            self._answer()
+
+        def do_GET(self):
+            self._answer()
+
+        def _answer(self):
+            captured.method = self.command
             captured.path = self.path
             captured.headers = {k.lower(): v for k, v in self.headers.items()}
-            captured.body = json.loads(raw or b"{}")
-            body = json.dumps(payload).encode()
+            captured.paths.append(self.path)
+            answer = payload(self.path, captured.headers) if callable(payload) else payload
+            body = json.dumps(answer).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -171,6 +184,172 @@ class TestGitLab:
                 "title": "t",
                 "description": "desc",
             }
+        finally:
+            srv.stop()
+
+
+_BRANCH = "dfe/governance/gov_settings-hunts/abc"
+_OPEN_PR = {
+    "number": 7,
+    "html_url": "http://forge/pr/7",
+    "head": {"ref": _BRANCH, "repo_id": 1},
+    "base": {"ref": "main", "repo_id": 1},
+}
+_OTHER_PR = _OPEN_PR | {"html_url": "http://forge/pr/6", "head": {"ref": "other", "repo_id": 1}}
+_FORK_PR = _OPEN_PR | {"html_url": "http://forge/pr/8", "head": {"ref": _BRANCH, "repo_id": 2}}
+_OPEN_MR = {"iid": 3, "web_url": "http://gl/mr/3", "source_project_id": 1, "target_project_id": 1}
+_FORK_MR = _OPEN_MR | {"source_project_id": 2}
+_FORGEJO_PATH = "/api/v1/repos/acme/deploy/pulls?state=open&sort=recentupdate&limit=50&page=1"
+
+
+def _pages(*pages: list) -> Callable:
+    """The page a Forgejo list asks for, and an empty one past the last."""
+
+    def answer(path: str, headers: dict) -> list:
+        page = int(parse_qs(urlsplit(path).query).get("page", ["1"])[0])
+        return pages[page - 1] if page <= len(pages) else []
+
+    return answer
+
+
+class TestFindOpenPullRequest:
+    """The lookup a read makes for a change that waits for review."""
+
+    @pytest.mark.parametrize(
+        ("forge_cls", "status", "response", "path", "url"),
+        [
+            (
+                ForgejoForge,
+                200,
+                [_OTHER_PR, _FORK_PR, _OPEN_PR],
+                _FORGEJO_PATH,
+                "http://forge/pr/7",
+            ),
+            (ForgejoForge, 200, [_OTHER_PR, _FORK_PR], _FORGEJO_PATH, None),
+            (ForgejoForge, 200, [], _FORGEJO_PATH, None),
+            (
+                GitHubForge,
+                200,
+                [_OPEN_PR],
+                "/repos/acme/deploy/pulls?state=open&head=acme%3Adfe%2Fgovernance%2F"
+                "gov_settings-hunts%2Fabc&base=main",
+                "http://forge/pr/7",
+            ),
+            (GitHubForge, 200, [], None, None),
+            (
+                GitLabForge,
+                200,
+                [_OPEN_MR],
+                "/api/v4/projects/acme%2Fdeploy/merge_requests?state=opened&source_branch="
+                "dfe%2Fgovernance%2Fgov_settings-hunts%2Fabc&target_branch=main",
+                "http://gl/mr/3",
+            ),
+            (GitLabForge, 200, [_FORK_MR], None, None),
+            (GitLabForge, 200, [], None, None),
+        ],
+    )
+    def test_finds_only_an_open_one(self, forge_cls, status, response, path, url):
+        srv = _start_server(status=status, response=_pages(response))
+        try:
+            forge = forge_cls(api_base=srv.base_url, owner="acme", repo="deploy", token="TKN")
+            found = forge.find_open_pull_request(head=_BRANCH, base="main")
+            assert (found.url if found else None) == url
+            assert srv.captured.method == "GET"
+            sent = srv.captured.headers
+            assert "TKN" in sent.get("authorization", sent.get("private-token", ""))
+            if path:
+                assert srv.captured.paths[0] == path
+        finally:
+            srv.stop()
+
+    def test_forgejo_reads_on_to_a_later_page(self):
+        srv = _start_server(status=200, response=_pages([_OTHER_PR], [_FORK_PR], [_OPEN_PR]))
+        try:
+            forge = ForgejoForge(api_base=srv.base_url, owner="acme", repo="deploy", token="TKN")
+            found = forge.find_open_pull_request(head=_BRANCH, base="main")
+            assert found
+            assert found.url == "http://forge/pr/7"
+            assert len(srv.captured.paths) == 3
+        finally:
+            srv.stop()
+
+    def test_gitlab_asks_for_its_own_project_when_forks_fill_the_answer(self):
+        def answer(path: str, headers: dict) -> list:
+            return [_OPEN_MR] if "source_project_id=1" in path else [_FORK_MR]
+
+        srv = _start_server(status=200, response=answer)
+        try:
+            forge = GitLabForge(api_base=srv.base_url, owner="acme", repo="deploy", token="TKN")
+            found = forge.find_open_pull_request(head=_BRANCH, base="main")
+            assert found
+            assert found.url == "http://gl/mr/3"
+            assert len(srv.captured.paths) == 2
+        finally:
+            srv.stop()
+
+    def test_the_time_limit_covers_the_whole_lookup_and_not_one_request(self, monkeypatch):
+        # A list that never ends: each page is answered at once, the lookup never is.
+        monkeypatch.setattr(forge_module, "_LOOKUP_TIMEOUT_SECONDS", 0.5)
+        srv = _start_server(status=200, response=[_OTHER_PR])
+        try:
+            forge = ForgejoForge(api_base=srv.base_url, owner="acme", repo="deploy", token="TKN")
+            with pytest.raises(ForgeError, match="timed out"):
+                forge.find_open_pull_request(head=_BRANCH, base="main")
+        finally:
+            srv.stop()
+
+    def test_an_echoed_basic_credential_is_not_in_the_error(self):
+        def answer(path: str, headers: dict) -> dict:
+            return {"message": f"refused {headers['authorization']}"}
+
+        srv = _start_server(status=401, response=answer)
+        try:
+            forge = ForgejoForge(
+                api_base=srv.base_url, owner="a", repo="b", token="PW", username="dfe-admin"
+            )
+            with pytest.raises(ForgeError) as info:
+                forge.find_open_pull_request(head=_BRANCH, base="main")
+            assert base64.b64encode(b"dfe-admin:PW").decode() not in str(info.value)
+        finally:
+            srv.stop()
+
+    @pytest.mark.parametrize(
+        "link",
+        [
+            "http://user:pw@forge/pr/7",
+            "http://forge/pr/7?private_token=abc",
+            "http://forge/pr/7#abc",
+            "http://forge/s3cret-value/pr/7",
+            "javascript:alert(1)",
+            "http://[forge/pr/7",
+            None,
+        ],
+    )
+    def test_a_link_that_could_hold_a_credential_is_dropped(self, link):
+        opened = _OPEN_PR | {"html_url": link}
+
+        def answer(path: str, headers: dict) -> list | dict:
+            return [opened] if "state=open" in path else opened
+
+        srv = _start_server(status=200, response=answer)
+        try:
+            forge = ForgejoForge(api_base=srv.base_url, owner="a", repo="b", token="s3cret-value")
+            found = forge.find_open_pull_request(head=_BRANCH, base="main")
+            assert found
+            assert found.url == ""
+            assert forge.open_pull_request(head="h", base="main", title="t", body="b").url == ""
+        finally:
+            srv.stop()
+
+    @pytest.mark.parametrize("forge_cls", [ForgejoForge, GitHubForge, GitLabForge])
+    def test_a_refused_lookup_raises_without_the_secret(self, forge_cls):
+        srv = _start_server(status=401, response={"message": "bad token s3cret-value"})
+        try:
+            forge = forge_cls(api_base=srv.base_url, owner="a", repo="b", token="s3cret-value")
+            with pytest.raises(ForgeError) as info:
+                forge.find_open_pull_request(head=_BRANCH, base="main")
+            assert info.value.status == 401
+            assert "s3cret-value" not in str(info.value)
         finally:
             srv.stop()
 

@@ -57,6 +57,7 @@ from dfe_engine.api.review import (
     ReviewFields,
     apply_review_headers,
     review_audit_detail,
+    set_review_headers,
 )
 from dfe_engine.api.v1.backing_services import SCALE_DOWN_REFUSAL, guard_action_change
 from dfe_engine.api.v1.gitops import may_read_resource
@@ -74,6 +75,7 @@ from dfe_engine.gitcrud.commit_policy import (
     build_message,
     validate_name,
 )
+from dfe_engine.gitcrud.forge import ReviewFinder
 from dfe_engine.gitcrud.registry import UnknownResourceClassError
 from dfe_engine.gitcrud.routing import (
     ReviewRequiredError,
@@ -807,6 +809,28 @@ def _schedule_state(request: Request, stored: StoredMode) -> HuntScheduleState:
     return state
 
 
+def _open_review_url(request: Request, branch: str) -> str | None:
+    """The open pull request on *branch*, None with no forge, none open or a failed lookup."""
+    forge = getattr(request.app.state, "forge", None)
+    if not isinstance(forge, ReviewFinder):
+        return None
+    try:
+        found = forge.find_open_pull_request(
+            head=branch, base=request.app.state.gitcrud.repo.branch
+        )
+        return (found.url or None) if found else None
+    except Exception as exc:
+        # No answer from a forge may fail the request. A failure's text can quote what was
+        # sent, so only its class and status are logged.
+        logger.warning(
+            "hunt schedule review PR unreadable",
+            branch=branch,
+            error=type(exc.__cause__ or exc).__name__,
+            status=getattr(exc, "status", None),
+        )
+        return None
+
+
 def _schedule_etag(mode: ScheduleMode) -> str:
     """The entity-tag the schedule answers with, which follows the committed mode."""
     return etag_of({"schedule_mode": mode.value})
@@ -827,6 +851,9 @@ def get_hunt_schedule(
     """
     stored = stored_mode(getattr(request.app.state, "gitcrud", None))
     state = _schedule_state(request, stored)
+    if state.review_branch:
+        # Git holds the branch and not its PR, so the forge is asked, only while one waits.
+        state.pr_url = _open_review_url(request, state.review_branch)
     state.flatness, state.costed_hunts = schedule_flatness(settings, state.mode)
     response.headers["ETag"] = _schedule_etag(state.mode)
     return state
@@ -920,6 +947,13 @@ def put_hunt_schedule(
     if outcome is not None and outcome.review_required:
         state.pending_mode = body.mode
         state.review_required = True
-        state.pr_url = outcome.pr_url
+        state.pr_url = outcome.pr_url or None
         state.review_branch = outcome.branch
+    if state.review_branch and not state.pr_url:
+        # A forge that already has the PR names none in refusing a second.
+        state.pr_url = _open_review_url(request, state.review_branch)
+        if outcome is not None:
+            set_review_headers(
+                response, review_required=outcome.review_required, pr_url=state.pr_url
+            )
     return state
