@@ -2,7 +2,7 @@
 
 Realistic synthetic events on demand, for two jobs: a continuous live-looking inbound stream for sales demos, and repeatable data for testing. It is never a load generator: every knob is a ceiling, and the shipped defaults generate nothing until an operator or caller asks.
 
-Every synthetic event has a marker (overridable per request), which the common header lands in `_tags`, so synthetic data is always identifiable downstream. Where the pack's `tags` is an object, the event has `tags.synthetic: true`, found as `_tags.synthetic`. Where it is an ECS keyword list (`meta/elastic/ecs` and the beats packs that map ECS `tags`), the event has the keyword `synthetic` in that list, found with ``has(_tags.list.:`Array(Nullable(String))`, 'synthetic')``, and extra `tags` in the request are rejected because a list cannot hold keys (`src/dfe_engine/synthetic_data/tags.py`).
+Every synthetic event has a marker (overridable per request), which the common header lands in `_tags`, so synthetic data is always identifiable downstream. It goes in the event's `_tags` and `tags`, or in `tags` with neither. In an object it is `synthetic: true`, found as `_tags.synthetic`. In a string or an ECS keyword list (`meta/elastic/ecs` and the beats packs that map ECS `tags`) it is the keyword `synthetic`, found with ``has(_tags.list.:`Array(Nullable(String))`, 'synthetic')``, and extra `tags` in the request are rejected because a list can't hold keys (`src/dfe_engine/synthetic_data/tags.py`).
 
 Schema packs and sampled rows feed two event factories, and a paced stream posts their events to dfe-receiver.
 
@@ -114,6 +114,7 @@ The two modes differ in what they read and where realism comes from.
 - In a reference pack, `@source:` expressions give the event fields and name and type heuristics pick typed generators. Schema-authored `synthetic:` hints and scenarios hold vocabularies and message templates.
 - Lookalike reads the sampler's output, parsed `rows` or raw `lines`.
 - In lookalike, enums replay weighted, numerics fit the observed range and free text keeps its structure with identity tokens substituted in place.
+- A lookalike keeps the dataset a source matches on: `data_stream.dataset`, `event.dataset`, `_tags.hyperi.dataset`, the OTLP attribute `hyperi_dataset`, and a `msgid` that names a hyperi-agent dataset in the source catalogue. Any other `msgid` is scrubbed.
 
 Both draw from a seeded entity pool: a generated host keeps its FQDN, IP, MAC and users across the whole stream, and an identical seed reproduces an identical stream. Lookalike mode never replays sample identities. IPs, MACs, UUIDs, emails and name-identified user and host keys are synthesised, so it doubles as a scrub.
 

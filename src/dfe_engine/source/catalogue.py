@@ -11,13 +11,14 @@ Each ``catalogue/<source>.yaml`` in dfe-schemas is the ``POST /sources`` body fo
 """
 
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, get_args
+from typing import Annotated, Any, Literal, get_args
 
 import dfe_schemas
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from scalo.logger import logger
 
 from dfe_engine.appmgmt.catalogue import APP_CATALOGUE, transform_service
@@ -26,6 +27,7 @@ from dfe_engine.manifest import ManifestError
 from dfe_engine.source.flow import FlowError, resolve_flow
 from dfe_engine.source.models import (
     SOURCE_LABEL_FIELD,
+    CatalogueIntake,
     SourceMatch,
     SourceTransform,
     SourceWriteRequest,
@@ -40,15 +42,43 @@ CATALOGUE_DIR = "catalogue"
 UNTAGGED = "untagged"
 """The tag for catalogue files that sit in the catalogue root, not in a holding directory."""
 
-CatalogueIntake = Literal["beats", "receiver", "fetcher"]
-"""How an entry's data reaches the platform, and so which origin its source has."""
-
 INTAKES: frozenset[str] = frozenset(get_args(CatalogueIntake))
 
-DEFAULT_ORIGIN_ORDER: tuple[CatalogueIntake, ...] = ("fetcher", "beats", "receiver")
-"""A create with no intake takes the first of these the entry lists.
+AGENT_INTAKE: CatalogueIntake = "hyperi_agent"
+"""The intake whose shipper names the dataset: in :data:`AGENT_DATASET_FIELD`, :data:`AGENT_OTLP_DATASET_FIELDS` over OTLP or :data:`SYSLOG_MSGID_FIELD` over syslog."""
 
-Fetcher leads because the body carries the fetcher block exactly when it is an intake. Beats comes before receiver because an entry that lists it is shipped by Beats, which stamps the dataset on every event, and the ``_source`` label a receiver source matches on is one no shipper sends.
+OWN_MATCH_INTAKES: frozenset[str] = frozenset(
+    {"edge_integration_linux", "edge_integration_macos", "windows_event"}
+)
+"""The intakes whose shipper stamps no dataset, so the entry's own match names the fields it sends."""
+
+DEFAULT_ORIGIN_ORDER: tuple[CatalogueIntake, ...] = (
+    "fetcher",
+    "beats",
+    "hyperi_agent",
+    "edge_integration_linux",
+    "edge_integration_macos",
+    "windows_event",
+    "receiver",
+)
+"""The first of these an entry lists is its default intake.
+
+Fetcher leads because the body carries the fetcher block exactly when it is an intake. Receiver is last because the shippers before it send fields a match can find, and the ``_source`` label a receiver source matches on is one no shipper sends.
+"""
+
+AGENT_DATASET_FIELD = "_tags.hyperi.dataset"
+"""The field hyperi-agent stamps the ``<package>.<data_stream>`` dataset in."""
+
+AGENT_OTLP_DATASET_FIELDS: tuple[str, str] = (
+    "attributes.hyperi_dataset",
+    "LogAttributes.hyperi_dataset",
+)
+"""The fields hyperi-agent's OTLP attribute lands in, in dfe-receiver's generic mode and its default one."""
+
+SYSLOG_MSGID_FIELD = "msgid"
+"""The field dfe-receiver puts an RFC 5424 MSGID in, where hyperi-agent sends the dataset.
+
+A syslog record holds its tags inside the message text, which a match cannot read.
 """
 
 BEATS_DATASET_FIELDS: tuple[str, str] = ("data_stream.dataset", "event.dataset")
@@ -93,8 +123,17 @@ class _CatalogueBlock(BaseModel):
 
     package: str
     data_stream: str
+    datasets: list[Annotated[str, Field(pattern=r"\S")]] | None = Field(default=None, min_length=1)
     intakes: list[CatalogueIntake] = Field(min_length=1)
     variants: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _one_list_of_datasets(cls, data: Any) -> Any:
+        """Refuse ``dataset`` beside ``datasets``, because one of them would be dropped unread."""
+        if isinstance(data, dict) and "dataset" in data and "datasets" in data:
+            raise ValueError("it names both dataset and datasets, and takes datasets alone")
+        return data
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +152,9 @@ class CatalogueEntry:
     package: str
     data_stream: str
 
+    datasets: tuple[str, ...]
+    """Every dataset the source takes from Beats and hyperi-agent, :attr:`dataset` alone unless the file lists some."""
+
     intakes: tuple[CatalogueIntake, ...]
     """Every way the data can arrive, in the order the file lists them."""
 
@@ -121,12 +163,12 @@ class CatalogueEntry:
 
     @property
     def dataset(self) -> str:
-        """``<package>.<data_stream>``, what a Beats event stamps as its dataset."""
+        """``<package>.<data_stream>``, which names the entry whether or not it lists ``datasets``."""
         return f"{self.package}.{self.data_stream}"
 
     @property
     def default_intake(self) -> CatalogueIntake:
-        """The intake a create takes when it names none: the first of fetcher, beats and receiver the entry lists."""
+        """The first of :data:`DEFAULT_ORIGIN_ORDER` the entry lists."""
         return next(intake for intake in DEFAULT_ORIGIN_ORDER if intake in self.intakes)
 
 
@@ -183,6 +225,8 @@ def _entry_from(*, path: Path, tag: str) -> CatalogueEntry:
     block = doc.pop("catalogue", None)
     if not (isinstance(block, dict)):
         raise SourceCatalogueError("it carries no 'catalogue' mapping")
+    listed = block.get("intakes")
+    block = _with_known_intakes(block=block, name=path.stem)
     try:
         catalogue = _CatalogueBlock.model_validate(block)
     except ValidationError as exc:
@@ -202,10 +246,16 @@ def _entry_from(*, path: Path, tag: str) -> CatalogueEntry:
         raise SourceCatalogueError("it must carry fetcher exactly when fetcher is an intake")
     if request.transform is not None and not (catalogue.variants):
         raise SourceCatalogueError("its catalogue block lists no variants for its transform")
-    if catalogue.intakes == ["receiver"]:
+    if listed == ["receiver"]:
         _require_shipper_match(match=request.match)
+    unnamed = sorted(OWN_MATCH_INTAKES.intersection(catalogue.intakes))
+    if unnamed and request.match is None:
+        raise SourceCatalogueError(
+            f"its body must carry the match for {', '.join(unnamed)}, which sends no dataset"
+        )
     return CatalogueEntry(
         data_stream=catalogue.data_stream,
+        datasets=tuple(catalogue.datasets or [f"{catalogue.package}.{catalogue.data_stream}"]),
         intakes=tuple(catalogue.intakes),
         name=path.stem,
         package=catalogue.package,
@@ -213,6 +263,28 @@ def _entry_from(*, path: Path, tag: str) -> CatalogueEntry:
         tag=tag,
         variants=tuple(catalogue.variants) if request.transform is not None else (),
     )
+
+
+def _with_known_intakes(*, block: dict[str, Any], name: str) -> dict[str, Any]:
+    """*block* with the intakes this engine knows, warning of each of entry *name*'s it doesn't.
+
+    A newer dfe-schemas can list one, and the entry's other intakes still work.
+    """
+    listed = block.get("intakes")
+    if not isinstance(listed, list):
+        return block
+    unknown = [intake for intake in listed if isinstance(intake, str) and intake not in INTAKES]
+    if not unknown:
+        return block
+    if len(unknown) == len(listed):
+        raise SourceCatalogueError(f"this engine knows none of its intakes: {', '.join(unknown)}")
+    for intake in unknown:
+        logger.warning(
+            "Catalogue entry lists an intake this engine does not know, so it is offered without it",
+            entry=name,
+            intake=intake,
+        )
+    return {**block, "intakes": [intake for intake in listed if intake not in unknown]}
 
 
 def _require_shipper_match(*, match: SourceMatch | None) -> None:
@@ -227,21 +299,53 @@ def _require_shipper_match(*, match: SourceMatch | None) -> None:
         )
 
 
+def _one_of(*, field: str, values: Sequence[str]) -> dict[str, Any]:
+    """The test that *field* is one of *values*.
+
+    Several are "not (none of them)", because an ``any`` compiles to a receiver row for each.
+    """
+    if len(values) == 1:
+        return {"field": field, "operator": "equals", "value": values[0]}
+    none_of = [{"field": field, "operator": "not_equals", "value": value} for value in values]
+    return {"all": none_of, "negate": True}
+
+
 def _match_for(*, entry: CatalogueEntry, intake: str, source: str) -> dict[str, Any]:
     """The receiver match a non-fetcher intake gives the source."""
     if intake == "beats":
         return {
-            "any": [
-                {"field": field, "operator": "equals", "value": entry.dataset}
-                for field in BEATS_DATASET_FIELDS
-            ]
+            "any": [_one_of(field=field, values=entry.datasets) for field in BEATS_DATASET_FIELDS]
         }
+    if intake in OWN_MATCH_INTAKES and entry.request.match is not None:
+        return entry.request.match.model_dump(exclude_defaults=True, mode="json")
+    if intake == AGENT_INTAKE:
+        # The tag wins: a MSGID names the dataset only on a record with no tag.
+        untagged = {"field": AGENT_DATASET_FIELD, "operator": "exists", "negate": True}
+        tagged = [
+            _one_of(field=field, values=entry.datasets)
+            for field in (AGENT_DATASET_FIELD, *AGENT_OTLP_DATASET_FIELDS)
+        ]
+        by_msgid = _one_of(field=SYSLOG_MSGID_FIELD, values=entry.datasets)
+        return {"any": [*tagged, {"all": [by_msgid, untagged]}]}
     shipper = entry.request.match
     if entry.default_intake == "receiver" and shipper is not None and shipper.field:
         # A receiver-only entry names the field its shipper sends, where any other entry's source label.
         if shipper.field != SOURCE_LABEL_FIELD:
             return {"field": shipper.field, "operator": "equals", "value": shipper.value}
     return {"field": SOURCE_LABEL_FIELD, "operator": "equals", "value": source}
+
+
+def _match_for_all(*, entry: CatalogueEntry, source: str) -> dict[str, Any]:
+    """The match that takes the source's records on every intake *entry* lists."""
+    tests: list[dict[str, Any]] = []
+    for intake in DEFAULT_ORIGIN_ORDER:
+        if intake not in entry.intakes:
+            continue
+        match = _match_for(entry=entry, intake=intake, source=source)
+        # An `any` joins this one's list, because a match nests only so deep.
+        alternatives = match["any"] if set(match) == {"any"} else [match]
+        tests.extend(test for test in alternatives if test not in tests)
+    return {"any": tests}
 
 
 def _parse(*, libyaml: bool, text: str) -> Any:
@@ -421,6 +525,16 @@ def source_catalogue() -> SourceCatalogue:
         return _held
 
 
+def agent_datasets() -> frozenset[str]:
+    """The datasets hyperi-agent sends, each a value a source matches in :data:`SYSLOG_MSGID_FIELD`."""
+    return frozenset(
+        dataset
+        for entry in source_catalogue().entries.values()
+        if AGENT_INTAKE in entry.intakes
+        for dataset in entry.datasets
+    )
+
+
 def variant_availability(
     *, contract_root: Path | None = None, transform: SourceTransform | None
 ) -> VariantAvailability:
@@ -498,18 +612,20 @@ def write_request_for(
     transport: SourceTransport | None = None,
     variant: str | None = None,
 ) -> SourceWriteRequest:
-    """Compile *entry* into the write body for *intake*.
+    """Compile *entry* into the write body for *intake*, or for every intake it lists when that is None.
 
-    The caller's name, variant, transport and archive are applied. The source records
-    the catalogue entry and the intake that was selected, and a later edit leaves both
-    in place.
+    An entry with a fetcher takes that alone, because a source has a fetcher or a match and
+    never both. The caller's name, variant, transport and archive are applied. The source
+    records the catalogue entry and its intake where it has just one, and a later edit leaves
+    both in place.
     """
-    chosen_intake = (intake) or (entry.default_intake)
-    if chosen_intake not in entry.intakes:
+    if intake is not None and intake not in entry.intakes:
         raise SourceCatalogueError(
-            f"catalogue entry {entry.name!r} does not arrive by {chosen_intake!r}; it arrives by "
+            f"catalogue entry {entry.name!r} does not arrive by {intake!r}; it arrives by "
             f"{', '.join(entry.intakes)}"
         )
+    if intake is None and ("fetcher" in entry.intakes or len(entry.intakes) == 1):
+        intake = entry.default_intake
     if variant is not None and variant not in entry.variants:
         offered = (", ".join(entry.variants)) or ("none, as it runs no transform")
         raise SourceCatalogueError(
@@ -521,10 +637,12 @@ def write_request_for(
     doc["archive"] = archive
     doc["transport"] = transport
     doc["from_catalogue_item"] = entry.name
-    doc["from_catalogue_intake"] = chosen_intake
-    if chosen_intake != "fetcher":
+    doc["from_catalogue_intake"] = intake
+    if intake is None:
+        doc["match"] = _match_for_all(entry=entry, source=source)
+    elif intake != "fetcher":
         doc.pop("fetcher", None)
-        doc["match"] = _match_for(entry=entry, intake=chosen_intake, source=source)
+        doc["match"] = _match_for(entry=entry, intake=intake, source=source)
     if variant is not None:
         doc["transform"]["variant"] = variant
     return SourceWriteRequest.model_validate(doc)

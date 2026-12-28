@@ -47,10 +47,18 @@ from typing import Any
 from scalo import grippo
 from scalo.logger import logger
 
+from dfe_engine.source.catalogue import (
+    AGENT_DATASET_FIELD,
+    AGENT_OTLP_DATASET_FIELDS,
+    BEATS_DATASET_FIELDS,
+    SYSLOG_MSGID_FIELD,
+    SourceCatalogueError,
+    agent_datasets,
+)
 from dfe_engine.source.models import SchemaColumn
 from dfe_engine.synthetic_data.entities import EntityPool
 from dfe_engine.synthetic_data.models import SyntheticDataError
-from dfe_engine.synthetic_data.tags import SYNTHETIC_TAG, merge_tags
+from dfe_engine.synthetic_data.tags import SYNTHETIC_TAG, TAG_FIELDS, merge_tags
 from dfe_engine.synthetic_data.values import (
     EventContext,
     Inference,
@@ -74,6 +82,19 @@ _PATH_RE = re.compile(r"^(/[^\s]*|[A-Za-z]:\\[^\s]*)$")
 # Broad in-text identity patterns for scrubbing free text.
 _TEXT_IPV4_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
 _TEXT_EMAIL_RE = re.compile(r"\b[^@\s]+@[^@\s]+\.[A-Za-z]{2,}\b")
+
+# The receiver walks a dotted match field, so a literal `event.dataset` key is not one of these.
+_AGENT_DATASET_PATH = tuple(AGENT_DATASET_FIELD.split("."))
+_DATASET_PATHS = (
+    *(tuple(field.split(".")) for field in (*BEATS_DATASET_FIELDS, *AGENT_OTLP_DATASET_FIELDS)),
+    _AGENT_DATASET_PATH,
+)
+_MSGID_PATH = (SYSLOG_MSGID_FIELD,)
+# A package and its stream, so a full host name or a dotted MAC is scrubbed.
+_DATASET_RE = re.compile(r"[a-z0-9_]+(\.[a-z0-9_]+)?")
+
+type _Path = tuple[str, ...]
+type _Dataset = tuple[tuple[_Path, str], ...]
 
 # Name-identified semantics that must be synthesised, never replayed.
 _IDENTITY_SEMANTICS = frozenset(
@@ -166,30 +187,40 @@ def _classify_strings(name: str, values: list[str]) -> _KeyPlan:
     if name_inference.semantic in _IDENTITY_SEMANTICS:
         return _KeyPlan("semantic", inference=name_inference)
 
-    counts = Counter(values)
-    if len(counts) <= max(10, len(values) // 10):
-        vocab = list(counts)
-        return _KeyPlan("replay", values=vocab, weights=[counts[v] for v in vocab])
-    if _frac(values, lambda v: bool(_HEX_RE.match(v))) >= 0.8:
+    is_enum = len(set(values)) <= max(10, len(values) // 10)
+    if not is_enum and _frac(values, lambda v: bool(_HEX_RE.match(v))) >= 0.8:
         modal_len = Counter(len(v) for v in values).most_common(1)[0][0]
         return _KeyPlan("semantic", inference=Inference(Semantic.TOKEN, low=modal_len))
-    if any(" " in v for v in values) or sum(len(v) for v in values) / len(values) > 30:
-        counts = Counter(values)
-        vocab = list(counts)
-        return _KeyPlan("text", values=vocab, weights=[counts[v] for v in vocab])
+    # Before the replay, because a small sample's messages are few enough to be an enum.
+    if any(" " in v for v in values):
+        return _text_plan(values)
+    if is_enum:
+        return _replay_plan(values)
+    if sum(len(v) for v in values) / len(values) > 30:
+        return _text_plan(values)
     # Unknown high-cardinality short strings: an opaque token is the safe
     # default - replaying could leak an identity no regex recognised.
     return _KeyPlan("semantic", inference=Inference(Semantic.TOKEN, low=12))
 
 
-def _plan_for(name: str, raw_values: list[Any]) -> _KeyPlan:
+def _replay_plan(values: list[Any]) -> _KeyPlan:
+    """Replay the observed values, weighted by how often each was seen."""
+    counts = Counter(values)
+    return _KeyPlan("replay", values=list(counts), weights=list(counts.values()))
+
+
+def _text_plan(lines: list[str]) -> _KeyPlan:
+    """Replay the observed lines as :func:`_replay_plan` does, each scrubbed as it goes out."""
+    counts = Counter(lines)
+    return _KeyPlan("text", values=list(counts), weights=list(counts.values()))
+
+
+def _plan_for(path: tuple[str, ...], raw_values: list[Any]) -> _KeyPlan:
     values = [v for v in raw_values if v is not None]
     if not values:
         return _KeyPlan("skip")
     if all(isinstance(v, bool) for v in values):
-        counts = Counter(values)
-        vocab = list(counts)
-        return _KeyPlan("replay", values=vocab, weights=[counts[v] for v in vocab])
+        return _replay_plan(values)
     if all(isinstance(v, int) and not isinstance(v, bool) for v in values):
         low, high = min(values), max(values)
         # Epoch windows are bounded above (~year 2100) so snowflake-style ids
@@ -202,7 +233,7 @@ def _plan_for(name: str, raw_values: list[Any]) -> _KeyPlan:
     if all(isinstance(v, int | float) and not isinstance(v, bool) for v in values):
         return _KeyPlan("float", low=float(min(values)), high=float(max(values)))
     strings = [str(v) for v in values]
-    plan = _classify_strings(name, strings)
+    plan = _classify_strings(path[-1], strings)
     if (
         plan.kind == "semantic"
         and plan.inference is not None
@@ -231,6 +262,33 @@ def _flatten(
     return flat
 
 
+def _msgid_datasets(rows: Iterable[Any]) -> frozenset[str]:
+    """The MSGIDs that name a dataset, read from the catalogue when a row has a MSGID."""
+    if not any(isinstance(row, dict) and SYSLOG_MSGID_FIELD in row for row in rows):
+        return frozenset()
+    try:
+        return agent_datasets()
+    except SourceCatalogueError as exc:
+        logger.warning("lookalike: no catalogue, so every MSGID is scrubbed", reason=str(exc))
+        return frozenset()
+
+
+def _take_dataset(flat: dict[_Path, Any], msgids: frozenset[str]) -> _Dataset:
+    """Take the dataset fields out of a flattened row, as one value a source matches on.
+
+    A value that is not a dataset stays in the row, to be classified and scrubbed.
+    """
+    dataset: dict[_Path, str] = {}
+    for path in _DATASET_PATHS:
+        value = flat.get(path)
+        if isinstance(value, str) and _DATASET_RE.fullmatch(value) and not _is_ipv4(value):
+            dataset[path] = flat.pop(path)
+    msgid = flat.get(_MSGID_PATH)
+    if msgid is not None and (msgid == dataset.get(_AGENT_DATASET_PATH) or msgid in msgids):
+        dataset[_MSGID_PATH] = flat.pop(_MSGID_PATH)
+    return tuple(dataset.items())
+
+
 def _set_nested(event: dict[str, Any], path: tuple[str, ...], value: Any) -> None:
     node = event
     for part in path[:-1]:
@@ -247,10 +305,10 @@ class SampleEventFactory:
             event is ``{"message": <scrubbed line>}``.
         seed: Determinism seed.
         pool: Entity pool (built from ``seed`` when omitted).
-        tags: Extra tags merged into the event's ``tags`` object. A sample whose
-            ``tags`` is a string or list cannot take them and refuses.
-        mark_synthetic: Emit ``tags.synthetic: true``, or the ``synthetic``
-            keyword where the sample's ``tags`` is a string or list (default on).
+        tags: Extra tags merged into the event's ``_tags``, or ``tags`` without
+            one. A string or list cannot take them and refuses.
+        mark_synthetic: Set ``synthetic: true`` in the event's ``_tags`` and
+            ``tags``, or the ``synthetic`` keyword in a list (default on).
         max_sample: Sample rows/lines analysed beyond which input is truncated.
     """
 
@@ -268,39 +326,41 @@ class SampleEventFactory:
         self.pool = pool or EntityPool(seed)
         self.tags = dict(tags or {})
         if mark_synthetic:
-            self.tags.setdefault(SYNTHETIC_TAG, True)
+            self.tags[SYNTHETIC_TAG] = True
 
         rows = (rows or [])[:max_sample]
         lines = (lines or [])[:max_sample]
         self._plans: dict[tuple[str, ...], _KeyPlan] = {}
+        # The rows' dataset fields, drawn a row at a time so the tag and MSGID agree.
+        self._datasets: Counter[_Dataset] = Counter()
         dropped: set[tuple[str, ...]] = set()
         if rows:
             populations: dict[tuple[str, ...], list[Any]] = {}
+            msgids = _msgid_datasets(rows)
             for row in rows:
                 if not isinstance(row, dict):
                     continue
-                for path, value in _flatten(row, dropped=dropped).items():
+                flat = _flatten(row, dropped=dropped)
+                self._datasets[_take_dataset(flat, msgids)] += 1
+                for path, value in flat.items():
                     populations.setdefault(path, []).append(value)
             for path, values in populations.items():
-                plan = _plan_for(path[-1], values)
+                plan = _plan_for(path, values)
                 if plan.kind != "skip":
                     self._plans[path] = plan
         elif lines:
-            counts = Counter(str(line) for line in lines if str(line).strip())
-            vocab = list(counts)
-            if vocab:
-                self._plans[("message",)] = _KeyPlan(
-                    "text", values=vocab, weights=[counts[v] for v in vocab]
-                )
-        # A list-valued `tags` is dropped above, but the event still needs a list
+            texts = [str(line) for line in lines if str(line).strip()]
+            if texts:
+                self._plans[("message",)] = _text_plan(texts)
+        # A list-valued tag field is dropped above, but the event still needs a list
         # to carry the marker in: an ECS keyword array rejects an object.
-        self._tags_listed = ("tags",) in dropped
+        self._listed_tags = [field for field in TAG_FIELDS if (field,) in dropped]
         if dropped:
             logger.info(
                 "lookalike: list-valued keys are not generated",
                 keys=sorted(".".join(path) for path in dropped),
             )
-        if not self._plans:
+        if not self._plans and not any(self._datasets):
             raise SyntheticDataError("Sample has no usable rows or lines - nothing to generate")
 
         # Identity lexicon: every value observed under an identity-classified
@@ -312,6 +372,23 @@ class SampleEventFactory:
         if self._lexicon:
             self._lexicon_set = grippo.LiteralSet(list(self._lexicon), boundary=True)
         self._filter_replay_vocabularies()
+        self._drop_shadowed_scalars()
+
+    def _drop_shadowed_scalars(self) -> None:
+        """Drop each key the sample holds as a scalar in one row and an object in another.
+
+        An event holds one of the two, and the object has the more to keep. This
+        runs after the lexicon is built, so a dropped identity is still scrubbed.
+        """
+        objects = {
+            path[:depth]
+            for path in (*self._plans, *(path for held in self._datasets for path, _ in held))
+            for depth in range(1, len(path))
+        }
+        shadowed = sorted(".".join(path) for path in self._plans if path in objects)
+        if shadowed:
+            logger.info("lookalike: keys held as an object take no scalar", keys=shadowed)
+            self._plans = {path: plan for path, plan in self._plans.items() if path not in objects}
 
     def _build_lexicon(self) -> dict[str, str]:
         lexicon: dict[str, str] = {}
@@ -374,8 +451,13 @@ class SampleEventFactory:
         event: dict[str, Any] = {}
         for path, plan in self._plans.items():
             _set_nested(event, path, self._value(plan, ctx))
-        if self._tags_listed:
-            event.setdefault("tags", [])
+        if any(self._datasets):
+            counts = self._datasets
+            held = pool.rng.choices(list(counts), weights=list(counts.values()), k=1)[0]
+            for path, dataset in held:
+                _set_nested(event, path, dataset)
+        for field in self._listed_tags:
+            event.setdefault(field, [])
         merge_tags(event, self.tags)
         return event
 

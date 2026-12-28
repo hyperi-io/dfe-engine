@@ -150,7 +150,7 @@ The table gives what each operation does.
 | List | All sources with status overlay |
 
 - Create: validates the definition and updates receiver match rules. No topics, no DDL, because those land on deploy.
-- Create from catalogue: reads one file of the dfe-schemas `catalogue/` tree the engine installs, which is the write body for the entry. It swaps in the match rule the chosen intake derives (beats before receiver when no intake is named) and the variant the caller picks, then takes the ordinary create path. An entry whose transform variant the deployed contract does not list is refused as `missing_variant` in `failed`. The request answers 409 only when every entry is refused as a conflict or a missing variant ([source catalogue](source-catalogue.md)).
+- Create from catalogue: reads one file of the dfe-schemas `catalogue/` tree the engine installs, which is the write body for the entry. It swaps in the match rule the chosen intake derives and the variant the caller picks, then takes the ordinary create path. An entry whose transform variant the deployed contract does not list is refused as `missing_variant` in `failed`. The request answers 409 only when every entry is refused as a conflict or a missing variant ([source catalogue](source-catalogue.md)).
 - Deploy: runs the schema DDL, then creates that source's Kafka topics for the version being deployed.
 - Read: the definition plus a status overlay (topic exists, table exists, transform running).
 - Update: validates, migrates the schema if fields changed and recompiles receiver and transform config.

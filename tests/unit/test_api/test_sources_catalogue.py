@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 
 from dfe_engine.appmgmt import contract
 from dfe_engine.source import catalogue as sc
+from dfe_engine.source.models import SourceMatch
 from tests.unit.test_api.sources_catalogue_cases import (
     CREATE_AGAINST_THE_CONTRACT_CASES,
     CREATE_FROM_CATALOGUE_CASES,
@@ -28,7 +29,13 @@ from tests.unit.test_api.sources_catalogue_cases import (
     ListAgainstTheContractCase,
 )
 from tests.unit.test_source.factories import CATALOGUE_FIXTURES
-from tests.unit.test_source.source_catalogue_cases import ELASTIC_CONTRACT, NO_CONTRACT
+from tests.unit.test_source.source_catalogue_cases import (
+    ELASTIC_CONTRACT,
+    MACOS_AUDIT_BODY,
+    MACOS_AUDIT_EDGE_MATCH,
+    MACOS_AUDIT_EVERY_INTAKE_MATCH,
+    NO_CONTRACT,
+)
 
 CATALOGUE = "/api/v1/sources/catalogue"
 CATALOGUE_TAGS = "/api/v1/sources/catalogue-tags"
@@ -74,6 +81,13 @@ def _no_contract(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
 
 @pytest.fixture
+def agent_catalogue(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The fixture catalogue, because the installed one need not hold an agent entry."""
+    held = sc.load_source_catalogue(directory=CATALOGUE_FIXTURES / "entries")
+    monkeypatch.setattr(sc, "source_catalogue", lambda: held)
+
+
+@pytest.fixture
 def elastic_contract(monkeypatch: pytest.MonkeyPatch) -> None:
     """A deployment that mounts the trimmed dfe-transform-elastic contract."""
     monkeypatch.setenv(contract.CONTRACT_DIR_ENV, str(ELASTIC_CONTRACT))
@@ -91,6 +105,7 @@ class TestListCatalogue:
             "package": "okta",
             "data_stream": "system",
             "dataset": "okta.system",
+            "datasets": ["okta.system"],
             "intakes": ["beats", "fetcher"],
             "default_intake": "fetcher",
             "has_schema": True,
@@ -145,6 +160,35 @@ class TestListCatalogue:
         entries = sc.source_catalogue().entries
         receivers = [name for name, entry in entries.items() if "receiver" in entry.intakes]
         assert [row["name"] for row in listed] == receivers
+
+    @pytest.mark.usefixtures("agent_catalogue")
+    @pytest.mark.parametrize(
+        ("intake", "datasets"),
+        [
+            (
+                "hyperi_agent",
+                {
+                    "linux-endpoint": ["linux.auditd", "linux.sysmon"],
+                    "macos-audit": ["macos.audit"],
+                    "macos-log": ["macos.log"],
+                },
+            ),
+            ("edge_integration_linux", {"linux-endpoint": ["linux.auditd", "linux.sysmon"]}),
+            (
+                "edge_integration_macos",
+                {"macos-audit": ["macos.audit"], "macos-log": ["macos.log"]},
+            ),
+        ],
+    )
+    def test_agent_intake_filter(
+        self,
+        admin_headers: dict[str, str],
+        client: TestClient,
+        intake: str,
+        datasets: dict[str, list[str]],
+    ):
+        listed = client.get(CATALOGUE, headers=admin_headers, params={"intake": intake}).json()
+        assert {row["name"]: row["datasets"] for row in listed["items"]} == datasets
 
     def test_tags_keep_entries_in_those_directories(
         self, admin_headers: dict[str, str], client: TestClient, tmp_path: Path, monkeypatch
@@ -234,7 +278,8 @@ class TestListCatalogue:
         resp = client.get(CATALOGUE, headers=admin_headers, params={"intake": "carrier"})
         assert (resp.status_code, resp.json()["detail"]) == (
             422,
-            "Unknown intake 'carrier'. Must be: beats, fetcher, receiver",
+            "Unknown intake 'carrier'. Must be: beats, edge_integration_linux, "
+            "edge_integration_macos, fetcher, hyperi_agent, receiver, windows_event",
         )
 
     def test_needs_source_read(self, client: TestClient):
@@ -379,6 +424,33 @@ class TestCreateSourceFromCatalogue:
         stored = _stored(client=client, headers=admin_headers, name=name)
         assert stored == case["expected_stored"]
 
+    @pytest.mark.usefixtures("agent_catalogue")
+    @pytest.mark.parametrize(
+        ("body", "intake", "match"),
+        [
+            ({}, None, MACOS_AUDIT_EVERY_INTAKE_MATCH),
+            ({"intake": "hyperi_agent"}, "hyperi_agent", MACOS_AUDIT_BODY["match"]),
+            (
+                {"intake": "edge_integration_macos"},
+                "edge_integration_macos",
+                MACOS_AUDIT_EDGE_MATCH,
+            ),
+        ],
+    )
+    def test_an_agent_entry(
+        self,
+        admin_headers: dict[str, str],
+        client: TestClient,
+        body: dict[str, Any],
+        intake: str | None,
+        match: dict[str, Any],
+    ):
+        resp = _create(client, admin_headers, "macos-audit", body)
+        assert resp.status_code == 201, resp.text
+        stored = client.get("/api/v1/sources/macos-audit", headers=admin_headers).json()
+        assert (stored.get("from_catalogue_intake"), stored["origin"]) == (intake, "receiver")
+        assert SourceMatch.model_validate(stored["match"]) == SourceMatch.model_validate(match)
+
     def test_several_entries_become_sources_together(
         self, admin_headers: dict[str, str], client: TestClient
     ):
@@ -508,12 +580,21 @@ class TestCreateSourceFromCatalogue:
             }
         ]
 
-    def test_twice(self, admin_headers: dict[str, str], client: TestClient):
+    @pytest.mark.parametrize(
+        ("choices", "code"),
+        [
+            ({}, "conflict"),
+            ({"name": "asa-two"}, "match_conflict"),
+            ({"name": "asa-two", "intake": "beats"}, "match_conflict"),
+            ({"name": "asa-two", "intake": "receiver"}, None),
+        ],
+        ids=["same_name", "renamed", "one_intake", "its_own_label"],
+    )
+    def test_twice(self, admin_headers: dict[str, str], client: TestClient, choices, code):
         first = _create(client, admin_headers, "cisco-asa", {})
-        again = _create(client, admin_headers, "cisco-asa", {})
-        assert (first.status_code, again.status_code) == (201, 409)
-        assert again.json()["created"] == []
-        assert again.json()["failed"][0]["code"] == "conflict"
+        again = _create(client, admin_headers, "cisco-asa", choices)
+        assert (first.status_code, again.status_code) == (201, 409 if code else 201)
+        assert [failed["code"] for failed in again.json()["failed"]] == ([code] if code else [])
 
     def test_needs_source_write(self, client: TestClient):
         assert (

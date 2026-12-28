@@ -1,0 +1,116 @@
+# Catalogue source linux-endpoint: the POST /sources write body that creates it.
+# See docs/catalogue.md.
+
+source: linux-endpoint
+display_name: endpoint.linux
+description: Audit and Sysmon records from Linux hosts, whichever agent sends them.
+match:
+  any:
+    # The text of an audit record. rsyslog can leave its auditd tag in the message.
+    - all:
+        - any:
+            - { field: message, operator: starts_with, value: "type=" }
+            - { field: message, operator: starts_with, value: "node=" }
+            - { field: message, operator: starts_with, value: "auditd type=" }
+            - { field: message, operator: starts_with, value: "auditd node=" }
+        - { field: message, operator: includes, value: " msg=audit(" }
+        - { field: winlog.event_id, operator: exists, negate: true }
+        - { field: appname, operator: not_equals, value: hyperi-audit }
+        - { field: uid, operator: exists, negate: true }
+    # Fluent Bit puts the text in log, OpenTelemetry in body and hyperi-agent in event.message.
+    - all:
+        - any:
+            - { field: log, operator: starts_with, value: "type=" }
+            - { field: log, operator: starts_with, value: "node=" }
+        - { field: log, operator: includes, value: " msg=audit(" }
+    - all:
+        - any:
+            - { field: body, operator: starts_with, value: "type=" }
+            - { field: body, operator: starts_with, value: "node=" }
+        - { field: body, operator: includes, value: " msg=audit(" }
+        - { field: attributes.hyperi_dataset, operator: starts_with, value: windows., negate: true }
+        - { field: attributes.hyperi_dataset, operator: starts_with, value: macos., negate: true }
+    # The same over OTLP, in the receiver's default mode.
+    - all:
+        - any:
+            - { field: Body, operator: starts_with, value: "type=" }
+            - { field: Body, operator: starts_with, value: "node=" }
+        - { field: Body, operator: includes, value: " msg=audit(" }
+        - { field: LogAttributes.hyperi_dataset, operator: starts_with, value: windows., negate: true }
+        - { field: LogAttributes.hyperi_dataset, operator: starts_with, value: macos., negate: true }
+        - { field: LogAttributes, operator: exists }
+    - all:
+        - any:
+            - { field: event.message, operator: starts_with, value: "type=" }
+            - { field: event.message, operator: starts_with, value: "node=" }
+        - { field: event.message, operator: includes, value: " msg=audit(" }
+        - { field: source.type, operator: equals, value: file }
+    # Sysmon's XML, with or without a namespace. A value can't hold the provider test, because
+    # XML escapes its `<`.
+    - all:
+        - { field: message, operator: starts_with, value: <Event }
+        - { field: message, operator: includes, value: '<Provider Name="Linux-Sysmon"' }
+        - { field: winlog.event_id, operator: exists, negate: true }
+        - { field: appname, operator: not_equals, value: hyperi-audit }
+        - { field: uid, operator: exists, negate: true }
+    - all:
+        - { field: log, operator: starts_with, value: <Event }
+        - { field: log, operator: includes, value: '<Provider Name="Linux-Sysmon"' }
+    - all:
+        - { field: body, operator: starts_with, value: <Event }
+        - { field: body, operator: includes, value: '<Provider Name="Linux-Sysmon"' }
+        - { field: attributes.hyperi_dataset, operator: starts_with, value: windows., negate: true }
+        - { field: attributes.hyperi_dataset, operator: starts_with, value: macos., negate: true }
+    - all:
+        - { field: Body, operator: starts_with, value: <Event }
+        - { field: Body, operator: includes, value: '<Provider Name="Linux-Sysmon"' }
+        - { field: LogAttributes.hyperi_dataset, operator: starts_with, value: windows., negate: true }
+        - { field: LogAttributes.hyperi_dataset, operator: starts_with, value: macos., negate: true }
+        - { field: LogAttributes, operator: exists }
+    - all:
+        - { field: event.message, operator: starts_with, value: <Event }
+        - { field: event.message, operator: includes, value: '<Provider Name="Linux-Sysmon"' }
+        - { field: source.type, operator: equals, value: file }
+    # A line of Sysmon's own file still has its syslog header. The sender names the file.
+    - all:
+        - { field: log.file.path, operator: starts_with, value: /var/log/sysmon }
+        - { field: message, operator: includes, value: '<Provider Name="Linux-Sysmon"' }
+    - all:
+        - { field: event.path, operator: starts_with, value: /var/log/sysmon }
+        - { field: event.message, operator: includes, value: '<Provider Name="Linux-Sysmon"' }
+    # hyperi-agent's journal entries. One of the kernel's audit has no type= or msg=audit( text.
+    - { field: event._TRANSPORT, operator: equals, value: audit }
+    - all:
+        - { field: event.MESSAGE, operator: starts_with, value: "<Event" }
+        - { field: event.MESSAGE, operator: includes, value: '<Provider Name="Linux-Sysmon"' }
+    # hyperi-agent's record as JSON text over syslog, where a quote inside a value is escaped.
+    - all:
+        - { field: appname, operator: equals, value: hyperi-agent }
+        - any:
+            - { field: message, operator: includes, value: '"message":"type=' }
+            - { field: message, operator: includes, value: '"message":"node=' }
+        - { field: message, operator: includes, value: " msg=audit(" }
+        - { field: message, operator: includes, value: '"source":{"type":"file"' }
+    - all:
+        - { field: appname, operator: equals, value: hyperi-agent }
+        - { field: message, operator: includes, value: '"message":"<Event' }
+        - { field: message, operator: includes, value: '<Provider Name=\"Linux-Sysmon\"' }
+        - { field: message, operator: includes, value: '"source":{"type":"file"' }
+    # Records an agent has parsed already.
+    - { field: auditd.log.record_type, operator: exists }
+    - { field: auditd.message_type, operator: exists }
+    - { field: winlog.channel, operator: equals, value: Linux-Sysmon/Operational }
+schema:
+  meta_schema: meta/elastic/ecs
+  derived_schema: derived/endpoint/linux
+  additional_fields: additional/endpoint/linux
+transform:
+  engine: elastic
+  variant: filebeat.linux_endpoint.default
+catalogue:
+  package: endpoint
+  data_stream: linux
+  datasets: [linux.auditd, linux.sysmon]
+  intakes: [edge_integration_linux, hyperi_agent]
+  variants:
+    - filebeat.linux_endpoint.default

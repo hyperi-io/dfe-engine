@@ -1,0 +1,34 @@
+# Catalogue source macos-audit: the POST /sources write body that creates it.
+# See docs/catalogue.md.
+
+source: macos-audit
+display_name: macos.audit
+description: Endpoint Security events from edge-integration-macos, sent by the Mac or by hyperi-agent.
+match:
+  any:
+    # Syslog, as the Mac frames it.
+    - all:
+        - { field: appname, operator: equals, value: hyperi-audit }
+        - { field: facility, operator: equals, value: local6 }
+    # HTTPS, which has no header: an event, then the integration's records about its own stream.
+    - all:
+        - { field: Image, operator: starts_with, value: / }
+        - { field: event, operator: exists }
+        - { field: seq, operator: exists }
+        - { field: schema_version, operator: exists }
+    - { field: key, operator: equals, value: hyperi_audit_gap }
+    - { field: key, operator: equals, value: hyperi_audit_restart }
+    - { field: key, operator: equals, value: hyperi_audit_status }
+schema:
+  meta_schema: meta/elastic/ecs
+  derived_schema: derived/endpoint/macos
+  additional_fields: additional/endpoint/macos
+transform:
+  engine: elastic
+  variant: filebeat.macos_audit.default
+catalogue:
+  package: macos
+  data_stream: audit
+  intakes: [edge_integration_macos, hyperi_agent]
+  variants:
+    - filebeat.macos_audit.default

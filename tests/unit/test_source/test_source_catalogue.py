@@ -97,7 +97,7 @@ def _save_refusals(*, catalogue: sc.SourceCatalogue, registry: SourceRegistry) -
     """Every entry, intake and variant the create path refuses before it saves, with the reason."""
     refusals = []
     for entry in catalogue.entries.values():
-        for intake in entry.intakes:
+        for intake in (None, *entry.intakes):
             for variant in (entry.variants) or ((None,)):
                 try:
                     write = sc.write_request_for(entry=entry, intake=intake, variant=variant)
@@ -201,6 +201,28 @@ class TestCatalogueEntry:
         entry = fixture_catalogue.entry(name=case["entry"])
         assert entry.default_intake == case["expected_default_intake"]
 
+    @pytest.mark.parametrize(
+        ("intakes", "expected"),
+        [
+            (("receiver", "beats", "hyperi_agent", "fetcher"), "fetcher"),
+            (("hyperi_agent", "beats"), "beats"),
+            (("receiver", "edge_integration_macos", "hyperi_agent"), "hyperi_agent"),
+            (("receiver", "edge_integration_macos"), "edge_integration_macos"),
+            (("edge_integration_macos",), "edge_integration_macos"),
+            (("windows_event", "beats", "hyperi_agent"), "beats"),
+            (("receiver", "windows_event"), "windows_event"),
+            (("receiver",), "receiver"),
+        ],
+    )
+    def test_the_order_the_file_lists_does_not_decide(
+        self, fixture_catalogue: sc.SourceCatalogue, intakes: tuple[Any, ...], expected: str
+    ):
+        entry = replace(fixture_catalogue.entry(name="macos-audit"), intakes=intakes)
+        assert entry.default_intake == expected
+
+    def test_every_intake_has_a_place_in_the_order(self):
+        assert sorted(sc.DEFAULT_ORIGIN_ORDER) == sorted(sc.INTAKES)
+
 
 class TestSourceCatalogue:
     def test_entry(self, fixture_catalogue: sc.SourceCatalogue):
@@ -244,6 +266,18 @@ class TestLoadSourceCatalogue:
             ["cisco-asa"],
             [("Catalogue file skipped", "acme-log.yaml", expected)],
         )
+
+    def test_an_intake_this_engine_does_not_know_costs_that_intake_alone(
+        self, catalogue_warnings: list[dict[str, Any]], tmp_path: Path
+    ):
+        text = WELL_FORMED_ENTRY.read_text(encoding="utf-8")
+        assert text.count("intakes: [beats, receiver]") == 1
+        text = text.replace("[beats, receiver]", "[carrier, beats, email, receiver]")
+        (tmp_path / "cisco-asa.yaml").write_text(text, encoding="utf-8")
+        catalogue = sc.load_source_catalogue(directory=tmp_path)
+        assert catalogue.entry(name="cisco-asa").intakes == ("beats", "receiver")
+        warned = [(warning["entry"], warning["intake"]) for warning in catalogue_warnings]
+        assert warned == [("cisco-asa", "carrier"), ("cisco-asa", "email")]
 
     def test_missing_directory(self, tmp_path: Path):
         root = tmp_path / "catalogue"

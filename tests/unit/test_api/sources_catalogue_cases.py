@@ -38,12 +38,12 @@ class CreateFromCatalogueCase(TypedDict):
 
 CREATE_FROM_CATALOGUE_CASES: list[CreateFromCatalogueCase] = [
     {
-        "id": "default_on_a_beats_and_receiver_entry_with_no_contract_mounted",
+        "id": "every_intake_of_a_beats_and_receiver_entry_with_no_contract_mounted",
         "entry": "cisco-asa",
         "body": {},
         "expected_stored": {
             "fetcher": None,
-            "from_catalogue_intake": "beats",
+            "from_catalogue_intake": None,
             "from_catalogue_item": "cisco-asa",
             "match": {
                 "any": [
@@ -53,6 +53,7 @@ CREATE_FROM_CATALOGUE_CASES: list[CreateFromCatalogueCase] = [
                         "value": "cisco_asa.log",
                     },
                     {"field": "event.dataset", "operator": "equals", "value": "cisco_asa.log"},
+                    {"field": "_source", "operator": "equals", "value": "cisco-asa"},
                 ]
             },
             "meta_schema": "meta/elastic/ecs",

@@ -19,11 +19,13 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 SYNTHETIC_FIELD_DESCRIPTION = (
-    "Mark events synthetic: tags.synthetic=true for an object tags, or a "
-    "'synthetic' keyword in the list for an ECS keyword-array tags"
+    "Mark events synthetic in _tags and in tags, whichever of them the event "
+    "has, or in tags when it has neither: synthetic=true in an object, or a "
+    "'synthetic' keyword in a list. A sampled synthetic value is replaced"
 )
 EXTRA_TAGS_DESCRIPTION = (
-    "Extra tags merged into events (refused for a pack whose tags is a keyword list)"
+    "Extra tags merged into the event's _tags, or its tags when it has no _tags "
+    "(refused where that field is a keyword list)"
 )
 
 

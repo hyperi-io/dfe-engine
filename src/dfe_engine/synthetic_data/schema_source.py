@@ -14,7 +14,7 @@ Column semantics come from the heuristic classifier, overridden per column by
 optional ``synthetic:`` hints authored in the schema YAML.
 
 Every event is marked ``tags.synthetic: true`` by default (the common header
-maps ``first(tags/_tags/...)`` into ``_tags``), so synthetic data is always
+maps ``first(_tags/tags/...)`` into ``_tags``), so synthetic data is always
 distinguishable downstream. A pack whose own ``tags`` is a string or list (an
 ECS keyword array) gets ``synthetic`` appended to that list instead. Overridable
 for the rare demo that must not show the marker.
@@ -176,10 +176,10 @@ class SchemaEventFactory:
         scenarios: Schema-level coherent shapes (``load_synthetic_scenarios``
             output). One is drawn per event and overrides hints for the
             columns it names.
-        tags: Extra tags merged into the event's ``tags`` object. A pack whose
-            ``tags`` is a string or list cannot take them and refuses.
-        mark_synthetic: Emit ``tags.synthetic: true``, or the ``synthetic``
-            keyword where ``tags`` is a list (default on).
+        tags: Extra tags merged into the event's ``_tags``, or ``tags`` without
+            one. A string or list cannot take them and refuses.
+        mark_synthetic: Set ``synthetic: true`` in the event's ``_tags`` and
+            ``tags``, or the ``synthetic`` keyword in a list (default on).
     """
 
     def __init__(
@@ -200,7 +200,7 @@ class SchemaEventFactory:
         self._scenario_weights = [s.weight for s in self.scenarios]
         self.tags = dict(tags or {})
         if mark_synthetic:
-            self.tags.setdefault(SYNTHETIC_TAG, True)
+            self.tags[SYNTHETIC_TAG] = True
         self._plan: list[tuple[SchemaColumn, list[_PathSegment], Inference]] = []
         for col in columns:
             segments = parse_source_path(col.expr or "")

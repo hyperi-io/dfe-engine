@@ -24,7 +24,7 @@ source: filebeat                        # The _source label -- immutable identif
 display_name: Filebeat
 description: Elastic Filebeat log collector
 # from_catalogue_item: okta             # Catalogue entry name. Omitted when the source was written by hand
-# from_catalogue_intake: beats          # Intake selected for that entry: beats | receiver | fetcher
+# from_catalogue_intake: beats          # The one intake selected for that entry, omitted when the source takes every one it lists: beats | receiver | fetcher | hyperi_agent | edge_integration_linux | edge_integration_macos | windows_event
 state: active                           # active | dormant | disabled (see source-registry.md)
 
 # --- Flow (optional; see source-flow.md) ---
