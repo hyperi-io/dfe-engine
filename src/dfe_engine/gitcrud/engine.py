@@ -20,7 +20,7 @@ every doc-level operation keeps working against the manifest unchanged.
 """
 
 import builtins
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -50,6 +50,10 @@ _BATCH_CONDITIONAL: ContextVar[list[tuple[str, str]] | None] = ContextVar(
 
 class ResourceNotFoundError(FileNotFoundError):
     """Raised when a named resource does not exist in its class."""
+
+
+class UnreadableResourceError(ValueError):
+    """A resource's file is there, but it can't be read as a YAML mapping."""
 
 
 class UnsafePathError(ValueError):
@@ -261,6 +265,11 @@ class GitCrud:
         """
         return path.is_file() and path.resolve().is_relative_to(self._repo.path.resolve())
 
+    @staticmethod
+    def _there(path: Path) -> bool:
+        """Whether the checkout holds *path*, a link that can't be followed included."""
+        return path.is_symlink() or path.is_file()
+
     def check(self, cls_name: str, name: str, doc: dict) -> None:
         """Run the class's own ``check`` on a doc about to be written, where it names one.
 
@@ -343,9 +352,7 @@ class GitCrud:
             if not directory.is_dir():
                 return []
             if cls.is_bundle:
-                return sorted(
-                    p.name for p in directory.iterdir() if self._readable(p / cls.manifest)
-                )
+                return sorted(p.name for p in directory.iterdir() if self._there(p / cls.manifest))
             n = len(cls.suffix)
             # A nested class keeps its resources in a tree, so the name a caller
             # reads back is the path from the class directory, not the filename.
@@ -353,11 +360,16 @@ class GitCrud:
             return sorted(
                 p.relative_to(directory).as_posix()[:-n]
                 for p in directory.glob(pattern)
-                if self._readable(p)
+                if self._there(p)
             )
 
     def get(self, cls_name: str, name: str) -> dict:
-        """Read a resource's YAML doc."""
+        """Read a resource's YAML doc.
+
+        Raises:
+            ResourceNotFoundError: There is no such file.
+            ValueError: Or another of ``STORED_YAML_ERRORS``: it holds no YAML mapping.
+        """
         cls = self._cls(cls_name)
         with self.reading():
             return self._read_doc(cls, name)
@@ -365,9 +377,18 @@ class GitCrud:
     def _read_doc(self, cls: ResourceClass, name: str) -> dict:
         """Load a resource's YAML doc off the working tree. Caller holds the guard."""
         f = self._file(cls, name)
+        rel = self._rel(cls, name)
+        if not self._there(f):
+            raise ResourceNotFoundError(rel)
         if not self._readable(f):
-            raise ResourceNotFoundError(self._rel(cls, name))
-        return yaml_load_scoped(f) or {}
+            raise UnreadableResourceError(f"{rel} is a link out of the deploy repo")
+        try:
+            doc = yaml_load_scoped(f) or {}
+        except OSError as exc:
+            raise UnreadableResourceError(f"{rel} can't be read") from exc
+        if not isinstance(doc, dict):
+            raise UnreadableResourceError(f"{rel} is not a YAML mapping")
+        return doc
 
     def get_remote(self, cls_name: str, name: str) -> dict:
         """Read a resource's YAML doc as the REMOTE deploy repo holds it right now.
@@ -452,6 +473,7 @@ class GitCrud:
         branch: str,
         deletions: builtins.list[str] | None = None,
         create_only: bool = False,
+        edits: Collection[str] = (),
     ) -> PublishResult:
         """Publish one resource's write, conditional on base_revision through the push.
 
@@ -473,6 +495,7 @@ class GitCrud:
                 branch=branch or None,
                 expected_head=base_revision,
                 create_only=create_only,
+                edits=edits,
             )
         except GitopsHeadMovedError as exc:
             raise self._conflict(cls_name, name) from exc
@@ -516,32 +539,56 @@ class GitCrud:
 
     def put_many(
         self,
-        items: builtins.list[tuple[str, str, dict]],
+        items: Sequence[tuple[str, str, dict]],
         actor: str,
         message: str,
         branch: str = "",
+        *,
+        deletions: Sequence[tuple[str, str]] = (),
         base_revision: str | None = None,
+        create_only: bool = False,
+        edits: Collection[tuple[str, str]] = (),
     ) -> PublishResult:
-        """Write several resources in ONE commit (atomic actions).
+        """Write and delete several resources in ONE commit (atomic actions).
 
-        items: list of (cls_name, name, doc). All land in a single commit so a
-        defined action that touches N resources is one atomic change. ``branch``
-        routes them to a review branch (PR mode) instead of the tracked branch.
+        A defined action that touches N resources is one atomic change. ``branch``
+        routes it to a review branch (PR mode) instead of the tracked branch.
+
+        Args:
+            items: Each resource to write, as (cls_name, name, doc).
+            actor: Who made the change.
+            message: The commit message.
+            branch: The review branch, empty for the tracked one.
+            deletions: Each resource to remove, as (cls_name, name), never a bundle.
+            base_revision: The head the change was worked out from.
+            create_only: Refuse the whole change when any item but *edits* is already there.
+            edits: The items a ``create_only`` change may write over, as (cls_name, name).
 
         Raises:
-            ConcurrencyConflictError: The head moved off base_revision, naming the first item.
+            ConcurrencyConflictError: The head moved off base_revision. It names the
+                first resource of the change.
+            ResourceExistsError: ``create_only``, and an item is there.
+            ValueError: A deletion names a bundle, whose payload files would stay.
         """
+        if bundles := [f"{c}/{n}" for c, n in deletions if self._cls(c).is_bundle]:
+            raise ValueError(f"a bundle is deleted by itself: {', '.join(bundles)}")
         artifacts: dict[str, str] = {}
         for cls_name, name, doc in items:
             cls = self._cls(cls_name)
             rel = self._rel(cls, name)
             artifacts[rel] = self._yaml(cls, name, rel, doc)
-        message = with_actor(message, actor)
-        if base_revision is None or not items:
-            return self._repo.publish(artifacts, message, branch=branch or None)
-        cls_name, name, _doc = items[0]
+        named = [(cls_name, name) for cls_name, name, _ in items] + list(deletions)
+        if not named:
+            return PublishResult(changed=False)
         return self._publish(
-            cls_name, name, artifacts, message, base_revision=base_revision, branch=branch
+            *named[0],
+            artifacts,
+            with_actor(message, actor),
+            base_revision=base_revision,
+            branch=branch,
+            deletions=[self._rel(self._cls(cls_name), name) for cls_name, name in deletions],
+            create_only=create_only,
+            edits=[self._rel(self._cls(cls_name), name) for cls_name, name in edits],
         )
 
     def payloads(self, cls_name: str, name: str) -> builtins.list[str]:
@@ -686,7 +733,7 @@ class GitCrud:
         # Absence is decided against the tree, so a stale one 404s a resource
         # another replica created and leaves it deployed.
         with self.reading():
-            if not self._file(cls, name).is_file():
+            if not self._there(self._file(cls, name)):
                 raise ResourceNotFoundError(self._rel(cls, name))
             deletions = [self._rel(cls, name)]
             if cls.is_bundle:

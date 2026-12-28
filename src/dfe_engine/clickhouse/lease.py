@@ -79,7 +79,9 @@ def write_settings_for(engine: str, replicas: int) -> dict[str, int]:
     the quorum settings as not applicable to it, so they are left off there.
     ``insert_quorum = 'auto'`` never resolves on a single replica and refuses every
     later write behind it, so elsewhere the majority is counted. ClickHouse refuses a
-    sequential quorum on an async insert, so every write is synchronous.
+    sequential quorum on an async insert, so every write is synchronous. An INSERT
+    SELECT opens a sink per thread, and one finding another's part short of its quorum
+    fails the statement after the row landed, so each runs on one thread.
     """
     if engine.startswith("Shared"):
         return {"async_insert": 0}
@@ -88,6 +90,8 @@ def write_settings_for(engine: str, replicas: int) -> dict[str, int]:
         "insert_quorum_parallel": 0,
         "insert_quorum_timeout": QUORUM_TIMEOUT_MS,
         "async_insert": 0,
+        "max_threads": 1,
+        "max_insert_threads": 1,
     }
 
 

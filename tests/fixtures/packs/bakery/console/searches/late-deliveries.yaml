@@ -1,0 +1,5 @@
+name: Late deliveries
+source: deliveries
+select: _timestamp, _json
+where: late
+whereLanguage: lucene

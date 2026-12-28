@@ -249,16 +249,16 @@ def test_a_delete_held_for_review_keeps_the_topics_and_the_records(
     _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
     removed: list[str] = []
 
-    def remove_topics(source, settings):
-        removed.append(source.source)
-        return [], []
+    def remove_topics(name, topics, settings):
+        removed.append(name)
+        return topics, []
 
-    monkeypatch.setattr(sources_module, "_remove_source_topics", remove_topics)
+    monkeypatch.setattr(sources_module, "_remove_topics_named", remove_topics)
     forgotten: list[str] = []
     monkeypatch.setattr(
-        SourceRegistry,
-        "_forget_deployment_records",
-        lambda self, name, store: forgotten.append(name),
+        sources_module.SourceDeploymentStore,
+        "delete_source_records",
+        lambda self, name: forgotten.append(name),
     )
 
     resp = client.delete(f"{SOURCES}/fw-logs", headers=admin_headers)
@@ -336,11 +336,11 @@ def test_a_bulk_write_held_for_review_is_listed_apart_and_left_alone(
     _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
     removed: list[str] = []
 
-    def remove_topics(source, settings):
-        removed.append(source.source)
-        return [], []
+    def remove_topics(name, topics, settings):
+        removed.append(name)
+        return topics, []
 
-    monkeypatch.setattr(sources_module, "_remove_source_topics", remove_topics)
+    monkeypatch.setattr(sources_module, "_remove_topics_named", remove_topics)
 
     resp = client.post(
         f"{SOURCES}/bulk",

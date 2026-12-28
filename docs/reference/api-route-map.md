@@ -6,17 +6,17 @@ One row per operation in the app's spec, which holds every operation a deploymen
 
 ## Summary
 
-The 346 operations, by what happens to each:
+The 352 operations, by what happens to each:
 
 | Status | Operations | Meaning |
 | --- | ---: | --- |
 | moved | 88 | A new path, method or both |
 | merged into | 10 | Folded into the operation **New** names |
-| unchanged | 50 | Same method and path |
+| unchanged | 56 | Same method and path |
 | frozen | 55 | Kept as it is |
 | decide | 143 | Not placed yet: see its question |
 | removed | 0 | Gone, with nothing in its place |
-| total | 346 | - |
+| total | 352 | - |
 
 ## Questions
 
@@ -355,6 +355,30 @@ The operation id and CLI command of each new path under orgs:
 | `PUT /orgs/{org}/ingest-credentials/{credential}` | `orgs.ingest-credentials.apply` | `dfe orgs ingest-credentials apply` |
 | `DELETE /orgs/{org}/ingest-credentials/{credential}` | `orgs.ingest-credentials.delete` | `dfe orgs ingest-credentials delete` |
 | `POST /orgs/{org}/ingest-credentials/{credential}/rotate` | `orgs.ingest-credentials.rotate` | `dfe orgs ingest-credentials rotate` |
+
+## packs
+
+6 operations under packs, where each goes and how many consumer files name its old path:
+
+| Old | New | Status | Consumers |
+| --- | --- | --- | ---: |
+| `GET /packs` | `GET /packs` | unchanged | 0 |
+| `GET /packs/{name}` | `GET /packs/{name}` | unchanged | 0 |
+| `POST /packs/{name}/install` | `POST /packs/{name}/install` | unchanged | 0 |
+| `POST /packs/{name}/plan` | `POST /packs/{name}/plan` | unchanged | 0 |
+| `POST /packs/{name}/remove` | `POST /packs/{name}/remove` | unchanged | 0 |
+| `POST /packs/{name}/update` | `POST /packs/{name}/update` | unchanged | 0 |
+
+The operation id and CLI command of each new path under packs:
+
+| New | Operation id | CLI |
+| --- | --- | --- |
+| `GET /packs` | `packs.list` | `dfe packs list` |
+| `GET /packs/{name}` | `packs.get` | `dfe packs get` |
+| `POST /packs/{name}/install` | `packs.install` | `dfe packs install` |
+| `POST /packs/{name}/plan` | `packs.plan` | `dfe packs plan` |
+| `POST /packs/{name}/remove` | `packs.remove` | `dfe packs remove` |
+| `POST /packs/{name}/update` | `packs.update` | `dfe packs update` |
 
 ## schemas
 

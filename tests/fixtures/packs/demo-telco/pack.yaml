@@ -1,0 +1,19 @@
+# Project:   dfe-engine
+# File:      tests/fixtures/packs/demo-telco/pack.yaml
+# Purpose:   The manifest of the telco demo's sources, rules and hunts
+# Language:  YAML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+name: demo-telco
+title: Mobile network demo
+version: 1.0.0
+summary: Cell KPIs, core probe records and BGP updates, with dashboards, a rule and a hunt on each.
+licence: BUSL-1.1
+needs:
+  dfe: ">=2.2"
+parameters:
+  bgp_org:
+    type: org
+    description: The org the fetched BGP updates belong to.

@@ -28,6 +28,7 @@ def test_default_registry_classes_are_the_rbac_prefixes():
         "helmvars",
         "hunt",
         "library",
+        "packs",
         "rule",
         "schema",
         "source",

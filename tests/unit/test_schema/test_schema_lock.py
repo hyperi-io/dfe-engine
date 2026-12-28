@@ -45,6 +45,8 @@ def test_a_replicated_or_plain_table_takes_a_counted_quorum_and_a_synchronous_wr
         "insert_quorum_parallel": 0,
         "insert_quorum_timeout": 10_000,
         "async_insert": 0,
+        "max_threads": 1,
+        "max_insert_threads": 1,
     }
 
 
@@ -97,6 +99,7 @@ class _RecordingClient:
 
     reads: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     inserts: list[list[list[Any]]] = field(default_factory=list)
+    sent: list[dict[str, int]] = field(default_factory=list)
 
     def query(self, sql: str, parameters: dict[str, Any] | None = None, **_: Any) -> _Result:
         if "system.tables" in sql:
@@ -106,8 +109,9 @@ class _RecordingClient:
         self.reads.append((sql, parameters or {}))
         return _Result([])
 
-    def insert(self, table: str, rows: list[list[Any]], **_: Any) -> None:
+    def insert(self, table: str, rows: list[list[Any]], *, settings: dict, **_: Any) -> None:
         self.inserts.append(rows)
+        self.sent.append(settings)
 
 
 _HELD_AT = datetime(2026, 1, 2, 3, 4, 5, 678000, tzinfo=UTC)
@@ -134,6 +138,7 @@ def test_a_claim_and_its_marker_carry_the_locks_name(lock_name, name):
     assert claim[0] == name
     assert marker[0] == f"{name}/claim/pod/1/2026-01-02T03:04:05.678+00:00"
     assert marker[1:] == claim[1:]
+    assert client.sent == [write_settings_for("ReplicatedReplacingMergeTree", 3)]
 
 
 @pytest.mark.parametrize(
@@ -151,6 +156,7 @@ def test_a_release_ends_the_claim_and_marker_under_the_locks_name(lock_name, nam
 
     claim, marker = client.inserts[0]
     assert (claim[0], claim[4]) == (name, 1)
+    assert client.sent == [write_settings_for("ReplicatedReplacingMergeTree", 3)]
     assert marker[0].startswith(f"{name}/claim/pod/1/")
     assert marker[4] == 1
 

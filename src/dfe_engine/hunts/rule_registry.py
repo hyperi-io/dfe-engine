@@ -34,7 +34,8 @@ if TYPE_CHECKING:
     from dfe_engine.hunts.deploy_repo import DeployRepoStore
 
 
-def _rule_to_yaml_dict(rule: Rule) -> dict[str, Any]:
+def rule_to_yaml_dict(rule: Rule) -> dict[str, Any]:
+    """Return the doc a rule is stored as, under its own file name."""
     data = rule.model_dump()
     data.pop("rule_id", None)
     display = data.pop("name")
@@ -369,7 +370,7 @@ class RuleRegistry:
         """
         return self._put_raw(
             rule.rule_id,
-            _rule_to_yaml_dict(rule),
+            rule_to_yaml_dict(rule),
             created_by=created_by,
             create_only=create_only,
             expected=expected,

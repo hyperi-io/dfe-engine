@@ -1,0 +1,15 @@
+# Project:   dfe-engine
+# File:      tests/fixtures/packs/demo-telco/hunts/demo-telco-weak-signal.yaml
+# Purpose:   The telco demo's hunt, running its weak-signal rule every five minutes
+# Language:  YAML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+name: demo-telco-weak-signal
+display_name: Cells with a very weak signal
+cron: "*/5 * * * *"
+rules:
+  - demo-telco-weak-signal
+global_source_table_name: ran-kpis
+checkpoint_timestamp_field: _timestamp_load

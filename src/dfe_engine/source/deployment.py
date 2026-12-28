@@ -22,7 +22,12 @@ from dfe_engine.schema.applier import (
     ttl_move,
 )
 from dfe_engine.schema.schema_builder_v2 import SchemaBuilderV2, SchemaBuildResult
-from dfe_engine.source.models import Source, semver_tuple, validate_source_name
+from dfe_engine.source.models import (
+    Source,
+    semver_tuple,
+    table_fingerprint,
+    validate_source_name,
+)
 from dfe_engine.source.type_registry import TypeRegistry
 from dfe_engine.yaml_utils import yaml_dump, yaml_load
 
@@ -270,6 +275,13 @@ class SourceDeployDocument(BaseModel):
     deployed_version: str | None = Field(
         default=None,
         description="Last successfully deployed version (at most one live deploy)",
+    )
+    table: str | None = Field(
+        default=None,
+        description=(
+            "Fingerprint of the table the deployed version made, null in a record from "
+            "before it was kept"
+        ),
     )
     versions: dict[str, SchemaDeployResult] = Field(default_factory=dict)
     views_version: str | None = Field(
@@ -697,70 +709,32 @@ class SourceDeploymentStore:
 
     @staticmethod
     def _load_yaml_dict(path: Path) -> dict[str, Any] | None:
-        if not path.is_file():
+        try:
+            data = yaml_load(path)
+        except FileNotFoundError:
             return None
-        data = yaml_load(path)
-        return data if isinstance(data, dict) else None
-
-    def _migrate_legacy_version_files(
-        self,
-        root: Path,
-        source_name: str,
-        *,
-        version_key: str = "version",
-        track_deployed_version: bool = False,
-    ) -> dict[str, Any] | None:
-        """Merge ``{root}/{source}/{version}.yaml`` into a single-document dict."""
-        legacy_dir = root / source_name
-        if not legacy_dir.is_dir():
-            return None
-        merged_versions: dict[str, Any] = {}
-        for path in sorted(legacy_dir.glob("*.yaml")):
-            data = self._load_yaml_dict(path)
-            if not data:
-                continue
-            vid = str(data.pop(version_key, path.stem))
-            data.pop("source_name", None)
-            data.pop("source", None)
-            merged_versions[vid] = data
-        if not merged_versions:
-            return None
-        latest = max(merged_versions, key=_semver_sort_key)
-        out: dict[str, Any] = {
-            "source": source_name,
-            "current": latest,
-            "versions": merged_versions,
-        }
-        if track_deployed_version:
-            deployed = None
-            for vid, rec in merged_versions.items():
-                if isinstance(rec, dict) and rec.get("applied"):
-                    deployed = vid
-            out["deployed_version"] = deployed
-        return out
+        except OSError as exc:
+            raise ValueError(f"{path.name} can't be read") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"{path.name} is not a YAML mapping")
+        return data
 
     def _read_document(
         self,
         root: Path,
         source_name: str,
         doc_class: type[TDoc],
-        *,
-        legacy_version_key: str = "version",
-        track_deployed_version: bool = False,
     ) -> TDoc | None:
-        path = self._source_file(root, source_name)
-        data = self._load_yaml_dict(path)
-        if data is None:
-            data = self._migrate_legacy_version_files(
-                root,
-                source_name,
-                version_key=legacy_version_key,
-                track_deployed_version=track_deployed_version,
-            )
-            if data is not None:
-                yaml_dump(data, path)
+        """Read a source's record of one kind, or None.
+
+        Raises:
+            ValueError: Or another of ``STORED_YAML_ERRORS``: the file is no record of it.
+        """
+        data = self._load_yaml_dict(self._source_file(root, source_name))
         if data is None:
             return None
+        if data.get("source") != source_name:
+            raise ValueError(f"it is the record of {data.get('source')!r}")
         return doc_class.model_validate(data)
 
     def save_build(self, artifact: SourceBuildArtifact, source: Source) -> Path:
@@ -798,6 +772,21 @@ class SourceDeploymentStore:
         yaml_dump(doc.model_dump(mode="json"), path)
         return True
 
+    def recorded_names(self) -> list[str]:
+        """The sources with a build, plan or deploy record, readable or not."""
+        roots = (self.builds_dir, self.plans_dir, self.deploys_dir)
+        return sorted({path.stem for root in roots for path in root.glob("*.yaml")})
+
+    def retire_source_records(self, source_name: str) -> None:
+        """Empty a deleted source's records, so a source that takes the name is deployed afresh.
+
+        The empty deploy record keeps the rest of the clean-up due.
+        """
+        left = SourceDeployDocument(source=source_name)
+        yaml_dump(left.model_dump(mode="json"), self._source_file(self.deploys_dir, source_name))
+        for root in (self.builds_dir, self.plans_dir):
+            self._source_file(root, source_name).unlink(missing_ok=True)
+
     def delete_source_records(self, source_name: str) -> list[Path]:
         """Remove every build, plan and deploy record for a source. Return what went.
 
@@ -812,35 +801,6 @@ class SourceDeploymentStore:
                 path.unlink()
                 removed.append(path)
         return removed
-
-    def retire_source_records(self, source_name: str) -> None:
-        """Empty a deleted source's records, leaving a deploy record that still names it.
-
-        The empty record keeps a held delete's cleanup due, and a source that later
-        takes the name reads no history from it.
-        """
-        path = self._source_file(self.deploys_dir, source_name)
-        yaml_dump(SourceDeployDocument(source=source_name).model_dump(mode="json"), path)
-        for root in (self.builds_dir, self.plans_dir):
-            self._source_file(root, source_name).unlink(missing_ok=True)
-
-    @property
-    def _search_removals_dir(self) -> Path:
-        # No source name holds a dot, so this is never a source's own record folder.
-        return self.deploys_dir / ".search-removals"
-
-    def mark_search_removal(self, source_name: str) -> None:
-        """Record that a deleted source's Search source still has to go."""
-        self._search_removals_dir.mkdir(exist_ok=True)
-        self._source_file(self._search_removals_dir, source_name).touch()
-
-    def clear_search_removal(self, source_name: str) -> None:
-        """Drop the mark for a source name, where there is one."""
-        self._source_file(self._search_removals_dir, source_name).unlink(missing_ok=True)
-
-    def pending_search_removals(self) -> list[str]:
-        """Every source name whose Search source is marked to go."""
-        return sorted(path.stem for path in self._search_removals_dir.glob("*.yaml"))
 
     def load_build(self, source_name: str, version: str) -> SourceBuildArtifact | None:
         """The stored build of a source version, or None."""
@@ -886,7 +846,6 @@ class SourceDeploymentStore:
             self.deploys_dir,
             source.source,
             SourceDeployDocument,
-            track_deployed_version=True,
         ) or SourceDeployDocument(
             source=source.source,
             deployed_version=None,
@@ -895,6 +854,7 @@ class SourceDeploymentStore:
         doc.versions[result.version] = result
         if result.applied if deployed is None else deployed:
             doc.deployed_version = result.version
+            doc.table = table_fingerprint(source.versions[result.version])
         doc.versions = _prune_versions_to_source(doc.versions, source)
         path = self._source_file(self.deploys_dir, source.source)
         yaml_dump(doc.model_dump(mode="json"), path)
@@ -919,7 +879,6 @@ class SourceDeploymentStore:
             self.deploys_dir,
             source.source,
             SourceDeployDocument,
-            track_deployed_version=True,
         ) or SourceDeployDocument(source=source.source, deployed_version=None, versions={})
         live = {**doc.live_views, **applied}
         for standard in dropped:
@@ -948,7 +907,6 @@ class SourceDeploymentStore:
             self.deploys_dir,
             source_name,
             SourceDeployDocument,
-            track_deployed_version=True,
         )
 
     def load_deploy(self, source_name: str, version: str) -> SchemaDeployResult | None:
@@ -957,7 +915,6 @@ class SourceDeploymentStore:
             self.deploys_dir,
             source_name,
             SourceDeployDocument,
-            track_deployed_version=True,
         )
         if doc is None or version not in doc.versions:
             return None

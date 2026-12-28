@@ -16,6 +16,7 @@ from collections.abc import Collection
 from typing import TYPE_CHECKING, Protocol
 
 from dfe_engine.source.models import Source
+from dfe_engine.source.registry import SourceUnreadableError
 
 if TYPE_CHECKING:
     from dfe_engine.ingest.models import IngestRules
@@ -42,12 +43,15 @@ class SourceReader(Protocol):
 class SourceSnapshot:
     """A reader that reads each source from another once, for a pass that compiles many times.
 
+    The sources named in *without* are left out of its lists, and can't be read by name.
+
     Every call returns its own copy, as the registry does. A source saved after the
     first read of it is not seen, so a snapshot lives no longer than one pass.
     """
 
-    def __init__(self, reader: SourceReader) -> None:
+    def __init__(self, reader: SourceReader, *, without: Collection[str] = ()) -> None:
         self._reader = reader
+        self._without = without
         self._all: list[Source] | None = None
         self._by_name: dict[str, Source] = {}
 
@@ -57,6 +61,8 @@ class SourceSnapshot:
 
     def get_source(self, source_name: str, /) -> Source:
         """Return the source as the wrapped reader first returned it, raising as it raises."""
+        if source_name in self._without:
+            raise SourceUnreadableError(source_name, "it isn't ready")
         source = self._by_name.get(source_name)
         if source is None:
             source = self._by_name[source_name] = self._reader.get_source(source_name)
@@ -70,7 +76,8 @@ class SourceSnapshot:
         *states* wins over *enabled_only*.
         """
         if self._all is None:
-            self._all = self._reader.get_all_sources()
+            stored = self._reader.get_all_sources()
+            self._all = [s for s in stored if s.source not in self._without]
         if states is not None:
             picked = [s for s in self._all if s.state in states]
         elif enabled_only:

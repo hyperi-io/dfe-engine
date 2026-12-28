@@ -1,0 +1,13 @@
+# Project:   dfe-engine
+# File:      tests/fixtures/packs/bakery/rules/cold-oven.yaml
+# Purpose:   The bakery pack's rule for an oven below temperature
+# Language:  YAML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+name: cold-oven
+display_name: Oven below temperature
+severity: medium
+source: oven-temps
+where_clause: toFloat64OrNull(toString(_json.celsius)) < ${min_celsius}

@@ -1,0 +1,15 @@
+# Project:   dfe-engine
+# File:      tests/fixtures/packs/bakery/hunts/cold-oven.yaml
+# Purpose:   The bakery pack's hunt for a cold oven
+# Language:  YAML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+name: cold-oven
+display_name: Cold ovens
+cron: ${schedule}
+rules:
+  - cold-oven
+global_source_table_name: oven-temps
+checkpoint_timestamp_field: _timestamp_load

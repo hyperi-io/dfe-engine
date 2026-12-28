@@ -1179,6 +1179,36 @@ def engine_restarts(
         drop_database_and_policies(client=ch_client, database=database)
 
 
+@pytest.fixture
+def remote_stack(
+    ch_client: Any, ch_params: dict, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> Iterator[SimpleNamespace]:
+    """The ``stack`` engine API over a deploy repo that pushes to a bare git remote, at ``remote``."""
+    import uuid
+
+    from tests.support.deploy_remote import seeded_remote
+    from tests.support.engine_stack import api_settings
+
+    database = f"dfe_engine_api_{uuid.uuid4().hex[:8]}"
+    settings = api_settings(ch_params=ch_params, database=database, tmp_path=tmp_path)
+    remote, branch = seeded_remote(tmp_path)
+    settings.gitops.enabled = True
+    settings.gitops.local_path = str(tmp_path / "deploy")
+    settings.gitops.mode = "solo"
+    settings.gitops.push = True
+    settings.gitops.repo_url = str(remote)
+    settings.gitops.branch = branch
+    for stack in _engine_api(
+        ch_client=ch_client,
+        database=database,
+        monkeypatch=monkeypatch,
+        settings=settings,
+        tmp_path=tmp_path,
+    ):
+        stack.remote = remote
+        yield stack
+
+
 def _prepare_engine(*, ch_client: Any, monkeypatch: pytest.MonkeyPatch, settings: Any) -> None:
     """Give the harness's ClickHouse the core tables *settings* name, as the engine expects at start."""
     from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager

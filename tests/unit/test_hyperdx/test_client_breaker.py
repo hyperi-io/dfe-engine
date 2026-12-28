@@ -17,6 +17,7 @@ import asyncio
 import socket
 
 import pytest
+from scalo.resilience import CircuitState
 
 from dfe_engine.hyperdx import client as client_module
 from dfe_engine.hyperdx.client import HyperDXClient
@@ -85,14 +86,27 @@ async def test_a_server_error_opens_the_breaker(status: int, audit_events: list[
         assert _skips(audit_events) == 1
 
 
-async def test_a_refused_connection_opens_the_breaker(audit_events: list[dict]):
+async def test_a_pack_change_that_fails_leaves_the_others_to_be_tried():
+    with refusing_api(500, {"error": "one bad pack"}) as server:
+        client = HyperDXClient(base_url=server.base_url, api_key="k")
+
+        assert await client.put_pack("bakery", {}) is None
+        server.status, server.body = 200, {"failed": []}
+
+        assert await client.put_pack("cafe", {}) == []
+
+
+@pytest.mark.parametrize("pack", [False, True], ids=["team", "pack"])
+async def test_a_refused_connection_opens_the_breaker(audit_events: list[dict], pack: bool):
     with socket.socket() as spare:
+        # Bound and never listening, so the port refuses and no one else takes it.
         spare.bind(("127.0.0.1", 0))
         port = spare.getsockname()[1]
-    client = HyperDXClient(base_url=f"http://127.0.0.1:{port}", api_key="k")
+        client = HyperDXClient(base_url=f"http://127.0.0.1:{port}", api_key="k")
 
-    assert await client.get_team() is None
-    assert await client.get_team() is None
+        first = client.put_pack("bakery", {}) if pack else client.get_team()
+        assert await first is None
+        assert await client.get_team() is None
 
     assert _skips(audit_events) == 1
 
@@ -136,6 +150,21 @@ async def test_the_breaker_reprobes_once_its_window_has_passed():
 
         server.status, server.body = 200, TEAM
 
+        assert await client.get_team() == TEAM
+
+
+@pytest.mark.usefixtures("reprobe_at_once")
+async def test_a_pack_change_that_fails_as_the_probe_leaves_the_breaker_open():
+    with refusing_api(503, {"error": "down"}) as server:
+        client = HyperDXClient(base_url=server.base_url, api_key="k")
+        assert await client.get_team() is None
+
+        seen = len(server.paths)
+        assert await client.put_pack("bakery", {}) is None
+
+        assert len(server.paths) == seen + 1
+        assert client._breaker.state is not CircuitState.CLOSED
+        server.status, server.body = 200, TEAM
         assert await client.get_team() == TEAM
 
 

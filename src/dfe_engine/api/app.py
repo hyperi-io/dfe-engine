@@ -187,6 +187,7 @@ def _seed_orgs(app: FastAPI, settings: DFESettings, *, auth_dir: Path) -> None:
             accounts=accounts,
             providers=OIDCProviderRegistry(auth_dir / "oidc-providers"),
             secrets=getattr(app.state, "dfe_secrets", None) or build_secrets(settings.secrets),
+            deploy_repo=getattr(app.state, "gitcrud", None),
         )
         seed_orgs(
             stores=stores,
@@ -255,7 +256,7 @@ def _compile_deploy_repo(
     Returns:
         Whether the apps were reconciled, and the transforms deployed when they were.
     """
-    from dfe_engine.api.v1.sources import transform_instances
+    from dfe_engine.api.v1.sources import table_made, transform_instances
     from dfe_engine.appmgmt import appconfig, derived
     from dfe_engine.ingest.store import IngestStore
     from dfe_engine.orgs.tenancy import Tenancy
@@ -269,11 +270,18 @@ def _compile_deploy_repo(
         Exception
     ) as exc:  # seeded again on the next start, a source binding it refused till then
         logger.warning("compatibility profiles not seeded at startup", error=str(exc))
-    if source_registry is not None:
+    # Behind a remote that doesn't answer, this clone may hold less than main does.
+    if source_registry is not None and gitcrud.repo.follow_remote():
         try:
             transforms = transform_instances(gitcrud)
             tenancy = Tenancy.read(app.state.org_registry)
-            for line in derived.reconcile(gitcrud, source_registry, settings, tenancy=tenancy):
+            for line in derived.reconcile(
+                gitcrud,
+                source_registry,
+                settings,
+                tenancy=tenancy,
+                has_table=functools.partial(table_made, settings),
+            ):
                 logger.info("Reconciled app overlay with the sources", change=line)
             reconciled = True
         except Exception as exc:  # the apps are still reconciled on the next source write
@@ -831,6 +839,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             )
             if source_registry is not None
             else tuple,
+            stored_names=source_registry.stored_names if source_registry is not None else tuple,
         )
         registration.start()
         app.state.engine_sources_registration = registration
@@ -910,6 +919,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             secrets=app.state.dfe_secrets,
             registry=app.state.org_registry,
             clear_saved=app.state.saved_objects,
+            deploy_repo=app.state.gitcrud,
         ),
         on_providers_removed=functools.partial(refresh_relying_party, app),
     )
@@ -1056,31 +1066,28 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
     report_versions()
 
-    # Production+team holds a source deploy until its review merges, and main is read
-    # here on a timer for the ones that have. Elsewhere no write is held, and the timer
-    # only retries the Search removals a delete left behind.
-    from dfe_engine.gitcrud.auto_merge import gate
-
+    # What main holds is brought into step here on a timer, whoever wrote it: a merged
+    # review, a pack, or an engine that stopped before it finished.
     if gitcrud is not None:
-        from dfe_engine.api.v1.sources import converge_merged_deploys, retry_search_removals
+        from dfe_engine.api.v1.packs import converge_main
         from dfe_engine.auth.account_durability import settle_kept_passwords
         from dfe_engine.governance.ch.trigger import request_every
 
         loop = asyncio.get_running_loop()
-        held = not gate(settings.env, settings.gitops.mode)[0]
-        timed_pass = converge_merged_deploys if held else retry_search_removals
 
         def run_timed_pass() -> Any:
             settle_kept_passwords(gitcrud, app.state.account_store)
-            # On the app's loop, which owns the HyperDX client both passes write through.
-            return asyncio.run_coroutine_threadsafe(timed_pass(app), loop).result()
+            # On the app's loop, which owns the HyperDX client the pass writes through.
+            return asyncio.run_coroutine_threadsafe(converge_main(app), loop).result()
 
-        trigger = ReconcileTrigger(
-            run_timed_pass, reconcile="merged_deploys" if held else "search_removals"
+        app.state.merged_deploy_converge = ReconcileTrigger(
+            run_timed_pass, reconcile="merged_deploys"
         )
-        setattr(app.state, "merged_deploy_converge" if held else "search_removal_retry", trigger)
         app.state.source_ticker = asyncio.create_task(
-            request_every(trigger, settings.gitops.converge_interval_seconds), name="source-ticker"
+            request_every(
+                app.state.merged_deploy_converge, settings.gitops.converge_interval_seconds
+            ),
+            name="source-ticker",
         )
 
     from dfe_engine.api.mirror_retry import start_mirror_retry
@@ -1089,6 +1096,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
     async def attach_deploy_repo() -> None:
         """One try at what start does with the deploy repo, for one that was not there."""
+        from dfe_engine.api.v1.oidc_providers import refresh_relying_party
         from dfe_engine.api.write_turn import background_write_turn
         from dfe_engine.governance.ch import TRIGGER_ATTRIBUTES
 
@@ -1111,6 +1119,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                 # The timer settles only what the app's own store lists.
                 app.state.account_store.unsettled.update(taken.stores[0].unsettled)
                 crud.repo.release()
+        # Seeding may have finished an org's delete, which takes its sign-in providers.
+        await refresh_relying_party(app)
         if state.transient:
             earlier = getattr(app.state, "schema_retry", None)
             if earlier is not None:
@@ -1179,10 +1189,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     if source_ticker is not None:
         source_ticker.cancel()
         await asyncio.gather(source_ticker, return_exceptions=True)
-    for attribute in ("merged_deploy_converge", "search_removal_retry"):
-        if (source_trigger := getattr(app.state, attribute, None)) is not None:
-            # A run reads the registries and the deploy repo, so it ends before they close.
-            await asyncio.to_thread(source_trigger.close, 10.0)
+    merged_deploy_converge = getattr(app.state, "merged_deploy_converge", None)
+    if merged_deploy_converge is not None:
+        # A run reads the registries and the deploy repo, so it ends before they close.
+        await asyncio.to_thread(merged_deploy_converge.close, 10.0)
     from dfe_engine.governance.ch import TRIGGER_ATTRIBUTES
 
     for attribute in (*TRIGGER_ATTRIBUTES, "saved_objects_reconcile"):

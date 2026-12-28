@@ -214,6 +214,35 @@ class TestSeeding:
         assert store.load_deploy("default", current) is None
         assert store.load_deploy("main", current) is not None
 
+    @pytest.mark.parametrize("fault", ["taken", "unparsable", "records-stay"])
+    def test_a_stale_core_source_goes_only_while_it_is_one(
+        self, registry, tmp_path, monkeypatch, fault
+    ):
+        settings = _settings(root=tmp_path)
+        _store_stale_core_source(registry, settings, "default")
+        if fault == "taken":
+            # An operator's source took the name after the stale ones were listed.
+            monkeypatch.setattr(registry, "core_source_names", lambda: ["default"])
+            registry.delete_source("default", core_reconcile=True)
+            registry.create_source_from_write(
+                {"source": "default", "match": {"field": "_source", "value": "x"}}
+            )
+        elif fault == "unparsable":
+            path = tmp_path / "sources" / "default.yaml"
+            yaml_dump({"source": "default", "resource_type": "core", "state": "no-such"}, path)
+        else:
+
+            def refused(*_args):
+                raise PermissionError("not yours")
+
+            monkeypatch.setattr(SourceDeploymentStore, "delete_source_records", refused)
+
+        seed_core_sources(registry=registry, settings=settings, tables_bootstrapped=True)
+
+        assert registry.source_exists("default") is (fault == "taken")
+        store = SourceDeploymentStore.from_settings(settings)
+        assert store.load_deploy("main", LANDING_DEFINITION["current"]) is not None
+
     def test_a_changed_definition_replaces_the_stored_one(self, registry, tmp_path):
         # An engine upgrade re-seeds the schemas tree. A stored core source that never
         # followed would pin the deployment to the definition it first started on.

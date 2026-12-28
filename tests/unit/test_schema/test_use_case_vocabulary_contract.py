@@ -43,6 +43,7 @@ ACCEPTED: frozenset[str] = frozenset(REGISTRY["use_cases"])
 # test_loader_directive_contract.py.
 EXPECTED_VOCABULARY = frozenset(
     {
+        "caseless_search",
         "dimension",
         "exact_match",
         "key_search",

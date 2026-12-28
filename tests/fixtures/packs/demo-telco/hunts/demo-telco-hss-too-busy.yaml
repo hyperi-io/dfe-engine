@@ -1,0 +1,15 @@
+# Project:   dfe-engine
+# File:      tests/fixtures/packs/demo-telco/hunts/demo-telco-hss-too-busy.yaml
+# Purpose:   The telco demo's hunt, running its HSS overload rule every five minutes
+# Language:  YAML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+name: demo-telco-hss-too-busy
+display_name: HSS overload on S6a
+cron: "*/5 * * * *"
+rules:
+  - demo-telco-hss-too-busy
+global_source_table_name: core-probes
+checkpoint_timestamp_field: _timestamp_load

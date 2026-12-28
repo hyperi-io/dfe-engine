@@ -55,6 +55,7 @@ class TestTypeRegistryLoading:
 
     def test_all_use_cases_present(self, registry: TypeRegistry):
         expected = {
+            "caseless_search",
             "dimension",
             "exact_match",
             "range",

@@ -23,7 +23,6 @@ Every assertion reads ``system.tables`` on a real server.
 """
 
 import functools
-import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -205,18 +204,18 @@ def test_a_pass_that_cannot_get_the_lease_runs_again_once_it_is_free(ch_client, 
             result = _pass(stack)
         except SchemaLockBusyError:
             attempts.append("busy")
+            # Freed by the refused pass, so a stalled host can't free it before one ran.
+            if len(attempts) == 1:
+                holder.release()
             raise
         attempts.append("applied")
         return result
 
     trigger = _trigger(run)
-    releaser = threading.Timer(2.5, holder.release)
-    releaser.start()
     try:
         trigger.request()
         assert trigger.wait_idle(60.0)
     finally:
-        releaser.join()
         trigger.close(10.0)
 
     assert attempts[0] == "busy"

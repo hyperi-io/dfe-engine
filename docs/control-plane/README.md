@@ -354,6 +354,7 @@ Frontend work starts at the [UI API guide](ui-api-guide.md).
 | [governed-ops-design.md](governed-ops-design.md) | GitCrud and the write path for helm vars |
 | [governed-ops-actions.md](governed-ops-actions.md) | curated actions, protected vars, action params |
 | [gitops-commit-standard.md](gitops-commit-standard.md) | machine-commit conventions for gitops repos |
+| [packs.md](packs.md) | installing, updating and removing a pack of sources, rules and hunts |
 | [synthetic-data.md](synthetic-data.md) | reference packs, lookalike scrub, demo streams |
 | [ui-api-guide.md](ui-api-guide.md) | frontend integration guide and endpoint reference |
 | [type-safety-sync.md](type-safety-sync.md) | OpenAPI and RBAC-scope type sync to dfe-ui |

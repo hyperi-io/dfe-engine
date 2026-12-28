@@ -173,6 +173,8 @@ def _require_class_read(request: Request, user: AuthContext, rc: ResourceClass) 
             check_own_org_action(request, user, scopes_dict["account_read"])
         case "hunts":
             check_platform_action(request, user, scopes_dict["hunt_read"])
+        case "packs":
+            check_platform_action(request, user, scopes_dict["packs_read"])
         case "roles":
             check_action(request, user, scopes_dict["role_read"])
 

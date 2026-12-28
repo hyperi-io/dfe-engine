@@ -448,6 +448,17 @@ def test_a_write_that_meets_the_attach_waits_for_it_to_finish(tmp_path: Path):
     assert pushed
 
 
+def test_the_attach_reads_the_sign_in_providers_again(tmp_path: Path):
+    """What it seeds can finish an org's delete, which takes the org's providers."""
+    with _engine(tmp_path) as (client, _):
+        state = cast("FastAPI", client.app).state
+        at_start = state.oidc_rp
+        _bring_the_forge_up(tmp_path)
+        rebuilt = _eventually(lambda: state.oidc_rp is not at_start)
+
+    assert rebuilt
+
+
 @pytest.mark.parametrize("name", ["organisation", "auth"])
 def test_a_step_that_fails_at_attach_keeps_503_until_it_can_run(tmp_path: Path, name: str):
     bad = f"governance/settings/{name}.yaml"

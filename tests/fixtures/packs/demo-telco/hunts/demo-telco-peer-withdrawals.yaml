@@ -1,0 +1,15 @@
+# Project:   dfe-engine
+# File:      tests/fixtures/packs/demo-telco/hunts/demo-telco-peer-withdrawals.yaml
+# Purpose:   The telco demo's hunt, running its BGP withdrawal rule every five minutes
+# Language:  YAML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+name: demo-telco-peer-withdrawals
+display_name: BGP peers withdrawing routes
+cron: "*/5 * * * *"
+rules:
+  - demo-telco-peer-withdrawals
+global_source_table_name: bgp-updates
+checkpoint_timestamp_field: _timestamp_load

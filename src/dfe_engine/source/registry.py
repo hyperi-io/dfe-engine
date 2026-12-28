@@ -94,6 +94,27 @@ def _log_skipped(exc: SourceUnreadableError) -> None:
     logger.warning("source skipped", source=exc.source, error=str(exc))
 
 
+def stored_source_doc(
+    doc: Mapping[str, Any], labels: Mapping[str, str] | None = None
+) -> dict[str, Any]:
+    """Return a source's doc as gitcrud stores it, with the ``metadata`` block taken from it.
+
+    Args:
+        doc: The source, from :meth:`Source.to_yaml_dict`.
+        labels: Labels for the block, which the source's next save drops.
+    """
+    from dfe_engine.gitcrud.metadata import ResourceMetadata, with_metadata
+
+    return with_metadata(
+        dict(doc),
+        ResourceMetadata(
+            description=doc.get("description") or "",
+            display_name=doc.get("display_name"),
+            labels=dict(labels or {}),
+        ),
+    )
+
+
 def _default_standard() -> str:
     from dfe_engine.settings import get_settings
 
@@ -169,6 +190,14 @@ class SourceReservedTableError(SourceValidationError):
             f"source {source!r} would write to the {source!r} table, which the core schema owns. "
             "Pick another name."
         )
+
+
+class SourceChangedError(SourceValidationError):
+    """The stored source is no longer the one a delete was decided on."""
+
+    def __init__(self, source: str) -> None:
+        self.source = source
+        super().__init__(f"source {source!r} was changed by another write, so it was not deleted")
 
 
 class SourceMatchConflictError(SourceValidationError):
@@ -512,15 +541,7 @@ class SourceRegistry:
         in the deploy repo. Directory backend: plain YAML write, then a cache refresh.
         """
         if (crud := self._crud) is not None:
-            from dfe_engine.gitcrud.metadata import ResourceMetadata, with_metadata
-
-            stored = with_metadata(
-                doc,
-                ResourceMetadata(
-                    description=doc.get("description") or "",
-                    display_name=doc.get("display_name"),
-                ),
-            )
+            stored = stored_source_doc(doc)
             actor = created_by or "engine"
             outcome = self._route_write(
                 crud,
@@ -550,6 +571,7 @@ class SourceRegistry:
         *,
         created_by: str | None,
         message: str,
+        expect: Source | None = None,
         routing: ReviewRouting | None = None,
         engine_owned: bool = False,
     ) -> bool:
@@ -563,18 +585,30 @@ class SourceRegistry:
 
             commit_msg = f"{message} (by {created_by})" if created_by else message
             actor = created_by or "engine"
-            try:
-                outcome = self._route_write(
+
+            def remove() -> WriteOutcome:
+                head = crud.head_revision()
+                if expect is not None and self.get_source(name) != expect:
+                    raise SourceChangedError(name)
+                return self._route_write(
                     crud,
                     name,
                     actor,
                     commit_msg,
                     lambda branch: crud.delete(
-                        _SOURCES_CLASS, name, actor=actor, message=commit_msg, branch=branch
+                        _SOURCES_CLASS,
+                        name,
+                        actor=actor,
+                        message=commit_msg,
+                        base_revision=head,
+                        branch=branch,
                     ),
                     engine_owned=engine_owned,
                 )
-            except ResourceNotFoundError:
+
+            try:
+                outcome = crud.retry_on_conflict(remove)
+            except ResourceNotFoundError, SourceNotFoundError:
                 return False
             if routing is not None:
                 routing.record(outcome)
@@ -584,6 +618,8 @@ class SourceRegistry:
         yaml_path = self._sources_directory / f"{name}.yaml"
         if not yaml_path.exists():
             return False
+        if expect is not None and self.get_source(name) != expect:
+            raise SourceChangedError(name)
         yaml_path.unlink()
 
         # Remove from cache
@@ -819,7 +855,7 @@ class SourceRegistry:
     def _resolve_deployment_store(
         store: SourceDeploymentStore | None,
     ) -> SourceDeploymentStore | None:
-        """The store to read or clear: the one given, else the one the settings name.
+        """The store to read: the one given, else the one the settings name.
 
         None when the settings cannot be loaded, which callers treat as no records to
         touch.
@@ -834,42 +870,19 @@ class SourceRegistry:
         except Exception:
             return None
 
-    def _forget_deployment_records(
-        self, source_name: str, store: SourceDeploymentStore | None
-    ) -> None:
-        """Remove a deleted source's build, plan and deploy records.
-
-        Left behind, they are read as the history of the next source to take the name,
-        which then reports itself deployed before it ever was. A failure is logged and
-        not raised: the source is already gone, and raising here would skip the topic
-        and app cleanup the caller does next.
-        """
-        records = self._resolve_deployment_store(store)
-        if records is None:
-            logger.warning(
-                f"Source {source_name!r} deleted but its build records were not cleared: "
-                "the deployment settings could not be loaded, so a later source of that "
-                "name will report itself already deployed"
-            )
-            return
-        try:
-            records.delete_source_records(source_name)
-        except Exception as exc:
-            logger.warning(
-                f"Source {source_name!r} deleted but its build records remain, so a later "
-                f"source of that name will report itself already deployed: {exc}"
-            )
-
     def delete_source(
         self,
         source_name: str,
         created_by: str | None = None,
         *,
         core_reconcile: bool = False,
-        deployment_store: SourceDeploymentStore | None = None,
+        expect: Source | None = None,
         routing: ReviewRouting | None = None,
     ) -> None:
-        """Delete a source definition and its build, plan and deploy records.
+        """Delete a source definition.
+
+        Its build, plan and deploy records stay, for the caller to clear once what the
+        source ran is taken down.
 
         Args:
             source_name: The _source label.
@@ -877,12 +890,11 @@ class SourceRegistry:
                 attribution, same as save).
             core_reconcile: Engine-only. Permits removing a core source the
                 landing table no longer names. No request path sets it.
-            deployment_store: Where the source's records live. Defaults to the store
-                the loaded settings name.
-            routing: Records the delete when it went to a review branch. A delete held
-                for review keeps the records, since main still carries the source.
+            expect: The source the delete was decided on, None to delete whatever is there.
+            routing: Records the delete when it went to a review branch.
 
         Raises:
+            SourceChangedError: The stored source is no longer *expect*.
             SourceCoreResourceError: The stored source is engine-owned.
         """
         # Its own gate: delete_source does not pass through _validate_save.
@@ -894,6 +906,7 @@ class SourceRegistry:
             source_name,
             created_by=created_by,
             message=f"source: delete {source_name}",
+            expect=expect,
             routing=held,
             engine_owned=core_reconcile,
         )
@@ -903,7 +916,6 @@ class SourceRegistry:
         if held.review_required:
             logger.info(f"Delete of source {source_name!r} is awaiting review")
             return
-        self._forget_deployment_records(source_name, deployment_store)
         logger.info(f"Deleted source {source_name!r}")
 
     def list_sources(self, enabled_only: bool = False) -> list[dict[str, Any]]:
@@ -942,6 +954,7 @@ class SourceRegistry:
                     "has_transform": source.transform is not None,
                     "has_fetcher": source.fetcher is not None,
                     "fetcher_orgs": sorted(source.fetcher_orgs()),
+                    "external_orgs": sorted(source.external_orgs()),
                     "origin": source.origin,
                     "current_table_topic_type": source.table_topic_type,
                     "views": [v.standard or _default_standard() for v in source.views],

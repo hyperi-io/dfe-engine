@@ -485,8 +485,8 @@ BUILD_CASES: list[BuildCase] = [
                 "copy_cel": None,
                 "error": (
                     "Column 'user_email': Unknown use case 'zzz'. Valid: "
-                    "dimension, exact_match, key_search, range, similarity_search, "
-                    "substring_search, word_search"
+                    "caseless_search, dimension, exact_match, key_search, range, "
+                    "similarity_search, substring_search, word_search"
                 ),
             }
         ],

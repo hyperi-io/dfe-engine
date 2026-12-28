@@ -13,6 +13,7 @@ Usage:
     source_dict = source.model_dump(mode="json")
 """
 
+import hashlib
 import json
 import re
 from datetime import date
@@ -1992,6 +1993,23 @@ def source_version_bump_required(previous: SourceVersion, updated: SourceVersion
     return _transform_pin_for_bump(previous.transform) != _transform_pin_for_bump(updated.transform)
 
 
+def table_fingerprint(version: SourceVersion) -> str:
+    """Return a hash of what shapes the version's table, the fields a new version is cut for."""
+    header = version.header
+    pins = {
+        "schema": version.effective_schema().model_dump(mode="json", exclude_defaults=True),
+        # Never compared with the default, which moves when dfe-schemas releases a header.
+        "header": [header.type, header.version] if header else None,
+        "views": [view.model_dump(mode="json", exclude_defaults=True) for view in version.views],
+        "transform": version.transform.model_dump(
+            mode="json", exclude=_TRANSFORM_KEYS_WITHOUT_TABLE_EFFECT, exclude_defaults=True
+        )
+        if version.transform is not None
+        else None,
+    }
+    return hashlib.sha256(json.dumps(pins, sort_keys=True).encode()).hexdigest()
+
+
 def draft_build_version_to_invalidate(existing: Source, updated: Source) -> str | None:
     """Return a version id whose persisted source-build should be dropped after an edit.
 
@@ -2271,6 +2289,10 @@ class Source(BaseModel):
         except KeyError as e:
             raise ValueError(f"Source version '{vid}' is not defined") from e
 
+    def live_versions(self) -> tuple[SourceVersion, SourceVersion]:
+        """Return the version as deployed and as edited since, which can be the same one."""
+        return self.version(), self.version(self.current)
+
     @property
     def header(self) -> SourceHeader:
         """Deployed version header (legacy accessor, defaults the profile when unauthored)."""
@@ -2304,6 +2326,18 @@ class Source(BaseModel):
     def external(self) -> SourceExternal | None:
         """Deployed version's external origin, where the customer's pipeline writes the landing topic."""
         return self.version().external
+
+    def external_orgs(self) -> set[str]:
+        """Return each org an external pipeline of any version names.
+
+        One that lists tenant ids and no org names an empty org, which no caller holds.
+        """
+        pipelines = [self.external_pipeline(version_id) for version_id in self.versions]
+        return {
+            pipeline.org or ""
+            for pipeline in pipelines
+            if pipeline is not None and (pipeline.org or pipeline.allowed_org_ids)
+        }
 
     def external_pipeline(self, version_id: str | None = None) -> ExternalPipeline | None:
         """The customer's pipeline on *version_id*, as origin or transform, or None without one."""

@@ -81,6 +81,8 @@ Every save compiles the source's rows and checks them with scalo.rules as the re
 
 Blocks run in the order `governance/settings/ingest-order.yaml` stores, one list per field. A block the order does not name runs after every one it does, sources by name, then profiles by id. The receiver's `default` runs last for each field and does not move. `GET /api/v1/ingest/rules` lists every block in the order it runs, with each one's warnings, among them the rows an earlier row always shadows. `POST /api/v1/ingest/rules/order` takes one field's full list with that list's `If-Match`.
 
+A pack's source runs before a generic one for the same log, so an install puts the pack's sources at the front of the `_source` list, and a remove takes them out ([packs.md](../control-plane/packs.md)).
+
 The table gives each answer of the order route and when it comes.
 
 | Answer | When |

@@ -6,7 +6,7 @@
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-"""What is bound to an org by its name: role groups, API keys, accounts, sign-in providers and ingest credentials.
+"""What is bound to an org by its name: role groups, API keys, accounts, sign-in providers, ingest credentials and packs.
 
 An org's name is all these records hold of it, so a later org of the name would take them. Whatever makes or deletes an org removes them here.
 """
@@ -36,12 +36,15 @@ from dfe_engine.orgs.role_groups import (
     stored_group,
 )
 from dfe_engine.orgs.tenant_scope import org_tenant_ids
+from dfe_engine.packs.orgs import remove_org_from_packs
+from dfe_engine.packs.record import damaged_records
 
 if TYPE_CHECKING:
     from dfe_engine.auth.accounts import AccountStore
     from dfe_engine.auth.api_keys import APIKeyStore
     from dfe_engine.auth.groups import GroupStore
     from dfe_engine.auth.oidc.registry import OIDCProviderRegistry
+    from dfe_engine.gitcrud import GitCrud
     from dfe_engine.orgs.registry import OrgRegistry
 
 
@@ -71,6 +74,7 @@ class OrgStores:
         secrets: Where the providers' secrets and the ClickHouse passwords are stored.
         registry: The org registry, which holds the ingest credentials.
         clear_saved: Clears saved objects.
+        deploy_repo: The deploy repo, which holds the packs' install records.
     """
 
     groups: GroupStore
@@ -80,6 +84,7 @@ class OrgStores:
     secrets: Any | None = None
     registry: OrgRegistry | None = None
     clear_saved: ClearSaved | None = None
+    deploy_repo: GitCrud | None = None
 
 
 def key_identifiers(*, group_store: GroupStore, org: str) -> set[str]:
@@ -114,6 +119,8 @@ def damaged_files(stores: OrgStores) -> list[tuple[str, Path]]:
         found += [("sign-in provider", path) for path in stores.providers.damaged()]
     if stores.accounts is not None:
         found += [("account", path) for path in stores.accounts.damaged_files()]
+    if stores.deploy_repo is not None:
+        found += [("pack record", path) for path in damaged_records(stores.deploy_repo)]
     return found
 
 
@@ -259,7 +266,7 @@ def clear_earlier_org(
     removed_providers: list[str] | None = None,
     stores: OrgStores,
 ) -> bool:
-    """Remove what is bound to *org*: its ingest tokens, its two groups, then its keys, providers and accounts.
+    """Remove what is bound to *org*: its ingest tokens, its two groups, then its keys, packs, providers and accounts.
 
     Whatever makes an org calls this before it writes the record, and a delete again once the record has gone. The groups go first, so no key can be minted naming them while the keys are swept.
 
@@ -289,6 +296,8 @@ def clear_earlier_org(
         passwords_gone = _forget_passwords(org=org, required=passwords_required, stores=stores)
         if stores.keys is not None:
             revoke_org_keys(actor=actor, identifiers=identifiers, key_store=stores.keys, org=org)
+        if stores.deploy_repo is not None:
+            remove_org_from_packs(actor=actor, crud=stores.deploy_repo, org=org)
         if stores.accounts is None:
             return passwords_gone
         if stores.providers is not None:

@@ -26,6 +26,8 @@ _.org_routes, _.table_fields, _.table_schema_versions, _.topic_suffixes
 _.brokers
 _.action_writable, _.api_cors_origins, _.api_host, _.api_port, _.api_token, _.applies_routing
 _.apps_sync_error, _.apps_synced, _.as_of, _.associated_hunt_count
+_.installed_version, _.needs_apps, _.needs_dfe, _.needs_packs, _.sources_removing, _.to_version
+_.sources_pending, _.topics_failed, _.update_available
 _.closed_listeners, _.credential_count, _.token_required
 _.auth_enabled, _.auth_local_enabled
 _.costed_hunts, _.pending_change, _.pending_mode

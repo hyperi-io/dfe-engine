@@ -18,6 +18,7 @@ from __future__ import annotations
 import pytest
 
 from dfe_engine.hyperdx.client import HyperDXClient
+from tests.support.refusing_api import LocalRefusingApi
 
 # ---------------------------------------------------------------------------
 # HyperDXClient construction + headers
@@ -53,6 +54,49 @@ class TestClientConstruction:
     def test_api_key_defaults_empty_without_provider(self):
         client = HyperDXClient(base_url="http://x")
         assert client._headers()["Authorization"] == "Bearer "
+
+
+# ---------------------------------------------------------------------------
+# Packs
+# ---------------------------------------------------------------------------
+
+_FAILED = [{"team": "acme", "kind": "search", "name": "late", "reason": "no such source"}]
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "expected"),
+    [
+        (200, {"packs": [{"name": "bakery"}], "failed": _FAILED}, ([{"name": "bakery"}], _FAILED)),
+        (200, {"packs": [], "failed": []}, ([], [])),
+        (200, {"unexpected": True}, (None, None)),
+        (200, {"packs": ["bakery", {"name": "cafe"}], "failed": ["x"]}, (None, None)),
+        (200, {"packs": [{"digest": "1"}], "failed": []}, (None, [])),
+        (500, {"message": "down"}, (None, None)),
+    ],
+    ids=[
+        "answered",
+        "nothing-held",
+        "another-shape",
+        "a-broken-entry",
+        "an-unnamed-entry",
+        "failed",
+    ],
+)
+async def test_a_pack_call_returns_what_the_console_said_or_none(status, body, expected):
+    api = LocalRefusingApi(body=body, status=status)
+    api.start()
+    try:
+        client = HyperDXClient(base_url=api.base_url, api_key="k")
+        listed = await client.list_packs()
+        changed = [
+            await HyperDXClient(base_url=api.base_url, api_key="k").put_pack("bakery", {}),
+            await HyperDXClient(base_url=api.base_url, api_key="k").delete_pack("bakery"),
+        ]
+    finally:
+        api.stop()
+
+    assert (listed, changed) == (expected[0], [expected[1]] * 2)
+    assert api.paths == ["/dfe/packs", "/dfe/packs/bakery", "/dfe/packs/bakery"]
 
 
 # ---------------------------------------------------------------------------

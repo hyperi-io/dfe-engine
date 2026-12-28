@@ -7,6 +7,7 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """The ClickHouse a hunt write checks its results table and its rules against."""
 
+from collections.abc import Mapping
 from types import SimpleNamespace
 
 from dfe_engine.hunts.hunt_output import HuntResultSchema
@@ -33,9 +34,11 @@ class ResultsTables:
         """Hold ``table`` in the data database, with every column the runner writes by default."""
         self.tables[("dfe", table)] = columns
 
-    def fence(self, _client, *, database: str, tables: list[str]) -> None:
-        """Stand in for the reconciler's ``fence_tables``."""
+    def fence(self, _client, *, database: str, tables: list[str], ahead: Mapping[str, bool]) -> int:
+        """Stand in for the reconciler's ``fence_tables``, for tables made or still to be made."""
+        assert list(ahead) == tables
         self.fenced += [(database, table) for table in tables]
+        return len(tables)
 
     def command(self, cmd: str, *_args, **_kwargs) -> str:
         """Answer EXPLAIN PLAN, refusing it when ``plan_error`` is set.

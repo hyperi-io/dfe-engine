@@ -882,7 +882,7 @@ class RuleCreationService:
         reasons = [self.target_error(database, table) for database, table in targets]
         return "; ".join(reason for reason in reasons if reason) or None
 
-    def fence_targets(self, targets: Iterable[tuple[str, str]]) -> None:
+    def fence_targets(self, targets: Iterable[tuple[str, str]]) -> bool:
         """Give each results table a hunt names its tenant policy now, not at the next reconcile.
 
         The runner reads past detections out of the table under the rule role, which reaches
@@ -890,17 +890,29 @@ class RuleCreationService:
 
         Args:
             targets: The ``(database, table)`` pairs a hunt writes to.
+
+        Returns:
+            Whether each has its policy, True where no ClickHouse is configured.
         """
         from ..governance.ch.reconciler import fence_tables
 
         named = [t for db, t in targets if db == self._data_database and t != DETECTION_TABLE]
-        client = self._query_client() if named else None
-        if client is None:
-            return
         try:
-            fence_tables(client, database=self._data_database or "", tables=named)
+            client = self._query_client() if named else None
+            if client is not None:
+                # It runs nothing while users are pinned to a former tenant setting.
+                # Ahead, so a table still to be made has its policy before its first row.
+                ran = fence_tables(
+                    client,
+                    database=self._data_database or "",
+                    tables=named,
+                    ahead=dict.fromkeys(named, True),
+                )
+                return ran > 0
         except Exception as exc:
             logger.warning("results table fence not applied", tables=named, error=str(exc))
+            return False
+        return True
 
     def _with_rule_sql(self, request: RuleCreateRequest) -> RuleCreateRequest:
         """The request with ``user_sql`` set to the SELECT its source and detection compile to.

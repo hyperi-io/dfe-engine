@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from dfe_engine.appmgmt import derived, instances
-from dfe_engine.gitcrud.engine import get_path
+from dfe_engine.gitcrud.engine import ConcurrencyConflictError, get_path
 from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.source.models import Source, SourceWriteRequest, source_from_write
 from dfe_engine.source.reader import SourceSnapshot
@@ -58,7 +58,9 @@ def _fetcher_source(
     state: str = "active",
     deployed: bool = True,
     topic: str = "own",
+    route_to: str = "",
 ) -> Source:
+    match = {"field": "kind", "operator": "equals", "value": "x"}
     doc = {
         "source": name,
         "state": state,
@@ -66,6 +68,7 @@ def _fetcher_source(
             "source_type": "crates_io",
             "topic": topic,
             "config": {"crates": ["dfe-fetcher"], "interval_secs": 3600},
+            "routes": [{"match": match, "source": route_to}] if route_to else [],
         },
     }
     if deployed:
@@ -430,6 +433,138 @@ class TestTheStartupReconcileParksAuthoredFiles:
 
         assert f"{VRL}/filebeat: drop parked files" in done
         assert app.parked_name not in crud.list(instances.HELMVARS_CLASS)
+
+    @pytest.mark.parametrize(
+        ("running", "action"), [("the same", "forget"), ("none", "sync"), ("other", None)]
+    )
+    def test_a_parked_copy_beside_its_app_is_never_lost(self, crud, settings, running, action):
+        app = self._deploy_with_a_program(crud, settings)
+        kept = {"fileSets": {"transforms": {"files": [self.PROGRAM]}}}
+        crud.put(instances.HELMVARS_CLASS, app.parked_name, kept, ACTOR)
+        doc = instances.read_overlay(crud, app)
+        if running == "none":
+            del doc["fileSets"]
+        elif running == "other":
+            doc["fileSets"]["transforms"]["files"][0]["content"] = ".a = 2\n"
+        _put(crud, app, doc)
+        registry = _Registry([_receiver_source(transform={"engine": "vrl"})])
+        problems: list[str] = []
+
+        planned = derived.plan(crud, registry, settings, tenancy=NO_TENANCY, problems=problems)
+        _reconcile(crud, registry, settings)
+
+        assert [change.action for change in planned] == ([action] if action else [])
+        assert [app.parked_name in line for line in problems] == ([] if action else [True])
+        assert (app.parked_name in crud.list(instances.HELMVARS_CLASS)) is (action is None)
+        after = get_path(instances.read_overlay(crud, app), "fileSets.transforms.files")
+        assert after == ([self.PROGRAM] if action else doc["fileSets"]["transforms"]["files"])
+
+    def test_a_source_that_cannot_be_read_keeps_its_apps_and_its_program(self, crud, settings):
+        receiver = instances.instance_of(RECEIVER, "main")
+        _put(crud, receiver, instances.initial_overlay(receiver))
+        app = self._deploy_with_a_program(crud, settings)
+        before = [instances.read_overlay(crud, one) for one in (app, receiver)]
+
+        class Unreadable(_Registry):
+            def stored_names(self) -> list[str]:
+                return ["filebeat"]
+
+        problems: list[str] = []
+        planned = derived.plan(
+            crud, Unreadable([]), settings, tenancy=NO_TENANCY, problems=problems
+        )
+
+        assert (planned, problems) == ([], ["source filebeat can't be read"])
+        assert _reconcile(crud, Unreadable([]), settings) == []
+        assert [instances.read_overlay(crud, one) for one in (app, receiver)] == before
+        assert "filebeat" in str(before[1])
+
+
+class TestTheStartupReconcileYieldsToMain:
+    def test_an_overlay_changed_since_the_plan_is_not_written_over(
+        self, crud, direct_settings, monkeypatch
+    ):
+        app = instances.instance_of(RECEIVER, "main")
+        _put(crud, app, instances.initial_overlay(app))
+        planned = _plan(crud, _Registry([_receiver_source()]), direct_settings)
+
+        def meanwhile(*_args, **_kwargs):
+            _put(crud, app, {**instances.initial_overlay(app), "replicaCount": 7})
+            return planned
+
+        monkeypatch.setattr(derived, "plan", meanwhile)
+
+        with pytest.raises(ConcurrencyConflictError):
+            _reconcile(crud, _Registry([_receiver_source()]), direct_settings)
+        assert instances.read_overlay(crud, app)["replicaCount"] == 7
+
+
+class TestAppsFollowTheTables:
+    """A source main records deployed is added to no app before its table is made."""
+
+    def test_a_source_with_no_table_waits_and_its_neighbour_does_not(self, crud, settings):
+        receiver = instances.instance_of(RECEIVER, "main")
+        _put(crud, receiver, instances.initial_overlay(receiver))
+        sources = [_receiver_source("made"), _receiver_source("waits"), _fetcher_source()]
+
+        def changes(*tables: str, unknown: bool = False) -> str:
+            planned = derived.plan(
+                crud,
+                _Registry(sources),
+                settings,
+                tenancy=NO_TENANCY,
+                has_table=lambda source: None if unknown else source.source in tables,
+            )
+            _apply(crud, planned)
+            return str(instances.read_overlay(crud, receiver))
+
+        first, fetchers = changes("made"), instances.list_instances(crud, FETCHER)
+        second = changes("made", "waits", "crates-audit")
+        # ClickHouse being away takes no running source away.
+        third = changes(unknown=True)
+
+        assert ("'made'" in first, "'waits'" in first, fetchers) == (True, False, [])
+        assert ("'waits'" in second, third) == (True, second)
+        assert [app.instance for app in instances.list_instances(crud, FETCHER)] == ["crates-audit"]
+
+    def test_a_fetcher_routes_to_no_source_without_its_table(self, crud, settings):
+        fetcher = _fetcher_source("made", route_to="waits")
+        tables = {"made"}
+
+        def fetchers() -> list[str]:
+            planned = derived.plan(
+                crud,
+                _Registry([fetcher, _receiver_source("waits")]),
+                settings,
+                tenancy=NO_TENANCY,
+                has_table=lambda source: source.source in tables,
+            )
+            _apply(crud, planned)
+            return [app.instance for app in instances.list_instances(crud, FETCHER)]
+
+        first = fetchers()
+        tables.add("waits")
+
+        assert (first, fetchers()) == ([], ["made"])
+
+    def test_an_overlay_that_cannot_be_read_stops_no_other(self, crud, settings):
+        receiver, loader = (instances.instance_of(s, "main") for s in (RECEIVER, LOADER))
+        for app in (receiver, loader):
+            _put(crud, app, instances.initial_overlay(app))
+        torn = crud.repo_path / crud.resource_class(instances.HELMVARS_CLASS).directory
+        (torn / f"{receiver.overlay_name}.yaml").write_text("- a\n", encoding="utf-8")
+        problems: list[str] = []
+
+        planned = derived.plan(
+            crud,
+            _Registry([_receiver_source()]),
+            settings,
+            tenancy=NO_TENANCY,
+            problems=problems,
+        )
+
+        assert [change.app for change in planned] == [loader]
+        assert problems == [f"{receiver.overlay_name} can't be read"]
 
 
 class _CountingRegistry(_Registry):

@@ -46,6 +46,7 @@ from dfe_engine.api.v1 import (
     library,
     lifecycle,
     orgs,
+    packs,
     repository,
     rules,
     schemas,
@@ -152,6 +153,8 @@ def seeded(tmp_path):
             "seed_app_scaling_state",
         ):
             _seed(client, script)
+        # Its timed pass reads the deploy repo too, and would be the caller a test parks.
+        assert app.state.merged_deploy_converge.close(_WAIT_SECONDS)
         yield client, _admin(client)
     finally:
         shutdown = threading.Thread(target=app_running.close, name="app-shutdown", daemon=True)
@@ -226,6 +229,9 @@ _DEPLOY_REPO_CASES: list[tuple[str, str, dict | None]] = [
     ("GET", "/api/v1/governance/actions", None),
     ("GET", "/api/v1/governance/policies", None),
     ("GET", "/api/v1/lifecycle", None),
+    ("GET", "/api/v1/packs", None),
+    ("GET", "/api/v1/packs/no-such", None),
+    ("POST", "/api/v1/packs/no-such/remove", None),
     ("PUT", f"{_RECEIVER}/scaling", {"replica_count": 3}),
     ("PUT", f"{_RECEIVER}/config", {"changes": {"extraEnv.LOOP_PROBE": "1"}}),
     ("POST", f"{_RECEIVER}/routing/sync", None),
@@ -481,6 +487,7 @@ _THREADED_ROUTERS = [
     fieldmaps.router,
     sigma.router,
     orgs.router,
+    packs.router,
 ]
 
 

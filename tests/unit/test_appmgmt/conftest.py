@@ -59,6 +59,9 @@ class FakeRegistry:
     def ingest_rules(self) -> IngestRules:
         return self._ingest
 
+    def stored_names(self) -> list[str]:
+        return list(self._sources)
+
     def get_source(self, source_name: str) -> Source:
         if source_name not in self._sources:
             raise SourceNotFoundError(f"Source {source_name!r} not found")

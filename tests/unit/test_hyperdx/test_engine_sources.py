@@ -251,6 +251,21 @@ class TestDeployedSources:
 
         assert loads == [0, 1]
 
+    @pytest.mark.parametrize(("stored", "left"), [(["kept"], False), ([], True)])
+    async def test_a_source_deleted_as_it_is_sent_leaves_no_entry(
+        self, stored: list[str], left: bool
+    ):
+        kept, gone = make_deployed_source(name="kept"), make_deployed_source(name="gone")
+        client = make_fake_hyperdx()
+        registration = make_engine_sources_registration(
+            client=client, deployed_sources=lambda: [kept, gone], stored_names=lambda: stored
+        )
+
+        await registration.start()
+
+        # Main always stores a source, so an empty list is one that wasn't read.
+        assert ("kept" in client.sources, "gone" in client.sources) == (True, left)
+
     async def test_a_stopped_registration_starts_no_further_run(self):
         registration = make_engine_sources_registration(client=make_fake_hyperdx())
         stopped = registration.start()

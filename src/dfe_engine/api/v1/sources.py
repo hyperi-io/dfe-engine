@@ -120,10 +120,12 @@ from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.exchange.models import SourceBundle, SourceImportResult
 from dfe_engine.exchange.schemas import ExchangeError
 from dfe_engine.exchange.sources import apply_source_bundle, build_source_bundle
+from dfe_engine.gitcrud.engine import ConcurrencyConflictError
 from dfe_engine.gitcrud.routing import MergedReview, ReviewRouting
+from dfe_engine.governance.ch.bootstrap import ch_admin_client
 from dfe_engine.manifest import ManifestError
 from dfe_engine.orgs.ingest_tokens import resync_bearer_tokens
-from dfe_engine.schema.applier import SchemaApplyError, live_tables
+from dfe_engine.schema.applier import SchemaApplyError, live_tables, table_exists
 from dfe_engine.schema.derived_registry import derived_reference_root
 from dfe_engine.schema.lock import SchemaLockBusyError, SchemaLockError, ddl_lease
 from dfe_engine.schema.plan import data_table_names
@@ -133,6 +135,7 @@ from dfe_engine.source.deployment import (
     SchemaDeployResult,
     SettingsChange,
     SourceBuildArtifact,
+    SourceDeployDocument,
     SourceDeploymentStore,
     SourcePlanArtifact,
     TtlChange,
@@ -164,11 +167,11 @@ from dfe_engine.source.models import (
     SourceWriteRequest,
     engine_registry,
     external_consumer_group,
-    landing_topic,
-    transformed_topic,
+    table_fingerprint,
 )
 from dfe_engine.source.registry import (
     SourceAliasConflictError,
+    SourceChangedError,
     SourceCoreResourceError,
     SourceMatchConflictError,
     SourceNotFoundError,
@@ -179,7 +182,7 @@ from dfe_engine.source.registry import (
 )
 from dfe_engine.source.type_registry import LOW_CARDINALITY, Cardinality, fold_cardinality
 from dfe_engine.transport import SourceTransport
-from dfe_engine.yaml_utils import yaml_parse_scope
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS, yaml_parse_scope
 
 router = APIRouter(prefix="/sources", tags=["Sources"], dependencies=[WRITE_TURN])
 
@@ -251,10 +254,18 @@ def invalid_rule_problem(exc: SourceRuleError) -> ProblemError:
     )
 
 
+_CONFLICTS = (
+    SourceChangedError,
+    SourceCoreResourceError,
+    SourceReservedTableError,
+    SourceUnreadableError,
+)
+
+
 def _raise_save_validation_http(exc: SourceValidationError) -> NoReturn:
     """Map registry validation errors to HTTP responses (never 500)."""
     # 409, matching the core-resource guard's answer for roles, schemas and field maps.
-    if isinstance(exc, (SourceCoreResourceError, SourceReservedTableError, SourceUnreadableError)):
+    if isinstance(exc, _CONFLICTS):
         raise ProblemError(409, str(exc), code="conflict", source=exc.source) from exc
     if isinstance(exc, SourceMatchConflictError):
         raise ProblemError(
@@ -287,7 +298,7 @@ def _failure_code(exc: Exception) -> str:
     Ordered narrowest first: the two conflict errors both subclass
     ``SourceValidationError``.
     """
-    if isinstance(exc, (SourceCoreResourceError, SourceReservedTableError, SourceUnreadableError)):
+    if isinstance(exc, _CONFLICTS):
         return "conflict"
     if isinstance(exc, SourceMatchConflictError):
         return "match_conflict"
@@ -478,7 +489,11 @@ def _refuse_unknown_fetched_org(request: Request, body: SourceWriteRequest) -> N
 
 @yaml_parse_scope()
 def reconcile_derived_apps(
-    request: Request, user: Any, registry: Any, *, follows_review: MergedReview | None = None
+    request: Request,
+    user: Any,
+    registry: Any,
+    *,
+    follows_review: MergedReview | None = None,
 ) -> AppsSync:
     """Apply what the sources and the orgs imply about the deployed apps. Never raises.
 
@@ -516,20 +531,33 @@ def reconcile_derived_apps(
     pushed: list[str] = []
     unrendered: list[str] = []
     try:
-        changes = derived.plan(gc, registry, settings, tenancy=request_tenancy(request))
+        # Read before the plan, so an overlay changed since then answers a conflict.
+        head = gc.head_revision()
+        changes = derived.plan(
+            gc,
+            registry,
+            settings,
+            tenancy=request_tenancy(request),
+            has_table=functools.partial(table_made, settings),
+            problems=unrendered,
+        )
         if follows_review is None and changes:
-            head = gc.head_revision()
             follows_review = MergedReview("main", head[:12] if head else "unborn")
         transforms = transform_instances(gc)
         for change in changes:
             if change.action == "forget":
-                derived.drop_parked(gc, change.app, user.user_id)
+                head = derived.drop_parked(gc, change.app, user.user_id, head)
                 done.append(change.describe())
                 continue
             if change.action == "remove":
-                derived.keep_parked(gc, change, user.user_id)
+                head = derived.keep_parked(gc, change, user.user_id, head)
                 written = remove_overlay(
-                    request, user, change.app, render=False, follows_review=follows_review
+                    request,
+                    user,
+                    change.app,
+                    if_match=head,
+                    render=False,
+                    follows_review=follows_review,
                 )
             else:
                 # No _enforce: compiled from the sources on main, so it commits to main.
@@ -539,16 +567,19 @@ def reconcile_derived_apps(
                     change.app,
                     change.doc or {},
                     summary=change.summary,
+                    if_match=head,
                     render=False,
                     follows_review=follows_review,
                 )
                 if written.changed and not written.review_required:
                     pushed.append(change.app.overlay_name)
+            if not written.review_required:
+                head = written.commit_sha or head
                 # A restore held for review keeps its parked copy until the overlay lands.
-                if change.unpark and not written.review_required:
-                    derived.drop_parked(gc, change.app, user.user_id)
+                if change.unpark and change.action != "remove":
+                    head = derived.drop_parked(gc, change.app, user.user_id, head)
             done.append(change.describe())
-    except (ProblemError, SharedInstanceConflictError) as exc:
+    except (ProblemError, SharedInstanceConflictError, ConcurrencyConflictError) as exc:
         logger.warning("apps not reconciled with the sources", error=str(exc))
         # The writes that did land still need their refresh and their config rendered.
         refresh_pushed(settings, pushed)
@@ -624,11 +655,16 @@ def _reconcile_hyperdx_sources(request: Request) -> None:
         registration.reconcile_soon()
 
 
-async def _rebuild_all_sources(*, registry: Any, settings: Any, sources: list[str]) -> None:
-    """Rebuild the all_sources Merge table off the event loop after a write to *sources*. Never raises."""
+async def _rebuild_all_sources(
+    *, registry: Any, settings: Any, sources: list[str], state: Any
+) -> None:
+    """Rebuild the all_sources Merge table off the event loop after a write to *sources*. Never raises.
+
+    One not rebuilt here is marked on the app's *state* for the next pass over main.
+    """
     from dfe_engine.clickhouse.all_sources import try_rebuild_all_sources
 
-    await run_blocking(
+    rebuilt = await run_blocking(
         functools.partial(
             try_rebuild_all_sources,
             changed=sources,
@@ -636,6 +672,7 @@ async def _rebuild_all_sources(*, registry: Any, settings: Any, sources: list[st
             settings=settings,
         )
     )
+    state.all_sources_stale = rebuilt is None
 
 
 async def _register_hyperdx_all_sources(*, database: str, request: Request) -> None:
@@ -670,22 +707,6 @@ async def _remove_hyperdx_source(request: Request, name: str) -> bool:
     except Exception as exc:
         logger.warning("HyperDX source not removed", source=name, error=str(exc))
         return False
-
-
-async def _remove_deleted_hyperdx_source(request: Request, settings: Any, name: str) -> None:
-    """Drop the Search source of a source just deleted, marking it for a retry where that fails. Never raises.
-
-    :func:`retry_search_removals` reads the mark, and nothing runs it without a deploy repo.
-    """
-    if await _remove_hyperdx_source(request, name):
-        return
-    if getattr(request.app.state, "gitcrud", None) is None:
-        return
-    try:
-        store = SourceDeploymentStore.from_settings(settings)
-        await run_blocking(functools.partial(store.mark_search_removal, name))
-    except Exception as exc:
-        logger.warning("HyperDX source removal not marked for a retry", source=name, error=str(exc))
 
 
 def _resolve_source(name: str, registry: Any) -> Source:
@@ -1390,20 +1411,22 @@ def held_source_orgs(request: Request, user: AuthContext) -> set[str] | None:
     return held_org_names(request, user, scopes_dict["source_read"])
 
 
-def source_is_readable(fetcher_orgs: Collection[str], held: set[str] | None) -> bool:
+def source_is_readable(
+    fetcher_orgs: Collection[str], held: set[str] | None, external_orgs: Collection[str] = ()
+) -> bool:
     """Whether a source is readable by a caller held to ``held`` (None reads every org).
 
-    A source definition is shared by every org, so only a fetcher source, which is bound to
-    an org, belongs to one. Its reads return every version, so the caller holds the org of
-    each version's fetcher. A fetcher naming none belongs to no org (an empty name), so only
-    a caller reading every org reads it.
+    A source definition is shared by every org, so only one that names an org belongs to
+    an org: a fetcher source, and one with an external pipeline bound to an org. Its reads
+    return every version, so the caller holds the org of each version's fetcher. A fetcher
+    naming none belongs to no org (an empty name), so only a caller reading every org reads it.
     """
-    return held is None or held.issuperset(fetcher_orgs)
+    return held is None or held.issuperset([*fetcher_orgs, *external_orgs])
 
 
 def source_model_is_readable(source: Source, held: set[str] | None) -> bool:
     """:func:`source_is_readable` for a stored source."""
-    return source_is_readable(source.fetcher_orgs(), held)
+    return source_is_readable(source.fetcher_orgs(), held, source.external_orgs())
 
 
 def readable_by_caller(
@@ -1420,21 +1443,25 @@ def readable_by_caller(
         The rows the caller may list, in their order.
     """
     held = held_source_orgs(request, user)
-    return [row for row in rows if source_is_readable(row.get("fetcher_orgs") or (), held)]
+    return [
+        row
+        for row in rows
+        if source_is_readable(row.get("fetcher_orgs") or (), held, row.get("external_orgs") or ())
+    ]
 
 
 def require_source_readable(
     request: Request, user: AuthContext, registry: SourceReg, name: str
 ) -> None:
-    """Refuse a read of the fetcher source ``name`` when it is bound to an org the caller lacks.
+    """Refuse a read of the source ``name`` when it is bound to an org the caller lacks.
 
     The rule :func:`readable_by_caller` lists by. A name no source holds passes, so
     the handler answers it with its own 404. A stored source that can't be read is
     refused, because its org is unknown and the error quotes stored values.
 
     Raises:
-        ProblemError: 403 ``org_not_granted`` for a fetcher source the caller is not
-            known to hold the org of.
+        ProblemError: 403 ``org_not_granted`` for a source bound to an org the caller
+            is not known to hold.
     """
     held = held_source_orgs(request, user)
     if held is None:
@@ -1745,9 +1772,7 @@ def _catalogue_failure(
             code = _failure_code(exc)
         else:
             code = "validation_error"
-    if isinstance(
-        exc, (SourceCoreResourceError, SourceMatchConflictError, SourceReservedTableError)
-    ):
+    if isinstance(exc, (*_CONFLICTS, SourceMatchConflictError)):
         source = source or exc.source
     return CatalogueSourceFailure(entry=entry, source=source, code=code, message=str(exc))
 
@@ -2280,25 +2305,35 @@ def _owner(source: Any, registry: Any) -> Any:
     return registry.get_source(label)
 
 
-def _load_topic_made(source: Any, registry: Any) -> bool:
+def _load_topic_made(source: Any, registry: Any, settings: Any) -> bool:
     """Whether the engine ever created the ``_load`` topic *source* is judged on.
 
-    The engine creates it for each version of the topic's owner with a transform.
+    It does for each version of the topic's owner with a transform. A deploy also
+    records the topic it left waiting, for an owner rewritten without that version.
     """
     owner = _owner(source, registry)
-    return owner is not None and any(version.transform for version in owner.versions.values())
+    if owner is not None and any(version.transform for version in owner.versions.values()):
+        return True
+    try:
+        doc = SourceDeploymentStore.from_settings(settings).load_deploy_document(source.source)
+    except STORED_YAML_ERRORS:
+        return True
+    deploy = doc.versions.get(source.deployed_version) if doc is not None else None
+    return deploy is not None and bool(deploy.topics_pending_removal)
 
 
 def _writer_groups(source: Any, registry: Any) -> list[str]:
     """The consumer group of every transform that can have written *source*'s ``_load`` topic.
 
-    One for each transform engine a version of the topic's owner names. Empty
-    where any of them has no group the app manifest can name, which holds the topic.
+    One for each transform engine a version of the topic's owner names, or for every
+    engine where a rewritten definition names none. Empty where any of them has no group
+    the app manifest can name, which holds the topic.
     """
     owner = _owner(source, registry)
     if owner is None:
         return []
     engines = {version.transform.engine for version in owner.versions.values() if version.transform}
+    engines = engines or {EXTERNAL_ENGINE, *app_catalogue.transform_engines()}
     groups: list[str] = []
     for engine in sorted(engines):
         if engine == EXTERNAL_ENGINE:
@@ -2386,7 +2421,7 @@ def sweep_stranded_topics(
             for source in registry.get_all_sources(states=("active",))
             if source.deployed_version
             and _rides_bus(source, settings, None)
-            and _load_topic_made(source, registry)
+            and _load_topic_made(source, registry, settings)
         ]
         admin = build_admin(settings=settings) if live else None
         for source in live:
@@ -2566,15 +2601,17 @@ async def _execute_source_deploy(
     version: str | None,
     dry_run: bool,
     follows_review: MergedReview | None = None,
+    recorded: bool = False,
 ) -> SchemaDeployResult:
     """Plan or deploy one source version. Shared by the single and bulk deploy paths.
 
     Where production+team sends the deployed-version record to review, the deploy is
     held: see :func:`_hold_source_deploy`. ``follows_review`` is the converge's, as
-    :func:`reconcile_derived_apps` takes it.
+    :func:`reconcile_derived_apps` takes it. ``recorded`` says main already records the
+    version, so a deploy that main has since moved past never writes it back.
     """
     ddl_settings = await run_blocking(functools.partial(ttl_settings, request, settings))
-    if not dry_run:
+    if not dry_run and not recorded:
         held = await run_blocking(functools.partial(_held_version, registry, name, version))
         if held is not None:
             return await _hold_source_deploy(
@@ -2593,8 +2630,11 @@ async def _execute_source_deploy(
         return applied
     source, version_id, result, views, statements_applied, db, ttl_change = applied[:7]
     columns_added, views_skipped = applied.columns_added, applied.views_skipped
-    await _rebuild_all_sources(registry=registry, settings=settings, sources=[name])
+    await _rebuild_all_sources(
+        registry=registry, settings=settings, sources=[name], state=request.app.state
+    )
 
+    store = SourceDeploymentStore.from_settings(settings)
     # Off the event loop: the admin calls block for their full timeout when no
     # broker answers, which is the norm on the Kafka-less profile.
     gc = getattr(request.app.state, "gitcrud", None)
@@ -2635,7 +2675,6 @@ async def _execute_source_deploy(
         ttl_change=ttl_change,
         columns_added=list(columns_added),
     )
-    store = SourceDeploymentStore.from_settings(settings)
     record = ReviewRouting()
     apps = await run_blocking(
         functools.partial(
@@ -2650,6 +2689,7 @@ async def _execute_source_deploy(
             request,
             record,
             follows_review=follows_review,
+            recorded=recorded,
         )
     )
 
@@ -2737,11 +2777,8 @@ async def _hold_source_deploy(
     if registry.is_core(name):
         _raise_save_validation_http(SourceCoreResourceError(action="deploy", source=name))
     planned = await run_blocking(
-        functools.partial(_apply_source_schema, name, registry, settings, version_id, True)
+        functools.partial(planned_source_schema, name, registry, settings, version_id)
     )
-    if not isinstance(planned, SchemaDeployResult):
-        raise TypeError("a dry run returns its result")
-    _refuse_invalid_schema(planned.validation_errors)
     held = planned.model_copy(update={"dry_run": False, "applied": False})
     store = SourceDeploymentStore.from_settings(settings)
     record = ReviewRouting()
@@ -2782,98 +2819,172 @@ class MergedDeploysPass:
     Attributes:
         deployed: ``source@version`` for each deploy the pass ran.
         errors: ``source@version: reason`` for each deploy that failed, which the trigger runs again.
+        waiting: What else is left to do. It waits for the next pass, because an error backs
+            the trigger off, which holds up every other deploy.
         drift: The derived overlay writes the pass made to bring the apps in step with main.
-        deleted: Each source whose delete review merged and whose deploy this pass took down.
+        deleted: Each source gone from main whose deploy this pass took down.
     """
 
     deployed: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    waiting: list[str] = field(default_factory=list)
     drift: list[str] = field(default_factory=list)
     deleted: list[str] = field(default_factory=list)
 
 
-def merged_deploys(registry: Any, store: SourceDeploymentStore) -> list[tuple[str, str]]:
-    """``(source, version)`` for each version main records deployed that *store* has not applied."""
-    pending: list[tuple[str, str]] = []
-    for source in registry.get_all_sources():
-        version = source.deployed_version
-        if version is None or version not in source.versions or registry.is_core(source.source):
-            continue
-        doc = store.load_deploy_document(source.source)
-        if doc is not None and doc.deployed_version == version:
-            continue
-        pending.append((source.source, version))
-    return pending
+def has_deployed_table(source: Source) -> bool:
+    """Whether main records *source* deployed at a version with a table of its own.
 
-
-def merged_deletes(registry: Any, store: SourceDeploymentStore) -> list[tuple[str, list[str]]]:
-    """``(source, topics)`` for each source with deploy records that main no longer carries.
-
-    A held delete leaves the records until its review merges. The topics are the
-    ones its deploys created that are the source's own, never a shared landing topic.
+    A version that names no schema lands on the shared table, so it has nothing to deploy.
     """
-    # A definition that fails to parse is still on main, so its topics stay.
+    from dfe_engine.schema.schema_builder_v2 import SchemaBuilderV2
+
+    version = source.versions.get(source.deployed_version or "")
+    return version is not None and SchemaBuilderV2.version_snapshot_has_schema_files(version)
+
+
+def _deploy_due(source: Source, doc: SourceDeployDocument | None) -> bool:
+    """Whether the version main records *source* deployed at is still to be applied.
+
+    A record left by an earlier source of the name can carry the same version, so its
+    table's fingerprint has to match too. One cut short before its last save isn't applied.
+    """
+    if not has_deployed_table(source):
+        return False
+    if doc is None or doc.deployed_version != source.deployed_version:
+        return True
+    last = doc.versions.get(doc.deployed_version or "")
+    made = table_fingerprint(source.versions[source.deployed_version or ""])
+    return (last is not None and not last.applied) or doc.table not in (None, made)
+
+
+def deploy_due(source: Source, store: SourceDeploymentStore) -> bool:
+    """Whether this engine has yet to apply *source*, as far as a record it can read says."""
+    try:
+        return _deploy_due(source, store.load_deploy_document(source.source))
+    except STORED_YAML_ERRORS:
+        return has_deployed_table(source)
+
+
+def table_made(settings: Any, source: Source) -> bool | None:
+    """Whether *source* has its table or needs none of its own, None where that can't be told.
+
+    ClickHouse is asked where this engine's record doesn't say so, since a record can be lost.
+    """
+    if not has_deployed_table(source):
+        return True
+    try:
+        doc = SourceDeploymentStore.from_settings(settings).load_deploy_document(source.source)
+        if doc is not None and doc.deployed_version is not None:
+            return True
+    except STORED_YAML_ERRORS:
+        pass
+    database = settings.clickhouse.effective_data_database
+    try:
+        return table_exists(ch_admin_client(settings), database, source.table_name)
+    except Exception as exc:
+        logger.warning("source table not looked up", source=source.source, error=str(exc))
+        return None
+
+
+@dataclass
+class SourceWork:
+    """What this engine's records still lack against the sources on main.
+
+    Attributes:
+        deploys: ``(source, version)`` for each version main records deployed.
+        deletes: Each source with a record here that main no longer carries.
+        damaged: Each deploy record that can't be read, which the rest carry on without.
+    """
+
+    deploys: list[tuple[str, str]] = field(default_factory=list)
+    deletes: list[str] = field(default_factory=list)
+    damaged: list[str] = field(default_factory=list)
+
+
+def source_work(registry: Any, store: SourceDeploymentStore) -> SourceWork:
+    """Compare every source on main with this engine's deploy records."""
+    work = SourceWork()
+    docs: dict[str, SourceDeployDocument | None] = {}
+    for name in store.recorded_names():
+        try:
+            docs[name] = store.load_deploy_document(name)
+        except STORED_YAML_ERRORS as exc:
+            work.damaged.append(name)
+            logger.warning("deploy record not readable", source=name, error=str(exc))
+    # A definition that fails to parse is still on main.
     on_main = set(registry.stored_names())
+    for source in registry.get_all_sources():
+        if source.source in work.damaged or registry.is_core(source.source):
+            continue
+        if _deploy_due(source, docs.get(source.source)):
+            work.deploys.append((source.source, source.deployed_version or ""))
     # Main always stores the core sources, so an empty listing is a main not read.
-    if not on_main:
-        return []
-    gone: list[tuple[str, list[str]]] = []
-    for path in sorted(store.deploys_dir.glob("*.yaml")):
-        name = path.stem
-        if name in on_main:
-            continue
-        doc = store.load_deploy_document(name)
-        if doc is None:
-            continue
-        own = {landing_topic(name), transformed_topic(name)}
-        ensured = {topic for result in doc.versions.values() for topic in result.topics_ensured}
-        gone.append((name, sorted(ensured & own)))
-    return gone
+    if on_main:
+        work.deletes = sorted({*docs, *work.damaged} - on_main)
+    return work
 
 
-async def _finish_merged_delete(
+def _still_due(registry: Any, store: SourceDeploymentStore, name: str, version: str) -> bool:
+    """Whether main still records *name* deployed at *version*, and it is still to be applied."""
+    try:
+        source = registry.get_source(name)
+    except SourceNotFoundError, SourceUnreadableError:
+        return False
+    return source.deployed_version == version and _deploy_due(
+        source, store.load_deploy_document(name)
+    )
+
+
+def _still_deleted(registry: Any, name: str, gc: Any) -> bool:
+    """Whether main as it is now lacks *name*."""
+    return (gc is None or gc.repo.follow_remote()) and not registry.source_exists(name)
+
+
+async def _finish_deletes(
     request: Request,
     registry: Any,
     settings: Any,
-    store: SourceDeploymentStore,
-    name: str,
-    topics: list[str],
-) -> bool:
-    """Take down what a held delete left once its review merged, as an unheld delete does.
+    names: Collection[str],
+) -> list[str]:
+    """Take each source gone from main out of all_sources and Search, then drop its records.
 
-    Returns False where HyperDX may still hold the source, which leaves a record of it for the next tick.
+    The deploy record goes last, so what fails or is cut short here is found on the next
+    pass. The table and the topics stay, since both can hold data.
+
+    Returns:
+        The names with something left to take down.
     """
-    removed, failed = await asyncio.to_thread(_remove_topics_named, name, topics, settings)
-    search_removed = await _remove_hyperdx_source(request, name)
-    # A pass that only retries HyperDX destroys nothing, so it records nothing.
-    if removed or search_removed:
-        audit_resource_change(
-            _CONVERGE_ACTOR.user_id,
-            "source",
-            name,
-            "deleted",
-            details={
-                "topics_removed": removed,
-                "topics_failed": failed,
-                "follows_review": "merged delete",
-            },
+    store = SourceDeploymentStore.from_settings(settings)
+    if names:
+        await _rebuild_all_sources(
+            registry=registry, settings=settings, sources=list(names), state=request.app.state
         )
-    await _rebuild_all_sources(registry=registry, settings=settings, sources=[name])
-    # Last, so a pass that fails above finds the source again on the next tick.
-    forget = store.delete_source_records if search_removed else store.retire_source_records
-    await run_blocking(functools.partial(forget, name))
-    return search_removed
+    left: list[str] = []
+    recorded = await run_blocking(store.recorded_names)
+    for name in names:
+        # A bulk delete may name one that never existed, in a form no source can have.
+        if name in recorded:
+            await run_blocking(functools.partial(store.retire_source_records, name))
+        if not await _remove_hyperdx_source(request, name):
+            left.append(name)
+        elif name in recorded:
+            await run_blocking(functools.partial(store.delete_source_records, name))
+    return left
 
 
 async def converge_merged_deploys(app: Any) -> MergedDeploysPass:
-    """Run the deploy of every version main records deployed and this engine has not applied.
+    """Bring what runs into step with the sources on main.
 
-    A held deploy reaches main when its review merges. This runs the same deploy an
-    unheld one runs: the DDL, the topics, the apps reconcile and the HyperDX source,
-    then records it applied. The reconcile's overlays are compiled from the merged
-    sources, so they commit to main naming the review in a ``DFE-Follows-Review``
-    trailer, and no second review opens. A review closed unmerged never reaches main,
-    so its version is never deployed.
+    Each version main records deployed that this engine hasn't applied gets the deploy an
+    API call runs: the DDL, the topics, the apps reconcile and the HyperDX source. Each
+    source gone from main leaves Search and all_sources, keeping its table and its topics,
+    and the derived overlays follow the sources. All of it is worked out from main and this
+    engine's records, so the next pass finishes what this one can't.
+
+    A held deploy or delete reaches main when its review merges, so one closed unmerged
+    never runs. The overlays are compiled from the merged sources, so they commit to main
+    naming the review in a ``DFE-Follows-Review`` trailer, and no second review opens.
     """
     outcome = MergedDeploysPass()
     registry = get_source_registry_optional()
@@ -2883,11 +2994,22 @@ async def converge_merged_deploys(app: Any) -> MergedDeploysPass:
     store = SourceDeploymentStore.from_settings(settings)
     # The deploy path reads request.app, the state the API's own requests carry, and the turn counts a held write by method.
     request = Request({"type": "http", "method": "POST", "app": app, "headers": []})
-    pending = await run_blocking(functools.partial(merged_deploys, registry, store))
-    for name, version in pending:
+
+    work = await run_blocking(functools.partial(source_work, registry, store))
+    outcome.waiting += [
+        f"{name}: its deploy record can't be read"
+        for name in work.damaged
+        if name not in work.deletes
+    ]
+    for name, version in work.deploys:
         label = f"{name}@{version}"
+        reviewed = registry.holds_writes_for_review
         try:
             async with background_write_turn(request):
+                # A write that had the turn first may have moved the source to another version.
+                due = functools.partial(_still_due, registry, store, name, version)
+                if not await run_blocking(due):
+                    continue
                 await _execute_source_deploy(
                     name=name,
                     user=_CONVERGE_ACTOR,
@@ -2896,84 +3018,65 @@ async def converge_merged_deploys(app: Any) -> MergedDeploysPass:
                     request=request,
                     version=version,
                     dry_run=False,
-                    follows_review=MergedReview(f"sources/{name}", version),
+                    follows_review=MergedReview(f"sources/{name}", version) if reviewed else None,
+                    recorded=True,
                 )
         except Exception as exc:
             logger.warning(
-                "merged source deploy not applied", source=name, version=version, error=str(exc)
+                "recorded source deploy not applied", source=name, version=version, error=str(exc)
             )
             outcome.errors.append(f"{label}: {exc}")
             continue
-        logger.info("merged source deploy applied", source=name, version=version)
+        logger.info("recorded source deploy applied", source=name, version=version)
         outcome.deployed.append(label)
-    deletes = await run_blocking(functools.partial(merged_deletes, registry, store))
-    for name, topics in deletes:
+    for name in work.deletes:
         try:
-            finished = await _finish_merged_delete(request, registry, settings, store, name, topics)
+            async with background_write_turn(request):
+                # A write that had the turn first may have taken the name, or finished the delete.
+                gc = getattr(app.state, "gitcrud", None)
+                if not await run_blocking(functools.partial(_still_deleted, registry, name, gc)):
+                    continue
+                left = await _finish_deletes(request, registry, settings, [name])
         except Exception as exc:
-            logger.warning("merged source delete not finished", source=name, error=str(exc))
+            logger.warning("source delete not finished", source=name, error=str(exc))
             outcome.errors.append(f"{name} delete: {exc}")
             continue
-        if not finished:
-            # Not an error: that backs the trigger off, which holds up every other merged deploy.
-            logger.warning("merged source delete waits on Search", source=name)
+        if left:
+            logger.warning("source delete not finished", source=name)
+            outcome.waiting.append(f"{name} delete: its Search entry is still there")
             continue
-        logger.info("merged source delete finished", source=name, topics=topics)
+        audit_resource_change(_CONVERGE_ACTOR.user_id, "source", name, "deleted")
         outcome.deleted.append(name)
-    outcome.drift = await _converge_derived_drift(app, request, registry)
+    if getattr(app.state, "all_sources_stale", False):
+        await _rebuild_all_sources(
+            registry=registry, settings=settings, sources=[], state=app.state
+        )
+        if app.state.all_sources_stale:
+            outcome.waiting.append("all_sources: not rebuilt yet")
+    await _converge_derived_drift(app, request, registry, outcome)
     return outcome
 
 
-@dataclass
-class SearchRemovalsPass:
-    """What one :func:`retry_search_removals` pass did.
-
-    ``errors`` stays empty: an error backs the trigger off, and a removal still pending waits for the next tick.
-    """
-
-    removed: list[str] = field(default_factory=list)
-    errors: list[str] = field(default_factory=list)
-
-
-async def retry_search_removals(app: Any) -> SearchRemovalsPass:
-    """Drop each Search source a delete marked as left behind, and do nothing else.
-
-    A source that has since taken the name keeps its Search source. Each removal
-    holds the write turn, so no request takes the name half way through.
-    """
-    done = SearchRemovalsPass()
-    registry = get_source_registry_optional()
-    if registry is None:
-        return done
-    store = SourceDeploymentStore.from_settings(app.state.settings)
-    request = Request({"type": "http", "method": "DELETE", "app": app, "headers": []})
-    for name in await run_blocking(store.pending_search_removals):
-        async with background_write_turn(request):
-            if not await run_blocking(functools.partial(registry.source_exists, name)):
-                if not await _remove_hyperdx_source(request, name):
-                    continue
-                done.removed.append(name)
-            await run_blocking(functools.partial(store.clear_search_removal, name))
-    return done
-
-
-async def _converge_derived_drift(app: Any, request: Request, registry: Any) -> list[str]:
+async def _converge_derived_drift(
+    app: Any, request: Request, registry: Any, outcome: MergedDeploysPass
+) -> None:
     """Bring the derived overlays in step with main, committing any change directly.
 
     An overlay out of step with main, from a write the reconcile missed, is caught on
     the next tick. An unchanged overlay is no commit.
     """
     if getattr(app.state, "gitcrud", None) is None:
-        return []
+        return
     async with background_write_turn(request):
         apps = await run_blocking(
             functools.partial(reconcile_derived_apps, request, _CONVERGE_ACTOR, registry)
         )
     if apps.error is not None:
         logger.warning("derived drift not converged", error=apps.error)
+        outcome.waiting.append(f"apps: {apps.error}")
     elif apps.changes:
         logger.info("derived drift converged", changes=apps.changes)
-    return list(apps.changes)
+    outcome.drift = list(apps.changes)
 
 
 def _topics_not_created(name: str, failed: list[tuple[str, str]]) -> ProblemError:
@@ -3106,13 +3209,15 @@ def _record_source_deploy(
     routing: ReviewRouting,
     *,
     follows_review: MergedReview | None = None,
+    recorded: bool = False,
 ) -> AppsSync:
     """Record the deploy, mark the version deployed and reconcile the apps it makes live.
 
     A record production+team sends to review leaves main on the old version, so the
     apps are left as main has them until it merges. A version main already records
-    is not written again, since that write would go to review too. ``follows_review``
-    is the converge's, as :func:`reconcile_derived_apps` takes it.
+    is not written again, since that write would go to review too, and nor is one main
+    ``recorded`` when the deploy was asked for. ``follows_review`` is the converge's, as
+    :func:`reconcile_derived_apps` takes it.
     """
     # Applied waits for the caller's save after the apps reconcile: a reader polling it
     # would otherwise act on overlays that haven't landed.
@@ -3121,7 +3226,7 @@ def _record_source_deploy(
         source,
         deployed=deploy_result.applied,
     )
-    if source.deployed_version != version_id:
+    if source.deployed_version != version_id and not recorded:
         try:
             registry.set_deployed_version(
                 name,
@@ -3239,6 +3344,21 @@ def _refuse_invalid_schema(validation_errors: list[str]) -> None:
             code="validation_failed",
             errors=[ProblemFieldError(field="schema", detail=str(e)) for e in validation_errors],
         )
+
+
+def planned_source_schema(
+    name: str, registry: Any, settings: Any, version: str
+) -> SchemaDeployResult:
+    """Build and validate the schema a deploy of *version* would apply, applying nothing.
+
+    Raises:
+        ProblemError: 400 for a version with no schema, or one that doesn't build or validate.
+    """
+    planned = _apply_source_schema(name, registry, settings, version, True)
+    if not isinstance(planned, SchemaDeployResult):
+        raise TypeError("a dry run returns its result")
+    _refuse_invalid_schema(planned.validation_errors)
+    return planned
 
 
 def _fence_source_table(
@@ -3780,8 +3900,8 @@ async def delete_source(
     command that takes away the containers the source's instances ran in.
 
     A delete production+team sends to review answers ``review_required`` and
-    touches nothing else: main still carries the source, so its topics, records and
-    Search source stay until the branch is merged.
+    touches nothing else: main still carries the source, so its records and Search
+    source stay until the branch is merged. Its topics stay after that too.
 
     A stored source with a definition that no longer validates is deleted too. Its
     topics stay, because only the definition says which are its own, and ``message``
@@ -3790,7 +3910,7 @@ async def delete_source(
     """
     routing = ReviewRouting()
     source = await run_blocking(
-        functools.partial(_delete_stored_source, name, user, registry, settings, routing)
+        functools.partial(_delete_stored_source, name, user, registry, routing)
     )
     set_review_headers(
         response, review_required=routing.review_required, pr_url=routing.first_pr_url
@@ -3816,10 +3936,8 @@ async def delete_source(
         "deleted",
         details={"topics_removed": topics_removed, "topics_failed": topics_failed},
     )
+    await _finish_deletes(request, registry, settings, [name])
     apps = await run_blocking(functools.partial(reconcile_derived_apps, request, user, registry))
-    await _remove_deleted_hyperdx_source(request, settings, name)
-    # The table stays in ClickHouse. Leaving the registry is what takes it out of all_sources.
-    await _rebuild_all_sources(registry=registry, settings=settings, sources=[name])
     return SourceDeleteResponse(
         source=name,
         message="deleted" if source is not None else _DELETED_UNREADABLE,
@@ -3835,9 +3953,9 @@ _DELETED_UNREADABLE = (
 
 
 def _delete_stored_source(
-    name: str, user: Any, registry: Any, settings: Any, routing: ReviewRouting
+    name: str, user: Any, registry: Any, routing: ReviewRouting
 ) -> Source | None:
-    """Delete one source and its deployment records, or 404.
+    """Delete one source from main, or 404. Its records stay for :func:`_finish_deletes`.
 
     Returns:
         The source as it was, None when its stored definition no longer parses.
@@ -3849,12 +3967,7 @@ def _delete_stored_source(
     except SourceNotFoundError:
         raise ProblemError(404, f"Source {name!r} not found", code="not_found") from None
     try:
-        registry.delete_source(
-            name,
-            created_by=user.user_id,
-            deployment_store=SourceDeploymentStore.from_settings(settings),
-            routing=routing,
-        )
+        registry.delete_source(name, created_by=user.user_id, expect=source, routing=routing)
     except SourceValidationError as e:
         _raise_save_validation_http(e)
     return source
@@ -3914,18 +4027,15 @@ async def bulk_action(
     apps = AppsSync(changes=[])
     if succeeded:
         audit_resource_change(user.user_id, "source", ",".join(succeeded), body.action)
-        apps = await run_blocking(
-            functools.partial(reconcile_derived_apps, request, user, registry)
-        )
         for source in deleted:
             # One pass per source: the delete is already done, and a broker that
             # cannot be reached must not cost the next source its cleanup.
             await asyncio.to_thread(_remove_source_topics, source, settings)
         if body.action == "delete":
-            for name in succeeded:
-                await _remove_deleted_hyperdx_source(request, settings, name)
-            # Once for the batch: each rebuild reads the whole registry.
-            await _rebuild_all_sources(registry=registry, settings=settings, sources=succeeded)
+            await _finish_deletes(request, registry, settings, succeeded)
+        apps = await run_blocking(
+            functools.partial(reconcile_derived_apps, request, user, registry)
+        )
     return BulkActionResponse(
         **review_fields(routing),
         action=body.action,
@@ -4046,21 +4156,17 @@ def _apply_bulk(
     failed: list[dict[str, str]] = []
     deleted: list[Source] = []
     held: list[str] = []
-    records = SourceDeploymentStore.from_settings(settings)
     for item in body.sources:
         name = item.source
         one = ReviewRouting()
         try:
             if body.action == "delete":
-                # Read before the delete, for the topics it owns. A name with no
-                # stored source still deletes, as it did before it had topics.
+                # Read before the delete, for the topics it owns.
                 try:
                     stored = registry.get_source(name)
                 except SourceNotFoundError, SourceUnreadableError:
                     stored = None
-                registry.delete_source(
-                    name, created_by=user.user_id, deployment_store=records, routing=one
-                )
+                registry.delete_source(name, created_by=user.user_id, expect=stored, routing=one)
                 if stored is not None and not one.review_required:
                     deleted.append(stored)
             else:

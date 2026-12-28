@@ -110,6 +110,7 @@ from dfe_engine.orgs.role_groups import (
 )
 from dfe_engine.orgs.tenant_scope import colliding_org, collision_refusal, org_tenant_ids
 from dfe_engine.orgs.token_listeners import ListenersNotStoredError
+from dfe_engine.packs.orgs import reviews_naming
 
 if TYPE_CHECKING:
     from dfe_engine.api.v1.sources import AppsSync
@@ -304,6 +305,7 @@ def _org_stores(request: Request) -> OrgStores:
         keys=state.api_key_store,
         accounts=state.account_store,
         providers=state.oidc_provider_registry,
+        deploy_repo=getattr(state, "gitcrud", None),
     )
 
 
@@ -315,7 +317,8 @@ def _create_hunts_first(
     Raises:
         ProblemError: 409 ``conflict`` for a name taken, a tenant id another org holds or a
             group differing from one of the new org's only in case, or 409
-            ``tenant_id_held`` for a tenant id a hunt still reads for another org.
+            ``tenant_id_held`` for a tenant id a hunt still reads for another org. Also
+            409 ``conflict`` while a pack change that names the org is in review.
     """
     if registry.get(body.name) is not None:
         raise ProblemError(409, f"Org '{body.name}' already exists", code="conflict")
@@ -337,6 +340,14 @@ def _create_hunts_first(
         raise _not_created(told, f"{told}.")
     tenant_ids = org_tenant_ids(body)
     refuse_held_tenant_ids(hunts, body.name, tenant_ids)
+    branches = reviews_naming(stores.deploy_repo, body.name) if stores.deploy_repo else []
+    if branches:
+        raise ProblemError(
+            409,
+            f"A pack change for an earlier org '{body.name}' waits on review branch "
+            f"{', '.join(branches)}. Merge or close that review, and delete its branch, first",
+            code="conflict",
+        )
     return store_hunt_tenant_ids(hunts, body.name, tenant_ids, actor)
 
 

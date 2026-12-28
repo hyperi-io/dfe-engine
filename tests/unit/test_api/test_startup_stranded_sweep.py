@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient
 
 from dfe_engine.api.app import create_app
 from dfe_engine.api.deps import _registries, get_source_registry
+from dfe_engine.api.v1.sources import MergedDeploysPass
 from dfe_engine.settings import (
     APISettings,
     AuthSettings,
@@ -124,6 +125,12 @@ def test_a_dead_broker_never_holds_startup_and_the_sweep_still_runs_once(
     _leave_a_dropped_transform(settings)
     # The real librdkafka client in place of the unit tier's guard, so a call waits as it would.
     monkeypatch.setattr("dfe_engine.kafka.topics.AdminClient", AdminClient)
+
+    async def nothing_due(_app: object) -> MergedDeploysPass:
+        return MergedDeploysPass()
+
+    # The timed pass looks for stranded topics too, so only the startup sweep is left to count.
+    monkeypatch.setattr("dfe_engine.api.v1.packs.converge_main", nothing_due)
     app = create_app(settings=settings)
     try:
         began = time.monotonic()

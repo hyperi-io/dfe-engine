@@ -12,7 +12,7 @@ dependencies = [
     # [kafka] supplies genson to scalo.kafka.providers. Without [metrics], /metrics 404s.
     "scalo[api,cli,expression,http,kafka,metrics,secrets-kubernetes]>=2.32.55,<3",
     # Floor: min_bytes_for_wide_part in JSON_TABLE_SETTINGS, so JSON tables keep fresh parts Compact.
-    "dfe-schemas>=0.2.36,<1",
+    "dfe-schemas>=0.2.37,<1",
     "pandas>=3.0.3",
     "numpy>=2.5.4",
     "clickhouse-connect>=1.10.0",
@@ -43,6 +43,8 @@ dependencies = [
     "apprise>=1.11.0,<2",
     # Transitive floor (apprise -> requests-oauthlib): CVE-2026-49265 and CVE-2026-49272.
     "oauthlib>=4.0.1",
+    # Version ranges, for the DFE versions a pack works on.
+    "packaging>=26.4",
     # The apps pass FastAPI(telemetry=...), which earlier releases reject.
     "fastapi>=0.143.0",
     "python-multipart>=0.0.32",

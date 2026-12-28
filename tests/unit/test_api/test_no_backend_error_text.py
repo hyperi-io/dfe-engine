@@ -62,7 +62,6 @@ from dfe_engine.schema import phase
 from dfe_engine.schema.applier import SchemaApplyError
 from dfe_engine.schema.retention import CLICKHOUSE_REFUSED, apply_pinned_defaults
 from dfe_engine.services.schema.json_promotion_service import JsonPromotionError
-from dfe_engine.settings import SourceSettings
 from dfe_engine.source.registry import SourceNotFoundError
 from tests.support.oidc import serve_provider
 from tests.support.present import present
@@ -313,7 +312,7 @@ class TestSources:
     def test_a_failed_app_reconcile_answers_502_without_the_repos_text(
         self, app, client, admin_headers, monkeypatch, audit_events
     ):
-        app.state.gitcrud = object()
+        app.state.gitcrud = SimpleNamespace(head_revision=lambda: None)
         monkeypatch.setattr(sources_module.derived, "plan", _refuse)
 
         resp = client.post("/api/v1/sources/reconcile-apps", headers=admin_headers)
@@ -393,9 +392,9 @@ class TestSources:
         )
         user = AuthContext(user_id="admin")
 
-        settings = SimpleNamespace(source=SourceSettings())
+        settings = SimpleNamespace()
         routing = ReviewRouting()
-        _, failed, _, _ = sources_module._apply_bulk(body, {}, user, _Registry(), settings, routing)  # ty: ignore[invalid-argument-type]  # a stand-in carrying only the fields this path reads
+        _, failed, *_ = sources_module._apply_bulk(body, {}, user, _Registry(), settings, routing)  # ty: ignore[invalid-argument-type]  # a stand-in carrying only the fields this path reads
 
         by_source = {entry["source"]: entry for entry in failed}
         assert by_source["gone"]["error"] == "Source 'gone' not found"
