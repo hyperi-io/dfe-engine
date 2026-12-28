@@ -12,16 +12,21 @@ and with the broker down each admin call waits out its librdkafka timeout. Real
 lifespan over a local-only deploy repo, with a broker address nothing listens on.
 """
 
+import asyncio
 import secrets
 import socket
 import time
 from pathlib import Path
 
+import pytest
 from confluent_kafka.admin import AdminClient
 from fastapi.testclient import TestClient
 
-from dfe_engine.api.app import create_app
+from dfe_engine.api.app import _ensure_startup_topics, create_app
 from dfe_engine.api.deps import _registries
+from dfe_engine.kafka.topics import TopicEnsureResult
+from dfe_engine.orgs.ingest_credentials import IngestCredential
+from dfe_engine.orgs.wec import WEC_BOOKMARK_TOPIC
 from dfe_engine.settings import (
     APISettings,
     AuthSettings,
@@ -39,6 +44,7 @@ from dfe_engine.settings import (
 )
 from tests.support.accounts import admin_on_its_own_password, session_token
 from tests.support.core_sources import write_landing_definition
+from tests.support.present import present
 
 # How long TopicAdmin.list_topic_names, the ensure pass's broker call, waits for an answer.
 LIST_TOPICS_TIMEOUT_SECONDS = 10.0
@@ -144,3 +150,50 @@ def test_left_unset_the_pass_is_never_started(tmp_path: Path) -> None:
             assert getattr(app.state, "startup_topic_ensure", None) is None
     finally:
         _registries.clear()
+
+
+def test_left_unset_the_pass_still_runs_for_a_windows_credential(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, ensure_topics=None)
+    row = IngestCredential.model_validate(
+        {
+            "name": "hosts",
+            "org": "acme",
+            "orgs": ["acme"],
+            "default_org": "acme",
+            "wec": {"ca_files": ["/ca.pem"], "names": ["*.acme.example"]},
+        }
+    )
+    try:
+        app = create_app(settings=settings)
+        with TestClient(app, raise_server_exceptions=False):
+            app.state.org_registry.ingest_credentials.put(row, new=True)
+        _registries.clear()
+        app = create_app(settings=settings)
+        with TestClient(app, raise_server_exceptions=False) as client:
+            result = present(client.portal).call(
+                asyncio.wait_for, app.state.startup_topic_ensure, 60
+            )
+    finally:
+        _registries.clear()
+
+    assert [name for name, _reason in result.failed] == [WEC_BOOKMARK_TOPIC]
+
+
+@pytest.mark.parametrize(
+    ("fault", "created"),
+    [("ensure_wec_bookmarks", ["syslog_land"]), ("ensure_all_source_topics", [WEC_BOOKMARK_TOPIC])],
+)
+def test_a_fault_in_one_half_keeps_what_the_other_did(monkeypatch, fault, created) -> None:
+    def broken(*_):
+        raise RuntimeError("the broker went away")
+
+    done = {
+        "ensure_all_source_topics": lambda *_: TopicEnsureResult(created=["syslog_land"]),
+        "ensure_wec_bookmarks": lambda *_: TopicEnsureResult(created=[WEC_BOOKMARK_TOPIC]),
+    }
+    for name, answer in (done | {fault: broken}).items():
+        monkeypatch.setattr(f"dfe_engine.kafka.topics.{name}", answer)
+
+    result = asyncio.run(_ensure_startup_topics([], DFESettings(env="dev"), []))
+
+    assert result.created == created

@@ -175,6 +175,10 @@ def _binding(tenancy: Tenancy, credential: IngestCredential) -> dict[str, Any]:
     Raises:
         UnknownOrgError: The credential binds an org the registry does not hold.
     """
+    if credential.wec is not None:
+        # dfe-receiver takes one tenant id for a row of Windows hosts, whatever the org holds.
+        tenant = tenancy.tenant_id(credential.org)
+        return {"orgs": [tenant], "default_org": tenant}
     orgs: list[str] = []
     for name in credential.orgs:
         if tenancy.org(name).enabled:
@@ -193,6 +197,8 @@ def compile_ingest_bindings(tenancy: Tenancy) -> dict[str, Any]:
     org that is gone. So is a credential whose owning org is disabled, whose token no listener accepts. A
     disabled org is left out of every other binding, so no record lands in it. A credential
     naming an org whose file does not load is bound to ``unassigned``, which no org reads.
+    One that signs Windows hosts in is left out instead, so the receiver refuses its hosts
+    and they keep their events.
 
     Args:
         tenancy: The orgs and credentials to compile.
@@ -203,6 +209,8 @@ def compile_ingest_bindings(tenancy: Tenancy) -> dict[str, Any]:
     credentials: dict[str, Any] = {}
     for credential in sorted(tenancy.credentials, key=lambda c: c.name):
         if tenancy.touches_unreadable(credential):
+            if credential.wec is not None:
+                continue
             credentials[credential.name] = {
                 "default_org": UNASSIGNED_ORG_ID,
                 "orgs": [UNASSIGNED_ORG_ID],

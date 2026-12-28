@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 from confluent_kafka import KafkaError, KafkaException
+from dfe_schemas.loader import SchemaError
 
 from dfe_engine.kafka.contract import KafkaContractError
 from dfe_engine.kafka.topics import (
@@ -18,6 +19,7 @@ from dfe_engine.kafka.topics import (
     clear_stranded_topics,
     ensure_all_source_topics,
     ensure_topics,
+    ensure_wec_bookmarks,
     remove_topics,
     source_replication_factor,
     source_topic_names,
@@ -29,11 +31,15 @@ from dfe_engine.kafka.topics import (
     topics_managed_at_startup,
     update_topics,
 )
+from dfe_engine.orgs.ingest_credentials import IngestCredential
+from dfe_engine.orgs.wec import WEC_BOOKMARK_TOPIC
 from dfe_engine.settings import (
     DFESettings,
+    IngestSettings,
     KafkaSettings,
     TlsExceptionSettings,
     TransportSettings,
+    WecSettings,
 )
 from dfe_engine.source.models import Source, SourceFetcher, SourceMatch, SourceTransform
 
@@ -507,6 +513,104 @@ class TestEnsureAllSourceTopics:
 
     def test_no_sources_is_a_no_op(self):
         assert ensure_all_source_topics([], _deployment(ensure_topics=True)).created == []
+
+
+_WINDOWS = IngestCredential.model_validate(
+    {
+        "name": "hosts",
+        "org": "acme",
+        "orgs": ["acme"],
+        "default_org": "acme",
+        "wec": {"ca_files": ["/ca.pem"], "names": ["*.acme.example"]},
+    }
+)
+_TOKEN = IngestCredential(
+    name="feed", org="acme", orgs=["acme"], default_org="acme", listeners=["http"]
+)
+
+
+class TestEnsureWecBookmarks:
+    """The compacted topic of Windows hosts' positions, only where the receiver would use it."""
+
+    @pytest.mark.parametrize(
+        ("credentials", "bus", "store", "created"),
+        [
+            ([_TOKEN, _WINDOWS], True, "", True),
+            ([_WINDOWS], True, "kafka", True),
+            ([_TOKEN], True, "", False),
+            ([_WINDOWS], False, "", False),
+            ([_WINDOWS], True, "file", False),
+        ],
+    )
+    def test_it_is_created_with_a_windows_credential_and_the_kafka_store(
+        self, credentials, bus, store, created
+    ):
+        settings = _deployment(bus=bus)
+        settings.ingest = IngestSettings(wec=WecSettings(store=store))
+        admin = _FakeAdmin(brokers=3)
+
+        result = ensure_wec_bookmarks(credentials, settings, admin=admin)
+
+        assert result.ok
+        assert admin.created == ([(WEC_BOOKMARK_TOPIC, 3, 3)] if created else [])
+        if created:
+            config = admin.created_config[WEC_BOOKMARK_TOPIC]
+            assert config["cleanup.policy"] == "compact"
+            assert config["segment.bytes"] == "67108864"
+            assert not [key for key in config if key.startswith("retention")]
+
+    def test_a_refusal_is_reported(self):
+        settings = _deployment()
+        settings.ingest = IngestSettings()
+        admin = _FakeAdmin(fail_on=[WEC_BOOKMARK_TOPIC])
+
+        assert ensure_wec_bookmarks([_WINDOWS], settings, admin=admin).failed
+
+    def test_with_topics_unmanaged_it_is_left_to_the_operator(self):
+        settings = _deployment(ensure_topics=False)
+        settings.ingest = IngestSettings()
+        admin = _FakeAdmin(brokers=3)
+
+        assert ensure_wec_bookmarks([_WINDOWS], settings, admin=admin).ok
+        assert admin.created == []
+
+    def test_a_configured_factor_needs_no_broker_count(self, monkeypatch):
+        monkeypatch.setattr("dfe_engine.kafka.topics.read_broker_count", lambda **_: None)
+        settings = _deployment(topic_replication_factor=2)
+        settings.ingest = IngestSettings()
+        admin = _FakeAdmin(brokers=3)
+
+        assert ensure_wec_bookmarks([_WINDOWS], settings, admin=admin).ok
+        assert admin.created == [(WEC_BOOKMARK_TOPIC, 3, 2)]
+
+    def test_one_that_is_there_is_left_as_it_is(self):
+        settings = _deployment()
+        settings.ingest = IngestSettings()
+        admin = _FakeAdmin(brokers=3, present=[WEC_BOOKMARK_TOPIC])
+
+        result = ensure_wec_bookmarks([_WINDOWS], settings, admin=admin)
+
+        assert (result.ok, result.existing) == (True, [WEC_BOOKMARK_TOPIC])
+        assert (admin.created, admin.altered, admin.deleted) == ([], {}, [])
+
+    def test_a_schema_the_wheel_does_not_hold_is_reported(self, monkeypatch):
+        def missing(*_, **__):
+            raise SchemaError("no state topic")
+
+        monkeypatch.setattr("dfe_engine.kafka.topics.manifest_state_topic", missing)
+        settings = _deployment()
+        settings.ingest = IngestSettings()
+
+        assert ensure_wec_bookmarks([_WINDOWS], settings, admin=_FakeAdmin(brokers=3)).failed
+
+    def test_an_unreadable_broker_count_fails_and_creates_nothing(self, monkeypatch):
+        monkeypatch.setattr("dfe_engine.kafka.topics.read_broker_count", lambda **_: None)
+        settings = _deployment()
+        settings.ingest = IngestSettings()
+        admin = _FakeAdmin(brokers=3)
+
+        assert ensure_wec_bookmarks([_WINDOWS], settings, admin=admin).failed
+        assert admin.created == []
 
 
 class TestSourceTopicNames:

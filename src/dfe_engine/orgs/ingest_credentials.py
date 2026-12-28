@@ -14,6 +14,9 @@ record's ``_org_id`` to it, so a record lands only in an org its credential is
 bound to. The id is the receiver's key for the binding and the ``<id>:`` before
 each token in its bearer secret, which is why ids are unique across every org.
 
+One with a ``wec`` block has no token and none of these listeners: it signs Windows
+hosts in (:mod:`dfe_engine.orgs.wec`), and binds the org that owns it alone.
+
 Records are YAML files, ``{dir}/{id}.yaml``, with the id as the filename stem. The
 token itself is never stored here: it lives in the secrets backend
 (:mod:`dfe_engine.orgs.ingest_tokens`).
@@ -26,9 +29,10 @@ from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from scalo.logger import logger
 
+from dfe_engine.orgs.wec import WecIdentity
 from dfe_engine.yaml_utils import yaml_load, yaml_staged
 
 # dfe-receiver's is_credential_id: a ':' would split a token entry.
@@ -65,22 +69,34 @@ class IngestCredential(BaseModel):
         rotated_at: ISO 8601 time of the last mint.
         token_id: Which stored token is its current one. Every mint stores its token
             under a new one, so no two writes ever share a token's secret.
+        wec: The Windows hosts it signs in, in place of a token.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     name: str = Field(pattern=CREDENTIAL_ID_PATTERN)
     org: str
     orgs: list[str] = Field(min_length=1)
     default_org: str
-    listeners: list[IngestListener] = Field(min_length=1)
+    listeners: list[IngestListener] = Field(default_factory=list)
     created_at: str = ""
     rotated_at: str = ""
     token_id: str = ""
+    wec: WecIdentity | None = None
+
+    @model_validator(mode="after")
+    def _has_listeners_or_wec(self) -> IngestCredential:
+        if (self.wec is None) != bool(self.listeners):
+            raise ValueError("a credential has listeners or a wec block, never both")
+        if self.wec is not None and self.orgs != [self.org]:
+            raise ValueError("a credential with a wec block binds the org that owns it alone")
+        return self
 
     def content(self) -> dict[str, object]:
         """The fields an operator sets, which the credential's ETag is taken over."""
-        return self.model_dump(mode="json", exclude={"created_at", "rotated_at", "token_id"})
+        return self.model_dump(
+            mode="json", exclude={"created_at", "rotated_at", "token_id"}, exclude_none=True
+        )
 
 
 class CredentialIdTakenError(ValueError):
@@ -222,7 +238,7 @@ class IngestCredentialRegistry:
         dropped = frozenset(held.listeners if held else ()) - frozenset(credential.listeners)
         if held is not None:
             self._unlisting(held, dropped)
-        record = credential.model_dump(mode="json", exclude={"name"})
+        record = credential.model_dump(mode="json", exclude={"name"}, exclude_none=True)
         added = frozenset(credential.listeners) - frozenset(held.listeners if held else ())
         # Written out first, so a disk that refuses the record closes nothing. It takes its
         # place after the list is stored, so a crash between the two leaves listeners closed.

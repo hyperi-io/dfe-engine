@@ -36,6 +36,8 @@ Reads need ``org:read`` at the owning org's scope. Writes need
 ``org:ingest_credentials:write`` there, and at the scope of every other org the
 credential binds, because a credential writes into each of them. ``org:*`` grants
 it, ``org:write`` alone does not, so a role can hold it without org create and edit.
+A credential with ``wec`` signs Windows hosts in, and every write of one needs it at
+system scope.
 """
 
 import functools
@@ -75,6 +77,7 @@ from dfe_engine.auth import Scope
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud import ConcurrencyConflictError
+from dfe_engine.kafka.topics import ensure_wec_bookmarks
 from dfe_engine.orgs.credential_lock import CredentialLockError
 from dfe_engine.orgs.ingest_credentials import (
     BEARER_LISTENERS,
@@ -101,6 +104,7 @@ from dfe_engine.orgs.ingest_tokens import (
 from dfe_engine.orgs.registry import OrgRegistry, UnreadableOrgError
 from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.orgs.token_listeners import UnreadableListenersError
+from dfe_engine.orgs.wec import WecIdentity, clash
 from dfe_engine.secrets import DfeSecrets
 
 router = APIRouter(
@@ -145,6 +149,11 @@ class IngestCredentialSpec(BaseModel):
         min_length=1,
         description="The receiver listeners that accept its token. Unset is every one",
     )
+    wec: WecIdentity | None = Field(
+        default=None,
+        description="The Windows hosts it signs in, in place of a token. Such a credential "
+        "binds the owning org alone and takes no listeners",
+    )
 
 
 class IngestCredentialResponse(BaseModel):
@@ -155,8 +164,13 @@ class IngestCredentialResponse(BaseModel):
     orgs: list[str] = Field(description="The orgs its records may land in")
     default_org: str = Field(description="The org a record takes when no rule picks one")
     listeners: list[IngestListener] = Field(description="The listeners that accept its token")
-    created_at: str = Field(description="When its first token was minted (ISO 8601)")
-    rotated_at: str = Field(description="When its current token was minted (ISO 8601)")
+    created_at: str = Field(description="When it was created (ISO 8601)")
+    rotated_at: str | None = Field(
+        description="When its current token was minted (ISO 8601), null on one with wec"
+    )
+    wec: WecIdentity | None = Field(
+        default=None, description="The Windows hosts it signs in. One with these has no token"
+    )
 
 
 class IngestCredentialWriteResponse(IngestCredentialResponse):
@@ -254,8 +268,12 @@ def credential_etag(credential: IngestCredential) -> str:
     return etag_of(credential.content())
 
 
+def _shown(credential: IngestCredential) -> dict[str, Any]:
+    return {**credential.model_dump(), "rotated_at": credential.rotated_at or None}
+
+
 def _response(credential: IngestCredential) -> IngestCredentialResponse:
-    return IngestCredentialResponse.model_validate(credential.model_dump())
+    return IngestCredentialResponse.model_validate(_shown(credential))
 
 
 def _written(
@@ -268,7 +286,7 @@ def _written(
 ) -> IngestCredentialWriteResponse:
     failed = [behind, synced.error if synced is not None else None]
     return IngestCredentialWriteResponse(
-        **credential.model_dump(),
+        **_shown(credential),
         token=token,
         dry_run=dry_run,
         apps_synced=list(synced.changes) if synced is not None else [],
@@ -318,6 +336,13 @@ def _desired(
         )
     if len(set(spec.listeners)) != len(spec.listeners):
         errors.append(_field("listeners", "a listener is listed twice"))
+    if spec.wec is not None:
+        if orgs != [org]:
+            errors.append(
+                _field("orgs", f"Windows hosts send to one org, so leave this out or list '{org}'")
+            )
+        if "listeners" in spec.model_fields_set:
+            errors.append(_field("listeners", "Windows hosts present no token, so leave this out"))
     if errors:
         raise ProblemError(
             422,
@@ -326,7 +351,12 @@ def _desired(
             errors=errors,
         )
     return IngestCredential(
-        name=name, org=org, orgs=orgs, default_org=default_org, listeners=spec.listeners
+        name=name,
+        org=org,
+        orgs=orgs,
+        default_org=default_org,
+        listeners=spec.listeners if spec.wec is None else [],
+        wec=spec.wec,
     )
 
 
@@ -371,6 +401,66 @@ def _refuse_open_listeners(request: Request, user: Any, credential: IngestCreden
         f"operator to close it first: {closes}",
         code="listener_open",
     )
+
+
+def _check_operator(request: Request, user: Any) -> None:
+    """``org:ingest_credentials:write`` at system scope, which every write of a ``wec`` credential takes.
+
+    One names files, a secret and a realm or CA that no org admin controls.
+    """
+    check_action(request, user, scopes_dict["org_ingest_credentials_write"])
+
+
+def _refuse_wec(request: Request, credential: IngestCredential) -> None:
+    """Refuse a credential for Windows hosts that the receiver could not load.
+
+    Raises:
+        ProblemError: 409 ``wec_certificate_unset`` while the deployer has named no server
+            certificate, or 409 ``wec_hosts_taken``, naming the other credential, where the
+            receiver could not tell its hosts from that one's.
+    """
+    if credential.wec is None:
+        return
+    if not request.app.state.settings.ingest.wec.certificate_named:
+        raise ProblemError(
+            409,
+            "No server certificate is named for the Windows event listeners. Set "
+            "DFE_ENGINE_INGEST_WEC_CERT_FILE and DFE_ENGINE_INGEST_WEC_KEY_FILE to its paths in "
+            "dfe-receiver's container, then send this again",
+            code="wec_certificate_unset",
+        )
+    for other in _registry(request).ingest_credentials.list():
+        if other.wec is None or other.name == credential.name:
+            continue
+        if found := clash(credential.wec, other.wec):
+            field, reason = found
+            raise ProblemError(
+                409,
+                "The receiver could not tell this credential's hosts from those of "
+                f"'{other.name}' in org '{other.org}': {reason}",
+                code="wec_hosts_taken",
+                errors=[
+                    FieldError(field=field, location="body", detail=reason, code="wec_hosts_taken")
+                ],
+            )
+
+
+def _ensure_bookmarks(request: Request, credential: IngestCredential) -> None:
+    """Create the topic the receiver keeps Windows hosts' positions in, before one may sign in.
+
+    Raises:
+        ProblemError: 503 ``service_unavailable`` when the broker does not hold it.
+    """
+    outcome = ensure_wec_bookmarks([credential], request.app.state.settings)
+    if outcome.failed:
+        failed = "; ".join(f"{name}: {reason}" for name, reason in outcome.failed)
+        logger.error("Windows event bookmark topic not created", reason=failed)
+        raise ProblemError(
+            503,
+            "The topic that holds each Windows host's position could not be created, so "
+            "nothing was written; the engine log has the reason",
+            code=ErrorCode.SERVICE_UNAVAILABLE,
+        )
 
 
 def unreadable_listeners(exc: UnreadableListenersError) -> ProblemError:
@@ -474,13 +564,14 @@ def _store(
             could not be shown to hold.
     """
     registry = _registry(request)
+
+    def admit() -> None:
+        _require_added_orgs(registry, credential, current)
+        # Again under the store's lock, where no other row can land first.
+        _refuse_wec(request, credential)
+
     try:
-        return registry.ingest_credentials.put(
-            credential,
-            new=new,
-            current=current,
-            admit=functools.partial(_require_added_orgs, registry, credential, current),
-        )
+        return registry.ingest_credentials.put(credential, new=new, current=current, admit=admit)
     except CredentialIdTakenError as exc:
         raise ProblemError(409, str(exc), code="credential_id_taken") from exc
     except CredentialChangedError as exc:
@@ -733,7 +824,9 @@ def _delete(
         _registry(request).ingest_credentials.delete(
             credential.name,
             current=credential,
-            revoke=functools.partial(_revoke, request, credential),
+            revoke=functools.partial(_revoke, request, credential)
+            if credential.wec is None
+            else None,
         )
     except CredentialGoneError as exc:
         raise _absent(credential.org, credential.name) from exc
@@ -753,7 +846,10 @@ def _delete(
         raise backend_failure(
             503,
             ErrorCode.SERVICE_UNAVAILABLE,
-            "The token is revoked but the credential is still there, so send the delete again",
+            "The token is revoked but the credential is still there, so send the delete again"
+            if credential.wec is None
+            else "The credential is still there and its Windows hosts are still accepted, so send "
+            "the delete again",
             exc.__cause__ or exc,
             event="ingest credential record not removed",
         ) from exc
@@ -809,6 +905,12 @@ async def apply_ingest_credential(
     hold answers 422 ``invalid_binding`` with a field error for each problem. A write
     another one got to first answers 412 where its precondition no longer holds, else
     409 ``conflict``, and changes nothing.
+
+    One with ``wec`` signs Windows hosts in and mints no token. Writing one needs
+    ``org:ingest_credentials:write`` at system scope. Until the deployer names a server
+    certificate it answers 409 ``wec_certificate_unset``. Hosts the receiver could not tell
+    from another credential's answer 409 ``wec_hosts_taken``, naming that credential. A
+    bookmark topic the broker does not hold answers 503 and stores nothing.
     """
     if re.fullmatch(CREDENTIAL_ID_PATTERN, credential) is None:
         raise ProblemError(
@@ -827,6 +929,8 @@ async def apply_ingest_credential(
     registry = _registry(request)
     _require_org(registry, org)
     current = _owned(registry, org, credential)
+    if body.wec is not None or (current is not None and current.wec is not None):
+        _check_operator(request, user)
     preconditions.check(None if current is None else credential_etag(current))
     if current is None and registry.ingest_credentials.get(credential) is not None:
         raise ProblemError(
@@ -837,7 +941,15 @@ async def apply_ingest_credential(
         )
     desired = _desired(registry, org, credential, body)
     _check_bound_orgs(request, user, desired)
+    if current is not None and (current.wec is None) != (desired.wec is None):
+        raise ProblemError(
+            409,
+            "A credential that signs Windows hosts in has no token, so one can't become the "
+            "other. Delete it and create it again",
+            code=ErrorCode.CONFLICT,
+        )
     await run_blocking(functools.partial(_refuse_open_listeners, request, user, desired))
+    await run_blocking(functools.partial(_refuse_wec, request, desired))
     response.headers["ETag"] = credential_etag(desired)
 
     if current is not None:
@@ -850,6 +962,8 @@ async def apply_ingest_credential(
         )
         if dry_run:
             return _written(desired, dry_run=True)
+        if desired.wec is not None:
+            return await _apply_wec(request, desired, preconditions, user=user, current=current)
         behind = await run_blocking(
             functools.partial(_put, request, desired, current, preconditions)
         )
@@ -863,6 +977,11 @@ async def apply_ingest_credential(
     if dry_run:
         return _written(desired, dry_run=True)
     now = _now()
+    if desired.wec is not None:
+        desired = desired.model_copy(update={"created_at": now})
+        written = await _apply_wec(request, desired, preconditions, user=user)
+        response.status_code = 201
+        return written
     minted = desired.model_copy(
         update={"created_at": now, "rotated_at": now, "token_id": new_token_id()}
     )
@@ -872,6 +991,32 @@ async def apply_ingest_credential(
     synced = await run_blocking(functools.partial(reconcile_tenancy, request, user))
     response.status_code = 201
     return _written(minted, dry_run=False, token=token, synced=synced)
+
+
+async def _apply_wec(
+    request: Request,
+    credential: IngestCredential,
+    preconditions: Preconditions,
+    *,
+    user: Any,
+    current: IngestCredential | None = None,
+) -> IngestCredentialWriteResponse:
+    """Store a credential for Windows hosts, which has no token, and tell the receiver."""
+    await run_blocking(functools.partial(_ensure_bookmarks, request, credential))
+    await run_blocking(
+        functools.partial(
+            _store, request, credential, preconditions, new=current is None, current=current
+        )
+    )
+    audit_resource_change(
+        user.user_id,
+        _RESOURCE,
+        credential.name,
+        "created" if current is None else "updated",
+        {"org": credential.org},
+    )
+    synced = await run_blocking(functools.partial(reconcile_tenancy, request, user))
+    return _written(credential, dry_run=False, synced=synced)
 
 
 def _left_closed(request: Request, credential: IngestCredential) -> list[IngestListener]:
@@ -901,8 +1046,13 @@ async def delete_ingest_credential(
     another write got to first answers 412 where its ``If-Match`` no longer holds, else
     409 ``conflict``, and changes nothing. One changed after its token is off is kept and
     answers 409, and a rotate gives it a new token. One removed by then answers 404.
+
+    One with ``wec`` needs ``org:ingest_credentials:write`` at system scope. Deleting the last
+    that signs hosts in by one method closes that method's port on dfe-receiver.
     """
     held = _require_owned(_registry(request), org, credential)
+    if held.wec is not None:
+        _check_operator(request, user)
     preconditions.check(credential_etag(held))
     closed = await run_blocking(functools.partial(_left_closed, request, held))
     if dry_run:
@@ -940,9 +1090,16 @@ async def rotate_ingest_credential(
     new token answers 503 and leaves the old token working. One another write got to
     first answers 412 where its ``If-Match`` no longer holds, else 409 ``conflict``, and
     changes nothing. Once the record holds the new token the rotate answers 200 with it,
-    and ``apps_sync_error`` says so where the bearer secrets were not rewritten.
+    and ``apps_sync_error`` says so where the bearer secrets were not rewritten. One that
+    signs Windows hosts in has no token to rotate and answers 409 ``no_token``.
     """
     held = _require_owned(_registry(request), org, credential)
+    if held.wec is not None:
+        raise ProblemError(
+            409,
+            f"Ingest credential '{credential}' signs Windows hosts in and has no token to rotate",
+            code="no_token",
+        )
     preconditions.check(credential_etag(held), require=False)
     response.headers["ETag"] = credential_etag(held)
     if dry_run:

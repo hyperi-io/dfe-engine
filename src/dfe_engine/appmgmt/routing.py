@@ -17,8 +17,8 @@ default topic whatever the sources said.
 Tenancy is compiled the same way, from a :class:`~dfe_engine.orgs.tenancy.Tenancy`
 read once per pass: your org's first tenant id (``unassigned`` with none named) as the
 receiver's, loader's and fetcher's default tenant, each fetched source's org into its fetcher, each ingest credential's orgs
-into the receiver's ``ingest_bindings``, and each bearer listener's ``auth`` from
-the credentials that list it.
+into the receiver's ``ingest_bindings``, each bearer listener's ``auth`` from
+the credentials that list it, and its ``wec`` listeners from those that sign Windows hosts in.
 
 This module is that path. The compiled block is DERIVED state, so it behaves
 like a resolved link rather than an edited value: ``status`` compares what the
@@ -208,6 +208,7 @@ def _receiver(
 ) -> dict[str, Any]:
     from dfe_engine.orgs.ingest_credentials import LISTENER_SECTIONS
     from dfe_engine.orgs.ingest_tokens import compile_listener_auth
+    from dfe_engine.orgs.wec import compile_wec
     from dfe_engine.services.source_routing import (
         compile_receiver_destinations,
         compile_receiver_routing,
@@ -229,6 +230,20 @@ def _receiver(
     }
     for listener, auth in compile_listener_auth(tenancy, settings.secrets).items():
         blocks[f"{LISTENER_SECTIONS[listener]}{AUTH_BLOCK_SUFFIX}"] = auth
+    # Absent while no credential signs Windows hosts in, so the listeners stay off.
+    windows = compile_wec(
+        tenancy.credentials,
+        settings.ingest.wec,
+        bus=settings.transport.bus_present,
+        deployment=settings.deployment.namespace,
+    )
+    if undeclared := sorted(set(windows) - set(app.routing_paths)):
+        logger.error(
+            f"{app.service}: this manifest declares no {', '.join(undeclared)} overlay path, "
+            "so the Windows event listeners are left out"
+        )
+        return blocks
+    blocks.update(windows)
     return blocks
 
 
