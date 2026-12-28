@@ -97,6 +97,10 @@ def _secret_value(destination: AlertDestination) -> str:
     return json.dumps({"url": destination.url, "enabled": destination.enabled})
 
 
+class UnreadableDestinationError(SecretsError):
+    """A destination's secret was read and holds no destination."""
+
+
 def _stored(store: Any, name: str) -> dict[str, Any] | None:
     """The stored document for *name*. A name the store refuses to look up holds nothing."""
     try:
@@ -209,7 +213,7 @@ class AlertDestinationRegistry:
 
         Raises:
             KeyError: No destination is stored under *name*.
-            SecretsError: The stored secret is not a destination.
+            UnreadableDestinationError: The stored secret is not a destination.
         """
         if self._secrets is None:
             return self._memory[name]
@@ -222,7 +226,17 @@ class AlertDestinationRegistry:
         try:
             return AlertDestination.model_validate({**metadata, **json.loads(stored), "name": name})
         except (TypeError, ValueError) as exc:
-            raise SecretsError(f"alert destination {name!r} holds no readable destination") from exc
+            raise UnreadableDestinationError(
+                f"alert destination {name!r} holds no readable destination"
+            ) from exc
+
+    def owner(self, name: str) -> str | None:
+        """The hunt a destination was made for, or None. It never reads the secret."""
+        if self._secrets is None:
+            held = self._memory.get(name)
+            return held.hunt_name if held is not None else None
+        metadata = _stored(self._store, name) if self._store is not None else None
+        return (metadata or {}).get("hunt_name")
 
     def resolve(self, name: str) -> str | None:
         """Resolve a destination name to its Apprise URL. Returns None if not found or disabled."""
@@ -235,7 +249,9 @@ class AlertDestinationRegistry:
         return None
 
     def remove(self, name: str) -> bool:
-        """Remove a destination by name: the secret, then its metadata, then sync the mirror.
+        """Remove a destination by name: the secret, then its mirror key, then its metadata.
+
+        The metadata goes last, so a remove the mirror turned down is finished by the next.
 
         Returns:
             True when the secret or the metadata existed.
@@ -250,6 +266,7 @@ class AlertDestinationRegistry:
         path = destination_secret_path(name)
         existed = self._secrets.exists(path)
         self._secrets.delete(path)
+        self.sync_mirror()
         if self._store is not None:
             yaml_path = contained_yaml_file(self._store._directory, name)
             if yaml_path is not None and yaml_path.exists():
@@ -258,14 +275,14 @@ class AlertDestinationRegistry:
             # _refresh_all only picks up new or changed files, so drop the cached entry.
             with self._store._lock:
                 self._store._cache.pop(name, None)
-        self.sync_mirror()
         return existed
 
     def sync_mirror(self) -> builtins.list[str]:
         """Bring the mirror Secret into step with the destinations the directory indexes.
 
         Writes each destination whose key holds something else and removes every key no
-        destination has. Every add and remove runs it, and so does engine startup, so a
+        destination has. The key of a destination that does not read is left alone. Every add
+        and remove runs it, and so does engine startup, so a
         Secret recreated empty, or a write the mirror refused, is caught up by the next.
         Callers serialise it with the writes it follows, so an older snapshot never lands
         over a newer one.
@@ -280,13 +297,14 @@ class AlertDestinationRegistry:
             return []
         changed = []
         # Read first, so a backend that refuses is not counted against the Kubernetes API.
-        wanted = {d.name: _secret_value(d) for d in self.list()}
+        readable, unreadable = self._read_indexed()
+        wanted = {d.name: _secret_value(d) for d in readable}
         with kube_health().calling("alert_destination_mirror"):
             for name, value in wanted.items():
                 if mirror_put(self._mirror, name, value.encode("utf-8")):
                     changed.append(name)
             for key in self._mirror.list_sync(provider=MIRROR_PROVIDER):
-                if key not in wanted and mirror_remove(self._mirror, key):
+                if key not in {*wanted, *unreadable} and mirror_remove(self._mirror, key):
                     changed.append(key)
         if changed:
             logger.info("alert destinations brought into step in the mirror Secret", keys=changed)
@@ -296,20 +314,26 @@ class AlertDestinationRegistry:
         """List the destinations the metadata directory indexes, or those held in memory.
 
         A registry reading by name alone (the hunt runner's) lists none. An index entry
-        whose secret is gone is left out. Return annotation is ``builtins.list`` because
+        whose secret is gone or holds no destination is left out. Return annotation is ``builtins.list`` because
         this method named ``list`` shadows the builtin for the type checker.
         """
         if self._secrets is None:
             return list(self._memory.values())
-        if self._store is None:
-            return []
-        results = []
-        for name in sorted(self._store.list_tables()):
+        return self._read_indexed()[0]
+
+    def _read_indexed(self) -> tuple[builtins.list[AlertDestination], set[str]]:
+        """The destinations the metadata directory indexes, and the names of those that don't read."""
+        readable: builtins.list[AlertDestination] = []
+        unreadable: set[str] = set()
+        for name in sorted(self._store.list_tables()) if self._store is not None else ():
             try:
-                results.append(self.get(name))
+                readable.append(self.get(name))
             except KeyError:
                 logger.warning("alert destination metadata has no stored secret", name=name)
-        return results
+            except UnreadableDestinationError:
+                logger.warning("alert destination secret holds no destination", name=name)
+                unreadable.add(name)
+        return readable, unreadable
 
     def resolve_many(self, names: builtins.list[str]) -> builtins.list[str]:
         """Resolve a list of destination names to Apprise URLs.

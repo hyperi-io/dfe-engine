@@ -5,10 +5,17 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from scalo.secrets import SecretsError
 
 from dfe_engine.api.deps import _registries
 from dfe_engine.appmgmt.contract import REDACTED
-from dfe_engine.settings import HuntsSettings
+from dfe_engine.hunts.alert import (
+    AlertDestination,
+    AlertDestinationRegistry,
+    destination_secret_path,
+)
+from dfe_engine.secrets import build_secrets
+from dfe_engine.settings import HuntsSettings, SecretsSettings
 from tests.support.accounts import admin_on_its_own_password, session_token
 from tests.support.held_callers import caller_in_group, define_role
 
@@ -367,6 +374,128 @@ class TestAlertDestinationsCRUD:
             assert linked == []
         else:
             assert linked == ["slack-alerts"]
+
+    @pytest.mark.parametrize("write", ["put", "delete"])
+    def test_a_hunt_that_does_not_load_holds_a_destination_for_everyone_but_an_operator(
+        self,
+        app_with_alerts,
+        alert_client,
+        alert_admin_headers,
+        sample_destination,
+        tmp_path,
+        write,
+    ):
+        app_with_alerts.state.org_registry.create("acme", org_ids=["acme-1"])
+        define_role(app_with_alerts, "alert_editor", ["alert:*"], scoped=True)
+        held = caller_in_group(
+            app_with_alerts,
+            app_with_alerts.state.settings,
+            "editor",
+            roles=["alert_editor"],
+            org_ids=["acme"],
+        )
+        url = "/api/v1/alerts/destinations/slack-alerts"
+        made = alert_client.post(
+            "/api/v1/alerts/destinations", json=sample_destination, headers=alert_admin_headers
+        )
+        assert made.status_code == 201, made.text
+        (tmp_path / "hunts" / "broken_hunt.yaml").write_text("alerts: [\n", encoding="utf-8")
+        body = {} if write == "delete" else {"json": {**sample_destination, "enabled": False}}
+
+        refused = held.request(write, url, **body)
+        allowed = alert_client.request(write, url, headers=alert_admin_headers, **body)
+
+        assert (refused.status_code, refused.json()["code"]) == (403, "org_not_granted")
+        assert "broken_hunt" not in refused.json()["detail"]
+        assert allowed.status_code == (204 if write == "delete" else 200), allowed.text
+
+    @pytest.mark.parametrize("fault", ["damaged", "gone"])
+    def test_a_destination_whose_secret_does_not_read_is_unlinked_and_removed(
+        self, app_with_alerts, alert_client, alert_admin_headers, tmp_path, fault
+    ):
+        from dfe_engine.api.deps import _registries
+
+        secrets = build_secrets(SecretsSettings(provider="file", path=str(tmp_path / "secrets")))
+        destinations = AlertDestinationRegistry(
+            secrets=secrets, directory=str(tmp_path / "alert-destinations")
+        )
+        _registries["alert_destinations"] = destinations
+        destinations.add(AlertDestination(name="oncall", url="slack://a/b/c"))
+        hunts = _registries["hunt_configs"]
+        hunts.save(
+            "a_hunt",
+            {
+                "cron": "* * * * *",
+                "customers": ["acme"],
+                "rules": [{"rule_name": "r1"}],
+                "alerts": {"destinations": ["oncall"]},
+            },
+        )
+        path = destination_secret_path("oncall")
+        if fault == "damaged":
+            secrets.put(path, "not a destination")
+        else:
+            secrets.delete(path)
+        url = "/api/v1/alerts/destinations/oncall"
+
+        assert alert_client.delete(url, headers=alert_admin_headers).status_code == 204
+        assert hunts.get("a_hunt")["alerts"]["destinations"] == []
+        assert "oncall" not in destinations
+        assert alert_client.delete(url, headers=alert_admin_headers).status_code == 404
+
+    def test_a_damaged_secret_leaves_the_other_destinations_listed(
+        self, alert_client, alert_admin_headers, tmp_path
+    ):
+        from dfe_engine.api.deps import _registries
+
+        secrets = build_secrets(SecretsSettings(provider="file", path=str(tmp_path / "secrets")))
+        destinations = AlertDestinationRegistry(
+            secrets=secrets, directory=str(tmp_path / "alert-destinations")
+        )
+        _registries["alert_destinations"] = destinations
+        for name in ("damaged", "sound"):
+            destinations.add(AlertDestination(name=name, url="slack://a/b/c"))
+        secrets.put(destination_secret_path("damaged"), "not a destination")
+
+        listed = alert_client.get("/api/v1/alerts/destinations", headers=alert_admin_headers)
+
+        assert listed.status_code == 200, listed.text
+        assert [item["name"] for item in listed.json()["items"]] == ["sound"]
+
+    def test_a_delete_the_secrets_backend_turns_down_is_finished_by_a_retry(
+        self,
+        alert_client,
+        alert_admin_headers,
+        sample_destination,
+        audit_events,
+        monkeypatch,
+    ):
+        from dfe_engine.api.deps import _registries
+
+        made = alert_client.post(
+            "/api/v1/alerts/destinations", json=sample_destination, headers=alert_admin_headers
+        )
+        assert made.status_code == 201, made.text
+        _registries["hunt_configs"].save(
+            "a_hunt",
+            {
+                "cron": "* * * * *",
+                "customers": ["acme"],
+                "rules": [{"rule_name": "r1"}],
+                "alerts": {"destinations": ["slack-alerts"]},
+            },
+        )
+        url = "/api/v1/alerts/destinations/slack-alerts"
+
+        def down(_self, _name):
+            raise SecretsError("down")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(AlertDestinationRegistry, "remove", down)
+            assert alert_client.delete(url, headers=alert_admin_headers).status_code == 503
+        (event,) = [e for e in audit_events if e["event"].endswith("alert_destination.unlinked")]
+        assert event["details"]["hunts_unlinked"] == ["a_hunt"]
+        assert alert_client.delete(url, headers=alert_admin_headers).status_code == 204
 
     def test_create_with_unknown_hunt_returns_404(
         self, alert_client, alert_admin_headers, sample_destination
