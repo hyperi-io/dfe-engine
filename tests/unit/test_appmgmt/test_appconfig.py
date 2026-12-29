@@ -1296,16 +1296,16 @@ class TestWhatTakingTheChangeCosts:
         assert appconfig.listener_restarts(settings) == {}
 
     @pytest.mark.parametrize(
-        ("previous", "rendered"),
-        [("{}\n", "a: {b: {c: 1}}\n"), ("a: {b: {c: 1}}\n", "{}\n")],
+        ("previous", "after"),
+        [("{}\n", {"a": {"b": {"c": 1}}}), ("a: {b: {c: 1}}\n", {})],
         ids=["added", "removed"],
     )
-    def test_a_reloaded_key_leaves_no_emptied_section_behind(self, previous, rendered):
+    def test_a_reloaded_key_leaves_no_emptied_section_behind(self, previous, after):
         app = dataclasses.replace(
             descriptor(RECEIVER), restart_paths=("config.a",), reload_paths=("config.a.b.c",)
         )
 
-        assert not appconfig._rebinds(app, previous, rendered)
+        assert not appconfig._rebinds(app, previous, after)
 
     def test_a_routing_change_is_still_taken_where_it_stands(self, crud, tmp_path):
         # The router is rebuilt in place, so the restart paths leave it hot.

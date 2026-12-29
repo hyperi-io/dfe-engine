@@ -1093,7 +1093,10 @@ def _render_one(
         held = dict(records)
         auth_owed = _judge_auth_switches(held, previous, rendered, pending)
     restart = not first_write and (
-        (config_changed and (not reloads or auth_owed or _rebinds(app, previous, rendered)))
+        (
+            config_changed
+            and (not reloads or auth_owed or _rebinds(app, previous, without_nulls(config)))
+        )
         or any(fs.reload is not ReloadMode.HOT for fs in changed_sets)
     )
     # A new instance has no container yet, so the deployer creates one rather
@@ -1118,12 +1121,13 @@ _ABSENT = object()
 """Stands in for a path a rendered config does not carry, so absent and null differ."""
 
 
-def _rebinds(app: AppDescriptor, previous: str | None, rendered: str) -> bool:
+def _rebinds(app: AppDescriptor, previous: str | None, after: dict) -> bool:
     """Whether a render moves a value the app binds at startup, which its reload keeps.
 
-    Both sides are compared as parsed from their rendered text, so a key-order or
-    quoting difference is not a change. A previous file that no longer parses is
-    one the app may not be running, so it counts as a change.
+    ``previous`` is parsed, so a key-order or quoting difference is not a change.
+    ``after`` is the data just rendered, and it loses the app's reload paths here. A
+    previous file that no longer parses is one the app may not be running, so it
+    counts as a change.
     """
     if not app.restart_paths or previous is None:
         return False
@@ -1131,9 +1135,7 @@ def _rebinds(app: AppDescriptor, previous: str | None, rendered: str) -> bool:
         before = yaml_load_string(previous)
     except YAMLError:  # an unreadable previous render is no proof nothing moved
         return True
-    after = yaml_load_string(rendered)
     before = before if isinstance(before, dict) else {}
-    after = after if isinstance(after, dict) else {}
     for path in map(_inner_path, app.reload_paths):
         for config in (before, after):
             del_path(config, path)
