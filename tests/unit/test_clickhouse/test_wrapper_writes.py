@@ -20,6 +20,8 @@ from scalo.metrics import create_metrics
 from dfe_engine.clickhouse.attribution import tags_context
 from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
 from dfe_engine.hunts.ch_coordinator import ChCoordinator
+from dfe_engine.hunts.org_fence import _runner_manager
+from dfe_engine.query.datasources.clickhouse import ClickHouseAdapter
 
 
 class _RecordingConnectClient:
@@ -99,10 +101,26 @@ def test_an_insert_carries_the_attribution_tag(wrapper_over_recorder):
     assert json.loads(kwargs["settings"]["log_comment"])["tenant_id"] == "acme"
 
 
-def test_each_attempt_at_a_call_is_counted_and_timed():
-    metrics = create_metrics("test", backend="prometheus", enable_auto_update=False)
+def _calls(metrics, metric: str) -> dict[tuple[str, str], float]:
+    """The metric's value for each operation and status."""
+    return {
+        (sample.labels["operation"], sample.labels["status"]): sample.value
+        for family in text_string_to_metric_families(metrics.metrics_text)
+        for sample in family.samples
+        if sample.name.endswith(metric)
+    }
+
+
+@pytest.fixture
+def metrics(monkeypatch):
+    """A metrics manager set the way the API's startup sets it."""
+    backend = create_metrics("test", backend="prometheus", enable_auto_update=False)
+    monkeypatch.setattr(ClickHouseManager, "metrics", backend)
+    return backend
+
+
+def test_each_attempt_at_a_call_is_counted_and_timed(metrics):
     manager = ClickHouseManager(sleep=lambda _seconds: None)
-    manager.metrics = metrics
     manager._client = cast("Any", _BusyOnce())
     client = manager.get_clickhouse_client()
 
@@ -110,14 +128,28 @@ def test_each_attempt_at_a_call_is_counted_and_timed():
     client.execute("SELECT 1")
     client.insert("hunt_run", [["h"]])
 
-    counted = {
-        (sample.labels["operation"], sample.labels["status"]): sample.value
-        for family in text_string_to_metric_families(metrics.metrics_text)
-        for sample in family.samples
-        if sample.name.endswith("db_query_total")
-    }
-    assert counted == {
+    attempts = {
         ("query", "error"): 1,
         ("query", "success"): 2,
         ("insert", "success"): 1,
     }
+    assert _calls(metrics, "db_query_total") == attempts
+    assert _calls(metrics, "db_query_duration_seconds_count") == attempts
+
+
+def _view_manager() -> ClickHouseManager:
+    return ClickHouseAdapter("clickhouse", {"ch_username": "view_reader"}).manager
+
+
+def _preview_manager() -> ClickHouseManager:
+    return _runner_manager.__wrapped__((("ch_username", "hunt_runner"),))
+
+
+@pytest.mark.parametrize("build", [_view_manager, _preview_manager], ids=["view", "preview"])
+def test_a_call_through_another_users_client_is_counted(metrics, build):
+    manager = build()
+    manager._client = cast("Any", _RecordingConnectClient())
+
+    manager.get_clickhouse_client().insert("hunt_run", [["h"]])
+
+    assert _calls(metrics, "db_query_total") == {("insert", "success"): 1}

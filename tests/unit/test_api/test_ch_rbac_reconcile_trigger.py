@@ -15,11 +15,17 @@ reconcile is a call recorder, so each test counts the runs a write caused.
 
 import threading
 import time
+from typing import get_args
 
 import pytest
 
 from dfe_engine.governance.ch import ReconcileResult
-from dfe_engine.governance.ch.trigger import WORKER_THREAD_NAME
+from dfe_engine.governance.ch.trigger import (
+    RECONCILES,
+    UNCONVERGED,
+    WORKER_THREAD_NAME,
+    ReconcileKind,
+)
 from tests.support.loopback import CountingListener
 from tests.support.reconcile_trigger import swap_in_trigger
 
@@ -206,16 +212,20 @@ class TestGroups:
         assert reconciles.calls == 1
 
 
-def _failed_runs(manager) -> float:
+def _by_reconcile(manager, metric: str, **labels: str) -> dict[str, float]:
+    """The metric's value for each reconcile, over the samples carrying ``labels``."""
     from prometheus_client.parser import text_string_to_metric_families
 
-    from dfe_engine.governance.ch.trigger import RECONCILES
+    return {
+        sample.labels["reconcile"]: sample.value
+        for family in text_string_to_metric_families(manager.metrics_text)
+        for sample in family.samples
+        if sample.name == metric and labels.items() <= sample.labels.items()
+    }
 
-    for family in text_string_to_metric_families(manager.metrics_text):
-        for sample in family.samples:
-            if sample.name == RECONCILES and sample.labels.get("outcome") == "failed":
-                return sample.value
-    return 0.0
+
+def _failed_runs(manager, reconcile: str = "rbac") -> float:
+    return _by_reconcile(manager, RECONCILES, outcome="failed").get(reconcile, 0.0)
 
 
 def test_a_unit_test_app_never_reconciles_against_a_listening_clickhouse(api_settings, monkeypatch):
@@ -264,14 +274,37 @@ def _broken() -> None:
     raise ConnectionError("down")
 
 
-def test_every_background_reconcile_reports_under_its_own_name(api_settings, tmp_path):
+_ALWAYS_ON = {
+    "retention": "retention_converge",
+    "source_views": "source_view_converge",
+    "merged_deploys": "merged_deploy_converge",
+    "secret_mirrors": "mirror_retry",
+    "saved_objects": "saved_objects_reconcile",
+    "feeds": "rule_feeds_pass",
+}
+
+
+@pytest.mark.parametrize(
+    ("isolation", "grants"),
+    [
+        ("true", {"rbac": "ch_rbac_reconcile"}),
+        ("false", {"service_roles": "ch_service_role_reconcile"}),
+    ],
+    ids=["isolation-on", "isolation-off"],
+)
+def test_every_background_reconcile_reports_under_its_own_name(
+    api_settings, monkeypatch, tmp_path, isolation, grants
+):
     from fastapi.testclient import TestClient
     from scalo.metrics import create_metrics
 
     from dfe_engine.api.app import create_app
     from dfe_engine.api.deps import _registries
+    from dfe_engine.governance.ch.bootstrap import TENANT_ISOLATION_ENV
     from dfe_engine.settings import GitopsSettings
 
+    monkeypatch.setenv(TENANT_ISOLATION_ENV, isolation)
+    reconciles = _ALWAYS_ON | grants
     api_settings.gitops = GitopsSettings(
         enabled=True, mode="solo", local_path=str(tmp_path / "deploy"), push=False
     )
@@ -279,21 +312,25 @@ def test_every_background_reconcile_reports_under_its_own_name(api_settings, tmp
     application = create_app(settings=api_settings, metrics_manager=manager)
     try:
         with TestClient(application, raise_server_exceptions=False):
-            for attribute in (
-                "retention_converge",
-                "source_view_converge",
-                "merged_deploy_converge",
-                "mirror_retry",
-            ):
+            for attribute in reconciles.values():
                 trigger = getattr(application.state, attribute)
+                # Closed, so no run of its own overwrites the one below.
+                assert trigger.close(_WAIT)
                 trigger._run = _broken
                 trigger._run_once(failures=0)
-            exposed = manager.metrics_text
     finally:
         _registries.clear()
 
-    for name in ("retention", "source_views", "merged_deploys", "secret_mirrors"):
-        assert f'ch_rbac_reconcile_unconverged{{reconcile="{name}"}}' in exposed
+    assert _by_reconcile(manager, UNCONVERGED) == dict.fromkeys(reconciles, 1)
+    failed = _by_reconcile(manager, RECONCILES, outcome="failed")
+    assert failed.keys() == reconciles.keys()
+    assert min(failed.values()) >= 1
+
+
+def test_the_named_reconciles_are_every_one_there_is():
+    named = {*_ALWAYS_ON, "rbac", "service_roles"}
+
+    assert named == set(get_args(ReconcileKind))
 
 
 def test_tenant_isolation_off_wires_no_change_trigger(api_settings, monkeypatch):
@@ -353,12 +390,15 @@ def test_shutdown_leaves_no_reconcile_thread_even_after_the_trigger_was_swapped(
 
 
 @pytest.mark.parametrize(
-    ("isolation", "attribute"),
-    [("true", "ch_rbac_reconcile"), ("false", "ch_service_role_reconcile")],
+    ("isolation", "attribute", "reconcile"),
+    [
+        ("true", "ch_rbac_reconcile", "rbac"),
+        ("false", "ch_service_role_reconcile", "service_roles"),
+    ],
     ids=["isolation-on", "isolation-off"],
 )
 def test_a_startup_reconcile_that_fails_is_left_retrying_and_the_api_still_starts(
-    api_settings, monkeypatch, isolation, attribute
+    api_settings, monkeypatch, isolation, attribute, reconcile
 ):
     """ClickHouse down at boot: the API serves, and a retry is waiting to make the users.
 
@@ -379,7 +419,7 @@ def test_a_startup_reconcile_that_fails_is_left_retrying_and_the_api_still_start
     try:
         with TestClient(application, raise_server_exceptions=False) as client:
             trigger = getattr(application.state, attribute)
-            assert _failed_runs(manager) == 1
+            assert _failed_runs(manager, reconcile) == 1
             assert trigger.wait_idle(0.0) is False, "no retry is waiting behind the failed run"
             assert client.get("/livez").status_code == 200
         assert trigger.wait_idle(0.0), "shutdown left the retry running"

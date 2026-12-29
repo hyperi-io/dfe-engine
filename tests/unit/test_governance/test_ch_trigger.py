@@ -70,11 +70,11 @@ class _Recorder:
                 self.running -= 1
 
 
-def _outcomes(manager) -> dict[str, float]:
+def _outcomes(manager, reconcile: str = "rbac") -> dict[str, float]:
     counts: dict[str, float] = {}
     for family in text_string_to_metric_families(manager.metrics_text):
         for sample in family.samples:
-            if sample.name == RECONCILES:
+            if sample.name == RECONCILES and sample.labels["reconcile"] == reconcile:
                 counts[sample.labels["outcome"]] = sample.value
     return counts
 
@@ -238,7 +238,7 @@ def test_a_startup_run_that_fails_is_retried_until_it_gets_through() -> None:
     assert trigger.wait_idle(_WAIT)
 
     assert recorder.calls == 4
-    assert _outcomes(manager) == {"failed": 3.0, "ok": 1.0}
+    assert _outcomes(manager, "service_roles") == {"failed": 3.0, "ok": 1.0}
     assert _retries(manager) == {"service_roles": 3.0}
 
 

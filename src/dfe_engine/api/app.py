@@ -775,6 +775,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             settings=current_settings(),
         )
 
+    from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
+
+    # Ahead of the first ClickHouse call, so the wait for a server that is down is counted.
+    ClickHouseManager.metrics = app.state.metrics_manager
     schema_state = run_schema_pass()
     tables_bootstrapped = schema_state.converged
     if tables_bootstrapped:
@@ -1198,7 +1202,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             "ch_ca_cert": settings.clickhouse.ca_cert,
         }
     )
-    ch_manager.metrics = app.state.metrics_manager
     health.register_ready_check("clickhouse", _until_first_pass(ch_manager.ping))
     app.state.clickhouse_watch = asyncio.create_task(
         _watch_reachable(

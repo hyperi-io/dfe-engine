@@ -354,6 +354,8 @@ class ClickHouseManager:
     """
 
     _instance = None  # Singleton instance
+    # On the class, so the API's startup sets it once for every manager. None records nothing.
+    metrics: MetricsManager | None = None
 
     def __init__(
         self,
@@ -403,8 +405,6 @@ class ClickHouseManager:
         # inject a DOUBLE so no paid Cloud instance is ever touched. Production
         # builds one from the clickhouse.cloud control-plane settings.
         self._cloud_service = cloud_service
-        # The process's metrics manager, which the API's startup sets. None records nothing.
-        self.metrics: MetricsManager | None = None
 
     @classmethod
     def get_instance(cls, target_config_data: dict | None = None):
