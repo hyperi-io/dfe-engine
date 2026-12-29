@@ -1,0 +1,326 @@
+#  Project:      dfe-engine
+#  File:         tests/integration/test_hunt_alert_resend.py
+#  Purpose:      A hunt's alert a destination missed is sent again, from its run row
+#  Language:     Python
+#
+#  License:      BUSL-1.1
+#  Copyright:    (c) 2026 HYPERI PTY LIMITED
+"""Alert resends on real ClickHouse, to real HTTP listeners.
+
+Each runner is built as the runner CLI builds it, over a hunt file on disk. Only the
+clock is the test's, so a wait of an hour or a day is a step of it.
+"""
+
+import re
+from functools import partial
+from pathlib import Path
+from typing import Any, NamedTuple
+
+import pytest
+
+from dfe_engine.hunts.alert import (
+    AlertConfig,
+    AlertDestination,
+    AlertDestinationRegistry,
+    AlertDispatcher,
+)
+from dfe_engine.hunts.ch_coordinator import ALERT_MARK, ChCoordinator
+from dfe_engine.hunts.delivery import DispatcherFactory, MatchNotifier
+from dfe_engine.hunts.runner import HuntFailures, HuntRunner
+from dfe_engine.hunts.schedule import current_fire
+from dfe_engine.hunts.spec_loader import hunt_alerts, load_specs
+from dfe_engine.hunts.worker import HuntWorker
+from dfe_engine.secrets import build_secrets
+from dfe_engine.settings import ALERT_RETRY_SECONDS, SecretsSettings
+from tests.support.webhook import Webhook
+
+HUNT = "logons"
+INTERVAL = 600
+
+
+class _Row(NamedTuple):
+    status: str
+    rows_written: int
+    alert_status: str
+    tries: int
+    error: str
+    owed: str
+
+
+class _Lab:
+    """One hunt over a source table, and as many runners as a test starts."""
+
+    def __init__(self, ch: Any, db: str, tmp_path: Path) -> None:
+        self.ch = ch
+        self.db = db
+        self.hunt_dir = tmp_path / "hunts"
+        self.hunt_dir.mkdir()
+        secrets = SecretsSettings(provider="file", path=str(tmp_path / "secrets"))
+        self.registry = AlertDestinationRegistry(secrets=build_secrets(secrets))
+        self.fire = current_fire(HUNT, INTERVAL, 100_000)
+        self.now = self.fire + 1
+        for table in (
+            "src (timestamp_load Int64, ev String) ENGINE = MergeTree ORDER BY timestamp_load",
+            "tgt (ev String) ENGINE = MergeTree ORDER BY ev",
+        ):
+            ch.command(f"CREATE TABLE `{db}`.{table}")
+
+    def hunt(
+        self,
+        *channels: str,
+        destinations: tuple[str, ...] = (),
+        enabled: bool = True,
+        tail: str = "",
+    ) -> None:
+        """Write the hunt's file."""
+        query = f"INSERT INTO `{self.db}`.tgt SELECT ev FROM `{self.db}`.src WHERE {{window}}{tail}"
+        (self.hunt_dir / f"{HUNT}.yaml").write_text(
+            f"schedule: {{interval: {INTERVAL}s}}\n"
+            f'query: "{query}"\n'
+            "timestamp_field: timestamp_load\n"
+            f"enabled: {str(enabled).lower()}\n"
+            "alerts:\n"
+            f"  channels: [{', '.join(channels)}]\n"
+            f"  destinations: [{', '.join(destinations)}]\n",
+            encoding="utf-8",
+        )
+
+    def coordinator(self, worker_id: str) -> ChCoordinator:
+        return ChCoordinator(
+            self.ch,
+            database=self.db,
+            worker_id=worker_id,
+            clock=lambda: self.now,
+            sleep=lambda _s: None,
+            monotonic=lambda: 0.0,
+        )
+
+    def runner(
+        self,
+        worker_id: str = "w1",
+        *,
+        limit: int = ALERT_RETRY_SECONDS,
+        dispatcher: DispatcherFactory = AlertDispatcher,
+        failures: HuntFailures | None = None,
+    ) -> HuntRunner:
+        coord = self.coordinator(worker_id)
+        coord.ensure_schema()
+        worker = HuntWorker(
+            self.ch,
+            coord,
+            notifier=MatchNotifier(self.registry, dispatcher_factory=dispatcher),
+            alert_retry_seconds=limit,
+            alerts_of=partial(hunt_alerts, self.hunt_dir),
+        )
+        return HuntRunner(coord, worker, load_specs(self.hunt_dir), failures=failures)
+
+    def match(self, rows: int) -> None:
+        """Put *rows* records in the window of the hunt's next fire."""
+        self.ch.command(
+            f"INSERT INTO `{self.db}`.src SELECT {{at:Int64}}, 'logon' FROM numbers({{n:UInt64}})",
+            parameters={"at": self.fire - 10, "n": rows},
+        )
+
+    def tick(self, runner: HuntRunner, at: int) -> None:
+        self.now = at
+        runner.tick(at)
+
+    def run_fire(self, runner: HuntRunner, rows: int) -> None:
+        """Match *rows* records, tick just after the fire that reads them, step to the next."""
+        self.match(rows)
+        self.tick(runner, self.fire + 1)
+        self.fire += INTERVAL
+
+    def runs(self) -> list[_Row]:
+        """The run rows that carry an alert, the oldest fire first."""
+        rows = self.ch.query(
+            "SELECT status, rows_written, alert_status, alert_tries, alert_error, alert_owed "
+            f"FROM `{self.db}`.hunt_run FINAL WHERE alert_status != '' ORDER BY fire"
+        ).result_rows
+        return [_Row(*row) for row in rows]
+
+    def next_try(self) -> int:
+        """When the last of the waiting alerts is due."""
+        return int(
+            self.ch.query(
+                "SELECT max(JSONExtractInt(alert_owed, 'next_try')) "
+                f"FROM `{self.db}`.hunt_run FINAL WHERE alert_status = 'waiting'"
+            ).result_rows[0][0]
+        )
+
+
+@pytest.fixture
+def lab(ch_client, dfe_db, tmp_path: Path) -> _Lab:
+    return _Lab(ch_client, dfe_db, tmp_path)
+
+
+def _detected(hook: Webhook) -> list[str]:
+    """The result count each accepted alert names, in the order they arrived."""
+    counts = []
+    for body in hook.bodies:
+        counts += re.findall(r"detected \*\*(\d+)\*\*", body["message"])
+    return counts
+
+
+def test_a_destination_down_for_two_fires_gets_each_alert_once_when_it_is_back(lab):
+    with Webhook() as hook:
+        hook.status = 503
+        lab.hunt(hook.url)
+        runner = lab.runner()
+        lab.run_fire(runner, rows=1)
+        lab.run_fire(runner, rows=2)
+
+        first, second = lab.runs()
+        assert (first.alert_status, first.tries) == ("waiting", 2)
+        assert (second.alert_status, second.tries) == ("waiting", 1)
+        assert re.fullmatch(r"hunt channel 1 \([0-9a-f]{8}\) answered 503", first.error)
+        assert hook.bodies == []
+
+        hook.status = 200
+        back = lab.next_try()
+        lab.tick(runner, back)
+        lab.tick(runner, back + 3600)
+
+    assert _detected(hook) == ["1", "2"]
+    runs = lab.runs()
+    assert [(r.status, r.rows_written) for r in runs] == [("completed", 1), ("completed", 2)]
+    assert [(r.alert_status, r.tries, r.owed) for r in runs] == [("sent", 3, ""), ("sent", 2, "")]
+
+
+class _Stopped(BaseException):
+    """Ends a runner where a killed process would: nothing in it catches this."""
+
+
+@pytest.mark.parametrize(
+    ("enabled", "kept", "want_status", "want_sent"),
+    [
+        pytest.param(True, True, "sent", 1, id="the_alert_arrives"),
+        pytest.param(False, True, "sent", 1, id="a_disabled_hunt_still_gets_it"),
+        pytest.param(True, False, "failed", 0, id="a_deleted_hunts_is_dropped"),
+    ],
+)
+def test_an_alert_outlives_the_runner_that_fired_it(lab, enabled, kept, want_status, want_sent):
+    with Webhook() as hook:
+        hook.status = 503
+        lab.hunt(hook.url)
+        lab.run_fire(lab.runner("w1"), rows=1)
+        assert [r.alert_status for r in lab.runs()] == ["waiting"]
+
+        hook.status = 200
+        lab.hunt(hook.url, enabled=enabled)
+        if not kept:
+            (lab.hunt_dir / f"{HUNT}.yaml").unlink()
+        lab.tick(lab.runner("w2"), lab.next_try())
+
+    assert len(hook.bodies) == want_sent
+    (run,) = lab.runs()
+    assert (run.alert_status, run.owed) == (want_status, "")
+    if not kept:
+        assert run.error == "the hunt was deleted"
+
+
+@pytest.mark.parametrize("taken", [0, 1], ids=["before_the_first", "before_the_second"])
+def test_a_runner_stopped_part_way_through_a_send_leaves_only_what_is_still_owed(lab, taken):
+    with Webhook() as first, Webhook() as second:
+        stops_at = [first.url, second.url][taken]
+
+        def stops(config: AlertConfig) -> AlertDispatcher:
+            if config.channels == [stops_at]:
+                raise _Stopped
+            return AlertDispatcher(config)
+
+        lab.hunt(first.url, second.url)
+        runner = lab.runner("w1", dispatcher=stops)
+        with pytest.raises(_Stopped):
+            lab.run_fire(runner, rows=1)
+        assert [(r.alert_status, r.tries) for r in lab.runs()] == [("waiting", 1)]
+        assert (first.asked, second.asked) == (taken, 0)
+
+        lab.tick(lab.runner("w2"), lab.next_try())
+
+    assert (len(first.bodies), len(second.bodies)) == (1, 1)
+    assert [(r.alert_status, r.tries) for r in lab.runs()] == [("sent", 2)]
+
+
+def test_a_destination_that_is_up_gets_it_once_while_another_is_down(lab):
+    with Webhook() as up, Webhook() as down:
+        down.status = 503
+        lab.registry.add(AlertDestination(name="ops", url=up.url))
+        lab.hunt(down.url, destinations=("ops",))
+        runner = lab.runner()
+        lab.run_fire(runner, rows=1)
+        for _ in range(2):
+            lab.tick(runner, lab.next_try())
+        assert (up.asked, down.asked) == (1, 3)
+
+        down.status = 200
+        lab.tick(runner, lab.next_try())
+
+    assert (up.asked, len(down.bodies)) == (1, 1)
+    assert [(r.alert_status, r.tries) for r in lab.runs()] == [("sent", 4)]
+
+
+def test_an_alert_never_taken_is_shown_failed_after_the_limit_with_no_url(lab):
+    with Webhook() as hook:
+        hook.status = 503
+        lab.hunt(hook.url)
+        runner = lab.runner(limit=600)
+        lab.run_fire(runner, rows=1)
+        since = lab.now
+        tried = [0]
+        while lab.runs()[0].alert_status == "waiting" and len(tried) < 10:
+            lab.tick(runner, lab.next_try())
+            tried.append(lab.now - since)
+        lab.tick(runner, lab.now + 3600)
+
+    assert tried == [0, 60, 180, 420, 600]
+    assert hook.asked == 5
+    (run,) = lab.runs()
+    assert (run.alert_status, run.tries, run.owed) == ("failed", 5, "")
+    assert re.fullmatch(r"hunt channel 1 \([0-9a-f]{8}\) answered 503", run.error)
+    stored = str(lab.ch.query(f"SELECT * FROM `{lab.db}`.hunt_run").result_rows)
+    assert hook.host not in stored
+    assert "json://" not in stored
+
+
+def test_a_retry_another_runner_has_claimed_is_left_to_it(lab):
+    with Webhook() as hook:
+        hook.status = 503
+        lab.hunt(hook.url)
+        runner = lab.runner()
+        fire = lab.fire
+        lab.run_fire(runner, rows=1)
+        hook.status = 200
+
+        lab.now = lab.next_try()
+        other = lab.coordinator("other")
+        assert other.try_claim(f"{HUNT}{ALERT_MARK}", fire)
+        # A retry runs no query, so it takes no place under the cap on runs.
+        assert other.active_count() == 0
+        lab.tick(runner, lab.now)
+        assert hook.asked == 1
+
+        other.release(f"{HUNT}{ALERT_MARK}", fire)
+        lab.tick(runner, lab.now)
+
+    assert hook.asked == 2
+    assert [r.alert_status for r in lab.runs()] == ["sent"]
+
+
+def test_an_auto_disable_alert_waits_on_the_failed_fires_row(lab):
+    failures = HuntFailures(
+        initial_seconds=0, max_seconds=0, jitter=lambda w: 0.0, autodisable_failures=1
+    )
+    with Webhook() as hook:
+        hook.status = 503
+        lab.hunt(hook.url, tail=" SETTINGS max_rows_to_read = 1")
+        runner = lab.runner(failures=failures)
+        lab.run_fire(runner, rows=2)
+        (run,) = lab.runs()
+        assert (run.status, run.alert_status, run.tries) == ("failed", "waiting", 1)
+
+        hook.status = 200
+        lab.tick(runner, lab.next_try())
+
+    assert [body["title"] for body in hook.bodies] == [f"DFE hunt {HUNT} auto-disabled"]
+    assert [(r.status, r.alert_status) for r in lab.runs()] == [("failed", "sent")]

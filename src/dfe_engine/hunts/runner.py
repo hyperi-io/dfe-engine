@@ -42,6 +42,9 @@ exist yet is the common case: it cannot run until the table is created, and then
 resumes on its own within one capped wait. An operator's run-now goes through the
 wait once.
 
+An alert a destination missed waits on its fire's hunt_run row, and each tick tries
+again those that are due once its fires are done.
+
 The runner asks ``leveller`` each tick which offsets apply, so switching the schedule
 mode needs no restart.
 """
@@ -484,7 +487,7 @@ class HuntRunner:
                 "hunt execution was not recorded", hunt_id=hunt_id, error=str(record_exc)
             )
 
-    def _auto_disable(self, spec: HuntSpec, reason: str, now: int) -> None:
+    def _auto_disable(self, spec: HuntSpec, fire: int, reason: str, now: int) -> None:
         """Stop a hunt that kept tripping a resource limit: record, count, alert.
 
         A query that busts the memory limit on its own fails at 3am too, and each
@@ -508,7 +511,7 @@ class HuntRunner:
             )
         self._metrics.auto_disabled(spec.hunt_id, reason=reason)
         try:
-            self._worker.alert_auto_disabled(spec, reason)
+            self._worker.alert_auto_disabled(spec, fire, reason)
         except Exception as exc:
             logger.warning("auto-disable alert not sent", hunt_id=spec.hunt_id, error=str(exc))
 
@@ -648,7 +651,8 @@ class HuntRunner:
                 )
                 reason = self._failures.limit_tripped(spec.hunt_id, now, exc)
                 if reason is not None:
-                    self._auto_disable(spec, reason, now)
+                    self._auto_disable(spec, fire, reason, now)
+        self._worker.retry_alerts()
         self._smooth(smoother, now)
         self._metrics.tick_completed(time.monotonic() - tick_began)
         return executed

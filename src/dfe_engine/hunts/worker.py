@@ -61,7 +61,9 @@ from dfe_engine.clickhouse.attribution import DfeQueryTags
 from dfe_engine.clickhouse.errors import (
     caller_message,
 )
+from dfe_engine.clickhouse.inserts import written_rows
 from dfe_engine.clickhouse.quoting import quote_identifier, quote_literal
+from dfe_engine.hunts.alert_resend import AlertsOf, RunAlerts
 from dfe_engine.hunts.ch_coordinator import ChCoordinator
 from dfe_engine.hunts.checkpoint import DETECTION_TIME_COLUMNS, predicate, read_from, window
 from dfe_engine.hunts.delivery import MatchNotifier
@@ -99,6 +101,7 @@ from dfe_engine.hunts.rule_compiler import (
 from dfe_engine.hunts.runner_metrics import HuntRunnerMetrics
 from dfe_engine.hunts.safe_horizon import DEFERRED_SINCE, SAFE_FROM, read_safe_horizon
 from dfe_engine.settings import (
+    ALERT_RETRY_SECONDS,
     SAFE_HORIZON_COMMIT_ALLOWANCE_SECONDS,
     SAFE_HORIZON_MAX_DEFERRAL_SECONDS,
     WINDOW_OVERLAP_SECONDS,
@@ -133,18 +136,6 @@ def _skipped(spec: HuntSpec) -> str:
         f"rule {name} did not run: {reason}" for name, reason in sorted(spec.skipped_rules.items())
     ]
     return "; ".join(refused + skipped)
-
-
-def _written_rows(result: Any) -> int:
-    """Rows an INSERT wrote, from the driver's summary. 0 when it reports none.
-
-    clickhouse-connect hands ``command`` a QuerySummary carrying ClickHouse's own
-    written_rows. It is the only place that count exists, and it was being dropped.
-    """
-    try:
-        return int(getattr(result, "written_rows", 0) or 0)
-    except TypeError, ValueError:
-        return 0
 
 
 def query_settings(hunt_id: str, fire: int | None = None, workload: str = "") -> dict[str, str]:
@@ -255,6 +246,8 @@ class HuntWorker:
         guard: DetectionGuardSettings | None = None,
         failures: HuntFailures | None = None,
         max_memory: int = 0,
+        alert_retry_seconds: int = ALERT_RETRY_SECONDS,
+        alerts_of: AlertsOf = lambda _hunt_id: {},
     ) -> None:
         self._ch = ch
         # Times a hold when the server's own clock could not be read with the horizon.
@@ -268,14 +261,24 @@ class HuntWorker:
         # The fire each hunt was last let go for, and where the cap left it short: the
         # horizon, or the window's own start when the horizon could not be read.
         self._released: dict[str, tuple[int, int | None, bool]] = {}
-        # None sends nothing: the unit suite and a runner with no destinations configured.
-        self._notifier = notifier
         self._coord = coordinator
         # Optional CH WORKLOAD name for server-side fair-share. Empty = do not set it
         # (an undefined workload errors). Provisioned later (the v2 smoothing backstop).
         self._workload = workload
         # No manager wired records nothing, which is what the unit suite runs on.
         self._metrics = metrics or HuntRunnerMetrics()
+        # None sends nothing: the unit suite and a runner with no destinations configured.
+        self._alerts = (
+            RunAlerts(
+                coordinator,
+                notifier,
+                self._metrics,
+                limit_seconds=alert_retry_seconds,
+                alerts_of=alerts_of,
+            )
+            if notifier is not None
+            else None
+        )
         # None leaves the fire's cost unmeasured. The runner passes the detection guard
         # only with hunts.measure_fire_cost on, because the preview runs inside the lease.
         self._guard = guard
@@ -608,7 +611,7 @@ class HuntWorker:
                 stored = 0
                 for _ in range(2):
                     self._coord.check_lease(spec.hunt_id)
-                    stored += _written_rows(
+                    stored += written_rows(
                         self._ch.command(
                             group.insert_sql(columns),
                             parameters=window,
@@ -883,7 +886,7 @@ class HuntWorker:
                 missed[statement.rule_id] = fault_message(fault)
                 alone.add(statement.rule_id)
                 continue
-            rows = _written_rows(result)
+            rows = written_rows(result)
             written += rows
             found = rows
             if began_ms is not None and rows and self._metrics.enabled:
@@ -931,15 +934,23 @@ class HuntWorker:
         # Timed before the estimate, which is a preview read and not part of the fire.
         elapsed = time.monotonic() - began
         window_minutes, estimate = self._execution_cost(spec, batched_per_minute)
-        self._coord.record_run(
-            spec.hunt_id,
-            scheduled_start,
-            written,
-            error=skipped,
-            duration_ms=elapsed * 1000,
-            cost_window_minutes=window_minutes,
-            cost_estimate=estimate,
-        )
+        alert = self._alerts.start(spec, written, matched) if self._alerts else None
+        try:
+            self._coord.record_run(
+                spec.hunt_id,
+                scheduled_start,
+                written,
+                error=skipped,
+                duration_ms=elapsed * 1000,
+                cost_window_minutes=window_minutes,
+                cost_estimate=estimate,
+                alert=alert,
+            )
+        except Exception:
+            # The watermark is past this fire, so nothing else would ever send its alert.
+            if self._alerts and alert:
+                self._alerts.send(spec, scheduled_start, alert)
+            raise
         self._recorded[spec.hunt_id] = scheduled_start
         # The ONE line a fire leaves behind: without it a hunt that stops finding
         # anything is indistinguishable from a hunt that stopped running (#357).
@@ -952,14 +963,19 @@ class HuntWorker:
         )
         self._metrics.rows_written(spec.hunt_id, written)
         self._metrics.rules_missed(spec.hunt_id, len(missed))
-        if self._notifier is not None:
-            self._notifier.notify(spec, written, matched)
+        if self._alerts and alert:
+            self._alerts.send(spec, scheduled_start, alert)
         return end
 
-    def alert_auto_disabled(self, spec: HuntSpec, reason: str) -> None:
-        """Send the hunt's auto-disable alert through its notifier, if one is wired."""
-        if self._notifier is not None:
-            self._notifier.notify_auto_disabled(spec, reason)
+    def alert_auto_disabled(self, spec: HuntSpec, fire: int, reason: str) -> None:
+        """Owe the hunt's destinations its auto-disable alert, on the row of the failed *fire*."""
+        if self._alerts:
+            self._alerts.auto_disabled(spec, fire, reason)
+
+    def retry_alerts(self) -> None:
+        """Try again every alert a destination missed that is due. It never raises."""
+        if self._alerts:
+            self._alerts.retry()
 
     def _summarise_cap(
         self,

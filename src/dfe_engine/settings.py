@@ -352,6 +352,9 @@ FAILURE_BACKOFF_INITIAL_SECONDS = 30.0
 FAILURE_BACKOFF_MAX_SECONDS = 600.0
 FAILURE_REMINDER_SECONDS = 3600.0
 
+# How long a hunt's alert is tried again for before the run shows it as failed.
+ALERT_RETRY_SECONDS = 86_400
+
 # What one dry run of an authored transform may read, write and take.
 DRY_RUN_MAX_EVENTS = 100
 DRY_RUN_MAX_OUTPUT_BYTES = 256 * 1024
@@ -628,6 +631,15 @@ class HuntsSettings(BaseModel):
     alert_channels: list[str] = Field(
         default_factory=list,
         description="Global Apprise notification URLs applied to all hunts (e.g. slack://token/#channel)",
+    )
+    alert_retry_seconds: int = Field(
+        default=ALERT_RETRY_SECONDS,
+        ge=0,
+        description=(
+            "Seconds a hunt's alert is tried again for when a destination missed it, after "
+            "which the run shows it as failed. 0 tries it once. "
+            "DFE_ENGINE_HUNTS_ALERT_RETRY_SECONDS."
+        ),
     )
     alert_destinations_dir: str = Field(
         default="",
@@ -3171,6 +3183,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_HUNTS_FAILURE_BACKOFF_INITIAL_SECONDS": "hunts.failure_backoff_initial_seconds",
             "DFE_ENGINE_HUNTS_FAILURE_BACKOFF_MAX_SECONDS": "hunts.failure_backoff_max_seconds",
             "DFE_ENGINE_HUNTS_FAILURE_REMINDER_SECONDS": "hunts.failure_reminder_seconds",
+            "DFE_ENGINE_HUNTS_ALERT_RETRY_SECONDS": "hunts.alert_retry_seconds",
             "DFE_ENGINE_TRANSFORM_DRY_RUN_TIMEOUT_SECONDS": "transform_validation.dry_run_timeout_seconds",
             "DFE_ENGINE_DETECTION_GUARD_WARN_MATCH_RATIO": "hunts.detection_guard.warn_match_ratio",
             "DFE_ENGINE_DETECTION_GUARD_BLOCK_MATCH_RATIO": "hunts.detection_guard.block_match_ratio",

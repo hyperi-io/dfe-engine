@@ -655,9 +655,11 @@ def test_a_miss_that_cannot_be_recorded_holds_the_window(
 
     assert coord.get_watermark(HUNT) is None
     notifier = Mock()
+    notifier.compose.return_value = None
     HuntWorker(hunt_client, coord, notifier=notifier).run(spec, FIRE)
     # The first try stored the detection and told nobody.
-    notifier.notify.assert_called_once_with(spec, 1, {"a": 1})
+    notifier.compose.assert_called_once()
+    assert notifier.compose.call_args.args[:3] == (spec, 1, {"a": 1})
 
 
 def test_what_a_rules_page_shows_follows_the_last_try_of_a_fire(ch_client, dfe_db, coord):

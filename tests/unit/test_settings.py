@@ -873,6 +873,13 @@ class TestEnvOverrides:
                 60.0,
             ),
             (
+                "hunts.alert_retry_seconds",
+                "HUNTS_ALERT_RETRY_SECONDS",
+                86400,
+                "3600",
+                3600,
+            ),
+            (
                 "transform_validation.dry_run_max_events",
                 "TRANSFORM_DRY_RUN_MAX_EVENTS",
                 100,

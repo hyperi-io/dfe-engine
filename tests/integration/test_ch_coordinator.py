@@ -314,6 +314,9 @@ class _LongWorker:
     def retain(self, hunt_ids) -> None:
         """Keeps nothing by hunt."""
 
+    def retry_alerts(self) -> None:
+        """Owes no alert."""
+
     def run(self, spec: HuntSpec, fire: int) -> None:
         # The runner's own client, as a hunt statement uses it, while the lease is renewed.
         # ClickHouse caps one sleep() at 3s, so the run is several of them.

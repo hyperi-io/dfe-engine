@@ -386,9 +386,10 @@ def publish_schedule(
 
 
 def due_query(database: str) -> str:
-    """The KEDA ClickHouse-scaler query: number of due-and-unclaimed hunts.
+    """The KEDA ClickHouse-scaler query: hunts due and unclaimed, or owing an alert that is due.
 
-    Pure-SQL parity with latest_fire + runner.tick's skip conditions. The
+    An owed alert counts, or a runner scaled to zero would never send it. The hunt
+    half is pure-SQL parity with latest_fire + runner.tick's skip conditions. The
     enabled=1 filter is applied in the inner subquery so a tombstone (interval=0)
     can never reach the intDiv (no divide-by-zero). KEDA scales workers on this
     count (targetValue = hunts-per-worker) and to zero when it returns 0.
@@ -398,6 +399,7 @@ def due_query(database: str) -> str:
     db = quote_identifier(database)
     return (
         "SELECT count() AS due FROM ("  # noqa: S608 - quoted configured database
+        "SELECT s.hunt_id AS hunt_id FROM ("
         "SELECT hunt_id, interval_seconds, phase_offset FROM ("
         "SELECT hunt_id, argMax(interval_seconds, updated) AS interval_seconds, "
         "argMax(phase_offset, updated) AS phase_offset, argMax(enabled, updated) AS enabled "
@@ -407,7 +409,10 @@ def due_query(database: str) -> str:
         "LEFT JOIN (SELECT hunt_id, argMax(lease_until, claimed) AS lu "
         f"FROM {db}.hunt_lease GROUP BY hunt_id) l USING (hunt_id) "
         f"WHERE coalesce(w.wm, 0) < {fire} "
-        "AND coalesce(l.lu, 0) <= toInt64(now())"
+        "AND coalesce(l.lu, 0) <= toInt64(now()) "
+        "UNION DISTINCT "
+        f"SELECT hunt_id FROM {db}.hunt_run FINAL WHERE alert_status = 'waiting' "
+        "AND JSONExtractInt(alert_owed, 'next_try') <= toInt64(now()))"
     )
 
 

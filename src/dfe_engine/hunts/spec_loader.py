@@ -218,6 +218,32 @@ class CheckoutMovingError(RuntimeError):
     """The deploy repo moved on each time its hunts loaded, so no one revision was read."""
 
 
+def hunt_alerts(hunt_dir: str | Path, hunt_id: str) -> dict[str, Any] | None:
+    """The hunt's ``alerts`` block as its file has it now, even with the hunt disabled.
+
+    Args:
+        hunt_dir: Directory of hunt YAML files (``hunts.hunt_dir``).
+        hunt_id: The hunt's filename stem.
+
+    Returns:
+        The block, empty where the file has none, or None when the hunt has no file.
+
+    Raises:
+        CheckoutMovingError: The hunts directory is gone or has moved on, so a missing
+            file doesn't mean the hunt was deleted.
+        yaml.YAMLError: The file doesn't parse.
+    """
+    directory = Path(hunt_dir).resolve()
+    path = directory / f"{hunt_id}.yaml"
+    if path.is_file():
+        definition = yaml_load(path)
+        return alerts_block(definition) if isinstance(definition, dict) else {}
+    # git-sync empties the old checkout only after its link has moved.
+    if not directory.is_dir() or Path(hunt_dir).resolve() != directory:
+        raise CheckoutMovingError(f"the hunts directory moved on while {hunt_id} was read")
+    return None
+
+
 def _one_revision(hunt_dir: str | Path, rules_dir: str | Path) -> tuple[Path, Path]:
     """Both directories in the checkout their common link points to at this moment."""
     hunts, rules = Path(hunt_dir).absolute(), Path(rules_dir).absolute()

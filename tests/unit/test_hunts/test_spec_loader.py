@@ -20,7 +20,7 @@ from common.hunt_files import resolved_customers, write_hunt, write_rule
 from scalo.logger import logger
 
 from dfe_engine.hunts.hunt_spec import HuntStatement
-from dfe_engine.hunts.spec_loader import load_specs
+from dfe_engine.hunts.spec_loader import CheckoutMovingError, hunt_alerts, load_specs
 
 
 def _write(hunt_dir: Path, name: str, body: str) -> None:
@@ -312,3 +312,27 @@ def test_a_hunt_whose_enabled_is_not_a_bool_is_skipped_not_fired(tmp_path: Path)
     _write(tmp_path, "quoted", 'schedule:\n  mode: rate\n  interval: "5m"\nenabled: "false"\n')
     _write(tmp_path, "on", 'schedule:\n  mode: rate\n  interval: "5m"\n')
     assert set(load_specs(tmp_path)) == {"on"}
+
+
+@pytest.mark.parametrize(
+    ("body", "want"),
+    [
+        pytest.param(
+            "alerts: {channels: [a]}\nenabled: false\n",
+            {"channels": ["a"]},
+            id="a_disabled_hunt_keeps_its_block",
+        ),
+        pytest.param("cron: x\n", {}, id="no_block"),
+        pytest.param(None, None, id="a_deleted_hunt"),
+    ],
+)
+def test_the_alerts_block_is_read_from_the_hunt_file(tmp_path: Path, body, want):
+    if body is not None:
+        _write(tmp_path, "h", body)
+
+    assert hunt_alerts(tmp_path, "h") == want
+
+
+def test_a_hunts_directory_that_is_gone_does_not_read_as_a_deleted_hunt(tmp_path: Path):
+    with pytest.raises(CheckoutMovingError):
+        hunt_alerts(tmp_path / "moved", "h")

@@ -12,15 +12,20 @@ matches is one notification and not thousands. The triggers see ``result_count``
 only: the runner never reads the matched rows back, so a trigger over a row field
 does not fire here.
 
-A delivery failure is logged and counted, never raised. The fire's rows and its
-watermark are already committed, and failing the fire would re-run the window
-and write the same rows again.
+A delivery failure is logged, never raised. The fire's rows and its watermark are
+already committed, and failing the fire would re-run the window and write the same
+rows again. The message is written once and each destination owed it is sent it by
+name, so the run row holds what is left without holding a URL.
 """
 
+import hashlib
+import logging
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+import apprise
 from scalo.logger import logger
 
 from dfe_engine.hunts.alert import (
@@ -31,18 +36,26 @@ from dfe_engine.hunts.alert import (
 )
 from dfe_engine.hunts.hunt_spec import HuntSpec
 from dfe_engine.hunts.rule_model import SEVERITY_ORDER
+from dfe_engine.hunts.run_alert import Miss, RunAlert
 
 _MOST_NAMED = 10
 
+# A channel has no name, so it is owed by its place in its list and a digest of its URL.
+_HUNT_CHANNEL = "hunt channel"
+_GLOBAL_CHANNEL = "global channel"
+
+# The HTTP status as Apprise's webhook services log a refusal.
+_STATUS = re.compile(r"error=(\d{3})\b")
+
 DispatcherFactory = Callable[[AlertConfig], AlertDispatcher]
-"""Builds the dispatcher for one fire's config."""
+"""Builds the dispatcher for one config."""
 
 
 class MatchNotifier:
-    """Resolves a hunt's alert destinations and sends one notification per fire.
+    """Writes a fire's alert and sends it to one destination at a time.
 
-    Destinations are resolved on every fire, so one added or disabled through the
-    API takes effect without a runner restart.
+    Destinations are resolved on every send, so one added, changed or disabled through
+    the API takes effect without a runner restart.
 
     Args:
         registry: The named destinations a hunt's ``alerts.destinations`` refers to.
@@ -60,32 +73,38 @@ class MatchNotifier:
         self._global_channels = global_channels or []
         self._dispatcher_factory = dispatcher_factory
 
-    def notify(
-        self, spec: HuntSpec, rows_written: int, matched: Mapping[str, int] | None = None
-    ) -> bool:
-        """Send the fire's notification if the hunt asks for one and the fire found something.
+    def compose(
+        self,
+        spec: HuntSpec,
+        rows_written: int,
+        matched: Mapping[str, int] | None,
+        now: int,
+    ) -> RunAlert | None:
+        """The fire's alert, if the hunt asks for one and the fire found something.
 
         Args:
             spec: The hunt that fired.
             rows_written: Rows the fire wrote across its statements.
             matched: How many records each rule matched, by rule id.
+            now: When it is written, in epoch seconds.
 
         Returns:
-            True when a notification was sent.
+            The alert and who is owed it, or None when there is nothing to send.
         """
         if rows_written <= 0 or not (spec.alerts or self._global_channels):
-            return False
+            return None
         try:
-            config = build_alert_config(
-                {"alerts": spec.alerts},
-                global_channels=self._global_channels,
-                destination_registry=self._registry,
-            )
-            if config is None:
+            owed = self._owed(spec)
+            if not owed:
                 logger.warning("hunt alerts resolve to no destination", hunt_id=spec.hunt_id)
-                return False
+                return None
+            # The message needs no URL, and only a config with channels is built.
+            block = {**spec.alerts, "destinations": [], "channels": list(owed)}
+            config = build_alert_config({"alerts": block})
+            if config is None:
+                return None
             rules = _matched_rules(spec, matched or {})
-            return self._dispatcher_factory(config).evaluate_and_send(
+            message = self._dispatcher_factory(config).message(
                 hunt_name=spec.hunt_id,
                 customer=", ".join(spec.customers or ["none named"]),
                 rule_name=_cut([rule.name for rule in rules], ", "),
@@ -94,45 +113,132 @@ class MatchNotifier:
                 matches=_cut([str(rule) for rule in rules], "\n"),
             )
         except Exception as exc:
-            logger.error("hunt alert delivery failed", hunt_id=spec.hunt_id, error=str(exc))
-            return False
+            logger.error("hunt alert not written", hunt_id=spec.hunt_id, error=str(exc))
+            return None
+        if message is None:
+            return None
+        title, body = message
+        return RunAlert(title=title, body=body, owed=owed, since=now, next_try=now)
 
-    def notify_auto_disabled(self, spec: HuntSpec, reason: str) -> bool:
-        """Tell the hunt's destinations the runner stopped it, and how to bring it back.
+    def compose_auto_disabled(self, spec: HuntSpec, reason: str, now: int) -> RunAlert | None:
+        """The alert that says the runner stopped the hunt, and how to bring it back.
 
         Unconditional, unlike a match notification: a detection that no longer runs
         is the thing alerting exists to surface. The hunt's own destinations and the
-        global channels receive it.
+        global channels are owed it.
 
         Args:
             spec: The hunt the runner stopped.
             reason: The error category and code that tripped it.
+            now: When it is written, in epoch seconds.
 
         Returns:
-            True when the alert was sent.
+            The alert, or None when the hunt has nowhere to send it.
         """
-        if not (spec.alerts or self._global_channels):
+        owed = self._owed(spec)
+        if not owed:
             logger.warning("hunt auto-disabled with no alert destination", hunt_id=spec.hunt_id)
-            return False
+            return None
+        title = f"DFE hunt {spec.hunt_id} auto-disabled"
+        body = (
+            f"The hunt runner stopped {spec.hunt_id} after repeated ClickHouse resource-limit "
+            f"failures ({reason}). It fires nothing until re-enabled: "
+            f"PUT /api/v1/hunts/{spec.hunt_id} with enabled true."
+        )
+        return RunAlert(title=title, body=body, owed=owed, since=now, next_try=now)
+
+    def send(
+        self, name: str, alerts: Mapping[str, Any] | None, title: str, body: str
+    ) -> Miss | None:
+        """Send one message to the destination *name*.
+
+        Args:
+            name: A destination's name, or a channel's as the alert holds it.
+            alerts: The hunt's ``alerts`` block as it is now, or None where it couldn't
+                be read.
+            title: The message's title.
+            body: The message's body.
+
+        Returns:
+            None once the destination took it, else why it didn't, in words that hold
+            no URL.
+        """
+        url, miss = self._url_of(name, alerts)
+        if miss is not None:
+            return miss
         try:
-            config = build_alert_config(
-                {"alerts": spec.alerts},
-                global_channels=self._global_channels,
-                destination_registry=self._registry,
-            )
-            if config is None:
-                logger.warning("hunt alerts resolve to no destination", hunt_id=spec.hunt_id)
-                return False
-            title = f"DFE hunt {spec.hunt_id} auto-disabled"
-            body = (
-                f"The hunt runner stopped {spec.hunt_id} after repeated ClickHouse resource-limit "
-                f"failures ({reason}). It fires nothing until re-enabled: "
-                f"PUT /api/v1/hunts/{spec.hunt_id} with enabled true."
-            )
-            return self._dispatcher_factory(config).send(title, body)
+            # Apprise's own words name the host, so only the status is read out of them.
+            with apprise.LogCapture(level=logging.WARNING) as said:
+                sent = self._dispatcher_factory(AlertConfig(channels=[url])).send(title, body)
         except Exception as exc:
-            logger.error("auto-disable alert delivery failed", hunt_id=spec.hunt_id, error=str(exc))
-            return False
+            logger.error("hunt alert send failed", destination=name, error=type(exc).__name__)
+            return Miss("did not take it")
+        if sent:
+            return None
+        status = _STATUS.search(said.getvalue())
+        return Miss(f"answered {status[1]}" if status else "did not take it")
+
+    def _owed(self, spec: HuntSpec) -> tuple[str, ...]:
+        """The names of the destinations the hunt's alert goes to, one for each URL."""
+        names: list[str] = []
+        urls: set[str] = set()
+        for name in dict.fromkeys(map(str, spec.alerts.get("destinations") or [])):
+            if self._registry is None:
+                logger.warning("hunt names destinations but no registry", hunt_id=spec.hunt_id)
+                break
+            try:
+                destination = self._registry.get(name)
+            except Exception as exc:  # it may read by a later try, so it stays owed
+                logger.warning(
+                    "alert destination not read", destination=name, error=type(exc).__name__
+                )
+                names.append(name)
+                continue
+            if destination.enabled and destination.url not in urls:
+                urls.add(destination.url)
+                names.append(name)
+        for kind, channels in (
+            (_HUNT_CHANNEL, spec.alerts.get("channels") or []),
+            (_GLOBAL_CHANNEL, self._global_channels),
+        ):
+            for place, url in enumerate(channels, 1):
+                if url not in urls:
+                    urls.add(url)
+                    names.append(f"{kind} {place} ({_digest(url)})")
+        return tuple(names)
+
+    def _url_of(self, name: str, alerts: Mapping[str, Any] | None) -> tuple[str, Miss | None]:
+        """The URL *name* stands for now, or why there is none."""
+        if name.startswith((f"{_HUNT_CHANNEL} ", f"{_GLOBAL_CHANNEL} ")):
+            if name.startswith(_GLOBAL_CHANNEL):
+                channels = self._global_channels
+            elif alerts is not None:
+                channels = alerts.get("channels") or []
+            else:
+                return "", Miss("could not be read")
+            # Matched on the digest, so a channel that moved in its list is still the same one.
+            for url in channels:
+                if name.endswith(f"({_digest(url)})"):
+                    return url, None
+            return "", Miss("is no longer configured", gone=True)
+        if self._registry is None:
+            return "", Miss("was not found", gone=True)
+        try:
+            destination = self._registry.get(name)
+        except KeyError:
+            # A mirrored Secret can reach the runner late, so a name the hunt still has is kept.
+            named = alerts is None or name in (alerts.get("destinations") or [])
+            return "", Miss("was not found", gone=not named)
+        except Exception as exc:
+            logger.warning("alert destination not read", destination=name, error=type(exc).__name__)
+            return "", Miss("could not be read")
+        if not destination.enabled:
+            return "", Miss("is disabled", gone=True)
+        return destination.url, None
+
+
+def _digest(url: str) -> str:
+    return hashlib.sha256(url.encode()).hexdigest()[:8]
 
 
 @dataclass(frozen=True, slots=True)

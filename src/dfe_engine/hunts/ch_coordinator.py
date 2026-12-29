@@ -53,8 +53,9 @@ Tables (all ReplacingMergeTree, the first three bounded to ~1 row/hunt after mer
   hunt_watermark - last committed window end per hunt (incremental resume)
   hunt_state     - overrun_count / too_aggressive (UI signal)
   hunt_run       - one row per FIRE: an operator's run-now request, then what that
-                   run wrote. Keyed by (hunt_id, fire), so it is the run history
-                   the API reads rather than a single current row.
+                   run wrote and what became of its alert. Keyed by (hunt_id, fire),
+                   so it is the run history the API reads rather than a single
+                   current row.
   hunt_runner_heartbeat - one row per RUNNER: the last tick it started. A lease is
                    held only while a hunt executes, so this is the only thing that
                    says an idle runner is alive.
@@ -71,7 +72,7 @@ from typing import Any
 
 from scalo.logger import logger
 
-from dfe_engine.clickhouse.inserts import keep_identical_rows
+from dfe_engine.clickhouse.inserts import keep_identical_rows, written_rows
 from dfe_engine.clickhouse.lease import (
     QUORUM_TIMEOUT_MS,
     READ_SETTINGS,
@@ -83,6 +84,7 @@ from dfe_engine.clickhouse.lease import (
 )
 from dfe_engine.clickhouse.quoting import quote_identifier
 from dfe_engine.hunts.rule_batches import HuntFaultError
+from dfe_engine.hunts.run_alert import AlertStatus, RunAlert
 from dfe_engine.hunts.schedule import due_count, read_schedule
 from dfe_engine.schema.require import require_objects
 
@@ -99,6 +101,9 @@ _LEASE_COLUMNS = ["hunt_id", "owner", "fire", "lease_until"]
 
 # A hunt id never holds "#", so a marker's key never names a hunt.
 _MARKER = "#claim/"
+
+# A retry of a hunt's alerts is claimed as ``<hunt_id>#alert``, so it holds up no fire.
+ALERT_MARK = "#alert"
 
 # The coordination objects this worker reads and writes, by manifest id. The
 # engine's schema phase creates them. Nothing here does.
@@ -138,6 +143,16 @@ class HuntStateRow:
     too_aggressive: bool
 
 
+@dataclass(frozen=True, slots=True)
+class OwedAlert:
+    """A waiting alert that is due: whose fire it is, and the destinations owed it."""
+
+    hunt_id: str
+    fire: int
+    names: tuple[str, ...]
+    since: int
+
+
 _STATE_COLUMNS = [
     "hunt_id",
     "overrun_count",
@@ -157,6 +172,8 @@ _RUN_COLUMNS = [
     "cost_window_minutes",
     "cost_estimate",
 ]
+# What became of the fire's alert, declared on hunt_run 1.2.0.
+_ALERT_COLUMNS = ["alert_status", "alert_tries", "alert_error", "alert_owed"]
 _ERROR_LIMIT = 2000
 
 
@@ -562,14 +579,16 @@ class ChCoordinator:
     def active_count(self, now: int | None = None) -> int:
         """Hunts with a live claim marker right now - the input to the global cap.
 
-        A dropped claim's row is not counted, since its ended marker holds nothing.
+        A dropped claim's row is not counted, since its ended marker holds nothing, and
+        nor is a retry of a hunt's alerts, which runs no query.
         """
         now = self.now() if now is None else now
         rows = self._ch.query(
             "SELECT uniqExact(substring(hunt_id, 1, position(hunt_id, {marker:String}) - 1)) "  # noqa: S608 - quoted configured database, values bound
             f"FROM {self._qdb}.hunt_lease FINAL "
-            "WHERE position(hunt_id, {marker:String}) > 0 AND lease_until > {now:Int64}",
-            parameters={"now": now, "marker": _MARKER},
+            "WHERE position(hunt_id, {marker:String}) > 0 AND lease_until > {now:Int64} "
+            "AND position(hunt_id, {retry:String}) = 0",
+            parameters={"now": now, "marker": _MARKER, "retry": f"{ALERT_MARK}{_MARKER}"},
         ).result_rows
         return int(rows[0][0]) if rows else 0
 
@@ -730,12 +749,14 @@ class ChCoordinator:
         cost_window_minutes: int = 0,
         cost_estimate: str = "",
         run_now: bool = False,
+        alert: RunAlert | None = None,
     ) -> None:
         """Record a finished fire (replaces any request for that same fire).
 
         ``completed`` is a fire whose statements committed, with *error* naming any rule
         the hunt ran without. ``failed`` is one that raised. A failed *run_now* fire keeps its ``requested`` status with the error
-        beside it, so the request stays pending until a fire succeeds.
+        beside it, so the request stays pending until a fire succeeds. An *alert* goes
+        on the row in the same write.
         """
         if status not in ("completed", "failed"):
             raise ValueError(f"a finished fire is completed or failed, not {status!r}")
@@ -757,7 +778,80 @@ class ChCoordinator:
             int(cost_window_minutes),
             cost_estimate,
         ]
-        self._ch.insert("hunt_run", [row], column_names=_RUN_COLUMNS, database=self._db)
+        if alert is None:
+            self._ch.insert("hunt_run", [row], column_names=_RUN_COLUMNS, database=self._db)
+            return
+        # A retry reads the row back, so it is written as a lease is.
+        row.extend(alert.columns()[column] for column in _ALERT_COLUMNS)
+        self._insert_kept("hunt_run", [row], _RUN_COLUMNS + _ALERT_COLUMNS)
+
+    # ---- alerts still owed --------------------------------------------
+
+    def record_alert(self, hunt_id: str, fire: int, alert: RunAlert) -> bool:
+        """Rewrite the fire's run row with *alert*, keeping every other column.
+
+        Returns:
+            False when the fire has no row to hold it.
+        """
+        columns = alert.columns()
+        result = self._with_quorum(
+            lambda: self._ch.command(
+                f"INSERT INTO {self._qdb}.hunt_run SELECT * REPLACE("  # noqa: S608 - quoted configured database, values bound
+                "{status:String} AS alert_status, {tries:UInt32} AS alert_tries, "
+                "{error:String} AS alert_error, {owed:String} AS alert_owed, "
+                # A later version than the row it replaces, whatever the replica's clock says.
+                "greatest(now64(3), r.updated + toIntervalMillisecond(1)) AS updated) "
+                f"FROM {self._qdb}.hunt_run AS r FINAL "
+                "WHERE r.hunt_id = {h:String} AND r.fire = {f:Int64}",
+                parameters={
+                    "h": hunt_id,
+                    "f": fire,
+                    "status": columns["alert_status"],
+                    "tries": columns["alert_tries"],
+                    "error": columns["alert_error"],
+                    "owed": columns["alert_owed"],
+                },
+                settings={**self._lease_writes(), **READ_SETTINGS},
+            )
+        )
+        return written_rows(result) > 0
+
+    def owed_alerts(self) -> list[OwedAlert]:
+        """Every waiting alert that is due, the oldest first."""
+        rows = self._ch.query(
+            "SELECT hunt_id, fire, JSONExtract(alert_owed, 'owed', 'Array(String)'), "  # noqa: S608 - quoted configured database, values bound
+            "JSONExtractInt(alert_owed, 'since') AS since "
+            f"FROM {self._qdb}.hunt_run FINAL "
+            # Keeps the FINAL read to the keys that ever waited.
+            f"WHERE (hunt_id, fire) IN (SELECT hunt_id, fire FROM {self._qdb}.hunt_run "
+            "WHERE alert_status = {waiting:String}) AND alert_status = {waiting:String} "
+            "AND JSONExtractInt(alert_owed, 'next_try') <= {now:Int64} "
+            "ORDER BY since, hunt_id, fire",
+            parameters={"waiting": AlertStatus.WAITING.value, "now": self.now()},
+            settings=READ_SETTINGS,
+        ).result_rows
+        return [
+            OwedAlert(str(hunt), int(fire), tuple(names), int(since))
+            for hunt, fire, names, since in rows
+        ]
+
+    def owed_alert(self, hunt_id: str, fire: int) -> RunAlert | None:
+        """The alert the fire's row still waits on, or None."""
+        rows = self._ch.query(
+            f"SELECT alert_tries, alert_error, alert_owed FROM {self._qdb}.hunt_run FINAL "  # noqa: S608 - quoted configured database, values bound
+            "WHERE hunt_id = {h:String} AND fire = {f:Int64} AND alert_status = {waiting:String}",
+            parameters={"h": hunt_id, "f": fire, "waiting": AlertStatus.WAITING.value},
+            settings=READ_SETTINGS,
+        ).result_rows
+        if not rows:
+            return None
+        tries, error, owed = rows[0]
+        return RunAlert.waiting(int(tries), str(error), str(owed))
+
+    def fire_held(self, hunt_id: str, fire: int) -> bool:
+        """Whether a runner holds the hunt's own lease for *fire*."""
+        lease = self.current_lease(hunt_id)
+        return lease is not None and lease.fire == fire and lease.lease_until > self.now()
 
     def record_misses(
         self,

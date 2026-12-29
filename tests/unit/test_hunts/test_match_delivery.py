@@ -13,12 +13,8 @@ listener standing in for the webhook. Only ClickHouse is faked, because the
 delivery depends on the rows a fire reports and not on where they went.
 """
 
-import json
-import socket
-import threading
 from collections.abc import Generator
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -26,11 +22,13 @@ import pytest
 from dfe_engine.hunts.alert import AlertDestination, AlertDestinationRegistry, AlertDispatcher
 from dfe_engine.hunts.delivery import MatchNotifier
 from dfe_engine.hunts.hunt_spec import HuntSpec, HuntStatement
+from dfe_engine.hunts.run_alert import Miss, RunAlert
 from dfe_engine.hunts.runner import HuntRunner
 from dfe_engine.hunts.spec_loader import load_specs
 from dfe_engine.hunts.worker import HuntWorker
 from dfe_engine.secrets import build_secrets
 from dfe_engine.settings import SecretsSettings
+from tests.support.webhook import Webhook
 
 HUNT_YAML = """\
 cron: "*/5 * * * *"
@@ -41,49 +39,6 @@ alerts:
   triggers:
     - when: "result_count > 2"
 """
-
-
-def _host_address() -> str:
-    """The address this host routes from, found with a UDP connect that sends nothing."""
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-        try:
-            probe.connect(("192.0.2.1", 9))
-        except OSError:
-            pytest.skip("this host has no route off loopback")
-        return probe.getsockname()[0]
-
-
-class _Webhook:
-    """Records every POST body it receives."""
-
-    def __init__(self) -> None:
-        self.bodies: list[dict] = []
-        bodies = self.bodies
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length", 0))
-                bodies.append(json.loads(self.rfile.read(length)))
-                self.send_response(200)
-                self.end_headers()
-
-            def log_message(self, format: str, *args: object) -> None:
-                pass
-
-        # The alert channel guard refuses loopback, so listen on the host's own address.
-        host = _host_address()
-        self._server = HTTPServer((host, 0), Handler)
-        self.url = f"json://{host}:{self._server.server_port}/hook"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-
-    def __enter__(self) -> _Webhook:
-        self._thread.start()
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self._server.shutdown()
-        self._server.server_close()
-        self._thread.join(timeout=5)
 
 
 class _Summary:
@@ -141,6 +96,12 @@ class _Coordinator:
     def current_lease(self, hunt_id: str) -> None:
         return None
 
+    def record_alert(self, hunt_id: str, fire: int, alert: object) -> bool:
+        return True
+
+    def owed_alerts(self) -> list:
+        return []
+
     def now(self) -> int:
         return 0
 
@@ -153,6 +114,13 @@ class _Coordinator:
     @contextmanager
     def held(self, hunt_id: str, fire: int) -> Generator[None]:
         yield
+
+
+def _deliver(notifier: MatchNotifier, spec: HuntSpec, alert: RunAlert | None) -> list[Miss | None]:
+    """Send *alert* to each destination owed it."""
+    if alert is None:
+        return []
+    return [notifier.send(name, spec.alerts, alert.title, alert.body) for name in alert.owed]
 
 
 def _hunts_dir(tmp_path: Path, yaml_text: str = HUNT_YAML) -> Path:
@@ -183,7 +151,7 @@ def _tick(tmp_path: Path, rows: int, webhook_url: str, yaml_text: str = HUNT_YAM
 
 
 def test_a_match_lands_at_the_webhook_destination(tmp_path):
-    with _Webhook() as hook:
+    with Webhook() as hook:
         executed = _tick(tmp_path, rows=5, webhook_url=hook.url)
 
     assert executed == 1
@@ -218,7 +186,7 @@ def test_a_match_lands_at_the_webhook_destination(tmp_path):
     ],
 )
 def test_only_a_fire_that_meets_the_hunts_triggers_sends(tmp_path, rows, yaml_text, delivered):
-    with _Webhook() as hook:
+    with Webhook() as hook:
         _tick(tmp_path, rows=rows, webhook_url=hook.url, yaml_text=yaml_text)
 
     assert len(hook.bodies) == delivered
@@ -253,7 +221,11 @@ def test_a_dispatcher_that_raises_is_contained():
         alerts={"channels": ["json://example.invalid/x"]},
     )
 
-    assert MatchNotifier(dispatcher_factory=explode).notify(spec, 3) is False
+    alert = MatchNotifier().compose(spec, 3, None, 0)
+    notifier = MatchNotifier(dispatcher_factory=explode)
+
+    assert notifier.compose(spec, 3, None, 0) is None
+    assert _deliver(notifier, spec, alert) == [Miss("did not take it")]
 
 
 def test_global_channels_alert_a_hunt_with_no_alerts_block():
@@ -269,10 +241,47 @@ def test_global_channels_alert_a_hunt_with_no_alerts_block():
         global_channels=["json://example.invalid/x"], dispatcher_factory=_Dispatcher
     )
 
-    assert notifier.notify(spec, 4) is True
+    assert _deliver(notifier, spec, notifier.compose(spec, 4, None, 0)) == [None]
     assert len(sent) == 1
     assert "h" in sent[0][0]
     assert "4" in sent[0][1]
+
+
+_REMOVED_CHANNEL = "hunt channel 1 (00000000)"
+
+
+@pytest.mark.parametrize(
+    ("name", "alerts", "want"),
+    [
+        pytest.param(
+            "late",
+            {"destinations": ["late"]},
+            Miss("was not found"),
+            id="a_name_the_hunt_still_has_is_kept",
+        ),
+        pytest.param("late", {}, Miss("was not found", gone=True), id="a_name_the_hunt_dropped"),
+        pytest.param("late", None, Miss("was not found"), id="a_name_with_the_hunt_unread"),
+        pytest.param("off", {}, Miss("is disabled", gone=True), id="a_disabled_destination"),
+        pytest.param(
+            _REMOVED_CHANNEL,
+            {"channels": ["json://example.invalid/x"]},
+            Miss("is no longer configured", gone=True),
+            id="a_removed_channel",
+        ),
+        pytest.param(
+            _REMOVED_CHANNEL,
+            None,
+            Miss("could not be read"),
+            id="a_channel_with_the_hunt_unread",
+        ),
+    ],
+)
+def test_a_destination_that_cannot_be_sent_to_is_kept_or_given_up(tmp_path, name, alerts, want):
+    secrets = SecretsSettings(provider="file", path=str(tmp_path / "secrets"))
+    registry = AlertDestinationRegistry(secrets=build_secrets(secrets))
+    registry.add(AlertDestination(name="off", url="json://example.invalid/x", enabled=False))
+
+    assert MatchNotifier(registry).send(name, alerts, "title", "body") == want
 
 
 def _compiled(rule_id: str, name: str, severity: str) -> HuntStatement:
@@ -306,7 +315,7 @@ def _compiled(rule_id: str, name: str, severity: str) -> HuntStatement:
 def test_an_alert_names_each_rule_that_matched(matched, want_lines, want_severity):
     rules = [("r1", "Odd logon", "low"), ("r2", "Event log cleared", "high")]
     template = {"title_template": "{severity}|{hunt_name}"}
-    with _Webhook() as hook:
+    with Webhook() as hook:
         spec = HuntSpec(
             hunt_id="h",
             interval_seconds=60,
@@ -314,7 +323,8 @@ def test_an_alert_names_each_rule_that_matched(matched, want_lines, want_severit
             queries=[_compiled(*rule) for rule in [*rules, ("r3", "Sticky keys", "critical")]],
             alerts={"channels": [hook.url], **template},
         )
-        assert MatchNotifier().notify(spec, 10, matched) is True
+        notifier = MatchNotifier()
+        assert _deliver(notifier, spec, notifier.compose(spec, 10, matched, 0)) == [None]
 
     says = "Hunt **h** detected **10** result(s) for customer **acme**."
     assert hook.bodies[0]["title"] == f"{want_severity}|h"
@@ -342,7 +352,9 @@ def test_an_auto_disable_alert_names_the_hunt_the_reason_and_the_clear(alerts, c
     spec = HuntSpec(hunt_id="h", interval_seconds=60, alerts=alerts)
     notifier = MatchNotifier(global_channels=channels, dispatcher_factory=_Dispatcher)
 
-    assert notifier.notify_auto_disabled(spec, "resource_limit:241") is want_sent
+    alert = notifier.compose_auto_disabled(spec, "resource_limit:241", 0)
+
+    assert _deliver(notifier, spec, alert) == ([None] if want_sent else [])
     assert len(sent) == (1 if want_sent else 0)
     if want_sent:
         title, body = sent[0]

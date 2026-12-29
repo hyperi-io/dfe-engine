@@ -54,10 +54,13 @@ class _Notifications:
         self.counts: list[int] = []
 
     def __call__(self, _config):
-        return SimpleNamespace(evaluate_and_send=self._send)
+        return SimpleNamespace(message=self._message, send=self._send)
 
-    def _send(self, **kwargs) -> bool:
+    def _message(self, **kwargs) -> tuple[str, str]:
         self.counts.append(int(kwargs["result_count"]))
+        return "title", "body"
+
+    def _send(self, title: str, body: str) -> bool:
         return True
 
 

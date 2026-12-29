@@ -27,7 +27,7 @@ fire wrote:
 - "result_count >= 10" -- fire when result count meets a threshold
 
 The hunt runner passes the count only, so a trigger on a row field such as
-``severity`` never fires there. ``AlertDispatcher.evaluate_and_send`` merges each
+``severity`` never fires there. ``AlertDispatcher.message`` merges each
 row of a ``results`` list into the context for a caller that holds the rows.
 """
 
@@ -418,7 +418,8 @@ class AlertDispatcher:
 
     Usage:
         dispatcher = AlertDispatcher(alert_config)
-        dispatcher.evaluate_and_send(hunt_name, customer, rule_name, result_count)
+        title, body = dispatcher.message(hunt_name, customer, rule_name, result_count)
+        dispatcher.send(title, body)
     """
 
     def __init__(self, config: AlertConfig):
@@ -445,7 +446,7 @@ class AlertDispatcher:
                 self._apprise.add(url)
         return self._apprise
 
-    def evaluate_and_send(
+    def message(
         self,
         hunt_name: str,
         customer: str,
@@ -456,8 +457,8 @@ class AlertDispatcher:
         score: int = 50,
         severity: str = "",
         matches: str = "",
-    ) -> bool:
-        """Evaluate triggers against hunt results and send alerts if matched.
+    ) -> tuple[str, str] | None:
+        """The alert's title and body where a trigger matches the hunt results.
 
         Args:
             hunt_name: Name of the hunt.
@@ -473,16 +474,16 @@ class AlertDispatcher:
             matches: One line for each rule that matched. The rule name stands in for it.
 
         Returns:
-            True if an alert was sent, False otherwise.
+            The title and body, or None when there is nothing to send.
         """
         if not self._config.enabled or not self._config.channels:
-            return False
+            return None
 
         if not self._config.triggers:
-            return False
+            return None
 
         if not self._should_fire(result_count, results):
-            return False
+            return None
 
         context = {
             "hunt_name": hunt_name,
@@ -505,7 +506,7 @@ class AlertDispatcher:
         title = render_template(self._config.title_template, context)
         body = render_template(self._config.body_template, context).rstrip()
 
-        return self._send(title, body)
+        return title, body
 
     def _should_fire(self, result_count: int, results: list[dict[str, Any]] | None) -> bool:
         """Check if any trigger condition is met.
