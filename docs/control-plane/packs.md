@@ -40,11 +40,11 @@ dfe packs plan xdr --orgs <org>
 dfe packs install xdr --orgs <org>
 ```
 
-The plan and install warn of a deployed source that matches one of its datasets by name. A source that matches record content alone isn't reported.
+The plan and install warn of a deployed source that matches one of the endpoint sources' datasets by name. A source that matches record content alone isn't reported.
 
 ### TLS compliance
 
-The `compliance` source takes TLS check results, scan summaries and product records. Its dashboard shows the state of each host, and a host that sends endpoint events and no compliance record shows as `No report`. Its rules run from two hunts of the pack's own, which need an alert destination too.
+The `compliance` source takes TLS check results, scan summaries and product records. Its dashboard shows the state of each host, and a host that sends endpoint events and no compliance record shows as `No report`. So does a host whose last scan is more than 26 hours older than the range's end. Its rules run from two hunts of the pack's own, which need an alert destination too.
 
 | Shipper | What it sends |
 | --- | --- |
@@ -52,7 +52,7 @@ The `compliance` source takes TLS check results, scan summaries and product reco
 | edge-integration-linux | Syslog with app name `hyperi-tls` |
 | edge-integration-macos | Syslog with app name `hyperi-audit` and message ID `hyperi_report` |
 | A Windows host | Its `HyperI-Compliance` event channel, through Winlogbeat, Windows Event Forwarding, Fluent Bit, OpenTelemetry, NXLog or hyperi-agent |
-| Another HyperI reporter | The record itself as the whole event, over HTTPS |
+| Another HyperI reporter | A compliance finding or lifecycle record (`class_uid` 2003 or 6002) as the whole event, over HTTPS |
 
 - Leave hyperi-agent's `agent.routing_tags` at `true`: with it off, a record names no dataset and doesn't reach the source.
 - Where hyperi-agent reads the Windows channel, set its `sink.type` to `http` or `syslog`: over `otlp`, an event with a rendered message goes to `windows`.

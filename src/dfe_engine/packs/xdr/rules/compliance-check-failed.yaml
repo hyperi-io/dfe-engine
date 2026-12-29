@@ -14,4 +14,4 @@ source: compliance
 source_type: raw
 where_clause: >-
   NOT endsWith(compliance_control, '.summary') AND
-  compliance_status_id = 3 AND compliance_status_code != 'version_limit'
+  compliance_status_id = 3 AND ifNull(compliance_status_code, '') != 'version_limit'
