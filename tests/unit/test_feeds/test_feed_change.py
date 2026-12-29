@@ -389,7 +389,7 @@ def test_a_version_that_cannot_be_counted_waits_a_day():
     change = world.settle()
 
     assert world.rule()["next"]["uncounted"] == "no memory"
-    assert states(change) == [("version_waiting", "")]
+    assert states(change) == [("version_waiting", "acme"), ("version_waiting", "beta")]
     world.settle()
     assert world.counted == []
     world.today = "2026-12-02"

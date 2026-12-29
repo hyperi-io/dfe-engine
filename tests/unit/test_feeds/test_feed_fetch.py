@@ -549,15 +549,15 @@ def test_a_feed_that_cannot_be_scheduled_or_holds_a_credential_is_refused(fields
 
 
 @pytest.mark.parametrize(
-    ("written", "read"),
+    ("kind", "written", "read"),
     [
-        pytest.param("HTTPS://Host.example/R.git", "https://Host.example/R.git", id="case"),
-        pytest.param(" https://host.example/r.git\n", "https://host.example/r.git", id="space"),
-        pytest.param("upstream/Rules", "upstream/Rules", id="a_directory"),
+        pytest.param("git", "HTTPS://Host.example/R.git", "https://Host.example/R.git", id="case"),
+        pytest.param("git", " https://a.example/r.git\n", "https://a.example/r.git", id="space"),
+        pytest.param("files", "Rules://Current", "Rules://Current", id="a_directory"),
     ],
 )
-def test_a_location_has_one_spelling(written: str, read: str):
-    feed = Feed.model_validate({"type": NAME, "from": "git", "location": written})
+def test_a_location_has_one_spelling(kind: str, written: str, read: str):
+    feed = Feed.model_validate({"type": NAME, "from": kind, "location": written})
 
     assert feed.location == read
 

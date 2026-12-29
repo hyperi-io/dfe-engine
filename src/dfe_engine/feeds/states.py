@@ -15,11 +15,12 @@ from dfe_engine.feeds.change import is_hunt_whole, rule_name
 from dfe_engine.feeds.models import RuleGroup
 from dfe_engine.feeds.store import HUNTS, FeedFiles, listed
 from dfe_engine.gitcrud.engine import GitCrud
-from dfe_engine.hunts.customers import ORG_LISTS
+from dfe_engine.hunts.customers import ORG_LISTS, hunt_tenant_ids
 from dfe_engine.hunts.rule_names import GENERATED_HUNT_PREFIX, is_generated_hunt
 from dfe_engine.yaml_utils import STORED_YAML_ERRORS
 
 RUNNING = "running"
+PAUSED = "paused"
 
 type HuntEntries = Mapping[str, Mapping[str, Mapping[str, Any]]]
 
@@ -31,10 +32,10 @@ class OrgRun:
     Attributes:
         source: The source.
         org: The org.
-        state: running, noisy, unmeasured or stopped.
+        state: running, paused, noisy, unmeasured or stopped.
         matches: The most it matched in a day, where that is over the feed's limit.
         limit: The most matches a day the org accepts from it.
-        detail: Why it couldn't be measured.
+        detail: Why it is paused, or couldn't be measured.
     """
 
     source: str
@@ -53,7 +54,7 @@ class GroupCounts:
         items: The items it asks for.
         running: Those that run for one of its orgs or more.
         held: Those tried, that none of its orgs runs.
-        idle: The rest, which no source takes or that haven't been tried yet.
+        idle: The rest: turned off, not tried yet or taken by no source.
     """
 
     items: int
@@ -62,8 +63,16 @@ class GroupCounts:
     idle: int
 
 
+def _why_paused(hunt: dict[str, Any]) -> str:
+    """Why the hunt runner fires none of *hunt*, or an empty text."""
+    if hunt.get("enabled", True) is not True:
+        return "the source's hunt is turned off"
+    _, unresolved = hunt_tenant_ids(hunt)
+    return "an org the source's hunt names has no tenant ids" if unresolved else ""
+
+
 def hunt_entries(crud: GitCrud) -> dict[str, dict[str, dict[str, Any]]]:
-    """Return each source's hunted rules by name, with the orgs of each written out.
+    """Return each source's hunted rules by name, each with its ``orgs`` and why it's ``paused``.
 
     A hunt that can't be read is left out.
     """
@@ -77,8 +86,10 @@ def hunt_entries(crud: GitCrud) -> dict[str, dict[str, dict[str, Any]]]:
             except STORED_YAML_ERRORS:
                 continue
             if is_generated_hunt(name, hunt) and is_hunt_whole(hunt):
+                paused = _why_paused(hunt)
                 found[name.removeprefix(GENERATED_HUNT_PREFIX)] = {
-                    entry["rule_name"]: entry | {"orgs": hunt[ORG_LISTS][entry["orgs"]]}
+                    entry["rule_name"]: entry
+                    | {"orgs": set(hunt[ORG_LISTS][entry["orgs"]]), "paused": paused}
                     for entry in hunt["rules"]
                 }
     return found
@@ -112,10 +123,12 @@ def item_runs(
                 continue
             limit = limit_of(files, feed, item, source, org)
             if (why := held.get(org)) is None:
-                found.append(OrgRun(source, org, RUNNING, over.get(org), limit))
+                paused = entry["paused"]
+                state = PAUSED if paused else RUNNING
+                found.append(OrgRun(source, org, state, over.get(org), limit, paused))
                 continue
             detail = str(why.get("unmeasured", ""))
-            state = "unmeasured" if detail else "noisy"
+            state = "unmeasured" if "unmeasured" in why else "noisy"
             if why.get("stopped"):
                 state = "stopped"
             found.append(OrgRun(source, org, state, why.get("matches"), limit, detail))

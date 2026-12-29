@@ -154,7 +154,11 @@ def test_a_collection_is_measured_as_it_is_merged(sigma, monkeypatch: pytest.Mon
             made.append(doc)
             yield doc
 
+    def read_too_soon(*_: object, **__: object) -> None:
+        raise AssertionError("pySigma read the collection before it was measured")
+
     monkeypatch.setattr(feed_type, "_merged", counted)
+    monkeypatch.setattr(feed_type.SigmaCollection, "from_dicts", read_too_soon)
     shared = f"action: global\nfalsepositives: [{', '.join(['a'] * 50_000)}]\n"
     text = "---\n".join([shared, *(_rule() for _ in range(20))])
 

@@ -81,6 +81,7 @@ from dfe_engine.feeds.store import (
     FEEDS,
     GROUPS,
     BrokenFileError,
+    FeedFiles,
     item_name,
     read,
     read_feed_files,
@@ -184,7 +185,7 @@ class ItemRun(BaseModel):
 
     source: str
     org: str
-    state: str = Field(description="running, noisy, unmeasured or stopped")
+    state: str = Field(description="running, paused, noisy, unmeasured or stopped")
     matches: int | None = Field(description="The most it matched in a day, over the feed's limit")
     limit: int = Field(description="The most matches a day the org accepts from it")
     detail: str = Field(description="Why it couldn't be measured")
@@ -198,7 +199,7 @@ class ItemDetail(ItemSummary):
     path: str
     link: str
     runs: list[ItemRun] = Field(
-        description="Each source and org it was tried for. One not here has no trial yet"
+        description="Each source and org it was tried for. One not here has no trial yet, or the item is off"
     )
 
 
@@ -567,8 +568,8 @@ def list_items(
 
 def _seen_item(
     gc: GitCrud, name: str, item: str, orgs: frozenset[str] | None
-) -> tuple[CatalogueItem, ItemSummary]:
-    """The item *item* of the feed *name*, where a caller bound to *orgs* sees it.
+) -> tuple[CatalogueItem, ItemSummary, FeedFiles]:
+    """The item *item* of the feed *name*, where a caller bound to *orgs* sees it, and the files.
 
     Raises:
         ProblemError: 404 where there is none, or no group of theirs asks for it.
@@ -580,7 +581,7 @@ def _seen_item(
     summary = _summary(held, name, groups, files.choices.get((name, item)))
     if orgs is not None and not summary.groups:
         raise _no_item(name, item)
-    return held, summary
+    return held, summary, files
 
 
 @router.get(
@@ -598,8 +599,9 @@ def get_item(name: FeedName, item: _ItemId, user: CurrentUser, request: Request)
     gc = deploy_repo(request)
     orgs = visible_orgs(request, user, _GROUPS_READ)
     with gc.reading():
-        held, summary = _seen_item(gc, name, item, orgs)
-        runs = item_runs(read_feed_files(gc), hunt_entries(gc), name, item, orgs)
+        held, summary, files = _seen_item(gc, name, item, orgs)
+        entries = hunt_entries(gc)
+    runs = item_runs(files, entries, name, item, orgs)
     return ItemDetail(
         **summary.model_dump(),
         author=held.author,

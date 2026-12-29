@@ -16,6 +16,7 @@ import os
 import ssl
 from collections.abc import Callable
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from ..outbound_tls import OutboundTls
 
@@ -37,7 +38,7 @@ def tls_context(url: str, tls: OutboundTls, *, connection: str) -> ssl.SSLContex
         tls: The connection's profile and exception, before ``for_url``.
         connection: The peer, named in the exception's log line.
     """
-    if not url.startswith("https://"):
+    if urlsplit(url).scheme != "https":
         return None
     return tls.for_url(url).context(connection=connection)
 

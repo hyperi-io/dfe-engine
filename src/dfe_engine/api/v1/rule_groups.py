@@ -93,7 +93,7 @@ class RuleGroupCounts(BaseModel):
     items: int = Field(description="The items it asks for")
     running: int = Field(description="Those that run for one of its orgs or more")
     held: int = Field(description="Those tried, that none of its orgs runs")
-    idle: int = Field(description="Those no source takes, or not tried yet")
+    idle: int = Field(description="Those turned off, not tried yet or taken by no source")
 
 
 class RuleGroupResponse(ReviewFields):
@@ -170,8 +170,8 @@ def list_groups(
     """List the rule groups. A caller bound to orgs sees those naming one of theirs."""
     gc = deploy_repo(request)
     orgs = visible_orgs(request, user, _READ)
-    found = read_feed_files(gc)
-    entries = hunt_entries(gc)
+    with gc.reading():
+        found, entries = read_feed_files(gc), hunt_entries(gc)
     rows = [
         _counted(name, _shown(group, orgs), found, entries)
         for name, group in sorted(visible_groups(found.groups, orgs).items())

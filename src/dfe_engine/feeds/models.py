@@ -22,6 +22,7 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -114,13 +115,15 @@ class Feed(_Doc):
 
     @field_validator("location")
     @classmethod
-    def _one_spelling(cls, value: str) -> str:
-        # What is fetched is decided by scheme, which a URL may write in any case.
+    def _one_spelling(cls, value: str, info: ValidationInfo) -> str:
         value = value.strip()
-        scheme, separator, rest = value.partition("://")
         if not value:
             raise ValueError("location is empty")
-        return f"{scheme.lower()}{separator}{rest}" if separator else value
+        # What is fetched is decided by scheme, which a URL may write in any case.
+        scheme, separator, rest = value.partition("://")
+        if not separator or info.data.get("from_") is FeedFrom.FILES:
+            return value
+        return f"{scheme.lower()}{separator}{rest}"
 
     @field_validator("every")
     @classmethod

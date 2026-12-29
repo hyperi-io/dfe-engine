@@ -146,7 +146,8 @@ A fetch reads the whole feed or nothing, and commits the difference from the cat
 - Where writes are reviewed, that change is one pull request. The next fetch waits until its branch is merged or deleted, and the feed shows the branch. To turn a fetch down, close its pull request and delete its branch.
 - An item goes when its id has left the feed or upstream has retired it (`deprecated` or `unsupported`). An item with a person's edit stays.
 - A file that doesn't parse is named in the feed's `problems`, and its items stay.
-- A file skipped for its size or encoding is named there too, and nothing is removed on that fetch.
+- A file skipped for its size or encoding is named there too. While there is one, only what upstream retired is removed.
+- After a change of location, branch or directory, an item the new place doesn't show goes, whatever couldn't be read there.
 - Two files that give one id different texts are both named, and the item stays as it was.
 - A fetch that would stop more than `feeds.large_removal_rules` running rules, and more than `large_removal_share` of them, is held. Sync again with the `stops_hash` you were shown.
 - A feed with `enabled: false` isn't fetched, and its rules run on.
