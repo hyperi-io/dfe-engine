@@ -26,7 +26,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import httpx
+import httpx2
 import pytest
 
 from dfe_engine.auth.jwt_authority import JwtAuthority
@@ -106,9 +106,9 @@ def _wait_live(url: str, process: subprocess.Popen, log: Path) -> None:
         if process.poll() is not None:
             pytest.fail(f"engine at {url} exited {process.returncode}; log at {log}")
         try:
-            if httpx.get(f"{url}/livez", timeout=2).status_code == 200:
+            if httpx2.get(f"{url}/livez", timeout=2).status_code == 200:
                 return
-        except httpx.HTTPError:
+        except httpx2.HTTPError:
             pass
         time.sleep(0.5)
     pytest.fail(f"engine at {url} did not answer /livez in {_START_SECONDS}s; log at {log}")
@@ -202,7 +202,7 @@ def engines(openbao, tmp_path_factory) -> Iterator[_Pair]:
     ):
         # The issued password allows no other write until it is replaced.
         replaced = random_tokens.token_urlsafe(16)
-        changed = httpx.post(
+        changed = httpx2.post(
             f"{a}/api/v1/auth/accounts/reset-password",
             json={"current_password": password, "new_password": replaced},
             headers={"Authorization": f"Bearer {_signed_in(a, password)}"},
@@ -214,7 +214,7 @@ def engines(openbao, tmp_path_factory) -> Iterator[_Pair]:
 
 def _reauth_grant(*, kind: str, password: str, target: str, token: str, url: str) -> str:
     """The re-auth grant the local admin earns for the *kind* named *target*, from the engine at *url*."""
-    granted = httpx.post(
+    granted = httpx2.post(
         f"{url}/api/v1/auth/reauth",
         headers={"Authorization": f"Bearer {token}"},
         json={"kind": kind, "password": password, "target": target},
@@ -226,7 +226,7 @@ def _reauth_grant(*, kind: str, password: str, target: str, token: str, url: str
 
 def _signed_in(url: str, password: str) -> str:
     """An access token for the local admin, from the engine at *url*."""
-    signed_in = httpx.post(
+    signed_in = httpx2.post(
         f"{url}/api/v1/auth/login",
         json={"username": "admin", "password": password},
         timeout=10,
@@ -236,11 +236,11 @@ def _signed_in(url: str, password: str) -> str:
 
 
 def test_two_engines_on_one_openbao_mint_one_key_and_read_each_other_s_tokens(openbao, engines):
-    keys_a = httpx.get(f"{engines.a}/.well-known/jwks.json", timeout=10).json()["keys"]
-    keys_b = httpx.get(f"{engines.b}/.well-known/jwks.json", timeout=10).json()["keys"]
+    keys_a = httpx2.get(f"{engines.a}/.well-known/jwks.json", timeout=10).json()["keys"]
+    keys_b = httpx2.get(f"{engines.b}/.well-known/jwks.json", timeout=10).json()["keys"]
     token = _signed_in(engines.a, engines.password)
 
-    me = httpx.get(
+    me = httpx2.get(
         f"{engines.b}/api/v1/auth/me", headers={"Authorization": f"Bearer {token}"}, timeout=10
     )
 
@@ -254,7 +254,7 @@ def test_two_engines_on_one_openbao_mint_one_key_and_read_each_other_s_tokens(op
 def test_the_receiver_s_secret_source_names_the_bearer_secret_an_engine_wrote(openbao, engines):
     token = _signed_in(engines.a, engines.password)
     # Boot creates no org, so the test registers the one it mints a credential for.
-    org = httpx.post(
+    org = httpx2.post(
         f"{engines.a}/api/v1/orgs",
         json={"name": "acme"},
         headers={"Authorization": f"Bearer {token}"},
@@ -265,7 +265,7 @@ def test_the_receiver_s_secret_source_names_the_bearer_secret_an_engine_wrote(op
         kind="credential", password=engines.password, target="agents", token=token, url=engines.a
     )
 
-    created = httpx.put(
+    created = httpx2.put(
         f"{engines.a}/api/v1/orgs/acme/ingest-credentials/agents",
         json={"listeners": ["http"]},
         headers={"Authorization": f"Bearer {token}", "If-None-Match": "*", "X-DFE-Reauth": grant},
@@ -289,7 +289,7 @@ class _Caller:
     name: str
     password: str = field(repr=False)
 
-    def _send(self, method: str, path: str, **kwargs) -> httpx.Response:
+    def _send(self, method: str, path: str, **kwargs) -> httpx2.Response:
         token = _signed_in(self.url, self.password)
         headers = {"Authorization": f"Bearer {token}", **kwargs.pop("headers", {})}
         if "ingest-credentials" in path and method != "GET":
@@ -300,7 +300,7 @@ class _Caller:
                 token=token,
                 url=self.url,
             )
-        return httpx.request(
+        return httpx2.request(
             method, f"{self.url}/api/v1/orgs{path}", headers=headers, timeout=90, **kwargs
         )
 
@@ -308,21 +308,21 @@ class _Caller:
     def _path(self) -> str:
         return f"/{self.name}/ingest-credentials/{self.name}"
 
-    def create_org(self, name: str) -> httpx.Response:
+    def create_org(self, name: str) -> httpx2.Response:
         return self._send("POST", "", json={"name": name})
 
-    def create(self) -> httpx.Response:
+    def create(self) -> httpx2.Response:
         return self._send(
             "PUT", self._path, json={"listeners": ["grpc"]}, headers={"If-None-Match": "*"}
         )
 
-    def get(self) -> httpx.Response:
+    def get(self) -> httpx2.Response:
         return self._send("GET", self._path)
 
-    def rotate(self) -> httpx.Response:
+    def rotate(self) -> httpx2.Response:
         return self._send("POST", f"{self._path}/rotate")
 
-    def delete(self) -> httpx.Response:
+    def delete(self) -> httpx2.Response:
         etag = self.get().headers.get("ETag", '"gone"')
         return self._send("DELETE", self._path, headers={"If-Match": etag})
 
@@ -350,7 +350,7 @@ def _callers(engines: _Pair, name: str) -> tuple[_Caller, _Caller, str]:
     ids=["delete", "rotate"],
 )
 def test_a_credential_write_beside_the_other_engine_s_sync(
-    openbao, engines, name: str, write: Callable[[_Caller], httpx.Response]
+    openbao, engines, name: str, write: Callable[[_Caller], httpx2.Response]
 ):
     a, b, old = _callers(engines, name)
     engines.b_reads.hold(bearer_secret_path("grpc"))

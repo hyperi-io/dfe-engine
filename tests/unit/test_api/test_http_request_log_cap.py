@@ -10,8 +10,7 @@
 A directory lookup puts the user's login in the path (Okta's
 ``/users/<login>/groups``), and the HTTP clients write each request URL whole at
 INFO. The child runs the engine's logger init, then sends that lookup through
-scalo's client (httpx) and through httpx2, the transport Authlib's OIDC client
-uses. A fresh interpreter, because the logger's sinks and the stdlib root handler
+scalo's client and through a bare httpx2 one, as Authlib's OIDC client uses. A fresh interpreter, because the logger's sinks and the stdlib root handler
 are process-wide, and a minimal environment, so nothing from the shell reaches it.
 """
 

@@ -32,15 +32,13 @@ from dfe_engine.api.app import create_app
 ENV_PREFIX = "DFE_ENGINE_API"
 
 # Each writes every request URL whole at INFO, and a directory lookup's URL carries the user's login.
-HTTP_CLIENT_LOGGERS = ("httpx", "httpcore", "httpx2", "httpcore2")
+HTTP_CLIENT_LOGGERS = ("httpx2", "httpcore2")
 
 
 def cap_http_client_loggers() -> None:
     """Raise the HTTP client loggers to WARNING, leaving one already set higher alone.
 
-    scalo's ``setup()`` caps ``httpx`` and ``httpcore`` but not ``httpx2``, the
-    transport Authlib's OIDC client sends with, and a process that never runs
-    ``setup()`` caps neither.
+    scalo's ``setup()`` caps neither, and Authlib's OIDC client sends with httpx2 too.
     """
     for name in HTTP_CLIENT_LOGGERS:
         library_logger = logging.getLogger(name)
@@ -140,6 +138,7 @@ class _DfeEngineApp:
                         host=settings.api.host,
                         port=settings.api.port,
                         tls=settings.api.tls,
+                        metrics=self._metrics,
                     )
                 )
                 await server.serve()

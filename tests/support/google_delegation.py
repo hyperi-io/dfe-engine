@@ -20,9 +20,11 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
-import httpx
+import httpx2
 import jwt
 from scalo.http import AsyncHttpClient
+
+from dfe_engine.outbound_tls import PUBLIC_SAAS
 
 GROUPS_READONLY_SCOPE = "https://www.googleapis.com/auth/cloud-identity.groups.readonly"
 
@@ -76,7 +78,7 @@ def build_assertion(service_account: Mapping[str, Any], *, subject: str, scope: 
         raise DelegationError("the service account private key could not sign") from exc
 
 
-def _refusal_code(response: httpx.Response) -> str:
+def _refusal_code(response: httpx2.Response) -> str:
     """The OAuth ``error`` code of a refused exchange, or ``unspecified``."""
     try:
         body = response.json()
@@ -111,15 +113,18 @@ async def mint_user_access_token(
     assertion = build_assertion(service_account, subject=subject, scope=scope)
     form = {"grant_type": _JWT_BEARER_GRANT, "assertion": assertion}
     try:
-        async with AsyncHttpClient(timeout=_TIMEOUT_SECONDS, retries=1) as client:
-            response = await client.post(service_account["token_uri"], data=form)
-    except httpx.HTTPStatusError as exc:
+        token_uri = service_account["token_uri"]
+        async with AsyncHttpClient(
+            timeout=_TIMEOUT_SECONDS, retries=1, **PUBLIC_SAAS.http_kwargs(token_uri)
+        ) as client:
+            response = await client.post(token_uri, data=form)
+    except httpx2.HTTPStatusError as exc:
         status = exc.response.status_code
         code = _refusal_code(exc.response)
         raise DelegationError(
             f"token endpoint refused the exchange: HTTP {status}, {code}"
         ) from None
-    except httpx.HTTPError as exc:
+    except httpx2.HTTPError as exc:
         raise DelegationError(f"token endpoint unreachable: {type(exc).__name__}") from None
     try:
         token = response.json()["access_token"]

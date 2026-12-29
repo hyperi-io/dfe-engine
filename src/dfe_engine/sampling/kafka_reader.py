@@ -25,6 +25,7 @@ from typing import Any
 
 from scalo.kafka.config import MergedConfig, merge_config
 from scalo.kafka.openssl_floor import build_client
+from scalo.logger import logger
 
 from .models import SamplerError
 
@@ -45,9 +46,12 @@ def read_recent(
     Returns:
         The messages, and whether any were dropped to keep their payloads within
         *max_bytes*. The newest that fit are kept.
+
+    Raises:
+        SamplerError: The topic isn't there, or Kafka refused or never answered.
     """
     try:
-        from confluent_kafka import Consumer, KafkaError, TopicPartition
+        from confluent_kafka import Consumer, KafkaError, KafkaException, TopicPartition
     except ImportError as exc:  # pragma: no cover - confluent-kafka is a hard dep here
         raise SamplerError(
             "Kafka sampling needs confluent-kafka (already a dfe-engine dependency)."
@@ -105,6 +109,8 @@ def read_recent(
             if err is not None:
                 if err.code() == KafkaError._PARTITION_EOF:
                     done.add(partition)
+                elif not err.retriable():
+                    raise KafkaException(err)
                 continue
             offset = msg.offset()
             if offset is not None and offset >= ends.get(partition, 0) - 1:
@@ -115,6 +121,10 @@ def read_recent(
         kept = lines.lines()
         # Keep the newest `limit` if we overshot on the last poll batch.
         return (kept[-limit:] if len(kept) > limit else kept), lines.dropped
+    except KafkaException as exc:
+        logger.warning("Kafka sample of {} failed: {}", topic, exc)
+        # Kafka's text can name a broker, and a SamplerError's message reaches the caller.
+        raise SamplerError(f"Kafka can't read {topic!r}: {exc.args[0].name()}") from exc
     finally:
         consumer.close()
 
@@ -161,8 +171,8 @@ def build_source(conf: dict[str, Any], topic: str, *, max_messages: int, group_s
     merged = merge_config(conf, {})
 
     def consumer(config: dict[str, Any]) -> Any:
-        # KafkaSource hands over a plain dict, which no longer names the TLS floor.
-        return build_client(Consumer, MergedConfig(config, merged.tls_floor))
+        # KafkaSource hands over a plain dict, which names no TLS section or floor.
+        return build_client(Consumer, MergedConfig(config, merged.tls, merged.tls_floor))
 
     return KafkaSource(
         merged,

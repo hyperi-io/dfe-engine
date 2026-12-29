@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 from urllib.parse import parse_qs, urlsplit
 
-import httpx
+import httpx2
 import pytest
 from joserfc import jwt
 from joserfc.jwk import RSAKey
@@ -185,7 +185,7 @@ def _rp_app(*, idp: LocalIdp, row: Verdict, tmp_path: Any) -> Starlette:
     )
 
 
-async def _begin(browser: httpx.AsyncClient) -> dict[str, str]:
+async def _begin(browser: httpx2.AsyncClient) -> dict[str, str]:
     """Start a login and return the authorization request's parameters."""
     response = await browser.get("/login")
     if response.status_code != 200:
@@ -193,12 +193,12 @@ async def _begin(browser: httpx.AsyncClient) -> dict[str, str]:
     return {k: v[0] for k, v in parse_qs(urlsplit(response.text).query).items()}
 
 
-async def _login(*, idp: LocalIdp, app: Starlette, row: Verdict) -> httpx.Response:
+async def _login(*, idp: LocalIdp, app: Starlette, row: Verdict) -> httpx2.Response:
     """Run the row's login through ``app`` and return the callback's response."""
-    transport = httpx.ASGITransport(app=app)
+    transport = httpx2.ASGITransport(app=app)
     async with (
-        httpx.AsyncClient(transport=transport, base_url="http://rp.test") as browser,
-        httpx.AsyncClient(transport=transport, base_url="http://rp.test") as other,
+        httpx2.AsyncClient(transport=transport, base_url="http://rp.test") as browser,
+        httpx2.AsyncClient(transport=transport, base_url="http://rp.test") as other,
     ):
         if row.signer in ("rotated", "unpublished"):
             await _login(idp=idp, app=app, row=Verdict("warm-jwks", "allow"))

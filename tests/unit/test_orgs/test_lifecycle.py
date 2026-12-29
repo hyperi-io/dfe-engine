@@ -19,7 +19,7 @@ import errno
 import json
 import threading
 
-import httpx
+import httpx2
 import pytest
 from scalo.secrets import SecretsError
 
@@ -54,9 +54,9 @@ class RefusingFork(FakeFork):
     """A fork whose team lookup is refused with the URL, key and all, in the error text."""
 
     async def get_team(self):
-        request = httpx.Request("GET", "http://hyperdx.internal/api/team?key=hdx-secret")
-        response = httpx.Response(401, request=request)
-        raise httpx.HTTPStatusError(f"401 for {request.url}", request=request, response=response)
+        request = httpx2.Request("GET", "http://hyperdx.internal/api/team?key=hdx-secret")
+        response = httpx2.Response(401, request=request)
+        raise httpx2.HTTPStatusError(f"401 for {request.url}", request=request, response=response)
 
 
 class TeamlessFork(FakeFork):

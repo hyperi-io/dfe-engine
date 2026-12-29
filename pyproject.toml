@@ -10,7 +10,7 @@ readme = "README.md"
 
 dependencies = [
     # [kafka] supplies genson to scalo.kafka.providers. Without [metrics], /metrics 404s.
-    "scalo[api,cli,expression,http,kafka,metrics,secrets-kubernetes]>=2.32.55,<3",
+    "scalo[api,cli,expression,http,kafka,metrics,secrets-kubernetes]>=2.32.62,<3",
     # Floor: min_bytes_for_wide_part in JSON_TABLE_SETTINGS, so JSON tables keep fresh parts Compact.
     "dfe-schemas>=0.2.37,<1",
     "pandas>=3.0.3",
@@ -22,8 +22,6 @@ dependencies = [
     "pydantic>=2.14.1",
     "boto3>=1.43.113",
     "croniter>=6.2.2",
-    # scalo's http extra needs it.
-    "httpx>=0.28.1",
     "requests>=2.34.2",
     "urllib3>=2.7.0",
     "Jinja2>=3.1.6",
@@ -33,8 +31,7 @@ dependencies = [
     "dulwich>=1.2.7",
     "bcrypt>=5.0.0",
     "authlib>=1.9.4",
-    # authlib's HTTP client imports httpx2 first and warns on every start when it falls back to httpx.
-    "httpx2>=2.13.1",
+    "httpx2>=2.18.4",
     # Starlette's SessionMiddleware signs the OIDC session cookie with it and does not install it.
     "itsdangerous>=2.2.0",
     # Held on 0.6: later 0.x minors change the SCIM models' API the engine is written against.
@@ -127,8 +124,6 @@ asyncio_default_fixture_loop_scope = "function"
 timeout = 300
 timeout_method = "thread"
 filterwarnings = [
-    # starlette 1.x deprecates httpx-0.x under TestClient and points at httpx2.
-    "ignore:Using .httpx. with .starlette.testclient",
     # Benchmarks need -p no:xdist.
     "ignore:Benchmarks are automatically disabled because xdist plugin is active",
     # A test reports the {customer_filters} spacing limit on purpose.

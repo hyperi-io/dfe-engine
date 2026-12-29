@@ -7,7 +7,7 @@ import shutil
 from abc import ABC, abstractmethod
 from pathlib import Path
 
-import httpx
+import httpx2
 from scalo.http import HttpClient
 from scalo.logger import logger
 
@@ -190,12 +190,12 @@ class HTTPStorageBackend(StorageBackend):
 
             logger.info(f"Downloaded {url} to {dest}")
 
-        except httpx.HTTPStatusError as e:
+        except httpx2.HTTPStatusError as e:
             raise StorageError(
                 f"HTTP error downloading {url}: {e.response.status_code} {e.response.reason_phrase}",
                 cause=e,
             )
-        except httpx.RequestError as e:
+        except httpx2.RequestError as e:
             raise StorageError(f"Request error downloading {url}: {e}", cause=e)
         except Exception as e:
             raise StorageError(f"Failed to download {url}: {e}", cause=e) from e

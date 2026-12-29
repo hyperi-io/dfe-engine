@@ -12,7 +12,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import httpx
+import httpx2
 
 from tests.support.loopback import stop_server
 
@@ -46,7 +46,7 @@ class HoldingProxy:
             self._path = None
             self.arrived.set()
             self._go_on.wait(timeout=_HOLD_SECONDS)
-        return httpx.request(
+        return httpx2.request(
             method, f"{self._upstream}{path}", headers=headers, content=body, timeout=30
         )
 

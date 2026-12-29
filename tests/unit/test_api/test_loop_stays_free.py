@@ -21,7 +21,7 @@ from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
@@ -460,7 +460,7 @@ def test_the_engine_metrics_endpoint_serves_the_new_counters(tmp_path):
             _seed(client, "seed_app_scaling_state")
             _seed(client, "reset_all")
         host, port = server.bound_address or ("", 0)
-        body = httpx.get(f"http://{host}:{port}/metrics", timeout=_WAIT_SECONDS).text
+        body = httpx2.get(f"http://{host}:{port}/metrics", timeout=_WAIT_SECONDS).text
     finally:
         server.stop()
         _registries.clear()

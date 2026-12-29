@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import httpx
+import httpx2
 import pytest
 from fastapi.testclient import TestClient
 from scalo.cli.openapi import Credential, Response, SpecCli, Store
@@ -98,7 +98,7 @@ class Harness:
     admin_token: str
     admin_api_key: str
     base_url: str = "http://test"
-    requests: list[httpx.Request] = field(default_factory=list)
+    requests: list[httpx2.Request] = field(default_factory=list)
 
     def seed_admin(self, profile: str = "default") -> None:
         """Pre-authenticate the store as admin (Bearer token) on a profile."""
@@ -120,9 +120,9 @@ def harness(api_settings: DFESettings, tmp_path: Path, monkeypatch):
         monkeypatch.delenv(var, raising=False)
 
     app = create_app(settings=api_settings)
-    requests: list[httpx.Request] = []
+    requests: list[httpx2.Request] = []
 
-    # TestClient is a sync httpx.Client subclass that drives the REAL ASGI app via
+    # TestClient is a sync httpx2.Client subclass that drives the REAL ASGI app via
     # a portal thread - entering its context runs the app lifespan (registries +
     # auth stores).
     with TestClient(app) as tc:

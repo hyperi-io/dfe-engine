@@ -16,7 +16,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-import httpx
+import httpx2
 
 # Covers a rollout or a node consolidation rescheduling the engine pod, which
 # takes it off the air for about 90s.
@@ -44,8 +44,8 @@ class EngineAPI:
     token: str | None = field(default=None, repr=False)
     new_password: str | None = field(default=None, repr=False)
 
-    def _client(self) -> httpx.Client:
-        return httpx.Client(verify=self.verify, timeout=120.0)
+    def _client(self) -> httpx2.Client:
+        return httpx2.Client(verify=self.verify, timeout=120.0)
 
     def login(self) -> str:
         response = self._login(self.password)
@@ -59,7 +59,7 @@ class EngineAPI:
             self._complete_forced_change()
         return self.token
 
-    def _send(self, method: str, url: str, body: Any, headers: dict[str, str]) -> httpx.Response:
+    def _send(self, method: str, url: str, body: Any, headers: dict[str, str]) -> httpx2.Response:
         """Send one request, retrying while the engine is unreachable.
 
         Only a dropped or refused connection is retried. Any answer the engine
@@ -71,7 +71,7 @@ class EngineAPI:
             try:
                 with self._client() as client:
                     return client.request(method, url, json=body, headers=headers)
-            except httpx.TransportError as exc:
+            except httpx2.TransportError as exc:
                 if time.monotonic() >= deadline:
                     raise AssertionError(
                         f"the engine never answered {method} {url} "
@@ -79,7 +79,7 @@ class EngineAPI:
                     ) from exc
                 time.sleep(2.0)
 
-    def _login(self, password: str) -> httpx.Response:
+    def _login(self, password: str) -> httpx2.Response:
         return self._send(
             "POST",
             f"{self.base}/api/v1/auth/login",
@@ -105,7 +105,7 @@ class EngineAPI:
         assert relogin.status_code == 200, f"engine login after the change failed: {relogin.text}"
         self.token = str(relogin.json()["access_token"])
 
-    def call(self, method: str, path: str, body: Any = None) -> httpx.Response:
+    def call(self, method: str, path: str, body: Any = None) -> httpx2.Response:
         """One API call, returning the response whatever its status.
 
         A status is the assertion in several cases here - a refused save is the
@@ -120,7 +120,7 @@ class EngineAPI:
             response = self._request(method, url, body)
         return response
 
-    def _request(self, method: str, url: str, body: Any) -> httpx.Response:
+    def _request(self, method: str, url: str, body: Any) -> httpx2.Response:
         return self._send(method, url, body, {"Authorization": f"Bearer {self.token}"})
 
     def json(self, method: str, path: str, body: Any = None) -> Any:

@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, override, runtime_checkable
 from urllib.parse import quote, urlsplit
 
-import httpx
+import httpx2
 from scalo.http import AsyncHttpClient, HttpClient
 from scalo.logger import logger
 
@@ -220,29 +220,29 @@ class _RestForge:
     ) -> Any:
         try:
             resp = await client.get(url, params=params, headers=headers)
-        except httpx.HTTPError as exc:
+        except httpx2.HTTPError as exc:
             raise self._failed(exc) from exc
         return self._parsed(resp)
 
-    def _send(self, client: HttpClient, call: Callable[[], httpx.Response]) -> Any:
+    def _send(self, client: HttpClient, call: Callable[[], httpx2.Response]) -> Any:
         try:
             resp = call()
-        except httpx.HTTPError as exc:
+        except httpx2.HTTPError as exc:
             raise self._failed(exc) from exc
         finally:
             if self._client is None:
                 client.close()
         return self._parsed(resp)
 
-    def _parsed(self, resp: httpx.Response) -> Any:
+    def _parsed(self, resp: httpx2.Response) -> Any:
         try:
             return resp.json()
         except ValueError as exc:  # non-JSON body
             raise ForgeError(f"{self.provider} PR returned non-JSON body") from exc
 
-    def _failed(self, exc: httpx.HTTPError) -> ForgeError:
+    def _failed(self, exc: httpx2.HTTPError) -> ForgeError:
         """*exc* as a ForgeError whose text holds no credential."""
-        if not isinstance(exc, httpx.HTTPStatusError):
+        if not isinstance(exc, httpx2.HTTPStatusError):
             # A transport error's text can quote the URL whole.
             return ForgeError(f"{self.provider} PR request error: {type(exc).__name__}")
         status = exc.response.status_code

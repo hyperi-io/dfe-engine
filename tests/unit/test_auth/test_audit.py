@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
-import httpx
+import httpx2
 import pytest
 
 import dfe_engine
@@ -353,13 +353,13 @@ class TestAuditOrgHyperdxProvisioned:
         assert kwargs["team_id"] == "team-abc"
 
 
-def _refused(status: int, url: str) -> httpx.HTTPStatusError:
+def _refused(status: int, url: str) -> httpx2.HTTPStatusError:
     """The error an HTTP client raises for a ``status`` answer from ``url``."""
-    request = httpx.Request("GET", url)
-    return httpx.HTTPStatusError(
+    request = httpx2.Request("GET", url)
+    return httpx2.HTTPStatusError(
         f"Client error '{status}' for url '{url}'",
         request=request,
-        response=httpx.Response(status, request=request),
+        response=httpx2.Response(status, request=request),
     )
 
 

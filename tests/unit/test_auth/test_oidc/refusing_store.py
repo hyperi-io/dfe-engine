@@ -8,7 +8,7 @@
 
 """Secret stores whose every read is refused, each the way scalo's OpenBao provider raises it."""
 
-import httpx
+import httpx2
 from scalo.secrets.exceptions import AuthenticationError, SecretPermissionError
 
 from dfe_engine.secrets import DfeSecrets
@@ -33,7 +33,7 @@ class AppRoleRefusingSecretStore(DfeSecrets):
 
     def get(self, path: str) -> str:
         """Refuse the login from the store's 400, as scalo raises it."""
-        request = httpx.Request("POST", "http://openbao.invalid/v1/auth/approle/login")
-        answer = httpx.Response(400, request=request)
-        refusal = httpx.HTTPStatusError("400 Bad Request", request=request, response=answer)
+        request = httpx2.Request("POST", "http://openbao.invalid/v1/auth/approle/login")
+        answer = httpx2.Response(400, request=request)
+        refusal = httpx2.HTTPStatusError("400 Bad Request", request=request, response=answer)
         raise AuthenticationError("openbao", "approle login refused: HTTP 400") from refusal

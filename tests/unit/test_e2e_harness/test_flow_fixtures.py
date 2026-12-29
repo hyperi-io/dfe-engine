@@ -25,7 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import get_args
 
-import httpx
+import httpx2
 import pytest
 import yaml
 
@@ -554,22 +554,22 @@ class TestWhichRepliesWereHeld:
     @pytest.mark.parametrize(
         ("response", "link"),
         [
-            pytest.param(httpx.Response(202, headers=HEADERS), LINK, id="headers-only"),
+            pytest.param(httpx2.Response(202, headers=HEADERS), LINK, id="headers-only"),
             pytest.param(
-                httpx.Response(200, json={"review_required": True, "pr_url": LINK}),
+                httpx2.Response(200, json={"review_required": True, "pr_url": LINK}),
                 LINK,
                 id="write-result-body",
             ),
             pytest.param(
-                httpx.Response(202, headers={"X-DFE-Review-Required": "true"}), "", id="no-link"
+                httpx2.Response(202, headers={"X-DFE-Review-Required": "true"}), "", id="no-link"
             ),
-            pytest.param(httpx.Response(201, json={"source": "s1"}), None, id="direct-write"),
+            pytest.param(httpx2.Response(201, json={"source": "s1"}), None, id="direct-write"),
             pytest.param(
-                httpx.Response(200, json={"review_required": False, "pr_url": LINK}),
+                httpx2.Response(200, json={"review_required": False, "pr_url": LINK}),
                 None,
                 id="body-says-false",
             ),
-            pytest.param(httpx.Response(204), None, id="no-body"),
+            pytest.param(httpx2.Response(204), None, id="no-body"),
         ],
     )
     def test_a_reply_that_names_a_review_is_held(self, response, link) -> None:

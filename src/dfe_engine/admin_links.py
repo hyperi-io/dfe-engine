@@ -28,7 +28,7 @@ from enum import StrEnum
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
-import httpx
+import httpx2
 from pydantic import AfterValidator, BaseModel, Field, ValidationError
 from scalo.http import AsyncHttpClient
 from scalo.logger import logger
@@ -225,13 +225,13 @@ class AdminLinks:
         if link.probe_url is None:
             return AdminLinkStatus.UNKNOWN
         try:
-            # httpx times each phase separately. This bounds the whole request.
+            # httpx2 times each phase separately. This bounds the whole request.
             async with asyncio.timeout(self._timeout):
                 await client.get(link.probe_url)
-        except httpx.HTTPStatusError as exc:
+        except httpx2.HTTPStatusError as exc:
             # A redirect to a login page, or a 401, is a UI that is serving.
             return AdminLinkStatus.UP if exc.response.status_code < 500 else AdminLinkStatus.DOWN
-        except (httpx.HTTPError, httpx.InvalidURL, TimeoutError) as exc:
+        except (httpx2.HTTPError, httpx2.InvalidURL, TimeoutError) as exc:
             logger.debug("admin UI probe failed", name=link.name, error=type(exc).__name__)
             return AdminLinkStatus.DOWN
         return AdminLinkStatus.UP

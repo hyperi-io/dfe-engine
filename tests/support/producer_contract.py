@@ -34,7 +34,7 @@ from functools import cache
 from pathlib import Path
 from typing import NoReturn
 
-import httpx
+import httpx2
 import pytest
 
 OWNER = "hyperi-io"
@@ -46,7 +46,7 @@ CHECKOUTS = Path(__file__).resolve().parents[2].parent
 
 _ATTEMPTS = 3
 _TIMEOUT_SECONDS = 10.0
-_TOKEN_TURNED_AWAY = frozenset({httpx.codes.UNAUTHORIZED, httpx.codes.NOT_FOUND})
+_TOKEN_TURNED_AWAY = frozenset({httpx2.codes.UNAUTHORIZED, httpx2.codes.NOT_FOUND})
 
 
 class ContractUnreadableError(Exception):
@@ -191,18 +191,18 @@ def _get(url: str, *, accept: str | None = None) -> bytes:
         if attempt:
             time.sleep(0.25 * 2**attempt * random.SystemRandom().uniform(0.5, 1.0))
         try:
-            response = httpx.get(url, headers=headers, timeout=_TIMEOUT_SECONDS)
-        except httpx.TransportError as exc:
+            response = httpx2.get(url, headers=headers, timeout=_TIMEOUT_SECONDS)
+        except httpx2.TransportError as exc:
             outcome, status = f"{type(exc).__name__}: {exc}", None
             continue
         status = response.status_code
-        if status == httpx.codes.OK:
+        if status == httpx2.codes.OK:
             return response.content
         outcome = f"HTTP {status}"
         # A CI app token expires an hour in, and a public file reads without it.
         if status in _TOKEN_TURNED_AWAY and headers.pop("Authorization", None):
             continue
-        if status < 500 and status != httpx.codes.TOO_MANY_REQUESTS:
+        if status < 500 and status != httpx2.codes.TOO_MANY_REQUESTS:
             break
     raise ContractUnreadableError(f"{url}: {outcome}", status)
 
@@ -219,7 +219,7 @@ def fetch_at(repo: str, ref: str, relative: str, base_url: str = RAW_BASE) -> by
     try:
         return _get(f"{base_url}/{OWNER}/{repo}/{ref}/{relative}")
     except ContractUnreadableError as exc:
-        limited = httpx.codes.TOO_MANY_REQUESTS
+        limited = httpx2.codes.TOO_MANY_REQUESTS
         is_down = exc.status is None or exc.status >= 500 or exc.status == limited
         if base_url != RAW_BASE or not is_down:
             raise
@@ -312,7 +312,7 @@ def _unreadable(
         f"{OWNER}/{producer.repo}@{producer.ref} {relative} could not be read ({exc}), "
         f"and there is no checkout at ${producer.dir_env} or {checkouts / producer.repo}."
     )
-    if exc.status == httpx.codes.NOT_FOUND:
+    if exc.status == httpx2.codes.NOT_FOUND:
         # GitHub answers 404, not 403, for a private repo the caller cannot read.
         reason += " A private repo needs GH_TOKEN or GITHUB_TOKEN with read access to it."
     if in_ci():

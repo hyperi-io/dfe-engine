@@ -23,7 +23,7 @@ import time
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
-import httpx
+import httpx2
 from scalo.logger import logger
 
 from dfe_engine.outbound_tls import OutboundTls
@@ -129,7 +129,7 @@ class HttpPostSink:
                 try:
                     await self._post(batch=batch)
                     break
-                except httpx.HTTPStatusError as exc:
+                except httpx2.HTTPStatusError as exc:
                     wait = self.refused_until - time.time()
                     if (exc.response.status_code != 401) or (wait <= 0):
                         raise

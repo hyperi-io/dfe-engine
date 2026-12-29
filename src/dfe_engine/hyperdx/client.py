@@ -49,7 +49,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-import httpx
+import httpx2
 from scalo.logger import logger
 from scalo.resilience import CircuitBreaker, CircuitBreakerConfig, CircuitState
 
@@ -73,14 +73,14 @@ def _is_unreachable(exc: BaseException) -> bool:
 
     A 4xx is the fork refusing this one request, so it says nothing about the next.
     """
-    if isinstance(exc, httpx.HTTPStatusError):
+    if isinstance(exc, httpx2.HTTPStatusError):
         return exc.response.status_code >= 500
-    return isinstance(exc, httpx.TransportError)
+    return isinstance(exc, httpx2.TransportError)
 
 
 def _refuses_connections(exc: BaseException) -> bool:
     """Whether nothing took the connection. One big write that fails says no more than that."""
-    return isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
+    return isinstance(exc, (httpx2.ConnectError, httpx2.ConnectTimeout))
 
 
 class HyperDXClient:
@@ -298,7 +298,7 @@ class HyperDXClient:
             logger.warning(
                 "HyperDX call failed (non-fatal)", op=op, **describe_http_error(exc), **log_fields
             )
-            if isinstance(exc, httpx.HTTPStatusError):
+            if isinstance(exc, httpx2.HTTPStatusError):
                 return {} if exc.response.status_code in nothing_held_on else None
             return None
         except BaseException:

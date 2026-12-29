@@ -99,7 +99,7 @@ class E2EConfig:
     # TLS verification for the HTTPS calls. Defaults to False: a deployment
     # typically fronts these with its OWN CA (cert-manager local issuer / internal
     # PKI), and the tests assert the data/control path, not the cert chain. Set
-    # DFE_E2E_VERIFY=1 (or a CA bundle path via httpx elsewhere) to enforce it.
+    # DFE_E2E_VERIFY=1 (or a CA bundle path via httpx2 elsewhere) to enforce it.
     verify: bool
 
 
@@ -253,7 +253,7 @@ INGEST_RETRY_WINDOW = 180.0
 
 
 def _json_body(payload: Any) -> bytes:
-    """Serialise exactly as httpx's own ``json=`` would.
+    """Serialise exactly as httpx2's own ``json=`` would.
 
     One record and a batch of them must reach the receiver in the same encoding,
     or the only difference the batch cases prove is the serialiser's.
@@ -273,7 +273,7 @@ def _post(cfg: E2EConfig, body: bytes, content_type: str) -> None:
     the behaviour under test. A 4xx the receiver answers with still fails on the
     spot: that is a rejection of the record, not of the moment.
     """
-    import httpx
+    import httpx2
 
     url = must(cfg.receiver_url)
     headers = {"Content-Type": content_type}
@@ -282,9 +282,9 @@ def _post(cfg: E2EConfig, body: bytes, content_type: str) -> None:
     deadline = time.monotonic() + INGEST_RETRY_WINDOW
     while True:
         try:
-            with httpx.Client(verify=cfg.verify, timeout=30.0) as client:
+            with httpx2.Client(verify=cfg.verify, timeout=30.0) as client:
                 response = client.post(url, content=body, headers=headers)
-        except httpx.TransportError as exc:
+        except httpx2.TransportError as exc:
             if time.monotonic() >= deadline:
                 raise AssertionError(
                     f"the receiver never answered within {INGEST_RETRY_WINDOW}s: {exc}"
