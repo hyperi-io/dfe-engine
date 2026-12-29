@@ -551,6 +551,31 @@ def test_a_compliance_record_goes_to_its_own_source(record: dict):
         ({"winlog": {"channel": "Security", "event_id": "4625"}}, "windows"),
         ({"message": "hyperi-tls: {}", "appname": "sshd"}, None),
         (FAILED | {"metadata": {"product": {"vendor_name": "Acme", "name": "scan"}}}, None),
+        # hyperi-agent with `routing_tags` off names no dataset, over HTTPS or syslog.
+        ({"source": AGENT_REPORT["source"], "event": FAILED}, None),
+        (_over_syslog({"event": FAILED}) | {"msgid": "agent"}, None),
+        # Over OTLP it sends a channel record's rendered message as the body, in both
+        # receiver modes.
+        (
+            {
+                "Body": "A TLS check failed.",
+                "LogAttributes": {
+                    "hyperi_dataset": "windows.other",
+                    "event.system.channel": "HyperI-Compliance",
+                },
+            },
+            "windows",
+        ),
+        (
+            {
+                "body": "A TLS check failed.",
+                "attributes": {
+                    "hyperi_dataset": "windows.other",
+                    "event.system.channel": "HyperI-Compliance",
+                },
+            },
+            "windows",
+        ),
     ],
 )
 def test_other_records_stay_out_of_the_compliance_source(record: dict, source: str | None):

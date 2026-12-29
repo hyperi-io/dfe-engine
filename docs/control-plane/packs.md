@@ -26,11 +26,11 @@ Each command calls one route, and a change is planned the same way whether it is
 
 ## The `xdr` pack
 
-`xdr` holds three sources, `windows`, `linux` and `macos`, for endpoint events. Each needs `dfe-transform-elastic` and has a dashboard of its hosts, rare programs, and services or launch items. The Windows and Linux ones show sign-ins and account changes too.
+`xdr` holds three sources for endpoint events, `windows`, `linux` and `macos`, and one for [TLS compliance](#tls-compliance). Each needs `dfe-transform-elastic`. Each endpoint source has a dashboard of its hosts, rare programs, and services or launch items. The Windows and Linux ones show sign-ins and account changes too.
 
-Its rules come from the [SigmaHQ repository](https://github.com/SigmaHQ/sigma) once a day, through the rule feed `sigmahq`. The rule group `xdr-core` runs SigmaHQ's Core package for the three systems: rules of status `stable` or `test` and level `high` or `critical`. The engine tries each rule on the last 7 days of events first and turns it on for an org when it matched at most 100 times on every one of them. A noisier rule waits for a person.
+Its endpoint rules come from the [SigmaHQ repository](https://github.com/SigmaHQ/sigma) once a day, through the rule feed `sigmahq`. The rule group `xdr-core` runs SigmaHQ's Core package for the three systems: rules of status `stable` or `test` and level `high` or `critical`. The engine tries each rule on the last 7 days of events first and turns it on for an org when it matched at most 100 times on every one of them. A noisier rule waits for a person.
 
-- The engine writes one hunt a source: `feeds_windows`, `feeds_linux` and `feeds_macos`. Each needs an alert destination of your own.
+- The engine writes one hunt an endpoint source: `feeds_windows`, `feeds_linux` and `feeds_macos`. Each needs an alert destination of your own.
 - To run more, such as medium rules, add a rule group on the same feed. An update of the pack keeps your group.
 - Without internet access, point the feed's `location` at a git mirror of the repository.
 - The rules are under SigmaHQ's own [Detection Rule License](https://github.com/SigmaHQ/Detection-Rule-License). Each stored rule keeps its author and link.
@@ -41,6 +41,22 @@ dfe packs install xdr --orgs <org>
 ```
 
 The plan and install warn of a deployed source that matches one of its datasets by name. A source that matches record content alone isn't reported.
+
+### TLS compliance
+
+The `compliance` source takes TLS check results, scan summaries and product records. Its dashboard shows the state of each host, and a host that sends endpoint events and no compliance record shows as `No report`. Its rules run from two hunts of the pack's own, which need an alert destination too.
+
+| Shipper | What it sends |
+| --- | --- |
+| hyperi-agent | Records of dataset `hyperi.compliance`, over HTTPS, syslog or OTLP |
+| edge-integration-linux | Syslog with app name `hyperi-tls` |
+| edge-integration-macos | Syslog with app name `hyperi-audit` and message ID `hyperi_report` |
+| A Windows host | Its `HyperI-Compliance` event channel, through Winlogbeat, Windows Event Forwarding, Fluent Bit, OpenTelemetry, NXLog or hyperi-agent |
+| Another HyperI reporter | The record itself as the whole event, over HTTPS |
+
+- Leave hyperi-agent's `agent.routing_tags` at `true`: with it off, a record names no dataset and doesn't reach the source.
+- Where hyperi-agent reads the Windows channel, set its `sink.type` to `http` or `syslog`: over `otlp`, an event with a rendered message goes to `windows`.
+- A Linux record's host is only as good as mutual TLS on the syslog listener makes it: without client certificates, anyone who reaches the listener can name any host.
 
 ## What a change writes
 
