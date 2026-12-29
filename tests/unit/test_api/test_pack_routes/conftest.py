@@ -62,9 +62,15 @@ def api_settings(api_settings, tmp_path):
         converge_interval_seconds=3600,
     )
     shipped = Path(dfe_schemas.__file__).parent / "data"
-    for schema in ("meta/syslog.yaml", "common-header/timeseries.yaml"):
+    pinned = ("meta/syslog.yaml", "common-header/timeseries.yaml", "meta/elastic/ecs.yaml")
+    endpoints = [
+        str(path.relative_to(shipped))
+        for part in ("derived", "additional")
+        for path in (shipped / part / "endpoint").rglob("*.yaml")
+    ]
+    for schema in (*pinned, *endpoints):
         target = Path(api_settings.schemas.schemas_dir) / schema
-        target.parent.mkdir(exist_ok=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(shipped / schema, target)
     return api_settings
 
