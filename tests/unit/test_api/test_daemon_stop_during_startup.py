@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 
 import pytest
+from uvicorn.config import STARTUP_FAILURE
 
 # The first refused connect, logged from inside the startup ClickHouse wait.
 _IN_THE_WAIT = "ClickHouse unavailable - backing off to retry"
@@ -34,6 +35,22 @@ _SHIM = "from dfe_engine.keda_shim.cli import main; main()"
 _EXIT_HOOK = "import atexit; atexit.register(print, 'exit hooks ran'); "
 # The engine's own app serves nothing until ClickHouse answers.
 _BARE_APP = "import dfe_engine.api as a, fastapi; a.create_app = lambda **_: fastapi.FastAPI(); "
+_FAILING_APP = """
+import contextlib, fastapi
+
+@contextlib.asynccontextmanager
+async def refuse(_app):
+    raise RuntimeError("this start-up is refused")
+    yield
+
+def failing(*_, **__):
+    return fastapi.FastAPI(lifespan=refuse)
+
+"""
+_FAILING_DAEMON = _FAILING_APP + "import dfe_engine.api as a; a.create_app = failing\n" + _DAEMON
+_FAILING_SHIM = (
+    _FAILING_APP + "import dfe_engine.keda_shim.cli as c; c.served_app = failing\n" + _SHIM
+)
 
 
 def _unused_port() -> int:
@@ -65,6 +82,8 @@ def _daemon_env(tmp_path: Path) -> dict[str, str]:
             "DFE_ENGINE_KEDA_SHIM_HOST": "127.0.0.1",
             "DFE_ENGINE_KEDA_SHIM_PORT": str(_unused_port()),
             "METRICS_ADDR": "127.0.0.1:0",
+            # So no error message is wrapped.
+            "COLUMNS": "1000",
         }
     )
     return env
@@ -113,6 +132,23 @@ def _stopped(
     return status, _read(log)
 
 
+def _run_to_the_end(tmp_path: Path, code: str, *argv: str, **env: str) -> tuple[int, str]:
+    """Run ``code`` until it exits by itself, and return its status and everything it said."""
+    done = subprocess.run(
+        [sys.executable, "-c", code, *argv],
+        cwd=tmp_path,
+        env=_daemon_env(tmp_path) | env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=_REACH_SECONDS,
+        check=False,
+    )
+    return done.returncode, done.stdout
+
+
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
 def test_a_stop_during_the_clickhouse_wait_ends_the_daemon_at_once(tmp_path, sig):
     status, said = _stopped(tmp_path, _DAEMON, "run", ready=_IN_THE_WAIT, sig=sig)
@@ -137,27 +173,66 @@ def test_sigterm_ends_a_running_server_through_its_exit_hooks(tmp_path, code, ar
 
 
 @pytest.mark.parametrize(
-    ("secret", "status", "says"),
-    [
-        ("hunter2-7f3a", 1, "api.jwt_secret must be at least 32 bytes"),
-        ("hunter2-7f3a" * 3, 0, "configuration is valid"),
-    ],
-    ids=["refused", "accepted"],
+    ("code", "argv"),
+    [(_FAILING_DAEMON, ["run"]), (_FAILING_SHIM, [])],
+    ids=["api", "keda-shim"],
 )
-def test_config_check_gives_the_verdict_run_would(tmp_path, secret, status, says):
-    done = subprocess.run(
-        [sys.executable, "-c", _DAEMON, "config-check"],
-        cwd=tmp_path,
-        env=_daemon_env(tmp_path) | {"DFE_ENGINE_API_JWT_SECRET": secret},
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=_REACH_SECONDS,
-        check=False,
+def test_a_failed_start_up_gives_a_failing_status(tmp_path, code, argv):
+    status, said = _run_to_the_end(tmp_path, code, *argv)
+
+    assert "this start-up is refused" in said, said[-4000:]
+    assert status == STARTUP_FAILURE, said[-4000:]
+
+
+_SECRET = "hunter2-7f3a"
+
+
+@pytest.mark.parametrize(
+    ("env", "says"),
+    [
+        ({"DFE_ENGINE_API_JWT_SECRET": _SECRET}, "api.jwt_secret must be at least 32 bytes"),
+        ({"DFE_ENGINE_API_FORWARDED_ALLOW_IPS": "10.0.0.0/99"}, "'10.0.0.0/99' is not an IP"),
+        ({"DFE_ENGINE_FIELDMAPS_DEFAULT_STANDARD": "nosuch"}, "'nosuch' has no field map"),
+        ({"DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD": _SECRET * 7}, "a longer one can never be issued"),
+        (
+            {
+                "DFE_ENGINE_ENV": "production",
+                "DFE_ENGINE_AUTH_ENABLED": "true",
+                "DFE_ENGINE_API_JWT_SECRET": _SECRET * 3,
+            },
+            "DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD is unset or 'changeme'",
+        ),
+        (
+            {"DFE_ENGINE_API_TLS_CERT_FILE": "no.crt", "DFE_ENGINE_API_TLS_KEY_FILE": "no.key"},
+            "api.tls can't load its files (no.crt, no.key)",
+        ),
+    ],
+    ids=["jwt-secret", "proxies", "standard", "long-password", "no-password", "tls-files"],
+)
+def test_config_check_and_run_refuse_a_setting_in_the_same_words(tmp_path, env, says):
+    checked, verdict = _run_to_the_end(tmp_path, _DAEMON, "config-check", **env)
+    ran, refusal = _run_to_the_end(tmp_path, _DAEMON, "run", **env)
+
+    assert (checked, ran) == (1, 1), verdict[-2000:] + refusal[-2000:]
+    reason = verdict.split("configuration invalid: ", 1)[1].strip()
+    assert says in reason
+    assert reason in refusal
+    assert _SECRET not in verdict + refusal
+
+
+def test_config_check_passes_settings_run_starts_on(tmp_path):
+    status, said = _run_to_the_end(
+        tmp_path, _DAEMON, "config-check", DFE_ENGINE_API_JWT_SECRET=_SECRET * 3
     )
 
-    said = done.stdout + done.stderr
-    assert done.returncode == status, said[-4000:]
-    assert says in said
-    assert "hunter2" not in said
+    assert status == 0, said[-4000:]
+    assert "configuration is valid" in said
+    assert _SECRET not in said
+
+
+def test_config_check_names_the_checks_left_to_run(tmp_path):
+    status, said = _run_to_the_end(tmp_path, _DAEMON, "config-check", "--help")
+
+    assert status == 0, said[-4000:]
+    assert "the deploy repo says whether the local admin still needs a password" in said
+    assert "hunts.lookup_databases" in said
