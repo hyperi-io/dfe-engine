@@ -31,6 +31,12 @@ from dfe_engine.appmgmt import appconfig, instances, routing
 from dfe_engine.cli.auto.local import local_app
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitops.repo import GitopsRepo
+from dfe_engine.orgs.ingest_credentials import (
+    IngestCredential,
+    RelayScope,
+    RelayWrites,
+)
+from dfe_engine.orgs.registry import OrgRegistry
 from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.settings import get_settings, reset_settings
 from dfe_engine.source.registry import SourceRegistry, read_tenancy_from
@@ -468,6 +474,35 @@ def test_rm_deletes_resource(repo: Path):
     assert _head_message(repo).startswith("[BREAK-GLASS] ")
 
 
+def test_rm_of_a_source_a_site_writes_says_why(repo: Path, compose: Path):
+    orgs = OrgRegistry(compose / "orgs")
+    orgs.create("acme")
+    writes = [RelayWrites(org="acme", sources=["dns"])]
+    orgs.ingest_credentials.put(
+        IngestCredential(
+            name="north",
+            org="acme",
+            listeners=["http"],
+            relay=RelayScope(writes=writes),
+        )
+    )
+    sources = repo / "config" / "sources"
+    sources.mkdir(parents=True)
+    stored = sources / "dns.yaml"
+    stored.write_text("source: dns\nmatch:\n  field: _source\n  value: dns\n")
+    porcelain.add(str(repo), paths=[str(stored)])
+    porcelain.commit(
+        str(repo), message=b"seed: dns", author=b"s <s@example.com>", committer=b"s <s@example.com>"
+    )
+
+    result = _run(repo, ["rm", "sources", "dns", "--reason", "gone", "--yes", "--no-push"])
+
+    assert result.exit_code != 0
+    assert "A site writes to source 'dns'" in result.output
+    assert isinstance(result.exception, SystemExit)
+    assert stored.exists()
+
+
 def test_restore_rolls_back_version(repo: Path):
     result = _run(
         repo,
@@ -637,6 +672,30 @@ def compose(monkeypatch, tmp_path_factory) -> Iterator[Path]:
     yield out / "config"
     appconfig.judge_writes_by(None)
     read_tenancy_from(None)
+
+
+@pytest.mark.parametrize(("orgs", "refused"), [("absent", False), ("damaged", True)])
+def test_set_counts_orgs_it_cannot_read_as_holding_a_relay(
+    repo: Path, compose: Path, orgs: str, refused: bool
+):
+    if orgs == "damaged":
+        (compose / "orgs").mkdir(parents=True)
+        (compose / "orgs" / "acme.yaml").write_text("name: [\n", encoding="utf-8")
+    name = instances.instance_of("dfe-loader", "main").overlay_name
+    (repo / "values" / f"{name}.yaml").write_text("replicaCount: 1\n", encoding="utf-8")
+    porcelain.add(str(repo), paths=[str(repo / "values" / f"{name}.yaml")])
+    porcelain.commit(str(repo), message=b"seed: loader", author=b"seed <seed@example.com>")
+
+    def put(path: str, value: str):
+        args = ["set", "helmvars", name, path, value, "--reason", "r", "--yes", "--no-push"]
+        return _run(repo, args)
+
+    healthy = put("replicaCount", "3")
+    faulty = put("config.routing.dlq.enabled", "false")
+
+    assert healthy.exit_code == 0, healthy.output
+    assert (faulty.exit_code != 0) is refused, faulty.output
+    assert ("routing.dlq.enabled" in f"{faulty.output}{faulty.exception}") is refused
 
 
 @pytest.mark.parametrize(

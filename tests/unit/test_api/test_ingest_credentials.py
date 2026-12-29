@@ -13,11 +13,13 @@ secret of every listener it is scoped to. A listener stays closed after its last
 credential goes, until an operator opens it.
 """
 
+import asyncio
 import errno
 import functools
 import json
 import math
 import os
+import re
 import tempfile
 import threading
 import time
@@ -32,14 +34,15 @@ from scalo.logger import logger
 from scalo.metrics import create_metrics
 from scalo.secrets import SecretsError
 
-from dfe_engine.api.deps import _registries
+from dfe_engine.api.deps import _registries, get_source_registry
+from dfe_engine.api.v1 import governance as governance_api
 from dfe_engine.api.v1 import ingest as ingest_api
 from dfe_engine.api.v1 import ingest_credentials as credentials_api
 from dfe_engine.api.v1 import orgs as orgs_api
 from dfe_engine.api.v1 import sources as sources_api
-from dfe_engine.appmgmt import appconfig, catalogue
+from dfe_engine.appmgmt import appconfig, catalogue, derived, instances
 from dfe_engine.gitcrud import ConcurrencyConflictError, GitCrud, default_registry
-from dfe_engine.gitcrud.engine import get_path
+from dfe_engine.gitcrud.engine import get_path, set_path
 from dfe_engine.gitops.repo import (
     GitopsRefusedError,
     GitopsRemoteError,
@@ -51,13 +54,17 @@ from dfe_engine.kafka.topics import TopicEnsureResult
 from dfe_engine.kube_health import KubeMetrics, kube_health
 from dfe_engine.orgs import ingest_tokens
 from dfe_engine.orgs import token_listeners as listener_store
+from dfe_engine.orgs.credential_lock import CredentialLock, CredentialLockError
 from dfe_engine.orgs.home import PLAIN_FILE
 from dfe_engine.orgs.ingest_credentials import (
     BEARER_LISTENERS,
     LISTENER_SECTIONS,
     SYNTHETIC_DATA_CREDENTIAL,
     IngestCredential,
+    IngestCredentialRegistry,
     IngestListener,
+    RelayScope,
+    RelayWrites,
 )
 from dfe_engine.orgs.ingest_tokens import (
     BEARER_SECRET_PREFIX,
@@ -69,10 +76,15 @@ from dfe_engine.orgs.ingest_tokens import (
     sync_bearer_tokens,
 )
 from dfe_engine.orgs.registry import OrgRegistry
+from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.orgs.token_listeners import PLAIN_FILE as LISTENERS_FILE
 from dfe_engine.orgs.token_listeners import TokenListenerStore, UnreadableListenersError
 from dfe_engine.secrets import SecretNameHeldError
-from dfe_engine.settings import IngestSettings, WecSettings
+from dfe_engine.settings import IngestSettings, WecSettings, _get_env_overrides
+from dfe_engine.source import registry as source_registry
+from dfe_engine.source.core_sources import seed_core_sources
+from dfe_engine.source.registry import SourceRegistry
+from dfe_engine.source.site_writes import SourceBoundError
 from dfe_engine.yaml_utils import yaml_load_string
 from tests.support.accounts import session_token
 from tests.support.deploy_remote import seeded_remote
@@ -86,10 +98,13 @@ from tests.support.local_kube_api import (
 from tests.support.org_groups import seed_org_group
 from tests.support.present import present
 from tests.support.reauth import create_app_without_reauth
+from tests.support.receiver_contract import mount_receiver
+from tests.unit.test_api.test_app_contracts import _deploy_vrl
 
 BASE = "/api/v1/orgs/acme/ingest-credentials"
 CREATE = {"If-None-Match": "*"}
 RECEIVER_OVERLAY = "dfe-receiver-main-values"
+RECEIVER_APP = "/api/v1/apps/dfe-receiver/main"
 
 
 @pytest.fixture
@@ -374,6 +389,14 @@ def acme_admin(client, app, admin_headers, api_settings, orgs) -> dict[str, str]
     return {"Authorization": f"Bearer {token}"}
 
 
+def _reads_acme_alone(app, api_settings) -> TestClient:
+    """A caller who writes ingest credentials everywhere, and reads acme's alone."""
+    define_role(app, "acme_reader", ["org:read"], scoped=True)
+    define_role(app, "ingest_writer", ["org:ingest_credentials:write"], scoped=False)
+    roles = ["acme_reader", "ingest_writer"]
+    return caller_in_group(app, api_settings, "tenant", roles=roles, org_ids=["acme"])
+
+
 class TestBindingAnotherOrg:
     """Binding an org through the body takes ``org:write`` there, as the path org does."""
 
@@ -413,6 +436,46 @@ class TestBindingAnotherOrg:
 
         assert resp.status_code == 201, resp.text
         assert resp.json()["orgs"] == ["acme", "beta"]
+
+
+class TestWritingAStoredBinding:
+    """A stored credential is written only by a caller who may write every org it covers."""
+
+    @pytest.mark.parametrize("query", ["", "?dry_run=true"], ids=["real", "dry-run"])
+    def test_an_org_admin_needs_every_org_it_covers(
+        self, client, app, admin_headers, acme_admin, query
+    ):
+        made = _create(client, admin_headers, orgs=["acme", "beta"])
+        etag = made.headers["ETag"]
+        url = f"{BASE}/agents"
+        matched = {**acme_admin, "If-Match": etag}
+        token = _stored_tokens(app, "agents")
+
+        rotated = client.post(f"{url}/rotate{query}", headers=matched)
+        deleted = _delete(client, acme_admin, "agents", etag, query)
+        narrowed = client.put(f"{url}{query}", json={}, headers=matched)
+        absent = client.put(f"{BASE}/other{query}", json={}, headers=matched)
+
+        assert (rotated.status_code, deleted.status_code) == (404, 404), rotated.text
+        assert narrowed.status_code == absent.status_code == 412, narrowed.text
+        assert client.get(url, headers=admin_headers).headers["ETag"] == etag
+        assert _stored_tokens(app, "agents") == token
+
+    @pytest.mark.parametrize(
+        "naming",
+        [
+            lambda org: {"orgs": ["acme", org]},
+            lambda org: {"default_org": org},
+        ],
+        ids=["orgs", "default-org"],
+    )
+    def test_an_org_not_held_answers_as_one_that_is_not_there(self, client, acme_admin, naming):
+        registered = _create(client, acme_admin, **naming("beta"))
+        unknown = _create(client, acme_admin, **naming("nope"))
+
+        assert registered.status_code == unknown.status_code == 403, unknown.text
+        assert registered.json()["code"] == unknown.json()["code"]
+        assert unknown.json()["detail"] == registered.json()["detail"].replace("beta", "nope")
 
 
 # Columns: the caller's role, the request, then whether authorization lets it through.
@@ -544,6 +607,7 @@ def _wire(app, tmp_path, remote: tuple[Path, str] | None = None) -> GitCrud:
     """A real deploy repo carrying a deployed receiver, pushing to *remote* when given."""
     app.state.settings.env = "dev"
     app.state.settings.deployment.target = "kubernetes"
+    app.state.settings.ingest.relay_ready = True
     url, branch = remote or ("", "main")
     repo = GitopsRepo(
         local_path=str(tmp_path / "deploy"),
@@ -894,14 +958,14 @@ def _lands_during_the_list_write(monkeypatch, app, write: Callable[[], None]) ->
     monkeypatch.setattr(store, "require", waiting)
 
 
-def _hunt(client, headers) -> None:
+def _hunt(client, headers, org="acme") -> None:
     body = {
         "name": "h1",
         "cron": "*/5 * * * *",
         "rules": ["certutil"],
         "global_source_table_name": "dfe.main",
         "global_target_table_name": "dfe.detection",
-        "customers": ["acme"],
+        "customers": [org],
     }
     resp = client.post("/api/v1/hunts", json=body, headers=headers)
     assert resp.status_code == 201, resp.text
@@ -1055,14 +1119,7 @@ class TestAListenerStaysClosed:
     def test_a_record_the_disk_refuses_closes_nothing(
         self, client, app, admin_headers, orgs, monkeypatch
     ):
-        real = tempfile.mkstemp
-
-        def full(*args, **kwargs):
-            if Path(kwargs.get("dir", "")).name == "ingest-credentials":
-                raise OSError(28, "No space left on device")
-            return real(*args, **kwargs)
-
-        monkeypatch.setattr(tempfile, "mkstemp", full)
+        _disk_is_full(monkeypatch)
 
         resp = _create(client, admin_headers, listeners=["http"])
 
@@ -1520,10 +1577,7 @@ class TestAListenerStaysClosed:
             headers={**admin_headers, **CREATE},
         )
         assert theirs.status_code == 201, theirs.text
-        define_role(app, "acme_ingest", ["org:read", "org:ingest_credentials:write"], scoped=True)
-        tenant = caller_in_group(
-            app, api_settings, "tenant", roles=["acme_ingest"], org_ids=["acme"]
-        )
+        tenant = _reads_acme_alone(app, api_settings)
         url = f"{LISTENERS}/http"
 
         listed = tenant.get(LISTENERS)
@@ -1536,7 +1590,7 @@ class TestAListenerStaysClosed:
             assert answer["credential_count"] == 2
             assert [held["name"] for held in answer["credentials"]] == ["agents"]
         assert refused.status_code == 409, refused.text
-        assert "'agents' of org 'acme', 1 of orgs you can't read" in refused.text
+        assert "'agents' of org 'acme', 1 you can't read" in refused.text
         for resp in (listed, previewed, refused, written):
             assert "beta" not in resp.text
 
@@ -2004,13 +2058,83 @@ class TestYourOrg:
 
 
 class TestOrgDelete:
-    def test_an_org_another_org_s_credential_binds_is_kept(self, client, admin_headers, orgs):
-        _create(client, admin_headers, orgs=["acme", "beta"])
+    @pytest.mark.parametrize("kind", ["plain", "site"])
+    @pytest.mark.parametrize("caller", ["operator", "held to beta"])
+    def test_an_org_another_org_s_credential_names_is_kept(
+        self, client, app, admin_headers, api_settings, sources, caller, kind
+    ):
+        if kind == "plain":
+            made = _create(client, admin_headers, "north", orgs=["acme", "beta"])
+        else:
+            made = _site(client, admin_headers, writes=_writes(beta=["dns"]))
+        assert made.status_code == 201, made.text
+        if caller == "operator":
+            resp = client.delete("/api/v1/orgs/beta", headers=admin_headers)
+        else:
+            define_role(app, "org_reader", ["org:read"], scoped=True)
+            define_role(app, "org_remover", ["org:delete"], scoped=False)
+            roles = ["org_reader", "org_remover"]
+            held = caller_in_group(app, api_settings, "remover", roles=roles, org_ids=["beta"])
+            resp = held.delete("/api/v1/orgs/beta")
 
-        resp = client.delete("/api/v1/orgs/beta", headers=admin_headers)
+        assert (resp.status_code, resp.json()["code"]) == (409, "org_bound"), resp.text
+        for named in ("north", "acme"):
+            assert (named in resp.text) == (caller == "operator"), resp.text
+        assert app.state.org_registry.get("beta") is not None
 
-        assert resp.status_code == 409
-        assert resp.json()["code"] == "org_bound"
+    @pytest.mark.parametrize("after", [1, 2], ids=["closing-listeners", "past-every-check"])
+    @pytest.mark.parametrize("kind", ["writes-it", "owned-by-it", "forwards-to-it"])
+    def test_no_credential_can_depend_on_an_org_being_deleted(
+        self, client, app, admin_headers, sources, replica_b, monkeypatch, after, kind
+    ):
+        gamma = _site(client, admin_headers, "far", "gamma", writes=_writes(gamma=["dns"]))
+        assert gamma.status_code == 201, gamma.text
+        registry = app.state.org_registry
+        real = registry.hold_listeners
+        calls: list[str] = []
+        raced = []
+
+        def write():
+            if kind == "writes-it":
+                return _site(replica_b, admin_headers, writes=_writes(gamma=["dns"]))
+            if kind == "owned-by-it":
+                url = SITES.format(org="gamma", name="north")
+                body = {"listeners": ["grpc"]}
+                return replica_b.put(url, json=body, headers={**admin_headers, **CREATE})
+            return _site(replica_b, admin_headers, forwards=["far"])
+
+        def then_written(name, **kwargs):
+            held = real(name, **kwargs)
+            calls.append(name)
+            if len(calls) == after:
+                raced.append(write())
+            return held
+
+        monkeypatch.setattr(registry, "hold_listeners", then_written)
+        resp = client.delete("/api/v1/orgs/gamma", headers=admin_headers)
+
+        assert resp.status_code == 204, resp.text
+        [refused] = raced
+        assert (refused.status_code, refused.json()["code"]) == (409, "conflict"), refused.text
+        assert "is being deleted" in refused.json()["detail"]
+        assert _record(app, "north") is None
+        assert not registry.being_deleted("gamma")
+
+    @pytest.mark.parametrize(
+        "write", [_delete_org, _disable_with_new_ids], ids=["org-deleted", "org-disabled"]
+    )
+    def test_a_hunt_write_that_fails_leaves_every_token_on_the_receiver(
+        self, client, app, admin_headers, orgs, monkeypatch, write
+    ):
+        token = _create(client, admin_headers, listeners=["http"])
+        assert token.status_code == 201, token.text
+        refused = _raising(SecretsError("the hunt store refused the write"))
+        monkeypatch.setattr(orgs_api, "store_hunt_tenant_ids", refused)
+
+        resp = write(client, admin_headers)
+
+        assert resp.status_code == 503, resp.text
+        assert token.json()["token"] in _bearer(app, "http")
 
     def test_an_org_takes_its_own_credentials_and_their_tokens_with_it(
         self, client, app, admin_headers, orgs
@@ -2774,6 +2898,18 @@ class TestAPutBackThatLands:
         assert _stored_tokens(app, "agents") == []
 
 
+def _disk_is_full(monkeypatch) -> None:
+    """Refuse the file a credential's record is written out to before it takes its place."""
+    real = tempfile.mkstemp
+
+    def full(*args, **kwargs):
+        if Path(kwargs.get("dir", "")).name == "ingest-credentials":
+            raise OSError(28, "No space left on device")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "mkstemp", full)
+
+
 def _records_will_not_change(monkeypatch) -> None:
     """Fail every write and removal of an org's or credential's record, as a read-only disk would."""
     replace, unlink = os.replace, Path.unlink
@@ -3189,8 +3325,88 @@ class TestAWriteUnderAFailingBackend:
         assert first > 2
 
 
+def _lands_before_the_put_back(
+    monkeypatch, app, write: Callable[[IngestCredentialRegistry], None]
+) -> None:
+    """Make *write* land just before a create's record is removed, as another replica's would."""
+    credentials = app.state.org_registry.ingest_credentials
+    real = credentials.delete
+
+    def delete(*args, **kwargs):
+        monkeypatch.setattr(credentials, "delete", real)
+        write(credentials)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(credentials, "delete", delete)
+
+
+def _forward_to_north(credentials: IngestCredentialRegistry) -> None:
+    credentials.put(
+        IngestCredential(
+            name="south",
+            org="acme",
+            listeners=["http"],
+            relay=RelayScope(forwards=["north"]),
+        )
+    )
+
+
+def _rewrite_north(credentials: IngestCredentialRegistry) -> None:
+    held = credentials.get("north")
+    assert held is not None
+    scope = RelayScope(writes=[RelayWrites(org="acme", sources=["proxy"])])
+    credentials.put(held.model_copy(update={"relay": scope}))
+
+
+def _lock_out(credentials: IngestCredentialRegistry) -> None:
+    raise CredentialLockError("another engine is writing")
+
+
 class TestAPutBackThatFails:
-    """A create the bearer secrets refuse, whose record cannot be put back, keeps its token."""
+    """A create the bearer secrets refuse, whose record is not put back."""
+
+    @pytest.mark.parametrize(
+        ("beside", "why"),
+        [
+            (_forward_to_north, "another site forwards to it"),
+            (_rewrite_north, "another write changed it"),
+        ],
+        ids=["forwarded-to", "changed"],
+    )
+    def test_a_site_another_write_uses_stays_and_is_reported(
+        self, client, app, admin_headers, sources, monkeypatch, beside, why
+    ):
+        _bearer_secrets_refuse(monkeypatch, app)
+        _lands_before_the_put_back(monkeypatch, app, beside)
+
+        with _logged() as lines:
+            resp = _site(client, admin_headers, writes=_writes(acme=["dns"]))
+
+        assert resp.status_code == 503, resp.text
+        detail = resp.json()["detail"]
+        assert f"'north' stays, because {why}" in detail
+        assert "No credential was created" not in detail
+        assert "south" not in detail
+        assert _record(app, "north") is not None
+        assert [line for line in lines if "not put back" in line]
+
+    def test_a_put_back_run_later_ends_where_a_site_now_forwards_to_it(
+        self, client, app, admin_headers, sources, monkeypatch
+    ):
+        registry = app.state.org_registry
+        monkeypatch.setattr(registry, "on_left", None)
+        _bearer_secrets_refuse(monkeypatch, app)
+        _lands_before_the_put_back(monkeypatch, app, _lock_out)
+        resp = _site(client, admin_headers, writes=_writes(acme=["dns"]))
+        assert resp.status_code == 503, resp.text
+        _forward_to_north(registry.ingest_credentials)
+
+        with _logged() as lines:
+            registry.finish_left()
+
+        assert not registry.has_left
+        assert _record(app, "north") is not None
+        assert [line for line in lines if "not put back" in line]
 
     def test_a_create_keeps_the_token_its_record_names(
         self, client, app, admin_headers, orgs, monkeypatch
@@ -3205,6 +3421,24 @@ class TestAPutBackThatFails:
         assert named is not None
         assert _secret(app, credential_secret_path(named)) is not None
         assert len(_stored_tokens(app, "agents")) == 1
+
+    def test_a_create_keeps_the_token_a_rotate_beside_it_left_working(
+        self, client, app, admin_headers, sources, replica_b, monkeypatch
+    ):
+        _bearer_secrets_refuse(monkeypatch, app)
+        kept = []
+        _lands_before_the_put_back(
+            monkeypatch, app, lambda _: kept.append(_keep(replica_b, admin_headers).status_code)
+        )
+
+        resp = _site(client, admin_headers, writes=_writes(acme=["dns"]))
+
+        assert (resp.status_code, kept) == (503, [200]), resp.text
+        both = ingest_tokens.live_mints(present(_record(app, "north")))
+        assert [_secret(app, credential_secret_path(each)) is None for each in both] == [
+            False,
+            False,
+        ]
 
     def test_a_record_that_cannot_be_read_keeps_the_token_and_logs_its_path(
         self, client, app, admin_headers, orgs, monkeypatch
@@ -3442,3 +3676,1623 @@ class TestACredentialForWindowsHosts:
         )
         assert edited.status_code == 503
         assert app.state.org_registry.ingest_credentials.get("hosts").wec.denied == []
+
+
+SITES = "/api/v1/orgs/{org}/ingest-credentials/{name}"
+
+
+def _writes(**orgs: list[str]) -> list[dict]:
+    """A ``writes`` list, from each org and its sources."""
+    return [{"org": org, "sources": sources} for org, sources in orgs.items()]
+
+
+def _site(client, headers, name="north", org="acme", etag=None, query="", **body):
+    """Create the site *name* with this ``relay`` and body, or change it where *etag* is given."""
+    relay = {key: body.pop(key) for key in ("writes", "forwards") if key in body}
+    return client.put(
+        SITES.format(org=org, name=name) + query,
+        json={"relay": relay, **body},
+        headers={**headers, **(CREATE if etag is None else {"If-Match": etag})},
+    )
+
+
+def _fetched(sample_source: dict, name: str, **fetcher: str) -> dict:
+    """The body of an okta source named *name*, with a schema where it has its own topic."""
+    body = {**sample_source, "source": name, "fetcher": {"source_type": "okta", **fetcher}}
+    del body["match"]
+    if fetcher["topic"] == "own":
+        body["schema_config"] = {
+            "meta_schema": "meta/aws_cloudtrail",
+            "meta_schema_version": "1.0.0",
+        }
+    return body
+
+
+@pytest.fixture
+def receiver(monkeypatch, tmp_path) -> Callable[..., None]:
+    """Mount dfe-receiver's config contract, with its ``relay`` key as the call says."""
+    return functools.partial(mount_receiver, monkeypatch, tmp_path / "contract")
+
+
+@pytest.fixture
+def okta_body(sample_source) -> dict:
+    """The body acme-okta is made from."""
+    return _fetched(sample_source, "acme-okta", topic="own", org="acme")
+
+
+@pytest.fixture
+def sources(
+    client, app, admin_headers, api_settings, monkeypatch, orgs, sample_source, receiver
+) -> None:
+    """Two sources every org shares, fetchers of acme's, of beta's and of no org's, and org gamma.
+
+    The mounted dfe-receiver contract reads ``relay``, whatever the host has mounted.
+    """
+    receiver("read")
+    assert client.post("/api/v1/orgs", json={"name": "gamma"}, headers=admin_headers).is_success
+    monkeypatch.setattr("dfe_engine.settings.get_settings", lambda: api_settings)
+    api_settings.transport.bus_present = True
+    api_settings.transport.default = "bus"
+    bodies = [
+        {**sample_source, "source": name, "match": {**sample_source["match"], "value": name}}
+        for name in ("dns", "proxy")
+    ]
+    for name, fetcher in {
+        "acme-okta": {"topic": "own", "org": "acme"},
+        "acme-main": {"topic": "main", "org": "acme"},
+        "beta-okta": {"topic": "own", "org": "beta"},
+        "home-okta": {"topic": "own"},
+    }.items():
+        bodies.append(_fetched(sample_source, name, **fetcher))
+    for body in bodies:
+        resp = client.post("/api/v1/sources", json=body, headers=admin_headers)
+        assert resp.status_code == 201, resp.text
+
+
+def _held_listeners(monkeypatch, app) -> set[str]:
+    """Every listener a write from here on closes before it stops listing it."""
+    store = app.state.org_registry.token_listeners
+    real = store.hold
+    held: set[str] = set()
+
+    def hold(listeners):
+        held.update(listeners)
+        return real(listeners)
+
+    monkeypatch.setattr(store, "hold", hold)
+    return held
+
+
+class TestARelayCredential:
+    """A remote site's credential, which an operator alone sees and writes."""
+
+    def test_disabling_the_one_org_a_site_writes_closes_its_listeners(
+        self, client, app, admin_headers, sources, monkeypatch
+    ):
+        made = _site(client, admin_headers, writes=_writes(beta=["dns"]))
+        assert made.status_code == 201, made.text
+        held = _held_listeners(monkeypatch, app)
+
+        off = {"enabled": False}
+        resp = client.put("/api/v1/orgs/beta", json=off, headers=admin_headers)
+
+        assert resp.status_code == 200, resp.text
+        assert held == {"http"}
+        assert made.json()["token"] not in _bearer(app, "http")
+
+    def test_an_edit_leaving_a_site_nothing_to_write_takes_its_token_off_first(
+        self, client, app, admin_headers, sources, monkeypatch
+    ):
+        made = _site(client, admin_headers, writes=_writes(acme=["dns"]))
+        assert made.status_code == 201, made.text
+        off = {"enabled": False}
+        assert client.put("/api/v1/orgs/beta", json=off, headers=admin_headers).is_success
+        held = _held_listeners(monkeypatch, app)
+        _bearer_secrets_refuse(monkeypatch, app)
+
+        etag = made.headers["ETag"]
+        resp = _site(client, admin_headers, etag=etag, writes=_writes(beta=["dns"]))
+
+        assert resp.status_code == 503, resp.text
+        assert held == {"http"}
+        stored = _record(app, "north")
+        assert [entry.org for entry in present(present(stored).relay).writes] == ["acme"]
+
+    def test_a_site_is_checked_off_the_event_loop(
+        self, client, admin_headers, sources, monkeypatch
+    ):
+        real = Tenancy.read
+        on_loop: list[bool] = []
+
+        def read(registry):
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                on_loop.append(False)
+            else:
+                on_loop.append(True)
+            return real(registry)
+
+        monkeypatch.setattr(Tenancy, "read", read)
+        resp = _site(client, admin_headers, query="?dry_run=true", writes=_writes(acme=["dns"]))
+
+        assert resp.status_code == 200, resp.text
+        assert on_loop == [False]
+
+    def test_an_operator_makes_reads_changes_and_deletes_one(
+        self, client, app, admin_headers, sources, tmp_path
+    ):
+        gc = _wire(app, tmp_path)
+
+        def bound() -> dict:
+            return gc.get("helmvars", RECEIVER_OVERLAY)["config"]["ingest_bindings"]["credentials"]
+
+        relay = {"writes": _writes(acme=["dns", "acme-okta"], beta=["dns"]), "forwards": []}
+
+        made = _site(client, admin_headers, writes=relay["writes"])
+        assert made.status_code == 201, made.text
+        assert made.json()["relay"] == relay
+        assert (made.json()["orgs"], made.json()["default_org"]) == ([], "")
+        assert made.json()["listeners"] == ["http"]
+        assert _bearer(app, "http") == f"north:{made.json()['token']}\n"
+        assert bound() == {
+            "north": {
+                "relay": {
+                    "writes": [
+                        {"org": "acme-prod", "sources": ["dns", "acme-okta"]},
+                        {"org": "acme-dev", "sources": ["dns", "acme-okta"]},
+                        {"org": "beta", "sources": ["dns"]},
+                    ],
+                    "forwards": [],
+                }
+            }
+        }
+
+        url = SITES.format(org="acme", name="north")
+        read = client.get(url, headers=admin_headers)
+        listed = client.get(BASE, headers=admin_headers)
+        assert read.json()["relay"] == listed.json()["items"][0]["relay"] == relay
+        assert read.headers["ETag"] == made.headers["ETag"]
+
+        changed = _site(
+            client,
+            admin_headers,
+            etag=read.headers["ETag"],
+            writes=_writes(beta=["proxy"]),
+        )
+        assert changed.status_code == 200, changed.text
+        assert bound()["north"]["relay"]["writes"] == [{"org": "beta", "sources": ["proxy"]}]
+        assert _bearer(app, "http") == f"north:{made.json()['token']}\n"
+
+        deleted = _delete(client, admin_headers, "north", changed.headers["ETag"])
+        assert deleted.status_code == 200, deleted.text
+        assert bound() == {}
+        assert _bearer(app, "http") == "\n"
+        # Neither is the engine's to take back once a site is gone.
+        config = gc.get("helmvars", RECEIVER_OVERLAY)["config"]
+        assert get_path(config, "routing.dlq.file_durable") is True
+        assert get_path(config, "server.acknowledgements.enabled") is True
+
+    @pytest.mark.parametrize("query", ["", "?dry_run=true"], ids=["real", "dry-run"])
+    def test_to_an_org_admin_there_is_none(
+        self, client, app, admin_headers, acme_admin, sources, query
+    ):
+        made = _site(client, admin_headers, writes=_writes(acme=["dns"], beta=["dns"]))
+        etag = made.headers["ETag"]
+        url = SITES.format(org="acme", name="north")
+        matched = {**acme_admin, "If-Match": etag}
+        token = _stored_tokens(app, "north")
+
+        refused = [
+            client.get(url, headers=acme_admin),
+            _site(client, acme_admin, etag=etag, query=query, writes=_writes(acme=["dns"])),
+            _site(client, acme_admin, "other", query=query, writes=_writes(acme=["dns"])),
+            _delete(client, acme_admin, "north", etag, query),
+            client.post(f"{url}/rotate{query}", headers=matched),
+            _keep(client, matched, query.replace("?", "&"), url),
+            _end(client, matched, query.replace("?", "&"), url, token="any"),
+        ]
+        listed = client.get(BASE, headers=acme_admin)
+        plain = client.put(f"{url}{query}", json={}, headers=matched)
+        plain_absent = client.put(f"{BASE}/other{query}", json={}, headers=matched)
+        taken = client.put(f"{url}{query}", json={}, headers={**acme_admin, **CREATE})
+
+        assert [resp.status_code for resp in refused] == [404] * 7, [r.text for r in refused]
+        assert listed.json()["items"] == []
+        assert plain.status_code == plain_absent.status_code == 412
+        assert "ETag" not in plain.headers
+        assert (taken.status_code, taken.json()["code"]) == (409, "credential_id_taken")
+        for resp in (*refused, listed, plain, taken):
+            assert "beta" not in resp.text
+            assert "relay" not in resp.text
+        assert client.get(url, headers=admin_headers).headers["ETag"] == etag
+        assert _stored_tokens(app, "north") == token
+
+    def test_a_caller_who_reads_one_org_is_shown_no_site(
+        self, client, app, api_settings, admin_headers, sources
+    ):
+        _site(client, admin_headers, writes=_writes(acme=["dns"]))
+        tenant = _reads_acme_alone(app, api_settings)
+
+        listeners = tenant.get(LISTENERS)
+        opened = tenant.post(f"{LISTENERS}/http/open")
+
+        assert tenant.get(SITES.format(org="acme", name="north")).status_code == 404
+        assert listeners.status_code == 200, listeners.text
+        assert opened.status_code == 409, opened.text
+        assert "1 you can't read" in opened.text
+        for resp in (listeners, opened):
+            assert "north" not in resp.text
+
+    def test_a_caller_who_may_not_list_a_site_reads_no_binding_of_it(
+        self, client, app, admin_headers, api_settings, sources, tmp_path
+    ):
+        _wire(app, tmp_path)
+        _create(client, admin_headers)
+        _site(client, admin_headers, writes=_writes(acme=["dns"]))
+        define_role(app, "acme_reader", ["org:read", "helmvars:read"], scoped=True)
+        tenant = caller_in_group(
+            app, api_settings, "tenant", roles=["acme_reader"], org_ids=["acme"]
+        )
+        vars_of = f"{RECEIVER_OVERLAY}/vars?page_size=200"
+
+        for url in (
+            f"{RECEIVER_APP}/routing",
+            f"{RECEIVER_APP}/values",
+            f"{RECEIVER_APP}/config",
+            f"/api/v1/helm/files/{vars_of}",
+            f"/api/v1/gitops/classes/helmvars/resources/{vars_of}",
+        ):
+            operator = client.get(url, headers=admin_headers)
+            scoped = tenant.get(url)
+            assert (operator.status_code, scoped.status_code) == (200, 200), scoped.text
+            assert "north" in operator.text, url
+            assert "north" not in scoped.text, url
+            assert "agents" in scoped.text, url
+
+    def test_nor_is_a_caller_who_may_not_list_one_answered_with_it(
+        self, client, app, admin_headers, api_settings, sources, tmp_path
+    ):
+        _wire(app, tmp_path)
+        _create(client, admin_headers)
+        _site(client, admin_headers, writes=_writes(acme=["dns"]))
+        define_role(app, "engineer", ["helmvars:*", "governance:*"], scoped=False)
+        engineer = caller_in_group(
+            app, api_settings, "engineer-without-orgs", roles=["engineer"], org_ids=[]
+        )
+        change = {
+            "cls": "helmvars",
+            "name": RECEIVER_OVERLAY,
+            "path": "config.ingest_bindings",
+            "value": {"credentials": {}},
+        }
+
+        stale = engineer.put(
+            f"/api/v1/helm/files/{RECEIVER_OVERLAY}/vars/config.logging.level",
+            json={"value": "debug"},
+            headers={"If-Match": "0" * 40},
+        )
+        checked = engineer.post(
+            "/api/v1/governance/admin/actions/validate",
+            json={"name": "unbind", "changes": [change]},
+        )
+
+        assert stale.status_code == 409, stale.text
+        assert checked.status_code == 200, checked.text
+        assert "agents" in stale.text
+        assert "agents" in checked.text
+        assert "north" not in stale.text + checked.text
+
+    @pytest.mark.parametrize(
+        ("body", "field", "told"),
+        [
+            ({"writes": _writes(gone=["dns"])}, "relay.writes.0.org", "'gone' is not a registered"),
+            (
+                {"writes": _writes(acme=["dns", "gone"])},
+                "relay.writes.0.sources.1",
+                "'gone' is not a source",
+            ),
+            (
+                {"writes": _writes(beta=["dns"], acme=["beta-okta"])},
+                "relay.writes.1.sources.0",
+                "source 'beta-okta' belongs to another org than 'acme'",
+            ),
+            (
+                {"writes": _writes(acme=["home-okta"])},
+                "relay.writes.0.sources.0",
+                "source 'home-okta' belongs to another org than 'acme'",
+            ),
+            (
+                {"writes": _writes(acme=["acme-main"])},
+                "relay.writes.0.sources.0",
+                "source 'acme-main' lands its records as 'main'",
+            ),
+            ({"writes": _writes(acme=["dns"]), "orgs": ["acme"]}, "orgs", "takes none"),
+            ({"writes": _writes(acme=["dns"]), "default_org": "acme"}, "default_org", "takes none"),
+            (
+                {"writes": _writes(acme=["dns"]), "wec": _kerberos()},
+                "wec",
+                "takes none",
+            ),
+            (
+                {"writes": _writes(acme=["dns"]), "listeners": ["http", "grpc"]},
+                "listeners.1",
+                "'grpc' takes no relay",
+            ),
+            (
+                {"writes": _writes(acme=["dns"]), "listeners": ["http", "otlp"]},
+                "listeners.1",
+                "'otlp' takes no relay",
+            ),
+            (
+                {"writes": _writes(acme=["dns"]), "listeners": ["otlp"]},
+                "listeners.0",
+                "'otlp' takes no relay",
+            ),
+            (
+                {"writes": _writes(acme=["dns"]), "listeners": ["http", "http"]},
+                "listeners.1",
+                "'http' is listed twice",
+            ),
+            ({"writes": _writes(acme=["dns", "dns"])}, "relay", "listed twice: acme/dns"),
+            ({"writes": [], "forwards": []}, "relay", "needs an org to write to"),
+            ({"forwards": ["north"]}, "relay.forwards", "'north' is this credential's own site"),
+            ({"forwards": ["gone"]}, "relay.forwards", "'gone' is not a relay credential"),
+            ({"forwards": ["agents"]}, "relay.forwards", "'agents' is not a relay credential"),
+        ],
+    )
+    def test_a_block_the_receiver_could_not_hold_is_422(
+        self, client, app, admin_headers, sources, body, field, told
+    ):
+        _create(client, admin_headers)
+
+        resp = _site(client, admin_headers, **body)
+
+        assert resp.status_code == 422, resp.text
+        assert any(
+            error["field"].startswith(field) and told in error["detail"]
+            for error in resp.json()["errors"]
+        ), resp.text
+        assert _stored_tokens(app, "north") == []
+
+    def test_a_source_fetched_for_no_org_is_your_org_s(self, client, admin_headers, sources):
+        assert _name_your_org(client, admin_headers, "acme").status_code < 300
+
+        assert _site(client, admin_headers, writes=_writes(acme=["home-okta"])).status_code == 201
+        other = _site(client, admin_headers, "south", writes=_writes(beta=["home-okta"]))
+        assert other.status_code == 422, other.text
+
+    def test_a_loop_is_refused_and_a_forwarded_site_kept(self, client, admin_headers, sources):
+        north = _site(client, admin_headers, writes=_writes(acme=["dns"]))
+        _site(client, admin_headers, "south", org="beta", forwards=["north"])
+        far = _site(client, admin_headers, "far", forwards=["south"])
+        assert far.status_code == 201, far.text
+
+        for query in ("", "?dry_run=true"):
+            looped = _site(
+                client, admin_headers, etag=north.headers["ETag"], query=query, forwards=["far"]
+            )
+            assert looped.status_code == 422, looped.text
+            assert "'far' forwards back to 'north'" in looped.text
+            kept = _delete(client, admin_headers, "north", north.headers["ETag"], query)
+            assert (kept.status_code, kept.json()["code"]) == (409, "site_forwarded")
+            assert "'south'" in kept.text
+        owner = client.delete("/api/v1/orgs/acme", headers=admin_headers)
+        assert (owner.status_code, owner.json()["code"]) == (409, "org_bound")
+        assert _delete(client, admin_headers, "far", far.headers["ETag"]).status_code == 200
+
+    @pytest.mark.parametrize("was", ["site", "plain"])
+    def test_one_kind_never_turns_into_the_other(self, client, admin_headers, sources, was):
+        if was == "site":
+            made = _site(client, admin_headers, writes=_writes(acme=["dns"]))
+            body = {}
+        else:
+            made = _create(client, admin_headers, "north")
+            body = {"relay": {"writes": _writes(acme=["dns"])}}
+
+        resp = client.put(
+            f"{BASE}/north", json=body, headers={**admin_headers, "If-Match": made.headers["ETag"]}
+        )
+
+        assert (resp.status_code, resp.json()["code"]) == (409, "conflict"), resp.text
+        kept = client.get(f"{BASE}/north", headers=admin_headers)
+        assert kept.headers["ETag"] == made.headers["ETag"]
+
+    def test_a_write_that_lands_first_is_checked_again(
+        self, client, app, admin_headers, sources, replica_b, monkeypatch
+    ):
+        north = _site(client, admin_headers, writes=_writes(acme=["dns"]))
+        south = _site(client, admin_headers, "south", writes=_writes(acme=["dns"]))
+
+        def south_forwards_north() -> None:
+            resp = _site(
+                replica_b, admin_headers, "south", etag=south.headers["ETag"], forwards=["north"]
+            )
+            assert resp.status_code == 200, resp.text
+
+        _first_write_lands_before(monkeypatch, app, "put", south_forwards_north)
+        looped = _site(client, admin_headers, etag=north.headers["ETag"], forwards=["south"])
+        assert looped.status_code == 422, looped.text
+        assert "'south' forwards back to 'north'" in looped.text
+
+        far = _site(client, admin_headers, "far", writes=_writes(acme=["dns"]))
+        _first_write_lands_before(
+            monkeypatch,
+            app,
+            "delete",
+            lambda: _site(replica_b, admin_headers, "near", forwards=["far"]),
+        )
+        kept = _delete(client, admin_headers, "far", far.headers["ETag"])
+        assert (kept.status_code, kept.json()["code"]) == (409, "site_forwarded"), kept.text
+
+        _first_write_lands_before(
+            monkeypatch,
+            app,
+            "put",
+            lambda: replica_b.delete("/api/v1/orgs/gamma", headers=admin_headers),
+        )
+        gone = _site(client, admin_headers, "late", writes=_writes(gamma=["dns"]))
+        assert (gone.status_code, gone.json()["code"]) == (409, "conflict"), gone.text
+        assert _stored_tokens(app, "late") == []
+
+    def test_a_plain_one_replaced_by_a_site_reads_as_gone_to_its_org_admin(
+        self, client, app, admin_headers, acme_admin, sources, replica_b, monkeypatch
+    ):
+        plain = _create(client, admin_headers, "north", listeners=["http"])
+
+        def a_site_takes_the_id() -> None:
+            _delete(replica_b, admin_headers, "north")
+            made = _site(replica_b, admin_headers, writes=_writes(beta=["dns"]))
+            assert made.status_code == 201, made.text
+
+        _first_write_lands_before(monkeypatch, app, "put", a_site_takes_the_id)
+        lost = client.put(
+            f"{BASE}/north",
+            json={"listeners": ["http"]},
+            headers={**acme_admin, "If-Match": plain.headers["ETag"]},
+        )
+        absent = client.put(
+            f"{BASE}/other",
+            json={"listeners": ["http"]},
+            headers={**acme_admin, "If-Match": plain.headers["ETag"]},
+        )
+
+        assert lost.status_code == absent.status_code == 412, lost.text
+        assert lost.json()["code"] == absent.json()["code"]
+        assert "ETag" not in lost.headers
+
+    @pytest.mark.parametrize(
+        ("caller", "status", "code"),
+        [("admin_headers", 412, None), ("acme_admin", 409, "credential_id_taken")],
+        ids=["operator", "org-admin"],
+    )
+    def test_a_create_that_loses_to_a_site_answers_what_its_caller_may_see(
+        self,
+        client,
+        app,
+        admin_headers,
+        sources,
+        replica_b,
+        monkeypatch,
+        request,
+        caller,
+        status,
+        code,
+    ):
+        headers = request.getfixturevalue(caller)
+        _close(client, admin_headers)
+
+        def a_site_takes_the_id() -> None:
+            made = _site(replica_b, admin_headers, writes=_writes(acme=["dns"]))
+            assert made.status_code == 201, made.text
+
+        _first_write_lands_before(monkeypatch, app, "put", a_site_takes_the_id)
+        lost = client.put(
+            f"{BASE}/north", json={"listeners": ["http"]}, headers={**headers, **CREATE}
+        )
+
+        assert lost.status_code == status, lost.text
+        if code is not None:
+            assert lost.json()["code"] == code
+
+    def test_a_name_no_source_can_have_is_422(
+        self, client, app, admin_headers, sources, tmp_path, monkeypatch
+    ):
+        kept = SourceRegistry(crud=_wire(app, tmp_path))
+        monkeypatch.setitem(_registries, "source", kept)
+
+        resp = _site(client, admin_headers, writes=_writes(acme=["bad/name"]))
+
+        assert resp.status_code == 422, resp.text
+        assert [e["field"] for e in resp.json()["errors"]] == ["relay.writes.0.sources.0"]
+
+    def test_a_site_left_with_no_org_loses_its_binding_and_token(
+        self, client, app, admin_headers, sources, tmp_path
+    ):
+        gc = _wire(app, tmp_path)
+        made = _site(client, admin_headers, writes=_writes(gamma=["dns"]))
+
+        resp = client.put("/api/v1/orgs/gamma", json={"enabled": False}, headers=admin_headers)
+
+        assert resp.status_code < 300, resp.text
+        assert made.json()["token"] not in _bearer(app, "http")
+        bindings = gc.get("helmvars", RECEIVER_OVERLAY)["config"]["ingest_bindings"]
+        assert bindings == {"credentials": {}}
+
+
+@pytest.fixture(params=["directory", "gitcrud"])
+def kept_in(request, client, app, orgs, monkeypatch, tmp_path) -> str:
+    """Keep the sources in a directory, then in a deploy repo."""
+    if request.param == "gitcrud":
+        monkeypatch.setitem(_registries, "source", SourceRegistry(crud=_wire(app, tmp_path)))
+    return request.param
+
+
+@pytest.fixture
+def written(kept_in, client, admin_headers, sources) -> None:
+    """Site north writes dns and acme-okta to acme."""
+    made = _site(client, admin_headers, writes=_writes(acme=["dns", "acme-okta"]))
+    assert made.status_code == 201, made.text
+
+
+def _edit_source(client, headers, name: str, body: dict, **changes):
+    """PUT *changes* over the *body* the source was made from."""
+    return client.put(f"/api/v1/sources/{name}", json={**body, **changes}, headers=headers)
+
+
+def _stored_source(client, headers, name: str) -> dict:
+    return client.get(f"/api/v1/sources/{name}", headers=headers).json()
+
+
+_OKTA = {"source_type": "okta", "topic": "own", "org": "acme"}
+
+SOURCE_CHANGES = pytest.mark.parametrize(
+    ("name", "change"),
+    [
+        ("dns", lambda c, h, _body: c.delete("/api/v1/sources/dns", headers=h)),
+        (
+            "acme-okta",
+            lambda c, h, body: _edit_source(
+                c, h, "acme-okta", body, fetcher={**_OKTA, "org": "beta"}
+            ),
+        ),
+        (
+            "acme-okta",
+            lambda c, h, body: _edit_source(
+                c, h, "acme-okta", body, fetcher={**_OKTA, "topic": "main"}
+            ),
+        ),
+    ],
+    ids=["delete", "org-move", "landing-label"],
+)
+
+
+class TestASourceASiteWrites:
+    """A source in a site's ``writes`` can't be changed so that the site can't write it."""
+
+    @SOURCE_CHANGES
+    def test_a_change_that_would_stop_the_site_is_409(
+        self, client, admin_headers, written, okta_body, name, change
+    ):
+        before = _stored_source(client, admin_headers, name)
+
+        resp = change(client, admin_headers, okta_body)
+
+        assert (resp.status_code, resp.json()["code"]) == (409, "source_bound"), resp.text
+        assert "Sites that write it: 'north'" in resp.json()["detail"]
+        assert _stored_source(client, admin_headers, name) == before
+
+    @pytest.mark.parametrize(
+        "write",
+        [
+            lambda gc, doc: gc.put("sources", "dns", {**doc, "source": "dns2"}, "test"),
+            lambda gc, _doc: gc.set_key("sources", "dns", "source", "dns2", "test"),
+            lambda gc, doc: gc.put_many(
+                [("sources", "dns", {**doc, "source": "dns2"})], "test", "test: rename"
+            ),
+            lambda gc, _doc: gc.delete("sources", "dns", "test"),
+        ],
+        ids=["put", "set-key", "put-many", "delete"],
+    )
+    @pytest.mark.parametrize("kept_in", ["gitcrud"], indirect=True)
+    def test_the_deploy_repo_refuses_each_of_its_writers(self, app, written, write):
+        gc = app.state.gitcrud
+        doc = gc.get("sources", "dns")
+
+        with pytest.raises(SourceBoundError):
+            write(gc, doc)
+
+        assert gc.get("sources", "dns") == doc
+
+    @pytest.mark.parametrize(
+        ("permissions", "scoped", "code"),
+        [
+            (["source:*"], False, "setting_refused"),
+            (["source:*", "org:read"], True, "setting_refused"),
+            (["source:*", "org:read"], False, "source_bound"),
+        ],
+        ids=["no-org-read", "org-read-on-its-own-org", "org-read-on-every-org"],
+    )
+    def test_the_reason_goes_to_a_caller_who_lists_every_site(
+        self, client, app, admin_headers, api_settings, relabelled, permissions, scoped, code
+    ):
+        define_role(app, "source_editor", permissions, scoped=scoped)
+        editor = caller_in_group(
+            app, api_settings, "editor", roles=["source_editor"], org_ids=["acme"]
+        )
+        moved = {"source": "acme-okta", "version": "2.0.0"}
+
+        single = [
+            editor.delete("/api/v1/sources/dns"),
+            editor.post("/api/v1/sources/acme-okta/deploy", params={"version": "2.0.0"}),
+        ]
+        bulk = [
+            editor.post("/api/v1/sources/bulk", json=body)
+            for body in (
+                {"action": "delete", "sources": ["dns"]},
+                {"action": "deploy", "sources": [moved]},
+            )
+        ]
+
+        assert [(r.status_code, r.json()["code"]) for r in single] == [(409, code)] * 2
+        rows = [row for resp in bulk for row in resp.json()["failed"]]
+        assert [row["code"] for row in rows] == [code] * 2
+        for text in [r.json()["detail"] for r in single] + [row["error"] for row in rows]:
+            named = "Sites that write it: 'north'" in text
+            assert named if code == "source_bound" else "site" not in text.lower(), text
+
+    @pytest.mark.parametrize(
+        ("kept_in", "commit", "write"),
+        [
+            (
+                "gitcrud",
+                "_publish",
+                lambda gc, reg: gc.put("sources", "dns", gc.get("sources", "dns"), "t"),
+            ),
+            (
+                "gitcrud",
+                "_publish",
+                lambda gc, reg: gc.set_key("sources", "dns", "description", "d", "t"),
+            ),
+            (
+                "gitcrud",
+                "_publish",
+                lambda gc, reg: gc.put_many(
+                    [("sources", "dns", gc.get("sources", "dns"))], "t", "test: same"
+                ),
+            ),
+            ("gitcrud", "_publish", lambda gc, reg: gc.delete("sources", "proxy", "t")),
+            ("directory", "_delete_raw", lambda gc, reg: reg.delete_source("proxy")),
+            ("directory", "_put_raw", lambda gc, reg: reg.save_source(reg.get_source("dns"))),
+        ],
+        ids=["put", "set-key", "put-many", "delete", "directory-delete", "directory-save"],
+        indirect=["kept_in"],
+    )
+    def test_no_credential_write_lands_between_the_check_and_the_commit(
+        self, app, kept_in, sources, monkeypatch, commit, write
+    ):
+        gc, registry = app.state.gitcrud, get_source_registry()
+        committer = gc if commit == "_publish" else registry
+        lock = CredentialLock(app.state.org_registry.bearer_lock._path, timeout_seconds=0.05)
+        real = getattr(committer, commit)
+        probed: list[str] = []
+
+        def probe(*args, **kwargs):
+            with pytest.raises(CredentialLockError), lock:
+                pass
+            probed.append(commit)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(committer, commit, probe)
+
+        write(gc, registry)
+
+        assert probed == [commit]
+
+    def test_a_bulk_delete_answers_for_each_source(self, client, admin_headers, written):
+        resp = client.post(
+            "/api/v1/sources/bulk",
+            json={"action": "delete", "sources": ["dns", "proxy"]},
+            headers=admin_headers,
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["succeeded"] == ["proxy"]
+        (refused,) = resp.json()["failed"]
+        assert (refused["source"], refused["code"]) == ("dns", "source_bound")
+        assert "Sites that write it: 'north'" in refused["error"]
+
+    @pytest.mark.parametrize("operator", [True, False], ids=["operator", "engineer"])
+    @pytest.mark.parametrize("kept_in", ["gitcrud"], indirect=True)
+    def test_an_action_lists_it_beside_every_other_violation(
+        self, client, app, admin_headers, api_settings, written, operator
+    ):
+        define_role(app, "engineer", ["source:*", "helmvars:*", "governance:*"], scoped=False)
+        caller = caller_in_group(
+            app, api_settings, "engineer-without-orgs", roles=["engineer"], org_ids=[]
+        )
+        if operator:
+            caller = client
+            caller.headers.update(admin_headers)
+        changes = [
+            {"cls": "sources", "name": "dns", "path": "source", "value": "dns2"},
+            {"cls": "no-such-class", "name": "any", "path": "a", "value": 1},
+        ]
+
+        resp = caller.post(
+            "/api/v1/governance/admin/actions/validate", json={"name": "rename", "changes": changes}
+        )
+
+        assert resp.status_code == 200, resp.text
+        [unknown, bound] = sorted(resp.json()["errors"])
+        assert unknown.startswith("no-such-class/any:a")
+        if operator:
+            assert "Sites that write it: 'north'" in bound
+        else:
+            assert bound == "sources/dns: This change can't be made to the source here"
+
+    @pytest.mark.parametrize(
+        ("fault", "code"),
+        [("held", "credentials_busy"), ("unusable", "secrets_unavailable")],
+    )
+    @pytest.mark.parametrize("write", ["source", "credential", "credential-sync"])
+    def test_a_write_the_lock_stopped_says_to_send_it_again(
+        self, client, app, admin_headers, written, tmp_path, monkeypatch, write, fault, code
+    ):
+        lock = app.state.org_registry.bearer_lock
+        path = lock._path
+        lock._timeout = 0.05
+        if write == "credential-sync":
+            # The record is stored by then, and the lock is lost before its token is synced.
+            real = credentials_api.sync_bearer_tokens
+
+            def then_stopped(*args):
+                monkeypatch.setattr(credentials_api, "sync_bearer_tokens", real)
+                stopped = CredentialLockError("not taken")
+                if fault == "unusable":
+                    stopped.__cause__ = OSError(errno.EIO, "no lock")
+                raise stopped
+
+            monkeypatch.setattr(credentials_api, "sync_bearer_tokens", then_stopped)
+        elif fault == "unusable":
+            lock._path = tmp_path
+
+        held = fault == "held" and write != "credential-sync"
+        with CredentialLock(path) if held else nullcontext():
+            if write == "source":
+                resp = client.delete("/api/v1/sources/proxy", headers=admin_headers)
+            else:
+                resp = _create(client, admin_headers)
+
+        assert (resp.status_code, resp.json()["code"]) == (503, code), resp.text
+        assert resp.headers.get("Retry-After") == ("1" if fault == "held" else None)
+        assert ("is still running" in resp.json()["detail"]) is (fault == "held")
+
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["real", "dry-run"])
+    @pytest.mark.parametrize(
+        ("version", "taken"), [("1.0.0", ["acme-okta", "dns"]), ("2.0.0", ["dns"]), (None, ["dns"])]
+    )
+    def test_a_bulk_deploy_answers_for_each_source(
+        self, client, admin_headers, relabelled, dry_run, version, taken
+    ):
+        sources = [{"source": "acme-okta", "version": version}, {"source": "dns"}]
+
+        resp = client.post(
+            "/api/v1/sources/bulk",
+            json={"action": "deploy", "dry_run": dry_run, "sources": sources},
+            headers=admin_headers,
+        )
+
+        assert resp.status_code == 202, resp.text
+        assert [task["source"] for task in resp.json()["deployments"]] == taken
+        failed = {row["source"]: row for row in resp.json()["failed"]}
+        assert failed.keys() == {"acme-okta", "dns"} - set(taken)
+        for refused in failed.values():
+            assert refused["code"] == "source_bound"
+            assert "Sites that write it: 'north'" in refused["error"]
+
+    def test_an_edit_that_adds_no_trouble_lands(
+        self, client, admin_headers, written, okta_body, monkeypatch
+    ):
+        same = _edit_source(client, admin_headers, "acme-okta", okta_body, description="kept")
+        off = client.patch("/api/v1/sources/dns", json={"enabled": False}, headers=admin_headers)
+        assert (same.status_code, off.status_code) == (200, 200), same.text + off.text
+        # A change that reached the source unchecked, as a merge by hand does.
+        with monkeypatch.context() as unchecked:
+            unchecked.setattr("dfe_engine.source.registry._tenancy_reader", None)
+            moved = _edit_source(
+                client, admin_headers, "acme-okta", okta_body, fetcher={**_OKTA, "org": "beta"}
+            )
+        assert moved.status_code == 200, moved.text
+
+        again = _edit_source(
+            client, admin_headers, "acme-okta", okta_body, fetcher={**_OKTA, "org": "gamma"}
+        )
+
+        assert again.status_code == 200, again.text
+
+    def test_an_edit_is_judged_on_the_sources_it_adds(
+        self, client, app, admin_headers, written, okta_body, monkeypatch
+    ):
+        # A change that reached the source unchecked, as a merge by hand does.
+        with monkeypatch.context() as unchecked:
+            unchecked.setattr("dfe_engine.source.registry._tenancy_reader", None)
+            moved = _edit_source(
+                client, admin_headers, "acme-okta", okta_body, fetcher={**_OKTA, "org": "beta"}
+            )
+        assert moved.status_code == 200, moved.text
+        etag = client.get(f"{BASE}/north", headers=admin_headers).headers["ETag"]
+
+        added = _site(
+            client, admin_headers, etag=etag, writes=_writes(acme=["acme-okta", "beta-okta"])
+        )
+        dropped = _site(client, admin_headers, etag=etag, writes=_writes(acme=["acme-okta"]))
+
+        assert added.status_code == 422, added.text
+        assert [e["field"] for e in added.json()["errors"]] == ["relay.writes.0.sources.1"]
+        assert dropped.status_code == 200, dropped.text
+        assert dropped.json()["relay"]["writes"] == _writes(acme=["acme-okta"])
+
+    def test_a_source_deleted_as_the_site_is_written_is_422(
+        self, client, app, admin_headers, kept_in, sources, monkeypatch
+    ):
+        _lands_during_the_list_write(
+            monkeypatch, app, lambda: get_source_registry().delete_source("proxy")
+        )
+
+        resp = _site(client, admin_headers, writes=_writes(acme=["proxy"]))
+
+        assert (resp.status_code, resp.json()["code"]) == (422, "invalid_binding"), resp.text
+        assert [e["field"] for e in resp.json()["errors"]] == ["relay.writes.0.sources.0"]
+        assert _stored_tokens(app, "north") == []
+
+    @pytest.mark.parametrize("query", ["", "?dry_run=true"], ids=["real", "dry-run"])
+    def test_your_org_can_t_be_renamed_from_under_a_site(
+        self, client, admin_headers, kept_in, sources, query
+    ):
+        url = "/api/v1/system/organisation"
+        assert _name_your_org(client, admin_headers, "acme").status_code < 300
+        assert _site(client, admin_headers, writes=_writes(acme=["home-okta"])).status_code == 201
+        named = client.get(url, headers=admin_headers)
+
+        resp = client.put(
+            f"{url}{query}",
+            json={"name": "beta"},
+            headers={**admin_headers, "If-Match": named.headers["ETag"]},
+        )
+
+        assert (resp.status_code, resp.json()["code"]) == (409, "source_bound"), resp.text
+        assert client.get(url, headers=admin_headers).json()["name"] == "acme"
+
+    @pytest.fixture
+    def relabelled(self, client, app, admin_headers, written, okta_body) -> None:
+        """acme-okta deployed at 1.0.0, with a 2.0.0 that lands under another label."""
+        # The app's own start-up passes ask for ClickHouse too, whenever a loaded host runs them.
+        for name in ("source_view_converge", "rule_feeds_pass"):
+            if (started := getattr(app.state, name, None)) is not None:
+                assert started.close(30.0), name
+        get_source_registry().set_deployed_version("acme-okta", "1.0.0")
+        edited = _edit_source(
+            client,
+            admin_headers,
+            "acme-okta",
+            okta_body,
+            fetcher={**_OKTA, "topic": "main"},
+            schema_config={**okta_body["schema_config"], "ttl_days": 30},
+        )
+        assert edited.status_code == 200, edited.text
+        assert edited.json()["current"] == "2.0.0", edited.text
+
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["real", "dry-run"])
+    @pytest.mark.parametrize(("version", "refused"), [("1.0.0", False), ("2.0.0", True)])
+    def test_a_deploy_that_moves_the_landing_label_runs_no_ddl(
+        self, client, admin_headers, relabelled, monkeypatch, version, refused, dry_run
+    ):
+        reached: list[bool] = []
+
+        def clickhouse(*_args, **_kwargs):
+            reached.append(True)
+            raise ConnectionError("no ClickHouse here")
+
+        monkeypatch.setattr(
+            "dfe_engine.clickhouse.clickhouse_manager.ClickHouseManager.get_instance",
+            clickhouse,
+        )
+
+        resp = client.post(
+            "/api/v1/sources/acme-okta/deploy",
+            params={"version": version, "dry_run": dry_run},
+            headers=admin_headers,
+        )
+
+        assert (resp.json().get("code") == "source_bound") == refused, resp.text
+        assert bool(reached) == (not refused and not dry_run), resp.text
+
+    def test_the_engine_s_own_source_is_held_to_it(
+        self, client, admin_headers, api_settings, kept_in, sources
+    ):
+        registry = get_source_registry()
+        seed_core_sources(registry=registry, settings=api_settings)
+        assert _site(client, admin_headers, writes=_writes(acme=["main"])).status_code == 201
+
+        with pytest.raises(SourceBoundError):
+            registry.delete_source("main", created_by="engine", core_reconcile=True)
+
+        assert registry.source_exists("main")
+
+
+NORTH = SITES.format(org="acme", name="north")
+
+
+def _keep(client, headers, query="", url=NORTH):
+    """Rotate the site at *url*, leaving its old token working."""
+    return client.post(f"{url}/rotate?keep_previous=true{query}", headers=headers)
+
+
+def _end(client, headers, query="", url=NORTH, token=None):
+    """End the old token of the site at *url*, by the name its read shows where none is given."""
+    if token is None:
+        token = client.get(url, headers=headers).json().get("previous_token_id") or "none"
+    return client.delete(f"{url}/previous-token?previous_token_id={token}{query}", headers=headers)
+
+
+@pytest.fixture
+def two_tokens(client, admin_headers, sources) -> tuple[str, str]:
+    """The old token and the new one of the site north, both working."""
+    old = _site(client, admin_headers, writes=_writes(gamma=["dns"])).json()["token"]
+    kept = _keep(client, admin_headers)
+    assert kept.status_code == 200, kept.text
+    return old, kept.json()["token"]
+
+
+def _lines(*tokens: str) -> str:
+    return "".join(f"north:{token}\n" for token in tokens)
+
+
+class TestTwoTokensForASite:
+    """A site changes over with its old token still working, until an operator ends it."""
+
+    def test_both_work_until_the_old_one_is_ended(self, client, app, admin_headers, sources):
+        made = _site(client, admin_headers, writes=_writes(acme=["dns"]))
+        old, etag = made.json()["token"], made.headers["ETag"]
+        assert made.json()["previous_token_live_since"] is None
+
+        dry = _keep(client, admin_headers, "&dry_run=true")
+        assert (dry.status_code, dry.json()["token"]) == (200, None)
+        assert dry.json()["previous_token_live_since"] == dry.json()["rotated_at"]
+        assert dry.json()["previous_token_id"] is not None
+        assert _bearer(app, "http") == _lines(old)
+
+        kept = _keep(client, admin_headers)
+        assert kept.status_code == 200, kept.text
+        new = kept.json()["token"]
+        assert _bearer(app, "http") == _lines(new, old)
+
+        read = client.get(NORTH, headers=admin_headers)
+        since = read.json()["previous_token_live_since"]
+        assert since == kept.json()["rotated_at"] != made.json()["rotated_at"]
+        assert read.headers["ETag"] == kept.headers["ETag"] == etag
+        record = present(_record(app, "north"))
+        for hidden in (old, new, record.token_id, record.previous_token_id):
+            assert hidden not in read.text
+
+        edited = _site(client, admin_headers, etag=etag, writes=_writes(beta=["dns"]))
+        assert edited.json()["previous_token_live_since"] == since
+        assert _bearer(app, "http") == _lines(new, old)
+
+        assert _end(client, admin_headers, "&dry_run=true").status_code == 200
+        assert _bearer(app, "http") == _lines(new, old)
+        ended = _end(client, admin_headers)
+        assert ended.status_code == 200, ended.text
+        assert (ended.json()["token"], ended.json()["previous_token_live_since"]) == (None, None)
+        assert _bearer(app, "http") == _lines(new)
+        assert _stored_tokens(app, "north") == [new]
+
+    @pytest.mark.parametrize("query", ["", "dry_run=true"], ids=["real", "dry-run"])
+    def test_a_second_keep_waits_and_a_second_end_has_nothing(
+        self, client, app, admin_headers, two_tokens, query
+    ):
+        old, new = two_tokens
+
+        again = _keep(client, admin_headers, f"&{query}")
+        assert (again.status_code, again.json()["code"]) == (409, "previous_token_live")
+        assert _bearer(app, "http") == _lines(new, old)
+
+        named = client.get(NORTH, headers=admin_headers).json()["previous_token_id"]
+        [told] = re.findall(r"DELETE (\S+)", again.json()["detail"])
+        ended = client.delete(told, headers=admin_headers)
+        assert ended.status_code == 200, ended.text
+        assert _bearer(app, "http") == _lines(new)
+        none = _end(client, admin_headers, f"&{query}", token=named)
+        assert (none.status_code, none.json()["code"]) == (404, "not_found")
+
+    @pytest.mark.parametrize("keep", [True, False], ids=["keeping", "not-keeping"])
+    def test_an_end_sent_again_after_a_later_rotate_ends_nothing(
+        self, client, app, admin_headers, two_tokens, keep
+    ):
+        named = client.get(NORTH, headers=admin_headers).json()["previous_token_id"]
+        assert _end(client, admin_headers).status_code == 200
+        if keep:
+            later = _keep(client, admin_headers)
+        else:
+            later = client.post(f"{NORTH}/rotate", headers=admin_headers)
+        assert later.status_code == 200, later.text
+        working = _bearer(app, "http")
+
+        again = _end(client, admin_headers, token=named)
+
+        assert (again.status_code, again.json()["code"]) == (404, "not_found")
+        assert _bearer(app, "http") == working
+
+    @pytest.mark.parametrize("how", ["rotate", "delete", "org delete"])
+    def test_what_ends_both(self, client, app, admin_headers, two_tokens, how):
+        left: list[str] = []
+        if how == "rotate":
+            resp = client.post(f"{NORTH}/rotate", headers=admin_headers)
+            left = [resp.json()["token"]]
+        elif how == "delete":
+            resp = _delete(client, admin_headers, "north")
+        else:
+            for source in ("acme-okta", "acme-main"):
+                gone = client.delete(f"/api/v1/sources/{source}", headers=admin_headers)
+                assert gone.is_success, gone.text
+            resp = client.delete("/api/v1/orgs/acme", headers=admin_headers)
+
+        assert resp.status_code < 300, resp.text
+        assert _stored_tokens(app, "north") == left
+        assert _bearer(app, "http") == (_lines(*left) or "\n")
+
+    def test_no_other_kind_keeps_one(self, client, app, admin_headers, acme_admin, named):
+        token = _create(client, admin_headers).json()["token"]
+        assert _windows(client, admin_headers, _kerberos()).status_code == 201
+
+        for name in ("agents", "hosts"):
+            resp = _keep(client, admin_headers, url=f"{BASE}/{name}")
+            assert resp.status_code == 422, resp.text
+            assert [e["field"] for e in resp.json()["errors"]] == ["keep_previous"]
+        assert _stored_tokens(app, "agents") == [token]
+        assert _end(client, admin_headers, url=f"{BASE}/agents").status_code == 404
+        assert _end(client, acme_admin, url=f"{BASE}/agents").status_code == 404
+
+    @pytest.mark.parametrize("stops", ["the token", "the record", "another write"])
+    def test_a_keep_that_fails_leaves_the_old_token_working(
+        self, client, app, admin_headers, sources, replica_b, monkeypatch, stops
+    ):
+        made = _site(client, admin_headers, writes=_writes(acme=["dns"]))
+        working = [made.json()["token"]]
+
+        def peer_rotates() -> None:
+            working[:] = [_keep(replica_b, admin_headers).json()["token"], *working]
+
+        with monkeypatch.context() as patched:
+            if stops == "the token":
+                _secrets_fail(patched, app, first=1, calls=1, error=SecretsError)
+            elif stops == "the record":
+                _second_write_dies(patched, app)
+            else:
+                _first_write_lands_before(patched, app, "put", peer_rotates)
+            resp = _keep(client, admin_headers)
+
+        expected = {"the token": 503, "the record": 500, "another write": 409}
+        assert resp.status_code == expected[stops], resp.text
+        assert _bearer(app, "http") == _lines(*working)
+        assert _stored_tokens(app, "north") == sorted(working)
+
+    @pytest.mark.parametrize(
+        ("stops", "said"),
+        [
+            ("the secrets", "refused an ingest credential token"),
+            ("the disk", "Nothing changed and the old token still works"),
+            ("the sync", "The old token may still work"),
+            ("the record", "The old token is off the receiver"),
+            ("another write", "changed while this request was writing it"),
+        ],
+    )
+    def test_an_end_that_fails_can_be_sent_again(
+        self, client, app, admin_headers, two_tokens, replica_b, monkeypatch, stops, said
+    ):
+        old, new = two_tokens
+        after = [new]
+
+        def peer_rotates() -> None:
+            resp = replica_b.post(f"{NORTH}/rotate", headers=admin_headers)
+            after[:] = [resp.json()["token"]]
+
+        with monkeypatch.context() as patched:
+            if stops == "the secrets":
+                _bearer_secrets_refuse(patched, app)
+            elif stops == "the disk":
+                _disk_is_full(patched)
+            elif stops == "the sync":
+                _bearer_secrets_refuse(patched, app, OSError)
+            elif stops == "the record":
+                _records_will_not_change(patched)
+            else:
+                _first_write_lands_before(patched, app, "put", peer_rotates)
+            resp = _end(client, admin_headers)
+
+        assert resp.status_code == (409 if stops == "another write" else 503), resp.text
+        assert said in resp.json()["detail"]
+        if stops == "the disk":
+            assert _bearer(app, "http") == _lines(new, old)
+            assert _stored_tokens(app, "north") == sorted([new, old])
+        if stops == "the record":
+            assert _bearer(app, "http") == _lines(new)
+        if stops != "another write":
+            assert _end(client, admin_headers).status_code == 200
+        assert _bearer(app, "http") == _lines(*after)
+        assert _stored_tokens(app, "north") == after
+
+    def test_an_end_keeps_a_record_edited_while_its_token_went(
+        self, client, app, admin_headers, two_tokens, monkeypatch, audit_events
+    ):
+        _, new = two_tokens
+        path = app.state.org_registry._dir / "ingest-credentials" / "north.yaml"
+
+        def edited_by_hand() -> None:
+            listed = re.sub(r"(?m)^( *)- dns$", r"\1- dns\n\1- proxy", path.read_text())
+            path.write_text(listed)
+
+        _lands_during_the_revoke(monkeypatch, edited_by_hand)
+        resp = _end(client, admin_headers)
+
+        assert (resp.status_code, resp.json()["code"]) == (409, "conflict"), resp.text
+        assert "old token is off the receiver" in resp.json()["detail"]
+        relay = present(present(_record(app, "north")).relay)
+        assert relay.writes[0].sources == ["dns", "proxy"]
+        assert _stored_tokens(app, "north") == [new]
+        logged = [e["event"] for e in audit_events]
+        assert logged.count("resource.ingest_credential.previous_token_ended") == 1
+
+    def test_an_org_that_has_gone_stops_only_a_write_that_adds_to_it(
+        self, client, app, admin_headers, two_tokens
+    ):
+        (app.state.org_registry._dir / "gamma.yaml").unlink()
+
+        assert _end(client, admin_headers).status_code == 200
+        kept = _keep(client, admin_headers)
+        assert kept.status_code == 200, kept.text
+        assert _stored_tokens(app, "north") == sorted([two_tokens[1], kept.json()["token"]])
+
+        etag = kept.headers["ETag"]
+        more = _site(client, admin_headers, etag=etag, writes=_writes(gamma=["dns", "proxy"]))
+        assert (more.status_code, more.json()["code"]) == (422, "invalid_binding"), more.text
+        beside = _writes(gamma=["dns"], acme=["dns"])
+        edited = _site(client, admin_headers, etag=etag, writes=beside)
+        assert edited.status_code == 200, edited.text
+
+
+class TestAReceiverWithNoRelay:
+    """A site's credential is written only where the deployed dfe-receiver reads one."""
+
+    @pytest.mark.parametrize("query", ["", "?dry_run=true"], ids=["real", "dry-run"])
+    @pytest.mark.parametrize(
+        ("relay", "status", "code"),
+        [
+            ("missing", 409, "relay_unsupported"),
+            ("open", 409, "relay_unsupported"),
+            ("broken", 500, "contract_unreadable"),
+        ],
+    )
+    def test_none_is_created_or_changed_and_one_is_deleted(
+        self, client, app, admin_headers, sources, receiver, query, relay, status, code
+    ):
+        receiver("read")
+        made = _site(client, admin_headers, writes=_writes(acme=["dns"]))
+        assert made.status_code == 201, made.text
+        etag = made.headers["ETag"]
+        receiver(relay)
+
+        created = _site(client, admin_headers, "south", query=query, writes=_writes(acme=["dns"]))
+        changed = _site(client, admin_headers, etag=etag, query=query, writes=_writes(beta=["dns"]))
+
+        for resp in (created, changed):
+            assert (resp.status_code, resp.json()["code"]) == (status, code), resp.text
+        assert _stored_tokens(app, "south") == []
+        assert client.get(NORTH, headers=admin_headers).headers["ETag"] == etag
+        assert _create(client, admin_headers).status_code == 201
+        assert _delete(client, admin_headers, "north", etag, query).status_code == 200
+
+    @pytest.mark.parametrize(("relay", "held"), [("read", True), ("missing", None)])
+    def test_the_overlay_sets_what_a_site_needs_and_the_next_sync_commits_nothing(
+        self, client, app, admin_headers, sources, tmp_path, receiver, relay, held
+    ):
+        receiver("read")
+        made = _site(client, admin_headers, writes=_writes(acme=["dns"]))
+        assert made.status_code == 201, made.text
+        receiver(relay)
+        gc = _wire(app, tmp_path)
+        doc = gc.get("helmvars", RECEIVER_OVERLAY)
+        set_path(doc, "config.routing.dlq.file_max_bytes", 2 << 20)
+        gc.put("helmvars", RECEIVER_OVERLAY, doc, "test", message="test: bound the dead letters")
+        sync = "/api/v1/apps/dfe-receiver/main/routing/sync"
+
+        first = client.post(sync, headers=admin_headers)
+        assert (first.status_code, first.json()["changed"]) == (200, True), first.text
+        config = gc.get("helmvars", RECEIVER_OVERLAY)["config"]
+        head = gc.head_revision()
+
+        assert get_path(config, "routing.dlq.file_durable") is held
+        assert get_path(config, "routing.dlq.file_max_bytes") == 2 << 20
+        assert get_path(config, "server.acknowledgements.enabled") is held
+        again = client.post(sync, headers=admin_headers)
+        assert (again.status_code, again.json()["changed"]) == (200, False), again.text
+        assert gc.head_revision() == head
+
+    def test_a_site_it_can_t_read_leaves_the_overlay_until_it_can(
+        self, client, app, admin_headers, sources, tmp_path, receiver
+    ):
+        gc = _wire(app, tmp_path)
+        receiver("read")
+        token = _site(client, admin_headers, writes=_writes(beta=["dns"])).json()["token"]
+
+        def bound() -> list[str]:
+            config = gc.get("helmvars", RECEIVER_OVERLAY)["config"]
+            return sorted(config["ingest_bindings"]["credentials"])
+
+        assert bound() == ["north"]
+        receiver("missing")
+        assert _create(client, admin_headers, listeners=["http"]).json()["apps_sync_error"] is None
+        assert bound() == ["agents"]
+        assert token not in _bearer(app, "http")
+
+        receiver("read")
+        assert _delete(client, admin_headers).status_code == 200
+        assert bound() == ["north"]
+        assert _bearer(app, "http") == _lines(token)
+
+
+class TestAChartDeployedWithoutSites:
+    """On Kubernetes a site waits for the charts to say the apps are deployed for one."""
+
+    @pytest.mark.parametrize("query", ["", "?dry_run=true"], ids=["real", "dry-run"])
+    @pytest.mark.parametrize(
+        ("target", "ready", "status"),
+        [
+            ("kubernetes", False, 409),
+            ("kubernetes", True, 201),
+            ("docker", False, 201),
+        ],
+    )
+    def test_a_site_is_created_only_where_the_apps_are_deployed_for_one(
+        self, client, app, admin_headers, sources, receiver, query, target, ready, status
+    ):
+        receiver("read")
+        app.state.settings.deployment.target = target
+        app.state.settings.ingest.relay_ready = ready
+
+        resp = _site(client, admin_headers, query=query, writes=_writes(acme=["dns"]))
+
+        if status == 409:
+            assert (resp.status_code, resp.json()["code"]) == (409, "relay_delivery_unsafe")
+            assert 'dfe.hyperi.io/relay: "true"' in resp.json()["detail"]
+        else:
+            assert resp.status_code == (200 if query else status), resp.text
+        assert bool(_stored_tokens(app, "north")) is (status == 201 and not query)
+        assert _create(client, admin_headers).status_code == 201
+
+    @pytest.mark.parametrize(("text", "ready"), [("true", True), ("false", False)])
+    def test_the_environment_sets_it(self, monkeypatch, text, ready):
+        monkeypatch.setenv("DFE_ENGINE_INGEST_RELAY_READY", text)
+
+        assert _get_env_overrides()["ingest"]["relay_ready"] is ready
+
+
+class TestASettingThatCouldLoseASitesRecords:
+    """Refused by name on every route that could deliver it, and mended through the same ones."""
+
+    ON = "routing.dlq.file_enabled"
+
+    @pytest.fixture
+    def base(self, app, tmp_path) -> Callable[[bool], None]:
+        """Write the receiver's base config on a Compose stack, its dead letter file on or off."""
+        directory = tmp_path / "base"
+        directory.mkdir()
+        app.state.settings.deployment.app_config_base_dir = str(directory)
+
+        def write(on: bool) -> None:
+            text = json.dumps({"routing": {"dlq": {"file_enabled": on}}})
+            (directory / "dfe-receiver.yaml").write_text(text, encoding="utf-8")
+
+        write(True)
+        return write
+
+    def _held(self, resp) -> None:
+        assert (resp.status_code, resp.json()["code"]) == (409, "relay_delivery_unsafe"), resp.text
+        assert self.ON in resp.json()["detail"]
+
+    @pytest.mark.parametrize("query", ["", "?dry_run=true"], ids=["real", "dry-run"])
+    def test_no_site_is_created_and_one_there_still_changes(
+        self, client, app, admin_headers, sources, tmp_path, receiver, base, query
+    ):
+        receiver("read")
+        _compose(app, tmp_path)
+        made = _site(client, admin_headers, writes=_writes(acme=["dns"]))
+        assert made.status_code == 201, made.text
+        base(False)
+
+        self._held(_site(client, admin_headers, "south", query=query, writes=_writes(acme=["dns"])))
+        assert _stored_tokens(app, "south") == []
+        south = SITES.format(org="acme", name="south")
+        assert client.get(south, headers=admin_headers).status_code == 404
+
+        etag = made.headers["ETag"]
+        changed = _site(client, admin_headers, etag=etag, query=query, writes=_writes(beta=["dns"]))
+        assert changed.status_code == 200, changed.text
+        assert changed.json()["apps_sync_error"] is None
+        assert _create(client, admin_headers).status_code == 201
+
+    @pytest.mark.parametrize("closes", [True, False], ids=["closing", "already-closed"])
+    def test_a_fault_landing_before_the_site_is_stored_refuses_it(
+        self, client, app, admin_headers, sources, tmp_path, receiver, base, monkeypatch, closes
+    ):
+        receiver("read")
+        _compose(app, tmp_path)
+        if not closes:
+            assert _create(client, admin_headers, listeners=["http"]).status_code == 201
+        _first_write_lands_before(monkeypatch, app, "put", lambda: base(False))
+
+        resp = _site(client, admin_headers, writes=_writes(acme=["dns"]))
+
+        self._held(resp)
+        assert _record(app, "north") is None
+        assert _stored_tokens(app, "north") == []
+        detail = resp.json()["detail"]
+        opening = "POST /api/v1/ingest/listeners/http/open"
+        assert ("No credential was created" in detail and opening in detail) is closes
+
+    def test_the_first_binding_waits_until_the_overlay_is_mended(
+        self, client, app, admin_headers, acme_admin, sources, tmp_path, receiver
+    ):
+        receiver("read")
+        assert _site(client, admin_headers, writes=_writes(acme=["dns"])).status_code == 201
+        receiver("missing")
+        gc = _wire(app, tmp_path)
+        doc = gc.get("helmvars", RECEIVER_OVERLAY)
+        set_path(doc, f"config.{self.ON}", False)
+        gc.put("helmvars", RECEIVER_OVERLAY, doc, "test", message="test: no dead letter file")
+        receiver("read")
+        head = gc.head_revision()
+
+        self._held(client.post(f"{RECEIVER_APP}/routing/sync", headers=admin_headers))
+        assert gc.head_revision() == head
+        # An instance whose source is gone, which the same pass removes after the receiver.
+        ghost = "dfe-fetcher-ghost-values"
+        deploy = {"service": "dfe-fetcher", "instance": "ghost"}
+        gc.put("helmvars", ghost, {"deploy": deploy}, "test", message="test: deploy ghost")
+        # Any other write that syncs the apps lands, and says why the overlay did not.
+        assert self.ON in _create(client, admin_headers).json()["apps_sync_error"]
+        assert ghost not in gc.list("helmvars")
+        scoped = _create(client, acme_admin, name="scoped").json()["apps_sync_error"]
+        assert scoped == "an app overlay was not written; the engine log has the reason"
+        head = gc.head_revision()
+        assert get_path(gc.get("helmvars", RECEIVER_OVERLAY), "config.ingest_bindings") is None
+        tenancy = Tenancy.read(app.state.org_registry)
+        registry = SourceRegistry(crud=gc)
+        done = derived.reconcile(gc, registry, app.state.settings, tenancy=tenancy)
+        assert not [change for change in done if "dfe-receiver" in change]
+
+        mended = client.put(
+            f"{RECEIVER_APP}/config",
+            json={"changes": {f"config.{self.ON}": True}},
+            headers=admin_headers,
+        )
+        assert mended.status_code == 200, mended.text
+        synced = client.post(f"{RECEIVER_APP}/routing/sync", headers=admin_headers)
+        assert (synced.status_code, synced.json()["changed"]) == (200, True), synced.text
+
+    def test_an_operator_s_config_write_is_judged(
+        self, client, app, admin_headers, sources, tmp_path, receiver
+    ):
+        receiver("read")
+        gc = _wire(app, tmp_path)
+        assert _site(client, admin_headers, writes=_writes(acme=["dns"])).status_code == 201
+
+        def put(on: bool):
+            return client.put(
+                f"{RECEIVER_APP}/config",
+                json={"changes": {f"config.{self.ON}": on}},
+                headers=admin_headers,
+            )
+
+        head = gc.head_revision()
+        self._held(put(False))
+        assert gc.head_revision() == head
+        change = {"cls": "helmvars", "name": RECEIVER_OVERLAY, "path": f"config.{self.ON}"}
+        action = {
+            "name": "drop-dead-letter-file",
+            "description": "drop the dead letter file",
+            "required_action": "action:invoke:drop-dead-letter-file",
+            "changes": [{**change, "value": False}],
+        }
+        actions = "/api/v1/governance"
+        made = client.post(f"{actions}/admin/actions", json=action, headers=admin_headers)
+        assert made.status_code == 201, made.text
+        head = gc.head_revision()
+        invoked = client.post(
+            f"{actions}/actions/drop-dead-letter-file/invoke", headers=admin_headers
+        )
+        assert (invoked.status_code, invoked.json()["code"]) == (422, "invalid_document")
+        assert self.ON in invoked.json()["detail"]
+        assert gc.head_revision() == head
+        assert put(True).status_code == 200
+
+    @pytest.mark.parametrize("operator", [True, False], ids=["operator", "engineer"])
+    @pytest.mark.parametrize("way", ["overlay-write", "action-validated", "action-invoked"])
+    def test_the_reason_goes_only_to_a_caller_who_may_list_a_site(
+        self,
+        client,
+        app,
+        admin_headers,
+        api_settings,
+        sources,
+        tmp_path,
+        receiver,
+        way,
+        operator,
+    ):
+        receiver("read")
+        gc = _wire(app, tmp_path)
+        assert _site(client, admin_headers, writes=_writes(acme=["dns"])).status_code == 201
+        head = gc.head_revision()
+        define_role(app, "engineer", ["helmvars:*", "governance:*", "action:*"], scoped=False)
+        caller = caller_in_group(
+            app, api_settings, "engineer-without-orgs", roles=["engineer"], org_ids=[]
+        )
+        if operator:
+            caller = client
+            caller.headers.update(admin_headers)
+        path = f"config.{self.ON}"
+        action = {
+            "name": "tune-receiver",
+            "description": "change one receiver setting",
+            "required_action": "action:invoke:tune-receiver",
+            "changes": [
+                {"cls": "helmvars", "name": RECEIVER_OVERLAY, "path": path, "value": False}
+            ],
+        }
+        actions = "/api/v1/governance"
+        if way == "action-invoked":
+            assert caller.post(f"{actions}/admin/actions", json=action).status_code == 201
+            head = gc.head_revision()
+
+        with _logged() as lines:
+            if way == "overlay-write":
+                url = f"/api/v1/helm/files/{RECEIVER_OVERLAY}/vars/{path}"
+                resp = caller.put(url, json={"value": False})
+            elif way == "action-validated":
+                resp = caller.post(f"{actions}/admin/actions/validate", json=action)
+            else:
+                resp = caller.post(f"{actions}/actions/tune-receiver/invoke")
+
+        answers = {
+            "overlay-write": (409, "relay_delivery_unsafe" if operator else "setting_refused"),
+            "action-validated": (200, None),
+            "action-invoked": (422, "invalid_document"),
+        }
+        assert (resp.status_code, resp.json().get("code")) == answers[way], resp.text
+        assert self.ON in resp.text
+        for word in ("relay", "remote site", "credential"):
+            assert (word in resp.text) is operator, resp.text
+        reason = "With a relay credential, dfe-receiver could lose"
+        assert (reason in resp.text) is operator
+        assert operator or [line for line in lines if reason in line]
+        assert gc.head_revision() == head
+
+    @pytest.mark.parametrize(
+        ("setting", "value", "when", "status", "code"),
+        [
+            (ON, False, "a-site-is-read-only-after-the-dry-run", 422, "invalid_document"),
+            (ON, False, "a-credential-does-not-load", 422, "invalid_document"),
+            ("extraEnv", "9" * 5000, "a-site-is-held", 422, "invalid_document"),
+            (ON, {"$unset": True}, "no-overlay-is-there", 200, None),
+        ],
+    )
+    def test_an_action_answers_each_refusal_by_its_code(
+        self,
+        client,
+        app,
+        admin_headers,
+        sources,
+        tmp_path,
+        receiver,
+        monkeypatch,
+        setting,
+        value,
+        when,
+        status,
+        code,
+    ):
+        receiver("read")
+        gc = _wire(app, tmp_path)
+        path = f"config.{setting}"
+        if setting == "extraEnv":
+            path = "extraEnv.DFE_RECEIVER_ROUTING__DLQ__FILE_MAX_BYTES"
+        name = RECEIVER_OVERLAY
+        if when == "no-overlay-is-there":
+            name = "dfe-receiver-spare-values"
+        action = {
+            "name": "tune-receiver",
+            "description": "change one receiver setting",
+            "required_action": "action:invoke:tune-receiver",
+            "changes": [{"cls": "helmvars", "name": name, "path": path, "value": value}],
+        }
+        actions = "/api/v1/governance"
+        made = client.post(f"{actions}/admin/actions", json=action, headers=admin_headers)
+        assert made.status_code == 201, made.text
+
+        if when != "no-overlay-is-there":
+            assert _site(client, admin_headers, writes=_writes(acme=["dns"])).status_code == 201
+        raced: list[bool] = []
+        if when == "a-site-is-read-only-after-the-dry-run":
+            # The dry run judges no site, and the write does.
+            held = source_registry.current_tenancy()
+            monkeypatch.setattr(source_registry, "_tenancy_reader", Tenancy)
+            real = governance_api.route_write
+
+            def racing(**kwargs):
+                raced.append(True)
+                monkeypatch.setattr(source_registry, "_tenancy_reader", lambda: held)
+                return real(**kwargs)
+
+            monkeypatch.setattr(governance_api, "route_write", racing)
+        if when == "a-credential-does-not-load":
+            credentials = app.state.org_registry.ingest_credentials
+            monkeypatch.setattr(credentials, "list", _raising(ValueError("north.yaml")))
+
+        head = gc.head_revision()
+
+        resp = client.post(f"{actions}/actions/tune-receiver/invoke", headers=admin_headers)
+
+        assert (resp.status_code, resp.json().get("code")) == (status, code), resp.text
+        assert bool(raced) is (when == "a-site-is-read-only-after-the-dry-run"), resp.text
+        assert status == 422 or resp.json()["changed"] is False
+        assert gc.head_revision() == head
+
+    def test_an_undeploy_is_judged_by_the_base_config_it_leaves(
+        self, client, app, admin_headers, sources, tmp_path, receiver, base
+    ):
+        receiver("read")
+        gc = _compose(app, tmp_path)
+        doc = gc.get("helmvars", RECEIVER_OVERLAY)
+        set_path(doc, f"config.{self.ON}", True)
+        gc.put("helmvars", RECEIVER_OVERLAY, doc, "test", message="test: keep a dead letter file")
+        assert _site(client, admin_headers, writes=_writes(acme=["dns"])).status_code == 201
+        base(False)
+
+        self._held(client.delete(RECEIVER_APP, headers=admin_headers))
+        assert RECEIVER_OVERLAY in gc.list("helmvars")
+
+        base(True)
+        gone = client.delete(RECEIVER_APP, headers=admin_headers)
+        assert gone.status_code == 200, gone.text
+        assert RECEIVER_OVERLAY not in gc.list("helmvars")
+
+    def test_a_source_whose_app_must_stay_parks_no_copy_of_it(
+        self, client, app, admin_headers, sources, tmp_path, receiver, base
+    ):
+        receiver("read")
+        app.state.settings.deployment.hosted_instances = "dfe-transform-vrl=edge"
+        gc = _compose(app, tmp_path)
+        assert _deploy_vrl(client, admin_headers, "edge").status_code == 200
+        program = "/api/v1/apps/dfe-transform-vrl/edge/files/transforms/010_a.vrl"
+        wrote = client.put(program, json={"content": ".a = 1\n"}, headers=admin_headers)
+        assert wrote.status_code == 200, wrote.text
+        assert _site(client, admin_headers, writes=_writes(acme=["dns"])).status_code == 201
+        # After the site, because its sync compiles this block again.
+        vrl = instances.instance_of("dfe-transform-vrl", "edge")
+        doc = gc.get("helmvars", vrl.overlay_name)
+        set_path(doc, "config.source.acknowledgements.enabled", True)
+        gc.put("helmvars", vrl.overlay_name, doc, "test", message="test: hold the input")
+        (tmp_path / "base" / "dfe-transform-vrl.yaml").write_text(
+            json.dumps({"source": {"acknowledgements": {"enabled": False}}}), encoding="utf-8"
+        )
+
+        slept = client.patch(
+            "/api/v1/sources/edge", json={"state": "dormant"}, headers=admin_headers
+        )
+
+        assert slept.status_code == 200, slept.text
+        assert "source.acknowledgements" in slept.json()["apps_sync_error"]
+        assert gc.get("helmvars", vrl.overlay_name) == doc
+        assert vrl.parked_name not in gc.list("helmvars")

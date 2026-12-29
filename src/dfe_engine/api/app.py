@@ -889,7 +889,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     from dfe_engine.source.registry import read_tenancy_from
 
     # A source save checks a fetched source's org against the one shared fetcher.
-    read_tenancy_from(functools.partial(Tenancy.read, app.state.org_registry))
+    read_tenancy_from(
+        functools.partial(Tenancy.read, app.state.org_registry),
+        hold=app.state.org_registry.bearer_lock,
+    )
 
     def sweep_topics(transforms: set[str] | None) -> None:
         # Not awaited: nothing is served until startup returns, and each broker call can stall.

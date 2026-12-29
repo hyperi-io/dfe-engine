@@ -8,7 +8,6 @@
 
 """The catalogue routes, over the installed dfe-schemas catalogue and a mounted elastic contract."""
 
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -72,12 +71,9 @@ def _create(client: TestClient, headers: dict[str, str], entry: str, body: dict[
 
 
 @pytest.fixture(autouse=True)
-def _no_contract(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """A deployment that mounts no app contracts, and none held after the test."""
+def _no_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A deployment that mounts no app contracts."""
     monkeypatch.setenv(contract.CONTRACT_DIR_ENV, str(NO_CONTRACT))
-    contract.reload_contracts()
-    yield
-    contract.reload_contracts()
 
 
 @pytest.fixture
@@ -91,7 +87,6 @@ def agent_catalogue(monkeypatch: pytest.MonkeyPatch) -> None:
 def elastic_contract(monkeypatch: pytest.MonkeyPatch) -> None:
     """A deployment that mounts the trimmed dfe-transform-elastic contract."""
     monkeypatch.setenv(contract.CONTRACT_DIR_ENV, str(ELASTIC_CONTRACT))
-    contract.reload_contracts()
 
 
 class TestListCatalogue:

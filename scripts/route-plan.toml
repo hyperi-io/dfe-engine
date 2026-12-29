@@ -198,6 +198,7 @@ routes = [
   { old = "DELETE /api/v1/orgs/{org}/ingest-credentials/{credential}", status = "unchanged" },
   { old = "GET /api/v1/orgs/{org}/ingest-credentials/{credential}", status = "unchanged" },
   { old = "PUT /api/v1/orgs/{org}/ingest-credentials/{credential}", status = "unchanged" },
+  { old = "DELETE /api/v1/orgs/{org}/ingest-credentials/{credential}/previous-token", status = "unchanged" },
   { old = "POST /api/v1/orgs/{org}/ingest-credentials/{credential}/rotate", status = "unchanged" },
   { old = "GET /api/v1/packs", status = "unchanged" },
   { old = "GET /api/v1/packs/{name}", status = "unchanged" },

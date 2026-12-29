@@ -21,7 +21,7 @@ every doc-level operation keeps working against the manifest unchanged.
 
 import builtins
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from stat import S_ISREG
@@ -184,6 +184,9 @@ class GitCrud:
     standard (Task 1.14).
     """
 
+    relays_without_orgs: bool = False
+    """Whether a write check that can read no orgs counts a relay credential as held."""
+
     def __init__(
         self,
         repo: GitopsRepo,
@@ -306,6 +309,37 @@ class GitCrud:
             cls.check(name, doc)
         if cls.repo_check is not None:
             cls.repo_check(self, name, doc)
+        if cls.publish_check is not None:
+            rel = self._rel(cls, name)
+            cls.publish_check(self, {rel: yaml_dump_string(doc, target=f"deploy-repo:{rel}")}, [])
+
+    def check_delete(self, cls_name: str, name: str) -> None:
+        """Run what a delete would be judged by, as :meth:`check` does for a write."""
+        cls = self._cls(cls_name)
+        self._check_delete(cls, name)
+        if cls.publish_check is not None:
+            cls.publish_check(self, {}, [self._rel(cls, name)])
+
+    def _check_delete(self, cls: ResourceClass, name: str) -> None:
+        """Run the class's own ``delete_check`` before a delete, where it names one."""
+        if cls.delete_check is not None:
+            cls.delete_check(self, name)
+
+    def admit_publish(
+        self, artifacts: Mapping[str, str | bytes], deletions: builtins.list[str]
+    ) -> None:
+        """Run every class's ``publish_check`` over a write about to be committed."""
+        for cls in self._registry.all():
+            if cls.publish_check is not None:
+                cls.publish_check(self, artifacts, deletions)
+
+    @contextmanager
+    def _holding(self, *classes: ResourceClass) -> Generator[None]:
+        """Hold what each class's checks rely on, from them to the commit."""
+        with ExitStack() as held:
+            for hold in dict.fromkeys(cls.hold for cls in classes if cls.hold is not None):
+                held.enter_context(hold())
+            yield
 
     def _yaml(self, resource_class: ResourceClass, name: str, rel: str, doc: dict) -> str:
         """*doc* as YAML that reads back as *doc*, the one way a resource reaches a commit.
@@ -585,6 +619,7 @@ class GitCrud:
                 expected_head=base_revision,
                 create_only=create_only,
                 edits=edits,
+                admit=self.admit_publish,
             )
         except GitopsHeadMovedError as exc:
             raise self._conflict(cls_name, name) from exc
@@ -616,15 +651,16 @@ class GitCrud:
         cls = self._cls(cls_name)
         msg = with_actor(message or f"{cls.name}({name}): update by {actor}", actor)
         rel = self._rel(cls, name)
-        return self._publish(
-            cls_name,
-            name,
-            {rel: self._yaml(cls, name, rel, doc)},
-            msg,
-            base_revision=base_revision,
-            branch=branch,
-            create_only=create_only,
-        )
+        with self._holding(cls):
+            return self._publish(
+                cls_name,
+                name,
+                {rel: self._yaml(cls, name, rel, doc)},
+                msg,
+                base_revision=base_revision,
+                branch=branch,
+                create_only=create_only,
+            )
 
     def put_many(
         self,
@@ -661,24 +697,27 @@ class GitCrud:
         """
         if bundles := [f"{c}/{n}" for c, n in deletions if self._cls(c).is_bundle]:
             raise ValueError(f"a bundle is deleted by itself: {', '.join(bundles)}")
-        artifacts: dict[str, str] = {}
-        for cls_name, name, doc in items:
-            cls = self._cls(cls_name)
-            rel = self._rel(cls, name)
-            artifacts[rel] = self._yaml(cls, name, rel, doc)
         named = [(cls_name, name) for cls_name, name, _ in items] + list(deletions)
-        if not named:
-            return PublishResult(changed=False)
-        return self._publish(
-            *named[0],
-            artifacts,
-            with_actor(message, actor),
-            base_revision=base_revision,
-            branch=branch,
-            deletions=[self._rel(self._cls(cls_name), name) for cls_name, name in deletions],
-            create_only=create_only,
-            edits=[self._rel(self._cls(cls_name), name) for cls_name, name in edits],
-        )
+        with self._holding(*(self._cls(cls_name) for cls_name, _ in named)):
+            artifacts: dict[str, str] = {}
+            for cls_name, name, doc in items:
+                cls = self._cls(cls_name)
+                rel = self._rel(cls, name)
+                artifacts[rel] = self._yaml(cls, name, rel, doc)
+            for cls_name, name in deletions:
+                self._check_delete(self._cls(cls_name), name)
+            if not named:
+                return PublishResult(changed=False)
+            return self._publish(
+                *named[0],
+                artifacts,
+                with_actor(message, actor),
+                base_revision=base_revision,
+                branch=branch,
+                deletions=[self._rel(self._cls(cls_name), name) for cls_name, name in deletions],
+                create_only=create_only,
+                edits=[self._rel(self._cls(cls_name), name) for cls_name, name in edits],
+            )
 
     def payloads(self, cls_name: str, name: str) -> builtins.list[str]:
         """Every payload file in a bundle, as bundle-relative posix paths."""
@@ -772,14 +811,15 @@ class GitCrud:
         _set_path(doc, dotpath, value)
         msg = with_actor(message or f"{cls.name}({name}): set {dotpath} by {actor}", actor)
         rel = self._rel(cls, name)
-        return self._publish(
-            cls_name,
-            name,
-            {rel: self._yaml(cls, name, rel, doc)},
-            msg,
-            base_revision=base_revision,
-            branch=branch,
-        )
+        with self._holding(cls):
+            return self._publish(
+                cls_name,
+                name,
+                {rel: self._yaml(cls, name, rel, doc)},
+                msg,
+                base_revision=base_revision,
+                branch=branch,
+            )
 
     def delete_key(
         self,
@@ -830,12 +870,14 @@ class GitCrud:
                     self._rel_payload(cls, name, p) for p in self._payload_names(cls, name)
                 ]
         msg = with_actor(message or f"{cls.name}({name}): delete by {actor}", actor)
-        return self._publish(
-            cls_name,
-            name,
-            {},
-            msg,
-            base_revision=base_revision,
-            branch=branch,
-            deletions=deletions,
-        )
+        with self._holding(cls):
+            self._check_delete(cls, name)
+            return self._publish(
+                cls_name,
+                name,
+                {},
+                msg,
+                base_revision=base_revision,
+                branch=branch,
+                deletions=deletions,
+            )

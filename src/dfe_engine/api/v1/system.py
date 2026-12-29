@@ -44,6 +44,7 @@ from dfe_engine.api.deps import (
     SourceReg,
     get_clickhouse_client,
     get_interactive_clickhouse_client,
+    get_source_registry,
     refuse_without_grant,
     require_action,
     require_retention_setting_reauth,
@@ -91,7 +92,7 @@ from dfe_engine.schema.retention import (
 )
 from dfe_engine.source.flow import runs_per_source_apps
 from dfe_engine.source.models import Source
-from dfe_engine.source.registry import SourceCoreResourceError, SourceNotFoundError
+from dfe_engine.source.registry import SourceCoreResourceError, SourceNotFoundError, holding_tenancy
 from dfe_engine.source.type_registry import MAX_COLUMN_TEXT_LENGTH
 from dfe_engine.yaml_health import write_health
 
@@ -764,6 +765,12 @@ async def require_your_org_change_reauth(
         Depends(require_your_org_change_reauth),
     ],
     responses={
+        409: {
+            "description": (
+                "source_bound: a site writes a source that names no org to your org, "
+                "so take it out of that site's writes first"
+            ),
+        },
         412: {"description": "A precondition failed: your org changed, or one is already named"},
         422: {"description": "unknown_org: no enabled org of that name is registered"},
         428: {"description": "precondition_required: send If-None-Match: * or If-Match"},
@@ -791,9 +798,11 @@ def put_organisation(
     if (org is None) or (not (org.enabled)):
         raise ProblemError(422, f"No enabled org {body.name!r} is registered", code="unknown_org")
     response.headers["ETag"] = etag_of({"name": body.name})
-    if dry_run:
-        return _your_organisation(name=body.name, request=request)
-    store.set(actor=user.user_id, name=body.name)
+    with holding_tenancy():
+        get_source_registry().refuse_home_change(body.name)
+        if dry_run:
+            return _your_organisation(name=body.name, request=request)
+        store.set(actor=user.user_id, name=body.name)
     audit_org_change(admin_id=user.user_id, change="home", org_name=body.name)
     logger.info("your organisation set via API", actor=user.user_id, org=body.name)
     # The apps stamp your org's tenant id on a record naming no org, so they recompile now.

@@ -22,6 +22,7 @@ from dfe_engine.appmgmt import catalogue, instances, routing
 from dfe_engine.appmgmt.catalogue import Multiplicity
 from dfe_engine.appmgmt.scaling import DeployTarget
 from dfe_engine.appmgmt.seed_instances import SEED_INSTANCE
+from dfe_engine.gitcrud.engine import ResourceNotFoundError, get_path
 from dfe_engine.gitcrud.staged import StagedCrud
 from dfe_engine.packs.change import PackChangeError
 from dfe_engine.packs.manifest import AppNeed
@@ -62,7 +63,22 @@ class PackApps:
     def engine_paths(self, overlay: str) -> tuple[str, ...]:
         """Each block the engine compiles into *overlay* from the sources."""
         app = catalogue.APP_CATALOGUE.get(self.service(overlay))
-        return tuple(sorted(app.routing_paths.values())) if app is not None else ()
+        if app is None:
+            return ()
+        paths = dict(app.routing_paths)
+        acknowledgements = paths.get(routing.ACKNOWLEDGEMENTS_BLOCK)
+        # The engine only writes true there, so any other value is an operator's edit.
+        if acknowledgements and self._stored(overlay, acknowledgements) not in (None, True):
+            del paths[routing.ACKNOWLEDGEMENTS_BLOCK]
+        return tuple(sorted(paths.values()))
+
+    def _stored(self, overlay: str, path: str) -> Any:
+        """What *overlay* holds at *path*, None where it holds nothing that loads."""
+        try:
+            doc = self._view.get(instances.HELMVARS_CLASS, overlay)
+        except (ResourceNotFoundError, *STORED_YAML_ERRORS):
+            return None
+        return get_path(doc, path)
 
     def overlays(self, needs: Sequence[AppNeed]) -> dict[str, dict[str, Any]]:
         """Return the overlay each stack-wide app runs from, by its name.

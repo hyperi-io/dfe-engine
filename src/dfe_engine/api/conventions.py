@@ -61,6 +61,7 @@ SINGLETONS = frozenset(
         "identity",
         "ingest",
         "organisation",
+        "previous-token",
         "retention",
         "sensitive-attributes",
         "state",

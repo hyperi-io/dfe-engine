@@ -25,9 +25,12 @@ from starlette.routing import BaseRoute
 
 from dfe_engine.api.middleware.access_log import route_template
 from dfe_engine.auth.accounts import AccountFileError
+from dfe_engine.auth.models import AuthContext
 from dfe_engine.http_errors import failure_reference, referenced
 from dfe_engine.log_limit import LineLimit
+from dfe_engine.orgs.credential_lock import CredentialLockError
 from dfe_engine.source.registry import SourceUnreadableError
+from dfe_engine.source.site_writes import SourceBoundError
 
 TOPICS_NOT_CREATED = "topics_not_created"
 ACCESS_RULES_NOT_APPLIED = "access_rules_not_applied"
@@ -58,6 +61,8 @@ class ErrorCode:
     UNRESOLVED_REFERENCE = "unresolved_reference"
     TOO_MANY_TASKS = "too_many_tasks"
     DEPLOY_REPO_BUSY = "deploy_repo_busy"
+    CREDENTIALS_BUSY = "credentials_busy"
+    SETTING_REFUSED = "setting_refused"
 
 
 def empty_filter_refusal(result: Any) -> ProblemError | None:
@@ -88,6 +93,9 @@ def empty_filter_refusal(result: Any) -> ProblemError | None:
 SERVICE_UNAVAILABLE_MESSAGE = "Backing service is unreachable, retry shortly"
 SECRETS_UNAVAILABLE_MESSAGE = (
     "The secrets backend refused the request, and the engine log has the reason"
+)
+CREDENTIALS_BUSY_MESSAGE = (
+    "Another change to the ingest credentials is still running, so send the request again"
 )
 GITOPS_UNAVAILABLE_MESSAGE = "The deploy repo is unreachable, retry in {seconds}s"
 GITOPS_HELD_MESSAGE = (
@@ -254,6 +262,39 @@ def backend_failure(
     return ProblemError(status_code, referenced(told, reference), code=code, headers=headers)
 
 
+def setting_refused(
+    request: Request, user: AuthContext, exc: Exception, *, event: str
+) -> ProblemError | None:
+    """409 ``setting_refused`` where *user* may not be told *exc*'s text, None where they may."""
+    from dfe_engine.api.deps import without_relay_reason
+
+    told = without_relay_reason(request, user, exc)
+    if told is None:
+        return None
+    return backend_failure(
+        409,
+        ErrorCode.SETTING_REFUSED,
+        told,
+        exc,
+        event=event,
+        route=route_template(request.scope),
+    )
+
+
+def credentials_busy(exc: CredentialLockError) -> ProblemError | None:
+    """503 ``credentials_busy`` for a wait that ran out, None where the lock file itself failed."""
+    if exc.__cause__ is not None:
+        return None
+    return backend_failure(
+        503,
+        ErrorCode.CREDENTIALS_BUSY,
+        CREDENTIALS_BUSY_MESSAGE,
+        exc,
+        event="ingest credentials busy",
+        headers={"Retry-After": "1"},
+    )
+
+
 def engine_message(exc: BaseException, fallback: str, *, event: str, **fields: Any) -> str:
     """``exc``'s own message when the engine wrote it, else ``fallback`` with its text logged.
 
@@ -332,7 +373,7 @@ def install_exception_handlers(app: FastAPI) -> None:
     from dfe_engine.api.password_floor import count_floor_refusal, is_floor_refusal
     from dfe_engine.api.task_manager import TaskCapacityError
     from dfe_engine.api.v1.scim import SCIM_ROOT, scim_error
-    from dfe_engine.appmgmt.appconfig import SharedInstanceConflictError
+    from dfe_engine.appmgmt.appconfig import OverlayConflictError
     from dfe_engine.appmgmt.contract import RefusedConfigError
     from dfe_engine.auth.api_keys import UnreadableKeyFileError
     from dfe_engine.auth.auth_settings import AuthSettingsError
@@ -539,6 +580,13 @@ def install_exception_handlers(app: FastAPI) -> None:
         )
         return problem_response(error.problem, error.headers)
 
+    @app.exception_handler(CredentialLockError)
+    async def credential_lock_kept(request: Request, exc: CredentialLockError):
+        error = credentials_busy(exc)
+        if error is None:
+            return await secrets_unavailable(request, exc)
+        return problem_response(error.problem, error.headers)
+
     # Starlette matches the most derived handler, so this wins over SecretsError.
     @app.exception_handler(SecretNameHeldError)
     async def secret_name_held(_request: Request, exc: SecretNameHeldError):
@@ -557,10 +605,27 @@ def install_exception_handlers(app: FastAPI) -> None:
     async def auth_settings_unusable(_request: Request, exc: AuthSettingsError):
         return _answer(503, ErrorCode.SERVICE_UNAVAILABLE, str(exc))
 
-    # Any write path that would give a shared container an instance it cannot run.
-    @app.exception_handler(SharedInstanceConflictError)
-    async def shared_instance_conflict(_request: Request, exc: SharedInstanceConflictError):
-        return _answer(409, exc.code, str(exc))
+    # Any write path to a source, whoever the caller.
+    @app.exception_handler(SourceBoundError)
+    async def source_bound(request: Request, exc: SourceBoundError):
+        from dfe_engine.api.deps import get_current_user, source_bound_detail
+
+        user = await get_current_user(request)
+        error = setting_refused(request, user, exc, event="source write refused")
+        if error is None:
+            return _answer(409, "source_bound", source_bound_detail(request, user, exc))
+        return problem_response(error.problem, error.headers)
+
+    # Any write path to an overlay this deployment cannot run, or cannot run safely.
+    @app.exception_handler(OverlayConflictError)
+    async def overlay_conflict(request: Request, exc: OverlayConflictError):
+        from dfe_engine.api.deps import get_current_user
+
+        user = await get_current_user(request)
+        error = setting_refused(request, user, exc, event="overlay write refused")
+        if error is None:
+            return _answer(409, exc.code, str(exc))
+        return problem_response(error.problem, error.headers)
 
     @app.exception_handler(ResourceNotFoundError)
     async def resource_not_found(_request: Request, _exc: ResourceNotFoundError):

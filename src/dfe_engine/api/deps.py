@@ -28,6 +28,7 @@ from dfe_engine.api.errors import backend_failure
 from dfe_engine.api.metrics import ApiMetrics
 from dfe_engine.api.password_change import refuse_until_password_changed
 from dfe_engine.api.recovery_session import refuse_outside_recovery
+from dfe_engine.appmgmt.relay_delivery import RelayDeliveryError
 from dfe_engine.auth import (
     AuthContext,
     AuthorizationError,
@@ -54,6 +55,7 @@ from dfe_engine.auth.jit import (
 )
 from dfe_engine.auth.membership import groups_held_by
 from dfe_engine.auth.models import ORG_ADMIN_ROLE, held_grants, is_platform_role, platform_caller
+from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.auth.reauth import REAUTH_HEADER, ReauthKind, grant_allows, grant_target
 from dfe_engine.auth.recovery_tokens import SUBJECT_PREFIX as RECOVERY_SUBJECT_PREFIX
 from dfe_engine.auth.roles import RoleConfig
@@ -63,10 +65,11 @@ from dfe_engine.gitcrud.retention import effective_settings
 from dfe_engine.http_errors import describe_http_error, failure_reference
 from dfe_engine.orgs.registry import UnreadableOrgError
 from dfe_engine.orgs.role_groups import org_role_groups_held
-from dfe_engine.orgs.tenancy import Tenancy
+from dfe_engine.orgs.tenancy import Tenancy, without_relays
 from dfe_engine.orgs.tenant_scope import org_tenant_ids, resolve_orgs
 from dfe_engine.secrets import DfeSecrets, build_secret_mirror, build_secrets
 from dfe_engine.settings import DFESettings, is_dev_posture
+from dfe_engine.source.site_writes import SourceBoundError
 
 if TYPE_CHECKING:
     from dfe_engine.auth.jwt_authority import JwtAuthority
@@ -1261,6 +1264,41 @@ def held_org_names(request: Request, user: AuthContext, action: str) -> set[str]
     if not request.app.state.settings.auth.enabled or reads_every_org(request, user, action):
         return None
     return {org.name for org in held_orgs(request, user, action)}
+
+
+def sees_relays(request: Request, user: AuthContext, action: str) -> bool:
+    """Whether *user*'s ``action`` covers every org, as a relay credential's readers need."""
+    return held_org_names(request, user, scopes_dict[action]) is None
+
+
+def source_bound_detail(request: Request, user: AuthContext, exc: SourceBoundError) -> str:
+    """*exc*'s text, naming the sites for a caller who may list them."""
+    if not sees_relays(request, user, "org_read"):
+        return str(exc)
+    named = ", ".join(f"'{site}'" for site in exc.sites)
+    return f"{exc}. Sites that write it: {named}"
+
+
+def without_relay_reason(request: Request, user: AuthContext, exc: Exception) -> str | None:
+    """What replaces *exc*'s text for a caller who may not know a relay credential exists.
+
+    Returns:
+        The replacement, None where *exc* says nothing of one or *user* may know.
+    """
+    if not isinstance(exc, RelayDeliveryError | SourceBoundError):
+        return None
+    if sees_relays(request, user, "org_read"):
+        return None
+    if isinstance(exc, SourceBoundError):
+        return "This change can't be made to the source here"
+    if not exc.settings:
+        return "This change can't be made here"
+    return f"{', '.join(exc.settings)} can't be changed like this here"
+
+
+def shown_bindings(request: Request, user: AuthContext, doc: Any) -> Any:
+    """*doc* as *user* reads it, with no relay binding they may not list."""
+    return doc if sees_relays(request, user, "org_read") else without_relays(doc)
 
 
 def unheld_orgs(

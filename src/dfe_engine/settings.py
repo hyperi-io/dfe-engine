@@ -2610,6 +2610,15 @@ class IngestSettings(BaseModel):
             "Empty writes none. The engine needs get and update on that one Secret."
         ),
     )
+    relay_ready: bool = Field(
+        default=False,
+        description=(
+            "Whether the chart deployed dfe-receiver and dfe-loader with the settings and the "
+            "volume a remote site's records need. The dfe-infra charts set it where the Argo CD "
+            'cluster Secret has the annotation dfe.hyperi.io/relay: "true". While it is false on Kubernetes the '
+            "engine creates no relay credential. DFE_ENGINE_INGEST_RELAY_READY."
+        ),
+    )
 
     @field_validator("bearer_secret")
     @classmethod
@@ -3198,6 +3207,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
     (
         _bool,
         {
+            "DFE_ENGINE_INGEST_RELAY_READY": "ingest.relay_ready",
             "DFE_ENGINE_CLICKHOUSE_BOOTSTRAP_TABLES": "clickhouse.bootstrap_tables",
             "DFE_ENGINE_CLICKHOUSE_SECURE": "clickhouse.secure",
             "DFE_ENGINE_CLICKHOUSE_CLOUD_AUTOWAKE": "clickhouse.cloud.autowake",

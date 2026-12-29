@@ -21,6 +21,7 @@ from scalo.logger import logger
 from dfe_engine.schema.core_schema import landing_table_name
 from dfe_engine.source.models import Source
 from dfe_engine.source.registry import SourceNotFoundError, SourceUnreadableError
+from dfe_engine.source.site_writes import SourceBoundError
 from dfe_engine.yaml_utils import yaml_load
 
 if TYPE_CHECKING:
@@ -55,7 +56,11 @@ def _drop_stale_core_sources(registry: SourceRegistry, settings: Any, *, keep: s
             stale = None
         if stale is not None and stale.resource_type != "core":
             continue
-        registry.delete_source(name, created_by="engine", core_reconcile=True, expect=stale)
+        try:
+            registry.delete_source(name, created_by="engine", core_reconcile=True, expect=stale)
+        except SourceBoundError as exc:
+            logger.warning("old landing source kept", source=name, sites=exc.sites, error=str(exc))
+            continue
         try:
             store.delete_source_records(name)
         except OSError as exc:
