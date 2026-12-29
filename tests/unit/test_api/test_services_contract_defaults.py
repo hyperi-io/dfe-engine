@@ -7,7 +7,6 @@ restated in the engine to drift.
 
 import json
 import shutil
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -29,15 +28,13 @@ APPS = {
 
 
 @pytest.fixture
-def mounted(tmp_path, monkeypatch) -> Iterator[Path]:
+def mounted(tmp_path, monkeypatch) -> Path:
     """Each app's emitted contract under one directory, as a deployment mounts them."""
     root = tmp_path / "contract"
     for service, emitted in APPS.items():
         shutil.copytree(emitted, root / f"{catalogue.PROJECT_PREFIX}{service}")
     monkeypatch.setenv(contract.CONTRACT_DIR_ENV, str(root))
-    contract.reload_contracts()
-    yield root
-    contract.reload_contracts()
+    return root
 
 
 def _stored(client, headers, service: str, instance: str, config: dict | None = None) -> None:
@@ -166,11 +163,9 @@ def test_with_no_contract_mounted_only_the_stored_keys_are_served(
     client, admin_headers, monkeypatch
 ):
     monkeypatch.setenv(contract.CONTRACT_DIR_ENV, "/nonexistent/contract")
-    contract.reload_contracts()
     _stored(client, admin_headers, "loader", "bare", {"buffer": {"flush_rows": 5}})
     served = client.get("/api/v1/services/loader/bare", headers=admin_headers).json()
     assert served["config"] == {"buffer": {"flush_rows": 5}}
-    contract.reload_contracts()
 
 
 @pytest.mark.parametrize(
@@ -186,7 +181,6 @@ def test_an_unreadable_contract_answers_as_the_contract_routes_do(
 ):
     _stored(client, admin_headers, "loader", "bare")
     (mounted / "dfe-loader" / contract.SCHEMA_FILE).write_text("{not json", encoding="utf-8")
-    contract.reload_contracts()
     kwargs = {} if method == "get" else {"json": {}}
     resp = getattr(client, method)(url, headers=admin_headers, **kwargs)
     assert resp.status_code == 500, resp.text

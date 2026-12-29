@@ -14,7 +14,8 @@ the class level - never per file or per field (see docs/architecture.md, "Govern
 Ops").
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
@@ -60,6 +61,9 @@ class ResourceClass:
                 the class, and raises to refuse a doc its reader would refuse.
     repo_check  opt-in: as ``check``, with the deploy repo being written first, for
                 a refusal that reads the resource's siblings.
+    publish_check  opt-in: called with the deploy repo, the files a write puts and the
+                paths it removes, under the writer lock on the tree the write goes onto,
+                and raises to refuse it.
     """
 
     name: str
@@ -72,6 +76,11 @@ class ResourceClass:
     nested: bool = False
     check: Callable[[str, dict], None] | None = field(default=None, compare=False)
     repo_check: Callable[[Any, str, dict], None] | None = field(default=None, compare=False)
+    delete_check: Callable[[Any, str], None] | None = field(default=None, compare=False)
+    hold: Callable[[], AbstractContextManager[Any]] | None = field(default=None, compare=False)
+    publish_check: Callable[[Any, Mapping[str, str | bytes], list[str]], None] | None = field(
+        default=None, compare=False
+    )
 
     @property
     def is_bundle(self) -> bool:

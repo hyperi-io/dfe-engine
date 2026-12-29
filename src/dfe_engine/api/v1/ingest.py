@@ -822,7 +822,8 @@ def _covering(
     return [
         ListenerCredential(org=c.org, name=c.name, listeners=c.listeners)
         for c in credentials
-        if shown is None or c.org in shown
+        # A relay credential is shown only to a caller who reads every org.
+        if shown is None or (c.relay is None and c.org in shown)
     ]
 
 
@@ -833,7 +834,7 @@ def _in_use(
     seen = _covering(holders, shown)
     named = [f"'{c.name}' of org '{c.org}'" for c in seen]
     if hidden := len(holders) - len(seen):
-        named.append(f"{hidden} of orgs you can't read")
+        named.append(f"{hidden} you can't read")
     return ProblemError(
         409,
         f"Listener '{listener}' is covered by ingest credential {', '.join(named)}. Delete the "

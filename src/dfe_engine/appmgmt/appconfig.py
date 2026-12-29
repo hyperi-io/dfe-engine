@@ -142,11 +142,17 @@ class AppConfigError(RuntimeError):
     """Raised when a rendered config cannot be written."""
 
 
-class SharedInstanceConflictError(ValueError):
+class OverlayConflictError(ValueError):
+    """Raised when an overlay write conflicts with what this deployment already runs or holds."""
+
+    code = "conflict"
+    """The refusal code a route answers with."""
+
+
+class SharedInstanceConflictError(OverlayConflictError):
     """Raised when an overlay write would give a shared container an instance it cannot run beside the others."""
 
     code = "shared_instance_conflict"
-    """The refusal code a route answers with."""
 
 
 _write_settings: Callable[[], Any] | None = None
@@ -163,18 +169,24 @@ def judge_writes_by(settings: Callable[[], Any] | None) -> None:
     _write_settings = settings
 
 
+def write_settings() -> Any | None:
+    """The deployment settings an overlay write is judged by, None where nothing judges one."""
+    return None if _write_settings is None else _write_settings()
+
+
 def require_shared_fit(gc: GitCrud, name: str, doc: dict) -> None:
     """Refuse an instance overlay the one container its app shares here cannot take.
 
     Raises:
         SharedInstanceConflictError: The instance clashes with one the container runs.
     """
-    if _write_settings is None or not instances.is_deployed_overlay(name):
+    settings = write_settings()
+    if settings is None or not instances.is_deployed_overlay(name):
         return
     app = instances.parse_overlay_name(name)
     if app is None:
         return
-    refusal = shared_refusal(gc, app.descriptor, app.instance, doc, _write_settings())
+    refusal = shared_refusal(gc, app.descriptor, app.instance, doc, settings)
     if refusal:
         raise SharedInstanceConflictError(refusal)
 
@@ -379,7 +391,7 @@ def _mount_root(settings: Any) -> str:
     return str(settings.deployment.app_config_mount or settings.deployment.app_config_dir).strip()
 
 
-def _base_config(settings: Any, service: str) -> dict[str, Any]:
+def base_config(settings: Any, service: str) -> dict[str, Any]:
     """The deployment's own config for this app, or an empty base where it names none.
 
     Injected rather than stored: brokers, warehouse credentials and spool paths
@@ -464,6 +476,11 @@ def _env_line(key: str, value: Any) -> str:
     return f"{key}={value}\n"
 
 
+def render_custom_env(env: dict[str, Any]) -> str:
+    """The env file one container reads for *env*, a line to a key in key order."""
+    return "".join(_env_line(key, value) for key, value in sorted(env.items()))
+
+
 def _share_with_directory_group(handle: int, directory: Path) -> None:
     """Give an open file its directory's group, or say how to where this process cannot.
 
@@ -535,7 +552,7 @@ def write_custom_env(settings: Any, container: str, env: dict[str, Any]) -> bool
     if directory is None:
         return False
     target = directory / f"{container}{CUSTOM_ENV_SUFFIX}"
-    rendered = "".join(_env_line(key, value) for key, value in sorted(env.items()))
+    rendered = render_custom_env(env)
     # An app that has never had a custom key gets no file at all, so a fresh stack
     # does not hand its operator one recreate command per app before it has run.
     if not rendered and not target.is_file():
@@ -1056,7 +1073,7 @@ def _render_one(
     per_instance = app.multiplicity is Multiplicity.PER_CONFIG and instance is not None
     leaf = _leaf(app, instance)
 
-    config = deep_merge(_base_config(settings, app.service), _config_block(doc))
+    config = deep_merge(base_config(settings, app.service), _config_block(doc))
     reloads = _enable_reload(app, config)
     app_dir = out_root / leaf
     # A directory this render creates has no container reading it yet, so the

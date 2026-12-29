@@ -22,6 +22,9 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from dfe_engine.api.deps import _registries
+from dfe_engine.gitcrud import GitCrud, default_registry
+from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.orgs import lifecycle as lifecycle_module
 from dfe_engine.orgs.credential_lock import CredentialLock, CredentialLockError
 from dfe_engine.orgs.ingest_credentials import IngestCredential
@@ -31,7 +34,10 @@ from dfe_engine.orgs.ingest_tokens import (
     resync_bearer_tokens,
 )
 from dfe_engine.orgs.registry import OrgBoundError, OrgChangedError
+from dfe_engine.source.registry import SourceRegistry
+from tests.support.deploy_remote import seeded_remote
 from tests.support.reauth import create_app_without_reauth
+from tests.support.receiver_contract import mount_receiver
 
 ORG = "/api/v1/orgs/acme"
 AGENTS = f"{ORG}/ingest-credentials/agents"
@@ -400,6 +406,67 @@ def _before_the_lock(monkeypatch, registry, first: Callable[[], object]) -> None
         return real(*args)
 
     monkeypatch.setattr(registry.bearer_lock, "_take", take)
+
+
+@pytest.mark.parametrize(
+    ("beside", "adds", "status", "code"),
+    [
+        ("the source is deleted", True, 422, "invalid_binding"),
+        ("the remote goes away", True, 503, "service_unavailable"),
+        ("the remote goes away", False, 200, None),
+    ],
+    ids=["source-deleted", "remote-gone", "remote-gone-and-none-added"],
+)
+def test_an_edit_reads_the_sources_it_adds_as_the_remote_has_them(
+    client,
+    other,
+    admin_headers,
+    agents,
+    sample_source,
+    tmp_path,
+    monkeypatch,
+    beside,
+    adds,
+    status,
+    code,
+):
+    mount_receiver(monkeypatch, tmp_path / "contract", "read")
+    remote, branch = seeded_remote(tmp_path)
+    ours, theirs = (
+        GitCrud(
+            GitopsRepo(
+                local_path=str(tmp_path / name), repo_url=str(remote), branch=branch, push=True
+            ),
+            default_registry(),
+        )
+        for name in ("ours", "theirs")
+    )
+    monkeypatch.setitem(_registries, "source", SourceRegistry(crud=ours))
+    for name in ("dns", "proxy", "web"):
+        ours.put("sources", name, {**sample_source, "source": name}, "test")
+    site = f"{ORG}/ingest-credentials/north"
+
+    def write(*names: str, **condition: str):
+        relay = {"writes": [{"org": "acme", "sources": list(names)}]}
+        return client.put(site, json={"relay": relay}, headers={**admin_headers, **condition})
+
+    made = write("dns", "proxy", **{"If-None-Match": "*"})
+    assert made.status_code == 201, made.text
+    client.app.state.gitcrud = ours
+
+    def first() -> None:
+        if beside == "the source is deleted":
+            theirs.delete("sources", "web", "test")
+        else:
+            remote.rename(tmp_path / "moved.git")
+
+    _before_the_lock(monkeypatch, client.app.state.org_registry, first)
+
+    resp = write("dns", *(["web"] if adds else []), **{"If-Match": made.headers["ETag"]})
+
+    assert (resp.status_code, resp.json().get("code")) == (status, code), resp.text
+    stored = client.app.state.org_registry.ingest_credentials.get("north")
+    assert stored.relay.writes[0].sources == (["dns", "proxy"] if adds else ["dns"])
 
 
 def test_a_create_that_stalls_cannot_bring_back_a_disabled_org(client, other, monkeypatch):

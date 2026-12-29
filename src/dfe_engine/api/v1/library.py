@@ -427,7 +427,7 @@ def _commit(
             write=_write,
         )
     except ConcurrencyConflictError as exc:
-        raise conflict_error(exc) from exc
+        raise conflict_error(exc, request, user) from exc
     except ReviewRequiredError as exc:
         raise ProblemError(409, str(exc), code="review_required") from exc
 

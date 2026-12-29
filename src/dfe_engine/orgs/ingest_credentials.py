@@ -17,6 +17,9 @@ each token in its bearer secret, which is why ids are unique across every org.
 One with a ``wec`` block has no token and none of these listeners: it signs Windows
 hosts in (:mod:`dfe_engine.orgs.wec`), and binds the org that owns it alone.
 
+One with a ``relay`` block is a remote site's: its records keep the org and source they
+arrive with, and the block lists the pairs the site may write.
+
 Records are YAML files, ``{dir}/{id}.yaml``, with the id as the filename stem. The
 token itself is never stored here: it lives in the secrets backend
 (:mod:`dfe_engine.orgs.ingest_tokens`).
@@ -24,10 +27,11 @@ token itself is never stored here: it lives in the secrets backend
 
 import builtins
 import re
-from collections.abc import Callable
-from contextlib import AbstractContextManager
+from collections import Counter
+from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager, suppress
 from pathlib import Path
-from typing import Literal, get_args
+from typing import Annotated, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from scalo.logger import logger
@@ -55,34 +59,101 @@ LISTENER_SECTIONS: dict[IngestListener, str] = {
 }
 """The dfe-receiver config section whose ``auth`` block authenticates each listener."""
 
+# dfe-receiver takes a site's blocks on these alone and refuses its token on the rest.
+RELAY_LISTENERS: tuple[IngestListener, ...] = ("http",)
+
+
+def _refuse_repeats(names: Iterable[str], what: str) -> None:
+    """Raises: ValueError: *names* holds one of them twice."""
+    if repeated := sorted(name for name, count in Counter(names).items() if count > 1):
+        raise ValueError(f"{what} listed twice: {', '.join(repeated)}")
+
+
+class RelayWrites(BaseModel):
+    """One org a site writes to.
+
+    Attributes:
+        org: The org, by name.
+        sources: The sources it may write there.
+    """
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    org: str = Field(min_length=1)
+    sources: list[Annotated[str, Field(min_length=1)]] = Field(
+        min_length=1,
+        description="The sources it may write there, each once for the org",
+        json_schema_extra={"uniqueItems": True},
+    )
+
+
+class RelayScope(BaseModel):
+    """What a remote site may write here.
+
+    Attributes:
+        writes: The orgs it writes to, each with the sources it may write there.
+        forwards: The relay credentials of the sites whose records it passes on.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        hide_input_in_errors=True,
+        json_schema_extra={
+            "anyOf": [
+                {"required": [key], "properties": {key: {"minItems": 1}}}
+                for key in ("writes", "forwards")
+            ]
+        },
+    )
+
+    writes: list[RelayWrites] = Field(default_factory=list)
+    forwards: list[Annotated[str, Field(pattern=CREDENTIAL_ID_PATTERN)]] = Field(
+        default_factory=list, json_schema_extra={"uniqueItems": True}
+    )
+
+    @model_validator(mode="after")
+    def _names_each_once(self) -> RelayScope:
+        if not self.writes and not self.forwards:
+            raise ValueError("a relay needs an org to write to or a site to forward")
+        pairs = [f"{entry.org}/{source}" for entry in self.writes for source in entry.sources]
+        _refuse_repeats(pairs, "org and source")
+        _refuse_repeats(self.forwards, "site")
+        return self
+
 
 class IngestCredential(BaseModel):
     """One ingest credential, as it is stored.
 
     Attributes:
         name: The credential id, unique across every org.
-        org: The org that owns it. It is always one of ``orgs``.
-        orgs: The orgs its records may land in, by org name.
-        default_org: The org its records take when no rule picks one of ``orgs``.
+        org: The org that owns it. It is always one of ``orgs``, but for a relay.
+        orgs: The orgs its records may land in, by org name. Empty for a relay.
+        default_org: The org its records take when no rule picks one of ``orgs``. Empty
+            for a relay.
         listeners: The receiver listeners that accept its token.
         created_at: ISO 8601 time of the first mint.
         rotated_at: ISO 8601 time of the last mint.
         token_id: Which stored token is its current one. Every mint stores its token
             under a new one, so no two writes ever share a token's secret.
+        previous_token_id: The stored token a rotation replaced and left working, empty
+            when there is none.
         wec: The Windows hosts it signs in, in place of a token.
+        relay: What the remote site holding it may write, in place of ``orgs``.
     """
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     name: str = Field(pattern=CREDENTIAL_ID_PATTERN)
     org: str
-    orgs: list[str] = Field(min_length=1)
-    default_org: str
+    orgs: list[str] = Field(default_factory=list)
+    default_org: str = ""
     listeners: list[IngestListener] = Field(default_factory=list)
     created_at: str = ""
     rotated_at: str = ""
     token_id: str = ""
+    previous_token_id: str = ""
     wec: WecIdentity | None = None
+    relay: RelayScope | None = None
 
     @model_validator(mode="after")
     def _has_listeners_or_wec(self) -> IngestCredential:
@@ -92,11 +163,38 @@ class IngestCredential(BaseModel):
             raise ValueError("a credential with a wec block binds the org that owns it alone")
         return self
 
+    @model_validator(mode="after")
+    def _has_orgs_or_relay(self) -> IngestCredential:
+        if self.relay is None:
+            if not self.orgs or not self.default_org:
+                raise ValueError("a credential has orgs and a default_org, or a relay block")
+            return self
+        if self.orgs or self.default_org or self.wec is not None:
+            raise ValueError("a credential with a relay block has no orgs, default_org or wec")
+        if other := [name for name in self.listeners if name not in RELAY_LISTENERS]:
+            raise ValueError(f"a credential with a relay block takes no {other[0]} listener")
+        return self
+
+    def named_orgs(self) -> frozenset[str]:
+        """Every org it names: its owner, those it binds and those its site writes to."""
+        named = {self.org, *self.orgs}
+        if self.default_org:
+            named.add(self.default_org)
+        if self.relay is not None:
+            named.update(entry.org for entry in self.relay.writes)
+        return frozenset(named)
+
     def content(self) -> dict[str, object]:
         """The fields an operator sets, which the credential's ETag is taken over."""
         return self.model_dump(
-            mode="json", exclude={"created_at", "rotated_at", "token_id"}, exclude_none=True
+            mode="json",
+            exclude={"created_at", "rotated_at", "token_id", "previous_token_id"},
+            exclude_none=True,
         )
+
+    def without_previous(self) -> IngestCredential:
+        """This, with its newest token alone."""
+        return self.model_copy(update={"previous_token_id": ""})
 
 
 class CredentialIdTakenError(ValueError):
@@ -119,6 +217,14 @@ class CredentialGoneError(KeyError):
     """Another write removed the credential while a delete was taking its token off."""
 
 
+class RelayForwardError(ValueError):
+    """A relay forwards to itself, to no site's credential, or round in a loop."""
+
+
+class SiteForwardedError(ValueError):
+    """Another site forwards to the site a delete names."""
+
+
 _ID_TAKEN = (
     "Ingest credential id '{name}' is taken; ids are unique across every org because the "
     "receiver keys its bindings on them"
@@ -138,9 +244,10 @@ class IngestCredentialRegistry:
     it calls after every write, so a listener sees credential and org writes alike.
     ``removed`` is called with each deleted credential as it was stored, after ``changed``.
     ``listing`` is called with a credential before it is stored and the listeners the
-    write adds to it, and returns those it newly closed. ``unlisting`` is called with a stored credential and the
-    listeners a write is about to take it off, and raises to refuse the write. ``revoking``
-    is called with a credential about to be stored with fewer listeners, before it is, and
+    write adds to it, and returns those it newly closed. ``unlisting`` is called with a stored
+    credential, the listeners a write is about to take it off and what an edit leaves in its
+    place. It returns every listener something stops being accepted on, and raises to refuse
+    the write. ``revoking`` is called with a credential whose edit stops one, before it is stored, and
     raises to refuse the write. ``lock`` is held from the last look at the stored record
     until it is replaced or removed, and every engine on this directory takes the same one.
     """
@@ -151,7 +258,7 @@ class IngestCredentialRegistry:
         changed: Callable[[str], None],
         removed: Callable[[IngestCredential], None],
         listing: Callable[[IngestCredential, frozenset[IngestListener]], frozenset[IngestListener]],
-        unlisting: Callable[[IngestCredential, frozenset[IngestListener]], None],
+        unlisting: Callable[..., frozenset[IngestListener]],
         revoking: Callable[[IngestCredential], None],
         lock: AbstractContextManager[object],
     ) -> None:
@@ -175,7 +282,12 @@ class IngestCredentialRegistry:
 
     def list(self) -> builtins.list[IngestCredential]:
         """Every credential, sorted by id."""
-        return [self._read(p) for p in sorted(self._dir.glob("*.yaml"))]
+        found = []
+        for path in sorted(self._dir.glob("*.yaml")):
+            # A credential deleted since the glob is no longer one to list.
+            with suppress(FileNotFoundError):
+                found.append(self._read(path))
+        return found
 
     def readable(self) -> builtins.list[IngestCredential]:
         """Every credential whose file loads, sorted by id."""
@@ -196,8 +308,39 @@ class IngestCredentialRegistry:
         return [c for c in self.list() if c.org == org]
 
     def binding(self, org: str) -> builtins.list[IngestCredential]:
-        """The credentials another org owns that bind *org*, sorted by id."""
-        return [c for c in self.list() if c.org != org and org in c.orgs]
+        """The credentials another org owns that bind *org* or write to it, sorted by id."""
+        return [c for c in self.list() if c.org != org and org in c.named_orgs()]
+
+    def refuse_forwarded(self, name: str) -> None:
+        """Raises: SiteForwardedError: Naming each site that forwards to *name*."""
+        relays = [c for c in self.list() if c.relay is not None and name in c.relay.forwards]
+        if relays:
+            raise SiteForwardedError(
+                f"Site '{name}' is forwarded to by {', '.join(f"'{c.name}'" for c in relays)}: "
+                "take it out of their forwards first"
+            )
+
+    def check_forwards(self, credential: IngestCredential) -> None:
+        """Check that each site *credential* forwards to is one, and that none leads back to it.
+
+        Raises:
+            RelayForwardError: Naming the site at fault.
+        """
+        if credential.relay is None:
+            return
+        forwards = {c.name: c.relay.forwards for c in self.list() if c.relay is not None}
+        for first in credential.relay.forwards:
+            if first == credential.name:
+                raise RelayForwardError(f"'{first}' is this credential's own site")
+            if first not in forwards:
+                raise RelayForwardError(f"'{first}' is not a relay credential")
+            seen, left = {first}, [first]
+            while left:
+                onward = forwards.get(left.pop(), [])
+                if credential.name in onward:
+                    raise RelayForwardError(f"'{first}' forwards back to '{credential.name}'")
+                left.extend(site for site in onward if site not in seen)
+                seen.update(onward)
 
     def put(
         self,
@@ -206,6 +349,7 @@ class IngestCredentialRegistry:
         new: bool = False,
         current: IngestCredential | None = None,
         admit: Callable[[], None] | None = None,
+        revoke: Callable[[], None] | None = None,
     ) -> frozenset[IngestListener]:
         """Create or replace *credential*, closing the listeners it adds first.
 
@@ -213,8 +357,10 @@ class IngestCredentialRegistry:
             credential: The credential to store.
             new: Store it only where no credential has its id.
             current: Store it only where the stored credential is still this one.
-            admit: Called once no other credential write or org delete can land before
-                this one. What it raises refuses the write.
+            admit: Called while no other credential write or org delete can land, before
+                a listener closes and again before the record is placed. What it raises
+                refuses the write.
+            revoke: Called after ``admit``, to take a token off before the record drops it.
 
         Returns:
             The listeners that needed no token until this write.
@@ -223,6 +369,7 @@ class IngestCredentialRegistry:
             CredentialIdTakenError: Another org owns a credential with this id.
             CredentialChangedError: ``new`` and one is stored, the stored one is not
                 ``current``, or it moved while the list was being written.
+            RevokedCredentialChangedError: It moved while ``revoke`` ran, and is kept.
             ListenersNotStoredError: It takes the credential off a listener the list
                 could not be shown to hold. Nothing is written.
             SecretsError: Its token could not be taken off a listener it drops, or another
@@ -236,19 +383,32 @@ class IngestCredentialRegistry:
         if (new and held is not None) or (current is not None and held != current):
             raise CredentialChangedError(f"Ingest credential '{credential.name}' changed")
         dropped = frozenset(held.listeners if held else ()) - frozenset(credential.listeners)
+        stops = dropped
         if held is not None:
-            self._unlisting(held, dropped)
+            stops = self._unlisting(held, dropped, credential)
         record = credential.model_dump(mode="json", exclude={"name"}, exclude_none=True)
         added = frozenset(credential.listeners) - frozenset(held.listeners if held else ())
         # Written out first, so a disk that refuses the record closes nothing. It takes its
         # place after the list is stored, so a crash between the two leaves listeners closed.
         with yaml_staged(record, self._path(credential)) as place:
+            # A refused write closes no listener.
+            if admit is not None:
+                with self._lock:
+                    self._require_unmoved(credential.name, held)
+                    admit()
             closed = self._listing(credential, added)
             with self._lock:
                 self._require_unmoved(credential.name, held)
                 if admit is not None:
                     admit()
-                if dropped:
+                if revoke is not None:
+                    revoke()
+                    # A writer that takes no lock, such as an editor, may have changed it.
+                    if self.get(credential.name) != held:
+                        raise RevokedCredentialChangedError(
+                            f"Ingest credential '{credential.name}' changed"
+                        )
+                if stops:
                     self._revoking(credential)
                     # A writer that takes no lock, such as an editor, may have changed it.
                     try:
@@ -260,7 +420,7 @@ class IngestCredentialRegistry:
                 try:
                     place()
                 except OSError as exc:
-                    if not dropped:
+                    if not stops:
                         raise
                     raise RecordNotChangedError(
                         f"Ingest credential '{credential.name}' not stored"
@@ -274,6 +434,7 @@ class IngestCredentialRegistry:
         *,
         current: IngestCredential | None = None,
         hold: bool = True,
+        admit: Callable[[], None] | None = None,
         revoke: Callable[[], None] | None = None,
         notify: bool = True,
     ) -> None:
@@ -284,6 +445,8 @@ class IngestCredentialRegistry:
             current: Remove it only where the stored credential is still this one.
             hold: Close its listeners first. False where the caller has, or where its
                 token was never handed out.
+            admit: Called once no other credential write can land before this one. What it
+                raises refuses the delete.
             revoke: Called once the listeners are closed, before the record goes. What
                 it raises leaves the record in place.
             notify: Tell the org listeners. False where the caller tells them once.
@@ -308,6 +471,8 @@ class IngestCredentialRegistry:
             self._unlisting(held, frozenset(held.listeners))
         with self._lock:
             self._require_unmoved(name, held)
+            if admit is not None:
+                admit()
             if revoke is not None:
                 revoke()
                 # A writer that takes no lock, such as an editor, may have changed it.

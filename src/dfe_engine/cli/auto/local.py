@@ -69,6 +69,7 @@ from dfe_engine.gitcrud.log import read_log
 from dfe_engine.gitops.repo import GitopsDivergedError, GitopsRemoteError, GitopsRepo
 from dfe_engine.manifest import ManifestError
 from dfe_engine.settings import get_settings
+from dfe_engine.source.site_writes import SourceBoundError
 from dfe_engine.yaml_utils import yaml_dump_string
 
 BREAK_GLASS_PREFIX = "[BREAK-GLASS] "
@@ -139,6 +140,8 @@ def _read_orgs(crud: GitCrud) -> None:
     if not (config_root / "orgs").is_dir():
         read_tenancy_from(None)
         return
+    # Orgs or credentials this host holds and can't read may hold a relay.
+    crud.relays_without_orgs = True
 
     def _tenancy() -> Tenancy | None:
         try:
@@ -152,7 +155,7 @@ def _read_orgs(crud: GitCrud) -> None:
             logger.warning("orgs not read, overlays are compared as stored", error=str(exc))
             return None
 
-    read_tenancy_from(_tenancy)
+    read_tenancy_from(_tenancy, hold=OrgRegistry(config_root / "orgs").bearer_lock)
 
 
 # --- break-glass commit marking ---------------------------------------------
@@ -394,6 +397,7 @@ def _friendly(fn):
             UnknownResourceClassError,
             ResourceNotFoundError,
             VersionConflictError,
+            SourceBoundError,
             ValueError,
         ) as exc:
             fail(str(exc))

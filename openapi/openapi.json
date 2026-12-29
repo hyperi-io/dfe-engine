@@ -7264,7 +7264,7 @@
           "Organisations"
         ],
         "summary": "Delete Org",
-        "description": "Delete an organisation (admin only), and the ingest credentials it owns.\n\nEvery hunt naming the org loses its stored tenant ids first and keeps the name,\nso it fails as ``unknown_customers`` and holds its watermark until it is edited,\nrather than reading the rows the org left behind. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says so.\n\nAn API key, account or sign-in provider file, or a file of the org's admin or viewer\ngroup, that does not load answers 503, changing nothing.\n\nYour org cannot be deleted, nor can an org another org's ingest credential binds\nor a fetched source names: each answers 409. The listeners its ingest credentials\nlist are closed first, and the delete answers 503, changing nothing, when the closed\nlist cannot record them. A listener another write adds after that check is confirmed\nlast, so a 503 there says what was already changed.\n\nThe org's tokens come off the receiver before anything is deleted, and a delete that\ncannot do that answers 503 with the org kept. Send it again to finish.\n\nIts accounts, sign-in providers and API keys go with it, and its admin and viewer\ngroups, by name and by provider id, come off every other key. A key that named no\nother group is revoked too.\n\nThe org's admin and viewer groups go last. When they cannot be removed the delete\nanswers 500, saying the org is gone and the groups are left.",
+        "description": "Delete an organisation (admin only), and the ingest credentials it owns.\n\nEvery hunt naming the org loses its stored tenant ids first and keeps the name,\nso it fails as ``unknown_customers`` and holds its watermark until it is edited,\nrather than reading the rows the org left behind. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says so.\n\nAn API key, account or sign-in provider file, or a file of the org's admin or viewer\ngroup, that does not load answers 503, changing nothing.\n\nYour org cannot be deleted, nor can an org another org's ingest credential binds or\nwrites to, one owning a site another org's site forwards to, or one a fetched source\nnames: each answers 409. The listeners its ingest credentials\nlist are closed first, and the delete answers 503, changing nothing, when the closed\nlist cannot record them. A listener another write adds after that check is confirmed\nlast, so a 503 there says what was already changed.\n\nThe org's tokens come off the receiver before anything is deleted, and a delete that\ncannot do that answers 503 with the org kept. Send it again to finish.\n\nWhile it runs, an ingest credential write that depends on the org answers 409.\n\nIts accounts, sign-in providers and API keys go with it, and its admin and viewer\ngroups, by name and by provider id, come off every other key. A key that named no\nother group is revoked too.\n\nThe org's admin and viewer groups go last. When they cannot be removed the delete\nanswers 500, saying the org is gone and the groups are left.",
         "operationId": "orgs.delete",
         "parameters": [
           {
@@ -7362,7 +7362,7 @@
           "Ingest credentials"
         ],
         "summary": "List Ingest Credentials",
-        "description": "List the ingest credentials an org owns, by id. Takes no filter or order_by.",
+        "description": "List the ingest credentials an org owns, by id. Takes no filter or order_by.\n\nOne with ``relay`` is listed only to a caller who reads every org.",
         "operationId": "orgs.ingest-credentials.list",
         "parameters": [
           {
@@ -7509,7 +7509,7 @@
           "Ingest credentials"
         ],
         "summary": "Get Ingest Credential",
-        "description": "Get one ingest credential, never its token. Its ``ETag`` is an apply's ``If-Match``.",
+        "description": "Get one ingest credential, never its token. Its ``ETag`` is an apply's ``If-Match``.\n\nOne with ``relay`` answers 404 to a caller who does not read every org.",
         "operationId": "orgs.ingest-credentials.get",
         "parameters": [
           {
@@ -7618,7 +7618,7 @@
           "Ingest credentials"
         ],
         "summary": "Apply Ingest Credential",
-        "description": "Create an ingest credential and mint its token, or change what it binds.\n\n``If-None-Match: *`` creates it and answers 201 with the token, once.\n``If-Match: <etag>`` updates its orgs, default org and listeners and keeps its\ntoken, and answers 503, changing nothing, when it drops a listener the closed\nlist cannot record or the token cannot be taken off. Once the edit is stored it\nanswers 200, and ``apps_sync_error`` says so where the bearer secrets were not\nrewritten. A credential id is unique across every org, so creating one another org\nholds answers 409 ``credential_id_taken``, as does the engine's own\n``dfe-engine-synthetic-data``. Below system scope, listing a listener that needs no\ntoken yet answers 409 ``listener_open``. A binding the receiver could not\nhold answers 422 ``invalid_binding`` with a field error for each problem. A write\nanother one got to first answers 412 where its precondition no longer holds, else\n409 ``conflict``, and changes nothing.\n\nOne with ``wec`` signs Windows hosts in and mints no token. Writing one needs\n``org:ingest_credentials:write`` at system scope. Until the deployer names a server\ncertificate it answers 409 ``wec_certificate_unset``. Hosts the receiver could not tell\nfrom another credential's answer 409 ``wec_hosts_taken``, naming that credential. A\nbookmark topic the broker does not hold answers 503 and stores nothing.",
+        "description": "Create an ingest credential and mint its token, or change what it binds.\n\n``If-None-Match: *`` creates it and answers 201 with the token, once.\n``If-Match: <etag>`` updates its orgs, default org and listeners and keeps its\ntoken, and answers 503, changing nothing, when it drops a listener the closed\nlist cannot record or the token cannot be taken off. Once the edit is stored it\nanswers 200, and ``apps_sync_error`` says so where the bearer secrets were not\nrewritten. A credential id is unique across every org, so creating one another org\nholds answers 409 ``credential_id_taken``, as does the engine's own\n``dfe-engine-synthetic-data``. Below system scope, listing a listener that needs no\ntoken yet answers 409 ``listener_open``. Changing one takes\n``org:ingest_credentials:write`` at every org it covers, and without it the request\nanswers as for an id the caller can't see. A binding the receiver could not\nhold answers 422 ``invalid_binding`` with a field error for each problem. A write\nanother one got to first answers 412 where its precondition no longer holds, else\n409 ``conflict``, and changes nothing.\n\nOne with ``wec`` signs Windows hosts in and mints no token. Writing one needs\n``org:ingest_credentials:write`` at system scope. Until the deployer names a server\ncertificate it answers 409 ``wec_certificate_unset``. Hosts the receiver could not tell\nfrom another credential's answer 409 ``wec_hosts_taken``, naming that credential. A\nbookmark topic the broker does not hold answers 503 and stores nothing.\n\nOne with ``relay`` is a remote site's. Only a caller whose\n``org:ingest_credentials:write`` covers every org may write one, and anyone else's\nrequest answers 404. ``relay`` with ``orgs``, ``default_org`` or ``wec``, an org or source\nthat is not there, or a forward that names no other site or leads back to this one,\nanswers 422 ``invalid_binding``. An edit is not refused for an org and source the stored\none already names. Adding a source answers 503 and stores nothing while the deploy repo's\nremote does not answer. Where the deployed dfe-receiver's config schema has no\n``relay`` key it answers 409 ``relay_unsupported``. Creating one answers 409\n``relay_delivery_unsafe`` while a dfe-receiver or dfe-loader setting could lose a record the\nsite was told is stored, naming each setting to change, or a config the engine cannot read.\nOn Kubernetes it answers the same until the charts deploy the apps for remote sites.\nOne kind of credential never turns into another: that answers 409 ``conflict``.",
         "operationId": "orgs.ingest-credentials.apply",
         "parameters": [
           {
@@ -7721,6 +7721,16 @@
               }
             }
           },
+          "201": {
+            "description": "The credential was created, and its token is returned this once",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestCredentialWriteResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
             "content": {
@@ -7732,7 +7742,7 @@
             }
           },
           "403": {
-            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "description": "The session lacks the action or must replace an issued password first, or it sent no live X-DFE-Reauth grant of kind credential for this id (code reauth_required). A dry run needs the grant too, and an API key needs none",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -7789,7 +7799,7 @@
           "Ingest credentials"
         ],
         "summary": "Delete Ingest Credential",
-        "description": "Delete an ingest credential. Its token stops working once the receiver rereads its secret.\n\nIts listeners stay closed. ``closed_listeners`` names those no credential lists now,\nand ``dry_run`` answers it without deleting. When the closed list cannot record them\nthe delete answers 503 and the token stays live. The token is revoked before the\ncredential goes, so any other 503 leaves the credential there to delete again. One\nanother write got to first answers 412 where its ``If-Match`` no longer holds, else\n409 ``conflict``, and changes nothing. One changed after its token is off is kept and\nanswers 409, and a rotate gives it a new token. One removed by then answers 404.\n\nOne with ``wec`` needs ``org:ingest_credentials:write`` at system scope. Deleting the last\nthat signs hosts in by one method closes that method's port on dfe-receiver.",
+        "description": "Delete an ingest credential. Its token stops working once the receiver rereads its secret.\n\nIts listeners stay closed. ``closed_listeners`` names those no credential lists now,\nand ``dry_run`` answers it without deleting. When the closed list cannot record them\nthe delete answers 503 and the token stays live. The token is revoked before the\ncredential goes, so any other 503 leaves the credential there to delete again. One\nanother write got to first answers 412 where its ``If-Match`` no longer holds, else\n409 ``conflict``, and changes nothing. One changed after its token is off is kept and\nanswers 409, and a rotate gives it a new token. One removed by then answers 404.\n\nOne with ``wec`` needs ``org:ingest_credentials:write`` at system scope. Deleting the last\nthat signs hosts in by one method closes that method's port on dfe-receiver.\n\nDeleting one takes ``org:ingest_credentials:write`` at every org it covers, else it\nanswers 404. One with ``relay`` answers 404 to a caller whose grant does not cover every org, and 409\n``site_forwarded`` while another site forwards to it.",
         "operationId": "orgs.ingest-credentials.delete",
         "parameters": [
           {
@@ -7893,7 +7903,7 @@
             }
           },
           "403": {
-            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "description": "The session lacks the action or must replace an issued password first, or it sent no live X-DFE-Reauth grant of kind credential for this id (code reauth_required). A dry run needs the grant too, and an API key needs none",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -7952,7 +7962,7 @@
           "Ingest credentials"
         ],
         "summary": "Rotate Ingest Credential",
-        "description": "Mint a new token for an ingest credential. The old one stops working and the binding stays.\n\nThe new token comes back in this response and never again. ``If-Match`` is\nhonoured when sent. A rotate the secrets backend refuses before the record holds the\nnew token answers 503 and leaves the old token working. One another write got to\nfirst answers 412 where its ``If-Match`` no longer holds, else 409 ``conflict``, and\nchanges nothing. Once the record holds the new token the rotate answers 200 with it,\nand ``apps_sync_error`` says so where the bearer secrets were not rewritten. One that\nsigns Windows hosts in has no token to rotate and answers 409 ``no_token``.",
+        "description": "Mint a new token for an ingest credential. The old one stops working and the binding stays.\n\nThe new token comes back in this response and never again. ``If-Match`` is\nhonoured when sent. A rotate the secrets backend refuses before the record holds the\nnew token answers 503 and leaves the old token working. One another write got to\nfirst answers 412 where its ``If-Match`` no longer holds, else 409 ``conflict``, and\nchanges nothing. Once the record holds the new token the rotate answers 200 with it,\nand ``apps_sync_error`` says so where the bearer secrets were not rewritten. One that\nsigns Windows hosts in has no token to rotate and answers 409 ``no_token``. It takes\n``org:ingest_credentials:write`` at every org the credential covers, and one with\n``relay`` at every org, else it answers 404.\n\n``keep_previous`` leaves the old token working, so a remote site can change over with no\ngap. It answers 422 on a credential with no ``relay``, and 409 ``previous_token_live``\nwhile an earlier rotate's old token still works. A rotate without it ends both.",
         "operationId": "orgs.ingest-credentials.rotate",
         "parameters": [
           {
@@ -7972,6 +7982,18 @@
               "type": "string",
               "title": "Credential"
             }
+          },
+          {
+            "name": "keep_previous",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Leave the old token working beside the new one, until a DELETE of previous-token. Only on a credential with relay",
+              "default": false,
+              "title": "Keep Previous"
+            },
+            "description": "Leave the old token working beside the new one, until a DELETE of previous-token. Only on a credential with relay"
           },
           {
             "name": "dry_run",
@@ -8056,7 +8078,7 @@
             }
           },
           "403": {
-            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "description": "The session lacks the action or must replace an issued password first, or it sent no live X-DFE-Reauth grant of kind credential for this id (code reauth_required). A dry run needs the grant too, and an API key needs none",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -8099,6 +8121,181 @@
             "ingest-credentials"
           ],
           "verb": "rotate",
+          "read_only": false,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "org:ingest_credentials:write"
+        }
+      }
+    },
+    "/api/v1/orgs/{org}/ingest-credentials/{credential}/previous-token": {
+      "delete": {
+        "tags": [
+          "Ingest credentials"
+        ],
+        "summary": "End Previous Ingest Credential Token",
+        "description": "End the old token a rotate with ``keep_previous`` left working. The new one stays.\n\n``previous_token_id`` names the token to end. One that is not the credential's old token\nanswers 404 ``not_found`` and ends nothing, so a request sent again never ends a later\none. The old token stops working once the receiver rereads its secret. A 503 leaves the\ncredential naming the old token, which may still work, so send the request again. ``If-Match`` is honoured when\nsent, and one another write got to first answers 412 where it no longer holds, else 409\n``conflict``.\n\nIt needs ``org:ingest_credentials:write`` over every org, and answers 404 to anyone else.",
+        "operationId": "orgs.ingest-credentials.previous-token.delete",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Org"
+            }
+          },
+          {
+            "name": "credential",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Credential"
+            }
+          },
+          {
+            "name": "previous_token_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "The old token to end, as previous_token_id on the credential names it",
+              "title": "Previous Token Id"
+            },
+            "description": "The old token to end, as previous_token_id on the credential names it"
+          },
+          {
+            "name": "dry_run",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Validate and report the change without committing it",
+              "default": false,
+              "title": "Dry Run"
+            },
+            "description": "Validate and report the change without committing it"
+          },
+          {
+            "name": "X-DFE-Reauth",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "The grant POST /auth/reauth returned for this change",
+              "default": "",
+              "title": "X-Dfe-Reauth"
+            },
+            "description": "The grant POST /auth/reauth returned for this change"
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The current ETag: the write fails with 412 if it has changed",
+              "title": "If-Match"
+            },
+            "description": "The current ETag: the write fails with 412 if it has changed"
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`*` to create: the write fails with 412 if the resource exists",
+              "title": "If-None-Match"
+            },
+            "description": "`*` to create: the write fails with 412 if the resource exists"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IngestCredentialWriteResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The session lacks the action or must replace an issued password first, or it sent no live X-DFE-Reauth grant of kind credential for this id (code reauth_required). A dry run needs the grant too, and an API key needs none",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "orgs",
+          "resource": "previous-token",
+          "hierarchy": [
+            "orgs",
+            "ingest-credentials",
+            "previous-token"
+          ],
+          "verb": "delete",
           "read_only": false,
           "cli": {
             "hidden": false,
@@ -9781,6 +9978,16 @@
               }
             }
           },
+          "409": {
+            "description": "The source is engine-owned and can't be deployed (code conflict), or a site writes the source and couldn't once this version is deployed (code source_bound, or setting_refused to a caller who may not list every site), which a dry run answers too",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -9986,7 +10193,7 @@
             }
           },
           "409": {
-            "description": "Receiver match duplicates another enabled source (code match_conflict), an alias is another source's under the same profile (code alias_conflict), or the source is engine-owned and no write path may change it (code conflict)",
+            "description": "Receiver match duplicates another enabled source (code match_conflict), an alias is another source's under the same profile (code alias_conflict), the source is engine-owned and no write path may change it (code conflict), or a site writes the source and couldn't after this change (code source_bound, or setting_refused to a caller who may not list every site)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -10097,7 +10304,7 @@
             }
           },
           "409": {
-            "description": "Enabling would duplicate another enabled source's receiver match (code match_conflict) or alias (code alias_conflict), or the source is engine-owned and no write path may change it (code conflict)",
+            "description": "Enabling would duplicate another enabled source's receiver match (code match_conflict) or alias (code alias_conflict), the source is engine-owned and no write path may change it (code conflict), or the write would stop a site writing the source (code source_bound, or setting_refused to a caller who may not list every site)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -10198,7 +10405,7 @@
             }
           },
           "409": {
-            "description": "The source is engine-owned and no write path may delete it",
+            "description": "The source is engine-owned and no write path may delete it (code conflict), or a site writes the source (code source_bound, or setting_refused to a caller who may not list every site)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -10646,7 +10853,7 @@
           "Sources"
         ],
         "summary": "Bulk Action",
-        "description": "Perform a bulk action on multiple sources.\n\n``enable`` / ``disable`` / ``dormant`` / ``delete`` apply immediately.\n``deploy`` submits one ``source:deploy`` background task per accepted source\n(poll ``GET /operations/{operation}``). Refused names land in ``failed``.\nEach action needs the permission its single call needs.\n\nAn action that applies immediately reports the one reconcile it ends with, as\na single-source write does.",
+        "description": "Perform a bulk action on multiple sources.\n\n``enable`` / ``disable`` / ``dormant`` / ``delete`` apply immediately.\n``deploy`` submits one ``source:deploy`` background task per accepted source\n(poll ``GET /operations/{operation}``). Refused names land in ``failed``.\nEach action needs the permission its single call needs.\n\nWhere the action would stop a site writing a source, that source comes back in\n``failed[]`` with the code ``source_bound``, or ``setting_refused`` for a caller who may\nnot list every site.\n\nAn action that applies immediately reports the one reconcile it ends with, as\na single-source write does.",
         "operationId": "sources.bulk",
         "requestBody": {
           "content": {
@@ -17575,6 +17782,16 @@
           },
           "403": {
             "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "source_bound: a site writes a source that names no org to your org, so take it out of that site's writes first",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -48299,6 +48516,41 @@
               }
             ],
             "description": "The Windows hosts it signs in. One with these has no token"
+          },
+          "relay": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RelayScope"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the remote site holding it may write. One with this has no orgs and an empty default_org"
+          },
+          "previous_token_live_since": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Token Live Since",
+            "description": "When a rotate with keep_previous left the old token working beside the new one (ISO 8601), null when the credential names no old token. After a 503 from previous-token it can still name one that has stopped working"
+          },
+          "previous_token_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Token Id",
+            "description": "Names that old token for the DELETE of previous-token, null when the credential names none"
           }
         },
         "type": "object",
@@ -48357,7 +48609,7 @@
             "type": "array",
             "minItems": 1,
             "title": "Listeners",
-            "description": "The receiver listeners that accept its token. Unset is every one"
+            "description": "The receiver listeners that accept its token. Unset is every one, or http alone on one with relay, which takes no other"
           },
           "wec": {
             "anyOf": [
@@ -48369,6 +48621,17 @@
               }
             ],
             "description": "The Windows hosts it signs in, in place of a token. Such a credential binds the owning org alone and takes no listeners"
+          },
+          "relay": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RelayScope"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the remote site holding it may write, in place of orgs and default_org. Only a caller at system scope may set it"
           }
         },
         "additionalProperties": false,
@@ -48443,6 +48706,41 @@
               }
             ],
             "description": "The Windows hosts it signs in. One with these has no token"
+          },
+          "relay": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RelayScope"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the remote site holding it may write. One with this has no orgs and an empty default_org"
+          },
+          "previous_token_live_since": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Token Live Since",
+            "description": "When a rotate with keep_previous left the old token working beside the new one (ISO 8601), null when the credential names no old token. After a 503 from previous-token it can still name one that has stopped working"
+          },
+          "previous_token_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Token Id",
+            "description": "Names that old token for the DELETE of previous-token, null when the credential names none"
           },
           "token": {
             "anyOf": [
@@ -55531,6 +55829,80 @@
         ],
         "title": "RecoveryTokenSet",
         "description": "The current set, without the tokens."
+      },
+      "RelayScope": {
+        "anyOf": [
+          {
+            "properties": {
+              "writes": {
+                "minItems": 1
+              }
+            },
+            "required": [
+              "writes"
+            ]
+          },
+          {
+            "properties": {
+              "forwards": {
+                "minItems": 1
+              }
+            },
+            "required": [
+              "forwards"
+            ]
+          }
+        ],
+        "properties": {
+          "writes": {
+            "items": {
+              "$ref": "#/components/schemas/RelayWrites"
+            },
+            "type": "array",
+            "title": "Writes"
+          },
+          "forwards": {
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+            },
+            "type": "array",
+            "uniqueItems": true,
+            "title": "Forwards"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "RelayScope",
+        "description": "What a remote site may write here.\n\nAttributes:\n    writes: The orgs it writes to, each with the sources it may write there.\n    forwards: The relay credentials of the sites whose records it passes on."
+      },
+      "RelayWrites": {
+        "properties": {
+          "org": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Org"
+          },
+          "sources": {
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "title": "Sources",
+            "description": "The sources it may write there, each once for the org"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "org",
+          "sources"
+        ],
+        "title": "RelayWrites",
+        "description": "One org a site writes to.\n\nAttributes:\n    org: The org, by name.\n    sources: The sources it may write there."
       },
       "RelinkResult": {
         "properties": {

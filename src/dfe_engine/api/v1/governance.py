@@ -26,7 +26,9 @@ Operators get curated actions via `action:invoke:<name>`. Raw class CRUD stays w
 admins (governance:write). Everything commits to gitops via the engine.
 """
 
+import contextlib
 import functools
+from collections.abc import Generator
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -51,8 +53,11 @@ from dfe_engine.api.deps import (
     live_role_config,
     require_action,
     require_platform_action,
+    shown_bindings,
+    source_bound_detail,
+    without_relay_reason,
 )
-from dfe_engine.api.errors import ErrorCode, backend_failure
+from dfe_engine.api.errors import ErrorCode, backend_failure, hide_backend_text
 from dfe_engine.api.review import (
     ReviewFields,
     apply_review_headers,
@@ -76,6 +81,7 @@ from dfe_engine.gitcrud.commit_policy import (
     build_message,
     validate_name,
 )
+from dfe_engine.gitcrud.engine import get_path, set_path
 from dfe_engine.gitcrud.registry import UnknownResourceClassError
 from dfe_engine.gitcrud.routing import (
     ReviewRequiredError,
@@ -103,6 +109,7 @@ from dfe_engine.hunts.schedule_mode import KEY as SCHEDULE_KEY
 from dfe_engine.hunts.schedule_mode import NAME as SCHEDULE_NAME
 from dfe_engine.hunts.schedule_mode import ScheduleMode, StoredMode, mode_of, stored_mode
 from dfe_engine.source.flow import stage_instance_ceiling
+from dfe_engine.source.site_writes import SourceBoundError
 
 router = APIRouter(prefix="/governance", tags=["Governed Ops: Actions"], dependencies=[WRITE_TURN])
 
@@ -192,9 +199,33 @@ def _unreadable(request: Request, user: AuthContext, action: ActionDef) -> list[
     return kept
 
 
-def _shown_diff(diff: list[dict[str, Any]], unreadable: list[str]) -> list[dict[str, Any]]:
-    """The entries of ``diff`` on resources the caller may read."""
-    return [entry for entry in diff if f"{entry['cls']}/{entry['name']}" not in unreadable]
+def _worded(request: Request, user: AuthContext, reason: str | Exception) -> str:
+    """*reason* as the caller may be told it, and logged where that leaves something out."""
+    if isinstance(reason, str):
+        return reason
+    told = without_relay_reason(request, user, reason)
+    if told is not None:
+        return hide_backend_text(told, reason, event="action refused")
+    if isinstance(reason, SourceBoundError):
+        return source_bound_detail(request, user, reason)
+    return str(reason)
+
+
+def _shown_diff(
+    request: Request, user: Any, diff: list[dict[str, Any]], unreadable: list[str]
+) -> list[dict[str, Any]]:
+    """The entries of ``diff`` on resources the caller may read, as they read them."""
+
+    def _shown(path: str, value: Any) -> Any:
+        doc: dict[str, Any] = {}
+        set_path(doc, path, value)
+        return get_path(shown_bindings(request, user, doc), path)
+
+    return [
+        {**entry, **{side: _shown(entry["path"], entry[side]) for side in ("old", "new")}}
+        for entry in diff
+        if f"{entry['cls']}/{entry['name']}" not in unreadable
+    ]
 
 
 def _new_hunt_targets(request: Request, name: str, document: dict) -> list[tuple[str, str]]:
@@ -287,6 +318,25 @@ def get_policy(name: str, user: CurrentUser, request: Request) -> ProtectedPolic
         raise ProblemError(404, str(exc), code="not_found") from exc
 
 
+@contextlib.contextmanager
+def _invoke_refusals() -> Generator[None]:
+    """Answer each refusal of an action's walk with its status and code."""
+    try:
+        yield
+    except InvalidParamsError as exc:
+        raise ProblemError(422, str(exc), code="invalid_params") from exc
+    except InvalidDocumentError as exc:
+        raise ProblemError(422, str(exc), code="invalid_document") from exc
+    except ProtectedVarError as exc:
+        raise ProblemError(403, str(exc), code="protected_var") from exc
+    except ActionForbiddenError as exc:
+        raise ProblemError(403, str(exc), code="action_forbidden") from exc
+    except CommitPolicyError as exc:
+        raise ProblemError(403, str(exc), code="policy_violation") from exc
+    except contract.MaskedValueError as exc:
+        raise ProblemError(400, str(exc), code=exc.code) from exc
+
+
 @router.post("/actions/{name}/invoke", response_model=InvokeResponse)
 def invoke_action(
     name: str,
@@ -328,13 +378,15 @@ def invoke_action(
     override = has_override(request, user)
     unreadable = _unreadable(request, user, action)
 
-    def told(cls: str, resource: str, reason: str) -> str:
-        return _UNREAD_REFUSAL if f"{cls}/{resource}" in unreadable else reason
+    def told(cls: str, resource: str, reason: str | Exception) -> str:
+        if f"{cls}/{resource}" in unreadable:
+            return _UNREAD_REFUSAL
+        return _worded(request, user, reason)
 
     # Validate + build the diff via a dry run first: this surfaces protected-var /
     # forbidden / policy / param violations BEFORE any review-vs-direct routing,
     # so a bad invoke never opens a PR (and 4xx keeps precedence over 409).
-    try:
+    with _invoke_refusals():
         preview = store.invoke(
             name,
             user.user_id,
@@ -344,29 +396,15 @@ def invoke_action(
             override=override,
             told=told,
         )
-    except InvalidParamsError as exc:
-        raise ProblemError(422, str(exc), code="invalid_params") from exc
-    except InvalidDocumentError as exc:
-        raise ProblemError(422, str(exc), code="invalid_document") from exc
-    except ProtectedVarError as exc:
-        raise ProblemError(403, str(exc), code="protected_var") from exc
-    except ActionForbiddenError as exc:
-        raise ProblemError(403, str(exc), code="action_forbidden") from exc
-    except CommitPolicyError as exc:
-        raise ProblemError(403, str(exc), code="policy_violation") from exc
-    except contract.MaskedValueError as exc:
-        raise ProblemError(400, str(exc), code=exc.code) from exc
 
     # The infra overlay's guards judge what the action leaves, as on a direct write there.
     for change in action.changes:
+        document = preview.documents.get((change.cls, change.name))
+        # An unset on a file that isn't there leaves no document.
+        if document is None:
+            continue
         try:
-            guard_action_change(
-                request,
-                change.cls,
-                change.name,
-                change.path,
-                preview.documents[(change.cls, change.name)],
-            )
+            guard_action_change(request, change.cls, change.name, change.path, document)
         except ProblemError as exc:
             target = f"{change.cls}/{change.name}"
             if target not in unreadable or exc.problem.code != SCALE_DOWN_REFUSAL:
@@ -384,7 +422,7 @@ def invoke_action(
             raise ProblemError(403, f"{target}: {_UNREAD_REFUSAL}", code="action_forbidden")
         raise ProblemError(422, f"{target}: {refusal}", code=ErrorCode.INVALID_TARGET)
 
-    diff = _shown_diff(preview.diff, unreadable)
+    diff = _shown_diff(request, user, preview.diff, unreadable)
     if dry_run:
         return InvokeResponse(
             dry_run=True, changed=False, commit_sha=None, diff=diff, not_shown=unreadable
@@ -397,16 +435,18 @@ def invoke_action(
             )
 
     def _write(branch: str):
-        return store.invoke(
-            name,
-            user.user_id,
-            params=params,
-            policy=policy,
-            dry_run=False,
-            override=override,
-            branch=branch,
-            told=told,
-        )
+        # The write walks the action again, over whatever landed since the dry run.
+        with _invoke_refusals():
+            return store.invoke(
+                name,
+                user.user_id,
+                params=params,
+                policy=policy,
+                dry_run=False,
+                override=override,
+                branch=branch,
+                told=told,
+            )
 
     try:
         outcome = route_write(
@@ -477,7 +517,12 @@ def _class_write_refusals(request: Request, user: AuthContext, action: ActionDef
 
 
 def _told(
-    request: Request, user: AuthContext, unreadable: list[str], cls: str, name: str, reason: str
+    request: Request,
+    user: AuthContext,
+    unreadable: list[str],
+    cls: str,
+    name: str,
+    reason: str | Exception,
 ) -> str | None:
     """What the caller is told of ``reason``, which quotes the stored ``cls``/``name``.
 
@@ -485,7 +530,7 @@ def _told(
     stored document compares, and the missing write grant already refuses them.
     """
     if f"{cls}/{name}" not in unreadable:
-        return reason
+        return _worded(request, user, reason)
     writes = _gitcrud(request).registry.get(cls).action("write")
     return _UNREAD_REFUSAL if is_action_allowed(request, user, writes) else None
 
@@ -538,7 +583,7 @@ def validate_action(body: ActionDef, user: CurrentUser, request: Request) -> Val
     return ValidateResponse(
         valid=not errors,
         errors=errors,
-        diff=_shown_diff(diff, unreadable),
+        diff=_shown_diff(request, user, diff, unreadable),
         not_shown=unreadable,
     )
 

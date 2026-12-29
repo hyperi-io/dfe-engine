@@ -12,7 +12,7 @@ deploy-repo layout from docs/architecture.md. They are config, not hardcoded
 behaviour, so a deployment can override them.
 """
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from functools import partial
 from typing import Any
 
@@ -34,8 +34,8 @@ def _check_app_overlay(name: str, doc: dict) -> None:
         check_overlay(doc)
 
 
-def _check_shared_container(repo: Any, name: str, doc: dict) -> None:
-    """Refuse an instance overlay the one container its app shares here cannot run.
+def _check_against_deployment(repo: Any, name: str, doc: dict) -> None:
+    """Refuse an instance overlay a shared container cannot take beside the others.
 
     At the write itself, so every writer of the class meets it: the API, an action,
     the generic key routes, the seeds and the local CLI.
@@ -44,6 +44,19 @@ def _check_shared_container(repo: Any, name: str, doc: dict) -> None:
     from dfe_engine.appmgmt.appconfig import require_shared_fit
 
     require_shared_fit(repo, name, doc)
+
+
+def _check_relay_delivery(
+    repo: Any, artifacts: Mapping[str, str | bytes], deletions: list[str]
+) -> None:
+    """Refuse a change that adds an unsafe delivery setting or a bindings override."""
+    # At call time: appmgmt reads the deploy repo through this package.
+    from dfe_engine.appmgmt.relay_delivery import require_derived_bindings, require_safe_change
+    from dfe_engine.yaml_utils import yaml_parse_scope
+
+    with yaml_parse_scope():
+        require_derived_bindings(repo, artifacts)
+        require_safe_change(repo, artifacts, deletions)
 
 
 def _check_feed_document(cls: str, name: str, doc: dict) -> None:
@@ -80,6 +93,28 @@ def _check_feed_document(cls: str, name: str, doc: dict) -> None:
         ) from None
     if isinstance(held, RuleChoice) and held.empty:
         raise RefusedConfigError({name: f"{name} chooses nothing, so delete it"})
+
+
+def _check_source_write(engine: Any, name: str, doc: dict) -> None:
+    """Refuse a source edit that would stop a site writing it."""
+    # At call time: the source registry reads this package.
+    from dfe_engine.source.registry import check_bound_source
+
+    check_bound_source(engine, name, doc)
+
+
+def _check_source_delete(engine: Any, name: str) -> None:
+    """Refuse deleting a source a site writes."""
+    from dfe_engine.source.registry import check_bound_source
+
+    check_bound_source(engine, name, None)
+
+
+def _hold_credential_writes() -> Any:
+    """The lock that keeps a credential write out from a source check to its commit."""
+    from dfe_engine.source.registry import holding_tenancy
+
+    return holding_tenancy()
 
 
 class UnknownResourceClassError(KeyError):
@@ -139,7 +174,8 @@ def default_registry() -> ResourceClassRegistry:
                 "values",
                 rbac_prefix="helmvars",
                 check=_check_app_overlay,
-                repo_check=_check_shared_container,
+                repo_check=_check_against_deployment,
+                publish_check=_check_relay_delivery,
             ),
             # The same class for the charts that are NOT app instances - the
             # backing-service and platform overlays. A separate DIRECTORY because
@@ -151,7 +187,15 @@ def default_registry() -> ResourceClassRegistry:
             # exchange format (API payload = file = gitcrud doc). The Source
             # model owns its own semver version envelope (current/versions/
             # deployed_version), which is what versioned=True declares here.
-            ResourceClass("sources", "config/sources", rbac_prefix="source", versioned=True),
+            ResourceClass(
+                "sources",
+                "config/sources",
+                rbac_prefix="source",
+                versioned=True,
+                repo_check=_check_source_write,
+                delete_check=_check_source_delete,
+                hold=_hold_credential_writes,
+            ),
             # datamodel class - compatibility profiles, the rule rows a source binds to
             # read another platform's header. Core ones are seeded from dfe-schemas.
             ResourceClass(

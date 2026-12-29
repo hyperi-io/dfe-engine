@@ -310,7 +310,7 @@ def list_class_resource_vars(
     policy = getattr(request.app.state, "policy_store", None)
     try:
         _require_shown(request, user, gc, cls, name)
-        flat = shown_vars(gc, cls, name)
+        flat = shown_vars(request, user, gc, cls, name)
     except ResourceNotFoundError as exc:
         raise ProblemError(404, f"{cls}/{name} not found", code="not_found") from exc
     return paginate(

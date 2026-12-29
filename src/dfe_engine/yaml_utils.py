@@ -267,6 +267,17 @@ def yaml_load_scoped(source: str | Path) -> Any:
     return data
 
 
+def yaml_load_string_scoped(content: str) -> Any:
+    """Load YAML from a string, sharing the parses of a :func:`yaml_parse_scope`."""
+    parses = _scoped_parses.get()
+    if parses is None:
+        return yaml_load_string(content)
+    raw = content.encode()
+    if raw not in parses:
+        parses[raw] = yaml_load_string(content)
+    return copy.deepcopy(parses[raw])
+
+
 def yaml_load_string(content: str) -> Any:
     """Load YAML from a string.
 
