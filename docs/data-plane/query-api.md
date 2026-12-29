@@ -218,9 +218,28 @@ All routes live under `/api/v1/queries`:
 | `GET /api/v1/queries/views/{label}` | `query:read` | one view definition with parameters |
 | `POST /api/v1/queries/views/{label}/execute` | `query:execute` | execute a parameterized view |
 | `POST /api/v1/queries/raw` | `raw_query:execute` | ad-hoc read-only query against a datasource adapter |
-| `GET /api/v1/queries/cost-leaderboard` | `query:read` | top query-cost consumers (see [Sigma](sigma.md)) |
+| `GET /api/v1/queries/cost-leaderboard` | `query:read` | top query-cost consumers |
 
 The raw query runs as the engine's ClickHouse user.
+
+### Query cost attribution + the cost leaderboard
+
+A ClickHouse query sent through the engine's `ClickHouseClientWrapper` carries a JSON `DfeQueryTags`
+`log_comment` (`service`, plus `feature`, `kind` and `id` where set). The wrapper takes them from a
+request-scoped `tags_context` (feature = the API route). The hunt worker stamps a hunt run's
+statements itself (feature=hunts, id=the hunt). A materialised view over `system.query_log`
+(dfe-schemas `tables/internal/query_log_archive`) lifts the tagged rows into
+`<data database>.query_log_archive`, exploding the JSON into typed columns. dfe-schemas declares the
+table as optional. `GET /api/v1/queries/cost-leaderboard` ranks the heaviest cost consumers (query
+count, read rows/bytes, duration, peak memory) grouped by the attribution id. For `feature=hunts`
+that is the hunt-cost leaderboard.
+
+### Operator overview views
+
+Six views (`dfe_v_overview_*.sql` in dfe-schemas `views/`) give an at-a-glance
+operator picture: active sources, ingest volume by source, pipeline lag (p95),
+detections over time, hunt-fleet health, and storage growth. The engine applies
+them with the dfe-schemas manifest.
 
 ### Execute a view
 

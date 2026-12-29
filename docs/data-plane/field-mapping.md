@@ -54,7 +54,7 @@ The view reads the column when the table has it, else the `_json` path, else it 
 
 `process.args[1]` reads one item of a list, counted from 0. The number has up to four digits. A list inside `_json` has to hold text alone.
 
-A standard's `_default` map may also have a `sigma` key, which says how a Sigma rule's fields are renamed to that standard ([sigma.md](sigma.md#which-field-a-rule-reads)). An operator's `_default` file without one keeps the shipped renaming.
+A standard's `_default` map may also have a `sigma` key, which says how a Sigma rule's fields are renamed to that standard ([sigma-rules.md](sigma-rules.md#which-field-a-rule-reads)). An operator's `_default` file without one keeps the shipped renaming.
 
 A `_json` value without a `type` reads as `Nullable(String)`. With one, a row whose value doesn't convert reads NULL.
 

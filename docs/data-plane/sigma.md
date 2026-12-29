@@ -11,7 +11,7 @@
 
 A feed brings in rules from outside the deployment, and a group says which of them run for which orgs. The engine fetches each feed, writes the rules this deployment's sources can answer, and tries each on past events without alerting. Quiet rules are turned on, and noisy ones wait for a person.
 
-One feed type ships, `sigma`. A default install has no feeds, groups or generated rules. The work runs through the API and the `dfe` CLI, and the console has no page for it.
+One feed type ships, `sigma`. A default install has no feeds, groups or generated rules. The work runs through the API and the `dfe` CLI, and the console has no page for it. [How a Sigma rule reads a source](sigma-rules.md) says which sources take a rule and which fields it reads.
 
 ```mermaid
 ---
@@ -248,77 +248,6 @@ Deleting an org takes it off every group, choice and generated hunt. A generated
 - A new tenant id of an org takes the org's rules at once.
 - A lowered limit counts from the rule's next trial.
 
-## Sigma: which sources take a rule
-
-A rule goes to the sources whose `sigma` view names its product. A rule with no product goes to the sources that declare its category or service, or have their own entry for it. A declared `category` or `service` narrows what a source takes.
-
-pySigma parses the rule, and the condition is written for ClickHouse with each test true or false on every event, never NULL.
-
-- A test for an empty value (`field: ''`) also matches an event without the field, because ingest may drop an empty value. Where the source has no such field at all, the test matches nothing. Under `not` it matches only an event that holds a value.
-- Text matches whatever its case, unless the rule uses `|cased`. `|re` keeps the pattern's own case rules.
-- A column of any type is compared as text, so `EventID: 4688` finds a number or a string. `|gt` and `|lt` read the text as a number, and one that isn't a number matches nothing.
-- A list column passes a test when any one of its values does.
-- A list inside `_json` is compared as one text, `['a','b']`. `|contains` finds a value in it unless the value holds a backslash or a quote. A whole-value test doesn't find one.
-- `|cidr` finds an IPv4 address in an IPv4, IPv6 or text column.
-
-A rule a source can't run is `waiting` or `rejected`, with the reason:
-
-- the source lacks a field the rule can't do without
-- without a field the source lacks, the rule would match nothing, everything or more
-- the rule is longer than a hunt can run
-- the source's naming standard has no renaming for the rule's product
-- the rule is a keyword rule (`- needle`), and no column holds the whole event as text
-- the source can't tell the rule's log source apart
-
-## Which events a log source means
-
-A rule's `logsource` names a `category`, a `service` or both. The standard's default field map says which events each one means (`log_sources`), and the engine ANDs that test into the rule. A source's `sigma` view adds or replaces entries:
-
-```yaml
-views:
-  - standard: sigma
-    taxonomy: windows
-    log_sources:
-      - category: process_creation
-        where:
-          - {winlog.channel: Microsoft-Windows-Sysmon/Operational, event.code: 1}
-```
-
-`where` lists alternatives, each a map of field to a value or a list of values, in the naming standard's field names. An empty `where` takes every event. A view that declares its own `category` or `service` is an entry with no test for it.
-
-The source's entries win for every facet they cover. A rule naming both takes the source's entry for the pair, else each facet from the source where it has one and from the standard where it doesn't, else the standard's pair, else its two single entries.
-
-A rule waits on a source with no entry for it, or one lacking a field in every alternative of an entry. A field that resolves only to a path inside `_json` counts as there, because only an event can say. A log source test the pySigma mapping adds is left out, because the entries replace it. The `ecs` and `sigma` maps list entries and `cim` lists none.
-
-## Which field a rule reads
-
-A source follows one naming standard: `rule_standard` on its `sigma` view, else the deployment's `fieldmap.default_standard`, which ships as `ecs`. The standard's default field map says how a rule's fields are renamed to it, by the rule's product ([dfe-schemas registries](https://github.com/hyperi-io/dfe-schemas/blob/main/docs/registries.md)). Another standard is a change of data, not of code.
-
-Where an event holds other words than the rule writes, the field map says which. Sysmon's `Initiated: 'true'` is read as `egress`, and a rule testing a value the map has no word for is rejected. This applies only where the field is read where the standard's map puts it, so a field kept elsewhere, or one nothing maps, is read as the rule writes it.
-
-A map also lists what its events never hold, such as a `DWORD` in `Details` under `ecs`. A rule looking for it, or testing that field with a regex, is rejected unless the source keeps the field elsewhere.
-
-The first of these that has the renamed field is read:
-
-1. What the source maps itself somewhere the standard's map doesn't put the field, which is not renamed at all: its `sigma` view's `custom_mappings`, then its own `sigma` field map, then the operator's `sigma/_default` map. That last one applies to every source, whatever its standard.
-2. The column or `_json` path the standard's field map gives.
-3. A column of that name, or of that name with its dots as underscores (`process_command_line`).
-4. The same path inside `_json`.
-
-A log source test reads its fields the same way, through the source's mapping of the Sigma name or the standard's.
-
-A source that keeps the product's own names, such as raw CloudTrail, takes `rule_standard: sigma`. Its rules read the fields as they are written.
-
-## Source views - Sigma-aligned columns
-
-A person can query a source by Sigma's names (`Image`, `EventID`). Hunts don't read this view.
-A source's `sigma` entry in `views` is the view definition: its `custom_mappings`
-sit over the Sigma field maps, and each field reads a column or a path inside
-`_json`. The deploy creates `{source}_sigma`, as for any naming standard, and
-[field-mapping.md](field-mapping.md) has the rules.
-
-dfe-schemas ships a default Sigma map, `registries/field-maps/sigma/_default.yaml`. It maps the Sigma names of Windows, macOS, Zeek and Kubernetes events to ECS columns, from the pySigma ECS pipelines. A field with an ECS column that depends on the rule's logsource (`CommandLine`, `User`, `OriginalFileName`) has no default there, so a source maps it.
-
 ## API and permissions
 
 | Path | Permission |
@@ -329,24 +258,3 @@ dfe-schemas ships a default Sigma map, `registries/field-maps/sigma/_default.yam
 | `/api/v1/rule-decisions` | `rule_groups:read` |
 
 Feeds are for `admin`. `data_analyst` writes rule groups and choices. A caller bound to orgs sees the decisions of their own. See [the permission taxonomy](../control-plane/rbac-roles.md#23-permission-taxonomy).
-
-## Query cost attribution + the cost leaderboard
-
-This section and the next are not part of rule feeds.
-
-Every ClickHouse query the engine issues carries a JSON `DfeQueryTags` `log_comment`
-(service / feature / tenant / kind / id), stamped by the `ClickHouseClientWrapper`
-from a request-scoped `tags_context` (feature = the API route) or, for a hunt run,
-directly by the worker (feature=hunts, id=the hunt). A materialised view over
-`system.query_log` (`src/dfe_engine/clickhouse/query_log_archive.py`) lifts the tagged rows into
-`<data database>.query_log_archive`, exploding the JSON into typed columns. dfe-schemas declares the table as optional. `GET
-/api/v1/queries/cost-leaderboard` ranks the heaviest cost consumers (query count,
-read rows/bytes, duration, peak memory) grouped by the attribution id - the
-hunt-cost leaderboard for `feature=hunts`.
-
-## Operator overview dashboards
-
-Six views (`dfe_v_overview_*.sql` in dfe-schemas `views/`) give an at-a-glance
-operator picture: active sources, ingest volume by source, pipeline lag (p95),
-detections over time, hunt-fleet health, and storage growth. The engine applies
-them with the dfe-schemas manifest.
