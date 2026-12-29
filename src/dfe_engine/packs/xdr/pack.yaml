@@ -19,7 +19,6 @@ needs:
     - { app: dfe-transform-elastic, source: macos }
     - { app: dfe-transform-elastic, source: windows }
 covers:
-  compliance: [hyperi.compliance]
   linux: [auditd.log, auditd_manager.auditd, sysmon_linux.log]
   macos: [macos.audit, macos.log]
   windows: ["windows.*", system.application, system.security, system.system]
