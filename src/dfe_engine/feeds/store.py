@@ -176,7 +176,6 @@ def take_feed_files(crud: GitCrud) -> Callable[[], FeedFiles]:
 
     Call what it returns outside :meth:`GitCrud.reading`, so no parse holds the tree.
     """
-
     skipped: list[str] = []
 
     def take[T](cls_name: str, derive: Callable[[str, dict], T]):
