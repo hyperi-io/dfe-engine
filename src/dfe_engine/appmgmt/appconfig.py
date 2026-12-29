@@ -52,7 +52,7 @@ import os
 import shutil
 import stat
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -280,11 +280,12 @@ def _bare_command(restart: ListenerRestart) -> ListenerRestart:
     return replace(restart, command=command)
 
 
-def drop_listener_restarts(settings: Any, listeners: Iterable[IngestListener]) -> None:
-    """Forget the recorded restarts of *listeners*, once the receiver has taken them."""
+def drop_listener_restarts(settings: Any, taken: Mapping[IngestListener, ListenerRestart]) -> None:
+    """Forget each restart in *taken* that is still stored as it was read."""
     held = listener_restarts(settings)
-    for listener in listeners:
-        held.pop(listener, None)
+    for listener, restart in taken.items():
+        if held.get(listener) == restart:
+            del held[listener]
     _write_listener_restarts(_out_root(settings), held)
 
 
@@ -297,28 +298,48 @@ def _write_listener_restarts(out_root: Path, held: dict[IngestListener, Listener
         _report_unwritable(path.name, out_root, exc)
 
 
-def _auth_modes(rendered: str) -> dict[IngestListener, str]:
-    """Each bearer listener's auth mode in a rendered receiver config."""
+# Their gRPC ports check a token only where they started with one to check.
+_AUTH_SWITCHED_AT_START: tuple[IngestListener, ...] = ("grpc", "otlp")
+
+
+def _auth_block(rendered: str, listener: IngestListener) -> Any:
+    """A bearer listener's auth block in a rendered receiver config."""
     try:
         loaded = yaml_load_string(rendered)
     except YAMLError:  # an unreadable previous render shows no listener closed
-        loaded = None
+        return None
     config = loaded if isinstance(loaded, dict) else {}
+    return get_path(config, f"{LISTENER_SECTIONS[listener]}.auth")
+
+
+def _auth_modes(rendered: str) -> dict[IngestListener, str]:
+    """Each bearer listener's auth mode in a rendered receiver config."""
+    blocks = {listener: _auth_block(rendered, listener) for listener in LISTENER_SECTIONS}
     return {
-        listener: get_path(config, f"{section}.auth.mode", default="none")
-        for listener, section in LISTENER_SECTIONS.items()
+        listener: block.get("mode", "none") if isinstance(block, dict) else "none"
+        for listener, block in blocks.items()
     }
 
 
-def _record_listener_restarts(
-    settings: Any, previous: str, rendered: str, restart: ListenerRestart
-) -> None:
-    """Keep *restart* for each listener whose auth mode this render moved."""
+def _judge_auth_switches(
+    held: dict[IngestListener, ListenerRestart],
+    previous: str,
+    rendered: str,
+    pending: ListenerRestart,
+) -> bool:
+    """Bring *held* up to this render, and say whether a listener's auth now waits on a restart.
+
+    A switch back still waits: the receiver may have restarted on the auth in between.
+    """
     before, after = _auth_modes(previous), _auth_modes(rendered)
-    moved = [listener for listener in LISTENER_SECTIONS if before[listener] != after[listener]]
-    if moved:
-        held = listener_restarts(settings) | dict.fromkeys(moved, restart)
-        _write_listener_restarts(_out_root(settings), held)
+    owed = False
+    for listener in _AUTH_SWITCHED_AT_START:
+        switched = (before[listener] != "none") != (after[listener] != "none")
+        edited = _auth_block(previous, listener) != _auth_block(rendered, listener)
+        if switched or (listener in held and edited):
+            held[listener] = pending
+            owed = True
+    return owed
 
 
 def enabled(settings: Any) -> bool:
@@ -1061,8 +1082,21 @@ def _render_one(
     # The manifest says which settings an app binds at startup: a hot-reloading
     # app takes a config change where it stands unless the change lands on one
     # of its restart paths, and every other app needs the process restarted.
+    auth_owed = False
+    records: dict[IngestListener, ListenerRestart] = {}
+    held: dict[IngestListener, ListenerRestart] = {}
+    if previous is not None and app.routing_compiler == "receiver":
+        name = reporting_name(instance, settings) if instance is not None else app.service
+        hint = apply_command(settings).format(service=container)
+        pending = ListenerRestart(since=time.time(), command=hint, telemetry_name=name)
+        records = listener_restarts(settings)
+        held = dict(records)
+        auth_owed = _judge_auth_switches(held, previous, rendered, pending)
     restart = not first_write and (
-        (config_changed and (not reloads or _rebinds(app, previous, rendered)))
+        (
+            config_changed
+            and (not reloads or auth_owed or _rebinds(app, previous, without_nulls(config)))
+        )
         or any(fs.reload is not ReloadMode.HOT for fs in changed_sets)
     )
     # A new instance has no container yet, so the deployer creates one rather
@@ -1078,11 +1112,8 @@ def _render_one(
         created=per_instance and first_write,
         apply_command=apply_command(settings),
     )
-    if restart and previous is not None and app.routing_compiler == "receiver":
-        name = reporting_name(instance, settings) if instance is not None else app.service
-        command = result.apply_command.format(service=result.container)
-        pending = ListenerRestart(since=time.time(), command=command, telemetry_name=name)
-        _record_listener_restarts(settings, previous, rendered, pending)
+    if held != records:
+        _write_listener_restarts(out_root, held)
     return result
 
 
@@ -1090,12 +1121,13 @@ _ABSENT = object()
 """Stands in for a path a rendered config does not carry, so absent and null differ."""
 
 
-def _rebinds(app: AppDescriptor, previous: str | None, rendered: str) -> bool:
+def _rebinds(app: AppDescriptor, previous: str | None, after: dict) -> bool:
     """Whether a render moves a value the app binds at startup, which its reload keeps.
 
-    Both sides are compared as parsed from their rendered text, so a key-order or
-    quoting difference is not a change. A previous file that no longer parses is
-    one the app may not be running, so it counts as a change.
+    ``previous`` is parsed, so a key-order or quoting difference is not a change.
+    ``after`` is the data just rendered, and it loses the app's reload paths here. A
+    previous file that no longer parses is one the app may not be running, so it
+    counts as a change.
     """
     if not app.restart_paths or previous is None:
         return False
@@ -1103,9 +1135,15 @@ def _rebinds(app: AppDescriptor, previous: str | None, rendered: str) -> bool:
         before = yaml_load_string(previous)
     except YAMLError:  # an unreadable previous render is no proof nothing moved
         return True
-    after = yaml_load_string(rendered)
     before = before if isinstance(before, dict) else {}
-    after = after if isinstance(after, dict) else {}
+    for path in map(_inner_path, app.reload_paths):
+        for config in (before, after):
+            del_path(config, path)
+            parent = path.rpartition(".")[0]
+            # An ancestor the removal emptied reads as absent.
+            while parent and get_path(config, parent) == {}:
+                del_path(config, parent)
+                parent = parent.rpartition(".")[0]
     return any(
         get_path(before, _inner_path(path), _ABSENT) != get_path(after, _inner_path(path), _ABSENT)
         for path in app.restart_paths

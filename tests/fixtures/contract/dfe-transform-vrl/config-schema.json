@@ -1,15 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Config",
-  "description": "Main configuration.\n\n## This struct is the wrapper's half of the `--config` file\n\nIt owns `pipeline`, `source`, `sink`, `transforms`, `enrichment_tables` and\n`dlq`.\nscalo's own sections -- `metrics`, `logger`, `memory`, `scaling`,\n`worker_pool`, `batch_processing`, `self_regulation`, `version_check`,\n`otel_tracing` --\nmay sit beside them: scalo's cascade reads the same file as its settings\nlayer, and its env layer outranks the file.\n\n## Requires pod restart (bound at startup)\n\n- `pipeline.name` -- the producer's `client.id` and the log fields\n- `source.*` -- rdkafka consumer: connection, subscription, auth, TLS, buffers\n- `sink.brokers` -- rdkafka producer connection established at startup\n- `sink.topic` -- output topic (changing mid-stream risks data loss)\n- `sink.compression` -- rdkafka `compression.type` set at producer creation\n- `sink.sasl.*` / `sink.tls.*` -- security protocol set at producer creation\n- `sink.max_buffer_bytes` -- rdkafka `queue.buffering.max.kbytes` at creation\n- `sink.librdkafka_options` -- passed to `ClientConfig` at creation\n- `transforms.*` -- VRL programs compiled at startup, immutable for process lifetime\n- `dlq.*` -- the dead-letter queue is spawned at startup\n\n## Accepted but not applied\n\n[`Config::inert_settings`] is the list, and the wrapper warns at startup for\neach one a deployment has actually set.",
+  "description": "Main configuration.\n\n## This struct is the wrapper's half of the `--config` file\n\nIt owns `pipeline`, `source`, `sink`, `transforms`, `vrl`, `enrichment_tables`\nand `dlq`.\nscalo's own sections -- `metrics`, `logger`, `memory`, `scaling`,\n`worker_pool`, `batch_processing`, `self_regulation`, `version_check`,\n`otel_tracing` --\nmay sit beside them: scalo's cascade reads the same file as its settings\nlayer, and its env layer outranks the file.\n\n## Requires pod restart (bound at startup)\n\n- `pipeline.name` -- the producer's `client.id` and the log fields\n- `source.*` -- rdkafka consumer: connection, subscription, auth, TLS, buffers\n- `sink.brokers` -- rdkafka producer connection established at startup\n- `sink.topic` -- output topic (changing mid-stream risks data loss)\n- `sink.compression` -- rdkafka `compression.type` set at producer creation\n- `sink.sasl.*` / `sink.tls.*` -- security protocol set at producer creation\n- `sink.max_buffer_bytes` -- rdkafka `queue.buffering.max.kbytes` at creation\n- `sink.librdkafka_options` -- passed to `ClientConfig` at creation\n- `transforms.*` -- VRL programs compiled at startup, immutable for process lifetime\n- `vrl.*` -- the limits compiled into the programs\n- `dlq.*` -- the dead-letter queue is spawned at startup",
   "type": "object",
   "properties": {
     "pipeline": {
       "$ref": "#/$defs/PipelineConfig",
       "default": {
-        "name": "default",
-        "batch_size": 1000,
-        "batch_timeout_ms": 100
+        "name": "default"
       }
     },
     "source": {
@@ -47,7 +45,6 @@
         },
         "auto_offset_reset": "latest",
         "session_timeout_ms": 30000,
-        "commit_interval_ms": 5000,
         "statistics_interval_ms": 5000,
         "librdkafka_options": {},
         "acknowledgements": {
@@ -65,7 +62,6 @@
           "localhost:9092"
         ],
         "topic": "",
-        "key_field": "",
         "compression": "zstd",
         "max_buffer_bytes": 67108864,
         "sasl": {
@@ -98,6 +94,12 @@
         "files": null
       }
     },
+    "vrl": {
+      "$ref": "#/$defs/VrlConfig",
+      "default": {
+        "limit_scale": 1
+      }
+    },
     "enrichment_tables": {
       "type": "array",
       "items": {
@@ -106,12 +108,13 @@
       "default": []
     },
     "dlq": {
-      "description": "Where a record goes that no retry can deliver: one that is not JSON,\nthat the program fails on or that cannot be serialised, and one over the\nsink's size ceiling or matched by an outbound `dlq` filter. scalo's type\nverbatim. The default writes NDJSON files under `/var/spool/scalo/dlq`,\nwhich the deployment contract declares writable. With `enabled: false`\nsuch a record is dropped and counted on\n`pipeline_dead_letters_dropped_total`.",
+      "description": "Where a record goes that no retry can deliver: one that is not JSON,\nthat the program fails on or that cannot be serialised, and one over the\nsink's size ceiling. scalo's type\nverbatim. With a broker in the deployment the default writes to the\n`dfe_transform_dlq` topic and falls back to NDJSON files under\n`/var/spool/scalo/dlq`, which the deployment contract declares writable.\nWith both transports `direct` it writes the files alone. A field a `dlq:`\nblock leaves out keeps this default. With `enabled: false` such a record\nis dropped and counted on `pipeline_dead_letters_dropped_total`.",
       "$ref": "#/$defs/DlqConfig",
       "default": {
         "enabled": true,
         "mode": "cascade",
         "queue_capacity": 10000,
+        "max_queued_bytes": 67108864,
         "batch_size": 256,
         "flush_interval_ms": 100,
         "max_payload_bytes": 524288,
@@ -125,10 +128,18 @@
           },
           "max_bytes": null,
           "max_files": null,
+          "max_total_bytes": null,
           "naming": "stamped",
           "durable": false,
           "file_mode": null,
           "dir_mode": null
+        },
+        "kafka": {
+          "enabled": true,
+          "routing": "common",
+          "topic_suffix": ".dlq",
+          "common_topic": "dfe_transform_dlq",
+          "send_timeout_ms": 5000
         }
       }
     }
@@ -142,20 +153,6 @@
           "description": "Pipeline name, used in the producer's `client.id` and the log fields.",
           "type": "string",
           "default": "default"
-        },
-        "batch_size": {
-          "description": "Events per transform batch.",
-          "type": "integer",
-          "format": "uint",
-          "minimum": 0,
-          "default": 1000
-        },
-        "batch_timeout_ms": {
-          "description": "Max wait (ms) for a full batch before processing a partial batch.",
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "default": 100
         }
       }
     },
@@ -253,14 +250,8 @@
           "minimum": 0,
           "default": 30000
         },
-        "commit_interval_ms": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0,
-          "default": 5000
-        },
         "statistics_interval_ms": {
-          "description": "librdkafka statistics emission interval (ms). 0 = disabled.\nThe statistics carry the broker RTT, consumer lag and queue depth\nmetrics on `/metrics`, and the lag `/scaling/pressure` reports, so 0\nleaves the KEDA lag signal at zero.",
+          "description": "librdkafka statistics emission interval (ms). 0 = disabled.\nThe statistics carry the broker RTT, consumer lag and queue depth\nmetrics on `/metrics`, and the lag `/scaling/pressure` reports, so 0\nleaves that reading at zero.",
           "type": "integer",
           "format": "uint32",
           "minimum": 0,
@@ -762,11 +753,6 @@
           "type": "string",
           "default": ""
         },
-        "key_field": {
-          "description": "Event field path for Kafka partition key (e.g., \".`org_id`\").",
-          "type": "string",
-          "default": ""
-        },
         "compression": {
           "description": "Compression: none, gzip, lz4, snappy, zstd.",
           "type": "string",
@@ -809,7 +795,7 @@
           "default": false
         },
         "message_timeout_ms": {
-          "description": "Producer delivery timeout (ms). Capped at 15 s while a direct source\nholds its acknowledgements, so a report arrives inside the hold;\n`librdkafka_options.message.timeout.ms` overrides the cap.",
+          "description": "Producer delivery timeout (ms). Capped at 15 s while a direct source\nholds its acknowledgements, so a report arrives inside the hold;\n`message.timeout.ms` or `delivery.timeout.ms` in `librdkafka_options`\noverrides the cap.",
           "type": "integer",
           "format": "uint32",
           "minimum": 0,
@@ -928,6 +914,20 @@
             "type": "string"
           },
           "default": null
+        }
+      }
+    },
+    "VrlConfig": {
+      "description": "How the VRL programs run.",
+      "type": "object",
+      "properties": {
+        "limit_scale": {
+          "description": "Multiplies the limits on the bytes and values one record may take, for a\npod given more memory. A limit that is there for time stays as it is.",
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 1,
+          "maximum": 16,
+          "default": 1
         }
       }
     },
@@ -1126,11 +1126,18 @@
           "default": "cascade"
         },
         "queue_capacity": {
-          "description": "Bounded mpsc capacity. When the queue is full, `try_send` returns\n`QueueFull` (overflow=Drop). Sized for failure-burst tolerance.\nDefault 10_000.",
+          "description": "Bounded mpsc capacity. When the queue is full, `try_send` returns\n`QueueFull` (overflow=Drop). Sized for failure-burst tolerance.\nDefault 10_000. 0 counts as 1.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
           "default": 10000
+        },
+        "max_queued_bytes": {
+          "description": "Bytes of entries that wait in the queue or in a write, each rounded up\nto 1 KiB. Past it the queue is full, as at `queue_capacity`. An entry\nlarger than the limit waits for an empty queue. 0 is no limit. Default\n[`DEFAULT_MAX_QUEUED_BYTES`].",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 67108864
         },
         "batch_size": {
           "description": "Drain coalesces up to this many entries into one backend write.\nDefault 256.",
@@ -1140,14 +1147,14 @@
           "default": 256
         },
         "flush_interval_ms": {
-          "description": "Flush a partial batch after this duration, even if not full.\nDefault 100 ms.",
+          "description": "Flush a partial batch after this duration, even if not full.\nDefault 100 ms. 0 counts as 1.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
           "default": 100
         },
         "max_payload_bytes": {
-          "description": "Bytes an entry's payload and copied header values keep together: a\nlonger payload is cut and the entry marked `truncated` with its\noriginal length, so it lands where the whole record could not, and a\nheader value that does not fit is left out. `None` keeps every\npayload whole. Default [`DEFAULT_MAX_PAYLOAD_BYTES`].",
+          "description": "Bytes an entry's payload and copied header values keep together, on\nevery backend: a longer payload is cut and the entry marked `truncated`\nwith its original length, and a header value that does not fit is left\nout. Unset, the default, cuts only what Kafka is given, to\n[`DEFAULT_MAX_PAYLOAD_BYTES`] or to fit a lower `message.max.bytes`, and\na file or HTTP backend gets the whole entry. `null` in a config file\ncuts nothing, as `Some(usize::MAX)` does.",
           "type": [
             "integer",
             "null"
@@ -1169,10 +1176,22 @@
             },
             "max_bytes": null,
             "max_files": null,
+            "max_total_bytes": null,
             "naming": "stamped",
             "durable": false,
             "file_mode": null,
             "dir_mode": null
+          }
+        },
+        "kafka": {
+          "description": "Kafka backend configuration.",
+          "$ref": "#/$defs/KafkaDlqConfig",
+          "default": {
+            "enabled": true,
+            "routing": "common",
+            "topic_suffix": ".dlq",
+            "common_topic": "dfe_transform_dlq",
+            "send_timeout_ms": 5000
           }
         }
       }
@@ -1186,7 +1205,7 @@
           "const": "cascade"
         },
         {
-          "description": "Write every batch to all enabled backends. The write succeeds when at\nleast one backend takes the whole batch, and fails only when none does.",
+          "description": "Write every batch to all enabled backends. The write succeeds once each\nentry of the batch is in at least one of them.",
           "type": "string",
           "const": "fan_out"
         },
@@ -1196,7 +1215,7 @@
           "const": "file_only"
         },
         {
-          "description": "Kafka backend only (matches a typical consumer's current behaviour).",
+          "description": "Kafka backend only.",
           "type": "string",
           "const": "kafka_only"
         }
@@ -1263,7 +1282,7 @@
           }
         },
         "max_bytes": {
-          "description": "Rotate before a write that would take the file past this many bytes.\nA write into an empty file always lands, however large. Unset: no size\nrotation. Works beside the time rotation: either rotates.",
+          "description": "Rotate before a write that would take the file past this many bytes.\nA write into an empty file always lands, however large. Unset: an eighth\nof `max_total_bytes`, or no size rotation without one. Works beside the\ntime rotation: either rotates.",
           "type": [
             "integer",
             "null"
@@ -1282,6 +1301,16 @@
           "minimum": 0,
           "default": null
         },
+        "max_total_bytes": {
+          "description": "The most bytes the file and its rotated files take together. The oldest\nrotated ones are deleted at each rotation, and `max_bytes` is an eighth\nof this when unset. Unset or `0`: no limit. The file DLQ has a default of\nits own, 1 GiB or twice `max_bytes`, unless `max_files` is set with\n`max_bytes`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        },
         "naming": {
           "description": "How rotated files are named: `stamped` (default) or `numbered`.",
           "$ref": "#/$defs/RotatedNaming",
@@ -1293,7 +1322,7 @@
           "default": false
         },
         "file_mode": {
-          "description": "Mode for files the writer creates, before the umask. Unset: `0666`\nbefore the umask, except in the file transport, where it is `0600`.\nUnix only: a Windows file takes its folder's ACL. Existing files keep\ntheirs.",
+          "description": "Mode for files the writer creates, before the umask. Unset: `0666`\nbefore the umask, except in the file transport and the file DLQ, where it\nis `0600`.\nUnix only: a Windows file takes its folder's ACL. Existing files keep\ntheirs.",
           "anyOf": [
             {
               "$ref": "#/$defs/FileMode"
@@ -1305,7 +1334,7 @@
           "default": null
         },
         "dir_mode": {
-          "description": "Mode for directories the writer creates, before the umask. Unset:\n`0777` before the umask, except in the file transport, where it is\n`0700`. Unix only.",
+          "description": "Mode for directories the writer creates, before the umask. Unset:\n`0777` before the umask, except in the file transport and the file DLQ,\nwhere it is `0700`. Unix only.",
           "anyOf": [
             {
               "$ref": "#/$defs/FileMode"
@@ -1357,6 +1386,57 @@
       "description": "Unix permission mode in octal, such as \"0600\". Ignored on Windows.",
       "type": "string",
       "pattern": "^(0o)?[0-7]{1,4}$"
+    },
+    "KafkaDlqConfig": {
+      "description": "Kafka-based DLQ configuration.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Enable the Kafka backend.",
+          "type": "boolean",
+          "default": true
+        },
+        "routing": {
+          "description": "Topic routing strategy.",
+          "$ref": "#/$defs/DlqRouting",
+          "default": "common"
+        },
+        "topic_suffix": {
+          "description": "Suffix appended to destination for per-table routing.",
+          "type": "string",
+          "default": ".dlq"
+        },
+        "common_topic": {
+          "description": "The one topic `routing: common` writes, and where a record with no topic of its own goes under `per_table`. `null` names it `dfe-transform-vrl.dlq`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": "dfe_transform_dlq"
+        },
+        "send_timeout_ms": {
+          "description": "How long a `flush` or the shutdown waits for the broker to ack the\nentries queued to Kafka, in milliseconds. Entries still unacked then\nare purged and counted as dropped. The purge adds a wait of up to 5 s\nfor the purged entries' delivery reports, so `0` skips the ack wait\nbut not that one. Entries rejected in a shared batch are sent again\nwith a second wait as long. Default 5000.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 5000
+        }
+      }
+    },
+    "DlqRouting": {
+      "description": "Kafka DLQ topic routing strategy.",
+      "oneOf": [
+        {
+          "description": "Route to topic matching destination with suffix.\ne.g. \"acme.auth\" -> \"acme.auth.dlq\"",
+          "type": "string",
+          "const": "per_table"
+        },
+        {
+          "description": "Route all failures to a single common topic.",
+          "type": "string",
+          "const": "common"
+        }
+      ]
     }
   }
 }

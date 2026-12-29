@@ -30,7 +30,7 @@ suite holds either side of the rename and fails when only one side moved.
 
 A batched POST is a pair of cases of its own rather than a shape: a shape sends
 one request per record, and what a batch has to prove is that ONE request
-carrying N events becomes N rows rather than 202 and nothing.
+carrying N events becomes N rows rather than 200 and nothing.
 
 Skipped cases are governed: conftest fails the run on any skip a fixture did not
 declare. See docs/data-plane/source-flow.md for the shape this proves.
@@ -576,7 +576,7 @@ def _batch(marker: str) -> list[dict[str, Any]]:
 def _assert_one_row_per_element(e2e, ch_client, catchall_table: str, marker: str) -> None:
     """Every element of the batch landed as a row of its own.
 
-    The count catches a receiver that forwards the batch whole, which answers 202
+    The count catches a receiver that forwards the batch whole, which answers 200
     and lands one row. The per-element counts catch a dropped element, and their sum
     catches a row that carries two. Delivery is at-least-once, so a consumer
     rebalance while the loader scales can land an element twice: that is a warning,

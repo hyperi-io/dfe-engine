@@ -36,6 +36,7 @@ from dfe_engine.source.models import Source
 from dfe_engine.yaml_utils import deep_merge, yaml_load_string
 from tests.support.config_schema import definitions, type_mismatches, unread_keys
 from tests.support.producer_contract import (
+    DFE_FETCHER,
     DFE_LOADER,
     DFE_RECEIVER,
     DFE_TRANSFORM_VECTOR,
@@ -46,7 +47,6 @@ from tests.unit.test_appmgmt.test_routing import TENANCY
 from tests.unit.test_services.test_source_routing import FakeSourceRegistry
 
 EMITTED = Path(__file__).parents[2] / "fixtures" / "contract"
-_SCHEMA = "docs/config-schema.json"
 # A backend the receiver reads, so the seeds do not hang on a developer .env.
 _ENGINE = DFESettings(env="dev", secrets=SecretsSettings(provider="openbao"))
 
@@ -128,14 +128,15 @@ def test_no_loader_config_the_engine_writes_sets_capture_json():
     assert loader == []
 
 
+@pytest.mark.parametrize("name", [contract.SCHEMA_FILE, "capability-catalog.json"])
 @pytest.mark.parametrize(
     "producer",
-    [DFE_LOADER, DFE_RECEIVER, DFE_TRANSFORM_VRL, DFE_TRANSFORM_VECTOR],
+    [DFE_FETCHER, DFE_LOADER, DFE_RECEIVER, DFE_TRANSFORM_VRL, DFE_TRANSFORM_VECTOR],
     ids=lambda p: p.repo,
 )
-def test_the_fixture_is_the_schema_the_pinned_release_ships(producer):
-    shipped = json.loads(producer_file(producer, _SCHEMA).text)
-    assert _schema(producer.repo) == shipped
+def test_the_fixture_is_what_the_pinned_release_ships(producer, name):
+    shipped = json.loads(producer_file(producer, f"docs/{name}").text)
+    assert json.loads((EMITTED / producer.repo / name).read_text()) == shipped
 
 
 def _source(name: str, **data: Any) -> Source:

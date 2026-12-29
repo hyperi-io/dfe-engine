@@ -37,8 +37,9 @@ from dfe_engine.api.v1 import ingest as ingest_api
 from dfe_engine.api.v1 import ingest_credentials as credentials_api
 from dfe_engine.api.v1 import orgs as orgs_api
 from dfe_engine.api.v1 import sources as sources_api
-from dfe_engine.appmgmt import appconfig
+from dfe_engine.appmgmt import appconfig, catalogue
 from dfe_engine.gitcrud import ConcurrencyConflictError, GitCrud, default_registry
+from dfe_engine.gitcrud.engine import get_path
 from dfe_engine.gitops.repo import (
     GitopsRefusedError,
     GitopsRemoteError,
@@ -53,6 +54,7 @@ from dfe_engine.orgs import token_listeners as listener_store
 from dfe_engine.orgs.home import PLAIN_FILE
 from dfe_engine.orgs.ingest_credentials import (
     BEARER_LISTENERS,
+    LISTENER_SECTIONS,
     SYNTHETIC_DATA_CREDENTIAL,
     IngestCredential,
     IngestListener,
@@ -566,10 +568,10 @@ def _wire(app, tmp_path, remote: tuple[Path, str] | None = None) -> GitCrud:
 
 
 class TestAComposeWriteNamesTheRestart:
-    """The receiver reads a listener's auth mode at start, so the answer names the restart."""
+    """The receiver turns auth on or off on its gRPC ports at a start, so the answer names it."""
 
     def test_each_write_that_moves_the_mode_answers_with_the_command(
-        self, client, app, admin_headers, orgs, tmp_path
+        self, client, app, admin_headers, orgs, tmp_path, otel
     ):
         gc = _wire(app, tmp_path)
         app.state.settings.deployment.target = "docker"
@@ -579,6 +581,9 @@ class TestAComposeWriteNamesTheRestart:
         created = _create(client, admin_headers, listeners=["grpc"]).json()
         deleted = _delete(client, admin_headers).json()
         previewed = client.post(f"{LISTENERS}/grpc/open?dry_run=true", headers=admin_headers)
+        # The receiver restarts on the closed listener, and the list reads that it has.
+        otel.started = time.time() + 1
+        _restarts(client, admin_headers)
         opened = client.post(f"{LISTENERS}/grpc/open", headers=admin_headers).json()
 
         assert "dfe-receiver" in " ".join(created["restart_required"])
@@ -1755,7 +1760,7 @@ class TestAChangeWaitingOnARestart:
     ):
         _compose(app, tmp_path)
         before = _restarts(client, admin_headers)
-        closed = client.post(f"{LISTENERS}/http/close", headers=admin_headers).json()
+        closed = client.post(f"{LISTENERS}/grpc/close", headers=admin_headers).json()
 
         otel.started = time.time() - 3600
         waiting = _restarts(client, admin_headers)
@@ -1768,11 +1773,51 @@ class TestAChangeWaitingOnARestart:
 
         assert before == {}
         assert closed["restart_required"]
-        assert list(waiting) == ["http"]
-        assert waiting["http"][0] in closed["restart_required"]
+        assert list(waiting) == ["grpc"]
+        assert waiting["grpc"][0] in closed["restart_required"]
         assert unread == waiting
         assert taken == {}
         assert forgotten == {}
+
+    @pytest.mark.parametrize("listener", ["http", "splunk_hec", "prometheus_rw"])
+    def test_a_listener_that_reloads_its_auth_waits_on_none(
+        self, client, app, admin_headers, orgs, tmp_path, otel, listener
+    ):
+        _compose(app, tmp_path)
+        closed = client.post(f"{LISTENERS}/{listener}/close", headers=admin_headers).json()
+        opened = client.post(f"{LISTENERS}/{listener}/open", headers=admin_headers).json()
+
+        assert closed["restart_required"] == []
+        assert opened["restart_required"] == []
+        assert _restarts(client, admin_headers) == {}
+
+    @pytest.mark.parametrize("listener", ["http", "splunk_hec", "prometheus_rw"])
+    def test_the_auth_a_listener_reloads_reaches_its_rendered_config(
+        self, client, app, admin_headers, orgs, tmp_path, otel, listener
+    ):
+        _compose(app, tmp_path)
+        receiver = catalogue.descriptor("dfe-receiver")
+        target = tmp_path / "app-config" / receiver.service / receiver.config_file
+        section = LISTENER_SECTIONS[listener]
+
+        modes = []
+        for action in ("close", "open"):
+            client.post(f"{LISTENERS}/{listener}/{action}", headers=admin_headers)
+            config = yaml_load_string(target.read_text(encoding="utf-8"))
+            modes.append(get_path(config, f"{section}.auth.mode"))
+
+        assert modes == ["bearer", "none"]
+
+    @pytest.mark.parametrize(("later", "waits"), [(0, True), (1, False)])
+    def test_a_start_in_the_second_of_the_write_has_not_taken_it(
+        self, client, app, admin_headers, orgs, tmp_path, otel, later, waits
+    ):
+        _compose(app, tmp_path)
+        _close(client, admin_headers, "grpc")
+        since = appconfig.listener_restarts(app.state.settings)["grpc"].since
+        otel.started = float(int(since) + later)
+
+        assert ("grpc" in _restarts(client, admin_headers)) is waits
 
     def test_an_open_is_reported_the_same_way(
         self, client, app, admin_headers, orgs, tmp_path, otel

@@ -57,17 +57,19 @@
           "maxmind_license_key": null,
           "ipinfo_token": null,
           "max_age_days": 30,
-          "max_database_bytes": 536870912
+          "max_database_bytes": 536870912,
+          "download_timeout_secs": 600
         }
       }
     },
     "dlq": {
-      "description": "Where a record goes that no retry can deliver: input that is not JSON,\nand an event the sink transport would refuse.\n\nscalo's type verbatim. The default writes NDJSON files under\n`/var/spool/scalo/dlq`, which the deployment contract declares as a\nwritable volume. With `enabled: false` such a record is dropped and\ncounted on `pipeline_dead_letters_dropped_total`.",
+      "description": "Where what no retry can deliver goes: the line of every event that fails,\nand a record the sink refuses for good.\n\nscalo's type verbatim. With a broker in the deployment the default writes to\nthe `dfe_transform_dlq` topic and falls back to NDJSON files under\n`/var/spool/scalo/dlq`, which the deployment contract declares writable.\nWith both transports `direct` it writes the files alone. A field a `dlq:`\nblock leaves out keeps this default. With `enabled: false` such a record\nis dropped and counted on `pipeline_dead_letters_dropped_total`.",
       "$ref": "#/$defs/DlqConfig",
       "default": {
         "enabled": true,
         "mode": "cascade",
         "queue_capacity": 10000,
+        "max_queued_bytes": 67108864,
         "batch_size": 256,
         "flush_interval_ms": 100,
         "max_payload_bytes": 524288,
@@ -81,10 +83,18 @@
           },
           "max_bytes": null,
           "max_files": null,
+          "max_total_bytes": null,
           "naming": "stamped",
           "durable": false,
           "file_mode": null,
           "dir_mode": null
+        },
+        "kafka": {
+          "enabled": true,
+          "routing": "common",
+          "topic_suffix": ".dlq",
+          "common_topic": "dfe_transform_dlq",
+          "send_timeout_ms": 5000
         }
       }
     },
@@ -103,7 +113,7 @@
       "type": "object",
       "properties": {
         "name": {
-          "description": "Beats or Agent source whose transform to apply, e.g. `filebeat.okta`.\nLeft empty in agentless mode, which picks the source per event.",
+          "description": "Beats or Agent source whose transform to apply, e.g. `filebeat.okta.default`.\nLeft empty in agentless mode, which picks the source per event.",
           "type": "string",
           "default": ""
         },
@@ -149,7 +159,7 @@
           "default": false
         },
         "envelope": {
-          "description": "Which producer wrapped the payload. The transform is the same for all\nof them; only the unwrapping differs.\n\nDefaults to `auto`, which reads it off each event. Naming a family\ninstead pins it, and validation then rejects one the source cannot\nactually arrive in.",
+          "description": "Which producer wrapped the payload. The transform is the same for all\nof them; only the unwrapping differs.\n\nDefaults to `auto`, which reads it off each event. Naming a family\ninstead pins it. Agentless mode takes `auto` or `receiver`.",
           "$ref": "#/$defs/EnvelopeSetting",
           "default": "auto"
         },
@@ -189,14 +199,14 @@
           "default": []
         },
         "acknowledgements": {
-          "description": "When the source is told its records are safe: a Kafka offset commit on\nthe bus, the answer to a push on direct.\n\n`enabled: true`, the default, holds it until every event built from a\nrecord is delivered, or dropped and counted, so a crash or a sink outage\nredelivers rather than loses. `enabled: false` releases it at receipt,\nbefore the transform runs, and loses what was in flight.",
+          "description": "When the source is told its records are safe: a Kafka offset commit on\nthe bus, the answer to a push on direct.\n\n`enabled: true`, the default, holds it until every event built from a\nrecord is delivered or dead-lettered, so a crash or a sink outage\nredelivers rather than loses. `enabled: false` releases it at receipt,\nbefore the transform runs, and loses what was in flight.",
           "$ref": "#/$defs/AcknowledgementsConfig",
           "default": {
             "enabled": true
           }
         },
         "conf": {
-          "description": "Settings the integration's pipeline reads, set as `_conf` on every event\nbefore the transform runs. Elastic Agent sets the same map from the\nintegration's settings, such as `cisco_nexus`'s `tz_map`, which turns a\nzone abbreviation like `AEST` into `Australia/Sydney`:\n\n```yaml\nconf:\n  tz_map:\n    - {tz_short: AEST, tz_long: Australia/Sydney}\n```\n\nEmpty by default, and an empty map costs nothing per event. Startup\nrefuses a top-level key the selected transform never reads, a map over\n16 KiB, and a key named `secret`, `password`, `token`, `api_key` or\n`client_secret` that holds a plain value or sits below the top level.\nA top-level key of those names holds a secret reference instead,\n`file:PATH` or `env:NAME`, which is read once at start and set as `_conf`\nwithout being written back, so a rotated secret takes a restart.\n`cisco_meraki_events` takes its shared secret as\n`secret: file:/run/secrets/meraki/shared`. In agentless mode every\ndetected source gets the map and ignores the keys it does not read, and a\nkey none of the candidates read is refused. A `_conf` an event already\ncarries keeps the keys this does not name.",
+          "description": "Settings the integration's pipeline reads, set as `_conf` on every event\nbefore the transform runs. Elastic Agent sets the same map from the\nintegration's settings, such as `cisco_nexus`'s `tz_map`, which turns a\nzone abbreviation like `IST` into `Asia/Kolkata`:\n\n```yaml\nconf:\n  tz_map:\n    - {tz_short: IST, tz_long: Asia/Kolkata}\n```\n\nEmpty by default, and an empty map costs nothing per event. Startup\nrefuses a top-level key the selected transform never reads, a map over\n16 KiB, and a key named `secret`, `password`, `token`, `api_key` or\n`client_secret` that holds a plain value or sits below the top level.\nA top-level key of those names holds a secret reference instead,\n`file:PATH` or `env:NAME`, which is read once at start and set as `_conf`\nwithout being written back, so a rotated secret takes a restart.\n`cisco_meraki_events` takes its shared secret as\n`secret: file:/run/secrets/meraki/shared`. In agentless mode every\ndetected source gets the map and ignores the keys it does not read, and a\nkey none of the candidates read is refused. A `_conf` an event already\ncarries keeps the keys this does not name.",
           "type": "object",
           "additionalProperties": true
         }
@@ -245,7 +255,7 @@
       "description": "What agentless mode does with an event no marker claims.",
       "oneOf": [
         {
-          "description": "Emit the event unwrapped to the Beats layout with no transform and no\n`_source`, so dfe-loader lands it under the sink topic's default table.",
+          "description": "Emit the event unwrapped to the Beats layout with no transform and no\n`_source`, so dfe-loader lands it under the sink topic's default table.\nA record dfe-fetcher pulled goes out untouched, `_source` included.",
           "type": "string",
           "const": "passthrough"
         },
@@ -255,7 +265,7 @@
           "const": "fallback"
         },
         {
-          "description": "Stop the service with the block unreleased, so a restart reads it again.",
+          "description": "Send the event to the DLQ and carry on with the others.",
           "type": "string",
           "const": "stop"
         }
@@ -564,7 +574,7 @@
       ]
     },
     "AcknowledgementsConfig": {
-      "description": "The `acknowledgements` section of an ack-capable transport.\n\nWith `enabled: true` (the default) a source releases its acknowledgement --\na Kafka offset commit, a gRPC or HTTP response -- only once every piece of\nwork built from the record has been delivered, dead-lettered with the DLQ's\nconfirmation, or dropped by policy. A failed delivery withholds it, so the\nrecord is delivered again: duplicates are possible, loss is not.\n\nWith `enabled: false` the source acknowledges at receipt, before the record\nis processed: a crash or a failed delivery loses what was acknowledged.\n\n```yaml\nkafka:\n  acknowledgements:\n    enabled: true\n```",
+      "description": "The `acknowledgements` section of an ack-capable transport.\n\nWith `enabled: true` (the default) a source releases its acknowledgement --\na Kafka offset commit, a gRPC or HTTP response -- only once every piece of\nwork built from the record has been delivered, dead-lettered with the DLQ's\nconfirmation, or dropped by policy. A failed delivery withholds it, so the\nrecord is delivered again: duplicates are possible, loss is not.\n\nWith `enabled: false` the source acknowledges at receipt, before the record\nis processed: a crash or a failed delivery loses what was acknowledged.\n\n```yaml\nsource:\n  acknowledgements:\n    enabled: true\n```",
       "type": "object",
       "properties": {
         "enabled": {
@@ -781,12 +791,13 @@
           "$ref": "#/$defs/AutoDownloadConfig",
           "default": {
             "enabled": true,
-            "data_dir": "/var/lib/geoip",
+            "data_dir": "/var/lib/dfe/geoip",
             "maxmind_account_id": null,
             "maxmind_license_key": null,
             "ipinfo_token": null,
             "max_age_days": 30,
-            "max_database_bytes": 536870912
+            "max_database_bytes": 536870912,
+            "download_timeout_secs": 600
           }
         }
       }
@@ -838,7 +849,7 @@
         "data_dir": {
           "description": "Directory the downloaded MMDB files are written to. Defaults to\n`/var/lib/geoip`, or to the directory\n[`set_default_data_dir`](Self::set_default_data_dir) set.",
           "type": "string",
-          "default": "/var/lib/geoip"
+          "default": "/var/lib/dfe/geoip"
         },
         "maxmind_account_id": {
           "description": "MaxMind account id, required by\n[`GeoIpProvider::MaxMindGeoLite2`].",
@@ -883,6 +894,13 @@
           "format": "uint64",
           "minimum": 0,
           "default": 536870912
+        },
+        "download_timeout_secs": {
+          "description": "Longest one database transfer may take, in seconds, headers to last\nbyte. A transfer with no bytes for 30 s ends sooner. `0` for no limit.\nDefault 600.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 600
         }
       }
     },
@@ -901,11 +919,18 @@
           "default": "cascade"
         },
         "queue_capacity": {
-          "description": "Bounded mpsc capacity. When the queue is full, `try_send` returns\n`QueueFull` (overflow=Drop). Sized for failure-burst tolerance.\nDefault 10_000.",
+          "description": "Bounded mpsc capacity. When the queue is full, `try_send` returns\n`QueueFull` (overflow=Drop). Sized for failure-burst tolerance.\nDefault 10_000. 0 counts as 1.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
           "default": 10000
+        },
+        "max_queued_bytes": {
+          "description": "Bytes of entries that wait in the queue or in a write, each rounded up\nto 1 KiB. Past it the queue is full, as at `queue_capacity`. An entry\nlarger than the limit waits for an empty queue. 0 is no limit. Default\n[`DEFAULT_MAX_QUEUED_BYTES`].",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 67108864
         },
         "batch_size": {
           "description": "Drain coalesces up to this many entries into one backend write.\nDefault 256.",
@@ -915,14 +940,14 @@
           "default": 256
         },
         "flush_interval_ms": {
-          "description": "Flush a partial batch after this duration, even if not full.\nDefault 100 ms.",
+          "description": "Flush a partial batch after this duration, even if not full.\nDefault 100 ms. 0 counts as 1.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
           "default": 100
         },
         "max_payload_bytes": {
-          "description": "Bytes an entry's payload and copied header values keep together: a\nlonger payload is cut and the entry marked `truncated` with its\noriginal length, so it lands where the whole record could not, and a\nheader value that does not fit is left out. `None` keeps every\npayload whole. Default [`DEFAULT_MAX_PAYLOAD_BYTES`].",
+          "description": "Bytes an entry's payload and copied header values keep together, on\nevery backend: a longer payload is cut and the entry marked `truncated`\nwith its original length, and a header value that does not fit is left\nout. Unset, the default, cuts only what Kafka is given, to\n[`DEFAULT_MAX_PAYLOAD_BYTES`] or to fit a lower `message.max.bytes`, and\na file or HTTP backend gets the whole entry. `null` in a config file\ncuts nothing, as `Some(usize::MAX)` does.",
           "type": [
             "integer",
             "null"
@@ -944,10 +969,22 @@
             },
             "max_bytes": null,
             "max_files": null,
+            "max_total_bytes": null,
             "naming": "stamped",
             "durable": false,
             "file_mode": null,
             "dir_mode": null
+          }
+        },
+        "kafka": {
+          "description": "Kafka backend configuration.",
+          "$ref": "#/$defs/KafkaDlqConfig",
+          "default": {
+            "enabled": true,
+            "routing": "common",
+            "topic_suffix": ".dlq",
+            "common_topic": "dfe_transform_dlq",
+            "send_timeout_ms": 5000
           }
         }
       }
@@ -961,7 +998,7 @@
           "const": "cascade"
         },
         {
-          "description": "Write every batch to all enabled backends. The write succeeds when at\nleast one backend takes the whole batch, and fails only when none does.",
+          "description": "Write every batch to all enabled backends. The write succeeds once each\nentry of the batch is in at least one of them.",
           "type": "string",
           "const": "fan_out"
         },
@@ -971,7 +1008,7 @@
           "const": "file_only"
         },
         {
-          "description": "Kafka backend only (matches a typical consumer's current behaviour).",
+          "description": "Kafka backend only.",
           "type": "string",
           "const": "kafka_only"
         }
@@ -1038,7 +1075,7 @@
           }
         },
         "max_bytes": {
-          "description": "Rotate before a write that would take the file past this many bytes.\nA write into an empty file always lands, however large. Unset: no size\nrotation. Works beside the time rotation: either rotates.",
+          "description": "Rotate before a write that would take the file past this many bytes.\nA write into an empty file always lands, however large. Unset: an eighth\nof `max_total_bytes`, or no size rotation without one. Works beside the\ntime rotation: either rotates.",
           "type": [
             "integer",
             "null"
@@ -1057,6 +1094,16 @@
           "minimum": 0,
           "default": null
         },
+        "max_total_bytes": {
+          "description": "The most bytes the file and its rotated files take together. The oldest\nrotated ones are deleted at each rotation, and `max_bytes` is an eighth\nof this when unset. Unset or `0`: no limit. The file DLQ has a default of\nits own, 1 GiB or twice `max_bytes`, unless `max_files` is set with\n`max_bytes`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        },
         "naming": {
           "description": "How rotated files are named: `stamped` (default) or `numbered`.",
           "$ref": "#/$defs/RotatedNaming",
@@ -1068,7 +1115,7 @@
           "default": false
         },
         "file_mode": {
-          "description": "Mode for files the writer creates, before the umask. Unset: `0666`\nbefore the umask, except in the file transport, where it is `0600`.\nUnix only: a Windows file takes its folder's ACL. Existing files keep\ntheirs.",
+          "description": "Mode for files the writer creates, before the umask. Unset: `0666`\nbefore the umask, except in the file transport and the file DLQ, where it\nis `0600`.\nUnix only: a Windows file takes its folder's ACL. Existing files keep\ntheirs.",
           "anyOf": [
             {
               "$ref": "#/$defs/FileMode"
@@ -1080,7 +1127,7 @@
           "default": null
         },
         "dir_mode": {
-          "description": "Mode for directories the writer creates, before the umask. Unset:\n`0777` before the umask, except in the file transport, where it is\n`0700`. Unix only.",
+          "description": "Mode for directories the writer creates, before the umask. Unset:\n`0777` before the umask, except in the file transport and the file DLQ,\nwhere it is `0700`. Unix only.",
           "anyOf": [
             {
               "$ref": "#/$defs/FileMode"
@@ -1132,6 +1179,57 @@
       "description": "Unix permission mode in octal, such as \"0600\". Ignored on Windows.",
       "type": "string",
       "pattern": "^(0o)?[0-7]{1,4}$"
+    },
+    "KafkaDlqConfig": {
+      "description": "Kafka-based DLQ configuration.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Enable the Kafka backend.",
+          "type": "boolean",
+          "default": true
+        },
+        "routing": {
+          "description": "Topic routing strategy.",
+          "$ref": "#/$defs/DlqRouting",
+          "default": "common"
+        },
+        "topic_suffix": {
+          "description": "Suffix appended to destination for per-table routing.",
+          "type": "string",
+          "default": ".dlq"
+        },
+        "common_topic": {
+          "description": "Common topic when routing is `Common` or destination is unknown. Unset\nby default, which names it after the service the DLQ is spawned for:\n`<service>.dlq`, like the per-table `<destination>.dlq`, or `dlq` when\nthe service has no name. A value that is set is used as it is.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": "dfe_transform_dlq"
+        },
+        "send_timeout_ms": {
+          "description": "How long a `flush` or the shutdown waits for the broker to ack the\nentries queued to Kafka, in milliseconds. Entries still unacked then\nare purged and counted as dropped. The purge adds a wait of up to 5 s\nfor the purged entries' delivery reports, so `0` skips the ack wait\nbut not that one. Entries rejected in a shared batch are sent again\nwith a second wait as long. Default 5000.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 5000
+        }
+      }
+    },
+    "DlqRouting": {
+      "description": "Kafka DLQ topic routing strategy.",
+      "oneOf": [
+        {
+          "description": "Route to topic matching destination with suffix.\ne.g. \"acme.auth\" -> \"acme.auth.dlq\"",
+          "type": "string",
+          "const": "per_table"
+        },
+        {
+          "description": "Route all failures to a single common topic.",
+          "type": "string",
+          "const": "common"
+        }
+      ]
     },
     "KafkaSection": {
       "description": "The `kafka` section: the client TLS settings and the plaintext opt-in the\nfile may carry.\n\nThe broker list, the wire protocol and the SASL credentials stay in the\nenvironment. When `tls` is set it replaces the TLS settings the environment\ngave, whole, so the section names every setting the client needs.",

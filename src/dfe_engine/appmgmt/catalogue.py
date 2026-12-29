@@ -261,6 +261,9 @@ class AppDescriptor:
     app declares both halves rather than spending ``hot_reload`` on one.
     """
 
+    reload_paths: tuple[str, ...] = ()
+    """The parts of ``restart_paths`` the app takes from a reload all the same."""
+
     shared_instance: str = ""
     """The overlay path one container merges across every instance, where a target runs a fixed container set.
 
@@ -551,6 +554,9 @@ def _descriptor_from(service: str, raw: dict) -> AppDescriptor:
             service, raw.get("reload_setting"), hot_reload=hot_reload
         ),
         restart_paths=_restart_paths_from(service, raw.get("restart_paths"), hot_reload=hot_reload),
+        reload_paths=_reload_paths_from(
+            service, raw.get("reload_paths"), restart_paths=raw.get("restart_paths")
+        ),
         shared_instance=_shared_instance_from(
             service, raw.get("shared_instance"), multiplicity=multiplicity
         ),
@@ -701,10 +707,29 @@ def _restart_paths_from(service: str, raw: object, *, hot_reload: bool) -> tuple
         )
     paths = tuple(str(p) for p in raw)
     for path in paths:
-        if not path.startswith("config.") or path == "config.":
+        if not path.startswith("config.") or "" in path.split("."):
             raise CatalogueError(
                 f"{service}: restart_paths entry {path!r} must be a config. overlay path, "
                 "because it is compared in the app's own config file"
+            )
+    return paths
+
+
+def _reload_paths_from(service: str, raw: object, *, restart_paths: object) -> tuple[str, ...]:
+    """The parts of the restart paths this app reloads, refused anywhere but below one."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise CatalogueError(f"{service}: reload_paths must be a list of config dot-paths")
+    startup = [f"{path}." for path in restart_paths] if isinstance(restart_paths, list) else []
+    paths = tuple(str(p) for p in raw)
+    for path in paths:
+        if "" in path.split("."):
+            raise CatalogueError(f"{service}: reload_paths entry {path!r} has an empty segment")
+        if not path.startswith(tuple(startup)):
+            raise CatalogueError(
+                f"{service}: reload_paths entry {path!r} is below no restart_paths entry, "
+                "so the app reloads it already"
             )
     return paths
 

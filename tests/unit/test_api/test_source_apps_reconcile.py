@@ -86,7 +86,7 @@ class TestACreateReusesWhatItHasRead:
     LOADER_OVERLAY = "dfe-loader-main-values"
 
     @pytest.mark.parametrize("deployed", [1, 3])
-    def test_a_create_builds_no_column_and_parses_the_loader_overlay_three_times(
+    def test_a_create_builds_no_column_and_parses_the_loader_overlay_four_times(
         self, client, app, admin_headers, tmp_path, monkeypatch, deployed
     ):
         from ruamel.yaml import YAML
@@ -141,8 +141,9 @@ class TestACreateReusesWhatItHasRead:
 
         assert built == []
         overlay = str(gc.repo_path / gc.resource_class("helmvars").directory)
-        # The stored overlay, then the read-backs of the new overlay and of the rendered config.
-        assert [name.startswith(overlay) for name in loader_maps] == [True, False, False]
+        # The stored overlay, the read-backs of the new overlay and of the rendered config,
+        # then the config it replaces, which says whether the loader has to restart.
+        assert [name.startswith(overlay) for name in loader_maps] == [True, *[False] * 3]
 
     def test_routing_applied_to_a_read_overlay_leaves_the_next_read_alone(self, app, tmp_path):
         from dfe_engine.appmgmt import catalogue, routing

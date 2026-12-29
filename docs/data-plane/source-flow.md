@@ -335,7 +335,7 @@ The pod template has the ConfigMap checksum, so a config change rolls the pods (
 
 Without a webhook Argo polls every 300 s with up to 60 s jitter, so a routing change takes 5 to 9 minutes to reach a pod. With the Forgejo-to-Argo webhook it takes seconds plus the kubelet's ConfigMap sync of about a minute.
 
-Every app rolls on every config change, so nothing depends on which app can reload which key. apps.yaml's `hot_reload` and `restart_paths` count where no chart renders the config, on Compose, and there they decide whether a write hands the operator a restart command.
+Every app rolls on every config change, so nothing depends on which app can reload which key. apps.yaml's `hot_reload`, `restart_paths` and `reload_paths` count where no chart renders the config, on Compose, and there they decide whether a write hands the operator a restart command.
 
 ## What the deployment is, and what a source is doing
 
