@@ -42,6 +42,7 @@ from dfe_engine.hunts.checkpoint import TIMESTAMP_FIELD
 from dfe_engine.hunts.customers import CUSTOMER_TENANT_IDS
 from dfe_engine.hunts.rule_guard import refuse_rule_condition
 from dfe_engine.hunts.validator import HuntValidator
+from dfe_engine.orgs.tenancy import writes_signed_sites
 from dfe_engine.packs.record import RECORD_CLASS
 from dfe_engine.source.site_writes import SourceBoundError
 
@@ -173,6 +174,11 @@ def _branches(action: ActionDef, value: Any) -> list[tuple[str, Any, Any]]:
     return [(f"param {pname!r} = {end!r}", end, end) for end in ends]
 
 
+def landed_values(action: ActionDef, value: Any) -> list[Any]:
+    """Each value a change of ``action`` holding ``value`` can land."""
+    return [landed for _, _, landed in _branches(action, value)] or [value]
+
+
 def _landed_together(action: ActionDef, change: VarChange, choice: Any, landed: dict) -> dict:
     """``landed`` with ``choice`` in every change of that document taking ``change``'s param."""
     branch = copy.deepcopy(landed)
@@ -247,6 +253,29 @@ def _mask_param(doc: dict, pname: str) -> None:
             }
 
 
+def _without_site_changes(doc: dict) -> dict:
+    """*doc* with each change that sets dfe-fetcher's ``signed_files.sites`` masked."""
+    try:
+        action = ActionDef.model_validate(doc)
+    except ValidationError:
+        # No change can be judged in a definition that does not load.
+        return {**doc, "changes": contract.REDACTED, "params": contract.REDACTED}
+    shown = copy.deepcopy(doc)
+    params: set[str] = set()
+    for i, change in enumerate(action.changes):
+        if change.cls != instances.HELMVARS_CLASS:
+            continue
+        landed = landed_values(action, change.value)
+        if not any(writes_signed_sites(change.path, value, roots=False) for value in landed):
+            continue
+        shown["changes"][i] |= {"path": contract.REDACTED, "value": contract.REDACTED}
+        if (ref := param_ref(change.value)) is not None:
+            params.add(ref[0])
+    for pname in params:
+        _mask_param(shown, pname)
+    return shown
+
+
 def _whole_reason(_cls: str, _name: str, reason: str | Exception) -> str:
     return str(reason)
 
@@ -312,9 +341,10 @@ class ActionStore:
         """The stored definition as written, credentials included: for invoking it."""
         return ActionDef.model_validate(self._crud.get(ACTION_CLASS, name))
 
-    def get_shown(self, name: str) -> ActionDef:
-        """The stored definition for a reader, any credential it carries masked."""
-        return ActionDef.model_validate(self.shown_doc(name, self._crud.get(ACTION_CLASS, name)))
+    def get_shown(self, name: str, *, sites: bool) -> ActionDef:
+        """The stored definition for a reader, masked as :meth:`shown_doc` masks it."""
+        doc = self._crud.get(ACTION_CLASS, name)
+        return ActionDef.model_validate(self.shown_doc(name, doc, sites=sites))
 
     @staticmethod
     def _new_document(cls: str, name: str) -> dict:
@@ -403,7 +433,19 @@ class ActionStore:
             if refusal is not None:
                 raise ActionForbiddenError(f"{change.cls}/{change.name}:{change.path}: {refusal}")
 
-    def shown_doc(self, name: str, doc: dict) -> dict:
+    def shown_doc(self, name: str, doc: dict, *, sites: bool) -> dict:
+        """A stored definition as a reader sees it, its credentials masked.
+
+        Args:
+            name: The action.
+            doc: Its stored definition.
+            sites: Whether the reader may know of dfe-fetcher's ``signed_files.sites``. Where
+                False, each change that sets them has its path and value masked.
+        """
+        shown = self._without_credentials(name, doc)
+        return shown if sites else _without_site_changes(shown)
+
+    def _without_credentials(self, name: str, doc: dict) -> dict:
         """A stored definition with every credential it carries masked.
 
         A definition stored before credentials were refused still invokes with

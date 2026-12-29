@@ -1481,7 +1481,8 @@ class SourceRegistry:
         routing.apply(app.descriptor, doc, compiled)
         refusal = appconfig.shared_refusal(self._crud, app.descriptor, source.source, doc, settings)
         if refusal:
-            raise SourceValidationError(refusal)
+            logger.warning("source refused", source=source.source, reason=refusal)
+            raise SourceValidationError(appconfig.shown_refusal(refusal))
 
     # -----------------------------------------------------------------
     # Built-in Sources

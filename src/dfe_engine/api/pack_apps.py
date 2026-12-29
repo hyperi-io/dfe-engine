@@ -66,10 +66,10 @@ class PackApps:
         if app is None:
             return ()
         paths = dict(app.routing_paths)
-        acknowledgements = paths.get(routing.ACKNOWLEDGEMENTS_BLOCK)
-        # The engine only writes true there, so any other value is an operator's edit.
-        if acknowledgements and self._stored(overlay, acknowledgements) not in (None, True):
-            del paths[routing.ACKNOWLEDGEMENTS_BLOCK]
+        for block in routing.ACKNOWLEDGEMENTS_BLOCKS.keys() & paths.keys():
+            # The engine only writes true there, so any other value is an operator's edit.
+            if self._stored(overlay, paths[block]) not in (None, True):
+                del paths[block]
         return tuple(sorted(paths.values()))
 
     def _stored(self, overlay: str, path: str) -> Any:

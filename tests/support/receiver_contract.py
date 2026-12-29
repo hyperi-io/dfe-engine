@@ -57,9 +57,16 @@ def mount_receiver(monkeypatch: pytest.MonkeyPatch, root: Path, relay: Relay) ->
 
 def mount_loader_with_no_queue(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
     """Mount a dfe-loader contract whose own default leaves the dead letter queue off."""
-    directory = root / "dfe-loader"
+    mount_switched_off(monkeypatch, root, "dfe-loader", "routing", "dlq")
+
+
+def mount_switched_off(
+    monkeypatch: pytest.MonkeyPatch, root: Path, service: str, section: str, block: str
+) -> None:
+    """Mount *service*'s contract with *block* of *section* off by the app's own default."""
+    directory = root / service
     directory.mkdir(parents=True, exist_ok=True)
-    schema = json.loads((EMITTED.parent / "dfe-loader" / contract.SCHEMA_FILE).read_text("utf-8"))
-    schema["properties"]["routing"]["default"]["dlq"]["enabled"] = False
+    schema = json.loads((EMITTED.parent / service / contract.SCHEMA_FILE).read_text("utf-8"))
+    schema["properties"][section]["default"][block]["enabled"] = False
     (directory / contract.SCHEMA_FILE).write_text(json.dumps(schema), encoding="utf-8")
     monkeypatch.setenv(contract.CONTRACT_DIR_ENV, str(root))

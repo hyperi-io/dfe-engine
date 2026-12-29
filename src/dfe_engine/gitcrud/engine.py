@@ -175,6 +175,13 @@ def _del_path(doc: dict, dotpath: str) -> bool:
     return cur.pop(parts[-1], _MISSING) is not _MISSING
 
 
+def _logged_path(dotpath: str, value: Any = None) -> str:
+    # At call time: the orgs package reads this one.
+    from dfe_engine.orgs.tenancy import logged_path
+
+    return logged_path(dotpath, value)
+
+
 class GitCrud:
     """Generic git-native CRUD over YAML resource classes.
 
@@ -809,7 +816,8 @@ class GitCrud:
         with self.reading():
             doc = self._read_doc(cls, name) if self._readable(self._file(cls, name)) else {}
         _set_path(doc, dotpath, value)
-        msg = with_actor(message or f"{cls.name}({name}): set {dotpath} by {actor}", actor)
+        named = _logged_path(dotpath, value)
+        msg = with_actor(message or f"{cls.name}({name}): set {named} by {actor}", actor)
         rel = self._rel(cls, name)
         with self._holding(cls):
             return self._publish(
@@ -834,7 +842,7 @@ class GitCrud:
         cls = self._cls(cls_name)
         doc = self.get(cls_name, name)
         _del_path(doc, dotpath)
-        msg = message or f"{cls.name}({name}): delete {dotpath} by {actor}"
+        msg = message or f"{cls.name}({name}): delete {_logged_path(dotpath)} by {actor}"
         return self.put(cls_name, name, doc, actor, msg, branch=branch)
 
     def delete(

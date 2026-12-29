@@ -77,6 +77,7 @@ from dfe_engine.api.deps import (
     SourceReg,
     check_action,
     get_source_registry,
+    refuse_signed_sites,
     request_tenancy,
     require_action,
     shown_bindings,
@@ -1120,14 +1121,18 @@ def create_instance(
 
     The overlay's presence is what the layer2-apps ApplicationSet turns into an Argo
     Application, so this is the whole deployment step. A new instance stores nothing,
-    so a masked value copied from another instance's read is a 400 ``masked_value``.
+    so a masked value copied from another instance's read is a 400 ``masked_value``. 409
+    ``setting_refused`` for dfe-fetcher's ``signed_files.sites`` or a mapping that holds it,
+    or for a ``deploy.service`` that names another app, from a caller without ``org:read``
+    over every org.
     """
     app = _resolve(service, body.instance)
+    gc = _gitcrud(request)
+    refuse_signed_sites(request, user, app.overlay_name, body.values.items())
     values = _restored({}, body.values)
     app_contract = read_contract(service)
     for path, value in values.items():
         _refuse_nulls(app_contract, path, value)
-    gc = _gitcrud(request)
     if instances.exists(gc, app):
         raise ProblemError(
             409, f"{service}/{body.instance} is already deployed", code="already_exists"
@@ -1581,12 +1586,15 @@ def set_app_config(
     409 where the deployment already decides the value: a config path the chart
     derives, or an `extraEnv` name the chart sets for this app. 409 `env_not_delivered`
     for an `extraEnv` value on a Docker deployment that names no app environment
-    directory, because nothing would carry it to the container.
+    directory, because nothing would carry it to the container. 409 `setting_refused`
+    for dfe-fetcher's `signed_files.sites` or a mapping that holds it, from a caller without
+    `org:read` over every org.
     """
     app = _resolve(service, instance)
     gc = _gitcrud(request)
     doc = _overlay(gc, app)
     _require_fresh(gc, if_match)
+    refuse_signed_sites(request, user, app.overlay_name, body.changes.items())
     config_changes, env_changes = _checked_changes(
         service,
         read_contract(service),
@@ -1685,12 +1693,15 @@ def clear_app_config(
     A path the overlay does not hold is already clear and commits nothing. Clearing
     a field beside a stored credential in the same mapping is a 400
     ``credential_reentry_required``, as the PUT of a new value there is, unless the
-    request clears that credential too.
+    request clears that credential too. 409 ``setting_refused`` for dfe-fetcher's
+    ``signed_files.sites`` or a mapping that holds it, from a caller without ``org:read``
+    over every org.
     """
     app = _resolve(service, instance)
     gc = _gitcrud(request)
     doc = _overlay(gc, app)
     _require_fresh(gc, if_match)
+    refuse_signed_sites(request, user, app.overlay_name, [(target, None) for target in path])
     for target in path:
         root, _, option = target.partition(".")
         if root not in (appconfig.CONFIG_ROOT, appconfig.ENV_ROOT) or not option:
