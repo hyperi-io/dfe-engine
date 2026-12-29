@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 import clickhouse_connect
 from clickhouse_connect.driver import Client
 from scalo.logger import logger
+from scalo.metrics.db import track_db_query
 from scalo.resilience import ReconnectingResilience, ResilienceConfig, ServiceUnavailable
 
 from ..settings import get_settings
@@ -47,6 +48,8 @@ from .statements import split_statements
 from .tls import release_pool, resolve_clickhouse_tls
 
 if TYPE_CHECKING:
+    from scalo.metrics import MetricsManager
+
     from ..settings import DFESettings
 
 T = TypeVar("T")
@@ -163,6 +166,16 @@ class ClickHouseClientWrapper:
         # The resilience every op runs through. The manager's own unless a bounded one is given.
         self._run_resilient = run or manager.run_resilient
 
+    def _run[T](self, operation: str, op: Callable[[], T]) -> T:
+        """Run *op* through the resilience, timing each attempt under *operation*.
+
+        A failed attempt counts as an error even where a retry then works.
+        """
+        metrics = self._manager.metrics
+        if metrics is not None:
+            op = track_db_query(metrics, "clickhouse", operation)(op)
+        return self._run_resilient(op)
+
     def __enter__(self) -> ClickHouseClientWrapper:
         # The ClickHouseManager singleton owns the underlying client's lifecycle.
         # `with get_clickhouse_client() as ch` is scoping sugar only, so __exit__
@@ -192,7 +205,7 @@ class ClickHouseClientWrapper:
         returns ``(columns, rows)``.
         """
         kwargs["settings"] = merge_log_comment(kwargs.get("settings"))
-        return self._run_resilient(lambda: self._client.query(query, *args, **kwargs))
+        return self._run("query", lambda: self._client.query(query, *args, **kwargs))
 
     def query_row_block_stream(self, query: str, *args, **kwargs):
         """Stream a SELECT's rows in blocks, so the caller can stop reading part way.
@@ -201,14 +214,14 @@ class ClickHouseClientWrapper:
         their rows.
         """
         kwargs["settings"] = merge_log_comment(kwargs.get("settings"))
-        return self._run_resilient(
-            lambda: self._client.query_row_block_stream(query, *args, **kwargs)
+        return self._run(
+            "query_stream", lambda: self._client.query_row_block_stream(query, *args, **kwargs)
         )
 
     def command(self, statement: str, *args, **kwargs):
         """Raw DDL/DML passthrough to clickhouse-connect's ``command()``."""
         kwargs["settings"] = merge_log_comment(kwargs.get("settings"))
-        return self._run_resilient(lambda: self._client.command(statement, *args, **kwargs))
+        return self._run("command", lambda: self._client.command(statement, *args, **kwargs))
 
     def insert(self, table: str, *args, **kwargs):
         """Row insert through the resilience layer, to clickhouse-connect's ``insert``.
@@ -218,7 +231,7 @@ class ClickHouseClientWrapper:
         ReplacingMergeTree.
         """
         kwargs["settings"] = merge_log_comment(kwargs.get("settings"))
-        return self._run_resilient(lambda: self._client.insert(table, *args, **kwargs))
+        return self._run("insert", lambda: self._client.insert(table, *args, **kwargs))
 
     def query_rows(self, query: str, *args, **kwargs):
         """Run a SELECT and return ``(column_names, result_rows)``.
@@ -234,7 +247,7 @@ class ClickHouseClientWrapper:
             result = self._client.query(query, *args, **kwargs)
             return list(result.column_names), result.result_rows
 
-        return self._run_resilient(op)
+        return self._run("query", op)
 
     def execute(self, query: str, *args, **kwargs):
         """Execute a query, routing to command() or query() based on query type.
@@ -265,15 +278,15 @@ class ClickHouseClientWrapper:
 
         # DESCRIBE, DESC, EXISTS, EXPLAIN, SHOW return data - use query()
         if query_upper.startswith(("DESCRIBE", "DESC", "EXISTS", "EXPLAIN", "SHOW")):
-            return self._run_resilient(
-                lambda: self._client.query(query, *args, **kwargs).result_rows
+            return self._run(
+                "query", lambda: self._client.query(query, *args, **kwargs).result_rows
             )
 
         # INSERT with data - use insert() method
         # clickhouse-driver style: execute("INSERT INTO table (cols) VALUES", [(data, ...)])
         if query_upper.startswith("INSERT") and args and isinstance(args[0], (list, tuple)):
             data = args[0]
-            return self._run_resilient(lambda: self._handle_insert_with_data(query, data))
+            return self._run("insert", lambda: self._handle_insert_with_data(query, data))
 
         # DDL/DML commands that don't return data go to command()
         if query_upper.startswith(
@@ -299,10 +312,10 @@ class ClickHouseClientWrapper:
                 "KILL",
             )
         ):
-            return self._run_resilient(lambda: self._client.command(query, *args, **kwargs))
+            return self._run("command", lambda: self._client.command(query, *args, **kwargs))
 
         # SELECT queries return data
-        return self._run_resilient(lambda: self._client.query(query, *args, **kwargs).result_rows)
+        return self._run("query", lambda: self._client.query(query, *args, **kwargs).result_rows)
 
     def _handle_insert_with_data(self, query: str, data: list):
         """Handle INSERT statements with data using clickhouse-connect's insert() method.
@@ -390,6 +403,8 @@ class ClickHouseManager:
         # inject a DOUBLE so no paid Cloud instance is ever touched. Production
         # builds one from the clickhouse.cloud control-plane settings.
         self._cloud_service = cloud_service
+        # The process's metrics manager, which the API's startup sets. None records nothing.
+        self.metrics: MetricsManager | None = None
 
     @classmethod
     def get_instance(cls, target_config_data: dict | None = None):

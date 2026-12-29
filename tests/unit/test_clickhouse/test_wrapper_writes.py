@@ -9,12 +9,13 @@
 coordinator built over it must be able to insert rows, not only query them.
 """
 
-from __future__ import annotations
-
 import json
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import pytest
+from clickhouse_connect.driver.exceptions import DatabaseError
+from prometheus_client.parser import text_string_to_metric_families
+from scalo.metrics import create_metrics
 
 from dfe_engine.clickhouse.attribution import tags_context
 from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
@@ -34,6 +35,22 @@ class _RecordingConnectClient:
     def insert(self, table, data, **kwargs):
         self.inserts.append((table, data, kwargs))
         return None
+
+
+class _BusyOnce(_RecordingConnectClient):
+    """A server whose first query is turned away for running too many at once."""
+
+    result_rows: ClassVar[list[tuple[int]]] = [(1,)]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._is_busy = True
+
+    def query(self, _query, *_args, **_kwargs):
+        if self._is_busy:
+            self._is_busy = False
+            raise DatabaseError("Code: 202. DB::Exception: Too many simultaneous queries")
+        return self
 
 
 @pytest.fixture
@@ -80,3 +97,27 @@ def test_an_insert_carries_the_attribution_tag(wrapper_over_recorder):
         client.insert("hunt_run", [["h", 1, "requested", 0]], database="dfe")
     _table, _data, kwargs = recorder.inserts[0]
     assert json.loads(kwargs["settings"]["log_comment"])["tenant_id"] == "acme"
+
+
+def test_each_attempt_at_a_call_is_counted_and_timed():
+    metrics = create_metrics("test", backend="prometheus", enable_auto_update=False)
+    manager = ClickHouseManager(sleep=lambda _seconds: None)
+    manager.metrics = metrics
+    manager._client = cast("Any", _BusyOnce())
+    client = manager.get_clickhouse_client()
+
+    client.query("SELECT 1")
+    client.execute("SELECT 1")
+    client.insert("hunt_run", [["h"]])
+
+    counted = {
+        (sample.labels["operation"], sample.labels["status"]): sample.value
+        for family in text_string_to_metric_families(metrics.metrics_text)
+        for sample in family.samples
+        if sample.name.endswith("db_query_total")
+    }
+    assert counted == {
+        ("query", "error"): 1,
+        ("query", "success"): 2,
+        ("insert", "success"): 1,
+    }

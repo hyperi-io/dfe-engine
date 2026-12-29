@@ -13,10 +13,12 @@ one ClickHouseManager per writer, as two replicas would hold.
 """
 
 import threading
+from datetime import timedelta
 from typing import Any
 
 import pytest
 
+from dfe_engine.repository import store as store_module
 from dfe_engine.repository.store import ConflictError, RepositoryStore
 
 pytestmark = pytest.mark.integration
@@ -120,5 +122,19 @@ def test_sequential_writes_inside_one_millisecond_still_get_distinct_etags(
         assert len(set(etags)) == 5
         with pytest.raises(ConflictError):
             store.put(*_KEY, b"stale", "text/plain", "seed", if_match=etags[0])
+    finally:
+        manager.close()
+
+
+def test_a_delete_on_a_slow_clock_removes_the_object(ch_params, repository_db, monkeypatch):
+    ahead = store_module._now_ms() + timedelta(minutes=5)
+    manager = _manager(ch_params)
+    try:
+        store = RepositoryStore(manager.get_clickhouse_client(), database=repository_db)
+        with monkeypatch.context() as fast:
+            fast.setattr(store_module, "_now_ms", lambda: ahead)
+            store.put(*_KEY, b"kept", "text/plain", "seed")
+        assert store.delete(*_KEY) is True
+        assert store.get(*_KEY) is None
     finally:
         manager.close()

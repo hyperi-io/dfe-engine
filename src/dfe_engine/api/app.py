@@ -1195,6 +1195,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             "ch_ca_cert": settings.clickhouse.ca_cert,
         }
     )
+    ch_manager.metrics = app.state.metrics_manager
     health.register_ready_check("clickhouse", _until_first_pass(ch_manager.ping))
     app.state.clickhouse_watch = asyncio.create_task(
         _watch_reachable(

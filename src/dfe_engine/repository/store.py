@@ -304,7 +304,8 @@ class RepositoryStore:
         # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
         self._client.execute(
             _INSERT_SQL.format(db=self._db),
-            [(scope, scope_id, namespace, key, "", b"", 0, "", _now_ms(), 1)],
+            # Past the stored row's stamp, so the tombstone is the one that wins.
+            [(scope, scope_id, namespace, key, "", b"", 0, "", _stamp_after(current), 1)],
         )
         return True
 
