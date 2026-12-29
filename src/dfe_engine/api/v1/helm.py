@@ -341,8 +341,9 @@ def set_var(
 
     A direct commit in dev or solo, and routed to a review PR (or 409
     'review_required') in production+team. 409 on a stale If-Match, 403 if protected. 409
-    ``setting_refused`` for dfe-fetcher's ``signed_files.sites``, or a ``deploy.service``
-    moved to or from dfe-fetcher, from a caller without ``org:read`` over every org.
+    ``setting_refused`` for dfe-fetcher's ``signed_files.sites`` or a mapping that holds it,
+    or for a ``deploy.service`` moved to or from dfe-fetcher, from a caller without
+    ``org:read`` over every org.
     """
     return set_var_governed(_CLASS, name, path, body.value, user, request, if_match)
 

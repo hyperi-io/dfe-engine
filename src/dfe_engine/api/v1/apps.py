@@ -1122,8 +1122,9 @@ def create_instance(
     The overlay's presence is what the layer2-apps ApplicationSet turns into an Argo
     Application, so this is the whole deployment step. A new instance stores nothing,
     so a masked value copied from another instance's read is a 400 ``masked_value``. 409
-    ``setting_refused`` for dfe-fetcher's ``signed_files.sites`` from a caller without
-    ``org:read`` over every org.
+    ``setting_refused`` for dfe-fetcher's ``signed_files.sites`` or a mapping that holds it,
+    or for a ``deploy.service`` that names another app, from a caller without ``org:read``
+    over every org.
     """
     app = _resolve(service, body.instance)
     gc = _gitcrud(request)
@@ -1586,7 +1587,8 @@ def set_app_config(
     derives, or an `extraEnv` name the chart sets for this app. 409 `env_not_delivered`
     for an `extraEnv` value on a Docker deployment that names no app environment
     directory, because nothing would carry it to the container. 409 `setting_refused`
-    for dfe-fetcher's `signed_files.sites` from a caller without `org:read` over every org.
+    for dfe-fetcher's `signed_files.sites` or a mapping that holds it, from a caller without
+    `org:read` over every org.
     """
     app = _resolve(service, instance)
     gc = _gitcrud(request)
@@ -1692,7 +1694,8 @@ def clear_app_config(
     a field beside a stored credential in the same mapping is a 400
     ``credential_reentry_required``, as the PUT of a new value there is, unless the
     request clears that credential too. 409 ``setting_refused`` for dfe-fetcher's
-    ``signed_files.sites`` from a caller without ``org:read`` over every org.
+    ``signed_files.sites`` or a mapping that holds it, from a caller without ``org:read``
+    over every org.
     """
     app = _resolve(service, instance)
     gc = _gitcrud(request)

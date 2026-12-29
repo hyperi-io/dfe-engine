@@ -357,9 +357,9 @@ def invoke_action(
     ``body.params`` supplies values for the action's declared params (422 on a
     constraint violation. Omitted params take their defaults). A hunt or rule
     document the action would leave invalid is 422 ``invalid_document``, with the
-    hunts API's own message. So is an action that sets dfe-fetcher's ``signed_files.sites``,
-    or moves a ``deploy.service`` to or from dfe-fetcher, from a caller without ``org:read``
-    over every org. A change to the infra overlay meets the backing-services
+    hunts API's own message. So is an action that sets dfe-fetcher's ``signed_files.sites``
+    or a mapping that holds it, or moves a ``deploy.service`` to or from dfe-fetcher, from a
+    caller without ``org:read`` over every org. A change to the infra overlay meets the backing-services
     guards on what the action leaves, dry run included, whatever the caller holds:
     409 ``managed_by_provider`` for a read-only value of a service DFE does not run,
     then 400 ``scale_down_refused`` where it lowers or un-declares a node or broker
@@ -636,8 +636,9 @@ def create_action(
     is committed to the deploy repo, so a credential in it is plaintext in history.
     403 where the caller lacks write on a class the action changes, and 403
     ``action_forbidden`` where it changes the orgs a hunt reads. 409 ``setting_refused``
-    where it sets dfe-fetcher's ``signed_files.sites``, or moves a ``deploy.service`` to or
-    from dfe-fetcher, and the caller has no ``org:read`` over every org.
+    where it sets dfe-fetcher's ``signed_files.sites`` or a mapping that holds it, or moves
+    a ``deploy.service`` to or from dfe-fetcher, and the caller has no ``org:read`` over
+    every org.
     """
     _check_name(body.name)
     refusals = _class_write_refusals(request, user, body)
