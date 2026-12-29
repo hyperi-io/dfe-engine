@@ -1,11 +1,11 @@
 #  Project:      dfe-engine
 #  File:         tests/unit/test_api/test_daemon_stop_during_startup.py
-#  Purpose:      dfe-engine run stops on SIGTERM or SIGINT while startup waits on ClickHouse
+#  Purpose:      The daemon and the KEDA shim end cleanly on a signal, and config-check agrees with run
 #  Language:     Python
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
-"""A real ``dfe-engine run`` child whose ClickHouse is a port nothing listens on.
+"""Real children of the engine image, whose ClickHouse is a port nothing listens on.
 
 The schema phase waits ``clickhouse.bootstrap_wait_seconds`` (180 s by default) for
 ClickHouse, each attempt on the 60 s resilience budget, so a stop that waits for
@@ -30,6 +30,10 @@ _REACH_SECONDS = 60.0
 _STOP_SECONDS = 10.0
 
 _DAEMON = "from dfe_engine.api import run_dev_server; run_dev_server()"
+_SHIM = "from dfe_engine.keda_shim.cli import main; main()"
+_EXIT_HOOK = "import atexit; atexit.register(print, 'exit hooks ran'); "
+# The engine's own app serves nothing until ClickHouse answers.
+_BARE_APP = "import dfe_engine.api as a, fastapi; a.create_app = lambda **_: fastapi.FastAPI(); "
 
 
 def _unused_port() -> int:
@@ -56,6 +60,10 @@ def _daemon_env(tmp_path: Path) -> dict[str, str]:
             "DFE_ENGINE_CLICKHOUSE_PORT": str(_unused_port()),
             "DFE_ENGINE_CLICKHOUSE_SECURE": "false",
             "DFE_ENGINE_CLICKHOUSE_BOOTSTRAP_TABLES": "true",
+            "DFE_ENGINE_API_HOST": "127.0.0.1",
+            "DFE_ENGINE_API_PORT": str(_unused_port()),
+            "DFE_ENGINE_KEDA_SHIM_HOST": "127.0.0.1",
+            "DFE_ENGINE_KEDA_SHIM_PORT": str(_unused_port()),
             "METRICS_ADDR": "127.0.0.1:0",
         }
     )
@@ -76,34 +84,80 @@ def _wait_for(log: Path, text: str, child: subprocess.Popen) -> None:
     pytest.fail(f"the daemon never logged {text!r}:\n{_read(log)[-4000:]}")
 
 
-@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
-def test_a_stop_during_the_clickhouse_wait_ends_the_daemon_at_once(tmp_path, sig):
+def _stopped(
+    tmp_path: Path, code: str, *argv: str, ready: str, sig: signal.Signals
+) -> tuple[int, str]:
+    """Start ``code``, send it ``sig`` once it logs ``ready``, and return its status and log."""
     log = tmp_path / "daemon.log"
     with log.open("w", encoding="utf-8") as out:
         child = subprocess.Popen(
-            [sys.executable, "-c", _DAEMON, "run"],
+            [sys.executable, "-c", code, *argv],
             cwd=tmp_path,
             env=_daemon_env(tmp_path),
             stdout=out,
             stderr=subprocess.STDOUT,
         )
     try:
-        _wait_for(log, _IN_THE_WAIT, child)
-        sent = time.monotonic()
+        _wait_for(log, ready, child)
         child.send_signal(sig)
         try:
-            child.wait(timeout=_STOP_SECONDS)
+            status = child.wait(timeout=_STOP_SECONDS)
         except subprocess.TimeoutExpired:
             pytest.fail(
                 f"still running {_STOP_SECONDS:.0f}s after {sig.name}:\n{_read(log)[-4000:]}"
             )
-        elapsed = time.monotonic() - sent
     finally:
         if child.poll() is None:
             child.kill()
             child.wait()
+    return status, _read(log)
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
+def test_a_stop_during_the_clickhouse_wait_ends_the_daemon_at_once(tmp_path, sig):
+    status, said = _stopped(tmp_path, _DAEMON, "run", ready=_IN_THE_WAIT, sig=sig)
 
     # The status a shell gives a process the signal ended.
-    assert child.returncode == 128 + sig, _read(log)[-4000:]
-    assert elapsed < _STOP_SECONDS
-    assert "Traceback" not in _read(log)
+    assert status == 128 + sig, said[-4000:]
+    assert "Traceback" not in said
+
+
+@pytest.mark.parametrize(
+    ("code", "argv"),
+    [(_BARE_APP + _EXIT_HOOK + _DAEMON, ["run"]), (_EXIT_HOOK + _SHIM, [])],
+    ids=["api", "keda-shim"],
+)
+def test_sigterm_ends_a_running_server_through_its_exit_hooks(tmp_path, code, argv):
+    status, said = _stopped(tmp_path, code, *argv, ready="Uvicorn running on", sig=signal.SIGTERM)
+
+    assert status == 0, said[-4000:]
+    assert "Finished server process" in said
+    assert "exit hooks ran" in said
+    assert "Traceback" not in said
+
+
+@pytest.mark.parametrize(
+    ("secret", "status", "says"),
+    [
+        ("hunter2-7f3a", 1, "api.jwt_secret must be at least 32 bytes"),
+        ("hunter2-7f3a" * 3, 0, "configuration is valid"),
+    ],
+    ids=["refused", "accepted"],
+)
+def test_config_check_gives_the_verdict_run_would(tmp_path, secret, status, says):
+    done = subprocess.run(
+        [sys.executable, "-c", _DAEMON, "config-check"],
+        cwd=tmp_path,
+        env=_daemon_env(tmp_path) | {"DFE_ENGINE_API_JWT_SECRET": secret},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=_REACH_SECONDS,
+        check=False,
+    )
+
+    said = done.stdout + done.stderr
+    assert done.returncode == status, said[-4000:]
+    assert says in said
+    assert "hunter2" not in said

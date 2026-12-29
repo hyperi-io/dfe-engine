@@ -109,13 +109,19 @@ class _DfeEngineApp:
                 # daemon keeps only scalo's base run/version/config-check.
                 pass
 
+            # Called by scalo's ServiceApp for config-check and run, so vulture sees no caller.
+            def check_config(self, config) -> None:  # noqa: V105
+                from dfe_engine.settings import load_settings
+
+                load_settings()
+
             # Abstract on scalo's ServiceApp, which calls run_service_async instead.
             def run_service(self, config) -> None:  # noqa: V105
                 pass
 
             # Called by scalo's ServiceApp when run starts the service, so vulture sees no caller.
             async def run_service_async(self, config) -> None:  # noqa: V105
-                from dfe_engine.api.server import DaemonServer, server_config
+                from dfe_engine.api.server import DaemonServer, exit_on_sigterm, server_config
                 from dfe_engine.settings import load_settings
 
                 # ServiceApp's logger init has run by now and left httpx2 uncapped.
@@ -141,6 +147,7 @@ class _DfeEngineApp:
                         metrics=self._metrics,
                     )
                 )
+                exit_on_sigterm()
                 await server.serve()
 
         return DfeEngineApp()

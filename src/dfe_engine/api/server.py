@@ -7,7 +7,9 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """The uvicorn server ``dfe-engine run`` serves on."""
 
+import signal
 import ssl
+import sys
 from collections.abc import Callable
 from types import FrameType
 from typing import Any, override
@@ -19,6 +21,14 @@ from dfe_engine.settings import ApiTlsSettings
 from dfe_engine.startup_stop import exit_if_stopped, main_thread_waiting, record_stop
 
 type SslContextFactory = Callable[[uvicorn.Config, Callable[[], ssl.SSLContext]], ssl.SSLContext]
+
+
+def exit_on_sigterm() -> None:
+    """Make SIGTERM end the process through Python's exit, which runs the exit flushes.
+
+    uvicorn raises the signal again once it has shut down, under the action set before it started.
+    """
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
 
 def server_config(
