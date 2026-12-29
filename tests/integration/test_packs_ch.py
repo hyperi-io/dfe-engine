@@ -399,6 +399,7 @@ def _tile_answers(ch_client: Any, database: str) -> dict[tuple[str, str], list[t
             sql = config["sqlTemplate"]
             # What the console puts in each macro's place.
             for macro, text in {
+                "${data_database}": database,
                 "$__timeFilter(_timestamp)": f"_timestamp >= {since}",
                 "$__timeInterval(_timestamp)": "toStartOfMinute(_timestamp)",
                 "$__interval_s": "60",
@@ -414,12 +415,153 @@ def _tile_answers(ch_client: Any, database: str) -> dict[tuple[str, str], list[t
     return answers
 
 
+_RECORDS = json.loads(
+    (Path(__file__).parents[1] / "fixtures" / "compliance" / "records.json").read_text(
+        encoding="utf-8"
+    )
+)
+# Each row is an example record, the host it moves to and what differs about it. A later row
+# is a later record.
+_COMPLIANCE_ROWS: list[tuple[str, str | None, dict[str, Any]]] = [
+    *((name, None, {}) for name in _RECORDS),
+    ("profile_error_summary", None, {"status_code": "error"}),
+    ("pass_summary", "db1.example", {}),
+    ("failed_summary", "db1.example", {}),
+    ("profile_error_summary", "app1.example", {}),
+    ("failed_summary", "app1.example", {}),
+    ("pass_summary", "app1.example", {}),
+    ("pass_summary", "unk1.example", {"status_code": "unknown", "status_id": 0}),
+    ("pass_summary", "warn1.example", {"status_code": "warn", "status_id": 2}),
+    ("pass_summary", "none1.example", {"status_code": "none_apply", "status_id": 99}),
+    ("pass_summary", "build", {}),
+    # Scans older than the range asked for, inside and outside the day a scan stands for.
+    ("pass_summary", "daily.example", {"age": 20 * 3600}),
+    ("pass_summary", "stale.example", {"age": 30 * 3600}),
+]
+# Hosts that send other events too, matched to their records by name or not at all.
+_REPORTING_HOSTS = [
+    "web1",
+    "build.example",
+    "daily.example",
+    "stale.example",
+    "web1.other.example",
+]
+_UNREPORTED = ["l1", "l2", "m1", "m2", "stale.example", "w1", "w2", "web1.other.example"]
+# The rows each rule matches, so every other row is one it passes over.
+_RULE_MATCHES = {
+    "compliance-check-failed": ["failed"],
+    "compliance-check-unknown": ["unknown_severe"],
+    "compliance-version-limit": ["version_limit"],
+    "compliance-not-checked": [
+        "app1.example profile_error_summary",
+        "checks_error_summary",
+        "profile_error_summary",
+        "profile_error_summary error",
+        "untrusted_summary",
+    ],
+}
+_WEB1 = "Web1.example"
+_COMPLIANCE_ANSWERS: dict[str, list[tuple[Any, ...]]] = {
+    "silent": [(len(_UNREPORTED),)],
+    "failures": [("tls.groups", 2)],
+    "host-state": [
+        (_WEB1, "Nothing checked", 0, 0),
+        ("db1.example", "Fail", 2, 0),
+        *((host, "No report", 0, 0, None) for host in _UNREPORTED),
+        ("files1.example", "No scan", 0, 0, None),
+        ("unk1.example", "Unknown", 0, 1),
+        ("warn1.example", "Warning", 0, 0),
+        ("app1.example", "Pass", 0, 0),
+        ("build", "Pass", 0, 0),
+        ("daily.example", "Pass", 0, 0),
+        ("none1.example", "Nothing to check", 0, 0),
+    ],
+    "unchecked": [
+        (_WEB1, "site.summary", "checks_error", "check 1 is not valid"),
+        (_WEB1, "tls.summary", "error", "this reporter has no profile of that name"),
+    ],
+    # The removed check is gone, with the unknown result it had before.
+    "findings": [
+        (_WEB1, "site.summary", None, "checks_error", 4, None, None),
+        (_WEB1, "tls.groups", "nginx", "not_allowed", 4, "x25519")
+        + ("MLKEM1024, SecP384r1MLKEM1024 until 2031-12-31, secp384r1 until 2031-12-31",),
+        (_WEB1, "tls.summary", None, "error", 4, None, None),
+        ("db1.example", "tls.summary", None, "fail", 4, None, None),
+        ("files1.example", "tls.groups", "Windows default", "version_limit", 4)
+        + ("x25519, secp256r1, secp384r1", "MLKEM1024"),
+        (_WEB1, "site.ssh-root-login", "SSH server", "not_set", 2, "") + ("no, prohibit-password",),
+        ("unk1.example", "tls.summary", None, "unknown", 1, None, None),
+        ("warn1.example", "tls.summary", None, "warn", 1, None, None),
+        (_WEB1, "tls.versions", "nginx", "met", 1, "", "TLSv1.3"),
+        ("app1.example", "tls.summary", None, "met", 1, None, None),
+        ("build", "tls.summary", None, "met", 1, None, None),
+        ("daily.example", "tls.summary", None, "met", 1, None, None),
+        ("none1.example", "tls.summary", None, "none_apply", 1, None, None),
+    ],
+}
+# Columns of the compliance table and where a record holds each.
+_COMPLIANCE_COLUMNS = {
+    "compliance_finding_uid": ("finding_info", "uid"),
+    "compliance_control": ("compliance", "control"),
+    "compliance_status_id": ("compliance", "status_id"),
+    "compliance_status_code": ("compliance", "status_code"),
+    "compliance_status_detail": ("compliance", "status_detail"),
+    "compliance_target_name": ("target", "name"),
+    "compliance_check_wanted": ("check", "wanted"),
+    "compliance_check_outside": ("check", "outside"),
+    "compliance_report_failed": ("report", "failed"),
+    "compliance_report_unreadable": ("report", "unreadable"),
+}
+
+
+def _compliance_rows() -> list[dict[str, Any]]:
+    """The compliance table's rows, each naming in `message` the example it came from."""
+    now = datetime.now(UTC)
+    # One minute holds every row in the range, so the failures chart has one bar.
+    minute = now.replace(second=0, microsecond=0) - timedelta(minutes=2)
+    rows = []
+    for second, (name, host, changes) in enumerate(_COMPLIANCE_ROWS):
+        record = json.loads(json.dumps(_RECORDS[name]))
+        label = [host, name] if host else [name]
+        if host:
+            record["device"]["hostname"] = host
+            if finding := record.get("finding_info"):
+                finding["uid"] = finding["uid"].replace("web1.example", host)
+        if code := changes.get("status_code"):
+            record["compliance"].update({k: v for k, v in changes.items() if k != "age"})
+            if not host:
+                label.append(code)
+        if code == "unknown":
+            record["report"]["unreadable"] = 1
+        age = changes.get("age")
+        row = {
+            "_timestamp": now - timedelta(seconds=age)
+            if age
+            else minute + timedelta(seconds=second),
+            "_json": {},
+            "message": " ".join(label),
+            "host_name": record["device"]["hostname"],
+            "event_severity": record["severity_id"],
+            "compliance_class_uid": record["class_uid"],
+            "compliance_product_name": record["metadata"]["product"]["name"],
+        }
+        for column, (block, key) in _COMPLIANCE_COLUMNS.items():
+            if key in record.get(block, {}):
+                row[column] = record[block][key]
+        rows.append(row)
+    return rows
+
+
+def _insert(ch_client: Any, database: str, table: str, row: dict[str, Any]) -> None:
+    ch_client.insert(table, [list(row.values())], column_names=list(row), database=database)
+
+
 def test_the_xdr_pack_installs_on_an_empty_deployment(
     stack: SimpleNamespace, ch_client: Any
 ) -> None:
     """The API alone makes each table, topic and route, and a remove keeps the tables."""
     shutil.copytree(SHIPPED / "xdr", stack.packs / "xdr")
-    names = ["linux", "macos", "windows"]
+    names = ["compliance", "linux", "macos", "windows"]
     crud = stack.app.state.gitcrud
     body = {"orgs": ["acme"]}
 
@@ -468,12 +610,23 @@ def test_the_xdr_pack_installs_on_an_empty_deployment(
         for event in events:
             at = datetime.now(UTC) - timedelta(seconds=event.get("age", 60))
             columns = {k: v for k, v in event.items() if k != "age"}
-            row = {"_timestamp": at, "_json": {}, **columns}
-            ch_client.insert(
-                name, [list(row.values())], column_names=list(row), database=stack.database
-            )
+            _insert(ch_client, stack.database, name, {"_timestamp": at, "_json": {}, **columns})
     answers = _tile_answers(ch_client, stack.database)
     assert {tile: answers[tile] for tile in _TILE_ANSWERS} == _TILE_ANSWERS
+
+    for row in _compliance_rows():
+        _insert(ch_client, stack.database, "compliance", row)
+    for host in _REPORTING_HOSTS:
+        at = datetime.now(UTC) - timedelta(seconds=60)
+        event = {"_timestamp": at, "_json": {}, "host_name": host}
+        _insert(ch_client, stack.database, "linux", event)
+    for rule, matched in _RULE_MATCHES.items():
+        where = yaml_load(SHIPPED / "xdr" / "rules" / f"{rule}.yaml")["where_clause"]
+        sql = f"SELECT message FROM `{stack.database}`.compliance WHERE {where} ORDER BY 1"
+        assert [row[0] for row in ch_client.query(sql).result_rows] == matched, rule
+    answers = _tile_answers(ch_client, stack.database)
+    shown = {tile: answers["compliance", tile] for tile in _COMPLIANCE_ANSWERS}
+    assert shown == _COMPLIANCE_ANSWERS
 
     settled = head()
     send("update", {})
