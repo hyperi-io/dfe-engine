@@ -20,11 +20,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-from scalo.api import ProblemError
 from scalo.logger import logger
+from scalo.outbound import BlockedUrlError, confine_outbound_url
 
 from dfe_engine.outbound_tls import OutboundTls
-from dfe_engine.outbound_url import confine_outbound_url
 from dfe_engine.schema.schema_loader import (
     SchemaLoader,
     SchemaLoadError,
@@ -238,7 +237,7 @@ class SyntheticDataService:
         if host not in self._own_hosts():
             try:
                 confine_outbound_url(req.receiver_url, "receiver_url")
-            except ProblemError as exc:
+            except BlockedUrlError as exc:
                 raise SyntheticDataError(str(exc)) from exc
         self.resolve_ref(req.schema_ref)
 

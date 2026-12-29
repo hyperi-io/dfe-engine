@@ -38,7 +38,6 @@ from typing import Any
 
 import apprise
 from pydantic import BaseModel, Field, field_validator
-from scalo.api import ProblemError
 from scalo.expression import (
     evaluate_condition,
 )
@@ -46,6 +45,7 @@ from scalo.expression import (
     validate as validate_expression,
 )
 from scalo.logger import logger
+from scalo.outbound import BlockedUrlError
 from scalo.secrets import SecretsError, SecretsManager
 
 from dfe_engine.kube_health import kube_health
@@ -436,11 +436,9 @@ class AlertDispatcher:
             for index, url in enumerate(self._config.channels):
                 try:
                     confine_apprise_url(url, "alert channel")
-                except ProblemError as exc:
+                except BlockedUrlError as exc:
                     # The URL can hold a service credential, so only its position is logged.
-                    logger.warning(
-                        f"Alert channel {index} skipped: {exc.problem.detail} ({exc.problem.code})"
-                    )
+                    logger.warning(f"Alert channel {index} skipped: {exc} ({exc.code})")
                     continue
                 self._apprise.add(url)
         return self._apprise

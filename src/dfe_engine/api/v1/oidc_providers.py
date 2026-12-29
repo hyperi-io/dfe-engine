@@ -44,6 +44,7 @@ from scalo.api import (
 )
 from scalo.concurrency import run_blocking
 from scalo.logger import logger
+from scalo.outbound import confine_outbound_url
 
 from dfe_engine.api.conventions import apply_search
 from dfe_engine.api.deps import (
@@ -85,7 +86,6 @@ from dfe_engine.http_errors import (
 from dfe_engine.names import StoreName
 from dfe_engine.orgs.bound_records import remove_org_providers
 from dfe_engine.orgs.role_groups import usable_org_admins
-from dfe_engine.outbound_url import confine_outbound_url
 
 if TYPE_CHECKING:
     from dfe_engine.auth.oidc.models import GroupResolutionConfig, OIDCProvider

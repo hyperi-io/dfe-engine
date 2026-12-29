@@ -12,7 +12,7 @@ import json
 
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
-from scalo.api import ProblemError
+from scalo.outbound import BlockedUrlError
 
 from dfe_engine.feeds.types import UnreadableFileError
 from dfe_engine.outbound_url import confine_apprise_url
@@ -30,7 +30,7 @@ FUZZ = settings(
 
 
 def _refused(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """The address classes the module docstring says the guard refuses."""
+    """Say whether scalo's rule refuses *ip*."""
     return (
         ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip.is_reserved
     )
@@ -62,8 +62,8 @@ def test_a_webhook_channel_to_a_refused_address_is_refused_in_any_spelling(schem
     ip, written = host
     try:
         confine_apprise_url(f"{scheme}://{written}/hook", "url")
-    except ProblemError as exc:
-        assert exc.problem.code == "host_blocked"
+    except BlockedUrlError as exc:
+        assert exc.code == "host_blocked"
         assert _refused(ip)
     else:
         assert not _refused(ip)
@@ -71,10 +71,11 @@ def test_a_webhook_channel_to_a_refused_address_is_refused_in_any_spelling(schem
 
 @FUZZ
 @given(st.text(max_size=120))
-def test_any_channel_text_is_accepted_or_refused_with_a_problem(url):
+@example("json://[")
+def test_any_channel_text_is_accepted_or_refused_by_scalos_rule(url):
     try:
         confine_apprise_url(url, "url")
-    except ProblemError:
+    except BlockedUrlError:
         pass
 
 

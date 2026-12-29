@@ -34,7 +34,7 @@ from dulwich.repo import Repo
 from dulwich.server import DictBackend
 from dulwich.web import make_wsgi_chain
 from pydantic import ValidationError
-from scalo.api import ProblemError
+from scalo.outbound import BlockedUrlError
 
 from dfe_engine.feeds.fetch import FetchDeps, FetchState, fetch_feed, review_waiting
 from dfe_engine.feeds.lease import Held, LeaseLostError
@@ -210,6 +210,12 @@ def test_a_fetch_commits_the_difference_as_one_change(lab):
             FetchState.FAILED,
             "no directory",
             id="no_directory",
+        ),
+        pytest.param(
+            lambda lab: lab.feed(location="https://localhost/r.git", **{"from": "git"}),
+            FetchState.FAILED,
+            "is blocked",
+            id="blocked_host",
         ),
         pytest.param(
             lambda lab: lab.crud.repo.publish(
@@ -1042,7 +1048,7 @@ def test_a_feed_reaches_only_the_hosts_allowed(host: str, reached: bool):
     if reached:
         check_reach(feed, settings)
         return
-    with pytest.raises(ProblemError):
+    with pytest.raises(BlockedUrlError):
         check_reach(feed, settings)
 
 
