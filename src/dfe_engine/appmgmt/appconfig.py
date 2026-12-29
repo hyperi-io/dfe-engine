@@ -155,6 +155,13 @@ class SharedInstanceConflictError(OverlayConflictError):
     code = "shared_instance_conflict"
 
 
+def shown_refusal(refusal: str) -> str:
+    """Why a shared container cannot take an instance, without a reason naming ``signed_files``."""
+    if "signed_files" not in refusal.lower():
+        return refusal
+    return f"{refusal.partition(':')[0]}; the engine log has the reason"
+
+
 _write_settings: Callable[[], Any] | None = None
 """The deployment settings an overlay write is judged by, set by the process that writes."""
 
@@ -237,7 +244,7 @@ class RenderedApp:
     def restart_hint(self) -> str:
         """The command that applies this change, or empty when none is needed."""
         if self.not_run:
-            return f"not run: {self.not_run}"
+            return f"not run: {shown_refusal(self.not_run)}"
         if self.removed:
             if self.apply_command == APPLY_COMMAND:
                 return REMOVE_HINT

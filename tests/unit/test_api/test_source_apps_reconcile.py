@@ -25,6 +25,7 @@ import pytest
 from dulwich.objects import ObjectID
 from dulwich.repo import Repo
 from fastapi import Request
+from scalo.logger import logger
 
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitcrud.forge import PullRequest
@@ -33,6 +34,7 @@ from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.governance import PolicyStore
 from dfe_engine.yaml_utils import yaml_load
 from tests.support.deployed_source import mark_deployed
+from tests.support.held_callers import caller_in_group, define_role
 from tests.unit.test_hyperdx.fake_hyperdx import FakeHyperDX
 
 RECEIVER_OVERLAY = "dfe-receiver-main-values"
@@ -1203,6 +1205,52 @@ class TestOneFetcherRunsEveryFetchedSourceOnCompose:
         assert resp.json()["code"] == "shared_instance_conflict"
         assert f"{FETCHER}-crates-a-values" not in gc.list("helmvars")
         assert self._polled(tmp_path)["crates_io"]["topic"] == "crates-b"
+
+    @pytest.mark.parametrize("operator", [True, False], ids=["operator", "engineer"])
+    @pytest.mark.parametrize("way", ["source-save", "helm-write", "sync"])
+    def test_a_clash_over_signed_files_is_told_only_where_a_site_may_be_listed(
+        self, client, app, admin_headers, api_settings, tmp_path, monkeypatch, way, operator
+    ):
+        from dfe_engine.appmgmt import appconfig
+
+        gc = self._save_gate(app, tmp_path)
+        self._published(app, tmp_path, monkeypatch)
+        self._running(client, admin_headers, "crates-b")
+        pypi = _fetcher_body("pypi-a", source_type="pypi", config={"packages": ["scalo"]})
+        if way == "sync":
+            self._running(client, admin_headers, "pypi-a", **pypi["fetcher"])
+            self._stored_before_the_upgrade(gc, monkeypatch, "crates-b", "pypi-a")
+        with monkeypatch.context() as patch:
+            patch.setattr(appconfig, "_write_settings", None)
+            running = f"{FETCHER}-crates-b-values"
+            gc.set_key("helmvars", running, "config.signed_files.sites.north", {}, "test")
+        define_role(app, "engineer", ["source:*", "helmvars:*"], scoped=False)
+        caller = caller_in_group(app, api_settings, "engineer", roles=["engineer"], org_ids=[])
+        if operator:
+            caller = client
+            caller.headers.update(admin_headers)
+
+        lines: list[str] = []
+        sink = logger.add(lines.append, format="{message} {extra}")
+        try:
+            if way == "source-save":
+                resp = caller.post("/api/v1/sources", json=pypi)
+            elif way == "sync":
+                resp = caller.post("/api/v1/sources", json=_receiver_body("edge"))
+            else:
+                url = f"/api/v1/helm/files/{FETCHER}-pypi-a-values/vars/config.sources.pypi.topic"
+                resp = caller.put(url, json={"value": "pypi-a"})
+        finally:
+            logger.remove(sink)
+
+        status = {"source-save": 422, "helm-write": 409, "sync": 202}
+        assert resp.status_code == status[way], resp.text
+        # A source save doesn't know its caller, so it withholds the reason from everyone.
+        told = operator and way != "source-save"
+        assert ("config.signed_files differs" in resp.text) is told, resp.text
+        assert told or "signed_files" not in resp.text, resp.text
+        assert told or "the engine log has the reason" in resp.text
+        assert told or [line for line in lines if "config.signed_files differs" in line], lines
 
     def test_a_hand_made_instance_outside_the_hosted_set_is_refused(
         self, client, app, admin_headers, tmp_path, monkeypatch

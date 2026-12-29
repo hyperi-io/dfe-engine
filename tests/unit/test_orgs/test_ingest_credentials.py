@@ -196,8 +196,8 @@ class TestRelay:
                 "listed twice: acme/dns",
             ),
             ({"relay": {"forwards": ["south", "south"]}}, "listed twice: south"),
-            ({"listeners": ["otlp"]}, "takes no otlp listener"),
-            ({"listeners": ["http", "otlp"]}, "takes no otlp listener"),
+            ({"listeners": ["splunk_hec"]}, "takes no splunk_hec listener"),
+            ({"listeners": ["http", "otlp", "grpc"]}, "takes no grpc listener"),
         ],
     )
     def test_a_block_the_receiver_could_not_use_is_refused(self, fields, told):

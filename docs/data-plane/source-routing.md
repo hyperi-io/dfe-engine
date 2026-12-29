@@ -141,7 +141,8 @@ ingest_bindings:
 
 - While the deployed dfe-receiver's config schema has no `relay` key, a create or change answers `409 relay_unsupported`. Any stored one leaves the bindings with its token, and the engine logs a warning. One that is mounted and can't be read does the same to the stored ones, and a create or change answers `500 contract_unreadable`. With no config contract mounted the engine can't tell, so it checks nothing. A contract that changes on disk is read again at the next use, with no restart.
 - `rotate?keep_previous=true` leaves the old token working beside the new one, so a site can change over with no gap. `DELETE .../previous-token?previous_token_id=<id>` ends the old one it names, as does a rotate without it.
-- Only a caller whose grant covers every org sees or writes one. It takes the `http` listener alone, and naming any other answers `422 invalid_binding`. Every other read of the receiver's config leaves its binding out for anyone else.
+- Only a caller whose grant covers every org sees or writes one. It takes the `http` listener, `otlp` or both, `http` alone where it names none, and any other answers `422 invalid_binding`. On `otlp` a site sends to either OTLP port, which needs `otlp.enabled` on. With that off, the receiver won't start with a site unless `http` reads tokens, and the engine doesn't check for it. Every other read of the receiver's config leaves its binding out for anyone else, and dfe-fetcher's leaves out `signed_files.sites`.
+- Writing dfe-fetcher's `signed_files.sites`, or moving a `deploy.service` to or from dfe-fetcher, takes `org:read` over every org. The commit, review and audit entry for a write of `signed_files.sites` name its path as `config`. A source save that `signed_files` stops from sharing the one dfe-fetcher answers that the engine log has the reason.
 - A source has to exist, belong to every org or to the one it is listed under, and land its records under its own name.
 - A forward names another site's credential, and no chain of forwards may lead back to where it started.
 - An org can't be deleted while another org's site writes to it (`409 org_bound`). A disabled org leaves the bindings' `writes`. A site with nothing left to write or forward, or that names an org whose file doesn't load, leaves the bindings and loses its token.
@@ -149,13 +150,13 @@ ingest_bindings:
 
 #### Settings that keep a site's records safe
 
-A site deletes its copy of a record once the receiver confirms it. Beside the first site's binding, a sync sets the receiver's `server.acknowledgements.enabled` and `routing.dlq.file_durable` to `true`. It leaves one the base config or the overlay already sets. Both stay set after the last `relay` credential goes.
+A site deletes its copy of a record once the receiver confirms it. Beside the first site's binding, a sync sets the receiver's `server.acknowledgements.enabled`, `otlp.acknowledgements.enabled` and `routing.dlq.file_durable` to `true`, whichever listeners the site uses. It leaves one the base config or the overlay already sets. Each stays set after the last `relay` credential goes.
 
 These settings are checked while a `relay` credential exists.
 
 | App | Setting | Has to be |
 |---|---|---|
-| dfe-receiver | `server.acknowledgements.enabled` | `true` |
+| dfe-receiver | `server.acknowledgements.enabled` and `otlp.acknowledgements.enabled` | `true` |
 | dfe-receiver | `kafka.librdkafka_overrides`, `acks` or `request.required.acks` | `all` or `-1`, where there is a Kafka broker |
 | dfe-receiver | `routing.dlq.enabled`, `file_enabled` and `file_durable` | `true` |
 | dfe-receiver | `routing.dlq.mode` | anything but `kafka_only` |
@@ -167,7 +168,7 @@ These settings are checked while a `relay` credential exists.
 | each transform | `source.acknowledgements.enabled` | `true` |
 
 - On Kubernetes, creating a `relay` credential answers `409 relay_delivery_unsafe` until the Argo CD cluster Secret has the annotation `dfe.hyperi.io/relay: "true"`. The charts then give dfe-receiver and dfe-loader the volume and dead letter settings a site needs, and set `DFE_ENGINE_INGEST_RELAY_READY`.
-- Creating a `relay` credential answers `409 relay_delivery_unsafe` while a deployed app breaks one, and the `detail` names each setting to change. Changing a credential isn't checked.
+- Creating a `relay` credential answers `409 relay_delivery_unsafe` while a deployed app breaks one, and the `detail` names each setting to change. So does adding a listener to one. No other change to a credential is checked.
 - An overlay write is refused the same way only where it adds a fault. One that leaves an old fault standing or mends it still lands. Taking a site's binding out while a sync would write it back is a new fault, but undeploying dfe-receiver isn't.
 - An overlay write treats an org or credential file that can't be read as a `relay` credential. A new credential is rejected when the deploy remote doesn't answer, or when an overlay or contract can't be read.
 - A write that adds or changes an override of the receiver's bindings, under `configOverrides` or any `extraEnv` name the receiver reads, is refused with or without a `relay` credential. A sync removes a stored one.

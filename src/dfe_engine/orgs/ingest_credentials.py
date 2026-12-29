@@ -60,7 +60,7 @@ LISTENER_SECTIONS: dict[IngestListener, str] = {
 """The dfe-receiver config section whose ``auth`` block authenticates each listener."""
 
 # dfe-receiver takes a site's blocks on these alone and refuses its token on the rest.
-RELAY_LISTENERS: tuple[IngestListener, ...] = ("http",)
+RELAY_LISTENERS: tuple[IngestListener, ...] = ("http", "otlp")
 
 
 def _refuse_repeats(names: Iterable[str], what: str) -> None:
